@@ -484,6 +484,51 @@ describe("HostGrantsModal & SupervisorConfigModal", () => {
     expect(el.textContent).toContain("尚未配置定时巡检");
   });
 
+  it("shows owner-only redaction hints for non-owners in SupervisorConfigModal", async () => {
+    const sup = makeSupervisor({
+      my_role: "operator",
+      trigger_policy: "allowlist",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+    });
+    vi.spyOn(supervisors, "get").mockResolvedValue(sup);
+    vi.spyOn(supervisors, "listMemoryProposals").mockResolvedValue([]);
+    vi.spyOn(supervisors, "listSchedules").mockResolvedValue([]);
+
+    const host = makeHost({
+      my_role: "operator",
+      supervisor: {
+        bot_user_id: "sup1",
+        username: "sup_devbox",
+        display_name: "DevBox 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    });
+    const el = await mount(<SupervisorConfigModal host={host} onClose={() => {}} />);
+    await flush();
+
+    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+    const policyTab = tabs.find((b) => b.textContent?.includes("权限"));
+    expect(policyTab).toBeTruthy();
+    await act(async () => {
+      policyTab?.click();
+    });
+    await flush();
+    expect(el.textContent).toContain("仅 Owner 可查看白名单成员");
+    expect(el.textContent).toContain("仅 Owner 可查看主动通知会话配置");
+    expect(el.textContent).not.toContain("尚未添加白名单成员");
+
+    const profileTab = tabs.find((b) => b.textContent?.includes("机器档案 L0"));
+    expect(profileTab).toBeTruthy();
+    await act(async () => {
+      profileTab?.click();
+    });
+    await flush();
+    expect(el.textContent).toContain("仅 Owner 可查看与编辑 HOST.md");
+  });
+
   it("warns and disables creation when host is Local-Only", async () => {
     const localHost = makeHost({ ip: "Local-Only" });
     const el = await mount(<SupervisorConfigModal host={localHost} onClose={() => {}} />);

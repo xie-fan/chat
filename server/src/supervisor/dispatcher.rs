@@ -190,8 +190,8 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
         Err(_) => return 0,
     };
 
-    let pair = match sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT e.supervisor_bot_id, e.conversation_id
+    let pair = match sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
+        "SELECT e.supervisor_bot_id, e.conversation_id, e.root_task_id
            FROM supervisor_events e
            JOIN supervisors s ON s.bot_user_id = e.supervisor_bot_id
            JOIN users u ON u.id = s.bot_user_id
@@ -221,7 +221,7 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
         _ => return 0,
     };
 
-    let (sup_id, conv_id) = pair;
+    let (sup_id, conv_id, seed_root_task_id) = pair;
     let leased_rows = match sqlx::query(
         "UPDATE supervisor_events
             SET lease_owner = $3, lease_until = $4
@@ -232,6 +232,7 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
                  AND acked_at IS NULL
                  AND wake_required = true
                  AND attempts < $5
+                 AND root_task_id IS NOT DISTINCT FROM $6
                  AND next_retry_at <= now()
                  AND (lease_until IS NULL OR lease_until <= now())
                ORDER BY seq ASC
@@ -245,6 +246,7 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
     .bind(&lease_owner)
     .bind(lease_until)
     .bind(MAX_EVENT_ATTEMPTS)
+    .bind(seed_root_task_id)
     .fetch_all(&mut *tx)
     .await
     {
@@ -256,12 +258,6 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
     }
 
     let event_ids: Vec<Uuid> = leased_rows.iter().map(|r| r.get("id")).collect();
-    let max_attempts: i32 = leased_rows
-        .iter()
-        .map(|r| r.get::<i32, _>("attempts"))
-        .max()
-        .unwrap_or(0);
-
     let sup = match load_supervisor_row(st, sup_id).await {
         Ok(s) if s.disabled_at.is_none() => s,
         _ => {
@@ -271,7 +267,7 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
     };
 
     let mut source_kind = "background".to_string();
-    let mut root_task_id: Option<Uuid> = None;
+    let root_task_id = seed_root_task_id;
     let mut requester_user_id: Option<Uuid> = None;
     let mut ctx_events = Vec::with_capacity(leased_rows.len());
     let mut raw_events = Vec::with_capacity(leased_rows.len());
@@ -290,9 +286,6 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
             }
         } else if etype == "delegated_task" && source_kind != "chat" {
             source_kind = "delegation".to_string();
-        }
-        if root_task_id.is_none() {
-            root_task_id = r.get("root_task_id");
         }
         let seq: i64 = r.get("seq");
         let created_at: DateTime<Utc> = r.get("created_at");
@@ -325,7 +318,6 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
                     &st.pool,
                     &event_ids,
                     &lease_owner,
-                    max_attempts,
                     &format!("budget check error: {e:?}"),
                 )
                 .await;
@@ -404,7 +396,7 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
     let wakeup_token = match auth::issue_wakeup_token(&claims, &st.cfg.jwt_secret) {
         Ok(t) => t,
         Err(e) => {
-            retry_events(&st.pool, &event_ids, &lease_owner, max_attempts, &format!("{e:?}")).await;
+            retry_events(&st.pool, &event_ids, &lease_owner, &format!("{e:?}")).await;
             return 1;
         }
     };
@@ -444,10 +436,10 @@ pub async fn run_dispatcher_once(st: &SharedState) -> usize {
             let err = outcome
                 .error
                 .unwrap_or_else(|| format!("wakeup ended with status {}", outcome.status));
-            retry_events(&st.pool, &event_ids, &lease_owner, max_attempts, &err).await;
+            retry_events(&st.pool, &event_ids, &lease_owner, &err).await;
         }
         Err(err) => {
-            retry_events(&st.pool, &event_ids, &lease_owner, max_attempts, &err).await;
+            retry_events(&st.pool, &event_ids, &lease_owner, &err).await;
         }
     }
     1
@@ -480,41 +472,26 @@ pub async fn retry_events(
     pool: &PgPool,
     ids: &[Uuid],
     lease_owner: &str,
-    prev_attempts: i32,
     err: &str,
 ) -> u64 {
-    let next_attempt = prev_attempts + 1;
     let err_trimmed = context::truncate_chars(err, 500);
-    if next_attempt >= MAX_EVENT_ATTEMPTS {
-        return sqlx::query(
-            "UPDATE supervisor_events
-                SET attempts = attempts + 1, last_error = $3,
-                    acked_at = now(), lease_owner = NULL, lease_until = NULL
-              WHERE id = ANY($1) AND lease_owner = $2 AND acked_at IS NULL",
-        )
-        .bind(ids)
-        .bind(lease_owner)
-        .bind(&err_trimmed)
-        .execute(pool)
-        .await
-        .map(|r| r.rows_affected())
-        .unwrap_or(0);
-    }
-    let backoff_secs = 5i64.saturating_mul(1i64 << next_attempt.min(6));
-    let next_retry = Utc::now() + Duration::seconds(backoff_secs);
     sqlx::query(
         "UPDATE supervisor_events
-            SET attempts = attempts + 1,
-                next_retry_at = $3,
-                last_error = $4,
-                lease_owner = NULL,
-                lease_until = NULL
-          WHERE id = ANY($1) AND lease_owner = $2 AND acked_at IS NULL",
+           SET attempts = attempts + 1,
+               last_error = $3,
+               acked_at = CASE WHEN attempts + 1 >= $4 THEN now() ELSE NULL END,
+               next_retry_at = CASE
+                   WHEN attempts + 1 >= $4 THEN next_retry_at
+                   ELSE now() + make_interval(secs => (5 * power(2, LEAST(attempts + 1, 6)))::double precision)
+               END,
+               lease_owner = NULL,
+               lease_until = NULL
+         WHERE id = ANY($1) AND lease_owner = $2 AND acked_at IS NULL"
     )
     .bind(ids)
     .bind(lease_owner)
-    .bind(next_retry)
     .bind(&err_trimmed)
+    .bind(MAX_EVENT_ATTEMPTS)
     .execute(pool)
     .await
     .map(|r| r.rows_affected())
@@ -801,6 +778,7 @@ async fn finalize_timed_out_task(
 ) {
     release_workspace_lease(&st.pool, task_id).await;
     if let Some(sid) = sess_opt {
+        st.clear_host_seq_for_session(sid);
         let rejected_turns = sqlx::query(
             "UPDATE acp_turns
                 SET status = 'rejected',
@@ -892,7 +870,10 @@ pub async fn drain_followup_queue(
 
     let mut tx = match st.pool.begin().await {
         Ok(t) => t,
-        Err(_) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to begin followup transaction");
+            return false;
+        }
     };
     let srow = match sqlx::query(
         "SELECT s.running, s.followup_queue, s.acp_workspace_id, s.acp_agent_id,
@@ -901,14 +882,18 @@ pub async fn drain_followup_queue(
            FROM acp_sessions s
            JOIN supervisor_tasks t ON t.id = s.task_id
           WHERE s.id = $1 AND s.origin = 'supervisor_worker'
-          FOR UPDATE OF s",
+          FOR UPDATE OF s, t",
     )
     .bind(session_id)
     .fetch_optional(&mut *tx)
     .await
     {
         Ok(Some(r)) => r,
-        _ => return false,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, session_id = %session_id, "failed to load followup session");
+            return false;
+        }
     };
 
     if srow.get::<bool, _>("running") {
@@ -928,12 +913,21 @@ pub async fn drain_followup_queue(
     }
     let head = queue.remove(0);
     let Some(prompt) = head["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        let _ = sqlx::query("UPDATE acp_sessions SET followup_queue = $2 WHERE id = $1")
+        match sqlx::query("UPDATE acp_sessions SET followup_queue = $2 WHERE id = $1")
             .bind(session_id)
             .bind(Value::Array(queue))
             .execute(&mut *tx)
-            .await;
-        let _ = tx.commit().await;
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, session_id = %session_id, "failed to drop empty followup prompt");
+                return false;
+            }
+        }
+        if let Err(e) = tx.commit().await {
+            tracing::warn!(error = %e, session_id = %session_id, "failed to commit empty followup cleanup");
+        }
         return false;
     };
 
@@ -952,7 +946,7 @@ pub async fn drain_followup_queue(
     let owner_uid: Uuid = srow.get("user_id");
     let run_id = Uuid::new_v4();
 
-    if sqlx::query(
+    if let Err(e) = sqlx::query(
         "UPDATE acp_sessions
             SET running = true, run_id = $2, selected_model = $3,
                 followup_queue = $4, updated_at = now()
@@ -964,19 +958,25 @@ pub async fn drain_followup_queue(
     .bind(Value::Array(queue))
     .execute(&mut *tx)
     .await
-    .is_err()
     {
+        tracing::warn!(error = %e, session_id = %session_id, "failed to start followup session");
         return false;
     }
 
-    let next_seq: i64 = sqlx::query_scalar(
+    let next_seq: i64 = match sqlx::query_scalar(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM acp_turns WHERE acp_session_id = $1",
     )
     .bind(session_id)
     .fetch_one(&mut *tx)
     .await
-    .unwrap_or(1);
-    let _ = sqlx::query(
+    {
+        Ok(seq) => seq,
+        Err(e) => {
+            tracing::warn!(error = %e, session_id = %session_id, "failed to allocate followup turn sequence");
+            return false;
+        }
+    };
+    if let Err(e) = sqlx::query(
         "INSERT INTO acp_turns (acp_session_id, user_id, seq, role, status, payload)
          VALUES ($1, $2, $3, 'user', 'done', $4)",
     )
@@ -985,47 +985,76 @@ pub async fn drain_followup_queue(
     .bind(next_seq)
     .bind(json!({ "text": prompt, "run_id": run_id, "from_followup_queue": true }))
     .execute(&mut *tx)
-    .await;
+    .await
+    {
+        tracing::warn!(error = %e, session_id = %session_id, "failed to insert followup turn");
+        return false;
+    }
 
-    let _ = sqlx::query(
+    let res = match sqlx::query(
         "UPDATE supervisor_tasks
             SET state = 'running', run_id = $2, last_activity_at = now(), updated_at = now()
-          WHERE id = $1",
+          WHERE id = $1
+            AND state IN ('pending','planning','running','waiting_permission','waiting_delegation')",
     )
     .bind(task_id)
     .bind(run_id)
     .execute(&mut *tx)
-    .await;
-
-    if tx.commit().await.is_err() {
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(error = %e, task_id = %task_id, "failed to update followup task");
+            return false;
+        }
+    };
+    if res.rows_affected() != 1 {
+        tracing::warn!(task_id = %task_id, "followup task was no longer active");
         return false;
     }
 
-    let Ok(ws_cwd) = sqlx::query_scalar::<_, String>("SELECT cwd FROM acp_workspaces WHERE id = $1")
+    let ws_cwd: String = match sqlx::query_scalar("SELECT cwd FROM acp_workspaces WHERE id = $1")
         .bind(ws_id)
-        .fetch_one(&st.pool)
+        .fetch_one(&mut *tx)
         .await
-    else {
-        return false;
+    {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            tracing::warn!(error = %e, workspace_id = %ws_id, "failed to load followup workspace");
+            return false;
+        }
     };
-    let Ok(ag_row) =
-        sqlx::query("SELECT preset, name, cmd, env_json FROM acp_agents WHERE id = $1")
-            .bind(agent_id)
-            .fetch_one(&st.pool)
-            .await
-    else {
-        return false;
+    let ag_row = match sqlx::query("SELECT preset, name, cmd, env_json FROM acp_agents WHERE id = $1")
+        .bind(agent_id)
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(error = %e, agent_id = %agent_id, "failed to load followup agent");
+            return false;
+        }
     };
-    let Ok(worker_progress_token) = auth::issue_worker_progress_token(
+    let worker_progress_token = match auth::issue_worker_progress_token(
         task_id,
         session_id,
         run_id,
         sup_id,
         host_id,
         &st.cfg.jwt_secret,
-    ) else {
-        return false;
+    ) {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!(error = ?e, task_id = %task_id, "failed to issue worker progress token");
+            return false;
+        }
     };
+
+    if let Err(e) = tx.commit().await {
+        tracing::warn!(error = %e, session_id = %session_id, "failed to commit followup transaction");
+        return false;
+    }
+
     let server_http_url = resolve_tool_base_url(st).await;
     let start_frame = json!({
         "type": "prompt_start",
@@ -1052,7 +1081,8 @@ pub async fn drain_followup_queue(
     })
     .to_string();
 
-    if host_tx.try_send(ConnMsg::Frame(start_frame)).is_err() {
+    if let Err(e) = host_tx.try_send(ConnMsg::Frame(start_frame)) {
+        tracing::warn!(error = ?e, session_id = %session_id, "failed to send followup prompt");
         let _ = sqlx::query(
             "UPDATE acp_sessions SET running = false, run_id = NULL, updated_at = now()
               WHERE id = $1 AND run_id = $2",

@@ -169,6 +169,17 @@ impl AppState {
         })
     }
 
+    pub fn clear_host_seq_for_session(&self, session_id: Uuid) {
+        self.host_seq_hwm.retain(|(sid, _), _| *sid != session_id);
+    }
+
+    pub fn clear_host_seq_for_sessions(&self, session_ids: &[Uuid]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        self.host_seq_hwm.retain(|(sid, _), _| !session_ids.contains(sid));
+    }
+
     /// Serializes ACP run transitions with their host's connection lifecycle.
     pub(crate) async fn lock_acp_host(&self, host_id: Uuid) -> tokio::sync::MutexGuard<'_, ()> {
         self.acp_host_locks[usize::from(host_id.as_bytes()[0]) % self.acp_host_locks.len()]

@@ -1701,6 +1701,7 @@ async fn cancel_prompt(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    st.clear_host_seq_for_session(sess_id);
     for r in &settled_turns {
         let tv = turn_from_row(r);
         broadcast_acp(

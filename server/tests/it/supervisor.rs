@@ -302,6 +302,9 @@ async fn supervisor_crud_rbac_secret_masking_and_optimistic_lock() {
     assert!(v_get["driver_config"].get("has_api_key").is_none());
     assert!(v_get["driver_config"].get("base_url").is_none());
     assert_eq!(v_get["driver_config"]["model"], "gpt-test");
+    assert_eq!(v_get["profile_md"], "");
+    assert_eq!(v_get["allowed_sender_ids"], json!([]));
+    assert_eq!(v_get["notify_conv_ids"], json!([]));
 
     // 同一宿主重复创建 -> 409
     let dup_host = http()
@@ -2222,7 +2225,7 @@ async fn supervisor_audit_hardening_ssrf_lease_fencing_host_token_and_concurrent
     .unwrap();
     assert_eq!(dispatcher::ack_events(&st.pool, &[eid], "srv:stale_owner", None).await, 0);
     assert_eq!(
-        dispatcher::retry_events(&st.pool, &[eid], "srv:stale_owner", 0, "stale err").await,
+        dispatcher::retry_events(&st.pool, &[eid], "srv:stale_owner", "stale err").await,
         0
     );
     let still_unacked: Option<chrono::DateTime<chrono::Utc>> =
@@ -2334,4 +2337,638 @@ async fn supervisor_audit_hardening_ssrf_lease_fencing_host_token_and_concurrent
             .await
             .unwrap();
     assert_eq!(turn_count, 12, "concurrent record_brain_turn must not drop turns");
+}
+
+#[tokio::test]
+async fn supervisor_consensus_audit_six_fixes_regression() {
+    let (_db, base, st) = spawn_named_state(&format!("chat_t_sup13_{}", uniq())).await;
+    st.allow_private_driver_urls.store(true, Ordering::Relaxed);
+    *st.supervisor_tool_base_url.write().await = Some(base.clone());
+
+    let owner_a = register(&base, &format!("ca_{}", uniq())).await;
+    let owner_b = register(&base, &format!("cb_{}", uniq())).await;
+    let op_user = register(&base, &format!("co_{}", uniq())).await;
+    let vw_user = register(&base, &format!("cv_{}", uniq())).await;
+    let dis_user = register(&base, &format!("cd_{}", uniq())).await;
+    let owner_a_uid = Uuid::parse_str(&owner_a.id).unwrap();
+    let op_uid = Uuid::parse_str(&op_user.id).unwrap();
+    let dis_uid = Uuid::parse_str(&dis_user.id).unwrap();
+
+    make_friends(&base, &owner_a, &op_user).await;
+    make_friends(&base, &owner_a, &vw_user).await;
+    make_friends(&base, &owner_a, &owner_b).await;
+
+    let (host_a, inst_a, tok_a, mut ws_a) =
+        pair_and_connect_host(&base, &owner_a, "box-a", &[]).await;
+    let (_ag_a, ws_a_id) = setup_agent_and_ws(&base, &owner_a, host_a, "/repo/a").await;
+    let (host_b, _, _, _ws_b) = pair_and_connect_host(&base, &owner_b, "box-b", &[]).await;
+    let (host_c, _, _, _ws_c) = pair_and_connect_host(&base, &owner_b, "box-c", &[]).await;
+    let (host_d, _, _, _ws_d) = pair_and_connect_host(&base, &owner_b, "box-d", &[]).await;
+    let (host_e, _, _, _ws_e) = pair_and_connect_host(&base, &owner_b, "box-e", &[]).await;
+    let (host_f, _, _, _ws_f) = pair_and_connect_host(&base, &owner_b, "box-f", &[]).await;
+
+    // 授权 op_user / vw_user 到 host_a；授权 owner_a / dis_user 为 host_c 的 operator
+    for (host, actor, target_id, role) in [
+        (host_a, &owner_a, op_user.id.as_str(), "operator"),
+        (host_a, &owner_a, vw_user.id.as_str(), "viewer"),
+        (host_c, &owner_b, owner_a.id.as_str(), "operator"),
+        (host_c, &owner_b, dis_user.id.as_str(), "operator"),
+    ] {
+        http()
+            .put(format!("{base}/v1/acp/hosts/{host}/grants/{target_id}"))
+            .header("authorization", authz(&actor.access))
+            .json(&json!({ "role": role }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    // 启动 mock custom_http 服务端用于 [B-6]
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mock_app = AxumRouter::new()
+        .route(
+            "/wakeup",
+            axum_post(|AxumState(h): AxumState<Arc<AtomicUsize>>| async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                AxumJson(json!({ "status": "ok" }))
+            }),
+        )
+        .with_state(hits.clone());
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    // 创建 6 个主管
+    let create_sup = |host: Uuid, token: String, prefix: &str, body: Value| {
+        let base = base.clone();
+        let uname = format!("{prefix}_{}", uniq());
+        async move {
+            let mut payload = body;
+            payload["username"] = json!(uname);
+            let v: Value = http()
+                .post(format!("{base}/v1/acp/hosts/{host}/supervisor"))
+                .header("authorization", authz(&token))
+                .json(&payload)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (
+                Uuid::parse_str(v["bot_user_id"].as_str().unwrap()).unwrap(),
+                v["dm_conversation_id"]
+                    .as_str()
+                    .map(|s| Uuid::parse_str(s).unwrap()),
+            )
+        }
+    };
+
+    let (sup_a, dm_a_opt) = create_sup(
+        host_a,
+        owner_a.access.clone(),
+        "sa",
+        json!({
+            "driver_kind": "custom_http",
+            "driver_config": { "endpoint_url": format!("http://{mock_addr}/wakeup"), "auth_token": "tok-a" },
+            "trigger_policy": "allowlist",
+            "profile_md": "# SECRET HOST A\ninternal runbook"
+        }),
+    )
+    .await;
+    let dm_a = dm_a_opt.unwrap();
+    let (sup_b, _) = create_sup(host_b, owner_b.access.clone(), "sb", json!({ "trigger_policy": "owner_only" })).await;
+    let (sup_c, _) = create_sup(host_c, owner_b.access.clone(), "sc", json!({ "trigger_policy": "owner_only" })).await;
+    let (sup_d, _) = create_sup(host_d, owner_b.access.clone(), "sd", json!({ "trigger_policy": "group_any" })).await;
+    let (sup_e, _) = create_sup(host_e, owner_b.access.clone(), "se", json!({ "trigger_policy": "owner_only" })).await;
+    let (sup_f, _) = create_sup(host_f, owner_b.access.clone(), "sf", json!({ "trigger_policy": "allowlist" })).await;
+
+    // 1. [A-2] 非 Owner（operator / viewer）获取主管详情与列表时，敏感字段脱敏为空
+    http()
+        .patch(format!("{base}/v1/supervisors/{sup_a}"))
+        .header("authorization", authz(&owner_a.access))
+        .json(&json!({
+            "allowed_sender_ids": [op_uid],
+            "notify_conv_ids": [dm_a],
+            "profile_md": "# SECRET HOST A\nv2",
+            "expected_profile_version": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let own_v: Value = http()
+        .get(format!("{base}/v1/supervisors/{sup_a}"))
+        .header("authorization", authz(&owner_a.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(own_v["profile_md"], "# SECRET HOST A\nv2");
+    assert_eq!(own_v["allowed_sender_ids"], json!([op_uid]));
+    assert_eq!(own_v["notify_conv_ids"], json!([dm_a]));
+
+    for non_owner in [&op_user, &vw_user] {
+        let detail: Value = http()
+            .get(format!("{base}/v1/supervisors/{sup_a}"))
+            .header("authorization", authz(&non_owner.access))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["profile_md"], "");
+        assert_eq!(detail["allowed_sender_ids"], json!([]));
+        assert_eq!(detail["notify_conv_ids"], json!([]));
+        assert!(detail["driver_config"].get("endpoint_url").is_none());
+
+        let list: Value = http()
+            .get(format!("{base}/v1/supervisors"))
+            .header("authorization", authz(&non_owner.access))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["bot_user_id"] == json!(sup_a))
+            .unwrap();
+        assert_eq!(entry["profile_md"], "");
+        assert_eq!(entry["allowed_sender_ids"], json!([]));
+        assert_eq!(entry["notify_conv_ids"], json!([]));
+    }
+
+    // 2. [A-1] list_capabilities 仅返回当前 actor 有权访问的 peer supervisors
+    let grp: Value = http()
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&owner_b.access))
+        .json(&json!({ "name": "peer-grp", "member_ids": [owner_a.id] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = Uuid::parse_str(grp["id"].as_str().unwrap()).unwrap();
+    for bot_id in [sup_a, sup_d, sup_e, sup_f] {
+        sqlx::query(
+            "INSERT INTO memberships (conversation_id, user_id, role)
+             VALUES ($1, $2, 'member') ON CONFLICT DO NOTHING",
+        )
+        .bind(grp_id)
+        .bind(bot_id)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    }
+
+    let fetch_peers = |conv_id: Uuid, requester: Option<Uuid>| {
+        let base = base.clone();
+        let secret = st.cfg.jwt_secret.clone();
+        async move {
+            let claims = chat_server::auth::WakeupClaims {
+                wakeup_id: Uuid::new_v4(),
+                supervisor_bot_id: sup_a,
+                host_id: host_a,
+                conversation_id: conv_id,
+                source_kind: "chat".into(),
+                root_task_id: None,
+                requester_user_id: requester,
+                brain_session_id: None,
+            };
+            let wtok = chat_server::auth::issue_wakeup_token(&claims, &secret).unwrap();
+            let v: Value = http()
+                .get(format!("{base}/v1/supervisor-tools/capabilities"))
+                .bearer_auth(wtok)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["peer_supervisors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| Uuid::parse_str(p["bot_user_id"].as_str().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // owner_a: 可见 sup_c (operator) 与 sup_d (同群 group_any)，不可见 sup_b (陌生机) / sup_e (同群 owner_only) / sup_f (未入白名单)
+    let peers_initial = fetch_peers(grp_id, Some(owner_a_uid)).await;
+    assert!(peers_initial.contains(&sup_c));
+    assert!(peers_initial.contains(&sup_d));
+    assert!(!peers_initial.contains(&sup_a));
+    assert!(!peers_initial.contains(&sup_b));
+    assert!(!peers_initial.contains(&sup_e));
+    assert!(!peers_initial.contains(&sup_f));
+
+    // requester_user_id = None 时回退到 created_by_user_id (owner_a)，结果与 tool_delegate 对齐
+    let peers_bg = fetch_peers(grp_id, None).await;
+    assert_eq!(peers_bg, peers_initial);
+
+    // 将 owner_a 和 dis_user 加入 sup_f 白名单后，owner_a 可见 sup_f
+    http()
+        .patch(format!("{base}/v1/supervisors/{sup_f}"))
+        .header("authorization", authz(&owner_b.access))
+        .json(&json!({ "allowed_sender_ids": [owner_a_uid, dis_uid] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let peers_allow = fetch_peers(grp_id, Some(owner_a_uid)).await;
+    assert!(peers_allow.contains(&sup_f));
+
+    // 禁用 dis_user 后，即使拥有 host_c operator 与 sup_f 白名单也只能看到 group_any 的 sup_d
+    sqlx::query("UPDATE users SET disabled_at = now() WHERE id = $1")
+        .bind(dis_uid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let peers_disabled = fetch_peers(grp_id, Some(dis_uid)).await;
+    assert_eq!(peers_disabled, vec![sup_d]);
+
+    // 3. [B-1] 混合 attempts 批次调用 retry_events 仅 ack 达到上限的事件，保留低 attempts 事件继续退避
+    let e_high = dispatcher::enqueue_event(
+        &st.pool, sup_a, dm_a, None, None, "external_event",
+        json!({ "k": "high" }), &format!("b1h:{}", Uuid::new_v4()), true,
+    ).await.unwrap().unwrap();
+    let e_low = dispatcher::enqueue_event(
+        &st.pool, sup_a, dm_a, None, None, "external_event",
+        json!({ "k": "low" }), &format!("b1l:{}", Uuid::new_v4()), true,
+    ).await.unwrap().unwrap();
+    sqlx::query(
+        "UPDATE supervisor_events
+            SET attempts = 4, lease_owner = 'srv:mix', lease_until = now() + interval '5 minutes'
+          WHERE id = $1",
+    )
+    .bind(e_high)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE supervisor_events
+            SET attempts = 0, lease_owner = 'srv:mix', lease_until = now() + interval '5 minutes'
+          WHERE id = $1",
+    )
+    .bind(e_low)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatcher::retry_events(&st.pool, &[e_high, e_low], "srv:mix", "boom").await,
+        2
+    );
+    let (h_att, h_ack, h_owner): (i32, Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
+        sqlx::query_as("SELECT attempts, acked_at, lease_owner FROM supervisor_events WHERE id = $1")
+            .bind(e_high)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(h_att, 5);
+    assert!(h_ack.is_some());
+    assert!(h_owner.is_none());
+
+    let (l_att, l_ack, l_owner, l_future): (i32, Option<chrono::DateTime<chrono::Utc>>, Option<String>, bool) =
+        sqlx::query_as(
+            "SELECT attempts, acked_at, lease_owner, next_retry_at > now()
+               FROM supervisor_events WHERE id = $1",
+        )
+        .bind(e_low)
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+    assert_eq!(l_att, 1);
+    assert!(l_ack.is_none());
+    assert!(l_owner.is_none());
+    assert!(l_future, "low-attempt event must be scheduled for backoff retry");
+    // 清理 e_low 以免干扰后续 [B-6] 调度断言
+    sqlx::query("UPDATE supervisor_events SET acked_at = now() WHERE id = $1")
+        .bind(e_low)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    // 4. [B-2] drain_followup_queue 不复活已取消任务，活跃任务可原子出队
+    let claims_a = chat_server::auth::WakeupClaims {
+        wakeup_id: Uuid::new_v4(),
+        supervisor_bot_id: sup_a,
+        host_id: host_a,
+        conversation_id: dm_a,
+        source_kind: "chat".into(),
+        root_task_id: None,
+        requester_user_id: Some(owner_a_uid),
+        brain_session_id: None,
+    };
+    let wtok_a = chat_server::auth::issue_wakeup_token(&claims_a, &st.cfg.jwt_secret).unwrap();
+    let d1: Value = http()
+        .post(format!("{base}/v1/supervisor-tools/dispatch-worker"))
+        .bearer_auth(&wtok_a)
+        .json(&json!({ "workspace_id": ws_a_id, "prompt": "step 1" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1 = Uuid::parse_str(d1["task_id"].as_str().unwrap()).unwrap();
+    let s1 = Uuid::parse_str(d1["session_id"].as_str().unwrap()).unwrap();
+    let r1 = Uuid::parse_str(d1["run_id"].as_str().unwrap()).unwrap();
+    let _ = recv_type(&mut ws_a, "prompt_start").await;
+
+    sqlx::query(
+        "UPDATE acp_sessions
+            SET running = false, run_id = NULL,
+                followup_queue = $2::jsonb
+          WHERE id = $1",
+    )
+    .bind(s1)
+    .bind(json!([{ "prompt": "queued followup" }]))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE supervisor_tasks SET state = 'cancelled' WHERE id = $1")
+        .bind(t1)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    assert!(!dispatcher::drain_followup_queue(&st, host_a, s1).await);
+    let t1_state: String =
+        sqlx::query_scalar("SELECT state FROM supervisor_tasks WHERE id = $1")
+            .bind(t1)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(t1_state, "cancelled");
+    let (s1_running, s1_q): (bool, Value) =
+        sqlx::query_as("SELECT running, followup_queue FROM acp_sessions WHERE id = $1")
+            .bind(s1)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert!(!s1_running);
+    assert_eq!(s1_q.as_array().unwrap().len(), 1);
+
+    // 恢复活跃状态后应正常原子出队并插入 from_followup_queue turn
+    sqlx::query("UPDATE supervisor_tasks SET state = 'running' WHERE id = $1")
+        .bind(t1)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    assert!(dispatcher::drain_followup_queue(&st, host_a, s1).await);
+    let _ = recv_type(&mut ws_a, "prompt_start").await;
+    let (s1_running2, s1_q2): (bool, Value) =
+        sqlx::query_as("SELECT running, followup_queue FROM acp_sessions WHERE id = $1")
+            .bind(s1)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert!(s1_running2);
+    assert!(s1_q2.as_array().unwrap().is_empty());
+    let fq_turns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM acp_turns
+          WHERE acp_session_id = $1 AND (payload->>'from_followup_queue')::boolean = true",
+    )
+    .bind(s1)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(fq_turns, 1);
+
+    // 5. [B-5] host_seq_hwm 在 5 条异常/终态路径均被清理
+    // 5a) cancel_task_cascade
+    st.host_seq_hwm.insert((s1, r1), 11);
+    chat_server::supervisor::cancel_task_cascade(&st, t1, "stop")
+        .await
+        .unwrap();
+    assert!(!st.host_seq_hwm.contains_key(&(s1, r1)));
+
+    // 5b) cancel_prompt HTTP 端点
+    let r_cancel = Uuid::new_v4();
+    sqlx::query("UPDATE acp_sessions SET running = true, run_id = $2 WHERE id = $1")
+        .bind(s1)
+        .bind(r_cancel)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    st.host_seq_hwm.insert((s1, r_cancel), 22);
+    http()
+        .post(format!("{base}/v1/acp/sessions/{s1}/cancel"))
+        .header("authorization", authz(&owner_a.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!st.host_seq_hwm.contains_key(&(s1, r_cancel)));
+
+    // 5c) sweep_timeouts_once (finalize_timed_out_task)
+    let r_to = Uuid::new_v4();
+    sqlx::query("UPDATE acp_sessions SET running = true, run_id = $2 WHERE id = $1")
+        .bind(s1)
+        .bind(r_to)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE supervisor_tasks
+            SET state = 'running', run_id = $2, idle_timeout_secs = 10,
+                last_activity_at = now() - interval '60 seconds'
+          WHERE id = $1",
+    )
+    .bind(t1)
+    .bind(r_to)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    st.host_seq_hwm.insert((s1, r_to), 33);
+    assert!(dispatcher::sweep_timeouts_once(&st).await >= 1);
+    assert!(!st.host_seq_hwm.contains_key(&(s1, r_to)));
+
+    // 5d) settle_specific_sessions（通过 disconnect_grace_until 到期清扫）
+    let r_grace = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE acp_sessions
+            SET running = true, run_id = $2,
+                disconnect_grace_until = now() - interval '10 seconds'
+          WHERE id = $1",
+    )
+    .bind(s1)
+    .bind(r_grace)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    st.host_seq_hwm.insert((s1, r_grace), 44);
+    assert!(dispatcher::sweep_timeouts_once(&st).await >= 1);
+    assert!(!st.host_seq_hwm.contains_key(&(s1, r_grace)));
+
+    // 5e) settle_host_running_sessions（宿主 WS 断开）
+    let r_disc = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE acp_sessions
+            SET running = true, run_id = $2, disconnect_grace_until = NULL
+          WHERE id = $1",
+    )
+    .bind(s1)
+    .bind(r_disc)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    st.host_seq_hwm.insert((s1, r_disc), 55);
+    drop(ws_a);
+    let deadline = tokio::time::Instant::now() + Dur::from_secs(5);
+    while st.host_seq_hwm.contains_key(&(s1, r_disc)) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Dur::from_millis(25)).await;
+    }
+    assert!(
+        !st.host_seq_hwm.contains_key(&(s1, r_disc)),
+        "host disconnect must clear host_seq_hwm"
+    );
+    let _ws_a2 = reconnect_host(&base, inst_a, &tok_a, "box-a", &[]).await;
+
+    // 清理超时产生的事件以免干扰 [B-6]
+    sqlx::query("UPDATE supervisor_events SET acked_at = now() WHERE supervisor_bot_id = $1 AND acked_at IS NULL")
+        .bind(sup_a)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    // 6. [B-6] 同会话不同 root_task_id 分批 lease，各自独立扣减 max_wakeups 且互不误 ack
+    let insert_root = |used: i32, max_w: i32| {
+        let pool = st.pool.clone();
+        async move {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO supervisor_tasks
+                    (id, root_task_id, hop_depth, supervisor_bot_id, host_id,
+                     conversation_id, requester_user_id, title, origin_prompt, state,
+                     correlation_id, budget_json)
+                 VALUES ($1, $1, 0, $2, $3, $4, $5, 'root', 'p', 'planning', $6, $7)",
+            )
+            .bind(id)
+            .bind(sup_a)
+            .bind(host_a)
+            .bind(dm_a)
+            .bind(owner_a_uid)
+            .bind(Uuid::new_v4())
+            .bind(json!({
+                "max_wakeups": max_w,
+                "used_wakeups": used,
+                "max_workers": 4,
+                "used_workers": 0
+            }))
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let root_a = insert_root(1, 1).await; // 已耗尽
+    let root_b = insert_root(0, 2).await;
+    let root_c = insert_root(0, 2).await;
+
+    let ea = dispatcher::enqueue_event(
+        &st.pool, sup_a, dm_a, Some(root_a), Some(root_a), "worker_done",
+        json!({ "r": "a" }), &format!("b6a:{}", Uuid::new_v4()), true,
+    ).await.unwrap().unwrap();
+    let eb1 = dispatcher::enqueue_event(
+        &st.pool, sup_a, dm_a, Some(root_b), Some(root_b), "worker_done",
+        json!({ "r": "b1" }), &format!("b6b1:{}", Uuid::new_v4()), true,
+    ).await.unwrap().unwrap();
+    let eb2 = dispatcher::enqueue_event(
+        &st.pool, sup_a, dm_a, Some(root_b), Some(root_b), "worker_done",
+        json!({ "r": "b2" }), &format!("b6b2:{}", Uuid::new_v4()), true,
+    ).await.unwrap().unwrap();
+    let ec = dispatcher::enqueue_event(
+        &st.pool, sup_a, dm_a, Some(root_c), Some(root_c), "worker_done",
+        json!({ "r": "c" }), &format!("b6c:{}", Uuid::new_v4()), true,
+    ).await.unwrap().unwrap();
+
+    // 第 1 轮：仅 ack 耗尽的 root_a，不误伤 root_b / root_c
+    assert_eq!(dispatcher::run_dispatcher_once(&st).await, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let ea_err: Option<String> =
+        sqlx::query_scalar("SELECT last_error FROM supervisor_events WHERE id = $1 AND acked_at IS NOT NULL")
+            .bind(ea)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(ea_err.as_deref(), Some("wakeup_budget_exhausted"));
+    let unacked_bc: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM supervisor_events WHERE id = ANY($1) AND acked_at IS NULL",
+    )
+    .bind(&[eb1, eb2, ec][..])
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(unacked_bc, 3);
+
+    // 第 2 轮：仅合并派发 root_b 的 eb1+eb2，root_b.used_wakeups = 1，root_c 仍未派发
+    assert_eq!(dispatcher::run_dispatcher_once(&st).await, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let used_b: i32 = sqlx::query_scalar(
+        "SELECT (budget_json->>'used_wakeups')::int FROM supervisor_tasks WHERE id = $1",
+    )
+    .bind(root_b)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    let used_c_mid: i32 = sqlx::query_scalar(
+        "SELECT (budget_json->>'used_wakeups')::int FROM supervisor_tasks WHERE id = $1",
+    )
+    .bind(root_c)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(used_b, 1);
+    assert_eq!(used_c_mid, 0);
+
+    // 第 3 轮：独立派发 root_c，root_c.used_wakeups = 1
+    assert_eq!(dispatcher::run_dispatcher_once(&st).await, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let used_c: i32 = sqlx::query_scalar(
+        "SELECT (budget_json->>'used_wakeups')::int FROM supervisor_tasks WHERE id = $1",
+    )
+    .bind(root_c)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(used_c, 1);
+    let still_open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM supervisor_events WHERE id = ANY($1) AND acked_at IS NULL",
+    )
+    .bind(&[ea, eb1, eb2, ec][..])
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(still_open, 0);
 }

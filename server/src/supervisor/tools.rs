@@ -276,7 +276,7 @@ pub async fn execute_tool_call(
     }
 
     match name {
-        "list_capabilities" | "get_capabilities" => tool_capabilities(st, &sup).await,
+        "list_capabilities" | "get_capabilities" => tool_capabilities(st, claims, &sup).await,
         "dispatch_worker" => tool_dispatch_worker(st, claims, &sup, args).await,
         "followup_worker" => tool_followup_worker(st, claims, &sup, args).await,
         "get_task" => tool_get_task(st, &sup, args).await,
@@ -295,7 +295,11 @@ pub async fn execute_tool_call(
     }
 }
 
-async fn tool_capabilities(st: &SharedState, sup: &SupervisorRow) -> AppResult<Value> {
+async fn tool_capabilities(
+    st: &SharedState,
+    claims: &WakeupClaims,
+    sup: &SupervisorRow,
+) -> AppResult<Value> {
     let agents = sqlx::query(
         "SELECT id, preset, name, default_model, model_options, status, capabilities
            FROM acp_agents WHERE acp_host_id = $1 ORDER BY created_at ASC",
@@ -312,17 +316,55 @@ async fn tool_capabilities(st: &SharedState, sup: &SupervisorRow) -> AppResult<V
     .bind(sup.host_id)
     .fetch_all(&st.pool)
     .await?;
+    let actor_uid = claims.requester_user_id.or(sup.created_by_user_id);
     let peers = sqlx::query(
         "SELECT s.bot_user_id, u.username::text AS username, u.display_name,
                 h.id AS host_id, h.name AS host_name, h.online
            FROM supervisors s
            JOIN users u ON u.id = s.bot_user_id
            JOIN acp_hosts h ON h.id = s.host_id
-          WHERE s.bot_user_id <> $1 AND s.disabled_at IS NULL AND u.disabled_at IS NULL
+          WHERE s.host_id <> $1
+            AND s.bot_user_id <> $2
+            AND s.disabled_at IS NULL
+            AND u.disabled_at IS NULL
+            AND (
+                (
+                    $4::uuid IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                          FROM acp_host_grants g
+                          JOIN users actor ON actor.id = g.user_id
+                         WHERE g.host_id = s.host_id
+                           AND g.user_id = $4
+                           AND g.role IN ('operator', 'owner')
+                           AND actor.disabled_at IS NULL
+                    )
+                )
+                OR (
+                    EXISTS (
+                        SELECT 1
+                          FROM memberships m
+                         WHERE m.conversation_id = $3
+                           AND m.user_id = s.bot_user_id
+                    )
+                    AND (
+                        s.trigger_policy = 'group_any'
+                        OR (
+                            s.trigger_policy = 'allowlist'
+                            AND $4::uuid IS NOT NULL
+                            AND EXISTS (SELECT 1 FROM users actor WHERE actor.id = $4 AND actor.disabled_at IS NULL)
+                            AND s.allowed_sender_ids ? ($4::uuid::text)
+                        )
+                    )
+                )
+            )
           ORDER BY u.username ASC
           LIMIT 50",
     )
+    .bind(sup.host_id)
     .bind(sup.bot_user_id)
+    .bind(claims.conversation_id)
+    .bind(actor_uid)
     .fetch_all(&st.pool)
     .await?;
 

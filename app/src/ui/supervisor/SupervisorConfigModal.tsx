@@ -874,7 +874,9 @@ export default function SupervisorConfigModal({
 
                   {triggerPolicy === "allowlist" && (
                     <div className="sup-field">
-                      <span>允许触发的成员白名单 ({allowedIds.length})</span>
+                      <span>
+                        允许触发的成员白名单{isOwner ? ` (${allowedIds.length})` : ""}
+                      </span>
                       {isOwner && (
                         <div className="row" style={{ gap: 8 }}>
                           <div className="conv-search-bar" style={{ flex: 1 }}>
@@ -923,7 +925,11 @@ export default function SupervisorConfigModal({
                         </div>
                       )}
                       <div className="acp-composer-pills">
-                        {allowedIds.length === 0 ? (
+                        {!isOwner ? (
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            仅 Owner 可查看白名单成员
+                          </span>
+                        ) : allowedIds.length === 0 ? (
                           <span className="muted" style={{ fontSize: 12 }}>
                             尚未添加白名单成员（Owner 始终可触发）
                           </span>
@@ -962,7 +968,11 @@ export default function SupervisorConfigModal({
                       <code>post_message</code>。
                     </small>
                     <div className="sup-conv-check-list">
-                      {notifiableConvs.length === 0 ? (
+                      {!isOwner ? (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          仅 Owner 可查看主动通知会话配置
+                        </div>
+                      ) : notifiableConvs.length === 0 ? (
                         <div className="muted" style={{ fontSize: 12 }}>
                           暂无可用会话
                         </div>
@@ -1027,14 +1037,19 @@ export default function SupervisorConfigModal({
                       <RefreshIcon size={12} /> 刷新
                     </button>
                   </div>
-                  <textarea
-                    rows={10}
-                    className="mono-code sup-profile-editor"
-                    value={profileMd}
-                    disabled={!isOwner}
-                    onChange={(e) => setProfileMd(e.target.value)}
-                    placeholder="# 机器说明&#10;- 用途、常用仓库路径、禁止触碰的环境说明…"
-                  />
+                  {!isOwner ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      仅 Owner 可查看与编辑 HOST.md
+                    </div>
+                  ) : (
+                    <textarea
+                      rows={10}
+                      className="mono-code sup-profile-editor"
+                      value={profileMd}
+                      onChange={(e) => setProfileMd(e.target.value)}
+                      placeholder="# 机器说明&#10;- 用途、常用仓库路径、禁止触碰的环境说明…"
+                    />
+                  )}
                   {isOwner && (
                     <div className="row" style={{ justifyContent: "flex-end" }}>
                       <button

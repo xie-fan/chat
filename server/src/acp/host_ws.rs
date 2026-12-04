@@ -340,6 +340,7 @@ async fn settle_host_running_sessions(st: &SharedState, uid: Uuid, host_id: Uuid
     .fetch_all(&st.pool)
     .await
     .unwrap_or_default();
+    st.clear_host_seq_for_sessions(&paused_sessions);
 
     for sess_id in &paused_sessions {
         if let Ok(s) = load_session_meta(&st.pool, uid, *sess_id).await {
@@ -458,6 +459,7 @@ pub(crate) async fn settle_specific_sessions(
         return 0;
     }
     let ids: Vec<Uuid> = settled.iter().map(|(id, _)| *id).collect();
+    st.clear_host_seq_for_sessions(&ids);
     let _ = sqlx::query(
         "UPDATE acp_turns
             SET status = 'rejected',

@@ -458,9 +458,9 @@ pub fn supervisor_view_for(
         driver_agent_id: row.driver_agent_id,
         driver_config: mask_driver_config(&row.driver_config, is_owner),
         trigger_policy: row.trigger_policy.clone(),
-        allowed_sender_ids: row.allowed_sender_ids.clone(),
-        notify_conv_ids: row.notify_conv_ids.clone(),
-        profile_md: row.profile_md.clone(),
+        allowed_sender_ids: if is_owner { row.allowed_sender_ids.clone() } else { Vec::new() },
+        notify_conv_ids: if is_owner { row.notify_conv_ids.clone() } else { Vec::new() },
+        profile_md: if is_owner { row.profile_md.clone() } else { String::new() },
         profile_version: row.profile_version,
         max_parallel_workers: row.max_parallel_workers,
         max_hop_depth: row.max_hop_depth,
@@ -967,6 +967,7 @@ pub async fn cancel_task_cascade(
     for (tid, hid, sess_opt, run_opt, _parent_opt) in &rows {
         release_workspace_lease(&st.pool, *tid).await;
         if let Some(sid) = sess_opt {
+            st.clear_host_seq_for_session(*sid);
             let _ = sqlx::query(
                 "UPDATE acp_sessions
                     SET running = false, run_id = NULL, followup_queue = '[]'::jsonb,
