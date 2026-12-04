@@ -15,7 +15,8 @@ import { openConversation } from "../../ws";
 import Avatar from "../Avatar";
 import EmptyState from "../EmptyState";
 import Skeleton from "../Skeleton";
-import { BotIcon, FolderSyncIcon, PlusIcon, SearchIcon } from "../icons";
+import { BotIcon, CpuIcon, FolderSyncIcon, PlusIcon, SearchIcon } from "../icons";
+import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import CtxMenu from "./CtxMenu";
 import { convPreview } from "./convPreview";
 import { fmtTime } from "./fmtTime";
@@ -166,6 +167,11 @@ export default function ConvList() {
                   <div className="avatar self-avatar">
                     <FolderSyncIcon size={20} />
                   </div>
+                ) : c.kind === "dm" && isSupervisorUser(c.peer) ? (
+                  <div className="avatar sup-avatar">
+                    <CpuIcon size={18} />
+                    {peerOnline && <i className="online-dot" />}
+                  </div>
                 ) : c.kind === "dm" && c.peer?.is_bot ? (
                   <div className="avatar bot-avatar">
                     <BotIcon />
@@ -182,6 +188,9 @@ export default function ConvList() {
                       </span>
                     )}
                     <span className="conv-title">{title}</span>
+                    {c.kind === "dm" && isSupervisorUser(c.peer) && (
+                      <span className="sup-inline-badge">主管</span>
+                    )}
                     {muted && (
                       <span className="conv-flag" title={muteLabel(c)}>
                         🔕

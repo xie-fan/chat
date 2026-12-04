@@ -112,6 +112,10 @@ function state(patch: Partial<AppState> = {}): AppState {
     activeAcpHostId: null,
     activeAcpWorkspaceId: null,
     activeAcpSessionId: null,
+    supervisors: [],
+    supervisorTasks: [],
+    hostGrants: {},
+    acpTurnsLoaded: {},
     ...patch,
   };
 }

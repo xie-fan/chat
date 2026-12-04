@@ -180,6 +180,35 @@ pub(super) async fn admin_disable(
     if let Some(epoch) = st.kick_user(target, "disabled") {
         ws::publish_offline(&st, target, epoch).await;
     }
+
+    let host_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT g.host_id
+           FROM acp_host_grants g
+          WHERE g.user_id = $1
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM acp_host_grants active_g
+                  JOIN users active_u ON active_u.id = active_g.user_id
+                 WHERE active_g.host_id = g.host_id
+                   AND active_g.role = 'owner'
+                   AND active_u.disabled_at IS NULL
+            )",
+    )
+    .bind(target)
+    .fetch_all(&st.pool)
+    .await?;
+    for host_id in host_ids {
+        if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
+            let _ = conn.tx.try_send(crate::state::ConnMsg::Shutdown(
+                serde_json::json!({ "type": "force_logout", "reason": "owner_disabled" }).to_string(),
+            ));
+        }
+        st.fail_acp_host_rpcs(host_id);
+        let _ = sqlx::query("UPDATE acp_hosts SET online = false, last_seen = now() WHERE id = $1")
+            .bind(host_id)
+            .execute(&st.pool)
+            .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

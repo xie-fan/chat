@@ -116,7 +116,26 @@ enum ExecGate {
     },
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PairStatusView {
+    pub paired: bool,
+    pub host_id: Option<String>,
+    pub server_url: Option<String>,
+    pub host_name: String,
+    pub online: bool,
+}
+
+fn to_pair_view(s: host_runtime::PairStatus) -> PairStatusView {
+    PairStatusView {
+        paired: s.paired,
+        host_id: s.host_id,
+        server_url: s.server_url,
+        host_name: s.host_name.unwrap_or_else(default_host_name),
+        online: s.online,
+    }
+}
 pub struct AcpHostState {
+    embedded: host_runtime::HostRuntime,
     stop_tx: Mutex<Option<watch::Sender<bool>>>,
     current_host_id: Arc<Mutex<Option<String>>>,
     probing_cmds: Arc<Mutex<HashSet<String>>>,
@@ -131,6 +150,7 @@ pub struct AcpHostState {
 impl AcpHostState {
     pub fn new() -> Self {
         Self {
+            embedded: host_runtime::HostRuntime::new(),
             stop_tx: Mutex::new(None),
             current_host_id: Arc::new(Mutex::new(None)),
             probing_cmds: Arc::new(Mutex::new(HashSet::new())),
@@ -623,13 +643,16 @@ pub async fn acp_host_local_permission_reply(
 }
 
 #[tauri::command]
-pub async fn acp_host_stop(state: State<'_, AcpHostState>) -> Result<(), String> {
+pub async fn acp_host_stop(state: State<'_, AcpHostState>, keep_paired: Option<bool>) -> Result<(), String> {
     if let Some(prev) = state.stop_tx.lock().unwrap().take() {
         let _ = prev.send(true);
     }
     *state.current_host_id.lock().unwrap() = None;
     state.ticket_wait.lock().unwrap().clear();
     state.exec_confirm_wait.lock().unwrap().clear();
+    if keep_paired != Some(true) {
+        state.embedded.stop(false);
+    }
     Ok(())
 }
 
@@ -1388,7 +1411,36 @@ async fn authorize_prompt_exec(
 }
 
 /// 供远端无头服务器（如 Ubuntu / GPU 节点）以 `chat-app --acp-host --server <URL> --pair <CODE>` 运行。
+#[tauri::command]
+pub async fn acp_host_pair_status(state: State<'_, AcpHostState>) -> Result<PairStatusView, String> {
+    Ok(to_pair_view(state.embedded.pair_status()))
+}
+
+#[tauri::command]
+pub async fn acp_host_pair_local(
+    state: State<'_, AcpHostState>,
+    server_url: String,
+    host_id: String,
+    host_token: String,
+    access_token: String,
+    host_name: String,
+) -> Result<PairStatusView, String> {
+    state.embedded.pair_local(&server_url, &host_id, &host_token, &access_token, &host_name).map(to_pair_view)
+}
+
+#[tauri::command]
+pub async fn acp_host_unpair_local(state: State<'_, AcpHostState>) -> Result<PairStatusView, String> {
+    state.embedded.unpair().map(|()| to_pair_view(state.embedded.pair_status())).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn acp_host_start_embedded(state: State<'_, AcpHostState>) -> Result<PairStatusView, String> {
+    state.embedded.start_embedded().map(|()| to_pair_view(state.embedded.pair_status())).map_err(|error| error.to_string())
+}
 pub fn maybe_run_cli() -> bool {
+    if host_runtime::maybe_run_mcp_bridge() {
+        return true;
+    }
     let args: Vec<String> = std::env::args().collect();
     if !args.iter().any(|a| a == "--acp-host") {
         return false;

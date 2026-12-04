@@ -18,6 +18,12 @@ async fn snapshot_transfer_preserves_history_and_file_and_retries_atomically() {
     .fetch_one(&st.pool)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO acp_host_grants (host_id, user_id, role) VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING")
+        .bind(host_id)
+        .bind(uid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
 
     let url = format!("{base}/v1/acp/local-hosts/{install_id}/snapshot");
     let client = http();

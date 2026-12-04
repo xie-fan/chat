@@ -48,6 +48,10 @@ function baseState(): AppState {
     activeAcpHostId: null,
     activeAcpWorkspaceId: null,
     activeAcpSessionId: null,
+    supervisors: [],
+    supervisorTasks: [],
+    hostGrants: {},
+    acpTurnsLoaded: {},
   };
 }
 

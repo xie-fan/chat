@@ -1,0 +1,11 @@
+[package]
+name = "chat-host"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "chat-host"
+path = "src/main.rs"
+
+[dependencies]
+host-runtime = { path = "../host-runtime" }

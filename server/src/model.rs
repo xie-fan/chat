@@ -377,6 +377,8 @@ pub struct WsTicketQuery {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsIn {
     Ping,
+    AcpSubscribe { session_id: Uuid },
+    AcpUnsubscribe { session_id: Uuid },
     SendMessage {
         conversation_id: Uuid,
         client_msg_id: Option<String>,

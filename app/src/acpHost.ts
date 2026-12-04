@@ -58,6 +58,7 @@ import type {
   AcpThinkingLevel,
   AcpTurn,
   AcpWorkspace,
+  HostPairStatus,
 } from "./types";
 import { confirmDialog } from "./ui/Modal";
 
@@ -132,6 +133,51 @@ export interface LocalPolicyView {
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
+}
+
+export async function getHostPairStatus(): Promise<HostPairStatus> {
+  if (!isDesktopShell()) {
+    return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
+  }
+  try {
+    return await tauriInvoke<HostPairStatus>("acp_host_pair_status");
+  } catch {
+    return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
+  }
+}
+
+export async function pairLocalHost(hostName?: string): Promise<HostPairStatus> {
+  if (!isDesktopShell()) {
+    throw new Error("仅桌面客户端支持本机宿主配对");
+  }
+  const serverUrl = getServer();
+  const meta = await fetchLocalHostMeta();
+  const name = hostName?.trim() || meta.name;
+  const bundle = await acp.pairLocal({
+    install_id: meta.install_id,
+    host_name: name,
+    os: meta.os,
+    roots: meta.roots,
+  });
+  const status = await tauriInvoke<HostPairStatus>("acp_host_pair_local", {
+    serverUrl,
+    hostId: bundle.host_id,
+    hostToken: bundle.host_token,
+    accessToken: bundle.access_token,
+    hostName: name,
+  });
+  setLocalAcpHostId(bundle.host_id);
+  startedServer = serverUrl;
+  return status;
+}
+
+export async function unpairLocalHost(): Promise<HostPairStatus> {
+  if (!isDesktopShell()) {
+    return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
+  }
+  startedServer = null;
+  setLocalAcpHostId(null);
+  return tauriInvoke<HostPairStatus>("acp_host_unpair_local");
 }
 
 export async function getLocalPolicy(): Promise<LocalPolicyView> {
@@ -1424,25 +1470,59 @@ export async function startAcpHost(serverUrl: string): Promise<void> {
     });
 
     startedServer = serverUrl;
-    await invoke("acp_host_start", { serverUrl, hostName: null });
-    if (meta.host_id) setLocalAcpHostId(meta.host_id);
+    // 优先使用独立落盘的宿主 scoped 凭据（与 UI 多账号切换彻底解耦）；未配对时自动配对一次，旧服务端回落 legacy
+    let startedEmbedded = false;
+    try {
+      const pairStatus = await tauriInvoke<HostPairStatus>("acp_host_pair_status");
+      const norm = (u?: string | null) => (u ?? "").trim().replace(/\/+$/, "").toLowerCase();
+      if (pairStatus.paired && (!pairStatus.server_url || norm(pairStatus.server_url) === norm(serverUrl))) {
+        const res = await tauriInvoke<HostPairStatus>("acp_host_start_embedded");
+        if (res.host_id) setLocalAcpHostId(res.host_id);
+        startedEmbedded = true;
+      } else if (!pairStatus.paired && meta.install_id !== "local-host") {
+        const bundle = await acp.pairLocal({
+          install_id: meta.install_id,
+          host_name: meta.name,
+          os: meta.os,
+          roots: meta.roots,
+        });
+        await tauriInvoke<HostPairStatus>("acp_host_pair_local", {
+          serverUrl,
+          hostId: bundle.host_id,
+          hostToken: bundle.host_token,
+          accessToken: bundle.access_token,
+          hostName: meta.name,
+        });
+        setLocalAcpHostId(bundle.host_id);
+        startedEmbedded = true;
+      }
+    } catch {
+      startedEmbedded = false;
+    }
+    if (!startedEmbedded) {
+      await invoke("acp_host_start", { serverUrl, hostName: null });
+      if (meta.host_id) setLocalAcpHostId(meta.host_id);
+    }
   } catch (e) {
     console.warn("acp host start skipped", e);
   }
 }
 
-export async function stopAcpHost(): Promise<void> {
-  startedServer = null;
-  memLocalHostId = null;
-  if (unlistenTicket) {
+export async function stopAcpHost(opts?: { keepPaired?: boolean }): Promise<void> {
+  const keepPaired = Boolean(opts?.keepPaired);
+  if (!keepPaired) {
+    startedServer = null;
+    memLocalHostId = null;
+  }
+  if (!keepPaired && unlistenTicket) {
     unlistenTicket();
     unlistenTicket = null;
   }
-  if (unlistenConfirm) {
+  if (!keepPaired && unlistenConfirm) {
     unlistenConfirm();
     unlistenConfirm = null;
   }
-  if (unlistenStatus) {
+  if (!keepPaired && unlistenStatus) {
     unlistenStatus();
     unlistenStatus = null;
   }
@@ -1453,6 +1533,6 @@ export async function stopAcpHost(): Promise<void> {
   if (!isDesktopShell()) return;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("acp_host_stop");
+    await invoke("acp_host_stop", keepPaired ? { keepPaired: true } : {});
   } catch {}
 }

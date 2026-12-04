@@ -1,6 +1,6 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session } from "../../api";
+import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
   applyLiveMessage,
   applyUpdatedMessage,
@@ -142,11 +142,15 @@ import {
   StarIcon,
   BotIcon,
   CodeIcon,
+  CpuIcon,
   FolderSyncIcon,
   ImageIcon,
   SearchIcon,
   SmileIcon,
 } from "../icons";
+import SupervisorTaskCard from "../supervisor/SupervisorTaskCard";
+import SupervisorTaskDrawer from "../supervisor/SupervisorTaskDrawer";
+import { isSupervisorUser, isTaskActive } from "../supervisor/supervisorMeta";
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -157,6 +161,7 @@ function fmtSize(n: number): string {
 /** 附件消息的 content 是服务端占位文本时不再重复渲染 */
 function showText(m: MessageView): boolean {
   if (m.kind === "meeting" || m.kind === "system") return false;
+  if (m.kind === "supervisor_card" && m.supervisor_card) return false;
   if (!m.attachment) return true;
   return (
     m.content !== "[图片]" &&
@@ -206,6 +211,7 @@ function kindLabel(kind: string): string {
   if (kind === "audio") return "[语音]";
   if (kind === "poll") return "[投票]";
   if (kind === "chat_record") return "[聊天记录]";
+  if (kind === "supervisor_card") return "[主管任务]";
   return "";
 }
 
@@ -258,6 +264,10 @@ export default function ChatView() {
     return st.activeConv ? (st.drafts[st.activeConv]?.text ?? "") : "";
   });
   const [showInfo, setShowInfo] = useState(false);
+  const [supDrawer, setSupDrawer] = useState<{ open: boolean; taskId: string | null }>({
+    open: false,
+    taskId: null,
+  });
   const [loadingMore, setLoadingMore] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
@@ -308,6 +318,41 @@ export default function ChatView() {
   // 轻量操作反馈（已复制/撤回提示等），自动消失
   const [hint, setHint] = useState<string | null>(null);
   const hintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setSupDrawer({ open: false, taskId: null });
+  }, [s.activeConv]);
+
+  const activeConvObj = s.conversations.find((c) => c.id === s.activeConv) ?? null;
+  const activeConvHasSupervisor = Boolean(
+    activeConvObj &&
+      ((activeConvObj.kind === "dm" && isSupervisorUser(activeConvObj.peer)) ||
+        members.some((m) => isSupervisorUser(m.user)) ||
+        (s.messages[activeConvObj.id] ?? []).some((m) => m.kind === "supervisor_card")),
+  );
+
+  useEffect(() => {
+    if (!activeConvObj || !activeConvHasSupervisor) return;
+    let alive = true;
+    void supervisors
+      .listAllTasks({ conversationId: activeConvObj.id, limit: 30 })
+      .then((rows) => {
+        if (!alive || rows.length === 0) return;
+        setState((cur) => {
+          const byId = new Map(cur.supervisorTasks.map((t) => [t.id, t]));
+          for (const t of rows) byId.set(t.id, t);
+          return {
+            supervisorTasks: Array.from(byId.values()).sort(
+              (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
+            ),
+          };
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeConvObj?.id, activeConvHasSupervisor]);
   // 点按/右键手势追踪（触屏 tap → 动作面板；contextmenu 只对鼠标/笔放行）
   const tapStart = useRef<{ x: number; y: number; t: number; type: string } | null>(null);
   // pointerup 记下的完整手势，交给随后的 click 判定（开面板挪到 click 阶段——幽灵点击修复）
@@ -1729,6 +1774,11 @@ export default function ChatView() {
           <div className="avatar sm self-avatar">
             <FolderSyncIcon size={16} />
           </div>
+        ) : conv.kind === "dm" && isSupervisorUser(conv.peer) ? (
+          <div className="avatar sm sup-avatar">
+            <CpuIcon size={16} />
+            {peerOnline && <i className="online-dot" />}
+          </div>
         ) : conv.kind === "dm" && conv.peer?.is_bot ? (
           <div className="avatar sm bot-avatar">
             <BotIcon />
@@ -1737,21 +1787,50 @@ export default function ChatView() {
           <div className="avatar sm">{convAvatarText(conv)}</div>
         )}
         <div className="chat-head-main">
-          <div className="chat-title">{title}</div>
+          <div className="chat-title">
+            {title}
+            {conv.kind === "dm" && isSupervisorUser(conv.peer) && (
+              <span className="sup-inline-badge" style={{ marginLeft: 6 }}>
+                主管
+              </span>
+            )}
+          </div>
           <div className="chat-status">
             {conv.kind === "self"
               ? "在你的设备间同步消息与文件"
               : conv.kind === "dm"
-                ? conv.peer?.is_bot
-                  ? "机器人"
-                  : peerOnline
-                    ? "在线"
-                    : conv.peer?.last_seen_at
-                      ? `最后在线 ${new Date(conv.peer.last_seen_at).toLocaleString()}`
-                      : "离线"
+                ? isSupervisorUser(conv.peer)
+                  ? peerOnline
+                    ? "机器主管 · 在线"
+                    : "机器主管 · 离线"
+                  : conv.peer?.is_bot
+                    ? "机器人"
+                    : peerOnline
+                      ? "在线"
+                      : conv.peer?.last_seen_at
+                        ? `最后在线 ${new Date(conv.peer.last_seen_at).toLocaleString()}`
+                        : "离线"
                 : `${conv.member_count} 名成员`}
           </div>
         </div>
+        {(() => {
+          const convTasks = s.supervisorTasks.filter((t) => t.conversation_id === conv.id);
+          const activeCnt = convTasks.filter((t) => isTaskActive(t.state)).length;
+          if (!activeConvHasSupervisor && convTasks.length === 0) return null;
+          return (
+            <button
+              type="button"
+              className="icon-btn chat-head-btn sup-head-btn"
+              title="查看主管任务"
+              data-testid="chat-supervisor-tasks-btn"
+              onClick={() => setSupDrawer({ open: true, taskId: null })}
+            >
+              <CpuIcon size={15} />
+              <span>主管任务</span>
+              {activeCnt > 0 && <span className="sup-head-badge">{activeCnt}</span>}
+            </button>
+          );
+        })()}
         {meetingBase && conv.kind !== "self" && !readonly && (
           <button className="icon-btn chat-head-btn" title="发起会议" onClick={startMeeting}>
             📹 发起会议
@@ -2145,6 +2224,11 @@ export default function ChatView() {
                               </button>
                             </div>
                           </div>
+                        ) : m.kind === "supervisor_card" && m.supervisor_card ? (
+                          <SupervisorTaskCard
+                            card={m.supervisor_card}
+                            onOpenTask={(taskId) => setSupDrawer({ open: true, taskId })}
+                          />
                         ) : m.kind === "poll" && m.poll ? (
                           <PollCard
                             m={m}
@@ -2313,9 +2397,13 @@ export default function ChatView() {
                     ? msgDeletedText(s.replyingTo)
                     : s.replyingTo.kind === "chat_record"
                       ? recordLabel(s.replyingTo)
-                      : s.replyingTo.attachment
-                        ? kindLabel(s.replyingTo.kind)
-                        : s.replyingTo.content.slice(0, 60)}
+                      : s.replyingTo.kind === "supervisor_card"
+                        ? s.replyingTo.supervisor_card
+                          ? `[主管任务] ${s.replyingTo.supervisor_card.title}`
+                          : "[主管任务]"
+                        : s.replyingTo.attachment
+                          ? kindLabel(s.replyingTo.kind)
+                          : s.replyingTo.content.slice(0, 60)}
                 </span>
                 <button
                   className="icon-btn"
@@ -2764,6 +2852,14 @@ export default function ChatView() {
             </button>
           </div>
         </div>
+      )}
+
+      {supDrawer.open && (
+        <SupervisorTaskDrawer
+          conversationId={conv.id}
+          initialTaskId={supDrawer.taskId}
+          onClose={() => setSupDrawer({ open: false, taskId: null })}
+        />
       )}
 
       {/* 轻量操作反馈 */}

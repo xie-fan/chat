@@ -21,6 +21,7 @@ import type {
   AcpBootstrap,
   AcpHost,
   AcpSession,
+  AcpSessionTurnsPage,
   AcpSettings,
   AcpTurn,
   AcpUsageStats,
@@ -28,8 +29,11 @@ import type {
   ConversationPref,
   ConversationView,
   FriendView,
+  HostGrantView,
   MessageView,
   RequestsView,
+  SupervisorTaskView,
+  SupervisorView,
   UserPublic,
 } from "./types";
 
@@ -89,6 +93,12 @@ export interface AppState {
   activeAcpHostId: string | null;
   activeAcpWorkspaceId: string | null;
   activeAcpSessionId: string | null;
+  /** Machine Supervisor Agent (ADR-002) */
+  supervisors: SupervisorView[];
+  supervisorTasks: SupervisorTaskView[];
+  hostGrants: Record<string, HostGrantView[]>;
+  /** 懒加载过的 ACP 会话 id（避免重复拉全量 turns） */
+  acpTurnsLoaded: Record<string, boolean>;
 }
 
 /** 头像缓存条目：版本较大的那组才有效。 */
@@ -128,6 +138,10 @@ const emptySessionData = () => ({
   activeAcpHostId: null as string | null,
   activeAcpWorkspaceId: null as string | null,
   activeAcpSessionId: null as string | null,
+  supervisors: [] as SupervisorView[],
+  supervisorTasks: [] as SupervisorTaskView[],
+  hostGrants: {} as Record<string, HostGrantView[]>,
+  acpTurnsLoaded: {} as Record<string, boolean>,
 });
 
 export function resetSessionState(): Partial<AppState> {
@@ -834,6 +848,33 @@ function upsertById<T extends { id: string }>(list: T[], item: T, append = true)
   return append ? [...list, item] : [item, ...list];
 }
 
+export function mergeSessionTurns(
+  s: AppState,
+  page: AcpSessionTurnsPage,
+): Partial<AppState> {
+  const incoming = page.session;
+  const prev = s.acpSessions.find((x) => x.id === incoming.id);
+  const byId = new Map<string, AcpTurn>();
+  for (const t of prev?.turns ?? []) byId.set(t.id, t);
+  for (const t of page.turns) byId.set(t.id, t);
+  const turns = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+  const merged: AcpSession = applySessionOverlay({ ...prev, ...incoming, turns });
+  return {
+    acpSessions: upsertById(s.acpSessions, merged, false),
+    acpTurnsLoaded: { ...s.acpTurnsLoaded, [incoming.id]: true },
+  };
+}
+
+function upsertSupervisor(list: SupervisorView[], item: SupervisorView): SupervisorView[] {
+  const idx = list.findIndex((x) => x.bot_user_id === item.bot_user_id);
+  if (idx >= 0) {
+    const next = [...list];
+    next[idx] = item;
+    return next;
+  }
+  return [item, ...list];
+}
+
 export function applyAcpEvent(
   s: AppState,
   event: string,
@@ -933,7 +974,7 @@ export function applyAcpEvent(
       const prev = s.acpSessions.find((x) => x.id === incoming.id);
       const merged: AcpSession = applySessionOverlay({
         ...incoming,
-        turns: incoming.turns ?? prev?.turns ?? [],
+        turns: incoming.turns ?? prev?.turns,
       });
       const acpSessions = upsertById(s.acpSessions, merged, false);
       const settledActivity = settleInactiveActivity(s.acpActivity, merged);
@@ -1010,6 +1051,59 @@ export function applyAcpEvent(
           },
         },
       };
+    }
+    case "host_grants_updated": {
+      const hostId = String(data.host_id ?? "");
+      const grants = data.grants as HostGrantView[] | undefined;
+      if (!hostId || !Array.isArray(grants)) return {};
+      return {
+        hostGrants: { ...s.hostGrants, [hostId]: grants },
+      };
+    }
+    case "supervisor_upserted": {
+      const sup = data.supervisor as SupervisorView | undefined;
+      if (!sup?.bot_user_id) return {};
+      const supervisors = upsertSupervisor(s.supervisors ?? [], sup);
+      const acpHosts = s.acpHosts.map((h) =>
+        h.id === sup.host_id
+          ? {
+              ...h,
+              supervisor: {
+                bot_user_id: sup.bot_user_id,
+                username: sup.username,
+                display_name: sup.display_name,
+                driver_kind: sup.driver_kind,
+                disabled: Boolean(sup.disabled_at),
+              },
+            }
+          : h,
+      );
+      return { supervisors, acpHosts };
+    }
+    case "supervisor_deleted": {
+      const botUserId = String(data.bot_user_id ?? "");
+      const hostId = String(data.host_id ?? "");
+      const supervisors = (s.supervisors ?? []).filter((x) => x.bot_user_id !== botUserId);
+      const acpHosts = s.acpHosts.map((h) =>
+        (hostId && h.id === hostId) || h.supervisor?.bot_user_id === botUserId
+          ? { ...h, supervisor: null }
+          : h,
+      );
+      return { supervisors, acpHosts };
+    }
+    case "supervisor_task_upserted": {
+      const task = data.task as SupervisorTaskView | undefined;
+      if (!task?.id) return {};
+      const supervisorTasks = upsertById(s.supervisorTasks ?? [], task, false);
+      return { supervisorTasks };
+    }
+    case "supervisor_schedule_updated": {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("chat:supervisor-schedules", { detail: data.supervisor_bot_id }),
+        );
+      }
+      return {};
     }
     default:
       return {};

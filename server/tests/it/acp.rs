@@ -560,9 +560,10 @@ async fn acp_security_concurrency_pairing_and_cleanup() {
     let pair_code = pc_json["code"].as_str().unwrap().to_string();
     assert!(pair_code.starts_with("ACP-"));
 
+    let pair_install_id = Uuid::new_v4();
     let pair_ok = http()
         .post(format!("{base}/v1/acp/hosts/pair"))
-        .json(&json!({ "code": pair_code, "host_name": "PairedNode" }))
+        .json(&json!({ "code": pair_code, "install_id": pair_install_id, "host_name": "PairedNode" }))
         .send()
         .await
         .unwrap();
@@ -578,19 +579,36 @@ async fn acp_security_concurrency_pairing_and_cleanup() {
         .unwrap();
     assert_eq!(pair_replay.status(), 401);
 
-    // 用配对兑换的 token 获取 WS ticket 建立模拟宿主
-    let paired_user = TestUser {
-        id: u.id.clone(),
-        username: u.username.clone(),
-        access: paired_access,
-        refresh: pair_tokens["refresh_token"].as_str().unwrap().into(),
-    };
-    let mut host_ws = host_ws_connect(&base, &paired_user).await;
+    // 用配对兑换的 host-scoped token 不能调普通用户 /v1/ws/ticket（401），必须走 /v1/acp/hosts/ws-ticket
+    let user_ticket_denied = http()
+        .get(format!("{base}/v1/ws/ticket"))
+        .header("authorization", authz(&paired_access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_ticket_denied.status(), 401);
+    let host_ticket_resp: Value = http()
+        .post(format!("{base}/v1/acp/hosts/ws-ticket"))
+        .header("authorization", authz(&paired_access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host_ws_url = format!(
+        "{}/v1/ws?ticket={}&role=host",
+        base.replacen("http://", "ws://", 1),
+        host_ticket_resp["ticket"].as_str().unwrap()
+    );
+    let (mut host_ws, _) = tokio_tungstenite::connect_async(&host_ws_url).await.unwrap();
     host_ws
         .send(WsMsg::Text(
             json!({
                 "type": "host_hello",
-                "install_id": Uuid::new_v4(),
+                "install_id": pair_install_id,
                 "name": "PairedNode",
                 "os": "Linux",
                 "ip": "127.0.0.1",

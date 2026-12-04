@@ -97,7 +97,13 @@ export function canAct(m: MessageView, ctx: MenuCtx): boolean {
 
 /** 转发：非投票、非墓碑、非乐观消息；只读会话仍可转出 */
 export function canForward(m: MessageView): boolean {
-  return !isTombstone(m) && !isPending(m) && m.kind !== "poll" && m.kind !== "system";
+  return (
+    !isTombstone(m) &&
+    !isPending(m) &&
+    m.kind !== "poll" &&
+    m.kind !== "system" &&
+    m.kind !== "supervisor_card"
+  );
 }
 
 /**
@@ -288,6 +294,7 @@ export function msgDeletedText(m: MessageView): string {
 /** 「复制」项的文本：文本→正文（@按原文）；附件→文件名；投票→标题 */
 export function copyTextFor(m: MessageView): string {
   if (m.kind === "poll") return m.poll?.question ?? m.content;
+  if (m.kind === "supervisor_card") return m.supervisor_card?.title ?? m.content;
   if (m.attachment) return m.attachment.file_name;
   return m.content;
 }

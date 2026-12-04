@@ -31,13 +31,36 @@ pub async fn ws_handler(
         return Err(crate::error::AppError::unauthorized("ticket expired"));
     }
     // ticket 签发后被禁用/改密/移出设备的缝隙：升级前再确认一次（禁用、凭据版本、登录会话都要仍有效）
-    if !crate::auth::grant_valid(&st.pool, grant.uid, grant.session_version, grant.sid).await {
+    let Some(uid) = grant.uid else {
+        if q.role.as_deref() != Some("host") {
+            return Err(crate::error::AppError::forbidden("host ticket requires role=host"));
+        }
+        let host_id = grant.host_id.ok_or_else(|| crate::error::AppError::unauthorized("invalid host ticket"))?;
+        let token_id = grant.host_token_id.ok_or_else(|| crate::error::AppError::unauthorized("invalid host ticket"))?;
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM acp_host_tokens WHERE id = $1 AND host_id = $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
+        )
+        .bind(token_id)
+        .bind(host_id)
+        .fetch_one(&st.pool)
+        .await?;
+        if !valid || !crate::auth::host_has_active_owner(&st.pool, host_id).await {
+            return Err(crate::error::AppError::unauthorized("host token revoked"));
+        }
+        return Ok(ws
+            .max_message_size(8 * 1024 * 1024)
+            .max_frame_size(8 * 1024 * 1024)
+            .on_upgrade(move |socket| async move {
+                let _ = crate::acp::host_ws::host_session_scoped(socket, st, host_id, token_id).await;
+            }));
+    };
+    if !crate::auth::grant_valid(&st.pool, uid, grant.session_version, grant.sid).await {
         return Err(crate::error::AppError::unauthorized(
             "session expired, please login again",
         ));
     }
     let access = crate::auth::AccessGrant {
-        uid: grant.uid,
+        uid,
         session_version: grant.session_version,
         sid: grant.sid,
     };
@@ -386,6 +409,19 @@ async fn on_text(
     let (res, client_msg_id) = match parsed {
         Ok(WsIn::Ping) => {
             let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::Pong)));
+            (Ok(()), None)
+        }
+        Ok(WsIn::AcpSubscribe { session_id }) => {
+            let allowed = crate::acp::authz::require_session_role(&st.pool, uid, session_id, crate::acp::authz::HostRole::Viewer).await.is_ok();
+            if allowed {
+                st.subscribe_acp(conn_id, session_id);
+                (Ok(()), None)
+            } else {
+                (Err(ws_err("forbidden", "session not found")), None)
+            }
+        }
+        Ok(WsIn::AcpUnsubscribe { session_id }) => {
+            st.unsubscribe_acp(conn_id, session_id);
             (Ok(()), None)
         }
         Ok(WsIn::SendMessage {

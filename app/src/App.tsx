@@ -45,12 +45,12 @@ export default function App() {
     };
   }, [s.me?.id]);
 
-  // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时关闭
+  // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
   useEffect(() => {
     if (s.me) {
       void startAcpHost(getServer());
     } else {
-      void stopAcpHost();
+      void stopAcpHost({ keepPaired: true });
     }
   }, [s.me?.id, bootSeq]);
 
@@ -68,7 +68,7 @@ export default function App() {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost();
+      void stopAcpHost({ keepPaired: true });
       setState(resetSessionState());
       setBooting(loadSession() !== null);
       setBootSeq((n) => n + 1);

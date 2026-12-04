@@ -283,6 +283,7 @@ async function connect() {
     attempts = 0;
     setState({ wsReady: true });
     scheduleHeartbeat(sock);
+    flushAcpSubscriptions(sock);
     void afterOpen(sock, gen);
   };
   sock.onmessage = (ev) => {
@@ -758,6 +759,35 @@ function flushOutbox() {
 // ---------- 发送 ----------
 export function wsSend(obj: unknown) {
   if (wsGen === session() && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+// ---------- ACP 会话按需订阅（引用计数 + 断线重连自动续订） ----------
+const acpSubCounts = new Map<string, number>();
+
+function flushAcpSubscriptions(sock: WebSocket) {
+  for (const sessionId of acpSubCounts.keys()) {
+    try {
+      sock.send(JSON.stringify({ type: "acp_subscribe", session_id: sessionId }));
+    } catch {}
+  }
+}
+
+export function subscribeAcpSession(sessionId: string) {
+  if (!sessionId) return;
+  const prev = acpSubCounts.get(sessionId) ?? 0;
+  acpSubCounts.set(sessionId, prev + 1);
+  if (prev === 0) wsSend({ type: "acp_subscribe", session_id: sessionId });
+}
+
+export function unsubscribeAcpSession(sessionId: string) {
+  if (!sessionId) return;
+  const prev = acpSubCounts.get(sessionId) ?? 0;
+  if (prev <= 1) {
+    acpSubCounts.delete(sessionId);
+    if (prev === 1) wsSend({ type: "acp_unsubscribe", session_id: sessionId });
+  } else {
+    acpSubCounts.set(sessionId, prev - 1);
+  }
 }
 
 export function sendChat(

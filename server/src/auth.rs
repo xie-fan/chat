@@ -44,6 +44,28 @@ pub struct AccessGrant {
     pub sid: Option<Uuid>,
 }
 
+/// 身份仅限一台 ACP 宿主的短期 JWT 承载。
+#[derive(Debug, Clone, Copy)]
+pub struct HostAccessGrant {
+    pub host_id: Uuid,
+    pub token_id: Uuid,
+}
+
+/// 通过 host_token 或 host access JWT 鉴权后的请求上下文。
+#[derive(Debug, Clone, Copy)]
+pub struct HostAuthCtx {
+    pub host_id: Uuid,
+    pub token_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostTokenBundle {
+    pub host_id: Uuid,
+    pub host_token: String,
+    pub access_token: String,
+    pub access_expires_in: i64,
+}
+
 /// Argon2 每次几十毫秒纯 CPU：放 blocking 池，不占 async worker。
 pub async fn hash_password(pw: &str) -> AppResult<String> {
     let pw = pw.to_string();
@@ -114,6 +136,48 @@ pub fn verify_access(token: &str, secret: &str) -> AppResult<AccessGrant> {
     })
 }
 
+pub fn mint_host_access(
+    host_id: Uuid,
+    token_id: Uuid,
+    secret: &str,
+) -> AppResult<(String, i64)> {
+    let now = Utc::now().timestamp();
+    let claims = Claims {
+        sub: host_id.to_string(),
+        iat: now as usize,
+        exp: (now + ACCESS_TTL_SECS) as usize,
+        sv: 0,
+        sid: Some(token_id),
+        kind: Some("host".to_string()),
+    };
+    let token = encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(AppError::internal)?;
+    Ok((token, ACCESS_TTL_SECS))
+}
+
+pub fn verify_host_access(token: &str, secret: &str) -> AppResult<HostAccessGrant> {
+    let data = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::new(Algorithm::HS256),
+    )
+    .map_err(|_| AppError::unauthorized("invalid or expired host access token"))?;
+    if data.claims.kind.as_deref() != Some("host") {
+        return Err(AppError::unauthorized("invalid or expired host access token"));
+    }
+    let host_id = Uuid::parse_str(&data.claims.sub)
+        .map_err(|_| AppError::unauthorized("bad host token subject"))?;
+    let token_id = data
+        .claims
+        .sid
+        .ok_or_else(|| AppError::unauthorized("host token id missing"))?;
+    Ok(HostAccessGrant { host_id, token_id })
+}
+
 /// 生成不透明刷新令牌：(给客户端的原始值, 落库的 sha256 hex)
 pub fn mint_refresh() -> (String, String) {
     let mut buf = [0u8; 32];
@@ -125,6 +189,129 @@ pub fn mint_refresh() -> (String, String) {
 
 pub fn refresh_hash(raw: &str) -> String {
     hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
+pub fn hash_token(raw: &str) -> String {
+    refresh_hash(raw)
+}
+
+/// 生成宿主专用不透明令牌与其数据库哈希。
+pub fn mint_opaque_token() -> (String, String) {
+    let mut buf = [0u8; 32];
+    OsRng.fill_bytes(&mut buf);
+    let raw = format!("chost_{}", hex::encode(buf));
+    let hash = hash_token(&raw);
+    (raw, hash)
+}
+
+fn bearer_value(headers: &HeaderMap) -> AppResult<&str> {
+    let value = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::unauthorized("missing authorization header"))?;
+    value
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| AppError::unauthorized("expected bearer token"))
+}
+
+/// 检查宿主仍有至少一个未禁用的 owner。宿主 token 失去最后一个 owner 后立即失效。
+pub async fn host_has_active_owner(pool: &sqlx::PgPool, host_id: Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM acp_host_grants g
+               JOIN users u ON u.id = g.user_id
+              WHERE g.host_id = $1 AND g.role = 'owner' AND u.disabled_at IS NULL
+         )",
+    )
+    .bind(host_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
+/// 接受宿主 opaque token 或 host-scoped JWT，并校验 token 行与 active owner。
+pub async fn require_host_auth(
+    st: &SharedState,
+    headers: &HeaderMap,
+) -> AppResult<HostAuthCtx> {
+    let raw = bearer_value(headers)?;
+    let grant = if raw.starts_with("chost_") {
+        let hash = hash_token(raw);
+        let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT t.host_id, t.id
+               FROM acp_host_tokens t
+              WHERE t.token_hash = $1
+                AND t.revoked_at IS NULL
+                AND (t.expires_at IS NULL OR t.expires_at > now())",
+        )
+        .bind(hash)
+        .fetch_optional(&st.pool)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("invalid or expired host token"))?;
+        HostAuthCtx {
+            host_id: row.0,
+            token_id: row.1,
+        }
+    } else {
+        let grant = verify_host_access(raw, &st.cfg.jwt_secret)?;
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1 FROM acp_host_tokens
+                  WHERE id = $1 AND host_id = $2
+                    AND revoked_at IS NULL
+                    AND (expires_at IS NULL OR expires_at > now())
+             )",
+        )
+        .bind(grant.token_id)
+        .bind(grant.host_id)
+        .fetch_one(&st.pool)
+        .await?;
+        if !valid {
+            return Err(AppError::unauthorized("invalid or expired host token"));
+        }
+        HostAuthCtx {
+            host_id: grant.host_id,
+            token_id: grant.token_id,
+        }
+    };
+    if !host_has_active_owner(&st.pool, grant.host_id).await {
+        return Err(AppError::forbidden("宿主没有可用 owner"));
+    }
+    sqlx::query("UPDATE acp_host_tokens SET last_used_at = now() WHERE id = $1")
+        .bind(grant.token_id)
+        .execute(&st.pool)
+        .await?;
+    Ok(grant)
+}
+
+pub async fn issue_host_credential(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cfg: &Config,
+    host_id: Uuid,
+    created_by: Option<Uuid>,
+    label: &str,
+) -> AppResult<HostTokenBundle> {
+    let token_id = Uuid::new_v4();
+    let (host_token, token_hash) = mint_opaque_token();
+    sqlx::query(
+        "INSERT INTO acp_host_tokens (id, host_id, created_by_user_id, label, token_hash)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(token_id)
+    .bind(host_id)
+    .bind(created_by)
+    .bind(label)
+    .bind(token_hash)
+    .execute(&mut **tx)
+    .await?;
+    let (access_token, access_expires_in) = mint_host_access(host_id, token_id, &cfg.jwt_secret)?;
+    Ok(HostTokenBundle {
+        host_id,
+        host_token,
+        access_token,
+        access_expires_in,
+    })
 }
 
 /// 从 Authorization: Bearer 头解析当前用户身份（uid + 会话版本）

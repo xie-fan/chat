@@ -24,7 +24,8 @@ import {
   uploadAttachmentLocalFirst,
 } from "../../acpHost";
 import { acp } from "../../api";
-import { applyAcpBootstrap, applyAcpEvent, getState, setState, useApp } from "../../store";
+import { applyAcpBootstrap, applyAcpEvent, getState, mergeSessionTurns, setState, useApp } from "../../store";
+import { subscribeAcpSession, unsubscribeAcpSession } from "../../ws";
 import type {
   AcpActivityPhase,
   AcpAttachment,
@@ -63,6 +64,8 @@ import {
   groupTurnsForDisplay,
   ProcessGroupCard,
 } from "./AcpTurnView";
+import SupervisorTaskDrawer from "../supervisor/SupervisorTaskDrawer";
+import { isTaskActive } from "../supervisor/supervisorMeta";
 
 const THINKING_LEVELS: AcpThinkingLevel[] = ["关", "低", "中", "高"];
 const PERMISSION_POLICIES: { v: AcpPermissionPolicy; label: string }[] = [
@@ -111,6 +114,7 @@ export default function AcpWorkspaceView() {
   const [showAddWs, setShowAddWs] = useState(false);
   const [newSessWsId, setNewSessWsId] = useState<string | null>(null);
   const [showAttach, setShowAttach] = useState(false);
+  const [supDrawerOpen, setSupDrawerOpen] = useState(false);
 
   const [promptText, setPromptText] = useState("");
   const [pendingAtts, setPendingAtts] = useState<AcpAttachment[]>([]);
@@ -135,11 +139,11 @@ export default function AcpWorkspaceView() {
   const runAnchorRef = useRef<number>(Date.now());
   const probedAgentAtRef = useRef<Record<string, number>>({});
 
-  // 若进入 Agent 工作区时尚未 bootstrap，则补拉一次状态
+  // 若进入 Agent 工作区时尚未 bootstrap，则补拉一次轻量化状态（按需懒加载 turns）
   useEffect(() => {
     if (!s.acpLoaded) {
       void acp
-        .bootstrap()
+        .bootstrap({ includeTurns: false })
         .then((bs) => setState((cur) => applyAcpBootstrap(cur, bs)))
         .catch(() => {});
     }
@@ -204,6 +208,30 @@ export default function AcpWorkspaceView() {
     stickRef.current = true;
     setStickToBottom(true);
   }, [activeSession?.id]);
+
+  // 订阅当前查看会话的 WS 流式帧，并按需懒加载历史 turns
+  useEffect(() => {
+    const sid = activeSession?.id;
+    if (!sid || isLocalAcpHost(activeHostOfSess?.id)) return;
+    subscribeAcpSession(sid);
+    return () => unsubscribeAcpSession(sid);
+  }, [activeSession?.id, activeHostOfSess?.id]);
+
+  useEffect(() => {
+    const sid = activeSession?.id;
+    if (!sid || isLocalAcpHost(activeHostOfSess?.id)) return;
+    if (s.acpTurnsLoaded[sid] || activeSession.turns !== undefined) return;
+    let alive = true;
+    void acp
+      .getSessionTurns(sid, { limit: 100 })
+      .then((page) => {
+        if (alive) setState((cur) => mergeSessionTurns(cur, page));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeSession?.id, activeSession?.turns, activeHostOfSess?.id, s.acpTurnsLoaded]);
 
   const mobilePreviewBlocksBack = Boolean(
     isMobilePreview && previewTarget && !previewCollapsed,
@@ -700,6 +728,22 @@ export default function AcpWorkspaceView() {
           >
             <FolderIcon size={15} /> 添加工作目录
           </button>
+          {activeHost && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ width: "100%", marginTop: 6, fontSize: 12.5 }}
+              onClick={() => setSupDrawerOpen(true)}
+            >
+              <CpuIcon size={14} /> 主管任务
+              {(() => {
+                const cnt = s.supervisorTasks.filter(
+                  (t) => t.host_id === activeHost.id && isTaskActive(t.state),
+                ).length;
+                return cnt > 0 ? <span className="sup-head-badge">{cnt}</span> : null;
+              })()}
+            </button>
+          )}
         </div>
 
         <div className="acp-tree">
@@ -920,6 +964,16 @@ export default function AcpWorkspaceView() {
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   <button
                     type="button"
+                    className="btn-ghost"
+                    title="查看主管任务"
+                    onClick={() => setSupDrawerOpen(true)}
+                    style={{ fontSize: 12, padding: "4px 8px" }}
+                  >
+                    <CpuIcon size={14} />
+                    <span>主管任务</span>
+                  </button>
+                  <button
+                    type="button"
                     className={`btn-ghost${rpcOpen ? " is-active" : ""}`}
                     title="查看 RPC 通信日志"
                     aria-expanded={rpcOpen}
@@ -955,6 +1009,24 @@ export default function AcpWorkspaceView() {
                 {activeWs?.branch && (
                   <span className="acp-chip mono-code">
                     <GitBranchIcon size={12} /> {activeWs.branch}
+                  </span>
+                )}
+                {activeWs?.write_lease_task_id && (
+                  <span
+                    className="acp-chip sup-lease-chip"
+                    title={`任务 ${activeWs.write_lease_task_id} 持有写租约`}
+                  >
+                    写租约锁定
+                  </span>
+                )}
+                {activeSession.last_resume_state && (
+                  <span className="acp-chip" title="ACP 会话复用状态">
+                    {activeSession.last_resume_state === "resumed" ? "热复用" : "新会话"}
+                  </span>
+                )}
+                {(activeSession.queued_followups ?? 0) > 0 && (
+                  <span className="acp-chip">
+                    排队追问 {activeSession.queued_followups}
                   </span>
                 )}
                 {(() => {
@@ -1363,6 +1435,12 @@ export default function AcpWorkspaceView() {
         <AttachAgentModal
           defaultHostId={activeHost?.id}
           onClose={() => setShowAttach(false)}
+        />
+      )}
+      {supDrawerOpen && (
+        <SupervisorTaskDrawer
+          hostId={activeHostOfSess?.id ?? activeHost?.id ?? null}
+          onClose={() => setSupDrawerOpen(false)}
         />
       )}
     </main>

@@ -13,12 +13,41 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub async fn host_session(
-    mut socket: WebSocket,
+    socket: WebSocket,
     st: SharedState,
     grant: crate::auth::AccessGrant,
 ) -> AppResult<()> {
-    let uid = grant.uid;
-    let sid = grant.sid;
+    host_session_inner(socket, st, Some(grant.uid), None, grant.session_version, grant.sid).await
+}
+
+pub async fn host_session_scoped(
+    socket: WebSocket,
+    st: SharedState,
+    host_id: Uuid,
+    token_id: Uuid,
+) -> AppResult<()> {
+    host_session_inner(socket, st, None, Some((host_id, token_id)), 0, None).await
+}
+
+async fn host_session_inner(
+    mut socket: WebSocket,
+    st: SharedState,
+    legacy_uid: Option<Uuid>,
+    scoped: Option<(Uuid, Uuid)>,
+    session_version: i64,
+    sid: Option<Uuid>,
+) -> AppResult<()> {
+    let uid = if let Some(uid) = legacy_uid {
+        uid
+    } else {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT g.user_id FROM acp_host_grants g JOIN users u ON u.id = g.user_id WHERE g.host_id = $1 AND g.role = 'owner' AND u.disabled_at IS NULL ORDER BY g.created_at LIMIT 1",
+        )
+        .bind(scoped.map(|(host_id, _)| host_id))
+        .fetch_optional(&st.pool)
+        .await?
+        .ok_or_else(|| crate::error::AppError::forbidden("宿主没有可用 owner"))?
+    };
 
     // 10s 内必须收到合法 host_hello，否则关闭连接
     let hello = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
@@ -61,27 +90,39 @@ pub async fn host_session(
         let _ = socket.send(Message::Close(None)).await;
         return Ok(());
     };
-    let host_id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO acp_hosts (user_id, install_id, name, os, ip, roots_json, online, latency_ms, last_seen)
-         VALUES ($1, $2, $3, $4, $5, $6, false, 0, now())
-         ON CONFLICT (user_id, install_id)
-         DO UPDATE SET
-             os = EXCLUDED.os,
-             ip = EXCLUDED.ip,
-             roots_json = EXCLUDED.roots_json
-         RETURNING id",
-    )
-    .bind(uid)
-    .bind(install_id)
-    .bind(&name)
-    .bind(&os)
-    .bind(&ip)
-    .bind(&roots)
-    .fetch_one(&st.pool)
-    .await;
-    let Ok(host_id) = host_id else {
-        let _ = socket.send(Message::Close(None)).await;
-        return Ok(());
+    let host_id = if let Some((host_id, _)) = scoped {
+        let expected_install = sqlx::query_scalar::<_, Uuid>(
+            "SELECT install_id FROM acp_hosts WHERE id = $1",
+        )
+        .bind(host_id)
+        .fetch_optional(&st.pool)
+        .await?;
+        if expected_install != Some(install_id) || !crate::auth::host_has_active_owner(&st.pool, host_id).await {
+            let _ = socket.send(Message::Close(None)).await;
+            return Ok(());
+        }
+        sqlx::query("UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5 WHERE id = $1")
+            .bind(host_id).bind(&name).bind(&os).bind(&ip).bind(&roots)
+            .execute(&st.pool).await?;
+        host_id
+    } else {
+        let existing = sqlx::query_scalar::<_, Uuid>(
+            "SELECT h.id FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id
+              WHERE h.install_id = $1 AND g.user_id = $2 AND g.role = 'owner' LIMIT 1",
+        )
+        .bind(install_id).bind(uid).fetch_optional(&st.pool).await?;
+        if let Some(host_id) = existing {
+            sqlx::query("UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5 WHERE id = $1")
+                .bind(host_id).bind(&name).bind(&os).bind(&ip).bind(&roots).execute(&st.pool).await?;
+            host_id
+        } else {
+            let host_id = sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO acp_hosts (user_id, install_id, name, os, ip, roots_json, online, latency_ms, last_seen) VALUES ($1,$2,$3,$4,$5,$6,false,0,now()) RETURNING id",
+            ).bind(uid).bind(install_id).bind(&name).bind(&os).bind(&ip).bind(&roots).fetch_one(&st.pool).await?;
+            sqlx::query("INSERT INTO acp_host_grants(host_id,user_id,role) VALUES($1,$2,'owner') ON CONFLICT DO NOTHING")
+                .bind(host_id).bind(uid).execute(&st.pool).await?;
+            host_id
+        }
     };
 
     let conn_id = Uuid::new_v4();
@@ -89,7 +130,7 @@ pub async fn host_session(
     let (tx, mut rx) = mpsc::channel::<ConnMsg>(crate::state::CONN_QUEUE);
     {
         let _lifecycle = st.lock_acp_host(host_id).await;
-        if !crate::auth::grant_valid(&st.pool, uid, grant.session_version, sid).await {
+        if !host_connection_valid(&st, legacy_uid, scoped, session_version, sid).await {
             let _ = socket.send(Message::Close(None)).await;
             return Ok(());
         }
@@ -105,7 +146,7 @@ pub async fn host_session(
         }
         // Hold the lifecycle lock until old runs are settled, before this connection can receive
         // a prompt. An old socket cannot mutate the replacement or its newly started runs.
-        if st.register_acp_host(host_id, uid, conn_id, sid, tx.clone(), run_ids) {
+        if st.register_acp_host(host_id, legacy_uid, scoped.map(|(_, token_id)| token_id), conn_id, sid, tx.clone(), run_ids) {
             st.fail_acp_host_rpcs(host_id);
         }
         settle_host_running_sessions(&st, uid, host_id).await;
@@ -203,7 +244,7 @@ pub async fn host_session(
                 if last_inbound.elapsed() > idle_timeout {
                     break;
                 }
-                if !crate::auth::grant_valid(&st.pool, uid, grant.session_version, sid).await {
+                if !host_connection_valid(&st, legacy_uid, scoped, session_version, sid).await {
                     break;
                 }
                 last_ping_sent = Some(Instant::now());
@@ -237,6 +278,17 @@ pub async fn host_session(
     }
 
     Ok(())
+}
+
+async fn host_connection_valid(st: &SharedState, legacy_uid: Option<Uuid>, scoped: Option<(Uuid, Uuid)>, session_version: i64, sid: Option<Uuid>) -> bool {
+    if let Some(uid) = legacy_uid {
+        crate::auth::grant_valid(&st.pool, uid, session_version, sid).await
+    } else if let Some((host_id, token_id)) = scoped {
+        let token_ok = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM acp_host_tokens WHERE id = $1 AND host_id = $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
+        ).bind(token_id).bind(host_id).fetch_one(&st.pool).await.unwrap_or(false);
+        token_ok && crate::auth::host_has_active_owner(&st.pool, host_id).await
+    } else { false }
 }
 
 fn is_current_host(st: &SharedState, host_id: Uuid, conn_id: Uuid) -> bool {

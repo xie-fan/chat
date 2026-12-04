@@ -923,9 +923,11 @@ async fn p41_backup_admin_gate_and_ticket_rules() {
     st.tickets.insert(
         "deadbeef".into(),
         chat_server::state::TicketGrant {
-            uid: admin_uid,
+            uid: Some(admin_uid),
             session_version: 0,
             sid: None,
+            host_id: None,
+            host_token_id: None,
             issued: std::time::Instant::now() - std::time::Duration::from_secs(120),
         },
     );

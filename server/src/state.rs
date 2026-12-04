@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+use std::collections::HashSet;
 
 pub type SharedState = Arc<AppState>;
 
@@ -42,15 +43,18 @@ pub type ConnMap = DashMap<Uuid, DashMap<Uuid, Conn>>;
 
 /// 一次性 WS ticket 的内容：签发时的用户、凭据版本与登录会话
 pub struct TicketGrant {
-    pub uid: Uuid,
+    pub uid: Option<Uuid>,
     pub session_version: i64,
     pub sid: Option<Uuid>,
+    pub host_id: Option<Uuid>,
+    pub host_token_id: Option<Uuid>,
     pub issued: Instant,
 }
 
 /// 已接入的 ACP 宿主节点 WS 连接
 pub struct AcpHostConn {
-    pub uid: Uuid,
+    pub uid: Option<Uuid>,
+    pub token_id: Option<Uuid>,
     pub conn_id: Uuid,
     pub sid: Option<Uuid>,
     pub tx: mpsc::Sender<ConnMsg>,
@@ -65,6 +69,9 @@ pub struct AppState {
     pub conns: ConnMap,
     /// ACP 宿主节点在线连接：host_id -> AcpHostConn
     pub acp_hosts: DashMap<Uuid, AcpHostConn>,
+    /// ACP session subscriptions per ordinary client connection.
+    pub acp_subs: DashMap<Uuid, HashSet<Uuid>>,
+    pub acp_sub_active: DashMap<Uuid, bool>,
     acp_host_locks: [tokio::sync::Mutex<()>; 64],
     /// 待宿主响应的 ACP RPC 请求：req_id -> (host_id, oneshot sender)
     pub acp_rpc_wait:
@@ -118,6 +125,8 @@ impl AppState {
             fcm,
             conns: DashMap::new(),
             acp_hosts: DashMap::new(),
+            acp_subs: DashMap::new(),
+            acp_sub_active: DashMap::new(),
             acp_host_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             acp_rpc_wait: DashMap::new(),
             acp_pair_codes: DashMap::new(),
@@ -149,7 +158,8 @@ impl AppState {
     pub fn register_acp_host(
         &self,
         host_id: Uuid,
-        uid: Uuid,
+        uid: Option<Uuid>,
+        token_id: Option<Uuid>,
         conn_id: Uuid,
         sid: Option<Uuid>,
         tx: mpsc::Sender<ConnMsg>,
@@ -159,6 +169,7 @@ impl AppState {
             host_id,
             AcpHostConn {
                 uid,
+                token_id,
                 conn_id,
                 sid,
                 tx,
@@ -178,6 +189,31 @@ impl AppState {
         self.acp_hosts
             .remove_if(&host_id, |_, c| c.conn_id == conn_id)
             .is_some()
+    }
+
+    pub fn clear_acp_subscriptions(&self, conn_id: Uuid) {
+        self.acp_subs.remove(&conn_id);
+        self.acp_sub_active.remove(&conn_id);
+    }
+
+    pub fn subscribe_acp(&self, conn_id: Uuid, session_id: Uuid) {
+        self.acp_sub_active.insert(conn_id, true);
+        self.acp_subs.entry(conn_id).or_default().insert(session_id);
+    }
+
+    pub fn unsubscribe_acp(&self, conn_id: Uuid, session_id: Uuid) {
+        if let Some(mut subs) = self.acp_subs.get_mut(&conn_id) {
+            subs.remove(&session_id);
+        }
+    }
+
+    pub fn acp_subscription_allows(&self, conn_id: Uuid, session_id: Uuid) -> bool {
+        if !self.acp_sub_active.get(&conn_id).is_some_and(|v| *v) {
+            return true;
+        }
+        self.acp_subs
+            .get(&conn_id)
+            .is_some_and(|subs| subs.contains(&session_id))
     }
 
     /// 让指定宿主上仍在等待的 RPC 立即失败（避免等满 15 秒超时）。
@@ -258,6 +294,7 @@ impl AppState {
 
     /// 移除连接。返回 Some(epoch) 表示这是最后一条连接（在线 → 离线）。
     pub fn unregister_conn(&self, uid: Uuid, conn_id: Uuid) -> Option<u64> {
+        self.clear_acp_subscriptions(conn_id);
         let now_empty = {
             let bucket = self.conns.get_mut(&uid)?;
             if bucket.remove(&conn_id).is_none() {
@@ -285,6 +322,16 @@ impl AppState {
         }
     }
 
+    pub fn send_acp_to_user_session(&self, uid: Uuid, session_id: Uuid, payload: &str) {
+        if let Some(m) = self.conns.get(&uid) {
+            for s in m.iter() {
+                if self.acp_subscription_allows(*s.key(), session_id) {
+                    s.push(ConnMsg::Frame(payload.to_string()));
+                }
+            }
+        }
+    }
+
     pub fn send_to_users(&self, uids: &[Uuid], payload: &str) {
         for u in uids {
             self.send_to_user(*u, payload);
@@ -299,7 +346,7 @@ impl AppState {
     /// 返回 Some(epoch) 表示刚才还在线，调用方负责广播离线。
     /// 断线清理看到连接已不在表里，不会再广播一次。
     pub fn kick_user(&self, uid: Uuid, reason: &str) -> Option<u64> {
-        self.kick_acp_hosts(reason, |c| c.uid == uid);
+        self.kick_acp_hosts(reason, |c| c.uid == Some(uid));
         let Some((_, bucket)) = self.conns.remove(&uid) else {
             return None;
         };
@@ -310,6 +357,7 @@ impl AppState {
         .to_string();
         let mut had = false;
         for conn in bucket.iter() {
+            self.clear_acp_subscriptions(*conn.key());
             had = true;
             conn.push(ConnMsg::Shutdown(frame.clone()));
         }
@@ -325,7 +373,7 @@ impl AppState {
         reason: &str,
         keep: impl Fn(Option<Uuid>) -> bool,
     ) -> Option<u64> {
-        self.kick_acp_hosts(reason, |c| c.uid == uid && !keep(c.sid));
+        self.kick_acp_hosts(reason, |c| c.uid == Some(uid) && !keep(c.sid));
         let frame = serde_json::json!({
             "type": "force_logout",
             "reason": reason,
@@ -401,7 +449,7 @@ impl AppState {
         self.conns.get(&uid).map(|m| m.len()).unwrap_or(0)
     }
 
-    pub fn issue_ticket(&self, uid: Uuid, session_version: i64, sid: Option<Uuid>) -> String {
+    fn issue_ticket_grant(&self, grant: TicketGrant) -> String {
         let mut buf = [0u8; 32];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut buf);
         let ticket = hex::encode(buf);
@@ -410,14 +458,31 @@ impl AppState {
             .retain(|_, t| t.issued.elapsed().as_secs() < 60);
         self.tickets.insert(
             ticket.clone(),
-            TicketGrant {
-                uid,
-                session_version,
-                sid,
-                issued: Instant::now(),
-            },
+            grant,
         );
         ticket
+    }
+
+    pub fn issue_ticket(&self, uid: Uuid, session_version: i64, sid: Option<Uuid>) -> String {
+        self.issue_ticket_grant(TicketGrant {
+            uid: Some(uid),
+            session_version,
+            sid,
+            host_id: None,
+            host_token_id: None,
+            issued: Instant::now(),
+        })
+    }
+
+    pub fn issue_host_ticket(&self, host_id: Uuid, token_id: Uuid) -> String {
+        self.issue_ticket_grant(TicketGrant {
+            uid: None,
+            session_version: 0,
+            sid: None,
+            host_id: Some(host_id),
+            host_token_id: Some(token_id),
+            issued: Instant::now(),
+        })
     }
 
     /// 好友 ∪ 共群成员 —— 即关心我 presence 的人，也是其 presence 对我可见的人。
@@ -476,8 +541,8 @@ mod tests {
         let (tx1, mut rx1) = mpsc::channel(4);
         let (tx2, _rx2) = mpsc::channel(4);
 
-        assert!(!st.register_acp_host(host_id, uid, conn1, None, tx1, false));
-        assert!(st.register_acp_host(host_id, uid, conn2, None, tx2, true));
+        assert!(!st.register_acp_host(host_id, Some(uid), None, conn1, None, tx1, false));
+        assert!(st.register_acp_host(host_id, Some(uid), None, conn2, None, tx2, true));
 
         match rx1.recv().await {
             Some(ConnMsg::Shutdown(frame)) => assert!(frame.contains("host_superseded")),

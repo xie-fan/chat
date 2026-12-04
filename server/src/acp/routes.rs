@@ -11,7 +11,8 @@ use crate::api::{
 };
 use crate::auth;
 use crate::error::{AppError, AppResult};
-use crate::model::{AuthResponse, UserRow};
+use crate::model::UserPublic;
+use super::authz::{self, HostRole};
 use crate::state::{ConnMsg, SharedState};
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
@@ -19,7 +20,7 @@ use axum::{
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::net::SocketAddr;
@@ -37,9 +38,16 @@ pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
     let body_cap = cfg.upload_max_bytes.saturating_add(UPLOAD_BODY_MARGIN);
     Router::new()
         .route("/bootstrap", get(get_bootstrap))
+        .route("/sessions/{id}/turns", get(get_session_turns))
         .route("/settings", put(put_settings))
         .route("/hosts/pair-code", post(create_pair_code))
         .route("/hosts/pair", post(exchange_pair_code))
+        .route("/hosts/pair-local", post(pair_local))
+        .route("/hosts/token", post(host_token_access))
+        .route("/hosts/ws-ticket", post(host_ws_ticket))
+        .route("/hosts/{id}/rotate-token", post(rotate_host_token))
+        .route("/hosts/{id}/grants", get(list_host_grants))
+        .route("/hosts/{id}/grants/{user_id}", put(upsert_host_grant).delete(delete_host_grant))
         .route("/hosts/{id}", patch(rename_host).delete(delete_host))
         .route("/hosts/{id}/dirs", get(list_host_dirs))
         .route("/hosts/{id}/file", get(read_host_file))
@@ -79,14 +87,52 @@ async fn uid_of(headers: &HeaderMap, st: &SharedState) -> AppResult<Uuid> {
 async fn get_bootstrap(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(q): Query<BootstrapQuery>,
 ) -> AppResult<Json<AcpBootstrapView>> {
     let uid = uid_of(&headers, &st).await?;
-    Ok(Json(load_bootstrap(&st, uid).await?))
+    Ok(Json(load_bootstrap(&st, uid, q.include_turns != Some(0)).await?))
+}
+
+#[derive(Deserialize, Default)]
+struct BootstrapQuery {
+    include_turns: Option<u8>,
 }
 
 #[derive(Deserialize)]
 struct PutSettingsReq {
     default_permission: String,
+}
+
+#[derive(Deserialize, Default)]
+struct TurnsQuery {
+    after_seq: Option<i64>,
+    before_seq: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn get_session_turns(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+    Query(q): Query<TurnsQuery>,
+) -> AppResult<Json<Value>> {
+    let uid = uid_of(&headers, &st).await?;
+    let (host_id, _) = authz::require_session_role(&st.pool, uid, session_id, HostRole::Viewer).await?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500) as i64;
+    let rows = sqlx::query(
+        "SELECT id, acp_session_id, seq, role, status, payload, created_at, updated_at
+           FROM acp_turns WHERE acp_session_id = $1
+             AND ($2::bigint IS NULL OR seq > $2)
+             AND ($3::bigint IS NULL OR seq < $3)
+          ORDER BY seq ASC LIMIT $4",
+    )
+    .bind(session_id).bind(q.after_seq).bind(q.before_seq).bind(limit + 1)
+    .fetch_all(&st.pool).await?;
+    let has_more = rows.len() as i64 > limit;
+    let turns = rows.into_iter().take(limit as usize).map(|r| turn_from_row(&r)).collect::<Vec<_>>();
+    let session = load_session_meta(&st.pool, uid, session_id).await?;
+    let _ = host_id;
+    Ok(Json(json!({"session":session,"turns":turns,"has_more":has_more})))
 }
 
 async fn put_settings(
@@ -126,14 +172,14 @@ async fn rename_host(
     Json(req): Json<RenameHostReq>,
 ) -> AppResult<Json<super::AcpHostView>> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let name: String = req.name.trim().chars().take(80).collect();
     if name.is_empty() {
         return Err(AppError::bad_request("host name cannot be empty"));
     }
-    let affected = sqlx::query("UPDATE acp_hosts SET name = $2 WHERE id = $1 AND user_id = $3")
+    let affected = sqlx::query("UPDATE acp_hosts SET name = $2 WHERE id = $1")
         .bind(host_id)
         .bind(&name)
-        .bind(uid)
         .execute(&st.pool)
         .await?
         .rows_affected();
@@ -168,6 +214,16 @@ struct ExchangePairReq {
     code: String,
     #[serde(default)]
     host_name: Option<String>,
+    #[serde(default)]
+    install_id: Option<Uuid>,
+    #[serde(default)]
+    os: Option<String>,
+    #[serde(default)]
+    roots: Option<Value>,
+}
+
+fn host_label(req: Option<&str>) -> String {
+    req.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("ACP Host").chars().take(80).collect()
 }
 
 async fn exchange_pair_code(
@@ -175,7 +231,7 @@ async fn exchange_pair_code(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<ExchangePairReq>,
-) -> AppResult<Json<AuthResponse>> {
+) -> AppResult<Json<Value>> {
     let ip = crate::api::client_ip(&st, &headers, addr);
     crate::api::rate_limit(&st, format!("acp_pair_ip:{ip}"))?;
     let code = req.code.trim().to_uppercase();
@@ -185,43 +241,136 @@ async fn exchange_pair_code(
     if issued.elapsed() > PAIR_CODE_TTL {
         return Err(AppError::unauthorized("配对码已过期"));
     }
-
     let mut tx = st.pool.begin().await?;
-    let row = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1 FOR UPDATE")
-        .bind(uid)
-        .fetch_optional(&mut *tx)
-        .await?
+    let row = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 AND disabled_at IS NULL")
+        .bind(uid).fetch_optional(&mut *tx).await?
         .ok_or_else(|| AppError::unauthorized("配对账号不存在"))?;
-    if row.disabled_at.is_some() {
-        return Err(AppError::forbidden("账号已被禁用"));
-    }
-    let raw_label = req
-        .host_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|h| format!("ACP Host: {h}"))
-        .unwrap_or_else(|| "ACP Host".to_string());
-    let sid = auth::create_session(
-        &mut *tx,
-        row.id,
-        &crate::sessions::device_label_of(Some(&raw_label)),
-        &crate::sessions::user_agent_of(&headers),
-    )
-    .await?;
-    let res = auth::issue_tokens(&mut tx, &st.cfg, &row, sid).await?;
+    let install_id = req.install_id.unwrap_or_else(Uuid::new_v4);
+    let host_id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT h.id FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id
+          WHERE h.install_id = $1 AND g.user_id = $2 AND g.role = 'owner' LIMIT 1",
+    ).bind(install_id).bind(row).fetch_optional(&mut *tx).await?;
+    let host_id = if let Some(host_id) = host_id {
+        sqlx::query("UPDATE acp_hosts SET name=$2, os=COALESCE(NULLIF($3,''),os), roots_json=COALESCE($4,roots_json), user_id=$5 WHERE id=$1")
+            .bind(host_id).bind(host_label(req.host_name.as_deref())).bind(req.os.as_deref().unwrap_or(""))
+            .bind(req.roots.clone().unwrap_or_else(|| json!([]))).bind(row).execute(&mut *tx).await?;
+        host_id
+    } else {
+        let host_id = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO acp_hosts(user_id,install_id,name,os,roots_json) VALUES($1,$2,$3,$4,$5) RETURNING id",
+        ).bind(row).bind(install_id).bind(host_label(req.host_name.as_deref())).bind(req.os.unwrap_or_default()).bind(req.roots.unwrap_or_else(|| json!([]))).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO acp_host_grants(host_id,user_id,role) VALUES($1,$2,'owner') ON CONFLICT DO NOTHING")
+            .bind(host_id).bind(row).execute(&mut *tx).await?;
+        host_id
+    };
+    let bundle = auth::issue_host_credential(&mut tx, &st.cfg, host_id, Some(row), &host_label(req.host_name.as_deref())).await?;
     tx.commit().await?;
-    Ok(Json(res))
+    Ok(Json(json!({
+        "host_id": bundle.host_id,
+        "host_token": bundle.host_token,
+        "access_token": bundle.access_token,
+        "access_expires_in": bundle.access_expires_in,
+        "refresh_token": bundle.host_token,
+    })))
 }
 
-fn cancel_sessions_on_hosts(st: &SharedState, uid: Uuid, sessions: &[(Uuid, Uuid)]) {
+#[derive(Deserialize)]
+struct PairLocalReq {
+    install_id: Uuid,
+    #[serde(default)] host_name: Option<String>,
+    #[serde(default)] os: Option<String>,
+    #[serde(default)] roots: Option<Value>,
+}
+
+async fn pair_local(State(st): State<SharedState>, headers: HeaderMap, Json(req): Json<PairLocalReq>) -> AppResult<Json<auth::HostTokenBundle>> {
+    let uid = uid_of(&headers, &st).await?;
+    let mut tx = st.pool.begin().await?;
+    let host_id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT h.id FROM acp_hosts h JOIN acp_host_grants g ON g.host_id=h.id AND g.user_id=$2 AND g.role='owner' WHERE h.install_id=$1 LIMIT 1",
+    ).bind(req.install_id).bind(uid).fetch_optional(&mut *tx).await?;
+    let host_id = if let Some(host_id) = host_id {
+        sqlx::query("UPDATE acp_hosts SET name=COALESCE(NULLIF($2,''),name), os=COALESCE(NULLIF($3,''),os), roots_json=COALESCE($4,roots_json), user_id=$5 WHERE id=$1")
+            .bind(host_id).bind(host_label(req.host_name.as_deref())).bind(req.os.as_deref().unwrap_or(""))
+            .bind(req.roots.clone().unwrap_or_else(|| json!([]))).bind(uid).execute(&mut *tx).await?;
+        host_id
+    } else {
+        let host_id = sqlx::query_scalar::<_, Uuid>("INSERT INTO acp_hosts(user_id,install_id,name,os,roots_json) VALUES($1,$2,$3,$4,$5) RETURNING id")
+            .bind(uid).bind(req.install_id).bind(host_label(req.host_name.as_deref())).bind(req.os.unwrap_or_default()).bind(req.roots.unwrap_or_else(|| json!([]))).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO acp_host_grants(host_id,user_id,role) VALUES($1,$2,'owner')").bind(host_id).bind(uid).execute(&mut *tx).await?;
+        host_id
+    };
+    let bundle = auth::issue_host_credential(&mut tx, &st.cfg, host_id, Some(uid), "pair-local").await?;
+    tx.commit().await?;
+    Ok(Json(bundle))
+}
+
+async fn host_token_access(State(st): State<SharedState>, headers: HeaderMap) -> AppResult<Json<Value>> {
+    let ctx = auth::require_host_auth(&st, &headers).await?;
+    let (access_token, access_expires_in) = auth::mint_host_access(ctx.host_id, ctx.token_id, &st.cfg.jwt_secret)?;
+    Ok(Json(json!({"host_id":ctx.host_id,"access_token":access_token,"access_expires_in":access_expires_in})))
+}
+
+async fn host_ws_ticket(State(st): State<SharedState>, headers: HeaderMap) -> AppResult<Json<Value>> {
+    let ctx = auth::require_host_auth(&st, &headers).await?;
+    Ok(Json(json!({"ticket":st.issue_host_ticket(ctx.host_id,ctx.token_id),"expires_in":30,"host_id":ctx.host_id})))
+}
+
+async fn rotate_host_token(State(st): State<SharedState>, headers: HeaderMap, Path(host_id): Path<Uuid>) -> AppResult<Json<Value>> {
+    let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("UPDATE acp_host_tokens SET revoked_at=now() WHERE host_id=$1 AND revoked_at IS NULL").bind(host_id).execute(&mut *tx).await?;
+    let bundle = auth::issue_host_credential(&mut tx, &st.cfg, host_id, Some(uid), "rotated").await?;
+    tx.commit().await?;
+    st.kick_acp_hosts("token_rotated", |c| c.token_id.is_some());
+    Ok(Json(json!({"host_id":bundle.host_id,"host_token":bundle.host_token,"access_token":bundle.access_token,"access_expires_in":bundle.access_expires_in})))
+}
+
+#[derive(Debug, Serialize)]
+struct HostGrantView { host_id: Uuid, user: UserPublic, role: String, created_at: chrono::DateTime<chrono::Utc> }
+
+async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<HostGrantView>> {
+    let rows = sqlx::query("SELECT g.host_id,g.role,g.created_at,u.id,u.username,u.display_name,u.role AS user_role,u.last_seen_at,u.avatar_version,u.avatar_path IS NOT NULL AS has_avatar,u.bot_owner_id IS NOT NULL AS is_bot FROM acp_host_grants g JOIN users u ON u.id=g.user_id WHERE g.host_id=$1 ORDER BY CASE g.role WHEN 'owner' THEN 3 WHEN 'operator' THEN 2 ELSE 1 END DESC,g.created_at ASC")
+        .bind(host_id).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|r| HostGrantView { host_id:r.get("host_id"), role:r.get("role"), created_at:r.get("created_at"), user:UserPublic { id:r.get("id"), username:r.get("username"), display_name:r.get("display_name"), role:r.get("user_role"), last_seen_at:r.get("last_seen_at"), avatar_version:r.get("avatar_version"), has_avatar:r.get("has_avatar"), is_bot:r.get("is_bot") }}).collect())
+}
+
+async fn list_host_grants(State(st): State<SharedState>, headers: HeaderMap, Path(host_id): Path<Uuid>) -> AppResult<Json<Vec<HostGrantView>>> {
+    let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Viewer).await?;
+    Ok(Json(query_host_grants(&st.pool, host_id).await?))
+}
+
+#[derive(Deserialize)] struct GrantReq { role: String }
+async fn upsert_host_grant(State(st): State<SharedState>, headers: HeaderMap, Path((host_id,user_id)): Path<(Uuid,Uuid)>, Json(req): Json<GrantReq>) -> AppResult<Json<HostGrantView>> {
+    let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
+    let role = HostRole::from_str(req.role.trim()).ok_or_else(|| AppError::bad_request("invalid role"))?;
+    authz::set_grant(&st.pool, host_id, user_id, role).await?;
+    let grants = query_host_grants(&st.pool, host_id).await?;
+    let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
+    authz::broadcast_host_acp(&st, host_id, HostRole::Viewer, "host_grants_updated", json!({"host_id":host_id,"grants":payload}));
+    let target = grants.into_iter().find(|g| g.user.id == user_id)
+        .ok_or_else(|| AppError::not_found("user not found"))?;
+    Ok(Json(target))
+}
+async fn delete_host_grant(State(st): State<SharedState>, headers: HeaderMap, Path((host_id,user_id)): Path<(Uuid,Uuid)>) -> AppResult<StatusCode> {
+    let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
+    authz::remove_grant(&st.pool, host_id, user_id).await?;
+    let grants = query_host_grants(&st.pool, host_id).await?;
+    let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
+    st.send_to_user(user_id, &json!({"type":"acp_event","event":"host_deleted","data":{"host_id":host_id}}).to_string());
+    authz::broadcast_host_acp(&st, host_id, HostRole::Viewer, "host_grants_updated", json!({"host_id":host_id,"grants":payload}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn cancel_sessions_on_hosts(st: &SharedState, _uid: Uuid, sessions: &[(Uuid, Uuid)]) {
     for &(sess_id, host_id) in sessions {
         if let Some(conn) = st.acp_hosts.get(&host_id) {
-            if conn.uid == uid {
-                let _ = conn.tx.try_send(ConnMsg::Frame(
-                    json!({ "type": "prompt_cancel", "session_id": sess_id }).to_string(),
-                ));
-            }
+            let _ = conn.tx.try_send(ConnMsg::Frame(
+                json!({ "type": "prompt_cancel", "session_id": sess_id }).to_string(),
+            ));
         }
     }
 }
@@ -256,9 +405,8 @@ async fn delete_host(
     .fetch_all(&st.pool)
     .await?;
 
-    let affected = sqlx::query("DELETE FROM acp_hosts WHERE id = $1 AND user_id = $2")
+    let affected = sqlx::query("DELETE FROM acp_hosts WHERE id = $1")
         .bind(host_id)
-        .bind(uid)
         .execute(&st.pool)
         .await?
         .rows_affected();
@@ -289,6 +437,7 @@ async fn list_host_dirs(
     Query(q): Query<DirQuery>,
 ) -> AppResult<Json<Value>> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Viewer).await?;
     let data = call_host_rpc(
         &st,
         uid,
@@ -314,6 +463,7 @@ async fn read_host_file(
     Query(q): Query<HostFileQuery>,
 ) -> AppResult<Json<Value>> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Viewer).await?;
     let path = q.path.trim();
     if path.is_empty() || path.len() > 2048 {
         return Err(AppError::bad_request("invalid file path"));
@@ -402,18 +552,17 @@ fn trigger_ensure_agent(
     env: &Value,
 ) {
     if let Some(conn) = st.acp_hosts.get(&host_id) {
-        if conn.uid == uid {
-            let _ = conn.tx.try_send(ConnMsg::Frame(
-                json!({
-                    "type": "ensure_agent",
-                    "agent_id": agent_id,
-                    "preset": preset,
-                    "cmd": cmd,
-                    "env": env,
-                })
-                .to_string(),
-            ));
-        }
+        let _ = uid;
+        let _ = conn.tx.try_send(ConnMsg::Frame(
+            json!({
+                "type": "ensure_agent",
+                "agent_id": agent_id,
+                "preset": preset,
+                "cmd": cmd,
+                "env": env,
+            })
+            .to_string(),
+        ));
     }
 }
 
@@ -430,20 +579,19 @@ fn trigger_probe_agent_models(
     env: &Value,
 ) {
     if let Some(conn) = st.acp_hosts.get(&host_id) {
-        if conn.uid == uid {
-            let _ = conn.tx.try_send(ConnMsg::Frame(
-                json!({
-                    "type": "probe_agent_models",
-                    "agent_id": agent_id,
-                    "session_id": session_id,
-                    "cwd": cwd,
-                    "preset": preset,
-                    "cmd": cmd,
-                    "env": env,
-                })
-                .to_string(),
-            ));
-        }
+        let _ = uid;
+        let _ = conn.tx.try_send(ConnMsg::Frame(
+            json!({
+                "type": "probe_agent_models",
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "cwd": cwd,
+                "preset": preset,
+                "cmd": cmd,
+                "env": env,
+            })
+            .to_string(),
+        ));
     }
 }
 
@@ -453,11 +601,11 @@ async fn create_agent(
     Json(req): Json<CreateAgentReq>,
 ) -> AppResult<Json<super::AcpAgentView>> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, req.host_id, HostRole::Owner).await?;
     let owns = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM acp_hosts WHERE id = $1 AND user_id = $2)",
+        "SELECT EXISTS(SELECT 1 FROM acp_hosts WHERE id = $1)",
     )
     .bind(req.host_id)
-    .bind(uid)
     .fetch_one(&st.pool)
     .await?;
     if !owns {
@@ -574,6 +722,7 @@ async fn update_agent(
     Json(req): Json<UpdateAgentReq>,
 ) -> AppResult<Json<super::AcpAgentView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_agent_role(&st.pool, uid, agent_id, HostRole::Owner).await?;
     let cur = load_agent_raw(&st.pool, uid, agent_id).await?;
 
     let name = match req.name {
@@ -742,6 +891,7 @@ async fn probe_agent_models(
     body: Option<Json<ProbeAgentModelsReq>>,
 ) -> AppResult<Json<super::AcpAgentView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_agent_role(&st.pool, uid, agent_id, HostRole::Owner).await?;
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let ag = load_agent_raw(&st.pool, uid, agent_id).await?;
 
@@ -750,7 +900,7 @@ async fn probe_agent_models(
             "SELECT w.cwd
                FROM acp_sessions s
                JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-              WHERE s.id = $1 AND s.user_id = $2 AND s.acp_agent_id = $3",
+              WHERE s.id = $1 AND s.acp_agent_id = $3",
         )
         .bind(sid)
         .bind(uid)
@@ -821,14 +971,14 @@ async fn delete_agent(
     Path(agent_id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_agent_role(&st.pool, uid, agent_id, HostRole::Owner).await?;
     let running_sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT s.id, w.acp_host_id
            FROM acp_sessions s
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE s.acp_agent_id = $1 AND s.user_id = $2 AND s.running = true",
+          WHERE s.acp_agent_id = $1 AND s.running = true",
     )
     .bind(agent_id)
-    .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
@@ -836,16 +986,14 @@ async fn delete_agent(
         "SELECT att.storage_path
            FROM acp_attachments att
            JOIN acp_sessions s ON s.id = att.acp_session_id
-          WHERE s.acp_agent_id = $1 AND att.user_id = $2",
+          WHERE s.acp_agent_id = $1",
     )
     .bind(agent_id)
-    .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
-    let affected = sqlx::query("DELETE FROM acp_agents WHERE id = $1 AND user_id = $2")
+    let affected = sqlx::query("DELETE FROM acp_agents WHERE id = $1")
         .bind(agent_id)
-        .bind(uid)
         .execute(&st.pool)
         .await?
         .rows_affected();
@@ -878,11 +1026,11 @@ async fn create_workspace(
     Json(req): Json<CreateWorkspaceReq>,
 ) -> AppResult<Json<super::AcpWorkspaceView>> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, req.host_id, HostRole::Operator).await?;
     let owns = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM acp_hosts WHERE id = $1 AND user_id = $2)",
+        "SELECT EXISTS(SELECT 1 FROM acp_hosts WHERE id = $1)",
     )
     .bind(req.host_id)
-    .bind(uid)
     .fetch_one(&st.pool)
     .await?;
     if !owns {
@@ -919,7 +1067,7 @@ async fn create_workspace(
     let ws_id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO acp_workspaces (user_id, acp_host_id, cwd, name, branch, branches)
          VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (user_id, acp_host_id, cwd)
+         ON CONFLICT (acp_host_id, cwd)
          DO UPDATE SET
              name = CASE WHEN $7 THEN EXCLUDED.name ELSE acp_workspaces.name END,
              branch = CASE WHEN EXCLUDED.branch <> '' THEN EXCLUDED.branch ELSE acp_workspaces.branch END,
@@ -948,14 +1096,14 @@ async fn delete_workspace(
     Path(ws_id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_workspace_role(&st.pool, uid, ws_id, HostRole::Operator).await?;
     let running_sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT s.id, w.acp_host_id
            FROM acp_sessions s
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE w.id = $1 AND s.user_id = $2 AND s.running = true",
+          WHERE w.id = $1 AND s.running = true",
     )
     .bind(ws_id)
-    .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
@@ -963,16 +1111,14 @@ async fn delete_workspace(
         "SELECT att.storage_path
            FROM acp_attachments att
            JOIN acp_sessions s ON s.id = att.acp_session_id
-          WHERE s.acp_workspace_id = $1 AND att.user_id = $2",
+          WHERE s.acp_workspace_id = $1",
     )
     .bind(ws_id)
-    .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
-    let affected = sqlx::query("DELETE FROM acp_workspaces WHERE id = $1 AND user_id = $2")
+    let affected = sqlx::query("DELETE FROM acp_workspaces WHERE id = $1")
         .bind(ws_id)
-        .bind(uid)
         .execute(&st.pool)
         .await?
         .rows_affected();
@@ -1006,6 +1152,7 @@ async fn git_checkout(
     Json(req): Json<GitCheckoutReq>,
 ) -> AppResult<Json<super::AcpWorkspaceView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_workspace_role(&st.pool, uid, ws_id, HostRole::Operator).await?;
     let ws = load_workspace(&st.pool, uid, ws_id).await?;
     let branch = req.branch.trim();
     if branch.is_empty() {
@@ -1069,6 +1216,8 @@ async fn create_session(
     Json(req): Json<CreateSessionReq>,
 ) -> AppResult<Json<super::AcpSessionView>> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_workspace_role(&st.pool, uid, req.workspace_id, HostRole::Operator).await?;
+    authz::require_agent_role(&st.pool, uid, req.agent_id, HostRole::Operator).await?;
     let ws = load_workspace(&st.pool, uid, req.workspace_id).await?;
     let ag = load_agent_raw(&st.pool, uid, req.agent_id).await?;
     if ws.host_id != ag.host_id {
@@ -1141,6 +1290,7 @@ async fn update_session(
     Json(req): Json<UpdateSessionReq>,
 ) -> AppResult<Json<super::AcpSessionView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_session_role(&st.pool, uid, sess_id, HostRole::Operator).await?;
     let cur = load_session_meta(&st.pool, uid, sess_id).await?;
 
     let title = match req.title {
@@ -1180,14 +1330,13 @@ async fn update_session(
         "UPDATE acp_sessions
             SET title = $2, selected_model = $3, thinking_level = $4,
                 permission_policy = $5, updated_at = now()
-          WHERE id = $1 AND user_id = $6",
+          WHERE id = $1",
     )
     .bind(sess_id)
     .bind(&title)
     .bind(&selected_model)
     .bind(&thinking_level)
     .bind(&permission_policy)
-    .bind(uid)
     .execute(&st.pool)
     .await?;
 
@@ -1202,28 +1351,26 @@ async fn delete_session(
     Path(sess_id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_session_role(&st.pool, uid, sess_id, HostRole::Operator).await?;
     let running_sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT s.id, w.acp_host_id
            FROM acp_sessions s
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE s.id = $1 AND s.user_id = $2 AND s.running = true",
+          WHERE s.id = $1 AND s.running = true",
     )
     .bind(sess_id)
-    .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
     let att_paths: Vec<String> = sqlx::query_scalar(
-        "SELECT storage_path FROM acp_attachments WHERE acp_session_id = $1 AND user_id = $2",
+        "SELECT storage_path FROM acp_attachments WHERE acp_session_id = $1",
     )
     .bind(sess_id)
-    .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
-    let affected = sqlx::query("DELETE FROM acp_sessions WHERE id = $1 AND user_id = $2")
+    let affected = sqlx::query("DELETE FROM acp_sessions WHERE id = $1")
         .bind(sess_id)
-        .bind(uid)
         .execute(&st.pool)
         .await?
         .rows_affected();
@@ -1263,6 +1410,7 @@ async fn send_prompt(
     Json(req): Json<SendPromptReq>,
 ) -> AppResult<Json<super::AcpTurnView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_session_role(&st.pool, uid, sess_id, HostRole::Operator).await?;
     if req.attachment_ids.len() > MAX_PROMPT_ATTACHMENTS {
         return Err(AppError::bad_request(format!(
             "一次最多附带 {MAX_PROMPT_ATTACHMENTS} 个附件"
@@ -1310,9 +1458,6 @@ async fn send_prompt(
                 "工作目录所在的机器节点当前离线",
             ));
         };
-        if conn.uid != uid {
-            return Err(AppError::not_found("host not found"));
-        }
         conn.tx.clone()
     };
 
@@ -1487,6 +1632,7 @@ async fn cancel_prompt(
     Query(query): Query<CancelPromptQuery>,
 ) -> AppResult<Json<super::AcpSessionView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_session_role(&st.pool, uid, sess_id, HostRole::Operator).await?;
     let sess = load_session_meta(&st.pool, uid, sess_id).await?;
     let ws = load_workspace(&st.pool, uid, sess.workspace_id).await?;
     let _lifecycle = st.lock_acp_host(ws.host_id).await;
@@ -1495,7 +1641,7 @@ async fn cancel_prompt(
         return Ok(Json(sess));
     }
 
-    if let Some(conn) = st.acp_hosts.get(&ws.host_id).filter(|conn| conn.uid == uid) {
+    if let Some(conn) = st.acp_hosts.get(&ws.host_id) {
         conn.tx
             .try_send(ConnMsg::Frame(
                 json!({
@@ -1589,6 +1735,7 @@ async fn reply_permission(
     Json(req): Json<PermissionReplyReq>,
 ) -> AppResult<Json<super::AcpTurnView>> {
     let uid = uid_of(&headers, &st).await?;
+    let _ = authz::require_turn_role(&st.pool, uid, turn_id, HostRole::Operator).await?;
     let option_id = req.option_id.trim();
     if !matches!(
         option_id,
@@ -1601,23 +1748,22 @@ async fn reply_permission(
         "SELECT w.acp_host_id FROM acp_turns t
            JOIN acp_sessions s ON s.id = t.acp_session_id
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE t.id = $1 AND t.user_id = $2",
+          WHERE t.id = $1",
     )
     .bind(turn_id)
-    .bind(uid)
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("permission request not found"))?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Operator).await?;
     let _lifecycle = st.lock_acp_host(host_id).await;
     let row = sqlx::query(
         "SELECT t.id, t.acp_session_id, t.role, t.status, t.payload, s.running, s.run_id
            FROM acp_turns t
            JOIN acp_sessions s ON s.id = t.acp_session_id
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE t.id = $1 AND t.user_id = $2",
+          WHERE t.id = $1",
     )
     .bind(turn_id)
-    .bind(uid)
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("permission request not found"))?;
@@ -1664,18 +1810,16 @@ async fn reply_permission(
     );
 
     if let Some(conn) = st.acp_hosts.get(&host_id) {
-        if conn.uid == uid {
-            let _ = conn.tx.try_send(ConnMsg::Frame(
-                json!({
-                    "type": "permission_reply",
-                    "session_id": sess_id,
-                    "run_id": run_id,
-                    "req_id": req_id,
-                    "option_id": option_id,
-                })
-                .to_string(),
-            ));
-        }
+        let _ = conn.tx.try_send(ConnMsg::Frame(
+            json!({
+                "type": "permission_reply",
+                "session_id": sess_id,
+                "run_id": run_id,
+                "req_id": req_id,
+                "option_id": option_id,
+            })
+            .to_string(),
+        ));
     }
 
     Ok(Json(turn_view))
@@ -1710,16 +1854,7 @@ async fn upload_acp_file(
         Some(raw) if !raw.trim().is_empty() => {
             let parsed = Uuid::parse_str(raw.trim())
                 .map_err(|_| AppError::bad_request("invalid session_id"))?;
-            let owns = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM acp_sessions WHERE id = $1 AND user_id = $2)",
-            )
-            .bind(parsed)
-            .bind(uid)
-            .fetch_one(&st.pool)
-            .await?;
-            if !owns {
-                return Err(AppError::not_found("session not found"));
-            }
+            let _ = authz::require_session_role(&st.pool, uid, parsed, HostRole::Operator).await?;
             Some(parsed)
         }
         _ => None,
@@ -1734,16 +1869,24 @@ async fn transfer_file(
     id: Uuid,
 ) -> AppResult<Option<AcpAttachmentView>> {
     let row = sqlx::query(
-        "SELECT file_name, mime, size, storage_path FROM acp_attachments
-          WHERE id = $1 AND user_id = $2",
+        "SELECT user_id, acp_session_id, file_name, mime, size, storage_path FROM acp_attachments
+          WHERE id = $1",
     )
     .bind(id)
-    .bind(uid)
     .fetch_optional(&st.pool)
     .await?;
     let Some(row) = row else {
         return Ok(None);
     };
+    let att_uid: Uuid = row.get("user_id");
+    let att_sess: Option<Uuid> = row.get("acp_session_id");
+    if let Some(sid) = att_sess {
+        if authz::require_session_role(&st.pool, uid, sid, HostRole::Viewer).await.is_err() {
+            return Ok(None);
+        }
+    } else if att_uid != uid {
+        return Ok(None);
+    }
     let size: i64 = row.get("size");
     let stored: String = row.get("storage_path");
     let disk_size = tokio::fs::metadata(stored_file_path(&st.cfg.files_dir, &stored))
@@ -1851,15 +1994,20 @@ async fn download_acp_file(
     req: axum::extract::Request,
 ) -> AppResult<axum::response::Response> {
     let uid = uid_of(&headers, &st).await?;
-    let (file_name, mime, stored) = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT file_name, mime, storage_path
-           FROM acp_attachments WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(uid)
-    .fetch_optional(&st.pool)
-    .await?
-    .ok_or_else(|| AppError::not_found("file not found"))?;
+    let (att_uid, att_sess, file_name, mime, stored) =
+        sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, String)>(
+            "SELECT user_id, acp_session_id, file_name, mime, storage_path
+               FROM acp_attachments WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&st.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("file not found"))?;
+    if let Some(sid) = att_sess {
+        let _ = authz::require_session_role(&st.pool, uid, sid, HostRole::Viewer).await?;
+    } else if att_uid != uid {
+        return Err(AppError::not_found("file not found"));
+    }
 
     let mode = if q.dl != Some(1) && inline_safe(&mime) {
         "inline"

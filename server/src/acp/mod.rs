@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+pub mod authz;
 pub mod host_ws;
 pub mod routes;
 mod transfer;
@@ -29,6 +30,9 @@ pub struct AcpHostView {
     pub online: bool,
     pub latency_ms: i32,
     pub last_seen: DateTime<Utc>,
+    pub my_role: String,
+    pub owner_count: i64,
+    pub is_team: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,13 +282,40 @@ pub(crate) fn derive_workspace_name(cwd: &str, alias: Option<&str>) -> String {
 }
 
 pub(crate) fn broadcast_acp(st: &SharedState, uid: Uuid, event: &str, data: Value) {
-    let frame = json!({
-        "type": "acp_event",
-        "event": event,
-        "data": data,
-    })
-    .to_string();
-    st.send_to_user(uid, &frame);
+    let payload = json!({ "type": "acp_event", "event": event, "data": data }).to_string();
+    let scoped_sess = matches!(event, "turn_upserted" | "session_activity")
+        .then(|| data["session_id"].as_str().and_then(|v| Uuid::parse_str(v).ok()))
+        .flatten();
+    if let Some(session_id) = scoped_sess {
+        st.send_acp_to_user_session(uid, session_id, &payload);
+        // 团队共享宿主：同步给其他已授权且订阅了该会话的成员（不打乱主调用者 FIFO 顺序）
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(host_id)) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT w.acp_host_id FROM acp_sessions s JOIN acp_workspaces w ON w.id = s.acp_workspace_id WHERE s.id = $1",
+            )
+            .bind(session_id)
+            .fetch_optional(&st2.pool)
+            .await
+            {
+                if let Ok(users) = crate::acp::authz::host_grant_users(
+                    &st2.pool,
+                    host_id,
+                    crate::acp::authz::HostRole::Viewer,
+                )
+                .await
+                {
+                    for other in users {
+                        if other != uid {
+                            st2.send_acp_to_user_session(other, session_id, &payload);
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        st.send_to_user(uid, &payload);
+    }
 }
 
 pub(crate) async fn call_host_rpc(
@@ -294,16 +325,7 @@ pub(crate) async fn call_host_rpc(
     method: &str,
     params: Value,
 ) -> AppResult<Value> {
-    let owns = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM acp_hosts WHERE id = $1 AND user_id = $2)",
-    )
-    .bind(host_id)
-    .bind(uid)
-    .fetch_one(&st.pool)
-    .await?;
-    if !owns {
-        return Err(AppError::not_found("host not found"));
-    }
+    crate::acp::authz::require_host_role(&st.pool, uid, host_id, crate::acp::authz::HostRole::Viewer).await?;
 
     let tx = {
         let Some(conn) = st.acp_hosts.get(&host_id) else {
@@ -313,9 +335,6 @@ pub(crate) async fn call_host_rpc(
                 "机器节点当前离线",
             ));
         };
-        if conn.uid != uid {
-            return Err(AppError::not_found("host not found"));
-        }
         conn.tx.clone()
     };
 
@@ -369,6 +388,8 @@ pub(crate) async fn load_settings(pool: &PgPool, uid: Uuid) -> AppResult<AcpSett
 fn host_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> AcpHostView {
     let id: Uuid = row.get("id");
     let db_online: bool = row.get("online");
+    let owner_count: i64 = row.try_get("owner_count").unwrap_or(1);
+    let has_team_grant: bool = row.try_get("is_team").unwrap_or(false);
     AcpHostView {
         id,
         name: row.get("name"),
@@ -378,6 +399,9 @@ fn host_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> AcpHostView {
         online: db_online && st.acp_hosts.contains_key(&id),
         latency_ms: row.get("latency_ms"),
         last_seen: row.get("last_seen"),
+        my_role: row.try_get("my_role").unwrap_or_else(|_| "owner".to_string()),
+        owner_count,
+        is_team: has_team_grant || owner_count > 1,
     }
 }
 
@@ -387,8 +411,11 @@ pub(crate) async fn load_host(
     host_id: Uuid,
 ) -> AppResult<AcpHostView> {
     let row = sqlx::query(
-        "SELECT id, name, os, ip, roots_json, online, latency_ms, last_seen
-           FROM acp_hosts WHERE id = $1 AND user_id = $2",
+        "SELECT h.id, h.name, h.os, h.ip, h.roots_json, h.online, h.latency_ms, h.last_seen,
+                g.role AS my_role, (SELECT count(*) FROM acp_host_grants og WHERE og.host_id = h.id AND og.role = 'owner')::bigint AS owner_count,
+                 EXISTS (SELECT 1 FROM acp_host_grants tg WHERE tg.host_id = h.id AND tg.role <> 'owner') AS is_team
+           FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id
+          WHERE h.id = $1 AND g.user_id = $2",
     )
     .bind(host_id)
     .bind(uid)
@@ -544,7 +571,8 @@ pub(crate) async fn load_agent_raw(
         "SELECT id, acp_host_id, preset, name, adapter, cmd, env_json, short_tag, badge_bg,
                 default_model, model_options, permission_override, capabilities, status,
                 created_at, updated_at
-           FROM acp_agents WHERE id = $1 AND user_id = $2",
+           FROM acp_agents a WHERE a.id = $1
+             AND EXISTS (SELECT 1 FROM acp_host_grants g WHERE g.host_id = a.acp_host_id AND g.user_id = $2)",
     )
     .bind(agent_id)
     .bind(uid)
@@ -653,7 +681,8 @@ pub(crate) async fn load_workspace(
 ) -> AppResult<AcpWorkspaceView> {
     let row = sqlx::query(
         "SELECT id, acp_host_id, cwd, name, branch, branches, created_at, updated_at
-           FROM acp_workspaces WHERE id = $1 AND user_id = $2",
+           FROM acp_workspaces w WHERE w.id = $1
+             AND EXISTS (SELECT 1 FROM acp_host_grants g WHERE g.host_id = w.acp_host_id AND g.user_id = $2)",
     )
     .bind(ws_id)
     .bind(uid)
@@ -705,10 +734,13 @@ pub(crate) async fn load_session_meta(
     sess_id: Uuid,
 ) -> AppResult<AcpSessionView> {
     let row = sqlx::query(
-        "SELECT id, acp_workspace_id, acp_agent_id, title, selected_model, thinking_level,
-                permission_policy, acp_session_key, running, run_id, diffs_json, rpc_logs_json,
-                created_at, updated_at
-           FROM acp_sessions WHERE id = $1 AND user_id = $2",
+        "SELECT s.id, s.acp_workspace_id, s.acp_agent_id, s.title, s.selected_model, s.thinking_level,
+                s.permission_policy, s.acp_session_key, s.running, s.run_id, s.diffs_json, s.rpc_logs_json,
+                s.created_at, s.updated_at
+           FROM acp_sessions s
+           JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+           JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $2
+          WHERE s.id = $1",
     )
     .bind(sess_id)
     .bind(uid)
@@ -718,12 +750,15 @@ pub(crate) async fn load_session_meta(
     Ok(session_from_row(&row, None))
 }
 
-pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid) -> AppResult<AcpBootstrapView> {
+pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid, include_turns: bool) -> AppResult<AcpBootstrapView> {
     let settings = load_settings(&st.pool, uid).await?;
 
     let host_rows = sqlx::query(
-        "SELECT id, name, os, ip, roots_json, online, latency_ms, last_seen
-           FROM acp_hosts WHERE user_id = $1 ORDER BY online DESC, created_at ASC",
+        "SELECT h.id, h.name, h.os, h.ip, h.roots_json, h.online, h.latency_ms, h.last_seen,
+                g.role AS my_role, (SELECT count(*) FROM acp_host_grants og WHERE og.host_id = h.id AND og.role = 'owner')::bigint AS owner_count,
+                 EXISTS (SELECT 1 FROM acp_host_grants tg WHERE tg.host_id = h.id AND tg.role <> 'owner') AS is_team
+           FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id AND g.user_id = $1
+          ORDER BY h.online DESC, h.created_at ASC",
     )
     .bind(uid)
     .fetch_all(&st.pool)
@@ -731,10 +766,11 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid) -> AppResult<Acp
     let hosts = host_rows.iter().map(|r| host_from_row(st, r)).collect();
 
     let agent_rows = sqlx::query(
-        "SELECT id, acp_host_id, preset, name, adapter, cmd, env_json, short_tag, badge_bg,
-                default_model, model_options, permission_override, capabilities, status,
-                created_at, updated_at
-           FROM acp_agents WHERE user_id = $1 ORDER BY created_at ASC",
+        "SELECT DISTINCT a.id, a.acp_host_id, a.preset, a.name, a.adapter, a.cmd, a.env_json, a.short_tag, a.badge_bg,
+                a.default_model, a.model_options, a.permission_override, a.capabilities, a.status,
+                a.created_at, a.updated_at
+           FROM acp_agents a JOIN acp_host_grants g ON g.host_id = a.acp_host_id AND g.user_id = $1
+          ORDER BY a.created_at ASC",
     )
     .bind(uid)
     .fetch_all(&st.pool)
@@ -742,8 +778,9 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid) -> AppResult<Acp
     let agents = agent_rows.iter().map(agent_from_row).collect();
 
     let ws_rows = sqlx::query(
-        "SELECT id, acp_host_id, cwd, name, branch, branches, created_at, updated_at
-           FROM acp_workspaces WHERE user_id = $1 ORDER BY updated_at DESC, created_at ASC",
+        "SELECT DISTINCT w.id, w.acp_host_id, w.cwd, w.name, w.branch, w.branches, w.created_at, w.updated_at
+           FROM acp_workspaces w JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
+          ORDER BY w.updated_at DESC, w.created_at ASC",
     )
     .bind(uid)
     .fetch_all(&st.pool)
@@ -751,18 +788,23 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid) -> AppResult<Acp
     let workspaces = ws_rows.iter().map(workspace_from_row).collect();
 
     let sess_rows = sqlx::query(
-        "SELECT id, acp_workspace_id, acp_agent_id, title, selected_model, thinking_level,
-                permission_policy, acp_session_key, running, run_id, diffs_json, rpc_logs_json,
-                created_at, updated_at
-           FROM acp_sessions WHERE user_id = $1 ORDER BY updated_at DESC, created_at ASC",
+        "SELECT DISTINCT s.id, s.acp_workspace_id, s.acp_agent_id, s.title, s.selected_model, s.thinking_level,
+                s.permission_policy, s.acp_session_key, s.running, s.run_id, s.diffs_json, s.rpc_logs_json,
+                s.created_at, s.updated_at
+           FROM acp_sessions s JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+           JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
+          ORDER BY s.updated_at DESC, s.created_at ASC",
     )
     .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
     let turn_rows = sqlx::query(
-        "SELECT id, acp_session_id, seq, role, status, payload, created_at, updated_at
-           FROM acp_turns WHERE user_id = $1 ORDER BY acp_session_id, seq ASC",
+        "SELECT DISTINCT t.id, t.acp_session_id, t.seq, t.role, t.status, t.payload, t.created_at, t.updated_at
+           FROM acp_turns t JOIN acp_sessions s ON s.id = t.acp_session_id
+           JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+           JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
+          ORDER BY t.acp_session_id, t.seq ASC",
     )
     .bind(uid)
     .fetch_all(&st.pool)
@@ -778,7 +820,7 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid) -> AppResult<Acp
         .map(|r| {
             let sid: Uuid = r.get("id");
             let turns = turns_by_sess.remove(&sid).unwrap_or_default();
-            session_from_row(r, Some(turns))
+            session_from_row(r, include_turns.then_some(turns))
         })
         .collect();
 

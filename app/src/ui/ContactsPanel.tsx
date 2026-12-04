@@ -9,6 +9,7 @@ import { confirmDialog } from "./Modal";
 import { SkeletonLines } from "./Skeleton";
 import { AZ_INDEX, groupFriendsByLetter } from "./contactsAz";
 import { SearchIcon } from "./icons";
+import { isSupervisorUser } from "./supervisor/supervisorMeta";
 
 /** 搜索结果行：已是好友的给「发消息」，非好友走加好友流程 */
 export function FoundUserRow({
@@ -284,7 +285,15 @@ export default function ContactsPanel() {
                           <div>{u.display_name}</div>
                           <div className="muted">
                             @{u.username} ·{" "}
-                            {u.is_bot ? "机器人" : s.online[u.id] ? "在线" : "离线"}
+                            {isSupervisorUser(u)
+                              ? s.online[u.id]
+                                ? "机器主管 · 在线"
+                                : "机器主管 · 离线"
+                              : u.is_bot
+                                ? "机器人"
+                                : s.online[u.id]
+                                  ? "在线"
+                                  : "离线"}
                           </div>
                         </div>
                         <button className="primary" onClick={() => openDm(u)}>

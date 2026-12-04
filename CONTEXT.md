@@ -28,7 +28,11 @@
 - **SelfConversation（文件传输助手）**：每个用户恰好一个只有自己的会话，用来在自己的设备之间传文件和记备忘。不能拉人、改名、退出或解散。
 - **Forward（转发）**：把一条已有消息复制到自己参与的其他会话。来源名是发送者当时的昵称，之后改名不影响这条标签。同一次操作重试不会产生重复消息。收藏就是转发到自己的文件传输助手。转发的文本不再解析 @；被转发的附件在目标会话克隆一行归转发者所有，但共享物理文件不占转发者配额。
 - **Multi-Account Switcher（多账号切换）**：客户端本地持久化多套服务端地址与登录凭证（同站多号或跨服务器），单活 WebSocket 连接一键切换身份，无需重复输密。
-- **ACP Agent Workspace（ACP 智能体工作区）**：以 **@Host（宿主机器）→ Working Directory（项目目录 `cwd`）→ Session（并发对话）** 三层组织本地或远程 AI Agent。桌面客户端登录后自动建立本机 `role=host` 连接；无头服务器可通过 `--acp-host` CLI 接入。
+- **ACP Agent Workspace（ACP 智能体工作区）**：以 **@Host（宿主机器）→ Working Directory（项目目录 `cwd`）→ Session（并发对话）** 三层组织本地或远程 AI Agent。桌面客户端可独立配对本机嵌入式宿主（切换界面账号不断线）；无头服务器可通过 `chat-host` CLI 接入。
+- **HostGrant（主机团队授权）**：用户在某台宿主机器上的角色（`owner` / `operator` / `viewer`）。支持无单人归属的团队/组织机器，并带**末位 Owner 保护**，防止零所有者死锁。
+- **Machine Supervisor（机器主管）**：绑定到单台在线宿主机器的受管身份账号（`account_kind = supervisor`），每台主机至多一个。不可登录、不出现在普通好友搜索中；对外仅通过显式主动发消息工具写入聊天，不与其它机器人或主管通过 `@` 互相触发。支持多种可插拔驱动（本机 ACP CLI、内置 API 循环、自定义 HTTP Agent）。
+- **SupervisorTask（主管任务）**：机器主管维护的任务账本条目，记录不可篡改的原始指令、执行计划、Worker 进度汇报、预算与超时、跨机委派链（`hop_depth` / `visited_hosts`）及聊天内脱敏任务卡片（未获该主机授权的群成员仅见脱敏状态，不可下钻）。
+- **HandoverBrief（交接摘要）**：Worker 结束一次运行后回传给主管的结构化交接记录，区分为宿主/服务端采集的确定性事实（分支、提交、变更文件与 diffstat、执行命令与退出码、耗时）与模型叙述摘要。
 
 > 注：旧版「会话归档（Archive）」功能已下线并移除；迁移 `0042` 自动清理历史归档状态。
 - **ChatRecord（聊天记录）**：把多条消息合并成一条 `kind=chat_record` 的特殊消息（类似微信「合并转发」）。消息体带一份冻结快照 JSON（标题、来源类型、条目列表），列表与 WS 只下发摘要 `record_preview`，完整快照经 `GET /v1/messages/{id}/record` 取回；嵌套最深 3 层。撤回整条记录会把记录里的附件克隆一并标撤回。批量转发 `POST /v1/messages/forward-batch` 一次可合并（merged）或逐条（separate）转发到多个目标。

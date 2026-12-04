@@ -1,30 +1,39 @@
 import { useEffect, useState } from "react";
-import { acp, isDesktopShell } from "../../api";
+import { acp, isDesktopShell, supervisors } from "../../api";
 import {
   deleteAgentLocalFirst,
+  getHostPairStatus,
   getLocalPolicy,
   isLocalAcpHost,
   mutateAgentLocalFirst,
   mutateSettingsLocalFirst,
+  pairLocalHost,
   probeAgentModelsLocalFirst,
   renameHostLocalFirst,
   setCloudControlEnabled,
   setLocalAllowAll,
+  unpairLocalHost,
 } from "../../acpHost";
 import { applyAcpBootstrap, setState, useApp } from "../../store";
-import type { AcpAgent, AcpPermissionPolicy } from "../../types";
+import type { AcpAgent, AcpHost, AcpPermissionPolicy, HostPairStatus } from "../../types";
+import { openConversation } from "../../ws";
 import { AttachAgentModal } from "../acp/AcpModals";
 import { agentStatusLabel } from "../acp/adapterHint";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
   CpuIcon,
+  KeyIcon,
   PlusIcon,
   RefreshIcon,
   TrashIcon,
+  UsersIcon,
   XIcon,
 } from "../icons";
 import { confirmDialog } from "../Modal";
+import HostGrantsModal from "../supervisor/HostGrantsModal";
+import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
+import { hostRoleLabel, hostRoleRank } from "../supervisor/supervisorMeta";
 
 const GLOBAL_POLICIES: {
   v: AcpPermissionPolicy;
@@ -61,6 +70,11 @@ export default function AgentSettingsSection() {
   const [cloudControl, setCloudControlState] = useState(true);
   const [localPolicyBusy, setLocalPolicyBusy] = useState(false);
   const [cloudControlBusy, setCloudControlBusy] = useState(false);
+  const [pairStatus, setPairStatus] = useState<HostPairStatus | null>(null);
+  const [pairBusy, setPairBusy] = useState(false);
+  const [grantsHost, setGrantsHost] = useState<AcpHost | null>(null);
+  const [supHost, setSupHost] = useState<AcpHost | null>(null);
+  const [infoMsg, setInfoMsg] = useState("");
 
   useEffect(() => {
     if (isDesktopShell()) {
@@ -68,6 +82,9 @@ export default function AgentSettingsSection() {
         setLocalAllowAllState(p.allow_all_local);
         setCloudControlState(p.cloud_control_enabled);
       });
+      void getHostPairStatus()
+        .then(setPairStatus)
+        .catch(() => {});
     }
   }, []);
 
@@ -171,9 +188,82 @@ export default function AgentSettingsSection() {
     }
   };
 
+  const handlePairLocal = async () => {
+    setPairBusy(true);
+    setErr("");
+    setInfoMsg("");
+    try {
+      const next = await pairLocalHost();
+      setPairStatus(next);
+      setInfoMsg("本机已生成独立宿主凭据，切换聊天账号不会断开连接。");
+      void acp
+        .bootstrap()
+        .then((bs) => setState((cur) => applyAcpBootstrap(cur, bs)))
+        .catch(() => {});
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "配对本机宿主失败");
+    } finally {
+      setPairBusy(false);
+    }
+  };
+
+  const handleUnpairLocal = async () => {
+    if (
+      !(await confirmDialog("确定清除本机独立宿主凭据？本机将停止以嵌入式宿主身份连云。", {
+        danger: true,
+        okText: "清除配对",
+      }))
+    ) {
+      return;
+    }
+    setPairBusy(true);
+    setErr("");
+    setInfoMsg("");
+    try {
+      const next = await unpairLocalHost();
+      setPairStatus(next);
+      setInfoMsg("已解除本机独立配对凭据。");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "解除配对失败");
+    } finally {
+      setPairBusy(false);
+    }
+  };
+
+  const handleRotateHostToken = async (host: AcpHost) => {
+    if (
+      !(await confirmDialog(
+        `确定轮换「@${host.name}」的宿主凭据？旧凭据将立即失效，远端无头节点需更新新令牌。`,
+        { danger: true, okText: "轮换凭据" },
+      ))
+    ) {
+      return;
+    }
+    setErr("");
+    setInfoMsg("");
+    try {
+      const bundle = await acp.rotateHostToken(host.id);
+      setInfoMsg(`已轮换 @${host.name} 凭据，新 token 前缀：${bundle.host_token.slice(0, 12)}…`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "轮换宿主凭据失败");
+    }
+  };
+
+  const handleOpenSupervisorDm = async (botUserId: string) => {
+    setErr("");
+    try {
+      const { conversation_id } = await supervisors.openDm(botUserId);
+      setState({ tab: "chats" });
+      openConversation(conversation_id);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "打开主管私聊失败");
+    }
+  };
+
   return (
     <div className="st-container">
       {err && <div className="auth-err">{err}</div>}
+      {infoMsg && <div className="sup-notice-ok">{infoMsg}</div>}
 
       <section className="st-card">
         <div className="st-card-head">
@@ -268,6 +358,49 @@ export default function AgentSettingsSection() {
                 }}
               />
             </div>
+            <div
+              className="row between"
+              style={{
+                marginTop: 12,
+                paddingTop: 12,
+                borderTop: "1px solid var(--border-subtle, rgba(0,0,0,0.08))",
+                gap: 12,
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                  本机独立宿主配对（切换账号不断线）
+                </div>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {pairStatus?.paired
+                    ? `已配对 @${pairStatus.host_name || "本机"}（${pairStatus.online ? "在线" : "离线"}）· 独立宿主凭据与当前登录账号隔离`
+                    : "未配对独立凭据；配对后本机主管与 Agent 在切换界面账号时保持在线。"}
+                </div>
+              </div>
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                {pairStatus?.paired ? (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    disabled={pairBusy}
+                    onClick={() => void handleUnpairLocal()}
+                  >
+                    {pairBusy ? "处理中…" : "解除配对"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-accent"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    disabled={pairBusy || !cloudControl}
+                    onClick={() => void handlePairLocal()}
+                  >
+                    {pairBusy ? "配对中…" : "配对本机"}
+                  </button>
+                )}
+              </div>
+            </div>
           </>
         )}
       </section>
@@ -302,6 +435,8 @@ export default function AgentSettingsSection() {
             {s.acpHosts.map((h) => {
               const open = !collapsedHosts.has(h.id);
               const agents = s.acpAgents.filter((a) => a.host_id === h.id);
+              const isOwner = hostRoleRank(h.my_role) >= 3;
+              const isLocalOnly = h.ip === "Local-Only";
               return (
                 <div key={h.id} className="host-group-card">
                   <div
@@ -309,7 +444,7 @@ export default function AgentSettingsSection() {
                     aria-expanded={open}
                     onClick={() => toggleHost(h.id)}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       {open ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
                       <span
                         className="dot"
@@ -343,43 +478,107 @@ export default function AgentSettingsSection() {
                       )}
                       <span className="acp-chip">{h.os}</span>
                       <span className="acp-chip">
-                        {h.ip === "Local-Only"
+                        {isLocalOnly
                           ? "仅本机"
                           : h.online
                             ? `${h.latency_ms}ms`
                             : "离线"}
                       </span>
+                      {h.my_role && (
+                        <span className={`acp-chip sup-role-${h.my_role}`}>
+                          {hostRoleLabel(h.my_role)}
+                        </span>
+                      )}
+                      {h.is_team && <span className="acp-chip">团队</span>}
+                      {h.supervisor && (
+                        <span
+                          className="acp-chip sup-brief-chip"
+                          title={`机器主管 @${h.supervisor.username}`}
+                        >
+                          <CpuIcon size={11} /> {h.supervisor.display_name}
+                          {h.supervisor.disabled ? "（已停用）" : ""}
+                        </span>
+                      )}
                     </div>
 
-                    <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ padding: "4px 8px", fontSize: 12 }}
-                        onClick={() => setAttachHostId(h.id)}
-                      >
-                        + 添加 Agent
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ padding: "4px 8px", fontSize: 12 }}
-                        onClick={() => {
-                          setHostNameDraft(h.name);
-                          setRenamingHostId(h.id);
-                        }}
-                      >
-                        重命名
-                      </button>
-                      {h.ip !== "Local-Only" && (
+                    <div
+                      className="row"
+                      style={{ gap: 6, flexWrap: "wrap" }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {h.supervisor && (
                         <button
                           type="button"
-                          className="icon-btn"
-                          title="解绑节点"
-                          onClick={() => void removeHost(h.id, h.name)}
+                          className="btn-ghost"
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          onClick={() => void handleOpenSupervisorDm(h.supervisor!.bot_user_id)}
                         >
-                          <TrashIcon size={14} />
+                          发消息
                         </button>
+                      )}
+                      {(isOwner || h.supervisor) && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          onClick={() => setSupHost(h)}
+                        >
+                          <CpuIcon size={12} /> {h.supervisor ? "主管配置" : "开启主管"}
+                        </button>
+                      )}
+                      {!isLocalOnly && (
+                        <button
+                          type="button"
+                          className="btn-ghost sup-inline-btn"
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          onClick={() => setGrantsHost(h)}
+                        >
+                          <UsersIcon /> 团队授权
+                        </button>
+                      )}
+                      {isOwner && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => setAttachHostId(h.id)}
+                          >
+                            + 添加 Agent
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => {
+                              setHostNameDraft(h.name);
+                              setRenamingHostId(h.id);
+                            }}
+                          >
+                            重命名
+                          </button>
+                          {!isLocalOnly && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="轮换宿主凭据"
+                              aria-label="轮换宿主凭据"
+                              onClick={() => void handleRotateHostToken(h)}
+                            >
+                              <KeyIcon size={14} />
+                            </button>
+                          )}
+                          {!isLocalOnly && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="解绑节点"
+                              onClick={() => void removeHost(h.id, h.name)}
+                            >
+                              <TrashIcon size={14} />
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -536,6 +735,22 @@ export default function AgentSettingsSection() {
         <AttachAgentModal
           defaultHostId={attachHostId}
           onClose={() => setAttachHostId(undefined)}
+        />
+      )}
+      {grantsHost && (
+        <HostGrantsModal
+          host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
+          onClose={() => setGrantsHost(null)}
+        />
+      )}
+      {supHost && (
+        <SupervisorConfigModal
+          host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
+          onClose={() => setSupHost(null)}
+          onOpenDm={(convId) => {
+            setState({ tab: "chats" });
+            openConversation(convId);
+          }}
         />
       )}
     </div>

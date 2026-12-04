@@ -35,6 +35,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 base64 = "0.22"
 dirs = "6"
+host-runtime = { path = "../../crates/host-runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.18"

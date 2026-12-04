@@ -34,10 +34,21 @@ import type {
   AcpHostFileContent,
   AcpPermissionPolicy,
   AcpSession,
+  AcpSessionTurnsPage,
   AcpSettings,
   AcpThinkingLevel,
   AcpTurn,
   AcpWorkspace,
+  HostGrantView,
+  HostRole,
+  HostTokenBundle,
+  MemoryProposalView,
+  SupervisorDriverKind,
+  SupervisorScheduleView,
+  SupervisorTaskState,
+  SupervisorTaskView,
+  SupervisorTriggerPolicy,
+  SupervisorView,
   AdminOverview,
   AdminSettings,
   AdminUserView,
@@ -1264,7 +1275,10 @@ export const admin = {
 
 // ---------- ACP Agent Workspace ----------
 export const acp = {
-  bootstrap: () => get<AcpBootstrap>("/acp/bootstrap"),
+  bootstrap: (opts?: { includeTurns?: boolean }) =>
+    get<AcpBootstrap>(
+      opts?.includeTurns === false ? "/acp/bootstrap?include_turns=0" : "/acp/bootstrap",
+    ),
   exportHostSnapshot: (installId: string) =>
     get<{ revision: string; import_id: string | null; snapshot: AcpHostSnapshot } | null>(
       `/acp/local-hosts/${installId}/snapshot`,
@@ -1286,6 +1300,19 @@ export const acp = {
   updateSettings: (default_permission: AcpPermissionPolicy) =>
     put<AcpSettings>("/acp/settings", { default_permission }),
   createPairCode: () => post<{ code: string; expires_in: number }>("/acp/hosts/pair-code"),
+  pairLocal: (body: {
+    install_id: string;
+    host_name?: string;
+    os?: string;
+    roots?: string[];
+  }) => post<HostTokenBundle>("/acp/hosts/pair-local", body),
+  rotateHostToken: (hostId: string) =>
+    post<HostTokenBundle>(`/acp/hosts/${hostId}/rotate-token`, {}),
+  listGrants: (hostId: string) => get<HostGrantView[]>(`/acp/hosts/${hostId}/grants`),
+  upsertGrant: (hostId: string, userId: string, role: HostRole) =>
+    put<HostGrantView>(`/acp/hosts/${hostId}/grants/${userId}`, { role }),
+  deleteGrant: (hostId: string, userId: string) =>
+    del<void>(`/acp/hosts/${hostId}/grants/${userId}`),
   renameHost: (id: string, name: string) => patch<AcpHost>(`/acp/hosts/${id}`, { name }),
   deleteHost: (id: string) => del<void>(`/acp/hosts/${id}`),
   listDirs: (hostId: string, path = "") =>
@@ -1353,6 +1380,17 @@ export const acp = {
     },
   ) => patch<AcpSession>(`/acp/sessions/${id}`, body),
   deleteSession: (id: string) => del<void>(`/acp/sessions/${id}`),
+  getSessionTurns: (
+    sessionId: string,
+    opts?: { afterSeq?: number; beforeSeq?: number; limit?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.afterSeq != null) qs.set("after_seq", String(opts.afterSeq));
+    if (opts?.beforeSeq != null) qs.set("before_seq", String(opts.beforeSeq));
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return get<AcpSessionTurnsPage>(`/acp/sessions/${sessionId}/turns${q ? `?${q}` : ""}`);
+  },
   sendPrompt: (
     sessionId: string,
     body: {
@@ -1431,4 +1469,113 @@ export const acp = {
   },
   fileUrl: (id: string, dl?: boolean) =>
     `${getServer()}/v1/acp/files/${id}${dl ? "?dl=1" : ""}`,
+};
+
+// ---------- Machine Supervisor Agent (ADR-002) ----------
+export const supervisors = {
+  list: () => get<SupervisorView[]>("/supervisors"),
+  create: (
+    hostId: string,
+    body: {
+      username: string;
+      display_name?: string;
+      driver_kind?: SupervisorDriverKind;
+      driver_agent_id?: string | null;
+      driver_config?: Record<string, unknown>;
+      trigger_policy?: SupervisorTriggerPolicy;
+      profile_md?: string;
+      billing_mode?: "me" | "team";
+    },
+  ) => post<SupervisorView>(`/acp/hosts/${hostId}/supervisor`, body),
+  get: (botUserId: string) => get<SupervisorView>(`/supervisors/${botUserId}`),
+  update: (
+    botUserId: string,
+    body: {
+      display_name?: string;
+      driver_kind?: SupervisorDriverKind;
+      driver_agent_id?: string | null;
+      driver_config?: Record<string, unknown>;
+      trigger_policy?: SupervisorTriggerPolicy;
+      allowed_sender_ids?: string[];
+      notify_conv_ids?: string[];
+      profile_md?: string;
+      expected_profile_version?: number;
+      max_parallel_workers?: number;
+      max_hop_depth?: number;
+      disabled?: boolean;
+    },
+  ) => patch<SupervisorView>(`/supervisors/${botUserId}`, body),
+  remove: (botUserId: string) => del<void>(`/supervisors/${botUserId}`),
+  openDm: (botUserId: string) => post<{ conversation_id: string }>(`/supervisors/${botUserId}/dm`, {}),
+  listTasks: (
+    botUserId: string,
+    opts?: { conversationId?: string; state?: SupervisorTaskState; limit?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.conversationId) qs.set("conversation_id", opts.conversationId);
+    if (opts?.state) qs.set("state", opts.state);
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return get<SupervisorTaskView[]>(`/supervisors/${botUserId}/tasks${q ? `?${q}` : ""}`);
+  },
+  listAllTasks: (opts?: {
+    conversationId?: string;
+    state?: SupervisorTaskState;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts?.conversationId) qs.set("conversation_id", opts.conversationId);
+    if (opts?.state) qs.set("state", opts.state);
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return get<SupervisorTaskView[]>(`/supervisor-tasks${q ? `?${q}` : ""}`);
+  },
+  getTask: (taskId: string) => get<SupervisorTaskView>(`/supervisor-tasks/${taskId}`),
+  cancelTask: (taskId: string, reason?: string) =>
+    post<SupervisorTaskView>(`/supervisor-tasks/${taskId}/cancel`, reason ? { reason } : {}),
+  listSchedules: (botUserId: string) =>
+    get<SupervisorScheduleView[]>(`/supervisors/${botUserId}/schedules`),
+  createSchedule: (
+    botUserId: string,
+    body: {
+      conversation_id: string;
+      name: string;
+      schedule_kind: "once" | "interval" | "cron";
+      interval_secs?: number;
+      cron_expr?: string;
+      run_at?: string;
+      prompt: string;
+      max_runs?: number;
+      expires_at?: string;
+    },
+  ) => post<SupervisorScheduleView>(`/supervisors/${botUserId}/schedules`, body),
+  updateSchedule: (
+    botUserId: string,
+    schedId: string,
+    body: {
+      name?: string;
+      enabled?: boolean;
+      interval_secs?: number;
+      cron_expr?: string;
+      prompt?: string;
+      max_runs?: number | null;
+    },
+  ) => patch<SupervisorScheduleView>(`/supervisors/${botUserId}/schedules/${schedId}`, body),
+  deleteSchedule: (botUserId: string, schedId: string) =>
+    del<void>(`/supervisors/${botUserId}/schedules/${schedId}`),
+  listMemoryProposals: (botUserId: string) =>
+    get<MemoryProposalView[]>(`/supervisors/${botUserId}/memory-proposals`),
+  decideMemoryProposal: (botUserId: string, eventId: string, approve: boolean) =>
+    post<SupervisorView>(`/supervisors/${botUserId}/memory-proposals/${eventId}/decide`, {
+      approve,
+    }),
+  emitEvent: (
+    botUserId: string,
+    body: {
+      title: string;
+      detail?: string;
+      conversation_id?: string;
+      dedupe_key?: string;
+    },
+  ) => post<{ event_id: string; queued: boolean }>(`/supervisors/${botUserId}/events`, body),
 };
