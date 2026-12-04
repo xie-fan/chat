@@ -1182,6 +1182,7 @@ fn is_allowlisted_probe_invocation(prog: &str, args: &[String]) -> bool {
         "codex-acp" | "claude-agent-acp" => args.is_empty(),
         "gemini" => args.len() == 1 && args[0] == "--acp",
         "opencode" => args.len() == 1 && args[0] == "acp",
+        "agy" => args.len() == 1 && args[0] == "acp",
         "pi" => {
             args.is_empty()
                 || (args.len() == 1 && args[0] == "--mode=rpc")
@@ -1658,6 +1659,18 @@ mod tests {
         ));
         assert!(can_auto_probe_agent(
             "pi --mode rpc",
+            &safe_env,
+            &trust,
+            &untrusted_gate
+        ));
+        assert!(can_auto_probe_agent(
+            "agy acp",
+            &safe_env,
+            &trust,
+            &untrusted_gate
+        ));
+        assert!(!can_auto_probe_agent(
+            "agy acp --dangerously-skip-permissions",
             &safe_env,
             &trust,
             &untrusted_gate

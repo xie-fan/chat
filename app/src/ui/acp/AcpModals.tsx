@@ -31,6 +31,7 @@ const PRESETS: {
   { id: "gemini", label: "Gemini CLI", name: "Gemini CLI", cmd: "gemini --acp" },
   { id: "opencode", label: "OpenCode", name: "OpenCode", cmd: "opencode acp" },
   { id: "pi", label: "Pi", name: "Pi", cmd: "pi --mode rpc" },
+  { id: "antigravity", label: "Antigravity", name: "Antigravity", cmd: "agy acp" },
   { id: "custom", label: "自定义 ACP", name: "Custom Agent", cmd: "" },
 ];
 

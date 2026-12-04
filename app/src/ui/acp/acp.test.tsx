@@ -5,6 +5,7 @@ import {
   pendingAcpApprovalsCount,
   type AppState,
 } from "../../store";
+import { localPresetMeta } from "../../acpLocalVault";
 import { nextQuickTheme, resolveRenderedDark } from "../../theme";
 import type { AcpAgent, AcpBootstrap, AcpHost, AcpSession, AcpTurn, AcpWorkspace } from "../../types";
 import { groupTurnsForDisplay } from "./AcpTurnView";
@@ -230,6 +231,13 @@ describe("ACP adapter auto-install hints & status labels", () => {
     expect(autoInstallPackageForCmd("gemini --acp")).toBeNull();
     expect(autoInstallPackageForCmd("opencode acp")).toBeNull();
     expect(autoInstallPackageForCmd("pi --mode rpc")).toBeNull();
+    expect(autoInstallPackageForCmd("agy acp")).toBeNull();
+    expect(localPresetMeta("antigravity")).toEqual({
+      short_tag: "AGY",
+      badge_bg: "from-sky-500 to-blue-600",
+      adapter: "agy acp",
+      capabilities: ["fs.read", "fs.write", "terminal.run"],
+    });
     expect(autoInstallPackageForCmd("C:\\tools\\codex-acp.cmd")).toBeNull();
     expect(autoInstallPackageForCmd("/usr/local/bin/codex-acp")).toBeNull();
     expect(autoInstallPackageForCmd("")).toBeNull();

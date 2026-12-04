@@ -174,6 +174,14 @@ pub(crate) fn preset_defaults(preset: &str) -> PresetDefaults {
                 "diff.stream".into(),
             ],
         },
+        "antigravity" => PresetDefaults {
+            short_tag: "AGY",
+            badge_bg: "from-sky-500 to-blue-600",
+            adapter: "agy acp",
+            default_model: "Default Model",
+            model_options: vec!["Default Model".into()],
+            capabilities: vec!["fs.read".into(), "fs.write".into(), "terminal.run".into()],
+        },
         _ => PresetDefaults {
             short_tag: "AG",
             badge_bg: "from-indigo-500 to-sky-500",
@@ -813,7 +821,7 @@ mod tests {
 
     #[test]
     fn preset_defaults_use_neutral_placeholder_until_probed() {
-        for id in ["claude", "codex", "gemini", "opencode", "pi", "custom"] {
+        for id in ["claude", "codex", "gemini", "opencode", "pi", "antigravity", "custom"] {
             let p = preset_defaults(id);
             assert_eq!(p.default_model, "Default Model");
             assert_eq!(p.model_options, vec!["Default Model".to_string()]);
@@ -823,6 +831,12 @@ mod tests {
         assert_eq!(pi.adapter, "pi-rpc");
         assert!(pi.capabilities.contains(&"fs.read".to_string()));
         assert!(pi.capabilities.contains(&"terminal.run".to_string()));
+
+        let agy = preset_defaults("antigravity");
+        assert_eq!(agy.short_tag, "AGY");
+        assert_eq!(agy.adapter, "agy acp");
+        assert!(agy.capabilities.contains(&"fs.read".to_string()));
+        assert!(agy.capabilities.contains(&"terminal.run".to_string()));
     }
 
     #[test]

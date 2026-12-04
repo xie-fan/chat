@@ -275,6 +275,13 @@ export function localPresetMeta(preset: string) {
         adapter: "pi-rpc",
         capabilities: ["fs.read", "fs.write", "terminal.run", "diff.stream"],
       };
+    case "antigravity":
+      return {
+        short_tag: "AGY",
+        badge_bg: "from-sky-500 to-blue-600",
+        adapter: "agy acp",
+        capabilities: ["fs.read", "fs.write", "terminal.run"],
+      };
     default:
       return {
         short_tag: "AG",
