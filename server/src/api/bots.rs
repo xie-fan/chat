@@ -166,8 +166,8 @@ pub(super) async fn create_bot(
     }
     // 密码哈希填不可解析的占位：verify_password 恒 false，bot 无法登录
     let bot = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO users (username, display_name, password_hash, bot_owner_id)
-         VALUES ($1, $2, '!', $3) RETURNING id",
+        "INSERT INTO users (username, display_name, password_hash, bot_owner_id, account_kind)
+         VALUES ($1, $2, '!', $3, 'bot') RETURNING id",
     )
     .bind(username)
     .bind(&display)
@@ -477,7 +477,7 @@ async fn take_updates(st: &SharedState, bot: Uuid, limit: usize) -> AppResult<Ve
            LEFT JOIN LATERAL (
                SELECT msg.id, msg.seq FROM messages msg JOIN users s ON s.id = msg.sender_id
                 WHERE msg.conversation_id = m.conversation_id AND msg.seq > m.delivered_seq
-                  AND msg.deleted_at IS NULL AND s.bot_owner_id IS NULL
+                  AND msg.deleted_at IS NULL AND s.account_kind = 'human'
                   AND (c.type = 'dm' OR EXISTS(SELECT 1 FROM message_mentions mm
                                                 WHERE mm.message_id = msg.id AND mm.user_id = $1))
                 ORDER BY msg.seq
@@ -587,7 +587,7 @@ pub(crate) fn dispatch(st: &SharedState, conv: Uuid, msg: &MessageView) {
                JOIN users s ON s.id = $2
                JOIN users bu ON bu.id = b.user_id
                JOIN users o ON o.id = b.owner_id
-              WHERE b.user_id <> $2 AND s.bot_owner_id IS NULL
+              WHERE b.user_id <> $2 AND s.account_kind = 'human'
                 AND bu.disabled_at IS NULL AND o.disabled_at IS NULL
                 AND (c.type = 'dm' OR b.user_id = ANY($3))",
         )
@@ -600,9 +600,10 @@ pub(crate) fn dispatch(st: &SharedState, conv: Uuid, msg: &MessageView) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, "bot dispatch lookup failed");
-                return;
+                Vec::new()
             }
         };
+        crate::supervisor::dispatcher::dispatch_chat_message(&st, conv, &msg).await;
         drop(storage);
         for (bot, url, secret, kind) in targets {
             if let Some(w) = st.bot_wake.get(&bot) {

@@ -244,6 +244,8 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
             post(crate::backup::restore).layer(DefaultBodyLimit::disable()),
         )
         .nest("/acp", crate::acp::routes::router(cfg))
+        .merge(crate::supervisor::routes::router())
+        .nest("/supervisor-tools", crate::supervisor::tools::router())
     // （维护模式闸在 build_router 里 .layer 到 /v1 子路由上：from_fn_with_state 需要 state）
 }
 

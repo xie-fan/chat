@@ -59,6 +59,7 @@ pub struct AcpHostConn {
     pub sid: Option<Uuid>,
     pub tx: mpsc::Sender<ConnMsg>,
     pub run_ids: bool,
+    pub run_survival: bool,
 }
 
 pub struct AppState {
@@ -106,6 +107,19 @@ pub struct AppState {
     /// bot id → 在 GET /bot/updates 上长轮询的请求；有发给它的新消息时 notify_waiters 叫醒。
     /// 和 conns 一样是单实例内存状态。
     pub bot_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
+    /// 机器主管事件调度唤醒信号
+    pub supervisor_wake: tokio::sync::Notify,
+    /// `acp_cli` 驱动等待宿主回传 `wakeup_done` 的一次性通道：wakeup_id -> sender
+    pub wakeup_waiters: DashMap<Uuid, tokio::sync::oneshot::Sender<crate::supervisor::WakeupOutcome>>,
+    /// 单次唤醒内 `post_message` 计数（硬上限 5 条）
+    pub wakeup_msg_counts: DashMap<Uuid, usize>,
+    /// 宿主事件流 `host_seq` 去重高水位：(session_id, run_id) -> last_host_seq
+    pub host_seq_hwm: DashMap<(Uuid, Uuid), u64>,
+    /// 可选工具 API 基础 URL 覆盖（集成测试或反向代理场景注入）
+    pub supervisor_tool_base_url: tokio::sync::RwLock<Option<String>>,
+    /// 是否允许 `builtin_api`/`custom_http` 驱动访问 loopback/私网地址（默认 false 防 SSRF；
+    /// 自托管 Ollama/vLLM 可通过 `SUPERVISOR_ALLOW_PRIVATE_URLS=true` 显式开启）。
+    pub allow_private_driver_urls: AtomicBool,
 }
 
 impl AppState {
@@ -143,6 +157,15 @@ impl AppState {
             storage_barrier: Default::default(),
             backup_busy: AtomicBool::new(false),
             bot_wake: DashMap::new(),
+            supervisor_wake: tokio::sync::Notify::new(),
+            wakeup_waiters: DashMap::new(),
+            wakeup_msg_counts: DashMap::new(),
+            host_seq_hwm: DashMap::new(),
+            supervisor_tool_base_url: tokio::sync::RwLock::new(None),
+            allow_private_driver_urls: AtomicBool::new(
+                std::env::var("SUPERVISOR_ALLOW_PRIVATE_URLS")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            ),
         })
     }
 
@@ -165,6 +188,21 @@ impl AppState {
         tx: mpsc::Sender<ConnMsg>,
         run_ids: bool,
     ) -> bool {
+        self.register_acp_host_with_caps(host_id, uid, token_id, conn_id, sid, tx, run_ids, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_acp_host_with_caps(
+        &self,
+        host_id: Uuid,
+        uid: Option<Uuid>,
+        token_id: Option<Uuid>,
+        conn_id: Uuid,
+        sid: Option<Uuid>,
+        tx: mpsc::Sender<ConnMsg>,
+        run_ids: bool,
+        run_survival: bool,
+    ) -> bool {
         if let Some(prev) = self.acp_hosts.insert(
             host_id,
             AcpHostConn {
@@ -174,6 +212,7 @@ impl AppState {
                 sid,
                 tx,
                 run_ids,
+                run_survival,
             },
         ) {
             let frame = serde_json::json!({ "type": "host_superseded" }).to_string();

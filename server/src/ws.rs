@@ -114,12 +114,17 @@ pub async fn handle_session(
             st.send_to_users(&watchers, &p);
         }
     }
-    // 告知本连接：我的观察者中谁在线
-    let online: Vec<Uuid> = watchers
+    // 告知本连接：我的观察者中谁在线（含宿主在线的机器主管）
+    let mut online: Vec<Uuid> = watchers
         .iter()
         .copied()
         .filter(|w| st.is_online(*w))
         .collect();
+    for sup_id in crate::supervisor::online_supervisor_ids(&st, &watchers).await {
+        if !online.contains(&sup_id) {
+            online.push(sup_id);
+        }
+    }
     let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::PresenceInit { online })));
 
     let (mut sink, mut stream) = socket.split();
@@ -621,6 +626,7 @@ async fn user_public(st: &SharedState, uid: Uuid) -> Result<UserPublic, (&'stati
             avatar_version,
             has_avatar,
             is_bot: false,
+            account_kind: "human".to_string(),
         },
     )
     .map_err(|_| ws_err("internal", "db error"))

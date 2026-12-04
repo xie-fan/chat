@@ -49,6 +49,12 @@ jobs:
           workspaces: |
             server
             app/src-tauri
+            crates/host-runtime
+            crates/host-cli
+      - name: Host Runtime 单测与 Headless CLI 检查
+        run: |
+          cargo test --manifest-path crates/host-runtime/Cargo.toml
+          cargo check --manifest-path crates/host-cli/Cargo.toml
       - name: 服务端集成与迁移测试
         working-directory: server
         run: cargo test --locked

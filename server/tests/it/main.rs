@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 mod acp;
 mod acp_transfer;
 mod acp_grants;
+mod supervisor;
 mod admin;
 mod announcements;
 mod attachments;

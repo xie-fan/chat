@@ -288,6 +288,7 @@ impl MsgViewRow {
             recalled_by_name: self.recalled_by_name,
             // 只有 REST 撤回响应的上传者视角才填；普通视图/广播恒 None
             recalled_attachment_id: None,
+            supervisor_card: None,
         }
     }
 }
@@ -310,7 +311,9 @@ pub async fn messages_after(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|r| r.into_view(viewer)).collect())
+    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
+    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    Ok(out)
 }
 
 pub async fn messages_before(
@@ -332,7 +335,9 @@ pub async fn messages_before(
     .fetch_all(pool)
     .await?;
     rows.reverse();
-    Ok(rows.into_iter().map(|r| r.into_view(viewer)).collect())
+    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
+    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    Ok(out)
 }
 
 pub async fn messages_latest(
@@ -352,7 +357,9 @@ pub async fn messages_latest(
     .fetch_all(pool)
     .await?;
     rows.reverse();
-    Ok(rows.into_iter().map(|r| r.into_view(viewer)).collect())
+    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
+    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    Ok(out)
 }
 
 /// ILIKE 子串匹配的字面量转义（% _ \ 不当通配符），两处搜索共用
@@ -454,10 +461,9 @@ pub async fn search_global(
             .await?;
     // ANY 不保序：按候选口径重排（created_at DESC, id DESC）
     rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-    Ok((
-        rows.into_iter().map(|r| r.into_view(viewer)).collect(),
-        has_more,
-    ))
+    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
+    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    Ok((out, has_more))
 }
 
 /// 重连批量刷新：按 id 回读当前读模型（墓碑/正文/reaction/回复预览均以库为准）。
@@ -477,7 +483,9 @@ pub async fn messages_by_ids(
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|r| r.into_view(viewer)).collect())
+    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
+    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    Ok(out)
 }
 
 /// 文件传输助手：每人一个 type='self' 单人会话（owner_id=本人、唯一成员 owner）。

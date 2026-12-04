@@ -12,6 +12,7 @@ pub(super) struct MemberRow {
     avatar_version: i32,
     has_avatar: bool,
     is_bot: bool,
+    account_kind: String,
 }
 
 // ---------- conversations ----------
@@ -35,6 +36,7 @@ pub(super) struct ConvRow {
     peer_avatar_version: Option<i32>,
     peer_has_avatar: Option<bool>,
     peer_is_bot: Option<bool>,
+    peer_account_kind: Option<String>,
     m_id: Option<Uuid>,
     m_seq: Option<i64>,
     m_sender_id: Option<Uuid>,
@@ -93,7 +95,7 @@ pub(super) async fn list_conversations(
                 p.id AS peer_id, p.username::text AS peer_username, p.display_name AS peer_display,
                 p.role AS peer_role, p.last_seen_at AS peer_last_seen,
                 p.avatar_version AS peer_avatar_version, p.has_avatar AS peer_has_avatar,
-                p.is_bot AS peer_is_bot,
+                p.is_bot AS peer_is_bot, p.account_kind AS peer_account_kind,
                 lm.id AS m_id, lm.seq AS m_seq, lm.sender_id AS m_sender_id,
                 lm.sender_username AS m_sender_username, lm.sender_name AS m_sender_name,
                 lm.content AS m_content, lm.kind AS m_kind, lm.created_at AS m_created_at,
@@ -121,7 +123,8 @@ pub(super) async fn list_conversations(
            LEFT JOIN LATERAL (
                SELECT u.id, u.username, u.display_name, u.role,
                       u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
-                      u.bot_owner_id IS NOT NULL AS is_bot,
+                      (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
+                      u.account_kind,
                       -- last_seen_at 属于 presence：删好友后保留的只读 DM 不得继续暴露
                       CASE WHEN EXISTS(SELECT 1 FROM friendships f
                                         WHERE (f.user_a = $1 AND f.user_b = u.id)
@@ -158,7 +161,7 @@ pub(super) async fn list_conversations(
     .fetch_all(&st.pool)
     .await?;
 
-    let out = rows
+    let mut out: Vec<ConversationView> = rows
         .into_iter()
         .map(|r| {
             let peer = r.peer_id.map(|id| UserPublic {
@@ -170,6 +173,7 @@ pub(super) async fn list_conversations(
                 avatar_version: r.peer_avatar_version.unwrap_or(0),
                 has_avatar: r.peer_has_avatar.unwrap_or(false),
                 is_bot: r.peer_is_bot.unwrap_or(false),
+                account_kind: r.peer_account_kind.unwrap_or_else(|| "human".into()),
             });
             let last_message = r.m_id.map(|id| MessageView {
                 id,
@@ -222,6 +226,7 @@ pub(super) async fn list_conversations(
                 recalled_by_name: r.m_recalled_by_name.clone(),
                 // 会话列表预览永不携带撤回附件 id（广播同理不泄露）
                 recalled_attachment_id: None,
+                supervisor_card: None,
             });
             ConversationView {
                 id: r.id,
@@ -250,6 +255,23 @@ pub(super) async fn list_conversations(
             }
         })
         .collect();
+    // 批量水合会话列表末条消息中的 supervisor_card（单次查询，零 N+1）
+    let mut card_indices = Vec::new();
+    let mut card_msgs = Vec::new();
+    for (idx, c) in out.iter().enumerate() {
+        if let Some(lm) = &c.last_message {
+            if lm.kind == "supervisor_card" && lm.deleted_at.is_none() {
+                card_indices.push(idx);
+                card_msgs.push(lm.clone());
+            }
+        }
+    }
+    if !card_msgs.is_empty() {
+        crate::supervisor::hydrate_supervisor_cards(&st.pool, uid, &mut card_msgs).await;
+        for (idx, hydrated) in card_indices.into_iter().zip(card_msgs) {
+            out[idx].last_message = Some(hydrated);
+        }
+    }
     Ok(Json(out))
 }
 
@@ -383,7 +405,8 @@ pub(super) async fn conversation_detail(
     let members = sqlx::query_as::<_, MemberRow>(
         "SELECT u.id, u.username::text AS username, u.display_name, u.role AS urole, u.last_seen_at,
                 m.role, m.joined_at, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
-                u.bot_owner_id IS NOT NULL AS is_bot
+                (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
+                u.account_kind
            FROM memberships m JOIN users u ON u.id = m.user_id
           WHERE m.conversation_id = $1 ORDER BY m.joined_at",
     )
@@ -410,6 +433,7 @@ pub(super) async fn conversation_detail(
                     avatar_version: r.avatar_version,
                     has_avatar: r.has_avatar,
                     is_bot: r.is_bot,
+                    account_kind: r.account_kind,
                 },
                 role: r.role,
                 joined_at: r.joined_at,
@@ -534,7 +558,7 @@ pub(super) async fn leave_conversation(
     // bot 不接任群主、也不撑着群：只剩 bot 时群随最后一个人解散
     let others = sqlx::query_scalar::<_, Uuid>(
         "SELECT m.user_id FROM memberships m JOIN users u ON u.id = m.user_id
-         WHERE m.conversation_id = $1 AND m.user_id <> $2 AND u.bot_owner_id IS NULL
+         WHERE m.conversation_id = $1 AND m.user_id <> $2 AND u.account_kind = 'human'
          ORDER BY m.joined_at",
     )
     .bind(conv)
@@ -825,10 +849,11 @@ pub(super) async fn list_pins(
     .fetch_all(&st.pool)
     .await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
-    let views = domain::pinned_message_views(&st.pool, conv, uid, &ids).await?;
+    let mut views = domain::pinned_message_views(&st.pool, conv, uid, &ids).await?;
+    crate::supervisor::hydrate_supervisor_cards(&st.pool, uid, &mut views).await;
     let mut by_id: std::collections::HashMap<Uuid, MessageView> =
         views.into_iter().map(|m| (m.id, m)).collect();
-    let out = rows
+    let out: Vec<PinEntry> = rows
         .into_iter()
         .filter_map(|(id, name, pinned_at)| {
             by_id.remove(&id).map(|message| PinEntry {
@@ -973,7 +998,7 @@ pub(super) async fn transfer_ownership(
         return Err(AppError::bad_request("target is already the owner"));
     }
     let target_is_bot =
-        sqlx::query_scalar::<_, bool>("SELECT bot_owner_id IS NOT NULL FROM users WHERE id = $1")
+        sqlx::query_scalar::<_, bool>("SELECT account_kind <> 'human' FROM users WHERE id = $1")
             .bind(req.user_id)
             .fetch_one(&mut *tx)
             .await?;

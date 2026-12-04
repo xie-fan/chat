@@ -14,6 +14,7 @@ pub mod push;
 pub mod sessions;
 pub mod settings;
 pub mod state;
+pub mod supervisor;
 pub mod ws;
 
 use axum::{response::IntoResponse, Router};
@@ -103,6 +104,7 @@ pub async fn run() {
     }
 
     let state = AppState::new_with_fcm(pool.clone(), cfg.clone(), fcm::FcmFile::from_env());
+    supervisor::dispatcher::spawn_background_loops(state.clone());
     let app = build_router(state.clone(), &cfg);
 
     // 撤回附件 & 未关联的过期 ACP 附件定时清扫（默认每小时）：

@@ -330,9 +330,9 @@ async fn rotate_host_token(State(st): State<SharedState>, headers: HeaderMap, Pa
 struct HostGrantView { host_id: Uuid, user: UserPublic, role: String, created_at: chrono::DateTime<chrono::Utc> }
 
 async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<HostGrantView>> {
-    let rows = sqlx::query("SELECT g.host_id,g.role,g.created_at,u.id,u.username,u.display_name,u.role AS user_role,u.last_seen_at,u.avatar_version,u.avatar_path IS NOT NULL AS has_avatar,u.bot_owner_id IS NOT NULL AS is_bot FROM acp_host_grants g JOIN users u ON u.id=g.user_id WHERE g.host_id=$1 ORDER BY CASE g.role WHEN 'owner' THEN 3 WHEN 'operator' THEN 2 ELSE 1 END DESC,g.created_at ASC")
+    let rows = sqlx::query("SELECT g.host_id,g.role,g.created_at,u.id,u.username,u.display_name,u.role AS user_role,u.last_seen_at,u.avatar_version,u.avatar_path IS NOT NULL AS has_avatar,(u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,u.account_kind FROM acp_host_grants g JOIN users u ON u.id=g.user_id WHERE g.host_id=$1 ORDER BY CASE g.role WHEN 'owner' THEN 3 WHEN 'operator' THEN 2 ELSE 1 END DESC,g.created_at ASC")
         .bind(host_id).fetch_all(pool).await?;
-    Ok(rows.into_iter().map(|r| HostGrantView { host_id:r.get("host_id"), role:r.get("role"), created_at:r.get("created_at"), user:UserPublic { id:r.get("id"), username:r.get("username"), display_name:r.get("display_name"), role:r.get("user_role"), last_seen_at:r.get("last_seen_at"), avatar_version:r.get("avatar_version"), has_avatar:r.get("has_avatar"), is_bot:r.get("is_bot") }}).collect())
+    Ok(rows.into_iter().map(|r| HostGrantView { host_id:r.get("host_id"), role:r.get("role"), created_at:r.get("created_at"), user:UserPublic { id:r.get("id"), username:r.get("username"), display_name:r.get("display_name"), role:r.get("user_role"), last_seen_at:r.get("last_seen_at"), avatar_version:r.get("avatar_version"), has_avatar:r.get("has_avatar"), is_bot:r.get("is_bot"), account_kind:r.get("account_kind") }}).collect())
 }
 
 async fn list_host_grants(State(st): State<SharedState>, headers: HeaderMap, Path(host_id): Path<Uuid>) -> AppResult<Json<Vec<HostGrantView>>> {
@@ -1467,18 +1467,17 @@ async fn send_prompt(
     let claimed = sqlx::query(
         "UPDATE acp_sessions
             SET running = true,
-                run_id = $6,
+                run_id = $5,
                 selected_model = $2,
                 thinking_level = $3,
                 permission_policy = $4,
                 updated_at = now()
-          WHERE id = $1 AND user_id = $5 AND running = false",
+          WHERE id = $1 AND running = false",
     )
     .bind(sess_id)
     .bind(&model)
     .bind(&thinking_level)
     .bind(&permission_policy)
-    .bind(uid)
     .bind(run_id)
     .execute(&mut *tx)
     .await?
@@ -1757,7 +1756,7 @@ async fn reply_permission(
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Operator).await?;
     let _lifecycle = st.lock_acp_host(host_id).await;
     let row = sqlx::query(
-        "SELECT t.id, t.acp_session_id, t.role, t.status, t.payload, s.running, s.run_id
+        "SELECT t.id, t.acp_session_id, t.role, t.status, t.payload, s.running, s.run_id, s.task_id
            FROM acp_turns t
            JOIN acp_sessions s ON s.id = t.acp_session_id
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
@@ -1773,12 +1772,34 @@ async fn reply_permission(
     let sess_id: Uuid = row.get("acp_session_id");
     let running: bool = row.get("running");
     let run_id: Option<Uuid> = row.get("run_id");
+    let task_id: Option<Uuid> = row.try_get("task_id").ok().flatten();
     let mut payload: Value = row.get("payload");
     if role != "permission" {
         return Err(AppError::bad_request("turn is not a permission request"));
     }
     if !running || status != "pending" || payload["run_id"] != json!(run_id) {
         return Err(AppError::conflict("permission already resolved"));
+    }
+    if let Some(exp_s) = payload["expires_at"].as_str() {
+        if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s) {
+            if exp.with_timezone(&chrono::Utc) <= chrono::Utc::now() {
+                let _ = sqlx::query(
+                    "UPDATE acp_turns
+                        SET status = 'rejected',
+                            payload = payload || jsonb_build_object('chosen_option', 'expired'),
+                            updated_at = now()
+                      WHERE id = $1 AND status = 'pending'",
+                )
+                .bind(turn_id)
+                .execute(&st.pool)
+                .await;
+                return Err(AppError::coded(
+                    StatusCode::GONE,
+                    "approval_expired",
+                    "permission request expired",
+                ));
+            }
+        }
     }
 
     let req_id = payload["req_id"].as_str().unwrap_or("").to_string();
@@ -1820,6 +1841,36 @@ async fn reply_permission(
             })
             .to_string(),
         ));
+    }
+
+    if let Some(tid) = task_id {
+        let still_pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM acp_turns
+              WHERE acp_session_id = $1 AND role = 'permission' AND status = 'pending'",
+        )
+        .bind(sess_id)
+        .fetch_one(&st.pool)
+        .await
+        .unwrap_or(0);
+        if still_pending == 0 {
+            let res = sqlx::query(
+                "UPDATE supervisor_tasks
+                    SET state = 'running',
+                        approval_waiting_since = NULL,
+                        last_activity_at = now(),
+                        updated_at = now()
+                  WHERE id = $1 AND state = 'waiting_permission'",
+            )
+            .bind(tid)
+            .execute(&st.pool)
+            .await;
+            if res.is_ok_and(|r| r.rows_affected() > 0) {
+                if let Ok(tv) = crate::supervisor::load_task_view(&st.pool, tid).await {
+                    crate::supervisor::broadcast_task_upserted(&st, &tv);
+                    let _ = crate::supervisor::sync_task_card(&st, &tv).await;
+                }
+            }
+        }
     }
 
     Ok(Json(turn_view))

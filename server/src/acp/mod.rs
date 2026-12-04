@@ -20,6 +20,18 @@ pub struct AcpSettingsView {
     pub default_permission: String,
 }
 
+fn default_session_origin() -> String {
+    "direct".to_string()
+}
+
+fn default_host_role() -> String {
+    "owner".to_string()
+}
+
+fn default_owner_count() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpHostView {
     pub id: Uuid,
@@ -30,9 +42,14 @@ pub struct AcpHostView {
     pub online: bool,
     pub latency_ms: i32,
     pub last_seen: DateTime<Utc>,
+    #[serde(default = "default_host_role")]
     pub my_role: String,
+    #[serde(default = "default_owner_count")]
     pub owner_count: i64,
+    #[serde(default)]
     pub is_team: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<crate::supervisor::SupervisorBrief>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +80,10 @@ pub struct AcpWorkspaceView {
     pub name: String,
     pub branch: String,
     pub branches: Vec<String>,
+    #[serde(default)]
+    pub write_lease_task_id: Option<Uuid>,
+    #[serde(default)]
+    pub write_lease_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -94,6 +115,14 @@ pub struct AcpSessionView {
     pub run_id: Option<Uuid>,
     pub diffs: Value,
     pub rpc_logs: Value,
+    #[serde(default = "default_session_origin")]
+    pub origin: String,
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
+    #[serde(default)]
+    pub last_resume_state: Option<String>,
+    #[serde(default)]
+    pub queued_followups: usize,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,6 +431,7 @@ fn host_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> AcpHostView {
         my_role: row.try_get("my_role").unwrap_or_else(|_| "owner".to_string()),
         owner_count,
         is_team: has_team_grant || owner_count > 1,
+        supervisor: None,
     }
 }
 
@@ -422,7 +452,11 @@ pub(crate) async fn load_host(
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("host not found"))?;
-    Ok(host_from_row(st, &row))
+    let mut view = host_from_row(st, &row);
+    view.supervisor = crate::supervisor::load_briefs_for_hosts(&st.pool, &[host_id])
+        .await
+        .remove(&host_id);
+    Ok(view)
 }
 
 fn json_string_vec(v: Value) -> Vec<String> {
@@ -669,6 +703,8 @@ fn workspace_from_row(row: &sqlx::postgres::PgRow) -> AcpWorkspaceView {
         name: row.get("name"),
         branch: row.get("branch"),
         branches: json_string_vec(row.get("branches")),
+        write_lease_task_id: row.try_get("write_lease_task_id").ok().flatten(),
+        write_lease_until: row.try_get("write_lease_until").ok().flatten(),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -680,7 +716,7 @@ pub(crate) async fn load_workspace(
     ws_id: Uuid,
 ) -> AppResult<AcpWorkspaceView> {
     let row = sqlx::query(
-        "SELECT id, acp_host_id, cwd, name, branch, branches, created_at, updated_at
+        "SELECT id, acp_host_id, cwd, name, branch, branches, write_lease_task_id, write_lease_until, created_at, updated_at
            FROM acp_workspaces w WHERE w.id = $1
              AND EXISTS (SELECT 1 FROM acp_host_grants g WHERE g.host_id = w.acp_host_id AND g.user_id = $2)",
     )
@@ -722,6 +758,16 @@ pub(crate) fn session_from_row(
         run_id: row.get("run_id"),
         diffs: row.get("diffs_json"),
         rpc_logs: row.get("rpc_logs_json"),
+        origin: row
+            .try_get::<String, _>("origin")
+            .unwrap_or_else(|_| "direct".to_string()),
+        task_id: row.try_get("task_id").ok().flatten(),
+        last_resume_state: row.try_get("last_resume_state").ok().flatten(),
+        queued_followups: row
+            .try_get::<Value, _>("followup_queue")
+            .ok()
+            .and_then(|v| v.as_array().map(Vec::len))
+            .unwrap_or(0),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
         turns,
@@ -736,6 +782,7 @@ pub(crate) async fn load_session_meta(
     let row = sqlx::query(
         "SELECT s.id, s.acp_workspace_id, s.acp_agent_id, s.title, s.selected_model, s.thinking_level,
                 s.permission_policy, s.acp_session_key, s.running, s.run_id, s.diffs_json, s.rpc_logs_json,
+                s.origin, s.task_id, s.last_resume_state, s.followup_queue,
                 s.created_at, s.updated_at
            FROM acp_sessions s
            JOIN acp_workspaces w ON w.id = s.acp_workspace_id
@@ -763,7 +810,12 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid, include_turns: b
     .bind(uid)
     .fetch_all(&st.pool)
     .await?;
-    let hosts = host_rows.iter().map(|r| host_from_row(st, r)).collect();
+    let mut hosts: Vec<AcpHostView> = host_rows.iter().map(|r| host_from_row(st, r)).collect();
+    let host_ids: Vec<Uuid> = hosts.iter().map(|h| h.id).collect();
+    let mut briefs = crate::supervisor::load_briefs_for_hosts(&st.pool, &host_ids).await;
+    for h in &mut hosts {
+        h.supervisor = briefs.remove(&h.id);
+    }
 
     let agent_rows = sqlx::query(
         "SELECT DISTINCT a.id, a.acp_host_id, a.preset, a.name, a.adapter, a.cmd, a.env_json, a.short_tag, a.badge_bg,
@@ -778,8 +830,10 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid, include_turns: b
     let agents = agent_rows.iter().map(agent_from_row).collect();
 
     let ws_rows = sqlx::query(
-        "SELECT DISTINCT w.id, w.acp_host_id, w.cwd, w.name, w.branch, w.branches, w.created_at, w.updated_at
+        "SELECT DISTINCT w.id, w.acp_host_id, w.cwd, w.name, w.branch, w.branches,
+                w.write_lease_task_id, w.write_lease_until, w.created_at, w.updated_at
            FROM acp_workspaces w JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
+          WHERE w.cwd <> '__supervisor_brain__'
           ORDER BY w.updated_at DESC, w.created_at ASC",
     )
     .bind(uid)
@@ -790,29 +844,34 @@ pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid, include_turns: b
     let sess_rows = sqlx::query(
         "SELECT DISTINCT s.id, s.acp_workspace_id, s.acp_agent_id, s.title, s.selected_model, s.thinking_level,
                 s.permission_policy, s.acp_session_key, s.running, s.run_id, s.diffs_json, s.rpc_logs_json,
+                s.origin, s.task_id, s.last_resume_state, s.followup_queue,
                 s.created_at, s.updated_at
            FROM acp_sessions s JOIN acp_workspaces w ON w.id = s.acp_workspace_id
            JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
+          WHERE s.origin = 'direct'
           ORDER BY s.updated_at DESC, s.created_at ASC",
     )
     .bind(uid)
     .fetch_all(&st.pool)
     .await?;
 
-    let turn_rows = sqlx::query(
-        "SELECT DISTINCT t.id, t.acp_session_id, t.seq, t.role, t.status, t.payload, t.created_at, t.updated_at
-           FROM acp_turns t JOIN acp_sessions s ON s.id = t.acp_session_id
-           JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-           JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
-          ORDER BY t.acp_session_id, t.seq ASC",
-    )
-    .bind(uid)
-    .fetch_all(&st.pool)
-    .await?;
     let mut turns_by_sess: HashMap<Uuid, Vec<AcpTurnView>> = HashMap::new();
-    for r in &turn_rows {
-        let tv = turn_from_row(r);
-        turns_by_sess.entry(tv.session_id).or_default().push(tv);
+    if include_turns {
+        let turn_rows = sqlx::query(
+            "SELECT DISTINCT t.id, t.acp_session_id, t.seq, t.role, t.status, t.payload, t.created_at, t.updated_at
+               FROM acp_turns t JOIN acp_sessions s ON s.id = t.acp_session_id
+               JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+               JOIN acp_host_grants g ON g.host_id = w.acp_host_id AND g.user_id = $1
+              WHERE s.origin = 'direct'
+              ORDER BY t.acp_session_id, t.seq ASC",
+        )
+        .bind(uid)
+        .fetch_all(&st.pool)
+        .await?;
+        for r in &turn_rows {
+            let tv = turn_from_row(r);
+            turns_by_sess.entry(tv.session_id).or_default().push(tv);
+        }
     }
 
     let sessions = sess_rows

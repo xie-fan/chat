@@ -35,6 +35,8 @@ pub struct PostMessage<'a> {
     pub meeting: bool,
     /// 系统条：Some 时 kind='system'，content 为含 code 的 JSON（仅服务端生命周期路径）。
     pub system: bool,
+    /// 机器主管任务摘要卡片：true 时 kind='supervisor_card'（仅服务端主管控制面设置）。
+    pub supervisor_card: bool,
     /// 转发保留 Reply Quote：允许 reply_to_id 指向其他会话的消息（仍须存在）。
     /// 普通发送保持同会话校验。
     pub allow_foreign_reply: bool,
@@ -69,6 +71,7 @@ impl<'a> PostMessage<'a> {
             no_mentions: false,
             meeting: false,
             system: false,
+            supervisor_card: false,
             allow_foreign_reply: false,
         }
     }
@@ -297,6 +300,16 @@ pub(crate) async fn write_message(
                 return Err(PostError::deny("bad_request", "system cannot carry attachments").into());
             }
             (c.to_string(), "system")
+        }
+        None if msg.supervisor_card => {
+            let c = msg.content.trim();
+            if c.is_empty() || c.chars().count() > 4000 {
+                return Err(PostError::deny("bad_message", "invalid supervisor_card payload").into());
+            }
+            if attachment.is_some() {
+                return Err(PostError::deny("bad_request", "supervisor_card cannot carry attachments").into());
+            }
+            (c.to_string(), "supervisor_card")
         }
         None => normalize_body(msg.content, attachment.as_ref())?,
     };

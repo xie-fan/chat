@@ -66,6 +66,163 @@ pub struct HostTokenBundle {
     pub access_expires_in: i64,
 }
 
+/// 主管单次唤醒短期凭据（`kind = "wakeup"`，TTL 600s；仅可用于 `/v1/supervisor-tools/*`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeupClaims {
+    pub wakeup_id: Uuid,
+    pub supervisor_bot_id: Uuid,
+    pub host_id: Uuid,
+    pub conversation_id: Uuid,
+    pub source_kind: String, // "chat" | "background" | "delegation"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_user_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_session_id: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WakeupJwt {
+    sub: String,
+    iat: usize,
+    exp: usize,
+    kind: String,
+    #[serde(flatten)]
+    inner: WakeupClaims,
+}
+
+/// Worker 单次运行进度回报凭据（`kind = "worker_progress"`，TTL 3600s；仅可用于 `/v1/supervisor-tools/report-progress`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerProgressClaims {
+    pub task_id: Uuid,
+    pub session_id: Uuid,
+    pub run_id: Uuid,
+    pub supervisor_bot_id: Uuid,
+    pub host_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkerProgressJwt {
+    sub: String,
+    iat: usize,
+    exp: usize,
+    kind: String,
+    #[serde(flatten)]
+    inner: WorkerProgressClaims,
+}
+
+pub const WAKEUP_TOKEN_TTL_SECS: i64 = 600;
+pub const WORKER_PROGRESS_TTL_SECS: i64 = 3600;
+
+pub fn issue_wakeup_token(claims: &WakeupClaims, secret: &str) -> AppResult<String> {
+    let now = Utc::now().timestamp();
+    let jwt = WakeupJwt {
+        sub: claims.supervisor_bot_id.to_string(),
+        iat: now as usize,
+        exp: (now + WAKEUP_TOKEN_TTL_SECS) as usize,
+        kind: "wakeup".to_string(),
+        inner: claims.clone(),
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &jwt,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(AppError::internal)
+}
+
+pub fn verify_wakeup_token(token: &str, secret: &str) -> AppResult<WakeupClaims> {
+    let data = decode::<WakeupJwt>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::new(Algorithm::HS256),
+    )
+    .map_err(|_| AppError::unauthorized("invalid or expired wakeup token"))?;
+    if data.claims.kind != "wakeup" {
+        return Err(AppError::unauthorized("invalid or expired wakeup token"));
+    }
+    Ok(data.claims.inner)
+}
+
+pub async fn require_wakeup_auth(st: &SharedState, headers: &HeaderMap) -> AppResult<WakeupClaims> {
+    let raw = bearer_value(headers)?;
+    let claims = verify_wakeup_token(raw, &st.cfg.jwt_secret)?;
+    let active = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM supervisors s
+               JOIN users u ON u.id = s.bot_user_id
+              WHERE s.bot_user_id = $1 AND s.host_id = $2
+                AND s.disabled_at IS NULL AND u.disabled_at IS NULL
+         )",
+    )
+    .bind(claims.supervisor_bot_id)
+    .bind(claims.host_id)
+    .fetch_one(&st.pool)
+    .await?;
+    if !active {
+        return Err(AppError::unauthorized("supervisor unavailable"));
+    }
+    Ok(claims)
+}
+
+pub fn issue_worker_progress_token(
+    task_id: Uuid,
+    session_id: Uuid,
+    run_id: Uuid,
+    supervisor_bot_id: Uuid,
+    host_id: Uuid,
+    secret: &str,
+) -> AppResult<String> {
+    let now = Utc::now().timestamp();
+    let jwt = WorkerProgressJwt {
+        sub: task_id.to_string(),
+        iat: now as usize,
+        exp: (now + WORKER_PROGRESS_TTL_SECS) as usize,
+        kind: "worker_progress".to_string(),
+        inner: WorkerProgressClaims {
+            task_id,
+            session_id,
+            run_id,
+            supervisor_bot_id,
+            host_id,
+        },
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &jwt,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(AppError::internal)
+}
+
+pub fn verify_worker_progress_token(
+    token: &str,
+    secret: &str,
+) -> AppResult<WorkerProgressClaims> {
+    let data = decode::<WorkerProgressJwt>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::new(Algorithm::HS256),
+    )
+    .map_err(|_| AppError::unauthorized("invalid or expired worker progress token"))?;
+    if data.claims.kind != "worker_progress" {
+        return Err(AppError::unauthorized(
+            "invalid or expired worker progress token",
+        ));
+    }
+    Ok(data.claims.inner)
+}
+
+pub async fn require_worker_progress_auth(
+    st: &SharedState,
+    headers: &HeaderMap,
+) -> AppResult<WorkerProgressClaims> {
+    let raw = bearer_value(headers)?;
+    verify_worker_progress_token(raw, &st.cfg.jwt_secret)
+}
+
 /// Argon2 每次几十毫秒纯 CPU：放 blocking 池，不占 async worker。
 pub async fn hash_password(pw: &str) -> AppResult<String> {
     let pw = pw.to_string();
@@ -361,7 +518,10 @@ pub async fn grant_valid(
 pub async fn require_auth(st: &SharedState, headers: &HeaderMap) -> AppResult<AuthCtx> {
     let grant = bearer_grant(headers, &st.cfg)?;
     let row = sqlx::query(
-        "SELECT u.*, (s.user_id = u.id AND s.revoked_at IS NULL) AS session_ok
+        "SELECT u.id, u.username, u.display_name, u.password_hash, u.role,
+                u.disabled_at, u.session_version, u.last_seen_at, u.created_at,
+                u.avatar_path, u.avatar_version, u.bot_owner_id,
+                (s.user_id = u.id AND s.revoked_at IS NULL) AS session_ok
            FROM users u LEFT JOIN sessions s ON s.id = $2
           WHERE u.id = $1",
     )

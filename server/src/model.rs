@@ -20,6 +20,9 @@ pub struct UserRow {
     pub avatar_version: i32,
     /// 非空 = webhook bot，值是它的主人
     pub bot_owner_id: Option<Uuid>,
+    /// 账号类型：'human' | 'bot' | 'supervisor'（旧迁移库回读默认空串，在 UserPublic::from 归一化）
+    #[sqlx(default)]
+    pub account_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,10 +36,20 @@ pub struct UserPublic {
     pub avatar_version: i32,
     pub has_avatar: bool,
     pub is_bot: bool,
+    pub account_kind: String,
 }
 
 impl From<&UserRow> for UserPublic {
     fn from(u: &UserRow) -> Self {
+        let kind = if u.account_kind.is_empty() {
+            if u.bot_owner_id.is_some() {
+                "bot".to_string()
+            } else {
+                "human".to_string()
+            }
+        } else {
+            u.account_kind.clone()
+        };
         Self {
             id: u.id,
             username: u.username.clone(),
@@ -45,7 +58,8 @@ impl From<&UserRow> for UserPublic {
             last_seen_at: u.last_seen_at,
             avatar_version: u.avatar_version,
             has_avatar: u.avatar_path.is_some(),
-            is_bot: u.bot_owner_id.is_some(),
+            is_bot: kind != "human" || u.bot_owner_id.is_some(),
+            account_kind: kind,
         }
     }
 }
@@ -265,6 +279,9 @@ pub struct MessageView {
     /// 广播帧与普通视图永为 null（不序列化）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recalled_attachment_id: Option<Uuid>,
+    /// kind='supervisor_card' 时的机器主管任务摘要卡（按观看者宿主权限脱敏）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supervisor_card: Option<crate::supervisor::SupervisorCardView>,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。

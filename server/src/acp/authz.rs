@@ -191,7 +191,7 @@ pub async fn set_grant(
         .execute(&mut *tx)
         .await?;
     let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND bot_owner_id IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND account_kind = 'human')",
     )
     .bind(user_id)
     .fetch_one(&mut *tx)

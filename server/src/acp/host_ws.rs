@@ -127,6 +127,9 @@ async fn host_session_inner(
 
     let conn_id = Uuid::new_v4();
     let run_ids = hello["run_ids"].as_bool() == Some(true);
+    let run_survival = hello["capabilities"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("run_survival")));
     let (tx, mut rx) = mpsc::channel::<ConnMsg>(crate::state::CONN_QUEUE);
     {
         let _lifecycle = st.lock_acp_host(host_id).await;
@@ -144,18 +147,30 @@ async fn host_session_inner(
             let _ = socket.send(Message::Close(None)).await;
             return Ok(());
         }
-        // Hold the lifecycle lock until old runs are settled, before this connection can receive
-        // a prompt. An old socket cannot mutate the replacement or its newly started runs.
-        if st.register_acp_host(host_id, legacy_uid, scoped.map(|(_, token_id)| token_id), conn_id, sid, tx.clone(), run_ids) {
+        // Hold the lifecycle lock until old runs are settled (unless host declares run_survival,
+        // in which case host_runs_sync immediately reconciles still-alive worker runs).
+        if st.register_acp_host_with_caps(
+            host_id,
+            legacy_uid,
+            scoped.map(|(_, token_id)| token_id),
+            conn_id,
+            sid,
+            tx.clone(),
+            run_ids,
+            run_survival,
+        ) {
             st.fail_acp_host_rpcs(host_id);
         }
-        settle_host_running_sessions(&st, uid, host_id).await;
+        if !run_survival {
+            settle_host_running_sessions(&st, uid, host_id).await;
+        }
         let _ = tx.try_send(ConnMsg::Frame(
             json!({ "type": "host_ready", "host_id": host_id }).to_string(),
         ));
         if let Ok(h) = load_host(&st, uid, host_id).await {
             broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
         }
+        crate::supervisor::broadcast_supervisor_presence(&st, host_id, true).await;
     }
     drop(storage);
 
@@ -270,11 +285,27 @@ async fn host_session_inner(
         .execute(&st.pool)
         .await;
 
-        settle_host_running_sessions(&st, uid, host_id).await;
+        if run_survival {
+            let grace = chrono::Utc::now()
+                + chrono::Duration::seconds(crate::supervisor::RUN_SURVIVAL_GRACE_SECS);
+            let _ = sqlx::query(
+                "UPDATE acp_sessions s
+                    SET disconnect_grace_until = $2, updated_at = now()
+                   FROM acp_workspaces w
+                  WHERE s.acp_workspace_id = w.id AND w.acp_host_id = $1 AND s.running = true",
+            )
+            .bind(host_id)
+            .bind(grace)
+            .execute(&st.pool)
+            .await;
+        } else {
+            settle_host_running_sessions(&st, uid, host_id).await;
+        }
 
         if let Ok(h) = load_host(&st, uid, host_id).await {
             broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
         }
+        crate::supervisor::broadcast_supervisor_presence(&st, host_id, false).await;
     }
 
     Ok(())
@@ -402,6 +433,137 @@ async fn settle_host_running_sessions(st: &SharedState, uid: Uuid, host_id: Uuid
     }
 }
 
+/// 按给定 session_id 列表收敛已失效的运行中会话（供 `host_runs_sync` 与 90s 断线宽限到期清扫复用）。
+pub(crate) async fn settle_specific_sessions(
+    st: &SharedState,
+    uid: Uuid,
+    session_ids: &[Uuid],
+    reason: &str,
+) -> usize {
+    if session_ids.is_empty() {
+        return 0;
+    }
+    let settled = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+        "UPDATE acp_sessions
+            SET running = false, run_id = NULL, disconnect_grace_until = NULL,
+                followup_queue = '[]'::jsonb, updated_at = now()
+          WHERE id = ANY($1) AND running = true
+          RETURNING id, task_id",
+    )
+    .bind(session_ids)
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    if settled.is_empty() {
+        return 0;
+    }
+    let ids: Vec<Uuid> = settled.iter().map(|(id, _)| *id).collect();
+    let _ = sqlx::query(
+        "UPDATE acp_turns
+            SET status = 'rejected',
+                payload = jsonb_set(payload, '{chosen_option}', to_jsonb($2::text)),
+                updated_at = now()
+          WHERE acp_session_id = ANY($1) AND role = 'permission' AND status = 'pending'",
+    )
+    .bind(&ids)
+    .bind(reason)
+    .execute(&st.pool)
+    .await;
+    let _ = sqlx::query(
+        "UPDATE acp_turns
+            SET status = 'done', updated_at = now()
+          WHERE acp_session_id = ANY($1) AND role IN ('agent_text', 'agent_thought') AND status = 'streaming'",
+    )
+    .bind(&ids)
+    .execute(&st.pool)
+    .await;
+    let _ = sqlx::query(
+        "UPDATE acp_turns
+            SET status = 'failed',
+                payload = jsonb_set(payload, '{is_error}', 'true'::jsonb),
+                updated_at = now()
+          WHERE acp_session_id = ANY($1) AND role = 'tool_call' AND status IN ('pending', 'in_progress')",
+    )
+    .bind(&ids)
+    .execute(&st.pool)
+    .await;
+
+    for (sid, task_opt) in &settled {
+        if !uid.is_nil() {
+            if let Ok(s) = load_session_meta(&st.pool, uid, *sid).await {
+                broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
+            }
+            broadcast_acp(
+                st,
+                uid,
+                "session_activity",
+                json!({ "session_id": sid, "phase": "idle", "detail": "" }),
+            );
+        }
+        if let Some(tid) = task_opt {
+            let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+                "UPDATE supervisor_tasks
+                    SET state = 'failed', cancel_reason = $2, approval_waiting_since = NULL,
+                        updated_at = now()
+                  WHERE id = $1
+                    AND state IN ('pending','planning','running','waiting_permission')
+                  RETURNING supervisor_bot_id, conversation_id, root_task_id",
+            )
+            .bind(tid)
+            .bind(reason)
+            .fetch_optional(&st.pool)
+            .await
+            .ok()
+            .flatten();
+            if let Some((sup_id, conv_id, root_id)) = row {
+                crate::supervisor::release_workspace_lease(&st.pool, *tid).await;
+                if let Ok(tv) = crate::supervisor::load_task_view(&st.pool, *tid).await {
+                    crate::supervisor::broadcast_task_upserted(st, &tv);
+                    let _ = crate::supervisor::sync_task_card(st, &tv).await;
+                    if let Some(pid) = tv.parent_task_id {
+                        let _ = crate::supervisor::notify_parent_delegation_settled(st, pid, &tv).await;
+                    }
+                }
+                let dedupe = format!("grace:{tid}:{reason}");
+                let _ = crate::supervisor::dispatcher::enqueue_event(
+                    &st.pool,
+                    sup_id,
+                    conv_id,
+                    Some(root_id),
+                    Some(*tid),
+                    "worker_failed",
+                    json!({ "task_id": tid, "reason": reason }),
+                    &dedupe,
+                    true,
+                )
+                .await;
+                st.supervisor_wake.notify_waiters();
+            }
+        }
+    }
+    settled.len()
+}
+
+pub(crate) async fn settle_expired_grace_sessions(
+    st: &SharedState,
+    uid: Uuid,
+    host_id: Uuid,
+) -> usize {
+    let expired: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT s.id
+           FROM acp_sessions s
+           JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+          WHERE w.acp_host_id = $1 AND s.running = true
+            AND s.disconnect_grace_until IS NOT NULL
+            AND s.disconnect_grace_until <= now()",
+    )
+    .bind(host_id)
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    settle_specific_sessions(st, uid, &expired, "host_disconnected").await
+}
+
 async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: bool, raw: &str) {
     if raw.len() > 8 * 1024 * 1024 {
         tracing::warn!(host_id = %host_id, bytes = raw.len(), "dropping oversized acp host frame");
@@ -488,6 +650,74 @@ async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: 
             )
             .await;
         }
+        "host_runs_sync" => {
+            let mut alive = std::collections::HashSet::<(Uuid, Option<Uuid>)>::new();
+            if let Some(arr) = v["active_runs"].as_array() {
+                for item in arr {
+                    if let Some(sid) = item["session_id"]
+                        .as_str()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                    {
+                        let rid = item["run_id"]
+                            .as_str()
+                            .and_then(|s| Uuid::parse_str(s).ok());
+                        alive.insert((sid, rid));
+                    }
+                }
+            }
+            let running_rows = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+                "SELECT s.id, s.run_id
+                   FROM acp_sessions s
+                   JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+                  WHERE w.acp_host_id = $1 AND s.running = true",
+            )
+            .bind(host_id)
+            .fetch_all(&st.pool)
+            .await
+            .unwrap_or_default();
+            let mut keep_ids = Vec::new();
+            let mut drop_ids = Vec::new();
+            for (sid, rid) in running_rows {
+                if alive.contains(&(sid, rid)) {
+                    keep_ids.push(sid);
+                } else {
+                    drop_ids.push(sid);
+                }
+            }
+            if !keep_ids.is_empty() {
+                let _ = sqlx::query(
+                    "UPDATE acp_sessions
+                        SET disconnect_grace_until = NULL, updated_at = now()
+                      WHERE id = ANY($1)",
+                )
+                .bind(&keep_ids)
+                .execute(&st.pool)
+                .await;
+            }
+            if !drop_ids.is_empty() {
+                settle_specific_sessions(st, uid, &drop_ids, "host_restarted").await;
+            }
+        }
+        "wakeup_done" => {
+            let Some(wakeup_id) = v["wakeup_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                return;
+            };
+            let outcome = crate::supervisor::WakeupOutcome {
+                status: v["status"].as_str().unwrap_or("ok").to_string(),
+                final_text: v["final_text"].as_str().unwrap_or("").to_string(),
+                error: v["error"].as_str().map(str::to_string),
+                brain_session_id: v["brain_session_id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+            };
+            // final_text 绝不写入 messages；仅通过 oneshot 交给 drivers.rs 记入 supervisor_brain 抽屉
+            if let Some((_, tx)) = st.wakeup_waiters.remove(&wakeup_id) {
+                let _ = tx.send(outcome);
+            }
+        }
         "session_update" => {
             handle_session_update(st, uid, host_id, run_ids, &v).await;
         }
@@ -497,45 +727,106 @@ async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: 
 
 async fn matching_run(
     st: &SharedState,
-    uid: Uuid,
+    _uid: Uuid,
     host_id: Uuid,
     run_ids: bool,
     v: &Value,
-) -> Option<(Uuid, Uuid, Option<Uuid>)> {
+) -> Option<(Uuid, Uuid, Option<Uuid>, String, Option<Uuid>)> {
     let sess_id = v["session_id"].as_str().and_then(|s| Uuid::parse_str(s).ok())?;
-    let (ws_id, run_id) = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
-        "SELECT s.acp_workspace_id, s.run_id
-           FROM acp_sessions s
-           JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE s.id = $1 AND s.user_id = $2 AND w.acp_host_id = $3 AND s.running",
-    )
-    .bind(sess_id)
-    .bind(uid)
-    .bind(host_id)
-    .fetch_optional(&st.pool)
-    .await
-    .ok()
-    .flatten()?;
+    let (ws_id, run_id, origin, task_id) =
+        sqlx::query_as::<_, (Uuid, Option<Uuid>, String, Option<Uuid>)>(
+            "SELECT s.acp_workspace_id, s.run_id, s.origin, s.task_id
+               FROM acp_sessions s
+               JOIN acp_workspaces w ON w.id = s.acp_workspace_id
+              WHERE s.id = $1 AND w.acp_host_id = $2 AND s.running",
+        )
+        .bind(sess_id)
+        .bind(host_id)
+        .fetch_optional(&st.pool)
+        .await
+        .ok()
+        .flatten()?;
 
     let incoming_run = &v["run_id"];
     if (run_ids || !incoming_run.is_null())
-        && incoming_run.as_str().and_then(|id| Uuid::parse_str(id).ok())
+        && incoming_run
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
             .is_none_or(|id| Some(id) != run_id)
     {
         return None;
     }
-    Some((sess_id, ws_id, run_id))
+    Some((sess_id, ws_id, run_id, origin, task_id))
 }
 
 async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: bool, v: &Value) {
-    let Some((sess_id, ws_id, run_id)) = matching_run(st, uid, host_id, run_ids, v).await else {
+    let Some((sess_id, ws_id, run_id, origin, task_id)) =
+        matching_run(st, uid, host_id, run_ids, v).await
+    else {
         return;
     };
     let Some(kind) = v["kind"].as_str() else {
         return;
     };
 
+    // 仅先检查 host_seq 高水位，绝不在持久化完成前提前推进（防止写库失败后丢弃重连回放）
+    let incoming_host_seq = run_id.and_then(|rid| v["host_seq"].as_u64().map(|seq| (rid, seq)));
+    if let Some((rid, seq)) = incoming_host_seq {
+        if st
+            .host_seq_hwm
+            .get(&(sess_id, rid))
+            .is_some_and(|hwm| seq <= *hwm)
+        {
+            return;
+        }
+    }
+    let mut persisted = true;
+
+    if origin == "supervisor_worker" && kind != "activity" {
+        if let Some(tid) = task_id {
+            let _ = sqlx::query(
+                "UPDATE supervisor_tasks SET last_activity_at = now() WHERE id = $1",
+            )
+            .bind(tid)
+            .execute(&st.pool)
+            .await;
+        }
+    }
+
     match kind {
+        "session_ready" => {
+            let resume_state = v["resume_state"]
+                .as_str()
+                .filter(|s| matches!(*s, "resumed" | "new"));
+            let acp_key = v["acp_session_key"].as_str().map(str::to_string);
+            let _ = sqlx::query(
+                "UPDATE acp_sessions
+                    SET last_resume_state = COALESCE($2, last_resume_state),
+                        acp_session_key = COALESCE($3, acp_session_key),
+                        updated_at = now()
+                  WHERE id = $1",
+            )
+            .bind(sess_id)
+            .bind(resume_state)
+            .bind(&acp_key)
+            .execute(&st.pool)
+            .await;
+            if let (Some(tid), Some(rs)) = (task_id, resume_state) {
+                let _ = sqlx::query(
+                    "UPDATE supervisor_tasks SET resumed_state = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(tid)
+                .bind(rs)
+                .execute(&st.pool)
+                .await;
+                if let Ok(tv) = crate::supervisor::load_task_view(&st.pool, tid).await {
+                    crate::supervisor::broadcast_task_upserted(st, &tv);
+                }
+            }
+            if let Ok(s) = load_session_meta(&st.pool, uid, sess_id).await {
+                broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
+            }
+        }
         "plan" => {
             let run_key = v["run_key"].as_str().unwrap_or("");
             let steps = v["steps"].clone();
@@ -620,16 +911,40 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
                     "turn_upserted",
                     json!({ "session_id": sess_id, "turn": tv }),
                 );
+            } else {
+                persisted = false;
             }
         }
         "permission_request" => {
+            let tool_kind = v["tool_kind"].as_str().unwrap_or("tool");
+            let command = v["command"].as_str().unwrap_or("");
+            let cwd = v["cwd"].as_str().unwrap_or("");
+            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+            sha2::Digest::update(&mut hasher, format!("{tool_kind}|{command}|{cwd}").as_bytes());
+            let params_hash = hex::encode(sha2::Digest::finalize(hasher));
+            let timeout_secs: i64 = if let Some(tid) = task_id {
+                sqlx::query_scalar::<_, i32>(
+                    "SELECT approval_timeout_secs FROM supervisor_tasks WHERE id = $1",
+                )
+                .bind(tid)
+                .fetch_optional(&st.pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(600) as i64
+            } else {
+                600
+            };
+            let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs)).to_rfc3339();
             let payload = json!({
                 "req_id": v["req_id"].as_str().unwrap_or(""),
                 "run_id": run_id,
-                "tool_kind": v["tool_kind"].as_str().unwrap_or("tool"),
-                "command": v["command"].as_str().unwrap_or(""),
-                "cwd": v["cwd"].as_str().unwrap_or(""),
+                "tool_kind": tool_kind,
+                "command": command,
+                "cwd": cwd,
                 "reason": v["reason"].as_str().unwrap_or("请求执行需要确认的工具操作"),
+                "params_hash": params_hash,
+                "expires_at": expires_at,
                 "chosen_option": "",
             });
             if let Some(r) = insert_turn(st, sess_id, uid, "permission", "pending", payload).await {
@@ -640,17 +955,67 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
                     "turn_upserted",
                     json!({ "session_id": sess_id, "turn": tv }),
                 );
+                if origin == "supervisor_worker" {
+                    if let Some(tid) = task_id {
+                        let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+                            "UPDATE supervisor_tasks
+                                SET state = 'waiting_permission',
+                                    approval_waiting_since = COALESCE(approval_waiting_since, now()),
+                                    last_activity_at = now(),
+                                    updated_at = now()
+                              WHERE id = $1
+                                AND state IN ('pending','planning','running','waiting_permission')
+                              RETURNING supervisor_bot_id, conversation_id, root_task_id",
+                        )
+                        .bind(tid)
+                        .fetch_optional(&st.pool)
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some((sup_id, conv_id, root_id)) = row {
+                            if let Ok(task_v) = crate::supervisor::load_task_view(&st.pool, tid).await {
+                                crate::supervisor::broadcast_task_upserted(st, &task_v);
+                                let _ = crate::supervisor::sync_task_card(st, &task_v).await;
+                            }
+                            let dedupe = format!("perm:{}:{}", tid, tv.id);
+                            let _ = crate::supervisor::dispatcher::enqueue_event(
+                                &st.pool,
+                                sup_id,
+                                conv_id,
+                                Some(root_id),
+                                Some(tid),
+                                "permission_requested",
+                                json!({
+                                    "task_id": tid,
+                                    "turn_id": tv.id,
+                                    "tool_kind": tool_kind,
+                                    "command": truncate_chars(command, 300),
+                                    "cwd": cwd,
+                                    "expires_at": expires_at,
+                                }),
+                                &dedupe,
+                                true,
+                            )
+                            .await;
+                            st.supervisor_wake.notify_waiters();
+                        }
+                    }
+                }
             }
         }
         "diffs" => {
             let diffs = v["diffs"].clone();
-            let _ = sqlx::query(
+            let ok = sqlx::query(
                 "UPDATE acp_sessions SET diffs_json = $2, updated_at = now() WHERE id = $1",
             )
             .bind(sess_id)
             .bind(&diffs)
             .execute(&st.pool)
-            .await;
+            .await
+            .is_ok();
+            if !ok {
+                persisted = false;
+            }
             if let Ok(s) = load_session_meta(&st.pool, uid, sess_id).await {
                 broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
             }
@@ -689,6 +1054,7 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
                 "UPDATE acp_sessions
                     SET running = false,
                         run_id = NULL,
+                        disconnect_grace_until = NULL,
                         acp_session_key = COALESCE($2, acp_session_key),
                         updated_at = now()
                   WHERE id = $1 AND run_id IS NOT DISTINCT FROM $3",
@@ -702,6 +1068,9 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
             // matched. Never settle its turns or overwrite its cancel state.
             if settled.map(|result| result.rows_affected()).unwrap_or(0) == 0 {
                 return;
+            }
+            if let Some(rid) = run_id {
+                st.host_seq_hwm.remove(&(sess_id, rid));
             }
 
             // 将残留的流式正文与思考块收敛为 done
@@ -833,6 +1202,84 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
                 }
             }
 
+            if origin == "supervisor_worker" {
+                if let Some(tid) = task_id {
+                    let facts = v.get("handover_facts").filter(|x| x.is_object()).cloned();
+                    let wt_path = v["worktree_path"].as_str().map(str::to_string);
+                    let wt_branch = v["worktree_branch"].as_str().map(str::to_string);
+                    let _ = sqlx::query(
+                        "UPDATE supervisor_tasks
+                            SET handover_json = CASE
+                                    WHEN $2::jsonb IS NOT NULL
+                                    THEN COALESCE(handover_json, '{}'::jsonb) || jsonb_build_object('facts', $2::jsonb)
+                                    ELSE handover_json
+                                END,
+                                worktree_path = COALESCE($3, worktree_path),
+                                worktree_branch = COALESCE($4, worktree_branch),
+                                approval_waiting_since = NULL,
+                                last_activity_at = now(),
+                                updated_at = now()
+                          WHERE id = $1",
+                    )
+                    .bind(tid)
+                    .bind(&facts)
+                    .bind(&wt_path)
+                    .bind(&wt_branch)
+                    .execute(&st.pool)
+                    .await;
+
+                    // 若队列中有等待追问，立即自动 drain 而不把任务标记为空闲/完成
+                    let policy_violation = v["policy_violation"].as_bool() == Some(true);
+                    if err_msg_opt.is_none()
+                        && !policy_violation
+                        && crate::supervisor::dispatcher::drain_followup_queue(st, host_id, sess_id)
+                            .await
+                    {
+                        if let Ok(s) = load_session_meta(&st.pool, uid, sess_id).await {
+                            broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
+                        }
+                        return;
+                    }
+
+                    if let Ok(task_v) = crate::supervisor::load_task_view(&st.pool, tid).await {
+                        crate::supervisor::broadcast_task_upserted(st, &task_v);
+                        let _ = crate::supervisor::sync_task_card(st, &task_v).await;
+                        if crate::supervisor::is_active_task_state(&task_v.state) {
+                            let ev_type = if err_msg_opt.is_some() || policy_violation {
+                                "worker_failed"
+                            } else {
+                                "worker_completed"
+                            };
+                            let dedupe = format!(
+                                "wdone:{}:{}",
+                                tid,
+                                run_id.map(|r| r.to_string()).unwrap_or_else(|| "none".into())
+                            );
+                            let _ = crate::supervisor::dispatcher::enqueue_event(
+                                &st.pool,
+                                task_v.supervisor_bot_id,
+                                task_v.conversation_id,
+                                Some(task_v.root_task_id),
+                                Some(tid),
+                                ev_type,
+                                json!({
+                                    "task_id": tid,
+                                    "session_id": sess_id,
+                                    "run_id": run_id,
+                                    "error": err_msg_opt,
+                                    "policy_violation": policy_violation,
+                                    "handover_facts": facts,
+                                }),
+                                &dedupe,
+                                true,
+                            )
+                            .await;
+                            st.supervisor_wake.notify_waiters();
+                        }
+                    }
+                }
+            }
+
             if let Ok(s) = load_session_meta(&st.pool, uid, sess_id).await {
                 broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
             }
@@ -844,6 +1291,16 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
             );
         }
         _ => {}
+    }
+
+    // 仅在持久化成功后推进 host_seq 高水位（prompt_done 已清理该 run 条目）
+    if persisted && kind != "prompt_done" {
+        if let Some((rid, seq)) = incoming_host_seq {
+            let mut hwm = st.host_seq_hwm.entry((sess_id, rid)).or_insert(0);
+            if seq > *hwm {
+                *hwm = seq;
+            }
+        }
     }
 }
 

@@ -46,7 +46,15 @@ const MIGRATION_VERSION_SQL: &str =
     "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success";
 
 // 这些迁移只新增数据可从空表开始的功能。对应旧备份可以不携带这些表。
-const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[("android_fcm_devices", 44)];
+const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[
+    ("android_fcm_devices", 44),
+    ("acp_host_tokens", 50),
+    ("acp_host_grants", 51),
+    ("supervisors", 52),
+    ("supervisor_tasks", 52),
+    ("supervisor_events", 52),
+    ("supervisor_schedules", 52),
+];
 
 /// 备份/恢复过程中 FILES_DIR 里需要排除的顶层前缀
 /// 快照里数据库引用的文件（相对 FILES_DIR）：附件原文件、缩略图、头像
@@ -1004,6 +1012,43 @@ async fn restore_db(
             qi(c),
             def
         ))
+        .execute(&mut *tx)
+        .await?;
+    }
+    // 旧版本备份缺 acp_host_grants / account_kind 时回填默认 owner 授权与 bot 账号类型
+    if !archived_tables.contains("acp_host_grants") {
+        let has_grants = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1 FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'acp_host_grants'
+             )",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_grants {
+            sqlx::query(
+                "INSERT INTO acp_host_grants (host_id, user_id, role)
+                 SELECT id, user_id, 'owner' FROM acp_hosts WHERE user_id IS NOT NULL
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let has_account_kind = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'account_kind'
+         )",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap_or(false);
+    if has_account_kind {
+        sqlx::query(
+            "UPDATE users SET account_kind = 'bot'
+              WHERE bot_owner_id IS NOT NULL AND account_kind = 'human'",
+        )
         .execute(&mut *tx)
         .await?;
     }

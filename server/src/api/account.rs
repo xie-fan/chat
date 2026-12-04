@@ -109,7 +109,9 @@ pub(super) async fn login(
     rate_limit(&st, format!("login:{}", client_ip(&st, &headers, addr)))?;
     // 先不加锁验密码（Argon2 几十毫秒），再锁行；锁住后哈希变了（并发改密/重置）按密码错处理
     let hash =
-        sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE username = $1")
+        sqlx::query_scalar::<_, String>(
+            "SELECT password_hash FROM users WHERE username = $1 AND account_kind = 'human'",
+        )
             .bind(req.username.trim())
             .fetch_optional(&st.pool)
             .await?
@@ -118,7 +120,9 @@ pub(super) async fn login(
         return Err(AppError::unauthorized("invalid credentials"));
     }
     let mut tx = st.pool.begin().await?;
-    let row = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE username = $1 FOR UPDATE")
+    let row = sqlx::query_as::<_, UserRow>(
+        "SELECT * FROM users WHERE username = $1 AND account_kind = 'human' FOR UPDATE",
+    )
         .bind(req.username.trim())
         .fetch_optional(&mut *tx)
         .await?

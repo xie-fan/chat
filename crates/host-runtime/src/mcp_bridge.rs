@@ -5,6 +5,7 @@ pub const SUPERVISOR_TOOL_NAMES: &[&str] = &[
     "list_capabilities", "dispatch_worker", "followup_worker", "get_task",
     "read_worker_turns", "read_worker_diff", "cancel_task", "update_plan",
     "post_message", "schedule_wakeup", "propose_memory", "delegate_supervisor",
+    "complete_task",
 ];
 pub const WORKER_TOOL_NAMES: &[&str] = &["report_progress"];
 
@@ -69,17 +70,18 @@ fn tool_definitions(mode: &str) -> Vec<Value> {
 fn tool_schema(name: &str) -> Value {
     let (description, properties, required) = match name {
         "list_capabilities" => ("列出当前主管能力。", json!({}), json!([])),
-        "dispatch_worker" => ("派发一个 ACP worker 任务。", json!({"prompt":{"type":"string"},"cwd":{"type":"string"},"task_id":{"type":"string"}}), json!(["prompt"])),
-        "followup_worker" => ("向已存在的 worker 追加指令。", json!({"task_id":{"type":"string"},"prompt":{"type":"string"}}), json!(["task_id","prompt"])),
+        "dispatch_worker" => ("派发一个 ACP worker 任务。", json!({"prompt":{"type":"string"},"title":{"type":"string"},"workspace_id":{"type":"string"},"cwd":{"type":"string"},"agent_id":{"type":"string"},"mode":{"type":"string","enum":["read","write"]},"use_worktree":{"type":"boolean"},"base_branch":{"type":"string"},"model":{"type":"string"},"task_id":{"type":"string"}}), json!(["prompt"])),
+        "followup_worker" => ("向已存在的 worker 追加指令（运行中自动排队）。", json!({"task_id":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"}}), json!(["task_id","prompt"])),
         "get_task" => ("读取任务状态。", json!({"task_id":{"type":"string"}}), json!(["task_id"])),
-        "read_worker_turns" => ("读取 worker 对话回合。", json!({"task_id":{"type":"string"}}), json!(["task_id"])),
+        "read_worker_turns" => ("读取 worker 对话回合。", json!({"task_id":{"type":"string"},"after_seq":{"type":"integer"},"limit":{"type":"integer"}}), json!(["task_id"])),
         "read_worker_diff" => ("读取 worker diff。", json!({"task_id":{"type":"string"}}), json!(["task_id"])),
-        "cancel_task" => ("取消 worker 任务。", json!({"task_id":{"type":"string"}}), json!(["task_id"])),
+        "cancel_task" => ("取消 worker 任务及其子委派。", json!({"task_id":{"type":"string"},"reason":{"type":"string"}}), json!(["task_id"])),
         "update_plan" => ("更新任务计划。", json!({"task_id":{"type":"string"},"plan":{"type":"array"}}), json!(["task_id","plan"])),
-        "post_message" => ("向聊天会话发消息。", json!({"text":{"type":"string"}}), json!(["text"])),
-        "schedule_wakeup" => ("安排主管唤醒。", json!({"task_id":{"type":"string"},"at":{"type":"string"},"prompt":{"type":"string"}}), json!(["at","prompt"])),
-        "propose_memory" => ("提交一条记忆建议。", json!({"text":{"type":"string"}}), json!(["text"])),
-        "delegate_supervisor" => ("委派另一个主管。", json!({"prompt":{"type":"string"}}), json!(["prompt"])),
+        "post_message" => ("向聊天会话发消息（唯一发言出口，每次唤醒最多 5 条）。", json!({"content":{"type":"string"},"text":{"type":"string"},"conversation_id":{"type":"string"},"reply_to_id":{"type":"string"},"dedupe_key":{"type":"string"}}), json!([])),
+        "schedule_wakeup" => ("安排主管唤醒。", json!({"name":{"type":"string"},"schedule_kind":{"type":"string","enum":["once","interval","cron"]},"interval_secs":{"type":"integer"},"cron_expr":{"type":"string"},"run_at":{"type":"string"},"at":{"type":"string"},"prompt":{"type":"string"},"max_runs":{"type":"integer"},"conversation_id":{"type":"string"}}), json!(["prompt"])),
+        "propose_memory" => ("提交一条需 owner 审批的 HOST.md 记忆建议。", json!({"proposed_append":{"type":"string"},"text":{"type":"string"},"reason":{"type":"string"},"task_id":{"type":"string"}}), json!([])),
+        "delegate_supervisor" => ("异步委派另一个机器主管（仅传自包含 brief）。", json!({"target_supervisor":{"type":"string"},"parent_task_id":{"type":"string"},"title":{"type":"string"},"goal":{"type":"string"},"prompt":{"type":"string"},"repo_url":{"type":"string"},"branch_or_commit":{"type":"string"},"constraints":{"type":"array"},"acceptance":{"type":"string"},"idempotency_key":{"type":"string"}}), json!(["target_supervisor"])),
+        "complete_task" => ("将主管任务标记为 completed 或 failed 并写入交接说明。", json!({"task_id":{"type":"string"},"state":{"type":"string","enum":["completed","failed"]},"narrative":{"type":"string"}}), json!(["task_id"])),
         "report_progress" => ("报告 worker 进度，kind 必须是 milestone、question 或 blocker。", json!({"kind":{"type":"string","enum":["milestone","question","blocker"]},"summary":{"type":"string"}}), json!(["kind","summary"])),
         _ => ("chat supervisor tool", json!({}), json!([])),
     };
@@ -122,6 +124,7 @@ fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), S
         "schedule_wakeup" => (reqwest::Method::POST, "/v1/supervisor-tools/schedule-wakeup".into(), args.clone()),
         "propose_memory" => (reqwest::Method::POST, "/v1/supervisor-tools/propose-memory".into(), args.clone()),
         "delegate_supervisor" => (reqwest::Method::POST, "/v1/supervisor-tools/delegate".into(), args.clone()),
+        "complete_task" => (reqwest::Method::POST, "/v1/supervisor-tools/complete".into(), args.clone()),
         "report_progress" => (reqwest::Method::POST, "/v1/supervisor-tools/report-progress".into(), args.clone()),
         _ => return Err("未知工具".into()),
     })

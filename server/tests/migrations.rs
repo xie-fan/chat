@@ -647,7 +647,16 @@ async fn upgrade_0042_acp_workspace() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(acp_tables, 7, "应创建 7 张 acp_* 表");
+    assert_eq!(acp_tables, 9, "应创建 9 张 acp_* 表（0042 的 7 张 + 0050 acp_host_tokens + 0051 acp_host_grants）");
+
+    let sup_tables: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.tables
+          WHERE table_schema='public' AND table_name LIKE 'supervisor%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sup_tables, 4, "0052 应创建 4 张 supervisor* 表");
 
     let host_id = Uuid::new_v4();
     let agent_id = Uuid::new_v4();

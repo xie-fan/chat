@@ -13,6 +13,7 @@ pub(super) struct FriendRow {
     avatar_version: i32,
     has_avatar: bool,
     is_bot: bool,
+    account_kind: String,
 }
 
 pub(super) async fn list_friends(
@@ -23,7 +24,8 @@ pub(super) async fn list_friends(
     let rows = sqlx::query_as::<_, FriendRow>(
         "SELECT u.id, u.username::text AS username, u.display_name, u.role, u.last_seen_at,
                 f.created_at AS since, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
-                u.bot_owner_id IS NOT NULL AS is_bot
+                (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
+                u.account_kind
            FROM friendships f
            JOIN users u ON u.id = CASE WHEN f.user_a = $1 THEN f.user_b ELSE f.user_a END
           WHERE f.user_a = $1 OR f.user_b = $1
@@ -44,6 +46,7 @@ pub(super) async fn list_friends(
                     avatar_version: r.avatar_version,
                     has_avatar: r.has_avatar,
                     is_bot: r.is_bot,
+                    account_kind: r.account_kind,
                 },
                 since: r.since,
             })
@@ -128,6 +131,7 @@ pub(super) async fn list_requests(
                     avatar_version: r.cp_avatar_version,
                     has_avatar: r.cp_has_avatar,
                     is_bot: false,
+                    account_kind: "human".to_string(),
                 },
                 message: r.message,
                 direction: dir,
@@ -148,7 +152,7 @@ pub(super) async fn create_request(
 ) -> AppResult<Json<Value>> {
     let uid = uid_of(&headers, &st).await?;
     let to = sqlx::query_as::<_, UserRow>(
-        "SELECT * FROM users WHERE username = $1 AND disabled_at IS NULL AND bot_owner_id IS NULL",
+        "SELECT * FROM users WHERE username = $1 AND disabled_at IS NULL AND account_kind = 'human'",
     )
     .bind(req.username.trim())
     .fetch_optional(&st.pool)
