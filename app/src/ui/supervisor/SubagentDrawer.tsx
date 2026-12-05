@@ -355,7 +355,11 @@ export default function SubagentDrawer({
     setWorktreeMsg("");
     try {
       const res = await hostBridge.mergeWorktree(run.id);
-      setWorktreeMsg(res.message || "已合回主工作区");
+      if (!res.ok) {
+        setErr(res.message || "合回失败");
+      } else {
+        setWorktreeMsg(res.message || "已合回主工作区");
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "合回失败");
     } finally {

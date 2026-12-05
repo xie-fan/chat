@@ -94,12 +94,17 @@ pub fn ensure_worktree(
 pub fn remove_worktree(repo_cwd: &Path, worktree_path: &Path) -> Result<(), String> {
     let lock = lock_for(repo_cwd);
     let _guard = lock.lock().map_err(|_| "worktree 锁已损坏".to_string())?;
+    if worktree_path.exists() {
+        let status = git(worktree_path, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            return Err("worktree 存在未提交改动，已拒绝清理；请先提交或手动处理".into());
+        }
+    }
     git(
         repo_cwd,
         &[
             "worktree",
             "remove",
-            "--force",
             worktree_path
                 .to_str()
                 .ok_or_else(|| "worktree 路径无效".to_string())?,
@@ -108,16 +113,37 @@ pub fn remove_worktree(repo_cwd: &Path, worktree_path: &Path) -> Result<(), Stri
     .map(|_| ())
 }
 
-pub fn merge_worktree_into_main(repo_cwd: &Path, branch: &str) -> Result<String, String> {
+pub fn merge_worktree_checked(
+    repo_cwd: &Path,
+    worktree_path: Option<&Path>,
+    branch: &str,
+) -> Result<String, String> {
     let lock = lock_for(repo_cwd);
     let _guard = lock.lock().map_err(|_| "worktree 锁已损坏".to_string())?;
+    if let Some(wt) = worktree_path.filter(|p| p.exists()) {
+        let status = git(wt, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            return Err(
+                "worktree 存在未提交改动，请先在 worktree 目录提交后再合回主工作区".into(),
+            );
+        }
+    }
+    if git(repo_cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err("主工作区当前已有未完成的合并（MERGE_HEAD），请先处理后再试".into());
+    }
     match git(repo_cwd, &["merge", "--no-ff", branch]) {
         Ok(output) => Ok(output),
         Err(error) => {
-            let _ = git(repo_cwd, &["merge", "--abort"]);
+            if git(repo_cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+                let _ = git(repo_cwd, &["merge", "--abort"]);
+            }
             Err(format!("合并分支 {branch} 失败：{error}"))
         }
     }
+}
+
+pub fn merge_worktree_into_main(repo_cwd: &Path, branch: &str) -> Result<String, String> {
+    merge_worktree_checked(repo_cwd, None, branch)
 }
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")

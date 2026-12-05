@@ -538,23 +538,23 @@ impl ReadOnlyCapability {
     }
 
     pub fn get_subagent(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
+        if !ctx.can_view_paths() {
+            return (403, json!({ "error": "当前用户缺少主机查看权限（需 viewer 及以上）" }));
+        }
         let Some(run_id) = extract_run_id(body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
         match self.store.get_subagent_run(&run_id) {
-            Ok(Some(mut run)) => {
-                if !ctx.can_view_paths() {
-                    run.cwd = "[redacted]".into();
-                    run.worktree_path = None;
-                }
-                (200, json!(run))
-            }
-            Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+            Ok(Some(run)) if run.conversation_id == ctx.conversation_id => (200, json!(run)),
+            Ok(Some(_)) | Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
             Err(e) => (500, json!({ "error": e })),
         }
     }
 
     pub fn read_subagent_output(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
+        if !ctx.can_view_paths() {
+            return (403, json!({ "error": "当前用户缺少主机查看权限（需 viewer 及以上）" }));
+        }
         let Some(run_id) = extract_run_id(body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
@@ -592,8 +592,10 @@ impl ReadOnlyCapability {
         }
 
         let run = match self.store.get_subagent_run(&run_id) {
-            Ok(Some(r)) => r,
-            Ok(None) => return (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+            Ok(Some(r)) if r.conversation_id == ctx.conversation_id => r,
+            Ok(Some(_)) | Ok(None) => {
+                return (404, json!({ "error": format!("未找到子代理：{run_id}") }))
+            }
             Err(e) => return (500, json!({ "error": e })),
         };
         let turns = match self.store.list_subagent_turns(&run_id, after_seq, limit) {
@@ -617,24 +619,27 @@ impl ReadOnlyCapability {
     }
 
     pub fn read_subagent_diff(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
+        if !ctx.can_view_paths() {
+            return (403, json!({ "error": "当前用户缺少主机查看权限（需 viewer 及以上）" }));
+        }
         let Some(run_id) = extract_run_id(body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
         match self.store.get_subagent_run(&run_id) {
-            Ok(Some(run)) => (
+            Ok(Some(run)) if run.conversation_id == ctx.conversation_id => (
                 200,
                 json!({
                     "run_id": run.id,
                     "status": run.status,
                     "project_name": run.project_name,
-                    "cwd": if ctx.can_view_paths() { run.cwd } else { "[redacted]".into() },
+                    "cwd": run.cwd,
                     "use_worktree": run.use_worktree,
                     "worktree_branch": run.worktree_branch,
                     "baseline_commit": run.baseline_commit,
                     "diff": run.diff,
                 }),
             ),
-            Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+            Ok(Some(_)) | Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
             Err(e) => (500, json!({ "error": e })),
         }
     }
@@ -1019,7 +1024,7 @@ impl MessagingCapability {
             } else {
                 Value::Null
             };
-            let reply = PendingReply {
+            let mut reply = PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: conv_id.clone(),
                 source_client_msg_id: if is_source_conv {
@@ -1046,7 +1051,7 @@ impl MessagingCapability {
                 created_at: now_iso.clone(),
                 updated_at: now_iso.clone(),
             };
-            if let Err(e) = self.store.insert_pending_reply(&reply) {
+            if let Err(e) = self.store.insert_pending_reply_with_echo_check(&mut reply) {
                 return (500, json!({ "error": e }));
             }
             reply_ids.push(reply.id.clone());
@@ -1059,8 +1064,16 @@ impl MessagingCapability {
             }
         }
 
+        let still_waiting = waiting_echo
+            && self
+                .store
+                .get_processed_by_client_id(&ctx.source_client_msg_id)
+                .ok()
+                .flatten()
+                .and_then(|p| p.server_msg_id)
+                .is_none();
         let resp = json!({
-            "status": if waiting_echo { "waiting_echo" } else { "queued" },
+            "status": if still_waiting { "waiting_echo" } else { "queued" },
             "posted_count": reply_ids.len(),
             "reply_ids": reply_ids,
         });

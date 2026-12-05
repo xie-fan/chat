@@ -48,6 +48,95 @@ fn trust_key(fp: &str) -> String {
     format!("trust_fingerprints:{fp}")
 }
 
+fn agent_trust_key(fp: &str) -> String {
+    format!("agent_trust:{fp}")
+}
+
+/// 严格校验新建 Agent 的启动命令是否与已知内置预设的默认命令完全一致。
+pub fn is_default_preset_cmd(preset: &str, cmd: &str) -> bool {
+    let c = cmd.trim();
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude_code" => c == "claude-code-acp",
+        "codex" => c == "codex-acp",
+        "gemini" => c == "gemini --experimental-acp",
+        "opencode" => c == "opencode acp",
+        "pi" => c == "pi --mode rpc",
+        "antigravity" | "agy" => {
+            c == "agy acp" || c == "agy acp --include-default-customizations=false"
+        }
+        _ => false,
+    }
+}
+
+pub fn agent_config_fingerprint(command: &str, env: &HashMap<String, String>) -> String {
+    let map: BTreeMap<_, _> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    exec_fingerprint(Path::new("__agent__"), command.trim(), &map)
+}
+
+pub fn record_trusted_agent_config(
+    store: &crate::store::HostStore,
+    command: &str,
+    env: &HashMap<String, String>,
+) -> Result<(), String> {
+    let fp = agent_config_fingerprint(command, env);
+    store.put_kv(
+        &agent_trust_key(&fp),
+        &json!({ "cmd": command.trim(), "env": env }).to_string(),
+    )
+}
+
+pub fn is_agent_config_trusted(
+    store: &crate::store::HostStore,
+    preset: &str,
+    command: &str,
+    env: &HashMap<String, String>,
+) -> bool {
+    if has_unsafe_probe_env(env) {
+        return false;
+    }
+    if env.is_empty() && is_default_preset_cmd(preset, command) {
+        return true;
+    }
+    let fp = agent_config_fingerprint(command, env);
+    store
+        .get_kv(&agent_trust_key(&fp))
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+pub fn verify_agent_runtime_gate(
+    store: &crate::store::HostStore,
+    preset: &str,
+    command: &str,
+    env: &HashMap<String, String>,
+    cwd: Option<&Path>,
+    options: &ExecGateOptions,
+) -> Result<(), String> {
+    if has_unsafe_probe_env(env) {
+        return Err("Agent 环境变量包含不安全键（PATH/LD_*/NODE_OPTIONS 等），已拒绝启动".into());
+    }
+    if let Some(dir) = cwd {
+        let norm = permission::resolve_path(dir)
+            .ok_or_else(|| format!("工作区路径无效：{}", dir.display()))?;
+        if dirs::is_sensitive_path(&norm) {
+            return Err("拒绝在敏感系统目录启动 Agent".into());
+        }
+        if !options.allow_cwds.is_empty()
+            && !options
+                .allow_cwds
+                .iter()
+                .any(|root| permission::path_inside_root(&norm.to_string_lossy(), root))
+        {
+            return Err(format!("工作区目录 {} 未在 --allow-cwd 允许范围内", norm.display()));
+        }
+    }
+    if options.trust_agents || is_agent_config_trusted(store, preset, command, env) {
+        return Ok(());
+    }
+    Err("Agent 启动命令或环境变量尚未经过本地安全确认；请在桌面端重新保存确认，或以 --trust-agents 启动无头宿主".into())
+}
+
 fn normalize_policy(policy: &str, allow_all_local: bool) -> String {
     if policy.trim().is_empty() {
         return "auto_read".into();
@@ -178,7 +267,8 @@ pub async fn confirm_config_change(
     store.put_kv(
         &trust_key(&fp),
         &json!({"label": label, "cmd": command, "env": env}).to_string(),
-    )
+    )?;
+    record_trusted_agent_config(store, command, env)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -251,12 +341,15 @@ fn scan_root(
     if depth > 2 {
         return Ok(());
     }
-    let root_path =
-        permission::resolve_path(Path::new(root)).ok_or_else(|| "扫描根目录无效".to_string())?;
+    let Some(root_path) = permission::resolve_path(Path::new(root)) else {
+        return Ok(());
+    };
     if dirs::is_sensitive_path(&root_path) {
         return Ok(());
     }
-    let entries = std::fs::read_dir(&root_path).map_err(|e| e.to_string())?;
+    let Ok(entries) = std::fs::read_dir(&root_path) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -292,7 +385,7 @@ fn scan_root(
                     match_score: 100,
                 });
             }
-            scan_root(out, &norm.to_string_lossy(), needle, depth + 1, registered)?;
+            let _ = scan_root(out, &norm.to_string_lossy(), needle, depth + 1, registered);
         }
     }
     Ok(())

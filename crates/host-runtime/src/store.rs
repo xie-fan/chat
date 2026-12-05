@@ -504,12 +504,28 @@ impl HostStore {
         version: i64,
         ttl: i64,
     ) -> Result<(), String> {
-        let prev_version = self
-            .get_kv("grants_version")?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        if version < prev_version {
-            return Ok(());
+        self.replace_grants_for_host(None, grants, version, ttl, false)
+    }
+    pub fn replace_grants_for_host(
+        &self,
+        host_id: Option<&str>,
+        grants: &[GrantEntry],
+        version: i64,
+        ttl: i64,
+        authoritative: bool,
+    ) -> Result<(), String> {
+        let ver_key = match host_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hid) => format!("grants_version:{hid}"),
+            None => "grants_version".to_string(),
+        };
+        if !authoritative {
+            let prev_version = self
+                .get_kv(&ver_key)?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if version < prev_version {
+                return Ok(());
+            }
         }
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -524,9 +540,9 @@ impl HostStore {
             .map_err(|e| e.to_string())?;
         }
         tx.execute(
-            "INSERT INTO kv_meta(key,value) VALUES('grants_version',?1)
+            "INSERT INTO kv_meta(key,value) VALUES(?1,?2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![version.to_string()],
+            params![ver_key, version.to_string()],
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
@@ -785,15 +801,21 @@ impl HostStore {
         kind: &str,
         payload: &Value,
     ) -> Result<BrainEvent, String> {
-        let seq = self
-            .db()
+        let db = self.db();
+        let ts = now();
+        let seq = db
             .query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM brain_events WHERE run_id=?1",
                 [run_id],
                 |r| r.get::<_, i64>(0),
             )
             .map_err(|e| e.to_string())?;
-        let id=self.db().execute("INSERT INTO brain_events(run_id,conversation_id,seq,kind,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![run_id,conversation_id,seq,kind,encode(payload),now()]).map_err(|e|e.to_string())? as i64;
+        db.execute(
+            "INSERT INTO brain_events(run_id,conversation_id,seq,kind,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![run_id, conversation_id, seq, kind, encode(payload), ts],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = db.last_insert_rowid();
         Ok(BrainEvent {
             id,
             run_id: run_id.into(),
@@ -801,7 +823,7 @@ impl HostStore {
             seq,
             kind: kind.into(),
             payload: payload.clone(),
-            created_at: now(),
+            created_at: ts,
         })
     }
     pub fn list_brain_events(&self, run_id: &str, limit: usize) -> Result<Vec<BrainEvent>, String> {
@@ -1005,8 +1027,63 @@ impl HostStore {
     pub fn bind_processed_server_id(&self, c: &str, s: &str, seq: i64) -> Result<bool, String> {
         Ok(self.db().execute("UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",params![c,s,seq]).map_err(|e|e.to_string())?>0)
     }
+    pub fn clear_grants_cache(&self) -> Result<(), String> {
+        let db = self.db();
+        db.execute("DELETE FROM grant_cache", [])
+            .map_err(|e| e.to_string())?;
+        db.execute(
+            "DELETE FROM kv_meta WHERE key='grants_version' OR key LIKE 'grants_version:%'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn insert_pending_reply(&self, x: &PendingReply) -> Result<(), String> {
-        self.db().execute("INSERT INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",params![x.id,x.conversation_id,x.source_client_msg_id,x.reply_to_server_msg_id,x.server_msg_id,x.reply_client_msg_id,x.content,encode(&x.subagent_refs),x.status,x.error_text,x.attempts,x.created_at]).map(|_|()).map_err(|e|e.to_string())
+        let mut copy = x.clone();
+        self.insert_pending_reply_with_echo_check(&mut copy)
+    }
+    /// 单锁原子写入 `pending_replies`：若 `source_client_msg_id` 的服务端回声已先到达，
+    /// 直接将 `status` 提升为 `ready` 并补全 `reply_to_server_msg_id`，杜绝永久卡在 `waiting_echo`。
+    pub fn insert_pending_reply_with_echo_check(
+        &self,
+        x: &mut PendingReply,
+    ) -> Result<(), String> {
+        let db = self.db();
+        if x.status == "waiting_echo" && !x.source_client_msg_id.is_empty() {
+            let bound: Option<String> = db
+                .query_row(
+                    "SELECT server_msg_id FROM processed_messages WHERE client_msg_id=?1 AND server_msg_id IS NOT NULL LIMIT 1",
+                    [&x.source_client_msg_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(sid) = bound.filter(|s| !s.is_empty()) {
+                x.status = "ready".into();
+                if x.reply_to_server_msg_id.is_none() {
+                    x.reply_to_server_msg_id = Some(sid);
+                }
+            }
+        }
+        db.execute(
+            "INSERT INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+            params![
+                x.id,
+                x.conversation_id,
+                x.source_client_msg_id,
+                x.reply_to_server_msg_id,
+                x.server_msg_id,
+                x.reply_client_msg_id,
+                x.content,
+                encode(&x.subagent_refs),
+                x.status,
+                x.error_text,
+                x.attempts,
+                x.created_at
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }
     fn row_reply(r: &Row<'_>) -> rusqlite::Result<PendingReply> {
         Ok(PendingReply {

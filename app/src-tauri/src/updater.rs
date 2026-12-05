@@ -41,7 +41,7 @@ pub async fn install_update(app: tauri::AppHandle, server: String) -> Result<boo
         .await
         .map_err(|e| e.to_string())?;
     if let Some(st) = tauri::Manager::try_state::<crate::acp_host::AcpHostState>(&app) {
-        st.shutdown_sync();
+        st.shutdown_async().await;
     }
     app.restart();
 }

@@ -492,8 +492,8 @@ pub(super) async fn ask_user_permission_via_sink(
         }
         tokio::select! {
             biased;
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+            res = cancel_rx.changed() => {
+                if res.is_err() || *cancel_rx.borrow() {
                     pending_perms.lock().unwrap().remove(&req_id);
                     return "reject_once".to_string();
                 }
@@ -1709,6 +1709,7 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         id: u64,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<bool, String> {
+        let mut cancel_closed = false;
         loop {
             if *cancel.borrow() {
                 return Ok(true);
@@ -1716,9 +1717,11 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             let deadline = self.stream.next_flush_deadline();
             tokio::select! {
                 biased;
-                changed = cancel.changed() => {
-                    if changed.is_ok() && *cancel.borrow() {
-                        return Ok(true);
+                changed = cancel.changed(), if !cancel_closed => {
+                    match changed {
+                        Ok(()) if *cancel.borrow() => return Ok(true),
+                        Ok(()) => {}
+                        Err(_) => cancel_closed = true,
                     }
                 }
                 _ = async {
@@ -2114,28 +2117,15 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let locations = permission::location_strings(&tool["locations"]);
         let options = params.get("options").cloned().unwrap_or(Value::Null);
         if self.supervisor_mode {
-            let tool_name = tool["name"].as_str().unwrap_or(title);
-            let allowed = is_allowed_supervisor_mcp_tool(tool_name, &self.allowed_mcp_prefix)
-                || self.allowed_global_mcp_prefixes.iter().any(|p| {
-                    let trimmed = p.trim();
-                    !trimmed.is_empty() && is_allowed_supervisor_mcp_tool(tool_name, trimmed)
-                });
-            if allowed {
-                self.consecutive_blocked = 0;
-                let opt = permission::pick_option_id(&options, "allow_once");
-                return Ok(permission_result(id, opt.as_deref()));
-            }
-            // 原生文件/终端工具在主管模式下直接硬拒绝并终止本轮。
-            let is_mcp_like = tool_name.starts_with("mcp_")
-                || tool_name.starts_with("mcp__")
-                || tool_name.contains(':');
-            let is_native_fs_or_term = !is_mcp_like
-                && matches!(
-                    kind,
-                    "read" | "edit" | "write" | "delete" | "execute" | "shell" | "terminal"
-                );
-            if is_native_fs_or_term {
-                let reason = format!("主管模式禁止原生文件/终端操作：{kind} ({tool_name})");
+            let explicit_name = tool["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let display_name = explicit_name.unwrap_or(title);
+            // 1. 先拦截所有原生文件/终端 kind，防止通过 title 前缀（如 chat-supervisor/../../cmd.exe）绕过。
+            let is_native_kind = matches!(
+                kind,
+                "read" | "edit" | "write" | "delete" | "execute" | "shell" | "terminal"
+            );
+            if is_native_kind {
+                let reason = format!("主管模式禁止原生文件/终端操作：{kind} ({display_name})");
                 self.policy_violation = Some(reason.clone());
                 let _ = self.sink.send(json!({
                     "type": "session_update",
@@ -2147,6 +2137,25 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 let opt = permission::pick_option_id(&options, "reject_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
+            // 2. 仅对非原生 kind 匹配 MCP 白名单；优先匹配 tool.name，缺省时仅接受不含空白/路径穿越的纯 MCP 标识符。
+            let candidate = explicit_name.or_else(|| {
+                let t = title.trim();
+                (!t.is_empty() && !t.contains(char::is_whitespace) && !t.contains("..") && !t.contains('\\'))
+                    .then_some(t)
+            });
+            let allowed = candidate.is_some_and(|name| {
+                is_allowed_supervisor_mcp_tool(name, &self.allowed_mcp_prefix)
+                    || self.allowed_global_mcp_prefixes.iter().any(|p| {
+                        let trimmed = p.trim();
+                        !trimmed.is_empty() && is_allowed_supervisor_mcp_tool(name, trimmed)
+                    })
+            });
+            if allowed {
+                self.consecutive_blocked = 0;
+                let opt = permission::pick_option_id(&options, "allow_once");
+                return Ok(permission_result(id, opt.as_deref()));
+            }
+            let tool_name = display_name;
             // 未授权三方 MCP（如继承的 magpie-memory）：返回 reject_once + 可见步骤提示，让模型继续本轮；
             // 仅连续被拦截达到 max_blocked_tool_calls（默认 5）时才中止本轮。
             self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
@@ -2736,23 +2745,38 @@ fn extract_acp_usage(upd: &Value) -> Option<Value> {
     }
 }
 
+fn is_valid_mcp_tool_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && !suffix.contains("..")
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn is_allowed_supervisor_mcp_tool(tool_name: &str, prefix: &str) -> bool {
-    if prefix.is_empty() {
+    if prefix.is_empty() || tool_name.is_empty() {
+        return false;
+    }
+    if tool_name.contains(char::is_whitespace) || tool_name.contains('\\') || tool_name.contains("..") {
         return false;
     }
     if tool_name == prefix {
         return true;
     }
     if let Some(rest) = tool_name.strip_prefix(prefix) {
-        if rest.starts_with(['_', ':', '/', '.']) {
-            return true;
+        if let Some(after_sep) = rest.strip_prefix(['_', ':', '/', '.']) {
+            if is_valid_mcp_tool_suffix(after_sep) {
+                return true;
+            }
         }
     }
     for lead in ["mcp__", "mcp_"] {
         if let Some(after_lead) = tool_name.strip_prefix(lead) {
             if let Some(rest) = after_lead.strip_prefix(prefix) {
-                if rest.starts_with('_') {
-                    return true;
+                if let Some(after_sep) = rest.strip_prefix('_') {
+                    if is_valid_mcp_tool_suffix(after_sep) {
+                        return true;
+                    }
                 }
             }
         }
@@ -4202,6 +4226,9 @@ mod tests {
             "mcp__chat-supervisor-evil__post_message",
             "mcp_other_post_message",
             "Run mcp_chat-supervisor_post_message",
+            "chat-supervisor/../../Windows/System32/cmd.exe",
+            "chat-supervisor/sub/cmd.exe /c whoami",
+            "chat-supervisor\\cmd.exe",
         ] {
             assert!(
                 !is_allowed_supervisor_mcp_tool(blocked, "chat-supervisor"),

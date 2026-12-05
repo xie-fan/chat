@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+#[cfg(test)]
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -68,6 +69,7 @@ pub struct HostRuntime {
     stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     bg_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    grants_awaiting_sync: Arc<std::sync::atomic::AtomicBool>,
     options: HostRuntimeOptions,
 }
 
@@ -96,6 +98,10 @@ impl HostRuntime {
         }
         let _ = store.recover_stale_runs(&Utc::now().to_rfc3339());
         let engine = SupervisorEngine::new(store.clone());
+        engine.set_exec_gate(ExecGateOptions {
+            trust_agents: options.trust_agents,
+            allow_cwds: options.allow_cwds.clone(),
+        });
         let auth_path = data_dir.join("host-auth.json");
         let auth = HostAuthStore::load_from(&auth_path);
         if let Some(hid) = auth.as_ref().and_then(|a| a.host_id.clone()) {
@@ -123,6 +129,7 @@ impl HostRuntime {
             stop: Arc::new(Mutex::new(None)),
             task: Arc::new(Mutex::new(None)),
             bg_stop: Arc::new(Mutex::new(None)),
+            grants_awaiting_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             options,
         })
     }
@@ -202,6 +209,9 @@ impl HostRuntime {
         let store =
             HostAuthStore::pair_with_code(&http_client(), server_url, code, host_name).await?;
         store.save_to(self.auth_path())?;
+        let _ = self.store.clear_grants_cache();
+        self.grants_awaiting_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.set_auth(store);
         Ok(self.status())
     }
@@ -233,6 +243,9 @@ impl HostRuntime {
         };
         auth.save_to(self.auth_path())?;
         self.stop_ws_only();
+        let _ = self.store.clear_grants_cache();
+        self.grants_awaiting_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.set_auth(auth);
         if self.local_policy().cloud_control_enabled {
             self.start_embedded()?;
@@ -243,6 +256,9 @@ impl HostRuntime {
     pub fn unpair(&self) -> Result<(), String> {
         self.stop_ws_only();
         HostAuthStore::clear_at(self.auth_path())?;
+        let _ = self.store.clear_grants_cache();
+        self.grants_awaiting_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         *self.auth.lock().unwrap() = None;
         *self.status.lock().unwrap() = PairStatus::default();
         self.engine.set_bridge(EngineBridge::default());
@@ -352,15 +368,46 @@ impl HostRuntime {
         if client_msg_id.trim().is_empty() {
             return Err("缺少 client_msg_id".into());
         }
-        // 本地团队租约校验（若 grant_cache 已有记录则强校验；本机首次未同步时默认 owner）
+        if self.engine.remote_supervisor_disabled() {
+            return Err("该机器主管已被停用".into());
+        }
+        // 本地团队租约校验（ADR §6.1 仅允许 owner/operator；本机首次未同步时默认 owner）
         let grants = self.store.list_grants().unwrap_or_default();
         let role = if grants.is_empty() {
             "owner".to_string()
         } else {
-            self.store
+            let r = self
+                .store
                 .check_local_lease(sender_user_id, Utc::now().timestamp())
-                .map_err(|_| "当前账号的本地主机授权租约缺失或已过期，请联网刷新".to_string())?
+                .map_err(|_| "当前账号的本地主机授权租约缺失或已过期，请联网刷新".to_string())?;
+            if !matches!(r.as_str(), "owner" | "operator") {
+                return Err("当前账号仅有只读权限（viewer），无权直连触发主管".into());
+            }
+            r
         };
+        if let Some(meta) = self.engine.remote_supervisor_meta() {
+            let policy = meta["trigger_policy"].as_str().unwrap_or("owner_only");
+            let allowed_ids: Vec<&str> = meta["allowed_sender_ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let permitted = match policy {
+                "owner_only" => role == "owner",
+                "allowlist" => role == "owner" || allowed_ids.contains(&sender_user_id),
+                _ => true,
+            };
+            if !permitted {
+                return Err("当前账号不在该主管的触发策略允许范围内".into());
+            }
+        }
+        // 若 WS 回声先于桌面 IPC 到达（dedupe_key = server:{id}），同样视为已处理，避免双重唤醒。
+        if self
+            .store
+            .get_processed_by_client_id(client_msg_id)?
+            .is_some()
+        {
+            return Err("该消息已提交本机主管处理".into());
+        }
         let now = Utc::now().to_rfc3339();
         let inserted = self.store.record_processed_message(&ProcessedMessage {
             dedupe_key: format!("client:{client_msg_id}"),
@@ -917,37 +964,56 @@ impl HostRuntime {
                     resp.json::<Vec<Value>>().await.ok()
                 })
             })),
-            delegate_supervisor: Some(Arc::new(move |ctx, mut args| {
+            delegate_supervisor: Some(Arc::new({
+                let base_del2 = base_del.clone();
+                let tok_del2 = tok_del.clone();
+                move |ctx, mut args| {
+                    let base = base_del2.clone();
+                    let tok = tok_del2.clone();
+                    Box::pin(async move {
+                        let tok = tok.ok_or_else(|| "缺少 host_token，无法跨机委派".to_string())?;
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.entry("conversation_id")
+                                .or_insert_with(|| json!(ctx.conversation_id));
+                            // 绝不上报 requester_user_id：服务端严格由源主机主管 owner 推导授权主体。
+                            obj.remove("requester_user_id");
+                            if obj.get("goal").is_none() {
+                                if let Some(p) = obj.get("prompt").cloned() {
+                                    obj.insert("goal".into(), p);
+                                }
+                            }
+                        }
+                        let resp = http_client()
+                            .post(format!("{base}/v1/host-runtime/delegations"))
+                            .bearer_auth(tok)
+                            .json(&args)
+                            .send()
+                            .await
+                            .map_err(|e| format!("委派请求失败：{e}"))?;
+                        let status = resp.status();
+                        let body: Value = resp.json().await.unwrap_or_default();
+                        if !status.is_success() {
+                            return Err(format!("委派被拒绝 ({status})：{body}"));
+                        }
+                        Ok(body)
+                    })
+                }
+            })),
+            on_delegation_done: Some(Arc::new(move |del_id, state, summary, err| {
                 let base = base_del.clone();
                 let tok = tok_del.clone();
                 Box::pin(async move {
-                    let tok = tok.ok_or_else(|| "缺少 host_token，无法跨机委派".to_string())?;
-                    if let Some(obj) = args.as_object_mut() {
-                        obj.entry("conversation_id")
-                            .or_insert_with(|| json!(ctx.conversation_id));
-                        if Uuid::parse_str(&ctx.requester_user_id).is_ok() {
-                            obj.entry("requester_user_id")
-                                .or_insert_with(|| json!(ctx.requester_user_id));
-                        }
-                        if obj.get("goal").is_none() {
-                            if let Some(p) = obj.get("prompt").cloned() {
-                                obj.insert("goal".into(), p);
-                            }
-                        }
-                    }
-                    let resp = http_client()
-                        .post(format!("{base}/v1/host-runtime/delegations"))
+                    let Some(tok) = tok else { return };
+                    let _ = http_client()
+                        .post(format!("{base}/v1/host-runtime/delegations/{del_id}/complete"))
                         .bearer_auth(tok)
-                        .json(&args)
+                        .json(&json!({
+                            "state": state,
+                            "result_summary": summary,
+                            "error_text": err,
+                        }))
                         .send()
-                        .await
-                        .map_err(|e| format!("委派请求失败：{e}"))?;
-                    let status = resp.status();
-                    let body: Value = resp.json().await.unwrap_or_default();
-                    if !status.is_success() {
-                        return Err(format!("委派被拒绝 ({status})：{body}"));
-                    }
-                    Ok(body)
+                        .await;
                 })
             })),
         });
@@ -978,6 +1044,8 @@ impl HostRuntime {
                 if let Some(ref h) = hid {
                     self.engine.set_host_id(h.clone());
                 }
+                self.grants_awaiting_sync
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.install_online_bridge(auth, out);
                 if let Some(cb) = self.callbacks() {
                     cb.on_status(true, hid);
@@ -1005,7 +1073,20 @@ impl HostRuntime {
                             .collect()
                     })
                     .unwrap_or_default();
-                let _ = self.store.replace_grants(&grants, version, ttl);
+                let hid = auth
+                    .host_id
+                    .as_deref()
+                    .or_else(|| v["host_id"].as_str());
+                let authoritative = self
+                    .grants_awaiting_sync
+                    .swap(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.store.replace_grants_for_host(
+                    hid,
+                    &grants,
+                    version,
+                    ttl,
+                    authoritative,
+                );
             }
             Some("supervisor_config_sync") => {
                 let bot_id = v["supervisor"]["bot_user_id"].as_str().map(str::to_owned);
@@ -1083,7 +1164,7 @@ impl HostRuntime {
                     conversation_id: conv,
                     conv_type: "delegation".into(),
                     trigger_kind: "delegation".into(),
-                    source_client_msg_id: String::new(),
+                    source_client_msg_id: del_id.to_string(),
                     source_server_msg_id: None,
                     requester_user_id: d["source_supervisor_id"]
                         .as_str()
@@ -1095,6 +1176,16 @@ impl HostRuntime {
                     reply_to_id: None,
                     extra_subagent_refs: Vec::new(),
                 });
+            }
+            Some("delegation_cancel") => {
+                let del_id = v["delegation_id"]
+                    .as_str()
+                    .or_else(|| v["delegation"]["id"].as_str())
+                    .or_else(|| v["id"].as_str())
+                    .unwrap_or("");
+                if !del_id.is_empty() {
+                    self.engine.cancel_delegation(del_id);
+                }
             }
             Some("delegation_result") => {
                 let d = &v["delegation"];
@@ -1212,17 +1303,34 @@ impl HostRuntime {
                 .await
             }
             "probe_agent" => {
-                let preset = params["preset"].as_str().unwrap_or("");
-                let cmd = params["cmd"].as_str().unwrap_or("");
-                let env: HashMap<String, String> = params["env"]
-                    .as_object()
-                    .map(|m| {
-                        m.iter()
-                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                probe_agent_full(preset, cmd, &env).await
+                if let Some(aid) = params["agent_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let agent = self
+                        .store
+                        .get_agent(aid)?
+                        .ok_or_else(|| format!("未找到本地 Agent：{aid}"))?;
+                    probe_agent_full(&agent.preset, &agent.cmd, &agent.env).await
+                } else {
+                    let preset = params["preset"].as_str().unwrap_or("");
+                    let cmd = params["cmd"].as_str().unwrap_or("");
+                    let env: HashMap<String, String> = params["env"]
+                        .as_object()
+                        .map(|m| {
+                            m.iter()
+                                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !self.options.trust_agents
+                        && !security::is_agent_config_trusted(&self.store, preset, cmd, &env)
+                    {
+                        return Err("远端 probe_agent 仅允许探测已登记或受信任的本地 Agent".into());
+                    }
+                    probe_agent_full(preset, cmd, &env).await
+                }
             }
             "ensure_agent" => {
                 let prog = params["cmd"]
@@ -1265,31 +1373,47 @@ pub async fn probe_agent_full(
         return Err("探测环境变量包含危险键（PATH/LD_*/NODE_OPTIONS 等），已拒绝".into());
     }
     let basic = command::probe_agent(cmd);
-    let installed = basic["installed"].as_bool().unwrap_or(false);
+    let installed = basic["ok"]
+        .as_bool()
+        .or_else(|| basic["installed"].as_bool())
+        .unwrap_or(false);
     let installable = basic["installable"].as_bool().unwrap_or(false);
+    let package = basic["package"].as_str();
+    let err_msg = basic["error"]
+        .as_str()
+        .or_else(|| basic["reason"].as_str());
     if !installed {
         return Ok(json!({
+            "ok": false,
             "installed": false,
             "installable": installable,
+            "package": package,
             "default_model": null,
             "models": [],
-            "error": basic["reason"].as_str(),
+            "model_options": [],
+            "error": err_msg,
         }));
     }
     let dir = acp_client::probe_scratch_dir();
     match acp_client::probe_models(preset, cmd, env, dir.to_str(), Duration::from_secs(20)).await {
         Ok(probed) => Ok(json!({
+            "ok": true,
             "installed": true,
             "installable": installable,
+            "package": package,
             "default_model": probed.default_model,
             "models": probed.model_options,
+            "model_options": probed.model_options,
             "error": null,
         })),
         Err(err) => Ok(json!({
+            "ok": true,
             "installed": true,
             "installable": installable,
+            "package": package,
             "default_model": null,
             "models": [],
+            "model_options": [],
             "error": err,
         })),
     }
@@ -1472,6 +1596,14 @@ mod tests {
         let mut cfg = crate::store::SupervisorLocalConfig::default();
         cfg.agent_id = Some("ag1".into());
         rt.store.set_config(&cfg).unwrap();
+        // 先验证未确认的 custom Agent 会被运行时指纹门禁拦截，确认后放行（P1 #10）
+        assert!(!security::is_agent_config_trusted(
+            &rt.store,
+            "custom",
+            "echo",
+            &HashMap::new()
+        ));
+        security::record_trusted_agent_config(&rt.store, "echo", &HashMap::new()).unwrap();
 
         rt.send_local_supervisor_message("conv-1", "cm-echo-1", "hi", "u1", "Alice", None)
             .unwrap();
@@ -1558,6 +1690,152 @@ mod tests {
         let err = rt.authorize_legacy_prompt(&mut msg).await.unwrap_err();
         assert_eq!(msg.permission_policy, "auto_read");
         assert!(err.contains("--trust-agents"));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn review_regressions_echo_race_disabled_lease_grants_and_brain_rowid() {
+        let (dir, rt) = temp_rt("rev", false);
+
+        // 1. P1 #2: echo arrives BEFORE reply insertion -> directly promoted to `ready` with reply_to
+        let now = Utc::now().to_rfc3339();
+        rt.store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-early".into(),
+                conversation_id: "c1".into(),
+                client_msg_id: Some("cm-early".into()),
+                server_msg_id: Some("srv-early".into()),
+                server_seq: Some(7),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        let mut pr = PendingReply {
+            id: "r-early".into(),
+            conversation_id: "c1".into(),
+            source_client_msg_id: "cm-early".into(),
+            reply_to_server_msg_id: None,
+            server_msg_id: None,
+            reply_client_msg_id: "rc-early".into(),
+            content: "hello".into(),
+            subagent_refs: Value::Null,
+            status: "waiting_echo".into(),
+            error_text: None,
+            attempts: 0,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        rt.store
+            .insert_pending_reply_with_echo_check(&mut pr)
+            .unwrap();
+        assert_eq!(pr.status, "ready");
+        assert_eq!(pr.reply_to_server_msg_id.as_deref(), Some("srv-early"));
+
+        // 2. P2 #20: echo beats local IPC -> send_local_supervisor_message rejects duplicate client_msg_id
+        rt.store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "server:srv-race".into(),
+                conversation_id: "c1".into(),
+                client_msg_id: Some("cm-race".into()),
+                server_msg_id: Some("srv-race".into()),
+                server_seq: Some(8),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        assert!(rt
+            .send_local_supervisor_message("c1", "cm-race", "dup", "u-owner", "Owner", None)
+            .is_err());
+
+        // 3. P1 #5: viewer lease rejected; disabled supervisor blocks local send & cron
+        rt.store
+            .replace_grants_for_host(
+                Some("h1"),
+                &[
+                    GrantEntry { user_id: "u-owner".into(), role: "owner".into() },
+                    GrantEntry { user_id: "u-view".into(), role: "viewer".into() },
+                ],
+                9,
+                3600,
+                true,
+            )
+            .unwrap();
+        assert!(rt
+            .send_local_supervisor_message("c1", "cm-view", "hi", "u-view", "Viewer", None)
+            .is_err());
+        rt.store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "disabled": true, "trigger_policy": "owner_only" }).to_string(),
+            )
+            .unwrap();
+        assert!(rt
+            .send_local_supervisor_message("c1", "cm-dis", "hi", "u-owner", "Owner", None)
+            .is_err());
+        assert_eq!(rt.engine.tick_due_schedules(), 0);
+
+        // 4. P1 #16: authoritative sync accepts regressed version after backup restore
+        rt.store
+            .replace_grants_for_host(
+                Some("h1"),
+                &[GrantEntry { user_id: "u-new".into(), role: "operator".into() }],
+                1,
+                3600,
+                false,
+            )
+            .unwrap();
+        assert_eq!(rt.store.list_grants().unwrap().len(), 2, "non-authoritative regression dropped");
+        rt.store
+            .replace_grants_for_host(
+                Some("h1"),
+                &[GrantEntry { user_id: "u-new".into(), role: "operator".into() }],
+                1,
+                3600,
+                true,
+            )
+            .unwrap();
+        let after = rt.store.list_grants().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].user_id, "u-new");
+
+        // 5. P2 #21: append_brain_event returns real incrementing rowid
+        let e1 = rt.store.append_brain_event("br1", "c1", "step", &json!({"label":"a"})).unwrap();
+        let e2 = rt.store.append_brain_event("br1", "c1", "step", &json!({"label":"b"})).unwrap();
+        assert!(e2.id > e1.id);
+        assert_eq!((e1.seq, e2.seq), (1, 2));
+
+        // 6. P1 #3: non-viewer blocked from get/read_subagent_output/read_subagent_diff
+        rt.store
+            .upsert_subagent_run(&crate::store::SubagentRun {
+                id: "run-secret".into(),
+                conversation_id: "c1".into(),
+                summary: Some("secret diff".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let tools = rt.engine.tools();
+        let no_grant_ctx = crate::tools::ToolCallContext {
+            brain_run_id: "b1".into(),
+            conversation_id: "c1".into(),
+            conv_type: "group".into(),
+            source_client_msg_id: String::new(),
+            source_server_msg_id: None,
+            requester_user_id: "stranger".into(),
+            requester_host_role: None,
+            trigger_kind: "chat_message".into(),
+            host_id: "h1".into(),
+        };
+        assert_eq!(tools.read_only.get_subagent(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
+        assert_eq!(tools.read_only.read_subagent_output(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
+        assert_eq!(tools.read_only.read_subagent_diff(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
+        let other_conv_ctx = crate::tools::ToolCallContext {
+            conversation_id: "c-other".into(),
+            requester_host_role: Some("viewer".into()),
+            ..no_grant_ctx
+        };
+        assert_eq!(tools.read_only.get_subagent(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
+        assert_eq!(tools.read_only.read_subagent_output(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
+        assert_eq!(tools.read_only.read_subagent_diff(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

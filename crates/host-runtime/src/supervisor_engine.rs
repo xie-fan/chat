@@ -43,6 +43,9 @@ pub type SyncApprovalTriggerFn =
 pub type FetchRecentFn = Arc<dyn Fn(String, usize) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
 pub type DelegateFn =
     Arc<dyn Fn(ToolCallContext, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
+pub type DelegationDoneFn = Arc<
+    dyn Fn(String, String, Option<String>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync,
+>;
 
 /// 网络/远程桥接钩子（由 `daemon.rs` 注入；离线或纯单测时全部可为 `None`）。
 #[derive(Clone, Default)]
@@ -53,6 +56,7 @@ pub struct EngineBridge {
     pub on_sync_approval: Option<SyncApprovalTriggerFn>,
     pub fetch_recent: Option<FetchRecentFn>,
     pub delegate_supervisor: Option<DelegateFn>,
+    pub on_delegation_done: Option<DelegationDoneFn>,
 }
 
 #[derive(Debug, Clone)]
@@ -508,11 +512,13 @@ pub struct SupervisorEngine {
     conv_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_direct_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_delegation_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     direct_pending_perms: PendingPerms,
     approval_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
     remote_stream_subs: Arc<Mutex<HashSet<String>>>,
     perm_cache: Arc<Mutex<PermissionCache>>,
     bridge_exe: Arc<Mutex<Option<PathBuf>>>,
+    exec_gate: Arc<Mutex<Option<crate::security::ExecGateOptions>>>,
 }
 
 struct EngineHooks {
@@ -655,11 +661,13 @@ impl SupervisorEngine {
                 conv_locks: Arc::new(TokioMutex::new(HashMap::new())),
                 active_subagent_cancels: Default::default(),
                 active_direct_cancels: Default::default(),
+                active_delegation_cancels: Default::default(),
                 direct_pending_perms: Default::default(),
                 approval_waiters: Default::default(),
                 remote_stream_subs: Default::default(),
                 perm_cache: Default::default(),
                 bridge_exe: Arc::new(Mutex::new(None)),
+                exec_gate: Arc::new(Mutex::new(None)),
             }
         })
     }
@@ -702,6 +710,50 @@ impl SupervisorEngine {
 
     pub fn set_bridge(&self, bridge: EngineBridge) {
         *self.bridge.lock().unwrap() = bridge;
+    }
+
+    pub fn set_exec_gate(&self, gate: crate::security::ExecGateOptions) {
+        *self.exec_gate.lock().unwrap() = Some(gate);
+    }
+
+    fn check_agent_exec(&self, agent: &LocalAgent, cwd: Option<&Path>) -> Result<(), String> {
+        let Some(gate) = self.exec_gate.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        crate::security::verify_agent_runtime_gate(
+            &self.store,
+            &agent.preset,
+            &agent.cmd,
+            &agent.env,
+            cwd,
+            &gate,
+        )
+    }
+
+    pub fn remote_supervisor_meta(&self) -> Option<Value> {
+        let raw = self.store.get_kv("remote_supervisor_meta").ok().flatten()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        (!val.is_null()).then_some(val)
+    }
+
+    pub fn remote_supervisor_disabled(&self) -> bool {
+        self.remote_supervisor_meta()
+            .and_then(|v| v["disabled"].as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn cancel_delegation(&self, delegation_id: &str) -> bool {
+        if let Some(tx) = self
+            .active_delegation_cancels
+            .lock()
+            .unwrap()
+            .remove(delegation_id)
+        {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn tools(&self) -> Arc<LocalToolExecutor> {
@@ -840,15 +892,14 @@ impl SupervisorEngine {
     }
 
     pub async fn invalidate_conversation(&self, conv_id: &str) {
-        if let Some(drv) = self.driver.lock().unwrap().clone() {
+        let drv = { self.driver.lock().unwrap().clone() };
+        if let Some(drv) = drv {
             drv.invalidate_session(conv_id).await;
         }
     }
 
     pub async fn shutdown(&self) {
-        if let Some(drv) = self.driver.lock().unwrap().clone() {
-            drv.shutdown().await;
-        }
+        // 先广播取消所有活跃子代理/直连/委派任务，再等待主管热池关闭，避免 3s 停机预算内漏杀子任务。
         let sub_cancels: Vec<watch::Sender<bool>> = self
             .active_subagent_cancels
             .lock()
@@ -868,6 +919,20 @@ impl SupervisorEngine {
             .collect();
         for tx in dir_cancels {
             let _ = tx.send(true);
+        }
+        let del_cancels: Vec<watch::Sender<bool>> = self
+            .active_delegation_cancels
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in del_cancels {
+            let _ = tx.send(true);
+        }
+        let drv = { self.driver.lock().unwrap().clone() };
+        if let Some(drv) = drv {
+            drv.shutdown().await;
         }
     }
 
@@ -947,6 +1012,11 @@ impl SupervisorEngine {
                     .await;
             }
         };
+        if let Err(err) = self.check_agent_exec(&agent, None) {
+            return self
+                .finish_brain_error(run, &req, err, is_chat_trigger)
+                .await;
+        }
 
         let recent_lines = self.fetch_recent_lines(&req.conversation_id, 16).await;
         let cold_prompt = self.build_cold_prompt(&cfg, &req, &recent_lines);
@@ -964,7 +1034,16 @@ impl SupervisorEngine {
         };
 
         let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let active_del_id = (req.trigger_kind == "delegation"
+            && !req.source_client_msg_id.trim().is_empty())
+        .then(|| req.source_client_msg_id.trim().to_string());
+        if let Some(ref did) = active_del_id {
+            self.active_delegation_cancels
+                .lock()
+                .unwrap()
+                .insert(did.clone(), cancel_tx.clone());
+        }
         let eng_ev = self.clone();
         let ev_conv = req.conversation_id.clone();
         let ev_run = brain_run_id.clone();
@@ -1051,6 +1130,9 @@ impl SupervisorEngine {
             )
             .await;
         let _ = ev_task.await;
+        if let Some(ref did) = active_del_id {
+            self.active_delegation_cancels.lock().unwrap().remove(did);
+        }
 
         match driver_res {
             Ok(out) => {
@@ -1084,7 +1166,7 @@ impl SupervisorEngine {
                         }
                     }
                     let fallback_text = if !trimmed.is_empty() {
-                        trimmed
+                        trimmed.clone()
                     } else if !ref_ids.is_empty() {
                         "已派发子代理执行，你可以在右侧「子代理」栏查看实时进度，完成后我会自动整理汇报。".into()
                     } else {
@@ -1092,6 +1174,15 @@ impl SupervisorEngine {
                     };
                     if !fallback_text.is_empty() {
                         self.enqueue_auto_reply(&req, &fallback_text, &ref_ids).await;
+                    }
+                }
+                if let Some(ref did) = active_del_id {
+                    if !out.cancelled {
+                        let cb = { self.bridge.lock().unwrap().on_delegation_done.clone() };
+                        if let Some(f) = cb {
+                            let summary = (!trimmed.is_empty()).then(|| trimmed.clone());
+                            f(did.clone(), "completed".into(), summary, None).await;
+                        }
                     }
                 }
                 self.emit_step(&req.conversation_id, &brain_run_id, "idle", "", None, false);
@@ -1129,6 +1220,18 @@ impl SupervisorEngine {
             self.enqueue_auto_reply(req, &text, &req.extra_subagent_refs)
                 .await;
         }
+        if req.trigger_kind == "delegation" && !req.source_client_msg_id.trim().is_empty() {
+            let cb = { self.bridge.lock().unwrap().on_delegation_done.clone() };
+            if let Some(f) = cb {
+                f(
+                    req.source_client_msg_id.trim().to_string(),
+                    "failed".into(),
+                    None,
+                    Some(err.clone()),
+                )
+                .await;
+            }
+        }
         Err(err)
     }
 
@@ -1146,7 +1249,7 @@ impl SupervisorEngine {
         let last_idx = chunks.len().saturating_sub(1);
         let now = Utc::now().to_rfc3339();
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let reply = PendingReply {
+            let mut reply = PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: req.conversation_id.clone(),
                 source_client_msg_id: req.source_client_msg_id.clone(),
@@ -1175,7 +1278,11 @@ impl SupervisorEngine {
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
-            if self.store.insert_pending_reply(&reply).is_ok() {
+            if self
+                .store
+                .insert_pending_reply_with_echo_check(&mut reply)
+                .is_ok()
+            {
                 self.notify_local_reply(reply).await;
             }
         }
@@ -1263,30 +1370,32 @@ impl SupervisorEngine {
             }
             s.push('\n');
         }
-        let idents = self.store.list_identities().unwrap_or_default();
-        if !idents.is_empty() {
-            s.push_str("## 可用子代理身份\n");
-            for i in idents.iter().take(20) {
-                s.push_str(&format!(
-                    "- {} (id={}, mode={}, model={}, thinking={}, worktree={}): {}\n",
-                    i.name, i.id, i.mode, i.model, i.thinking_level, i.use_worktree, i.description
-                ));
+        if can_view {
+            let idents = self.store.list_identities().unwrap_or_default();
+            if !idents.is_empty() {
+                s.push_str("## 可用子代理身份\n");
+                for i in idents.iter().take(20) {
+                    s.push_str(&format!(
+                        "- {} (id={}, mode={}, model={}, thinking={}, worktree={}): {}\n",
+                        i.name, i.id, i.mode, i.model, i.thinking_level, i.use_worktree, i.description
+                    ));
+                }
+                s.push('\n');
             }
-            s.push('\n');
-        }
-        let active = self
-            .store
-            .list_active_subagent_runs(Some(&req.conversation_id))
-            .unwrap_or_default();
-        if !active.is_empty() {
-            s.push_str("## 当前活跃子代理\n");
-            for r in active {
-                s.push_str(&format!(
-                    "- run_id={} [{}] {} @ {} ({})\n",
-                    r.id, r.status, r.identity_name, r.project_name, r.title
-                ));
+            let active = self
+                .store
+                .list_active_subagent_runs(Some(&req.conversation_id))
+                .unwrap_or_default();
+            if !active.is_empty() {
+                s.push_str("## 当前活跃子代理\n");
+                for r in active {
+                    s.push_str(&format!(
+                        "- run_id={} [{}] {} @ {} ({})\n",
+                        r.id, r.status, r.identity_name, r.project_name, r.title
+                    ));
+                }
+                s.push('\n');
             }
-            s.push('\n');
         }
         if !recent_lines.is_empty() {
             s.push_str("## 最近会话消息\n");
@@ -1404,22 +1513,22 @@ impl SupervisorEngine {
             .unwrap_or_default();
 
         let local_policy = self.store.local_policy().unwrap_or_default();
-        let mut perm_policy = args["permission_policy"]
+        let identity_policy = identity
+            .as_ref()
+            .map(|i| i.permission_policy.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto_read".into());
+        let requested_policy = args["permission_policy"]
             .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                identity
-                    .as_ref()
-                    .map(|i| i.permission_policy.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "auto_read".into());
+            .filter(|s| !s.is_empty());
+        // 权限策略只能收紧、绝不允许模型放宽超过身份配置（ask < auto_read < allow_all）。
+        let mut perm_policy = clamp_permission_policy(requested_policy, &identity_policy);
         // 安全降级：仅当本地 allow_all_local 开启时允许 allow_all
         if perm_policy == "allow_all" && !local_policy.allow_all_local {
             perm_policy = "auto_read".into();
         }
+        self.check_agent_exec(&agent, Some(&cwd_path))?;
         let identity_name = identity
             .as_ref()
             .map(|i| i.name.clone())
@@ -1613,9 +1722,10 @@ impl SupervisorEngine {
         Ok(())
     }
 
-    /// 本地或远程审批仲裁后唤醒等待中的子代理（`allow_always` / `reject_always` 写入 `permission_rules`）。
+    /// 本地或远程审批仲裁后唤醒等待中的子代理（`allow_always` / `reject_always` 写入 `permission_rules`）；
+    /// 若为主管主动发起的 `request_approval`（无 `subagent_run_id`），则触发 `approval_resolved` 唤醒主管继续。
     pub fn apply_approval_decision(
-        &self,
+        self: &Arc<Self>,
         approval_id: &str,
         decision: &str,
         decided_by: Option<&str>,
@@ -1655,6 +1765,28 @@ impl SupervisorEngine {
             "conversation_id": appr.conversation_id,
             "approval": view,
         }));
+        if appr.subagent_run_id.as_deref().unwrap_or("").trim().is_empty()
+            && !appr.conversation_id.trim().is_empty()
+            && !self.remote_supervisor_disabled()
+        {
+            let actor = decided_by.unwrap_or("用户");
+            self.trigger_wakeup(WakeupRequest {
+                conversation_id: appr.conversation_id.clone(),
+                conv_type: "dm".into(),
+                trigger_kind: "approval_resolved".into(),
+                source_client_msg_id: String::new(),
+                source_server_msg_id: None,
+                requester_user_id: "approval".into(),
+                requester_name: actor.into(),
+                requester_host_role: Some("operator".into()),
+                content: format!(
+                    "审批 `{}`（{}：{}）已由 {} 决定为 `{}`。",
+                    appr.id, appr.tool_title, appr.command_preview, actor, decision
+                ),
+                reply_to_id: None,
+                extra_subagent_refs: Vec::new(),
+            });
+        }
         Ok(Some(appr))
     }
 
@@ -1677,6 +1809,31 @@ impl SupervisorEngine {
             }
             if !path.is_dir() {
                 return Err(format!("工作目录不存在：{}", path.display()));
+            }
+            let norm_s = path.to_string_lossy().into_owned();
+            let in_registered_project = self
+                .store
+                .list_projects()
+                .unwrap_or_default()
+                .iter()
+                .any(|p| {
+                    crate::permission::resolve_path(Path::new(&p.path))
+                        .is_some_and(|root| crate::permission::path_inside_root(&norm_s, &root))
+                });
+            let in_scan_root = self
+                .store
+                .list_scan_roots()
+                .unwrap_or_default()
+                .iter()
+                .any(|r| {
+                    crate::permission::resolve_path(Path::new(&r.path))
+                        .is_some_and(|root| crate::permission::path_inside_root(&norm_s, &root))
+                });
+            if !in_registered_project && !in_scan_root {
+                return Err(format!(
+                    "工作目录 {} 未在已登记项目或扫描根目录内，请先在桌面端登记项目或添加扫描根目录",
+                    path.display()
+                ));
             }
             let name = path
                 .file_name()
@@ -1715,7 +1872,8 @@ impl SupervisorEngine {
 
         tokio::spawn(async move {
             let started = Instant::now();
-            // 写模式：默认同目录串行互斥锁（use_worktree 显式 opt-in）
+            let mut wait_cancel_rx = cancel_rx.clone();
+            // 写模式：默认同目录串行互斥锁（use_worktree 显式 opt-in），等待期间响应取消。
             let _write_guard = if run.mode == "write" && !run.use_worktree {
                 eng.emit_step(
                     &run.conversation_id,
@@ -1725,7 +1883,23 @@ impl SupervisorEngine {
                     Some(run.project_name.clone()),
                     false,
                 );
-                eng.dir_write_locks.acquire(&run.cwd).await.ok()
+                let acquired = tokio::select! {
+                    biased;
+                    res = wait_cancel_rx.changed() => {
+                        if res.is_err() || *wait_cancel_rx.borrow() {
+                            None
+                        } else {
+                            eng.dir_write_locks.acquire(&run.cwd).await.ok()
+                        }
+                    }
+                    g = eng.dir_write_locks.acquire(&run.cwd) => g.ok(),
+                };
+                if *cancel_rx.borrow() {
+                    eng.finalize_subagent_run(run, "cancelled", None, None, started, &ctx)
+                        .await;
+                    return;
+                }
+                acquired
             } else {
                 None
             };
@@ -1750,6 +1924,7 @@ impl SupervisorEngine {
             let (base_commit, base_dirty) = snapshot_git_baseline(&exec_dir);
             run.baseline_commit = base_commit;
             run.baseline_dirty_files = base_dirty.clone();
+            sync_bound_source_server_id(&eng.store, &mut run);
             let _ = eng.store.upsert_subagent_run(&run);
 
             // 启动 worker-only loopback proxy 供子代理调用 `report_progress`（Pi 模式不注入 MCP）
@@ -1767,7 +1942,8 @@ impl SupervisorEngine {
                     let rid = rid.clone();
                     Box::pin(async move {
                         if let Some(obj) = body.as_object_mut() {
-                            obj.entry("run_id").or_insert_with(|| json!(rid));
+                            // 强制覆写 run_id，防止 worker 伪造篡改其他子代理的进度。
+                            obj.insert("run_id".into(), json!(rid));
                         }
                         t.handle_http(&c, &method, &path, body).await
                     })
@@ -1835,13 +2011,33 @@ impl SupervisorEngine {
             let mut pending_remote: Vec<Value> = Vec::new();
             let mut last_text = String::new();
             let mut final_error: Option<String> = None;
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(100));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-            while let Some(ev) = sink_rx.recv().await {
+            loop {
+                let maybe_ev = tokio::select! {
+                    ev = sink_rx.recv() => ev,
+                    _ = flush_tick.tick(), if !pending_remote.is_empty() => {
+                        if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
+                            remote_seq += 1;
+                            let batch = std::mem::take(&mut pending_remote);
+                            if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
+                                f(run_id.clone(), remote_seq, json!({ "batch": batch }));
+                            }
+                            last_remote_flush = Instant::now();
+                        } else {
+                            pending_remote.clear();
+                        }
+                        continue;
+                    }
+                };
+                let Some(ev) = maybe_ev else { break; };
                 let kind = ev["kind"].as_str().unwrap_or("");
                 // 拦截真实生效 thinking_level
                 if kind == "thinking_applied" {
                     if let Some(act) = ev["actual"].as_str().filter(|s| !s.is_empty()) {
                         run.thinking_actual = act.to_string();
+                        sync_bound_source_server_id(&eng.store, &mut run);
                         let _ = eng.store.upsert_subagent_run(&run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                     }
@@ -1963,6 +2159,7 @@ impl SupervisorEngine {
                     if let Some(act) = sr.thinking_actual.filter(|s| !s.is_empty()) {
                         run.thinking_actual = act;
                     }
+                    sync_bound_source_server_id(&eng.store, &mut run);
                     let _ = eng.store.upsert_subagent_run(&run);
                 }
                 for turn in delta.upserted_turns {
@@ -2051,6 +2248,7 @@ impl SupervisorEngine {
         run.elapsed_ms = Some(started.elapsed().as_millis() as i64);
         run.finished_at = Some(now.clone());
         run.updated_at = now;
+        sync_bound_source_server_id(&self.store, &mut run);
         let _ = self.store.upsert_subagent_run(&run);
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
         if self.remote_stream_subs.lock().unwrap().contains(&run.id) {
@@ -2128,10 +2326,20 @@ impl SupervisorEngine {
             .store
             .get_direct_session(session_id)?
             .ok_or_else(|| format!("未找到直连会话：{session_id}"))?;
+        if sess.running
+            || self
+                .active_direct_cancels
+                .lock()
+                .unwrap()
+                .contains_key(session_id)
+        {
+            return Err("当前直连会话正在执行中，请等待完成或先取消".into());
+        }
         let agent = self
             .store
             .get_agent(&sess.agent_id)?
             .ok_or_else(|| format!("未找到 Agent：{}", sess.agent_id))?;
+        self.check_agent_exec(&agent, Some(Path::new(&sess.cwd)))?;
         if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
             sess.selected_model = m;
         }
@@ -2310,6 +2518,9 @@ impl SupervisorEngine {
     }
 
     pub fn tick_due_schedules(self: &Arc<Self>) -> usize {
+        if self.remote_supervisor_disabled() {
+            return 0;
+        }
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
         let Ok(due) = self.store.list_due_schedules(&now_iso) else {
@@ -2371,6 +2582,50 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
         }
         _ => {
             s.enabled = false;
+        }
+    }
+}
+
+fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> String {
+    fn rank(p: &str) -> u8 {
+        match p {
+            "ask" => 0,
+            "auto_read" => 1,
+            "allow_all" => 2,
+            _ => 1,
+        }
+    }
+    let id_norm = match identity_policy {
+        "ask" | "auto_read" | "allow_all" => identity_policy,
+        _ => "auto_read",
+    };
+    let Some(req) = requested else {
+        return id_norm.to_string();
+    };
+    let req_norm = match req {
+        "ask" | "auto_read" | "allow_all" => req,
+        _ => return id_norm.to_string(),
+    };
+    if rank(req_norm) <= rank(id_norm) {
+        req_norm.to_string()
+    } else {
+        id_norm.to_string()
+    }
+}
+
+fn sync_bound_source_server_id(store: &HostStore, run: &mut SubagentRun) {
+    if run.source_server_msg_id.is_some() {
+        return;
+    }
+    if let Some(cmid) = run
+        .source_client_msg_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(Some(pm)) = store.get_processed_by_client_id(cmid) {
+            if pm.server_msg_id.is_some() {
+                run.source_server_msg_id = pm.server_msg_id;
+            }
         }
     }
 }

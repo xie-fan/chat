@@ -63,7 +63,6 @@ struct DelegationReq {
     target_supervisor: Option<String>,
     parent_delegation_id: Option<Uuid>,
     conversation_id: Option<Uuid>,
-    requester_user_id: Option<Uuid>,
     title: Option<String>,
     goal: String,
     repo_url: Option<String>,
@@ -284,17 +283,15 @@ async fn create_approval(
         ));
     };
     let mut appr = supervisor::approval_from_row(&row);
-    let content = truncate(
-        &format!("[待审批] {}：{}", req.tool_title, req.command_preview),
-        4000,
-    );
+    // 中性占位正文，防止群聊中无主机授权成员通过 WS/历史消息 `content` 绕过 `supervisor_approval` 脱敏。
+    let content = "[权限审批]";
     let posted = domain::post_message(
         &st.pool,
         domain::PostMessage {
             client_msg_id: req.client_msg_id.as_deref(),
             supervisor_approval: true,
             no_mentions: true,
-            ..domain::PostMessage::text(req.conversation_id, sup.bot_user_id, &content)
+            ..domain::PostMessage::text(req.conversation_id, sup.bot_user_id, content)
         },
     )
     .await
@@ -427,9 +424,9 @@ async fn create_delegation(
     if target.disabled_at.is_some() {
         return Err(AppError::forbidden("target supervisor disabled"));
     }
-    let actor = req
-        .requester_user_id
-        .or(sup.created_by_user_id)
+    // 严格由服务端根据已认证源主机主管的创建者推导操作者，绝不信任宿主上报的 requester_user_id。
+    let actor = sup
+        .created_by_user_id
         .ok_or_else(|| AppError::forbidden("requester required"))?;
     authz::require_host_role(&st.pool, actor, target.host_id, HostRole::Operator).await?;
     let (id, root, hop, mut visited, max) = if let Some(pid) = req.parent_delegation_id {

@@ -18,6 +18,14 @@ mod windows_job {
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
     pub const PROCESS_SET_QUOTA: u32 = 0x0100;
     pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct FILETIME {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
 
     #[repr(C)]
     pub struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
@@ -63,6 +71,13 @@ mod windows_job {
         ) -> i32;
         pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         pub fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        pub fn GetProcessTimes(
+            process: Handle,
+            creation: *mut FILETIME,
+            exit: *mut FILETIME,
+            kernel: *mut FILETIME,
+            user: *mut FILETIME,
+        ) -> i32;
         pub fn CloseHandle(handle: Handle) -> i32;
         pub fn GetLastError() -> u32;
     }
@@ -208,6 +223,42 @@ impl Drop for ProcessJobGuard {
 struct PidRecord {
     pid: u32,
     recorded_at: i64,
+    #[serde(default)]
+    start_id: Option<u64>,
+}
+
+fn process_start_id(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_job::*;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if null_handle(h) {
+                return None;
+            }
+            let (mut c, mut e, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+            CloseHandle(h);
+            ok.then(|| ((c.dw_high_date_time as u64) << 32) | (c.dw_low_date_time as u64))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = raw.rsplit_once(") ")?.1;
+        // field 22 (starttime) is index 19 after field 2 (comm)
+        after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 pub struct PidRegistry {
@@ -224,12 +275,16 @@ impl PidRegistry {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let current = std::process::id();
-        for pid in records
-            .keys()
-            .copied()
-            .filter(|pid| *pid != current && *pid != 0 && *pid != 1)
-        {
-            terminate_pid(pid);
+        for (pid, rec) in &records {
+            if *pid == current || *pid == 0 || *pid == 1 {
+                continue;
+            }
+            // 必须精确核验进程创建时间（Windows FILETIME / Linux starttime），绝不误杀重启后被系统复用的 PID。
+            if let Some(expected) = rec.start_id {
+                if process_start_id(*pid) == Some(expected) {
+                    terminate_pid(*pid);
+                }
+            }
         }
         let registry = Self {
             path,
@@ -245,6 +300,7 @@ impl PidRegistry {
             PidRecord {
                 pid,
                 recorded_at: chrono::Utc::now().timestamp(),
+                start_id: process_start_id(pid),
             },
         );
         self.persist()

@@ -218,6 +218,16 @@ pub async fn handle_session(
         }
     }
 
+    for (host_id, run_id) in st.clear_subagent_subscriptions(conn_id) {
+        crate::supervisor::relay::notify_host_frame(
+            &st,
+            host_id,
+            &serde_json::json!({
+                "type": "subagent_unsubscribe",
+                "run_id": run_id,
+            }),
+        );
+    }
     if let Some(epoch) = st.unregister_conn(uid, conn_id) {
         publish_offline(&st, uid, epoch).await;
     }

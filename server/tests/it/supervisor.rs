@@ -512,6 +512,29 @@ async fn sup_approvals_first_writer_wins_409_and_rpc_authz() {
         .unwrap();
     let appr_id = created["approval"]["id"].as_str().unwrap();
 
+    // P1 #4: stored message content must stay neutral so ungranted viewers never read raw commands
+    let dm_msgs: Value = http()
+        .get(format!("{base}/v1/conversations/{dm_id}/messages?limit=5"))
+        .header("authorization", authz(&owner.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = dm_msgs["messages"]
+        .as_array()
+        .or_else(|| dm_msgs.as_array())
+        .unwrap();
+    let appr_msg = arr
+        .iter()
+        .find(|m| m["id"] == created["message_id"])
+        .expect("approval message present");
+    assert_eq!(appr_msg["content"], "[权限审批]");
+    assert!(!appr_msg["content"].as_str().unwrap().contains("cargo test"));
+
     // Viewer cannot resolve (403)
     let v_deny = http()
         .post(format!("{base}/v1/supervisor-approvals/{appr_id}/resolve"))
@@ -602,6 +625,28 @@ async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation
     let (s1, _d1) = create_sup(&base, &owner, h1, &format!("da_{}", &uniq()[..7])).await;
     let (_s2, _d2) = create_sup(&base, &owner, h2, &format!("db_{}", &uniq()[..7])).await;
     let (_s3, _d3) = create_sup(&base, &owner, h3, &format!("dc_{}", &uniq()[..7])).await;
+
+    // P0 #1: attacker with their own paired host cannot spoof victim's `requester_user_id`
+    let attacker = register(&base, &format!("supatk_{}", uniq())).await;
+    let (h_atk, _ia, t_atk, _ws_atk) =
+        pair_and_connect_host(&base, &attacker, "HostAtk", &["host_first_v1"]).await;
+    let (_s_atk, _da) = create_sup(&base, &attacker, h_atk, &format!("dk_{}", &uniq()[..7])).await;
+    let spoof = http()
+        .post(format!("{base}/v1/host-runtime/delegations"))
+        .header("authorization", format!("Bearer {t_atk}"))
+        .json(&json!({
+            "target_host_id": h1,
+            "requester_user_id": owner.id,
+            "goal": "unauthorized exec"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(spoof.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "spoofed requester_user_id must be rejected, got {}",
+        spoof.status()
+    );
 
     // Self-delegation blocked as delegation_loop
     let self_r = http()

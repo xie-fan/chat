@@ -263,14 +263,25 @@ impl AppState {
             .insert((user_id, conn_id));
     }
     pub fn subagent_unsubscribe(&self, host_id: Uuid, run_id: &str, user_id: Uuid, conn_id: Uuid) {
-        if let Some(mut e) = self.subagent_subs.get_mut(&(host_id, run_id.to_owned())) {
+        let key = (host_id, run_id.to_owned());
+        if let Some(mut e) = self.subagent_subs.get_mut(&key) {
             e.remove(&(user_id, conn_id));
         }
+        self.subagent_subs.remove_if(&key, |_, s| s.is_empty());
     }
-    pub fn clear_subagent_subscriptions(&self, conn_id: Uuid) {
+    pub fn clear_subagent_subscriptions(&self, conn_id: Uuid) -> Vec<(Uuid, String)> {
+        let mut emptied = Vec::new();
         for mut e in self.subagent_subs.iter_mut() {
+            let before = e.value().len();
             e.value_mut().retain(|(_, cid)| *cid != conn_id);
+            if before > 0 && e.value().is_empty() {
+                emptied.push(e.key().clone());
+            }
         }
+        emptied
+            .into_iter()
+            .filter(|k| self.subagent_subs.remove_if(k, |_, s| s.is_empty()).is_some())
+            .collect()
     }
 
     pub fn clear_acp_subscriptions(&self, conn_id: Uuid) {

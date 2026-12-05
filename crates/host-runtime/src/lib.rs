@@ -37,7 +37,10 @@ pub(crate) fn http_client() -> reqwest::Client {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub fn host_data_dir() -> PathBuf {

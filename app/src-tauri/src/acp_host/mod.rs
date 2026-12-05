@@ -134,7 +134,19 @@ impl AcpHostState {
         rt
     }
 
-    /// 退出或安装更新前清理所有热进程与子代理进程树（同步阻塞短等待）。
+    /// 异步命令（如自更新重启前）清理所有热进程与子代理进程树，避免在 Tokio worker 内嵌套 `block_on`。
+    pub async fn shutdown_async(&self) {
+        if let Some(rt) = self.runtime.get() {
+            let rt = rt.clone();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                rt.shutdown_all(),
+            )
+            .await;
+        }
+    }
+
+    /// 退出前清理所有热进程与子代理进程树（同步阻塞短等待，仅用于托盘等非 async 线程）。
     pub fn shutdown_sync(&self) {
         if let Some(rt) = self.runtime.get() {
             let rt = rt.clone();
@@ -345,7 +357,7 @@ pub async fn host_upsert_agent(
     let existing = rt.store.get_agent(&id)?;
     let needs_confirm = match &existing {
         Some(prev) => prev.cmd != cmd || prev.env != agent.env,
-        None => !agent.env.is_empty() || agent.preset.eq_ignore_ascii_case("custom"),
+        None => !agent.env.is_empty() || !security::is_default_preset_cmd(&agent.preset, &cmd),
     };
     if needs_confirm {
         let cb = rt.callbacks();
@@ -357,6 +369,8 @@ pub async fn host_upsert_agent(
             &agent.env,
         )
         .await?;
+    } else {
+        let _ = security::record_trusted_agent_config(&rt.store, &cmd, &agent.env);
     }
     let now = Utc::now().to_rfc3339();
     let is_pi = agent.preset.eq_ignore_ascii_case("pi");
@@ -964,11 +978,21 @@ pub async fn host_merge_worktree(
         .store
         .get_subagent_run(&run_id)?
         .ok_or_else(|| "未找到子代理运行记录".to_string())?;
+    if matches!(
+        run.status.as_str(),
+        "pending" | "queued" | "running" | "waiting_approval"
+    ) {
+        return Ok(json!({ "ok": false, "message": "子代理仍在运行中，请等待结束或取消后再合回" }));
+    }
     let branch = run
         .worktree_branch
         .as_deref()
         .ok_or_else(|| "该子代理未使用 worktree 分支".to_string())?;
-    match worktree::merge_worktree_into_main(Path::new(&run.cwd), branch) {
+    match worktree::merge_worktree_checked(
+        Path::new(&run.cwd),
+        run.worktree_path.as_deref().map(Path::new),
+        branch,
+    ) {
         Ok(msg) => Ok(json!({ "ok": true, "message": if msg.trim().is_empty() { format!("已合并分支 {branch}") } else { msg } })),
         Err(err) => Ok(json!({ "ok": false, "message": err })),
     }
@@ -985,6 +1009,12 @@ pub async fn host_cleanup_worktree(
         .store
         .get_subagent_run(&run_id)?
         .ok_or_else(|| "未找到子代理运行记录".to_string())?;
+    if matches!(
+        run.status.as_str(),
+        "pending" | "queued" | "running" | "waiting_approval"
+    ) {
+        return Err("子代理仍在运行中，禁止清理其 worktree".into());
+    }
     if let Some(wt) = run.worktree_path.take() {
         worktree::remove_worktree(Path::new(&run.cwd), Path::new(&wt))?;
         run.updated_at = Utc::now().to_rfc3339();
