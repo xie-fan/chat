@@ -197,9 +197,12 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
-/// QUITTING 让随后的 CloseRequested 真正关掉窗口。
+/// QUITTING 让随后的 CloseRequested 真正关掉窗口，并先关闭宿主常驻热进程与子代理。
 fn request_quit(app: &AppHandle) {
     if !QUITTING.swap(true, Ordering::SeqCst) {
+        if let Some(st) = app.try_state::<crate::acp_host::AcpHostState>() {
+            st.shutdown_sync();
+        }
         app.exit(0);
     }
 }
