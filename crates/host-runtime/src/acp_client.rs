@@ -1836,10 +1836,7 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let options = params.get("options").cloned().unwrap_or(Value::Null);
         if self.supervisor_mode {
             let tool_name = tool["name"].as_str().unwrap_or(title);
-            let allowed_mcp = !self.allowed_mcp_prefix.is_empty()
-                && (tool_name.starts_with(&self.allowed_mcp_prefix)
-                    || tool_name.starts_with(&format!("mcp__{}", self.allowed_mcp_prefix)));
-            if allowed_mcp {
+            if is_allowed_supervisor_mcp_tool(tool_name, &self.allowed_mcp_prefix) {
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
@@ -2342,6 +2339,30 @@ fn extract_acp_usage(upd: &Value) -> Option<Value> {
     } else {
         Some(Value::Object(obj))
     }
+}
+
+fn is_allowed_supervisor_mcp_tool(tool_name: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    if tool_name == prefix {
+        return true;
+    }
+    if let Some(rest) = tool_name.strip_prefix(prefix) {
+        if rest.starts_with(['_', ':', '/', '.']) {
+            return true;
+        }
+    }
+    for lead in ["mcp__", "mcp_"] {
+        if let Some(after_lead) = tool_name.strip_prefix(lead) {
+            if let Some(rest) = after_lead.strip_prefix(prefix) {
+                if rest.starts_with('_') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn permission_result(id: Value, option_id: Option<&str>) -> Value {
@@ -3281,6 +3302,40 @@ mod tests {
         agent_task.await.unwrap();
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn supervisor_mcp_permission_matches_single_and_double_underscore_safely() {
+        for allowed in [
+            "chat-supervisor",
+            "chat-supervisor_post_message",
+            "chat-supervisor/post_message",
+            "chat-supervisor:post_message",
+            "chat-supervisor.post_message",
+            "mcp__chat-supervisor__post_message",
+            "mcp_chat-supervisor_post_message",
+        ] {
+            assert!(
+                is_allowed_supervisor_mcp_tool(allowed, "chat-supervisor"),
+                "expected allowed: {allowed}"
+            );
+        }
+        for blocked in [
+            "",
+            "bash",
+            "post_message",
+            "chat-supervisor-evil_post_message",
+            "mcp_chat-supervisor-evil_post_message",
+            "mcp__chat-supervisor-evil__post_message",
+            "mcp_other_post_message",
+            "Run mcp_chat-supervisor_post_message",
+        ] {
+            assert!(
+                !is_allowed_supervisor_mcp_tool(blocked, "chat-supervisor"),
+                "expected blocked: {blocked}"
+            );
+        }
+        assert!(!is_allowed_supervisor_mcp_tool("mcp_chat-supervisor_post_message", ""));
     }
 }
 

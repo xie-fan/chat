@@ -268,7 +268,8 @@ async fn prepare_prompt(mut msg: PromptStartMsg, options: &HostRuntimeOptions) -
 }
 
 fn inject_bridge(msg: &mut PromptStartMsg, proxy: &LoopbackProxy, mode: &str) {
-    // 仅向 --mcp-bridge MCP 子进程注入一次性回环 nonce，避免暴露给 agent 自身的通用环境变量
+    // 仅向 --mcp-bridge MCP 子进程注入一次性回环 nonce，避免暴露给 agent 自身的通用环境变量；
+    // env 按 ACP v1 McpServerStdio 规范传 [{ name, value }] 数组（codex-acp 严格校验，agy acp 亦支持）。
     msg.mcp_servers.push(json!({
         "name": "chat-supervisor",
         "command": std::env::current_exe()
@@ -276,13 +277,120 @@ fn inject_bridge(msg: &mut PromptStartMsg, proxy: &LoopbackProxy, mode: &str) {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "chat-host".into()),
         "args": ["--mcp-bridge", "--proxy", proxy.url(), "--mode", mode],
-        "env": {
-            "CHAT_BRIDGE_NONCE": proxy.nonce(),
-            "CHAT_MCP_PROXY_URL": proxy.url(),
-            "CHAT_MCP_PROXY_NONCE": proxy.nonce(),
-            "CHAT_MCP_MODE": mode
-        }
+        "env": [
+            { "name": "CHAT_BRIDGE_NONCE", "value": proxy.nonce() },
+            { "name": "CHAT_MCP_PROXY_URL", "value": proxy.url() },
+            { "name": "CHAT_MCP_PROXY_NONCE", "value": proxy.nonce() },
+            { "name": "CHAT_MCP_MODE", "value": mode }
+        ]
     }));
+}
+
+const MAX_WAKEUP_FINAL_TEXT_BYTES: usize = 16_384;
+
+struct WakeupCollector {
+    status: String,
+    error_msg: Option<String>,
+    final_text: String,
+    active_turn_key: Option<String>,
+    active_turn_start: usize,
+}
+
+impl WakeupCollector {
+    fn new() -> Self {
+        Self {
+            status: "ok".to_string(),
+            error_msg: None,
+            final_text: String::new(),
+            active_turn_key: None,
+            active_turn_start: 0,
+        }
+    }
+
+    fn begin_turn(&mut self, turn_key: &str, incoming: &str) {
+        if !self.final_text.is_empty()
+            && !self.final_text.ends_with('\n')
+            && !incoming.starts_with('\n')
+        {
+            push_utf8_capped(&mut self.final_text, "\n", MAX_WAKEUP_FINAL_TEXT_BYTES);
+        }
+        self.active_turn_key = Some(turn_key.to_string());
+        self.active_turn_start = self.final_text.len();
+    }
+
+    /// 处理单条宿主事件；若触发 `policy_violation` 返回 `true` 以便立即取消本轮唤醒。
+    fn observe(&mut self, event: &Value) -> bool {
+        if event["policy_violation"].as_bool() == Some(true)
+            || event["kind"].as_str() == Some("policy_violation")
+        {
+            self.status = "policy_violation".into();
+            self.error_msg = event["error"].as_str().map(str::to_string).or(self.error_msg.take());
+            return true;
+        }
+        match event["kind"].as_str() {
+            Some("prompt_done") => {
+                if let Some(err) = event["error"].as_str().filter(|s| !s.is_empty()) {
+                    if self.status == "ok" {
+                        self.status = "error".into();
+                        self.error_msg = Some(err.to_string());
+                    }
+                }
+            }
+            Some("text_delta") => {
+                let turn_key = event["turn_key"].as_str().filter(|s| !s.is_empty());
+                if let Some(full) = event["text"].as_str() {
+                    if let Some(tk) = turn_key {
+                        if self.active_turn_key.as_deref() == Some(tk) {
+                            self.final_text.truncate(self.active_turn_start);
+                        } else {
+                            self.begin_turn(tk, full);
+                        }
+                    }
+                    push_utf8_capped(&mut self.final_text, full, MAX_WAKEUP_FINAL_TEXT_BYTES);
+                } else if let Some(delta) = event["delta"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(tk) = turn_key {
+                        if self.active_turn_key.as_deref() != Some(tk) {
+                            self.begin_turn(tk, delta);
+                        }
+                    }
+                    push_utf8_capped(&mut self.final_text, delta, MAX_WAKEUP_FINAL_TEXT_BYTES);
+                }
+                if event["done"].as_bool() == Some(true)
+                    && turn_key.is_some()
+                    && self.active_turn_key.as_deref() == turn_key
+                {
+                    self.active_turn_key = None;
+                }
+            }
+            Some("agent_text") => {
+                if let Some(chunk) = event["text"].as_str().or_else(|| event["delta"].as_str()) {
+                    push_utf8_capped(&mut self.final_text, chunk, MAX_WAKEUP_FINAL_TEXT_BYTES);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn finish(self) -> (String, Option<String>, String) {
+        (self.status, self.error_msg, self.final_text)
+    }
+}
+
+fn push_utf8_capped(buf: &mut String, s: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if remaining == 0 || s.is_empty() {
+        return;
+    }
+    if s.len() <= remaining {
+        buf.push_str(s);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&s[..end]);
 }
 
 async fn start_wakeup(value: Value, out: mpsc::Sender<Value>, pending: PendingPerms, cache: Arc<Mutex<crate::permission::PermissionCache>>) -> Result<(), String> {
@@ -327,31 +435,14 @@ async fn start_wakeup(value: Value, out: mpsc::Sender<Value>, pending: PendingPe
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let transport = out.clone();
     let collector = tokio::spawn(async move {
-        let mut status = "ok".to_string();
-        let mut error_msg: Option<String> = None;
-        let mut final_text = String::new();
+        let mut state = WakeupCollector::new();
         while let Some(event) = event_rx.recv().await {
-            if event["policy_violation"].as_bool() == Some(true) || event["kind"].as_str() == Some("policy_violation") {
-                status = "policy_violation".into();
-                error_msg = event["error"].as_str().map(str::to_string).or(error_msg);
+            if state.observe(&event) {
                 let _ = cancel_tx.send(true);
-            } else if event["kind"].as_str() == Some("prompt_done") {
-                if let Some(err) = event["error"].as_str().filter(|s| !s.is_empty()) {
-                    if status == "ok" {
-                        status = "error".into();
-                        error_msg = Some(err.to_string());
-                    }
-                }
-            } else if event["kind"].as_str() == Some("agent_text") {
-                if let Some(chunk) = event["text"].as_str().or_else(|| event["delta"].as_str()) {
-                    if final_text.len() < 16_384 {
-                        final_text.push_str(chunk);
-                    }
-                }
             }
             let _ = transport.send(event).await;
         }
-        (status, error_msg, final_text)
+        state.finish()
     });
     acp_client::run_prompt_task(msg, event_tx, pending, cache, cancel_rx).await;
     let (status, error_msg, final_text) = collector.await.unwrap_or_else(|_| ("error".into(), Some("collector failed".into()), String::new()));
@@ -382,4 +473,77 @@ pub fn run_cli() {
         if let Err(error) = runtime.start_embedded() { eprintln!("启动宿主失败：{error}"); return; }
         std::future::pending::<()>().await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_prompt_msg() -> PromptStartMsg {
+        PromptStartMsg {
+            session_id: "s1".into(),
+            run_id: None,
+            acp_session_key: None,
+            cwd: ".".into(),
+            agent: AgentConfig { id: None, preset: "antigravity".into(), cmd: "agy acp".into(), env: HashMap::new() },
+            model: String::new(),
+            thinking_level: String::new(),
+            permission_policy: "ask".into(),
+            text: String::new(),
+            files: Vec::new(),
+            attachments: Vec::new(),
+            supervisor_mode: true,
+            wakeup_id: None,
+            wakeup_token: None,
+            server_http_url: None,
+            worker_progress_token: None,
+            use_worktree: false,
+            task_id: None,
+            base_branch: None,
+            mcp_servers: Vec::new(),
+            allowed_mcp_prefix: Some("chat-supervisor".into()),
+            system_prompt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn inject_bridge_formats_env_as_acp_array() {
+        let mut proxy = LoopbackProxy::start("http://127.0.0.1:1", "tok", false).await.unwrap();
+        let mut msg = sample_prompt_msg();
+        inject_bridge(&mut msg, &proxy, "supervisor");
+        assert_eq!(msg.mcp_servers.len(), 1);
+        let env = msg.mcp_servers[0]["env"].as_array().expect("ACP McpServerStdio.env must be array");
+        let nonce_entry = env.iter().find(|e| e["name"] == "CHAT_BRIDGE_NONCE").expect("nonce entry");
+        assert_eq!(nonce_entry["value"], proxy.nonce());
+        assert!(env.iter().all(|e| e["name"].is_string() && e["value"].is_string()));
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn wakeup_collector_handles_text_delta_authoritative_text_and_errors() {
+        let mut c = WakeupCollector::new();
+        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k1", "delta": "⚠ ", "done": false})));
+        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k1", "delta": "INVALID", "done": false})));
+        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k1", "text": "⚠ INVALID_ARGUMENT", "done": true})));
+        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k2", "delta": "second block", "done": true})));
+        assert!(!c.observe(&json!({"kind": "prompt_done", "error": null})));
+        let (status, err, text) = c.finish();
+        assert_eq!(status, "ok");
+        assert_eq!(err, None);
+        assert_eq!(text, "⚠ INVALID_ARGUMENT\nsecond block");
+
+        let mut c2 = WakeupCollector::new();
+        assert!(c2.observe(&json!({"kind": "policy_violation", "policy_violation": true, "error": "blocked"})));
+        assert!(!c2.observe(&json!({"kind": "prompt_done", "error": "cancelled"})));
+        let (status2, err2, _) = c2.finish();
+        assert_eq!(status2, "policy_violation");
+        assert_eq!(err2.as_deref(), Some("blocked"));
+    }
+
+    #[test]
+    fn push_utf8_capped_never_splits_multibyte_chars() {
+        let mut out = String::new();
+        push_utf8_capped(&mut out, "咕咕嘎嘎", 7);
+        assert_eq!(out, "咕咕");
+    }
 }
