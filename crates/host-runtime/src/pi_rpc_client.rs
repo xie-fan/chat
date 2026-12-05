@@ -1719,11 +1719,19 @@ mod tests {
     #[test]
     fn detects_pi_rpc_invocations_and_builds_launch_args() {
         assert!(is_pi_rpc_invocation("pi", "pi", &[]));
-        assert!(is_pi_rpc_invocation(
-            "custom",
-            r"C:\Users\me\AppData\Roaming\npm\pi.cmd",
-            &["--mode".into(), "rpc".into()]
-        ));
+        if cfg!(windows) {
+            assert!(is_pi_rpc_invocation(
+                "custom",
+                r"C:\Users\me\AppData\Roaming\npm\pi.cmd",
+                &["--mode".into(), "rpc".into()]
+            ));
+        } else {
+            assert!(is_pi_rpc_invocation(
+                "custom",
+                "/usr/local/bin/pi",
+                &["--mode".into(), "rpc".into()]
+            ));
+        }
         assert!(is_pi_rpc_invocation(
             "custom",
             "pi",

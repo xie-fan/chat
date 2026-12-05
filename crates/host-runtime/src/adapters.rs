@@ -326,6 +326,7 @@ mod tests {
         );
         let unix = format!(
             "#!/bin/sh\n\
+            PATH=\"/bin:/usr/bin${{PATH:+:$PATH}}\"\n\
             PREFIX=\"$3\"\n\
             echo hit >> \"{c_unix}\"\n\
             mkdir -p \"$PREFIX/node_modules/.bin\"\n\
