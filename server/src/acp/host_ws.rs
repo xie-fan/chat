@@ -17,7 +17,15 @@ pub async fn host_session(
     st: SharedState,
     grant: crate::auth::AccessGrant,
 ) -> AppResult<()> {
-    host_session_inner(socket, st, Some(grant.uid), None, grant.session_version, grant.sid).await
+    host_session_inner(
+        socket,
+        st,
+        Some(grant.uid),
+        None,
+        grant.session_version,
+        grant.sid,
+    )
+    .await
 }
 
 pub async fn host_session_scoped(
@@ -78,31 +86,46 @@ async fn host_session_inner(
     } else {
         raw_name
     };
-    let os: String = hello["os"].as_str().unwrap_or("").chars().take(120).collect();
-    let ip: String = hello["ip"].as_str().unwrap_or("").chars().take(120).collect();
+    let os: String = hello["os"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
+    let ip: String = hello["ip"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
     let roots = if hello["roots"].is_array() {
         hello["roots"].clone()
     } else {
         json!([])
     };
 
+    let host_first_v1 = hello["capabilities"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("host_first_v1")));
     let Some(storage) = crate::backup::storage_operation(&st) else {
         let _ = socket.send(Message::Close(None)).await;
         return Ok(());
     };
     let host_id = if let Some((host_id, _)) = scoped {
-        let expected_install = sqlx::query_scalar::<_, Uuid>(
-            "SELECT install_id FROM acp_hosts WHERE id = $1",
-        )
-        .bind(host_id)
-        .fetch_optional(&st.pool)
-        .await?;
-        if expected_install != Some(install_id) || !crate::auth::host_has_active_owner(&st.pool, host_id).await {
+        let expected_install =
+            sqlx::query_scalar::<_, Uuid>("SELECT install_id FROM acp_hosts WHERE id = $1")
+                .bind(host_id)
+                .fetch_optional(&st.pool)
+                .await?;
+        if expected_install != Some(install_id)
+            || !crate::auth::host_has_active_owner(&st.pool, host_id).await
+        {
             let _ = socket.send(Message::Close(None)).await;
             return Ok(());
         }
-        sqlx::query("UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5 WHERE id = $1")
+        sqlx::query("UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5, protocol_version = CASE WHEN $6 THEN 2 ELSE 1 END WHERE id = $1")
             .bind(host_id).bind(&name).bind(&os).bind(&ip).bind(&roots)
+            .bind(host_first_v1)
             .execute(&st.pool).await?;
         host_id
     } else {
@@ -110,10 +133,21 @@ async fn host_session_inner(
             "SELECT h.id FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id
               WHERE h.install_id = $1 AND g.user_id = $2 AND g.role = 'owner' LIMIT 1",
         )
-        .bind(install_id).bind(uid).fetch_optional(&st.pool).await?;
+        .bind(install_id)
+        .bind(uid)
+        .fetch_optional(&st.pool)
+        .await?;
         if let Some(host_id) = existing {
-            sqlx::query("UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5 WHERE id = $1")
-                .bind(host_id).bind(&name).bind(&os).bind(&ip).bind(&roots).execute(&st.pool).await?;
+            sqlx::query(
+                "UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5 WHERE id = $1",
+            )
+            .bind(host_id)
+            .bind(&name)
+            .bind(&os)
+            .bind(&ip)
+            .bind(&roots)
+            .execute(&st.pool)
+            .await?;
             host_id
         } else {
             let host_id = sqlx::query_scalar::<_, Uuid>(
@@ -127,6 +161,9 @@ async fn host_session_inner(
 
     let conn_id = Uuid::new_v4();
     let run_ids = hello["run_ids"].as_bool() == Some(true);
+    let host_first_v1 = hello["capabilities"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("host_first_v1")));
     let run_survival = hello["capabilities"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("run_survival")));
@@ -158,12 +195,18 @@ async fn host_session_inner(
             tx.clone(),
             run_ids,
             run_survival,
+            host_first_v1,
         ) {
             st.fail_acp_host_rpcs(host_id);
         }
         if !run_survival {
             settle_host_running_sessions(&st, uid, host_id).await;
         }
+        let _ = sqlx::query("UPDATE acp_hosts SET protocol_version = $2 WHERE id = $1")
+            .bind(host_id)
+            .bind(if host_first_v1 { 2i32 } else { 1i32 })
+            .execute(&st.pool)
+            .await;
         let _ = tx.try_send(ConnMsg::Frame(
             json!({ "type": "host_ready", "host_id": host_id }).to_string(),
         ));
@@ -171,6 +214,11 @@ async fn host_session_inner(
             broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
         }
         crate::supervisor::broadcast_supervisor_presence(&st, host_id, true).await;
+        if host_first_v1 {
+            crate::supervisor::relay::push_host_grants_sync(&st, host_id, false).await;
+            crate::supervisor::relay::push_supervisor_config_sync(&st, host_id).await;
+            crate::supervisor::relay::catchup_supervisor_inbox(&st, host_id).await;
+        }
     }
     drop(storage);
 
@@ -286,8 +334,7 @@ async fn host_session_inner(
         .await;
 
         if run_survival {
-            let grace = chrono::Utc::now()
-                + chrono::Duration::seconds(crate::supervisor::RUN_SURVIVAL_GRACE_SECS);
+            let grace = chrono::Utc::now() + chrono::Duration::seconds(180);
             let _ = sqlx::query(
                 "UPDATE acp_sessions s
                     SET disconnect_grace_until = $2, updated_at = now()
@@ -311,7 +358,13 @@ async fn host_session_inner(
     Ok(())
 }
 
-async fn host_connection_valid(st: &SharedState, legacy_uid: Option<Uuid>, scoped: Option<(Uuid, Uuid)>, session_version: i64, sid: Option<Uuid>) -> bool {
+async fn host_connection_valid(
+    st: &SharedState,
+    legacy_uid: Option<Uuid>,
+    scoped: Option<(Uuid, Uuid)>,
+    session_version: i64,
+    sid: Option<Uuid>,
+) -> bool {
     if let Some(uid) = legacy_uid {
         crate::auth::grant_valid(&st.pool, uid, session_version, sid).await
     } else if let Some((host_id, token_id)) = scoped {
@@ -319,7 +372,9 @@ async fn host_connection_valid(st: &SharedState, legacy_uid: Option<Uuid>, scope
             "SELECT EXISTS(SELECT 1 FROM acp_host_tokens WHERE id = $1 AND host_id = $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
         ).bind(token_id).bind(host_id).fetch_one(&st.pool).await.unwrap_or(false);
         token_ok && crate::auth::host_has_active_owner(&st.pool, host_id).await
-    } else { false }
+    } else {
+        false
+    }
 }
 
 fn is_current_host(st: &SharedState, host_id: Uuid, conn_id: Uuid) -> bool {
@@ -502,68 +557,9 @@ pub(crate) async fn settle_specific_sessions(
                 json!({ "session_id": sid, "phase": "idle", "detail": "" }),
             );
         }
-        if let Some(tid) = task_opt {
-            let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-                "UPDATE supervisor_tasks
-                    SET state = 'failed', cancel_reason = $2, approval_waiting_since = NULL,
-                        updated_at = now()
-                  WHERE id = $1
-                    AND state IN ('pending','planning','running','waiting_permission')
-                  RETURNING supervisor_bot_id, conversation_id, root_task_id",
-            )
-            .bind(tid)
-            .bind(reason)
-            .fetch_optional(&st.pool)
-            .await
-            .ok()
-            .flatten();
-            if let Some((sup_id, conv_id, root_id)) = row {
-                crate::supervisor::release_workspace_lease(&st.pool, *tid).await;
-                if let Ok(tv) = crate::supervisor::load_task_view(&st.pool, *tid).await {
-                    crate::supervisor::broadcast_task_upserted(st, &tv);
-                    let _ = crate::supervisor::sync_task_card(st, &tv).await;
-                    if let Some(pid) = tv.parent_task_id {
-                        let _ = crate::supervisor::notify_parent_delegation_settled(st, pid, &tv).await;
-                    }
-                }
-                let dedupe = format!("grace:{tid}:{reason}");
-                let _ = crate::supervisor::dispatcher::enqueue_event(
-                    &st.pool,
-                    sup_id,
-                    conv_id,
-                    Some(root_id),
-                    Some(*tid),
-                    "worker_failed",
-                    json!({ "task_id": tid, "reason": reason }),
-                    &dedupe,
-                    true,
-                )
-                .await;
-                st.supervisor_wake.notify_waiters();
-            }
-        }
+        let _ = task_opt;
     }
     settled.len()
-}
-
-pub(crate) async fn settle_expired_grace_sessions(
-    st: &SharedState,
-    uid: Uuid,
-    host_id: Uuid,
-) -> usize {
-    let expired: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT s.id
-           FROM acp_sessions s
-           JOIN acp_workspaces w ON w.id = s.acp_workspace_id
-          WHERE w.acp_host_id = $1 AND s.running = true
-            AND s.disconnect_grace_until IS NOT NULL
-            AND s.disconnect_grace_until <= now()",
-    )
-    .bind(host_id)
-    .fetch_all(&st.pool)
-    .await
-    .unwrap_or_default();
-    settle_specific_sessions(st, uid, &expired, "host_disconnected").await
 }
 
 async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: bool, raw: &str) {
@@ -608,7 +604,8 @@ async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: 
             }
         }
         "agent_status" => {
-            let Some(agent_id) = v["agent_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            let Some(agent_id) = v["agent_id"].as_str().and_then(|s| Uuid::parse_str(s).ok())
+            else {
                 return;
             };
             let status = match v["status"].as_str() {
@@ -634,10 +631,13 @@ async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: 
             }
         }
         "agent_models" => {
-            let Some(agent_id) = v["agent_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            let Some(agent_id) = v["agent_id"].as_str().and_then(|s| Uuid::parse_str(s).ok())
+            else {
                 return;
             };
-            let session_id = v["session_id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+            let session_id = v["session_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok());
             let probed_default = v["default_model"].as_str();
             let probed_options: Vec<String> =
                 serde_json::from_value(v["model_options"].clone()).unwrap_or_default();
@@ -700,24 +700,24 @@ async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: 
                 settle_specific_sessions(st, uid, &drop_ids, "host_restarted").await;
             }
         }
-        "wakeup_done" => {
-            let Some(wakeup_id) = v["wakeup_id"]
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
-            else {
-                return;
-            };
-            let outcome = crate::supervisor::WakeupOutcome {
-                status: v["status"].as_str().unwrap_or("ok").to_string(),
-                final_text: v["final_text"].as_str().unwrap_or("").to_string(),
-                error: v["error"].as_str().map(str::to_string),
-                brain_session_id: v["brain_session_id"]
-                    .as_str()
+        "supervisor_inbox_ack" => {
+            if let (Some(conv_id), Some(seq)) = (
+                v.get("conversation_id")
+                    .and_then(|x| x.as_str())
                     .and_then(|s| Uuid::parse_str(s).ok()),
-            };
-            // final_text 绝不写入 messages；仅通过 oneshot 交给 drivers.rs 记入 supervisor_brain 抽屉
-            if let Some((_, tx)) = st.wakeup_waiters.remove(&wakeup_id) {
-                let _ = tx.send(outcome);
+                v.get("seq").and_then(|x| x.as_i64()),
+            ) {
+                crate::supervisor::relay::ack_inbox_seq(st, host_id, conv_id, seq).await;
+            }
+        }
+        "supervisor_activity" => {
+            crate::supervisor::relay::broadcast_supervisor_activity(st, host_id, &v).await;
+        }
+        "subagent_stream" => {
+            if let Some(run_id) = v.get("run_id").and_then(|x| x.as_str()) {
+                let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(0);
+                let event = v.get("event").cloned().unwrap_or(serde_json::Value::Null);
+                crate::supervisor::relay::forward_subagent_stream(st, host_id, run_id, seq, event);
             }
         }
         "session_update" => {
@@ -734,7 +734,9 @@ async fn matching_run(
     run_ids: bool,
     v: &Value,
 ) -> Option<(Uuid, Uuid, Option<Uuid>, String, Option<Uuid>)> {
-    let sess_id = v["session_id"].as_str().and_then(|s| Uuid::parse_str(s).ok())?;
+    let sess_id = v["session_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())?;
     let (ws_id, run_id, origin, task_id) =
         sqlx::query_as::<_, (Uuid, Option<Uuid>, String, Option<Uuid>)>(
             "SELECT s.acp_workspace_id, s.run_id, s.origin, s.task_id
@@ -761,7 +763,13 @@ async fn matching_run(
     Some((sess_id, ws_id, run_id, origin, task_id))
 }
 
-async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: bool, v: &Value) {
+async fn handle_session_update(
+    st: &SharedState,
+    uid: Uuid,
+    host_id: Uuid,
+    run_ids: bool,
+    v: &Value,
+) {
     let Some((sess_id, ws_id, run_id, origin, task_id)) =
         matching_run(st, uid, host_id, run_ids, v).await
     else {
@@ -784,16 +792,7 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
     }
     let mut persisted = true;
 
-    if origin == "supervisor_worker" && kind != "activity" {
-        if let Some(tid) = task_id {
-            let _ = sqlx::query(
-                "UPDATE supervisor_tasks SET last_activity_at = now() WHERE id = $1",
-            )
-            .bind(tid)
-            .execute(&st.pool)
-            .await;
-        }
-    }
+    let _ = (origin, task_id);
 
     match kind {
         "session_ready" => {
@@ -813,18 +812,6 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
             .bind(&acp_key)
             .execute(&st.pool)
             .await;
-            if let (Some(tid), Some(rs)) = (task_id, resume_state) {
-                let _ = sqlx::query(
-                    "UPDATE supervisor_tasks SET resumed_state = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(tid)
-                .bind(rs)
-                .execute(&st.pool)
-                .await;
-                if let Ok(tv) = crate::supervisor::load_task_view(&st.pool, tid).await {
-                    crate::supervisor::broadcast_task_upserted(st, &tv);
-                }
-            }
             if let Ok(s) = load_session_meta(&st.pool, uid, sess_id).await {
                 broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
             }
@@ -898,8 +885,18 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
             }
         }
         "terminal_out" => {
-            let cmd_str: String = v["command"].as_str().unwrap_or("").chars().take(1000).collect();
-            let output_str: String = v["output"].as_str().unwrap_or("").chars().take(65536).collect();
+            let cmd_str: String = v["command"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(1000)
+                .collect();
+            let output_str: String = v["output"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(65536)
+                .collect();
             let payload = json!({
                 "command": cmd_str,
                 "output": output_str,
@@ -922,22 +919,14 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
             let command = v["command"].as_str().unwrap_or("");
             let cwd = v["cwd"].as_str().unwrap_or("");
             let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-            sha2::Digest::update(&mut hasher, format!("{tool_kind}|{command}|{cwd}").as_bytes());
+            sha2::Digest::update(
+                &mut hasher,
+                format!("{tool_kind}|{command}|{cwd}").as_bytes(),
+            );
             let params_hash = hex::encode(sha2::Digest::finalize(hasher));
-            let timeout_secs: i64 = if let Some(tid) = task_id {
-                sqlx::query_scalar::<_, i32>(
-                    "SELECT approval_timeout_secs FROM supervisor_tasks WHERE id = $1",
-                )
-                .bind(tid)
-                .fetch_optional(&st.pool)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(600) as i64
-            } else {
-                600
-            };
-            let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs)).to_rfc3339();
+            let timeout_secs: i64 = 600;
+            let expires_at =
+                (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs)).to_rfc3339();
             let payload = json!({
                 "req_id": v["req_id"].as_str().unwrap_or(""),
                 "run_id": run_id,
@@ -957,52 +946,6 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
                     "turn_upserted",
                     json!({ "session_id": sess_id, "turn": tv }),
                 );
-                if origin == "supervisor_worker" {
-                    if let Some(tid) = task_id {
-                        let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-                            "UPDATE supervisor_tasks
-                                SET state = 'waiting_permission',
-                                    approval_waiting_since = COALESCE(approval_waiting_since, now()),
-                                    last_activity_at = now(),
-                                    updated_at = now()
-                              WHERE id = $1
-                                AND state IN ('pending','planning','running','waiting_permission')
-                              RETURNING supervisor_bot_id, conversation_id, root_task_id",
-                        )
-                        .bind(tid)
-                        .fetch_optional(&st.pool)
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some((sup_id, conv_id, root_id)) = row {
-                            if let Ok(task_v) = crate::supervisor::load_task_view(&st.pool, tid).await {
-                                crate::supervisor::broadcast_task_upserted(st, &task_v);
-                                let _ = crate::supervisor::sync_task_card(st, &task_v).await;
-                            }
-                            let dedupe = format!("perm:{}:{}", tid, tv.id);
-                            let _ = crate::supervisor::dispatcher::enqueue_event(
-                                &st.pool,
-                                sup_id,
-                                conv_id,
-                                Some(root_id),
-                                Some(tid),
-                                "permission_requested",
-                                json!({
-                                    "task_id": tid,
-                                    "turn_id": tv.id,
-                                    "tool_kind": tool_kind,
-                                    "command": truncate_chars(command, 300),
-                                    "cwd": cwd,
-                                    "expires_at": expires_at,
-                                }),
-                                &dedupe,
-                                true,
-                            )
-                            .await;
-                            st.supervisor_wake.notify_waiters();
-                        }
-                    }
-                }
             }
         }
         "diffs" => {
@@ -1201,84 +1144,6 @@ async fn handle_session_update(st: &SharedState, uid: Uuid, host_id: Uuid, run_i
                 .await;
                 if let Ok(ws) = load_workspace(&st.pool, uid, ws_id).await {
                     broadcast_acp(st, uid, "workspace_upserted", json!({ "workspace": ws }));
-                }
-            }
-
-            if origin == "supervisor_worker" {
-                if let Some(tid) = task_id {
-                    let facts = v.get("handover_facts").filter(|x| x.is_object()).cloned();
-                    let wt_path = v["worktree_path"].as_str().map(str::to_string);
-                    let wt_branch = v["worktree_branch"].as_str().map(str::to_string);
-                    let _ = sqlx::query(
-                        "UPDATE supervisor_tasks
-                            SET handover_json = CASE
-                                    WHEN $2::jsonb IS NOT NULL
-                                    THEN COALESCE(handover_json, '{}'::jsonb) || jsonb_build_object('facts', $2::jsonb)
-                                    ELSE handover_json
-                                END,
-                                worktree_path = COALESCE($3, worktree_path),
-                                worktree_branch = COALESCE($4, worktree_branch),
-                                approval_waiting_since = NULL,
-                                last_activity_at = now(),
-                                updated_at = now()
-                          WHERE id = $1",
-                    )
-                    .bind(tid)
-                    .bind(&facts)
-                    .bind(&wt_path)
-                    .bind(&wt_branch)
-                    .execute(&st.pool)
-                    .await;
-
-                    // 若队列中有等待追问，立即自动 drain 而不把任务标记为空闲/完成
-                    let policy_violation = v["policy_violation"].as_bool() == Some(true);
-                    if err_msg_opt.is_none()
-                        && !policy_violation
-                        && crate::supervisor::dispatcher::drain_followup_queue(st, host_id, sess_id)
-                            .await
-                    {
-                        if let Ok(s) = load_session_meta(&st.pool, uid, sess_id).await {
-                            broadcast_acp(st, uid, "session_upserted", json!({ "session": s }));
-                        }
-                        return;
-                    }
-
-                    if let Ok(task_v) = crate::supervisor::load_task_view(&st.pool, tid).await {
-                        crate::supervisor::broadcast_task_upserted(st, &task_v);
-                        let _ = crate::supervisor::sync_task_card(st, &task_v).await;
-                        if crate::supervisor::is_active_task_state(&task_v.state) {
-                            let ev_type = if err_msg_opt.is_some() || policy_violation {
-                                "worker_failed"
-                            } else {
-                                "worker_completed"
-                            };
-                            let dedupe = format!(
-                                "wdone:{}:{}",
-                                tid,
-                                run_id.map(|r| r.to_string()).unwrap_or_else(|| "none".into())
-                            );
-                            let _ = crate::supervisor::dispatcher::enqueue_event(
-                                &st.pool,
-                                task_v.supervisor_bot_id,
-                                task_v.conversation_id,
-                                Some(task_v.root_task_id),
-                                Some(tid),
-                                ev_type,
-                                json!({
-                                    "task_id": tid,
-                                    "session_id": sess_id,
-                                    "run_id": run_id,
-                                    "error": err_msg_opt,
-                                    "policy_violation": policy_violation,
-                                    "handover_facts": facts,
-                                }),
-                                &dedupe,
-                                true,
-                            )
-                            .await;
-                            st.supervisor_wake.notify_waiters();
-                        }
-                    }
                 }
             }
 
@@ -1558,7 +1423,8 @@ async fn upsert_stream_turn(
         Some(r) => Some(r),
         None => {
             let initial = full_text.unwrap_or(delta);
-            let mut initial_payload = json!({ "turn_key": turn_key, "run_id": run_id, "text": initial });
+            let mut initial_payload =
+                json!({ "turn_key": turn_key, "run_id": run_id, "text": initial });
             if let Some(ms) = duration_ms {
                 initial_payload["duration_ms"] = json!(ms);
             }
@@ -1643,11 +1509,8 @@ async fn handle_tool_call_update(
                 .unwrap_or_else(|| "in_progress".to_string())
         });
 
-    let mut merged_payload = merge_tool_call_payload(
-        existing.as_ref().map(|(_, _, p)| p),
-        v,
-        &tool_call_id,
-    );
+    let mut merged_payload =
+        merge_tool_call_payload(existing.as_ref().map(|(_, _, p)| p), v, &tool_call_id);
     merged_payload["run_id"] = json!(run_id);
 
     let row = match existing {

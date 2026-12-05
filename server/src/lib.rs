@@ -17,15 +17,15 @@ pub mod state;
 pub mod supervisor;
 pub mod ws;
 
+use axum::http::{header, HeaderValue};
 use axum::{response::IntoResponse, Router};
 use config::Config;
 use state::{AppState, SharedState};
 use std::net::SocketAddr;
-use axum::http::{header, HeaderValue};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
-use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -44,19 +44,23 @@ pub fn build_router(state: SharedState, cfg: &Config) -> Router {
         .nest("/v1", v1)
         // panic 也回 JSON 500：放在 CORS 内侧，响应穿过 CORS 层照常补头。
         // （500 不在 CF Error Pages 替换列表内，body 能透传给客户端。）
-        .layer(CatchPanicLayer::custom(|err: Box<dyn std::any::Any + Send>| {
-            let msg = err
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown");
-            error::AppError::internal(format!("handler panic: {msg}")).into_response()
-        }))
+        .layer(CatchPanicLayer::custom(
+            |err: Box<dyn std::any::Any + Send>| {
+                let msg = err
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown");
+                error::AppError::internal(format!("handler panic: {msg}")).into_response()
+            },
+        ))
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
-            // Authenticated media and WebSocket upgrades can carry short-lived tickets in the query.
-            tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
-        }))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                // Authenticated media and WebSocket upgrades can carry short-lived tickets in the query.
+                tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
+            }),
+        )
         .with_state(state);
     if let Some(dist) = &cfg.app_dist {
         let index = format!("{dist}/index.html");
@@ -104,7 +108,7 @@ pub async fn run() {
     }
 
     let state = AppState::new_with_fcm(pool.clone(), cfg.clone(), fcm::FcmFile::from_env());
-    supervisor::dispatcher::spawn_background_loops(state.clone());
+    supervisor::spawn_background_loops(state.clone());
     let app = build_router(state.clone(), &cfg);
 
     // 撤回附件 & 未关联的过期 ACP 附件定时清扫（默认每小时）：

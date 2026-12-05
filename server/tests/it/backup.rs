@@ -227,7 +227,12 @@ fn files_listing(dir: &std::path::Path) -> Vec<String> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                out.push(p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"));
+                out.push(
+                    p.strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
             }
         }
     }
@@ -1003,9 +1008,11 @@ async fn p41_restore_kicks_restoring_keeps_initiator() {
     let bob_uid = uuid::Uuid::parse_str(&bob.id).unwrap();
     assert_eq!(st.conn_count(admin_uid), 1);
     assert_eq!(st.conn_count(bob_uid), 0);
-    let silent =
-        tokio::time::timeout(std::time::Duration::from_millis(500), sa.next()).await;
-    assert!(silent.is_err(), "initiator connection received a frame: {silent:?}");
+    let silent = tokio::time::timeout(std::time::Duration::from_millis(500), sa.next()).await;
+    assert!(
+        silent.is_err(),
+        "initiator connection received a frame: {silent:?}"
+    );
 }
 
 /// 维护模式：maintenance=true 时所有 /v1 请求 503（含 WS 升级）；复位后恢复。
@@ -1108,21 +1115,19 @@ async fn mm5_restore_accepts_older_backup_without_recalled_at() {
 
     // 恢复后旧凭据作废，直接查库：附件行在、recalled_at 为 NULL
     let att_uuid = uuid::Uuid::parse_str(&att_id).unwrap();
-    let (n, recalled): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(recalled_at) FROM attachments WHERE id = $1",
-    )
-    .bind(att_uuid)
-    .fetch_one(&st.pool)
-    .await
-    .unwrap();
-    assert_eq!(n, 1, "attachment row must be restored");
-    assert_eq!(recalled, 0, "recalled_at must be NULL (缺列由库默认补齐)");
-    let msgs: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1::uuid")
-            .bind(&msg_id)
+    let (n, recalled): (i64, i64) =
+        sqlx::query_as("SELECT count(*), count(recalled_at) FROM attachments WHERE id = $1")
+            .bind(att_uuid)
             .fetch_one(&st.pool)
             .await
             .unwrap();
+    assert_eq!(n, 1, "attachment row must be restored");
+    assert_eq!(recalled, 0, "recalled_at must be NULL (缺列由库默认补齐)");
+    let msgs: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1::uuid")
+        .bind(&msg_id)
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
     assert_eq!(msgs, 1, "message row must be restored");
     // 物理文件也回来了
     assert_eq!(std::fs::read(files_dir.join(&att_id)).unwrap(), att_body);
@@ -1197,11 +1202,22 @@ async fn mf1_backup_chat_record_roundtrip() {
     let bob = register(&base, &format!("mf1rb_{}", uniq())).await;
     befriend(&base, &admin, &bob).await;
     let dm = dm_conv(&base, &admin).await;
-    let selfc = self_conv(&base, &admin).await["id"].as_str().unwrap().to_string();
+    let selfc = self_conv(&base, &admin).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // bob 发图 → admin 合并转发到自己 self → 产生 chat_record + 附件克隆
     let att_body = png_bytes();
-    let (scode, att) = upload_att(&base, &dm, &bob.access, "r.png", "image/png", att_body.clone()).await;
+    let (scode, att) = upload_att(
+        &base,
+        &dm,
+        &bob.access,
+        "r.png",
+        "image/png",
+        att_body.clone(),
+    )
+    .await;
     assert_eq!(scode, 200);
     let mut sb = tokio_tungstenite::connect_async(ws_url(&base, &bob).await)
         .await
@@ -1249,7 +1265,10 @@ async fn mf1_backup_chat_record_roundtrip() {
     // 备份 CSV 里新列已随全表导出
     let entries = read_backup(&bytes);
     let mcsv = String::from_utf8(entries["db/messages.csv"].clone()).unwrap();
-    assert!(mcsv.lines().next().unwrap().contains("record"), "messages.csv 应含 record 列");
+    assert!(
+        mcsv.lines().next().unwrap().contains("record"),
+        "messages.csv 应含 record 列"
+    );
     let acsv = String::from_utf8(entries["db/attachments.csv"].clone()).unwrap();
     assert!(
         acsv.lines().next().unwrap().contains("record_message_id"),
@@ -1266,13 +1285,12 @@ async fn mf1_backup_chat_record_roundtrip() {
         .await
         .unwrap();
     assert_eq!(after_text, before_text, "record jsonb 必须逐字节还原");
-    let (att_mid, cnt): (Option<uuid::Uuid>, i64) = sqlx::query_as(
-        "SELECT record_message_id, count(*) OVER() FROM attachments WHERE id = $1",
-    )
-    .bind(clone_id)
-    .fetch_one(&st.pool)
-    .await
-    .unwrap();
+    let (att_mid, cnt): (Option<uuid::Uuid>, i64) =
+        sqlx::query_as("SELECT record_message_id, count(*) OVER() FROM attachments WHERE id = $1")
+            .bind(clone_id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
     assert_eq!(att_mid, Some(rid_u), "record_message_id 必须原样还原");
     assert_eq!(cnt, 1);
     let admin2 = login_again(&base, &admin.username).await;
@@ -1307,8 +1325,12 @@ async fn mf1_backup_chat_record_roundtrip() {
 #[tokio::test]
 async fn restore_accepts_backup_exported_before_fcm_table_existed() {
     let mut migrations = sqlx::migrate!("./migrations");
-    migrations.migrations.to_mut().retain(|migration| migration.version <= 43);
-    let (_db, base, state, files_dir) = spawn_backup_env_with_migrations("prefcm", migrations).await;
+    migrations
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version <= 43);
+    let (_db, base, state, files_dir) =
+        spawn_backup_env_with_migrations("prefcm", migrations).await;
     let admin = register(&base, &format!("prefcm_{}", uniq())).await;
     std::fs::write(files_dir.join("before.txt"), b"from backup").unwrap();
     let name = create_and_wait_backup(&base, &admin.access).await;
@@ -1319,7 +1341,10 @@ async fn restore_accepts_backup_exported_before_fcm_table_existed() {
     assert!(!entries.contains_key("db/android_fcm_devices.csv"));
 
     // Upgrade the actual database and register a device that must disappear on restore.
-    sqlx::migrate!("./migrations").run(&state.pool).await.unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&state.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE users SET display_name = 'after upgrade' WHERE username = $1")
         .bind(&admin.username)
         .execute(&state.pool)
@@ -1351,7 +1376,10 @@ async fn restore_accepts_backup_exported_before_fcm_table_existed() {
         .await
         .unwrap();
     assert_eq!(devices, 0);
-    assert_eq!(std::fs::read(files_dir.join("before.txt")).unwrap(), b"from backup");
+    assert_eq!(
+        std::fs::read(files_dir.join("before.txt")).unwrap(),
+        b"from backup"
+    );
 }
 
 #[tokio::test]
@@ -1366,7 +1394,12 @@ async fn mf1_restore_accepts_v39_backup() {
         .unwrap()
         .0;
     next_of(&mut sa, "presence_init").await;
-    ws_send(&mut sa, &dm, json!({"client_msg_id": "v39", "content": "old rows"})).await;
+    ws_send(
+        &mut sa,
+        &dm,
+        json!({"client_msg_id": "v39", "content": "old rows"}),
+    )
+    .await;
 
     let name = create_and_wait_backup(&base, &admin.access).await;
     let bytes = download_backup(&base, &admin.access, &name).await;
@@ -1375,7 +1408,10 @@ async fn mf1_restore_accepts_v39_backup() {
     let mut manifest: Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
     assert!(manifest["migration_version"].as_i64().unwrap() >= 40);
     manifest["migration_version"] = json!(39);
-    entries.insert("manifest.json".into(), serde_json::to_vec(&manifest).unwrap());
+    entries.insert(
+        "manifest.json".into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
     let mcsv = String::from_utf8(entries["db/messages.csv"].clone()).unwrap();
     assert!(mcsv.lines().next().unwrap().contains("record"));
     entries.insert(
@@ -1406,4 +1442,49 @@ async fn mf1_restore_accepts_v39_backup() {
             .await
             .unwrap();
     assert_eq!(n, 0, "老备份恢复后 record_message_id 应全 NULL");
+}
+
+#[tokio::test]
+async fn restore_accepts_v52_backup_after_0053_upgrade() {
+    let mut migrations = sqlx::migrate!("./migrations");
+    migrations
+        .migrations
+        .to_mut()
+        .retain(|m| m.version <= 52);
+    let (_db, base, state, _files_dir) =
+        spawn_backup_env_with_migrations("v52_to_v53", migrations).await;
+    let admin = register(&base, &format!("v52adm_{}", uniq())).await;
+    let name = create_and_wait_backup(&base, &admin.access).await;
+    let bytes = download_backup(&base, &admin.access, &name).await;
+    let entries = read_backup(&bytes);
+    let manifest: Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    assert_eq!(manifest["migration_version"], 52);
+    assert!(!entries.contains_key("db/supervisor_delegations.csv"));
+    assert!(!entries.contains_key("db/supervisor_approvals.csv"));
+
+    // 升级到 0053（不删表不删列）并恢复 v52 备份
+    sqlx::migrate!("./migrations")
+        .run(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET display_name = 'mutated_after_0053' WHERE username = $1")
+        .bind(&admin.username)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let restored = restore_upload(&base, &admin.access, bytes, Some("RESTORE")).await;
+    assert_eq!(restored.status(), 200, "{}", restored.text().await.unwrap());
+    let admin2 = login_again(&base, &admin.username).await;
+    assert_eq!(me(&base, &admin2).await["display_name"], admin.username);
+    let del_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_delegations")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    let appr_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_approvals")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(del_cnt, 0);
+    assert_eq!(appr_cnt, 0);
 }

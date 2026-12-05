@@ -289,6 +289,8 @@ impl MsgViewRow {
             // 只有 REST 撤回响应的上传者视角才填；普通视图/广播恒 None
             recalled_attachment_id: None,
             supervisor_card: None,
+            subagent_refs: None,
+            supervisor_approval: None,
         }
     }
 }

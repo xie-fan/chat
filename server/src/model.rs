@@ -282,6 +282,10 @@ pub struct MessageView {
     /// kind='supervisor_card' 时的机器主管任务摘要卡（按观看者宿主权限脱敏）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supervisor_card: Option<crate::supervisor::SupervisorCardView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_refs: Option<Vec<crate::supervisor::SubagentRefView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_approval: Option<crate::supervisor::SupervisorApprovalView>,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。
@@ -394,8 +398,22 @@ pub struct WsTicketQuery {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsIn {
     Ping,
-    AcpSubscribe { session_id: Uuid },
-    AcpUnsubscribe { session_id: Uuid },
+    AcpSubscribe {
+        session_id: Uuid,
+    },
+    AcpUnsubscribe {
+        session_id: Uuid,
+    },
+    SubagentSubscribe {
+        host_id: Uuid,
+        run_id: String,
+        #[serde(default)]
+        after_seq: Option<i64>,
+    },
+    SubagentUnsubscribe {
+        host_id: Uuid,
+        run_id: String,
+    },
     SendMessage {
         conversation_id: Uuid,
         client_msg_id: Option<String>,
@@ -501,6 +519,29 @@ pub enum WsOut {
         code: &'static str,
         message: String,
         client_msg_id: Option<String>,
+    },
+    SupervisorActivity {
+        conversation_id: Uuid,
+        supervisor_bot_id: Uuid,
+        run_id: String,
+        phase: String,
+        label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default)]
+        is_error: bool,
+        ts: i64,
+    },
+    SupervisorApprovalUpdated {
+        conversation_id: Uuid,
+        message_id: Option<Uuid>,
+        approval: crate::supervisor::SupervisorApprovalView,
+    },
+    SubagentStream {
+        host_id: Uuid,
+        run_id: String,
+        seq: i64,
+        event: serde_json::Value,
     },
 }
 

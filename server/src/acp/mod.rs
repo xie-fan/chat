@@ -13,7 +13,6 @@ use uuid::Uuid;
 pub mod authz;
 pub mod host_ws;
 pub mod routes;
-mod transfer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpSettingsView {
@@ -229,8 +228,7 @@ pub(crate) fn preset_defaults(preset: &str) -> PresetDefaults {
 pub(crate) fn is_placeholder_or_legacy_model(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
-        ""
-            | "default model"
+        "" | "default model"
             | "default"
             | "默认"
             | "默认模型"
@@ -313,7 +311,11 @@ pub(crate) fn derive_workspace_name(cwd: &str, alias: Option<&str>) -> String {
 pub(crate) fn broadcast_acp(st: &SharedState, uid: Uuid, event: &str, data: Value) {
     let payload = json!({ "type": "acp_event", "event": event, "data": data }).to_string();
     let scoped_sess = matches!(event, "turn_upserted" | "session_activity")
-        .then(|| data["session_id"].as_str().and_then(|v| Uuid::parse_str(v).ok()))
+        .then(|| {
+            data["session_id"]
+                .as_str()
+                .and_then(|v| Uuid::parse_str(v).ok())
+        })
         .flatten();
     if let Some(session_id) = scoped_sess {
         st.send_acp_to_user_session(uid, session_id, &payload);
@@ -354,7 +356,13 @@ pub(crate) async fn call_host_rpc(
     method: &str,
     params: Value,
 ) -> AppResult<Value> {
-    crate::acp::authz::require_host_role(&st.pool, uid, host_id, crate::acp::authz::HostRole::Viewer).await?;
+    crate::acp::authz::require_host_role(
+        &st.pool,
+        uid,
+        host_id,
+        crate::acp::authz::HostRole::Viewer,
+    )
+    .await?;
 
     let tx = {
         let Some(conn) = st.acp_hosts.get(&host_id) else {
@@ -428,7 +436,9 @@ fn host_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> AcpHostView {
         online: db_online && st.acp_hosts.contains_key(&id),
         latency_ms: row.get("latency_ms"),
         last_seen: row.get("last_seen"),
-        my_role: row.try_get("my_role").unwrap_or_else(|_| "owner".to_string()),
+        my_role: row
+            .try_get("my_role")
+            .unwrap_or_else(|_| "owner".to_string()),
         owner_count,
         is_team: has_team_grant || owner_count > 1,
         supervisor: None,
@@ -472,7 +482,11 @@ fn mask_env_secrets(raw: Value) -> Value {
         let s = v.as_str().unwrap_or("");
         masked.insert(
             k.clone(),
-            json!(if s.is_empty() { "" } else { "••••••••" }),
+            json!(if s.is_empty() {
+                ""
+            } else {
+                "••••••••"
+            }),
         );
     }
     Value::Object(masked)
@@ -487,7 +501,11 @@ fn agent_from_row_inner(row: &sqlx::postgres::PgRow, mask_env: bool) -> AcpAgent
         name: row.get("name"),
         adapter: row.get("adapter"),
         cmd: row.get("cmd"),
-        env: if mask_env { mask_env_secrets(raw_env) } else { raw_env },
+        env: if mask_env {
+            mask_env_secrets(raw_env)
+        } else {
+            raw_env
+        },
         short_tag: row.get("short_tag"),
         badge_bg: row.get("badge_bg"),
         default_model: row.get("default_model"),
@@ -526,8 +544,9 @@ pub(crate) async fn apply_agent_probed_models(
         return Ok(cur);
     };
 
-    let agent_changed =
-        cur.default_model != next_default || cur.model_options != next_options || cur.status != "online";
+    let agent_changed = cur.default_model != next_default
+        || cur.model_options != next_options
+        || cur.status != "online";
     let updated_agent = if agent_changed {
         let row = sqlx::query(
             "UPDATE acp_agents
@@ -662,7 +681,10 @@ pub async fn reset_stale_acp_state(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-pub async fn sweep_orphan_acp_attachments(pool: &PgPool, files_dir: &str) -> Result<usize, sqlx::Error> {
+pub async fn sweep_orphan_acp_attachments(
+    pool: &PgPool,
+    files_dir: &str,
+) -> Result<usize, sqlx::Error> {
     let paths: Vec<String> = sqlx::query_scalar(
         "DELETE FROM acp_attachments
           WHERE acp_session_id IS NULL
@@ -797,7 +819,11 @@ pub(crate) async fn load_session_meta(
     Ok(session_from_row(&row, None))
 }
 
-pub(crate) async fn load_bootstrap(st: &SharedState, uid: Uuid, include_turns: bool) -> AppResult<AcpBootstrapView> {
+pub(crate) async fn load_bootstrap(
+    st: &SharedState,
+    uid: Uuid,
+    include_turns: bool,
+) -> AppResult<AcpBootstrapView> {
     let settings = load_settings(&st.pool, uid).await?;
 
     let host_rows = sqlx::query(
@@ -922,7 +948,15 @@ mod tests {
 
     #[test]
     fn preset_defaults_use_neutral_placeholder_until_probed() {
-        for id in ["claude", "codex", "gemini", "opencode", "pi", "antigravity", "custom"] {
+        for id in [
+            "claude",
+            "codex",
+            "gemini",
+            "opencode",
+            "pi",
+            "antigravity",
+            "custom",
+        ] {
             let p = preset_defaults(id);
             assert_eq!(p.default_model, "Default Model");
             assert_eq!(p.model_options, vec!["Default Model".to_string()]);
@@ -948,22 +982,15 @@ mod tests {
         ];
 
         // 旧预设占位名应被探测返回的默认模型替换
-        let (def1, opts1) = resolve_probed_models(
-            "GPT-5 Codex",
-            Some("xy-openai/gpt-6.2-astra"),
-            &probed,
-        )
-        .unwrap();
+        let (def1, opts1) =
+            resolve_probed_models("GPT-5 Codex", Some("xy-openai/gpt-6.2-astra"), &probed).unwrap();
         assert_eq!(def1, "xy-openai/gpt-6.2-astra");
         assert_eq!(opts1, probed);
 
         // 用户已手动选中的真实模型若仍在探测列表中，应保留用户选择
-        let (def2, _) = resolve_probed_models(
-            "xy-open/glm-5.3",
-            Some("xy-openai/gpt-6.2-astra"),
-            &probed,
-        )
-        .unwrap();
+        let (def2, _) =
+            resolve_probed_models("xy-open/glm-5.3", Some("xy-openai/gpt-6.2-astra"), &probed)
+                .unwrap();
         assert_eq!(def2, "xy-open/glm-5.3");
     }
 }

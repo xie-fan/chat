@@ -54,6 +54,8 @@ const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[
     ("supervisor_tasks", 52),
     ("supervisor_events", 52),
     ("supervisor_schedules", 52),
+    ("supervisor_delegations", 53),
+    ("supervisor_approvals", 53),
 ];
 
 /// 备份/恢复过程中 FILES_DIR 里需要排除的顶层前缀
@@ -697,7 +699,11 @@ pub async fn restore(
     // 第一步：只读校验（不解包落盘、不动任何状态）
     let manifest = validate_archive(st.clone(), upload_path.clone()).await?;
     check_legacy_restore(&files_dir)?;
-    let archived_tables = manifest.tables.into_iter().map(|table| table.name).collect();
+    let archived_tables = manifest
+        .tables
+        .into_iter()
+        .map(|table| table.name)
+        .collect();
 
     // 第二步：恢复挪进独立任务执行——客户端中断连接（浏览器登出/断网）后恢复必须继续
     // 跑完并收敛文件和数据库状态。锁、维护闸和上传暂存文件均由守卫管理。
@@ -986,7 +992,10 @@ async fn restore_db(
     .await?;
     tracing::info!("restore_db: truncate ok, copying {} tables", order.len());
     // 仍然清空所有当前业务表。备份时代尚未创建的表保持为空。
-    for t in order.iter().filter(|table| archived_tables.contains(*table)) {
+    for t in order
+        .iter()
+        .filter(|table| archived_tables.contains(*table))
+    {
         let csv = db_dir.join(format!("{t}.csv"));
         if !csv.is_file() {
             return Err(AppError::internal(format!("missing csv for table {t}")));

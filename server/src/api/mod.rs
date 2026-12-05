@@ -80,10 +80,7 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
             get(crate::push::get_push).put(crate::push::put_push),
         )
         .route("/users/me/push/devices", post(crate::push::add_device))
-        .route(
-            "/users/me/push/android",
-            put(crate::fcm::register),
-        )
+        .route("/users/me/push/android", put(crate::fcm::register))
         .route("/push/android/rotate", post(crate::fcm::rotate))
         .route(
             "/users/me/push/devices/{id}",
@@ -181,7 +178,10 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         )
         .merge(
             Router::new()
-                .route("/files/{id}", get(download_file).delete(delete_unattached_file))
+                .route(
+                    "/files/{id}",
+                    get(download_file).delete(delete_unattached_file),
+                )
                 .route("/files/{id}/ticket", get(issue_file_ticket))
                 .route("/files/{id}/recalled", get(download_recalled))
                 .layer(SetResponseHeaderLayer::overriding(
@@ -245,7 +245,7 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         )
         .nest("/acp", crate::acp::routes::router(cfg))
         .merge(crate::supervisor::routes::router())
-        .nest("/supervisor-tools", crate::supervisor::tools::router())
+        .nest("/host-runtime", crate::supervisor::host_api::router())
     // （维护模式闸在 build_router 里 .layer 到 /v1 子路由上：from_fn_with_state 需要 state）
 }
 
@@ -281,9 +281,7 @@ fn post_err(e: domain::PostError) -> AppError {
             "not_found" => AppError::not_found(message),
             "conflict" => AppError::conflict(message),
             // 撤回超时仍是 403，但带稳定 code 让客户端区分「无权」与「过期」
-            "recall_expired" => {
-                AppError::coded(StatusCode::FORBIDDEN, "recall_expired", message)
-            }
+            "recall_expired" => AppError::coded(StatusCode::FORBIDDEN, "recall_expired", message),
             // 附件撤回期已过/已清扫/不存在：410 Gone + code
             "attachment_expired" => {
                 AppError::coded(StatusCode::GONE, "attachment_expired", message)
@@ -314,7 +312,11 @@ async fn push_presence(st: &SharedState, from: Uuid, to: Uuid) {
 }
 /// 限流用的客户端 IP。TRUST_PROXY 时取 X-Forwarded-For 最右一跳（代理自己追加的那个），
 /// 否则就是 TCP 对端——挂在代理后面却不开，所有人会共用代理的 IP 和同一个限流窗口。
-pub(crate) fn client_ip(st: &SharedState, headers: &HeaderMap, addr: SocketAddr) -> std::net::IpAddr {
+pub(crate) fn client_ip(
+    st: &SharedState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+) -> std::net::IpAddr {
     st.cfg
         .trust_proxy
         .then(|| forwarded_ip(headers))

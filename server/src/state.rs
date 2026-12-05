@@ -2,12 +2,12 @@ use crate::config::Config;
 use crate::error::AppResult;
 use dashmap::DashMap;
 use sqlx::PgPool;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use std::collections::HashSet;
 
 pub type SharedState = Arc<AppState>;
 
@@ -40,6 +40,7 @@ impl Conn {
 
 /// user_id -> (conn_id -> 连接)
 pub type ConnMap = DashMap<Uuid, DashMap<Uuid, Conn>>;
+pub type SubagentSubs = DashMap<(Uuid, String), HashSet<(Uuid, Uuid)>>;
 
 /// 一次性 WS ticket 的内容：签发时的用户、凭据版本与登录会话
 pub struct TicketGrant {
@@ -60,6 +61,7 @@ pub struct AcpHostConn {
     pub tx: mpsc::Sender<ConnMsg>,
     pub run_ids: bool,
     pub run_survival: bool,
+    pub host_first_v1: bool,
 }
 
 pub struct AppState {
@@ -73,10 +75,16 @@ pub struct AppState {
     /// ACP session subscriptions per ordinary client connection.
     pub acp_subs: DashMap<Uuid, HashSet<Uuid>>,
     pub acp_sub_active: DashMap<Uuid, bool>,
+    pub subagent_subs: SubagentSubs,
     acp_host_locks: [tokio::sync::Mutex<()>; 64],
     /// 待宿主响应的 ACP RPC 请求：req_id -> (host_id, oneshot sender)
-    pub acp_rpc_wait:
-        DashMap<Uuid, (Uuid, tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>)>,
+    pub acp_rpc_wait: DashMap<
+        Uuid,
+        (
+            Uuid,
+            tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
+        ),
+    >,
     /// 一次性 ACP headless host 配对码：code -> (uid, issued)
     pub acp_pair_codes: DashMap<String, (Uuid, Instant)>,
     /// 一次性 WS ticket -> 授权信息
@@ -110,7 +118,8 @@ pub struct AppState {
     /// 机器主管事件调度唤醒信号
     pub supervisor_wake: tokio::sync::Notify,
     /// `acp_cli` 驱动等待宿主回传 `wakeup_done` 的一次性通道：wakeup_id -> sender
-    pub wakeup_waiters: DashMap<Uuid, tokio::sync::oneshot::Sender<crate::supervisor::WakeupOutcome>>,
+    pub wakeup_waiters:
+        DashMap<Uuid, tokio::sync::oneshot::Sender<crate::supervisor::WakeupOutcome>>,
     /// 单次唤醒内 `post_message` 计数（硬上限 5 条）
     pub wakeup_msg_counts: DashMap<Uuid, usize>,
     /// 宿主事件流 `host_seq` 去重高水位：(session_id, run_id) -> last_host_seq
@@ -140,6 +149,7 @@ impl AppState {
             conns: DashMap::new(),
             acp_hosts: DashMap::new(),
             acp_subs: DashMap::new(),
+            subagent_subs: DashMap::new(),
             acp_sub_active: DashMap::new(),
             acp_host_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             acp_rpc_wait: DashMap::new(),
@@ -177,7 +187,8 @@ impl AppState {
         if session_ids.is_empty() {
             return;
         }
-        self.host_seq_hwm.retain(|(sid, _), _| !session_ids.contains(sid));
+        self.host_seq_hwm
+            .retain(|(sid, _), _| !session_ids.contains(sid));
     }
 
     /// Serializes ACP run transitions with their host's connection lifecycle.
@@ -199,7 +210,9 @@ impl AppState {
         tx: mpsc::Sender<ConnMsg>,
         run_ids: bool,
     ) -> bool {
-        self.register_acp_host_with_caps(host_id, uid, token_id, conn_id, sid, tx, run_ids, false)
+        self.register_acp_host_with_caps(
+            host_id, uid, token_id, conn_id, sid, tx, run_ids, false, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -213,6 +226,7 @@ impl AppState {
         tx: mpsc::Sender<ConnMsg>,
         run_ids: bool,
         run_survival: bool,
+        host_first_v1: bool,
     ) -> bool {
         if let Some(prev) = self.acp_hosts.insert(
             host_id,
@@ -224,6 +238,7 @@ impl AppState {
                 tx,
                 run_ids,
                 run_survival,
+                host_first_v1,
             },
         ) {
             let frame = serde_json::json!({ "type": "host_superseded" }).to_string();
@@ -239,6 +254,23 @@ impl AppState {
         self.acp_hosts
             .remove_if(&host_id, |_, c| c.conn_id == conn_id)
             .is_some()
+    }
+
+    pub fn subagent_subscribe(&self, host_id: Uuid, run_id: &str, user_id: Uuid, conn_id: Uuid) {
+        self.subagent_subs
+            .entry((host_id, run_id.to_owned()))
+            .or_default()
+            .insert((user_id, conn_id));
+    }
+    pub fn subagent_unsubscribe(&self, host_id: Uuid, run_id: &str, user_id: Uuid, conn_id: Uuid) {
+        if let Some(mut e) = self.subagent_subs.get_mut(&(host_id, run_id.to_owned())) {
+            e.remove(&(user_id, conn_id));
+        }
+    }
+    pub fn clear_subagent_subscriptions(&self, conn_id: Uuid) {
+        for mut e in self.subagent_subs.iter_mut() {
+            e.value_mut().retain(|(_, cid)| *cid != conn_id);
+        }
     }
 
     pub fn clear_acp_subscriptions(&self, conn_id: Uuid) {
@@ -284,6 +316,21 @@ impl AppState {
     /// 踢掉满足条件的 ACP 宿主 WS 连接。
     /// 不在此处移除 acp_hosts 条目，保留给 host_session 退出时的 unregister_acp_host，
     /// 确保能触发 DB offline / running=false / pending 权限卡拒绝清理。
+    pub fn kick_acp_hosts_for_host(
+        &self,
+        host_id: Uuid,
+        reason: &str,
+        pred: impl Fn(&AcpHostConn) -> bool,
+    ) {
+        if let Some(conn) = self.acp_hosts.get(&host_id) {
+            if pred(conn.value()) {
+                let frame = serde_json::json!({"type":"force_logout","reason":reason}).to_string();
+                let _ = conn.tx.try_send(ConnMsg::Shutdown(frame));
+                self.fail_acp_host_rpcs(host_id);
+            }
+        }
+    }
+
     pub fn kick_acp_hosts(&self, reason: &str, pred: impl Fn(&AcpHostConn) -> bool) {
         let host_ids: Vec<Uuid> = self
             .acp_hosts
@@ -329,14 +376,7 @@ impl AppState {
         let first = {
             let bucket = self.conns.entry(uid).or_default();
             let first = bucket.is_empty();
-            bucket.insert(
-                conn_id,
-                Conn {
-                    tx,
-                    sid,
-                    stalled,
-                },
-            );
+            bucket.insert(conn_id, Conn { tx, sid, stalled });
             first
         };
         first.then(|| self.bump_epoch(uid))
@@ -506,10 +546,7 @@ impl AppState {
         // 惰性清理超过 60s 未消费的 ticket
         self.tickets
             .retain(|_, t| t.issued.elapsed().as_secs() < 60);
-        self.tickets.insert(
-            ticket.clone(),
-            grant,
-        );
+        self.tickets.insert(ticket.clone(), grant);
         ticket
     }
 

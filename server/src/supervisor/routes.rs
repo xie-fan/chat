@@ -1,4 +1,4 @@
-//! Machine Supervisor Agent 控制面 REST 路由（ADR-002 P3/P5/P6）。
+//! Machine Supervisor Agent 精简控制面 REST 路由（ADR-003 Host-First，Axum 0.8 `{param}` 语法）。
 
 use super::*;
 use crate::acp::authz::{self, HostRole};
@@ -9,14 +9,15 @@ use crate::state::SharedState;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, patch, post},
+    response::{IntoResponse, Response},
+    routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub fn router() -> Router<SharedState> {
@@ -30,27 +31,22 @@ pub fn router() -> Router<SharedState> {
                 .delete(delete_supervisor),
         )
         .route("/supervisors/{id}/dm", post(open_supervisor_dm))
-        .route("/supervisors/{id}/tasks", get(list_supervisor_tasks))
-        .route("/supervisor-tasks", get(list_all_supervisor_tasks))
-        .route("/supervisor-tasks/{id}", get(get_supervisor_task))
-        .route("/supervisor-tasks/{id}/cancel", post(cancel_supervisor_task))
+        .route("/supervisors/{id}/subagents", get(list_subagents))
         .route(
-            "/supervisors/{id}/schedules",
-            get(list_schedules).post(create_schedule),
+            "/supervisors/{id}/subagents/{run_id}",
+            get(get_subagent_detail),
         )
         .route(
-            "/supervisors/{id}/schedules/{sched_id}",
-            patch(update_schedule).delete(delete_schedule),
+            "/supervisors/{id}/subagents/{run_id}/cancel",
+            post(cancel_subagent),
         )
         .route(
-            "/supervisors/{id}/memory-proposals",
-            get(list_memory_proposals),
+            "/supervisors/{id}/subagents/{run_id}/followup",
+            post(followup_subagent),
         )
-        .route(
-            "/supervisors/{id}/memory-proposals/{event_id}/decide",
-            post(decide_memory_proposal),
-        )
-        .route("/supervisors/{id}/events", post(emit_external_event))
+        .route("/supervisors/{id}/brain", get(get_brain_history))
+        .route("/supervisors/{id}/delegations", get(list_delegations))
+        .route("/supervisor-approvals/{id}/resolve", post(resolve_approval))
 }
 
 fn valid_username(s: &str) -> bool {
@@ -71,18 +67,10 @@ fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -
     if !cfg.is_object() {
         return Err(AppError::bad_request("driver_config must be a JSON object"));
     }
-    match driver_kind {
-        "builtin_api" => {
-            if let Some(u) = cfg["base_url"].as_str().filter(|s| !s.trim().is_empty()) {
-                validate_http_url(u, allow_private)?;
-            }
+    if driver_kind == "builtin_api" {
+        if let Some(u) = cfg["base_url"].as_str().filter(|s| !s.trim().is_empty()) {
+            validate_http_url(u, allow_private)?;
         }
-        "custom_http" => {
-            if let Some(u) = cfg["endpoint_url"].as_str().filter(|s| !s.trim().is_empty()) {
-                validate_http_url(u, allow_private)?;
-            }
-        }
-        _ => {}
     }
     if let Some(t) = cfg.get("timeout_secs").and_then(Value::as_i64) {
         if !(10..=600).contains(&t) {
@@ -158,7 +146,7 @@ struct CreateSupervisorReq {
     #[serde(default)]
     profile_md: Option<String>,
     #[serde(default)]
-    billing_mode: Option<String>, // "me" | "team"
+    billing_mode: Option<String>,
 }
 
 async fn create_supervisor(
@@ -283,6 +271,7 @@ async fn create_supervisor(
     if st.acp_hosts.contains_key(&host_id) {
         broadcast_supervisor_presence(&st, host_id, true).await;
     }
+    relay::push_supervisor_config_sync(&st, host_id).await;
 
     let row = load_supervisor_row(&st, bot_user_id).await?;
     Ok((
@@ -561,6 +550,7 @@ async fn update_supervisor(
         .unwrap_or_default();
         st.send_to_users(&watchers, &frame);
     }
+    relay::push_supervisor_config_sync(&st, cur.host_id).await;
 
     Ok(Json(load_supervisor_view(&st, uid, id).await?))
 }
@@ -574,17 +564,7 @@ async fn delete_supervisor(
     let cur = load_supervisor_row(&st, id).await?;
     authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Owner).await?;
 
-    let active_task_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM supervisor_tasks
-          WHERE supervisor_bot_id = $1
-            AND state IN ('pending','planning','running','waiting_permission','waiting_delegation')",
-    )
-    .bind(id)
-    .fetch_all(&st.pool)
-    .await?;
-    for tid in active_task_ids {
-        let _ = cancel_task_cascade(&st, tid, "supervisor_deleted").await;
-    }
+    let _ = host_api::cancel_delegations_for_supervisor(&st, id, "supervisor_deleted").await;
 
     let watchers = st.watchers(id).await.unwrap_or_default();
     let granted = authz::host_grant_users(&st.pool, cur.host_id, HostRole::Viewer)
@@ -605,6 +585,7 @@ async fn delete_supervisor(
     st.send_to_users(&granted, &payload);
     crate::api::notify(&st, &watchers, "friends");
     crate::api::notify(&st, &watchers, "conversations");
+    relay::push_supervisor_config_sync(&st, cur.host_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -635,662 +616,283 @@ async fn open_supervisor_dm(
 }
 
 #[derive(Deserialize)]
-struct ListTasksQuery {
+struct ListRunsQuery {
     conversation_id: Option<Uuid>,
-    state: Option<String>,
     limit: Option<i64>,
 }
 
-async fn list_supervisor_tasks(
+async fn list_subagents(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(q): Query<ListTasksQuery>,
-) -> AppResult<Json<Vec<SupervisorTaskView>>> {
+    Query(q): Query<ListRunsQuery>,
+) -> AppResult<Json<Value>> {
     let uid = auth::require_user(&st, &headers).await?.id;
     let cur = load_supervisor_row(&st, id).await?;
     authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Viewer).await?;
+    if !st.acp_hosts.contains_key(&cur.host_id) {
+        return Ok(Json(json!({ "host_online": false, "runs": [] })));
+    }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let sql = format!(
-        "{TASK_SELECT_SQL}
-          WHERE t.supervisor_bot_id = $1
-            AND ($2::uuid IS NULL OR t.conversation_id = $2)
-            AND ($3::text IS NULL OR t.state = $3)
-          ORDER BY t.updated_at DESC
-          LIMIT $4"
-    );
-    let rows = sqlx::query(&sql)
-        .bind(id)
-        .bind(q.conversation_id)
-        .bind(q.state.as_deref())
-        .bind(limit)
-        .fetch_all(&st.pool)
-        .await?;
-    Ok(Json(rows.iter().map(task_view_from_row).collect()))
+    match crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "subagent_list",
+        json!({ "conversation_id": q.conversation_id, "limit": limit }),
+    )
+    .await
+    {
+        Ok(data) => {
+            let runs = data
+                .get("runs")
+                .cloned()
+                .unwrap_or_else(|| if data.is_array() { data } else { json!([]) });
+            Ok(Json(json!({ "host_online": true, "runs": runs })))
+        }
+        Err(AppError::Coded {
+            code: "host_offline",
+            ..
+        }) => Ok(Json(json!({ "host_online": false, "runs": [] }))),
+        Err(e) => Err(e),
+    }
 }
 
-async fn list_all_supervisor_tasks(
+async fn get_subagent_detail(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(q): Query<ListTasksQuery>,
-) -> AppResult<Json<Vec<SupervisorTaskView>>> {
+    Path((id, run_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
     let uid = auth::require_user(&st, &headers).await?.id;
-    let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let sql = format!(
-        "{TASK_SELECT_SQL}
-          JOIN acp_host_grants g ON g.host_id = t.host_id AND g.user_id = $1
-          WHERE ($2::uuid IS NULL OR t.conversation_id = $2)
-            AND ($3::text IS NULL OR t.state = $3)
-          ORDER BY t.updated_at DESC
-          LIMIT $4"
-    );
-    let rows = sqlx::query(&sql)
-        .bind(uid)
-        .bind(q.conversation_id)
-        .bind(q.state.as_deref())
-        .bind(limit)
-        .fetch_all(&st.pool)
-        .await?;
-    Ok(Json(rows.iter().map(task_view_from_row).collect()))
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Viewer).await?;
+    if run_id.trim().is_empty() || run_id.len() > 128 {
+        return Err(AppError::bad_request("invalid run_id"));
+    }
+    let data = crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "subagent_detail",
+        json!({ "run_id": run_id }),
+    )
+    .await?;
+    Ok(Json(data))
 }
 
-async fn get_supervisor_task(
+async fn get_brain_history(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(task_id): Path<Uuid>,
-) -> AppResult<Json<SupervisorTaskView>> {
+    Path(id): Path<Uuid>,
+    Query(q): Query<ListRunsQuery>,
+) -> AppResult<Json<Value>> {
     let uid = auth::require_user(&st, &headers).await?.id;
-    let tv = load_task_view(&st.pool, task_id).await?;
-    authz::require_host_role(&st.pool, uid, tv.host_id, HostRole::Viewer).await?;
-    Ok(Json(tv))
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Viewer).await?;
+    if !st.acp_hosts.contains_key(&cur.host_id) {
+        return Ok(Json(json!({ "host_online": false, "runs": [] })));
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    match crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "brain_history",
+        json!({ "conversation_id": q.conversation_id, "limit": limit }),
+    )
+    .await
+    {
+        Ok(data) => {
+            let runs = data
+                .get("runs")
+                .cloned()
+                .unwrap_or_else(|| if data.is_array() { data } else { json!([]) });
+            Ok(Json(json!({ "host_online": true, "runs": runs })))
+        }
+        Err(AppError::Coded {
+            code: "host_offline",
+            ..
+        }) => Ok(Json(json!({ "host_online": false, "runs": [] }))),
+        Err(e) => Err(e),
+    }
 }
 
-#[derive(Deserialize, Default)]
-struct CancelTaskReq {
-    #[serde(default)]
+#[derive(Deserialize)]
+struct CancelReq {
     reason: Option<String>,
 }
 
-async fn cancel_supervisor_task(
+async fn cancel_subagent(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(task_id): Path<Uuid>,
-    body: Option<Json<CancelTaskReq>>,
-) -> AppResult<Json<SupervisorTaskView>> {
+    Path((id, run_id)): Path<(Uuid, String)>,
+    body: Option<Json<CancelReq>>,
+) -> AppResult<Json<Value>> {
     let uid = auth::require_user(&st, &headers).await?.id;
-    let tv = load_task_view(&st.pool, task_id).await?;
-    authz::require_host_role(&st.pool, uid, tv.host_id, HostRole::Operator).await?;
-    let reason = body
-        .and_then(|b| b.0.reason)
-        .unwrap_or_else(|| "cancelled_by_user".to_string());
-    let updated = cancel_task_cascade(&st, task_id, &reason).await?;
-    Ok(Json(updated))
-}
-
-fn schedule_from_row(r: &sqlx::postgres::PgRow) -> SupervisorScheduleView {
-    SupervisorScheduleView {
-        id: r.get("id"),
-        supervisor_bot_id: r.get("supervisor_bot_id"),
-        conversation_id: r.get("conversation_id"),
-        name: r.get("name"),
-        schedule_kind: r.get("schedule_kind"),
-        interval_secs: r.get("interval_secs"),
-        cron_expr: r.get("cron_expr"),
-        prompt: r.get("prompt"),
-        enabled: r.get("enabled"),
-        max_runs: r.get("max_runs"),
-        run_count: r.get("run_count"),
-        next_run_at: r.get("next_run_at"),
-        last_run_at: r.get("last_run_at"),
-        expires_at: r.get("expires_at"),
-        created_at: r.get("created_at"),
-        updated_at: r.get("updated_at"),
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Operator).await?;
+    if run_id.trim().is_empty() || run_id.len() > 128 {
+        return Err(AppError::bad_request("invalid run_id"));
     }
+    let data = crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "subagent_cancel",
+        json!({
+            "run_id": run_id,
+            "reason": body.and_then(|b| b.0.reason),
+            "actor_user_id": uid,
+        }),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "data": data })))
 }
 
-pub(crate) fn compute_next_run(
-    kind: &str,
-    interval_secs: Option<i32>,
-    cron_expr: Option<&str>,
-    run_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> AppResult<(Option<i32>, Option<String>, DateTime<Utc>)> {
-    match kind {
-        "once" => {
-            let at = run_at.ok_or_else(|| AppError::bad_request("once schedule requires run_at"))?;
-            Ok((None, None, at))
-        }
-        "interval" => {
-            let secs = interval_secs
-                .ok_or_else(|| AppError::bad_request("interval schedule requires interval_secs"))?;
-            if secs < 60 {
-                return Err(AppError::bad_request("interval_secs must be >= 60"));
-            }
-            Ok((Some(secs), None, now + Duration::seconds(secs as i64)))
-        }
-        "cron" => {
-            let expr = cron_expr
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| AppError::bad_request("cron schedule requires cron_expr"))?;
-            let next = cron::next_cron_after(expr, now).map_err(AppError::bad_request)?;
-            Ok((None, Some(expr.to_string()), next))
-        }
-        _ => Err(AppError::bad_request(
-            "schedule_kind must be 'once', 'interval', or 'cron'",
-        )),
+#[derive(Deserialize)]
+struct FollowupReq {
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+}
+
+async fn followup_subagent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, String)>,
+    Json(req): Json<FollowupReq>,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Operator).await?;
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() || prompt.chars().count() > 16_000 {
+        return Err(AppError::bad_request("prompt must be 1..=16000 chars"));
     }
+    let data = crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "subagent_followup",
+        json!({
+            "run_id": run_id,
+            "prompt": prompt,
+            "model": req.model,
+            "thinking_level": req.thinking_level,
+            "actor_user_id": uid,
+        }),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "data": data })))
 }
 
-async fn list_schedules(
+async fn list_delegations(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> AppResult<Json<Vec<SupervisorScheduleView>>> {
+) -> AppResult<Json<Vec<SupervisorDelegationView>>> {
     let uid = auth::require_user(&st, &headers).await?.id;
     let cur = load_supervisor_row(&st, id).await?;
     authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Viewer).await?;
     let rows = sqlx::query(
-        "SELECT id, supervisor_bot_id, conversation_id, name, schedule_kind,
-                interval_secs, cron_expr, prompt, enabled, max_runs, run_count,
-                next_run_at, last_run_at, expires_at, created_at, updated_at
-           FROM supervisor_schedules
-          WHERE supervisor_bot_id = $1
-          ORDER BY created_at DESC",
-    )
-    .bind(id)
-    .fetch_all(&st.pool)
-    .await?;
-    Ok(Json(rows.iter().map(schedule_from_row).collect()))
-}
-
-#[derive(Deserialize)]
-struct CreateScheduleReq {
-    conversation_id: Uuid,
-    name: String,
-    schedule_kind: String,
-    #[serde(default)]
-    interval_secs: Option<i32>,
-    #[serde(default)]
-    cron_expr: Option<String>,
-    #[serde(default)]
-    run_at: Option<DateTime<Utc>>,
-    prompt: String,
-    #[serde(default)]
-    max_runs: Option<i32>,
-    #[serde(default)]
-    expires_at: Option<DateTime<Utc>>,
-}
-
-async fn create_schedule(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(req): Json<CreateScheduleReq>,
-) -> AppResult<(StatusCode, Json<SupervisorScheduleView>)> {
-    let uid = auth::require_user(&st, &headers).await?.id;
-    let cur = load_supervisor_row(&st, id).await?;
-    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Owner).await?;
-
-    let name = req.name.trim();
-    if name.is_empty() || name.chars().count() > 80 {
-        return Err(AppError::bad_request("name must be 1-80 chars"));
-    }
-    let prompt = req.prompt.trim();
-    if prompt.is_empty() || prompt.chars().count() > 2000 {
-        return Err(AppError::bad_request("prompt must be 1-2000 chars"));
-    }
-    if req.max_runs.is_some_and(|m| m < 1) {
-        return Err(AppError::bad_request("max_runs must be >= 1"));
-    }
-    let is_member = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM memberships WHERE conversation_id = $1 AND user_id = $2)",
-    )
-    .bind(req.conversation_id)
-    .bind(id)
-    .fetch_one(&st.pool)
-    .await?;
-    if !is_member {
-        return Err(AppError::bad_request(
-            "supervisor is not a member of target conversation",
-        ));
-    }
-
-    let (interval_secs, cron_expr, next_run_at) = compute_next_run(
-        req.schedule_kind.trim(),
-        req.interval_secs,
-        req.cron_expr.as_deref(),
-        req.run_at,
-        Utc::now(),
-    )?;
-
-    let mut tx = st.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 2))")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let active_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM supervisor_schedules WHERE supervisor_bot_id = $1 AND enabled = true",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if active_count >= MAX_ACTIVE_SCHEDULES_PER_SUPERVISOR {
-        return Err(AppError::coded(
-            StatusCode::CONFLICT,
-            "schedule_limit",
-            format!("active schedules capped at {MAX_ACTIVE_SCHEDULES_PER_SUPERVISOR}"),
-        ));
-    }
-
-    let row = sqlx::query(
-        "INSERT INTO supervisor_schedules
-            (supervisor_bot_id, conversation_id, name, schedule_kind, interval_secs,
-             cron_expr, prompt, max_runs, next_run_at, expires_at, created_by_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         RETURNING id, supervisor_bot_id, conversation_id, name, schedule_kind,
-                   interval_secs, cron_expr, prompt, enabled, max_runs, run_count,
-                   next_run_at, last_run_at, expires_at, created_at, updated_at",
-    )
-    .bind(id)
-    .bind(req.conversation_id)
-    .bind(name)
-    .bind(req.schedule_kind.trim())
-    .bind(interval_secs)
-    .bind(cron_expr)
-    .bind(prompt)
-    .bind(req.max_runs)
-    .bind(next_run_at)
-    .bind(req.expires_at)
-    .bind(uid)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let view = schedule_from_row(&row);
-    authz::broadcast_host_acp(
-        &st,
-        cur.host_id,
-        HostRole::Viewer,
-        "supervisor_schedule_updated",
-        json!({ "supervisor_bot_id": id, "schedule": view }),
-    );
-    Ok((StatusCode::CREATED, Json(view)))
-}
-
-#[derive(Deserialize)]
-struct UpdateScheduleReq {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    interval_secs: Option<i32>,
-    #[serde(default)]
-    cron_expr: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    max_runs: Option<Option<i32>>,
-}
-
-async fn update_schedule(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path((id, sched_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<UpdateScheduleReq>,
-) -> AppResult<Json<SupervisorScheduleView>> {
-    let uid = auth::require_user(&st, &headers).await?.id;
-    let sup = load_supervisor_row(&st, id).await?;
-    authz::require_host_role(&st.pool, uid, sup.host_id, HostRole::Owner).await?;
-
-    let mut tx = st.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 2))")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let existing = sqlx::query(
-        "SELECT id, supervisor_bot_id, conversation_id, name, schedule_kind,
-                interval_secs, cron_expr, prompt, enabled, max_runs, run_count,
-                next_run_at, last_run_at, expires_at, created_at, updated_at
-           FROM supervisor_schedules
-          WHERE id = $1 AND supervisor_bot_id = $2
-          FOR UPDATE",
-    )
-    .bind(sched_id)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("schedule not found"))?;
-    let cur = schedule_from_row(&existing);
-
-    let name = match req.name {
-        Some(n) => {
-            let t = n.trim();
-            if t.is_empty() || t.chars().count() > 80 {
-                return Err(AppError::bad_request("name must be 1-80 chars"));
-            }
-            t.to_string()
-        }
-        None => cur.name.clone(),
-    };
-    let prompt = match req.prompt {
-        Some(p) => {
-            let t = p.trim();
-            if t.is_empty() || t.chars().count() > 2000 {
-                return Err(AppError::bad_request("prompt must be 1-2000 chars"));
-            }
-            t.to_string()
-        }
-        None => cur.prompt.clone(),
-    };
-    let enabled = req.enabled.unwrap_or(cur.enabled);
-    if !cur.enabled && enabled {
-        let active_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM supervisor_schedules WHERE supervisor_bot_id = $1 AND enabled = true",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active_count >= MAX_ACTIVE_SCHEDULES_PER_SUPERVISOR {
-            return Err(AppError::coded(
-                StatusCode::CONFLICT,
-                "schedule_limit",
-                format!("active schedules capped at {MAX_ACTIVE_SCHEDULES_PER_SUPERVISOR}"),
-            ));
-        }
-    }
-    let max_runs = match req.max_runs {
-        Some(Some(m)) if m < 1 => return Err(AppError::bad_request("max_runs must be >= 1")),
-        Some(v) => v,
-        None => cur.max_runs,
-    };
-
-    let (interval_secs, cron_expr, next_run_at) =
-        if req.interval_secs.is_some() || req.cron_expr.is_some() {
-            compute_next_run(
-                &cur.schedule_kind,
-                req.interval_secs.or(cur.interval_secs),
-                req.cron_expr.as_deref().or(cur.cron_expr.as_deref()),
-                Some(cur.next_run_at),
-                Utc::now(),
-            )?
-        } else {
-            (cur.interval_secs, cur.cron_expr.clone(), cur.next_run_at)
-        };
-
-    let row = sqlx::query(
-        "UPDATE supervisor_schedules
-            SET name = $3, enabled = $4, interval_secs = $5, cron_expr = $6,
-                prompt = $7, max_runs = $8, next_run_at = $9, updated_at = now()
-          WHERE id = $1 AND supervisor_bot_id = $2
-          RETURNING id, supervisor_bot_id, conversation_id, name, schedule_kind,
-                    interval_secs, cron_expr, prompt, enabled, max_runs, run_count,
-                    next_run_at, last_run_at, expires_at, created_at, updated_at",
-    )
-    .bind(sched_id)
-    .bind(id)
-    .bind(&name)
-    .bind(enabled)
-    .bind(interval_secs)
-    .bind(&cron_expr)
-    .bind(&prompt)
-    .bind(max_runs)
-    .bind(next_run_at)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let view = schedule_from_row(&row);
-    authz::broadcast_host_acp(
-        &st,
-        sup.host_id,
-        HostRole::Viewer,
-        "supervisor_schedule_updated",
-        json!({ "supervisor_bot_id": id, "schedule": view }),
-    );
-    Ok(Json(view))
-}
-
-async fn delete_schedule(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path((id, sched_id)): Path<(Uuid, Uuid)>,
-) -> AppResult<StatusCode> {
-    let uid = auth::require_user(&st, &headers).await?.id;
-    let sup = load_supervisor_row(&st, id).await?;
-    authz::require_host_role(&st.pool, uid, sup.host_id, HostRole::Owner).await?;
-    let affected = sqlx::query(
-        "DELETE FROM supervisor_schedules WHERE id = $1 AND supervisor_bot_id = $2",
-    )
-    .bind(sched_id)
-    .bind(id)
-    .execute(&st.pool)
-    .await?
-    .rows_affected();
-    if affected == 0 {
-        return Err(AppError::not_found("schedule not found"));
-    }
-    authz::broadcast_host_acp(
-        &st,
-        sup.host_id,
-        HostRole::Viewer,
-        "supervisor_schedule_updated",
-        json!({ "supervisor_bot_id": id, "deleted_id": sched_id }),
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn list_memory_proposals(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> AppResult<Json<Vec<MemoryProposalView>>> {
-    let uid = auth::require_user(&st, &headers).await?.id;
-    let sup = load_supervisor_row(&st, id).await?;
-    authz::require_host_role(&st.pool, uid, sup.host_id, HostRole::Viewer).await?;
-    let rows = sqlx::query(
-        "SELECT id, supervisor_bot_id, task_id, payload, created_at
-           FROM supervisor_events
-          WHERE supervisor_bot_id = $1 AND event_type = 'memory_proposal'
+        "SELECT * FROM supervisor_delegations
+          WHERE source_supervisor_id = $1 OR target_supervisor_id = $1
           ORDER BY created_at DESC
           LIMIT 100",
     )
     .bind(id)
     .fetch_all(&st.pool)
     .await?;
-    let out = rows
-        .into_iter()
-        .map(|r| {
-            let p: Value = r.get("payload");
-            MemoryProposalView {
-                event_id: r.get("id"),
-                supervisor_bot_id: r.get("supervisor_bot_id"),
-                task_id: r.get("task_id"),
-                proposed_append: p["proposed_append"].as_str().unwrap_or("").to_string(),
-                reason: p["reason"].as_str().unwrap_or("").to_string(),
-                status: p["status"].as_str().unwrap_or("pending").to_string(),
-                created_at: r.get("created_at"),
-            }
-        })
-        .collect();
-    Ok(Json(out))
+    Ok(Json(rows.iter().map(delegation_from_row).collect()))
 }
 
 #[derive(Deserialize)]
-struct DecideMemoryReq {
-    approve: bool,
+struct DecisionReq {
+    decision: String,
 }
 
-async fn decide_memory_proposal(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path((id, event_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<DecideMemoryReq>,
-) -> AppResult<Json<SupervisorView>> {
-    let uid = auth::require_user(&st, &headers).await?.id;
-    let sup = load_supervisor_row(&st, id).await?;
-    authz::require_host_role(&st.pool, uid, sup.host_id, HostRole::Owner).await?;
-
-    let mut tx = st.pool.begin().await?;
-    let ev = sqlx::query(
-        "SELECT payload FROM supervisor_events
-          WHERE id = $1 AND supervisor_bot_id = $2 AND event_type = 'memory_proposal'
-          FOR UPDATE",
-    )
-    .bind(event_id)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("memory proposal not found"))?;
-    let payload: Value = ev.get("payload");
-    let cur_status = payload["status"].as_str().unwrap_or("pending");
-    if cur_status != "pending" {
-        return Err(AppError::conflict("memory proposal already decided"));
-    }
-    let next_status = if req.approve { "approved" } else { "rejected" };
-    if req.approve {
-        let append = payload["proposed_append"].as_str().unwrap_or("").trim();
-        let (cur_md, cur_ver): (String, i32) = sqlx::query_as(
-            "SELECT profile_md, profile_version FROM supervisors WHERE bot_user_id = $1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let next_md = if cur_md.trim().is_empty() {
-            append.to_string()
-        } else {
-            format!("{}\n\n{}", cur_md.trim_end(), append)
-        };
-        if next_md.chars().count() > 16_000 {
-            return Err(AppError::bad_request(
-                "approving proposal exceeds 16000-char HOST.md limit",
-            ));
-        }
-        sqlx::query(
-            "UPDATE supervisors
-                SET profile_md = $2, profile_version = $3, updated_at = now()
-              WHERE bot_user_id = $1",
-        )
-        .bind(id)
-        .bind(&next_md)
-        .bind(cur_ver + 1)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    sqlx::query(
-        "UPDATE supervisor_events
-            SET payload = jsonb_set(payload, '{status}', to_jsonb($2::text)),
-                acked_at = COALESCE(acked_at, now())
-          WHERE id = $1",
-    )
-    .bind(event_id)
-    .bind(next_status)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    broadcast_supervisor_upserted(&st, id).await;
-    Ok(Json(load_supervisor_view(&st, uid, id).await?))
-}
-
-#[derive(Deserialize)]
-struct EmitEventReq {
-    title: String,
-    #[serde(default)]
-    detail: Option<String>,
-    #[serde(default)]
-    conversation_id: Option<Uuid>,
-    #[serde(default)]
-    dedupe_key: Option<String>,
-}
-
-async fn emit_external_event(
+async fn resolve_approval(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(req): Json<EmitEventReq>,
-) -> AppResult<Json<Value>> {
-    let uid = auth::require_user(&st, &headers).await?.id;
-    let sup = load_supervisor_row(&st, id).await?;
-    authz::require_host_role(&st.pool, uid, sup.host_id, HostRole::Operator).await?;
-    if sup.disabled_at.is_some() {
-        return Err(AppError::conflict("supervisor is disabled"));
+    Json(req): Json<DecisionReq>,
+) -> AppResult<Response> {
+    if !matches!(
+        req.decision.as_str(),
+        "allow_once" | "allow_always" | "reject_once" | "reject_always"
+    ) {
+        return Err(AppError::bad_request("invalid decision"));
     }
-    let title = req.title.trim();
-    if title.is_empty() || title.chars().count() > 200 {
-        return Err(AppError::bad_request("title must be 1-200 chars"));
-    }
-    let detail: String = req
-        .detail
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(4000)
-        .collect();
-
-    let conv_id = match req.conversation_id {
-        Some(c) => {
-            if !tools::is_allowed_background_conv(&st.pool, &sup, c).await? {
-                return Err(AppError::forbidden(
-                    "target conversation is not in notify_conv_ids or owner DM",
-                ));
-            }
-            c
-        }
-        None => {
-            if let Some(&first) = sup.notify_conv_ids.first() {
-                first
-            } else if let Some(dm) = find_dm_conv(&st.pool, uid, id).await {
-                if !tools::is_allowed_background_conv(&st.pool, &sup, dm).await? {
-                    return Err(AppError::bad_request(
-                        "configure notify_conv_ids or pass an allowed conversation_id",
-                    ));
-                }
-                dm
-            } else {
-                return Err(AppError::bad_request(
-                    "no notify_conv_ids or owner DM available for external event",
-                ));
-            }
-        }
-    };
-
-    let dedupe_key = match req.dedupe_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        Some(k) => format!("ext:{id}:{}", context::truncate_chars(&k, 100)),
-        None => format!("ext:{id}:{}", Uuid::new_v4()),
-    };
-
-    let inserted = dispatcher::enqueue_event(
-        &st.pool,
-        id,
-        conv_id,
-        None,
-        None,
-        "external_event",
-        json!({
-            "source_kind": "background",
-            "title": title,
-            "detail": detail,
-            "emitted_by": uid,
-        }),
-        &dedupe_key,
-        true,
-    )
-    .await?;
-
-    if let Some(eid) = inserted {
-        st.supervisor_wake.notify_waiters();
-        Ok(Json(json!({ "event_id": eid, "queued": true })))
-    } else {
-        let existing_id = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM supervisor_events WHERE dedupe_key = $1",
-        )
-        .bind(&dedupe_key)
+    let user = auth::require_user(&st, &headers).await?;
+    let existing = sqlx::query("SELECT * FROM supervisor_approvals WHERE id = $1")
+        .bind(id)
         .fetch_optional(&st.pool)
         .await?
-        .unwrap_or_else(Uuid::nil);
-        Ok(Json(json!({ "event_id": existing_id, "queued": false })))
+        .ok_or_else(|| AppError::not_found("approval not found"))?;
+    let host_id: Uuid = existing.get("host_id");
+    let role = authz::require_host_role(&st.pool, user.id, host_id, HostRole::Operator).await?;
+
+    let updated = sqlx::query(
+        "UPDATE supervisor_approvals
+            SET status = $2,
+                decided_by_user_id = $3,
+                decided_by_name = $4,
+                decided_at = now()
+          WHERE id = $1 AND status = 'pending'
+          RETURNING *",
+    )
+    .bind(id)
+    .bind(&req.decision)
+    .bind(user.id)
+    .bind(&user.display_name)
+    .fetch_optional(&st.pool)
+    .await?;
+
+    let Some(row) = updated else {
+        let current = sqlx::query("SELECT * FROM supervisor_approvals WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&st.pool)
+            .await?
+            .map(|r| approval_from_row(&r).for_role(Some(role)))
+            .unwrap_or_else(|| approval_from_row(&existing).for_role(Some(role)));
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "already_resolved",
+                "code": "already_resolved",
+                "approval": current,
+            })),
+        )
+            .into_response());
+    };
+
+    let appr = approval_from_row(&row);
+    if !appr.conversation_id.is_nil() {
+        if let Ok(members) = domain::member_ids(&st.pool, appr.conversation_id).await {
+            broadcast_approval_updated(
+                &st,
+                &members,
+                host_id,
+                appr.conversation_id,
+                appr.message_id,
+                &appr,
+            )
+            .await;
+        }
     }
+    relay::notify_host_frame(
+        &st,
+        host_id,
+        &json!({
+            "type": "approval_resolved",
+            "approval_id": appr.id,
+            "subagent_run_id": appr.subagent_run_id,
+            "status": appr.status,
+            "decided_by_user_id": user.id,
+            "decided_by_name": user.display_name,
+        }),
+    );
+    Ok((StatusCode::OK, Json(appr.for_role(Some(role)))).into_response())
 }

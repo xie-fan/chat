@@ -215,9 +215,7 @@ pub(super) async fn list_conversations(
                     })
                     .unwrap_or_default(),
                 poll: r.m_poll.map(|j| j.0.into_view(uid)),
-                record_preview: r
-                    .m_record
-                    .and_then(|j| domain::record_preview(&j.0)),
+                record_preview: r.m_record.and_then(|j| domain::record_preview(&j.0)),
                 sender_avatar_version: r.m_sender_avatar_version.unwrap_or(0),
                 sender_has_avatar: r.m_sender_has_avatar.unwrap_or(false),
                 forwarded_from: r.m_forwarded_from.clone(),
@@ -227,6 +225,8 @@ pub(super) async fn list_conversations(
                 // 会话列表预览永不携带撤回附件 id（广播同理不泄露）
                 recalled_attachment_id: None,
                 supervisor_card: None,
+                subagent_refs: None,
+                supervisor_approval: None,
             });
             ConversationView {
                 id: r.id,
@@ -255,12 +255,12 @@ pub(super) async fn list_conversations(
             }
         })
         .collect();
-    // 批量水合会话列表末条消息中的 supervisor_card（单次查询，零 N+1）
+    // 批量水合会话列表末条未撤回消息中的 subagent_refs / supervisor_approval（单次查询，零 N+1）
     let mut card_indices = Vec::new();
     let mut card_msgs = Vec::new();
     for (idx, c) in out.iter().enumerate() {
         if let Some(lm) = &c.last_message {
-            if lm.kind == "supervisor_card" && lm.deleted_at.is_none() {
+            if lm.deleted_at.is_none() {
                 card_indices.push(idx);
                 card_msgs.push(lm.clone());
             }
@@ -499,7 +499,11 @@ pub(super) async fn add_members(
     .execute(&mut *tx)
     .await?;
     let all = domain::member_ids(&mut *tx, conv).await?;
-    let newly: Vec<Uuid> = all.iter().copied().filter(|id| !before.contains(id)).collect();
+    let newly: Vec<Uuid> = all
+        .iter()
+        .copied()
+        .filter(|id| !before.contains(id))
+        .collect();
     let mut sys_posted = None;
     if !newly.is_empty() {
         let invitee_names = domain::display_names(&mut *tx, &newly).await?;
@@ -572,11 +576,8 @@ pub(super) async fn leave_conversation(
     if !deleting {
         let actor_name = domain::display_name(&mut *tx, uid).await?;
         let text = format!("{actor_name} 退出了群聊");
-        let content = domain::system_content(
-            domain::CODE_LEFT,
-            &text,
-            domain::params_actor(&actor_name),
-        );
+        let content =
+            domain::system_content(domain::CODE_LEFT, &text, domain::params_actor(&actor_name));
         let msg = domain::insert_system_in_tx(&mut tx, conv, uid, &content).await?;
         // 广播给剩余成员（不含即将离开的自己）
         sys_posted = Some(domain::Posted {

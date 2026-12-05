@@ -33,10 +33,16 @@ pub async fn ws_handler(
     // ticket 签发后被禁用/改密/移出设备的缝隙：升级前再确认一次（禁用、凭据版本、登录会话都要仍有效）
     let Some(uid) = grant.uid else {
         if q.role.as_deref() != Some("host") {
-            return Err(crate::error::AppError::forbidden("host ticket requires role=host"));
+            return Err(crate::error::AppError::forbidden(
+                "host ticket requires role=host",
+            ));
         }
-        let host_id = grant.host_id.ok_or_else(|| crate::error::AppError::unauthorized("invalid host ticket"))?;
-        let token_id = grant.host_token_id.ok_or_else(|| crate::error::AppError::unauthorized("invalid host ticket"))?;
+        let host_id = grant
+            .host_id
+            .ok_or_else(|| crate::error::AppError::unauthorized("invalid host ticket"))?;
+        let token_id = grant
+            .host_token_id
+            .ok_or_else(|| crate::error::AppError::unauthorized("invalid host ticket"))?;
         let valid = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM acp_host_tokens WHERE id = $1 AND host_id = $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
         )
@@ -51,7 +57,8 @@ pub async fn ws_handler(
             .max_message_size(8 * 1024 * 1024)
             .max_frame_size(8 * 1024 * 1024)
             .on_upgrade(move |socket| async move {
-                let _ = crate::acp::host_ws::host_session_scoped(socket, st, host_id, token_id).await;
+                let _ =
+                    crate::acp::host_ws::host_session_scoped(socket, st, host_id, token_id).await;
             }));
     };
     if !crate::auth::grant_valid(&st.pool, uid, grant.session_version, grant.sid).await {
@@ -343,15 +350,21 @@ async fn broadcast_posted_inner(
     client_msg_id: Option<&str>,
 ) {
     if posted.inserted {
-        let message_frame = |key: Option<&str>| frame(&WsOut::Message {
-            message: posted.message.clone(),
-            client_msg_id: key.map(str::to_owned),
-        });
+        let message_frame = |key: Option<&str>| {
+            frame(&WsOut::Message {
+                message: posted.message.clone(),
+                client_msg_id: key.map(str::to_owned),
+            })
+        };
         let public = message_frame(None);
         if let Some(key) = client_msg_id {
             let sender = message_frame(Some(key));
             for uid in &posted.member_ids {
-                let payload = if *uid == posted.message.sender_id { &sender } else { &public };
+                let payload = if *uid == posted.message.sender_id {
+                    &sender
+                } else {
+                    &public
+                };
                 st.send_to_user(*uid, payload);
             }
         } else {
@@ -417,7 +430,14 @@ async fn on_text(
             (Ok(()), None)
         }
         Ok(WsIn::AcpSubscribe { session_id }) => {
-            let allowed = crate::acp::authz::require_session_role(&st.pool, uid, session_id, crate::acp::authz::HostRole::Viewer).await.is_ok();
+            let allowed = crate::acp::authz::require_session_role(
+                &st.pool,
+                uid,
+                session_id,
+                crate::acp::authz::HostRole::Viewer,
+            )
+            .await
+            .is_ok();
             if allowed {
                 st.subscribe_acp(conn_id, session_id);
                 (Ok(()), None)
@@ -427,6 +447,53 @@ async fn on_text(
         }
         Ok(WsIn::AcpUnsubscribe { session_id }) => {
             st.unsubscribe_acp(conn_id, session_id);
+            (Ok(()), None)
+        }
+        Ok(WsIn::SubagentSubscribe {
+            host_id,
+            run_id,
+            after_seq,
+        }) => {
+            if crate::acp::authz::require_host_role(
+                &st.pool,
+                uid,
+                host_id,
+                crate::acp::authz::HostRole::Viewer,
+            )
+            .await
+            .is_ok()
+            {
+                st.subagent_subscribe(host_id, &run_id, uid, conn_id);
+                crate::supervisor::relay::notify_host_frame(
+                    st,
+                    host_id,
+                    &serde_json::json!({
+                        "type": "subagent_subscribe",
+                        "run_id": run_id,
+                        "after_seq": after_seq,
+                    }),
+                );
+                (Ok(()), None)
+            } else {
+                (Err(ws_err("forbidden", "host not found")), None)
+            }
+        }
+        Ok(WsIn::SubagentUnsubscribe { host_id, run_id }) => {
+            st.subagent_unsubscribe(host_id, &run_id, uid, conn_id);
+            let empty = st
+                .subagent_subs
+                .get(&(host_id, run_id.clone()))
+                .is_none_or(|s| s.is_empty());
+            if empty {
+                crate::supervisor::relay::notify_host_frame(
+                    st,
+                    host_id,
+                    &serde_json::json!({
+                        "type": "subagent_unsubscribe",
+                        "run_id": run_id,
+                    }),
+                );
+            }
             (Ok(()), None)
         }
         Ok(WsIn::SendMessage {

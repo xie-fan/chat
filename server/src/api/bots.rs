@@ -427,11 +427,13 @@ pub(super) async fn bot_updates(
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(q.timeout.min(UPDATES_MAX_WAIT_SECS));
     let wake = st.bot_wake.entry(bot).or_default().clone();
-    let maintenance_error = || AppError::coded(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "maintenance",
-        "服务维护中，请稍后",
-    );
+    let maintenance_error = || {
+        AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        )
+    };
     let restoring = st.maintenance_started.notified();
     tokio::pin!(restoring);
     restoring.as_mut().enable();
@@ -603,7 +605,7 @@ pub(crate) fn dispatch(st: &SharedState, conv: Uuid, msg: &MessageView) {
                 Vec::new()
             }
         };
-        crate::supervisor::dispatcher::dispatch_chat_message(&st, conv, &msg).await;
+        crate::supervisor::relay::dispatch_chat_message(&st, conv, &msg).await;
         drop(storage);
         for (bot, url, secret, kind) in targets {
             if let Some(w) = st.bot_wake.get(&bot) {

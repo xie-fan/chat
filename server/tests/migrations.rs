@@ -130,12 +130,10 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
     assert_eq!(visible, 3);
 
     // 0039 撤回语义：附件行不删，标 recalled_at 并在读模型掩去；物理文件由清扫按引用计数删
-    let att_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT attachment_id FROM messages ORDER BY seq",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let att_ids: Vec<Uuid> = sqlx::query_scalar("SELECT attachment_id FROM messages ORDER BY seq")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
     assert_eq!(att_ids.len(), 3);
     let files_dir =
         std::env::temp_dir().join(format!("chat-migration-files-{}", Uuid::new_v4().simple()));
@@ -186,13 +184,11 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
     );
 
     // 第三行过期：最后一个引用消失，物理文件删除
-    sqlx::query(
-        "UPDATE attachments SET recalled_at = now() - interval '2 days' WHERE id = $1",
-    )
-    .bind(att_ids[2])
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE attachments SET recalled_at = now() - interval '2 days' WHERE id = $1")
+        .bind(att_ids[2])
+        .execute(&pool)
+        .await
+        .unwrap();
     let n = domain::sweep_recalled_attachments(
         &pool,
         files_dir.to_str().unwrap(),
@@ -202,11 +198,12 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
     .unwrap();
     assert_eq!(n, 1);
     assert!(!files_dir.join("migration-shared-path").exists());
-    let dangling =
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages WHERE attachment_id IS NOT NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let dangling = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM messages WHERE attachment_id IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(dangling, 0, "清扫后消息上的附件引用必须置空");
     std::fs::remove_dir_all(&files_dir).unwrap();
     // 0035 把 Agent 的表、列和设置全部拿掉
@@ -434,7 +431,10 @@ async fn upgrade_0040_chat_record() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert!(cols.contains(&("record".into(), "jsonb".into())), "{cols:?}");
+    assert!(
+        cols.contains(&("record".into(), "jsonb".into())),
+        "{cols:?}"
+    );
     assert!(cols.contains(&("record_message_id".into(), "uuid".into())));
     let idx = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM pg_indexes
@@ -462,10 +462,20 @@ async fn upgrade_0040_chat_record() {
     let conv = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'mig40','Mig40','x')")
         .bind(u).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','G',$2,0)")
-        .bind(conv).bind(u).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','G',$2,0)",
+    )
+    .bind(conv)
+    .bind(u)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO memberships (conversation_id,user_id,role) VALUES ($1,$2,'owner')")
-        .bind(conv).bind(u).execute(&pool).await.unwrap();
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
     let k120 = "k".repeat(120);
     sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,client_msg_id) VALUES ($1,1,$2,'x',$3)")
         .bind(conv).bind(u).bind(&k120).execute(&pool).await.unwrap();
@@ -618,10 +628,20 @@ async fn upgrade_0042_acp_workspace() {
     let conv = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'mig41','Mig41','x')")
         .bind(u).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'self','助手',$2,0)")
-        .bind(conv).bind(u).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'self','助手',$2,0)",
+    )
+    .bind(conv)
+    .bind(u)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO memberships (conversation_id,user_id,role) VALUES ($1,$2,'owner')")
-        .bind(conv).bind(u).execute(&pool).await.unwrap();
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO conversation_preferences (conversation_id,user_id,archived_at) VALUES ($1,$2,now())")
         .bind(conv).bind(u).execute(&pool).await.unwrap();
 
@@ -647,7 +667,10 @@ async fn upgrade_0042_acp_workspace() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(acp_tables, 9, "应创建 9 张 acp_* 表（0042 的 7 张 + 0050 acp_host_tokens + 0051 acp_host_grants）");
+    assert_eq!(
+        acp_tables, 9,
+        "应创建 9 张 acp_* 表（0042 的 7 张 + 0050 acp_host_tokens + 0051 acp_host_grants）"
+    );
 
     let sup_tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM information_schema.tables
@@ -656,14 +679,24 @@ async fn upgrade_0042_acp_workspace() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(sup_tables, 4, "0052 应创建 4 张 supervisor* 表");
+    assert_eq!(
+        sup_tables, 6,
+        "0052+0053 应保留原有 4 张并新增 supervisor_delegations 与 supervisor_approvals 共 6 张 supervisor* 表"
+    );
 
     let host_id = Uuid::new_v4();
     let agent_id = Uuid::new_v4();
     let ws_id = Uuid::new_v4();
     let sess_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO acp_hosts (id,user_id,install_id,name,online) VALUES ($1,$2,$3,'DevBox',true)")
-        .bind(host_id).bind(u).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO acp_hosts (id,user_id,install_id,name,online) VALUES ($1,$2,$3,'DevBox',true)",
+    )
+    .bind(host_id)
+    .bind(u)
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO acp_agents (id,user_id,acp_host_id,name,cmd) VALUES ($1,$2,$3,'Claude Code','npx @zed-industries/claude-agent-acp')")
         .bind(agent_id).bind(u).bind(host_id).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO acp_workspaces (id,user_id,acp_host_id,cwd,name) VALUES ($1,$2,$3,'~/code/chat','chat')")
@@ -672,8 +705,13 @@ async fn upgrade_0042_acp_workspace() {
         .bind(sess_id).bind(u).bind(ws_id).bind(agent_id).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO acp_turns (acp_session_id,user_id,seq,role,payload) VALUES ($1,$2,1,'user','{\"text\":\"hi\"}')")
         .bind(sess_id).bind(u).execute(&pool).await.unwrap();
-    let bad_role = sqlx::query("INSERT INTO acp_turns (acp_session_id,user_id,seq,role) VALUES ($1,$2,2,'invalid')")
-        .bind(sess_id).bind(u).execute(&pool).await;
+    let bad_role = sqlx::query(
+        "INSERT INTO acp_turns (acp_session_id,user_id,seq,role) VALUES ($1,$2,2,'invalid')",
+    )
+    .bind(sess_id)
+    .bind(u)
+    .execute(&pool)
+    .await;
     assert!(bad_role.is_err(), "非法 turn role 必须被 CHECK 约束拒绝");
 
     let dup_idx: i64 = sqlx::query_scalar(
@@ -682,7 +720,10 @@ async fn upgrade_0042_acp_workspace() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(dup_idx, 0, "0043 应移除与 UNIQUE 重复的 idx_acp_turns_session_seq");
+    assert_eq!(
+        dup_idx, 0,
+        "0043 应移除与 UNIQUE 重复的 idx_acp_turns_session_seq"
+    );
 
     for idx_name in [
         "idx_acp_sessions_agent",

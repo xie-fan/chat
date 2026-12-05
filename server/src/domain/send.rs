@@ -35,8 +35,10 @@ pub struct PostMessage<'a> {
     pub meeting: bool,
     /// 系统条：Some 时 kind='system'，content 为含 code 的 JSON（仅服务端生命周期路径）。
     pub system: bool,
-    /// 机器主管任务摘要卡片：true 时 kind='supervisor_card'（仅服务端主管控制面设置）。
+    /// 机器主管任务摘要卡片（旧兼容字段，ADR-003 已弃用）。
     pub supervisor_card: bool,
+    /// 机器主管紧凑权限审批条：true 时 kind='supervisor_approval'。
+    pub supervisor_approval: bool,
     /// 转发保留 Reply Quote：允许 reply_to_id 指向其他会话的消息（仍须存在）。
     /// 普通发送保持同会话校验。
     pub allow_foreign_reply: bool,
@@ -72,6 +74,7 @@ impl<'a> PostMessage<'a> {
             meeting: false,
             system: false,
             supervisor_card: false,
+            supervisor_approval: false,
             allow_foreign_reply: false,
         }
     }
@@ -274,9 +277,10 @@ pub(crate) async fn write_message(
         // 旧客户端 fallback：content 里始终有 '[投票] 问题' 可读文本
         Some(spec) => (format!("[投票] {}", spec.question), "poll"),
         // 聊天记录正文 = 服务端组好的兜底文本；kind 只能由这条路径产生（客户端无字段可伪造）
-        None if msg.record.is_some() => {
-            (normalize_body(msg.content, attachment.as_ref())?.0, "chat_record")
-        }
+        None if msg.record.is_some() => (
+            normalize_body(msg.content, attachment.as_ref())?.0,
+            "chat_record",
+        ),
         // 会议卡片：content 必须是 http(s) URL；不走附件
         None if msg.meeting => {
             let url = msg.content.trim();
@@ -284,10 +288,14 @@ pub(crate) async fn write_message(
                 return Err(PostError::deny("bad_message", "meeting url must be http(s)").into());
             }
             if url.chars().count() > 4000 {
-                return Err(PostError::deny("bad_message", "message too long (max 4000 chars)").into());
+                return Err(
+                    PostError::deny("bad_message", "message too long (max 4000 chars)").into(),
+                );
             }
             if attachment.is_some() {
-                return Err(PostError::deny("bad_request", "meeting cannot carry attachments").into());
+                return Err(
+                    PostError::deny("bad_request", "meeting cannot carry attachments").into(),
+                );
             }
             (url.to_string(), "meeting")
         }
@@ -297,19 +305,43 @@ pub(crate) async fn write_message(
                 return Err(PostError::deny("bad_message", "invalid system payload").into());
             }
             if attachment.is_some() {
-                return Err(PostError::deny("bad_request", "system cannot carry attachments").into());
+                return Err(
+                    PostError::deny("bad_request", "system cannot carry attachments").into(),
+                );
             }
             (c.to_string(), "system")
         }
         None if msg.supervisor_card => {
             let c = msg.content.trim();
             if c.is_empty() || c.chars().count() > 4000 {
-                return Err(PostError::deny("bad_message", "invalid supervisor_card payload").into());
+                return Err(
+                    PostError::deny("bad_message", "invalid supervisor_card payload").into(),
+                );
             }
             if attachment.is_some() {
-                return Err(PostError::deny("bad_request", "supervisor_card cannot carry attachments").into());
+                return Err(PostError::deny(
+                    "bad_request",
+                    "supervisor_card cannot carry attachments",
+                )
+                .into());
             }
             (c.to_string(), "supervisor_card")
+        }
+        None if msg.supervisor_approval => {
+            let c = msg.content.trim();
+            if c.is_empty() || c.chars().count() > 4000 {
+                return Err(
+                    PostError::deny("bad_message", "invalid supervisor_approval payload").into(),
+                );
+            }
+            if attachment.is_some() {
+                return Err(PostError::deny(
+                    "bad_request",
+                    "supervisor_approval cannot carry attachments",
+                )
+                .into());
+            }
+            (c.to_string(), "supervisor_approval")
         }
         None => normalize_body(msg.content, attachment.as_ref())?,
     };
@@ -363,14 +395,9 @@ pub(crate) async fn write_message(
     if let Some(rec) = &msg.record {
         let mut map = std::collections::HashMap::with_capacity(rec.attachments.len());
         for src in &rec.attachments {
-            let new_id = clone_record_attachment(
-                tx,
-                *src,
-                msg.conversation_id,
-                msg.sender_id,
-                message_id,
-            )
-            .await?;
+            let new_id =
+                clone_record_attachment(tx, *src, msg.conversation_id, msg.sender_id, message_id)
+                    .await?;
             map.insert(*src, new_id);
         }
         let mut json = rec.json.clone();

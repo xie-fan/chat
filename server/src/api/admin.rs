@@ -200,7 +200,8 @@ pub(super) async fn admin_disable(
     for host_id in host_ids {
         if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
             let _ = conn.tx.try_send(crate::state::ConnMsg::Shutdown(
-                serde_json::json!({ "type": "force_logout", "reason": "owner_disabled" }).to_string(),
+                serde_json::json!({ "type": "force_logout", "reason": "owner_disabled" })
+                    .to_string(),
             ));
         }
         st.fail_acp_host_rpcs(host_id);
@@ -209,6 +210,7 @@ pub(super) async fn admin_disable(
             .execute(&st.pool)
             .await;
     }
+    crate::supervisor::relay::push_host_grants_sync_for_user(&st, target).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -232,6 +234,7 @@ pub(super) async fn admin_enable(
         return Err(AppError::not_found("user not found"));
     }
     tx.commit().await?;
+    crate::supervisor::relay::push_host_grants_sync_for_user(&st, target).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
