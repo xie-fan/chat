@@ -294,10 +294,24 @@ export default function SubagentDrawer({
     () => (selectedRunId ? s.subagentRuns.find((r) => r.id === selectedRunId) ?? null : null),
     [s.subagentRuns, selectedRunId],
   );
-  const selectedTurns: AcpTurn[] = useMemo(
-    () => (selectedRunId ? s.subagentTurns[selectedRunId] ?? [] : []),
-    [s.subagentTurns, selectedRunId],
-  );
+  const selectedTurns: AcpTurn[] = useMemo(() => {
+    const raw = selectedRunId ? s.subagentTurns[selectedRunId] ?? [] : [];
+    if (!selectedRun || isSubagentActive(selectedRun.status)) return raw;
+    const settledStatus =
+      selectedRun.status === "completed"
+        ? "completed"
+        : selectedRun.status === "cancelled"
+          ? "cancelled"
+          : "failed";
+    return raw.map((t) =>
+      t.status === "streaming" ||
+      t.status === "running" ||
+      t.status === "pending" ||
+      t.status === "in_progress"
+        ? { ...t, status: t.role === "permission" ? "cancelled" : settledStatus }
+        : t,
+    );
+  }, [s.subagentTurns, selectedRunId, selectedRun]);
   const groupedTurns = useMemo(() => groupTurnsForDisplay(selectedTurns), [selectedTurns]);
   const diffItems = useMemo(() => extractDiffItems(selectedRun?.diff), [selectedRun?.diff]);
   const activeCount = useMemo(
@@ -510,7 +524,9 @@ export default function SubagentDrawer({
 
         {remoteOffline && (
           <div className="sup-offline-banner" role="status">
-            宿主机当前离线，仅展示消息内缓存的精简摘要；连线后可按需拉取完整实时输出。
+            {topTab === "subagents" && selectedRunId && selectedTurns.length > 0
+              ? "宿主机当前离线，以下为离线前已加载的缓存记录；连线后可刷新最新状态。"
+              : "宿主机当前离线，仅展示消息内缓存的精简摘要；连线后可按需拉取完整实时输出。"}
           </div>
         )}
 

@@ -2221,6 +2221,28 @@ impl SupervisorEngine {
             } else {
                 "completed"
             };
+            // 若子代理在取消或异常退出前未发出 prompt_done/error，强制收口所有残留活跃轮次。
+            let settled = reducer.finish(status, final_error.clone());
+            if !settled.upserted_turns.is_empty() {
+                let mut settled_remote = Vec::new();
+                for turn in settled.upserted_turns {
+                    let _ = eng.store.upsert_subagent_turn(&turn);
+                    eng.emit_local(json!({
+                        "type": "subagent_turn",
+                        "run_id": run_id,
+                        "turn": turn,
+                    }));
+                    if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
+                        settled_remote.push(json!({ "kind": "turn", "turn": turn }));
+                    }
+                }
+                if !settled_remote.is_empty() {
+                    remote_seq += 1;
+                    if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
+                        f(run_id.clone(), remote_seq, json!({ "batch": settled_remote }));
+                    }
+                }
+            }
             let summary = if !last_text.trim().is_empty() {
                 Some(last_text.trim().chars().take(600).collect())
             } else {

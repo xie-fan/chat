@@ -892,6 +892,21 @@ impl HostStore {
             }
             run.updated_at = now.to_string();
             self.upsert_subagent_run(&run)?;
+            // 同步收口该 run 下残留的未终态子轮次，避免 UI 在已失败任务中继续显示转圈与打字光标。
+            for mut turn in self.list_subagent_turns(&run.id, None, usize::MAX)? {
+                if matches!(
+                    turn.status.as_str(),
+                    "streaming" | "running" | "pending" | "in_progress"
+                ) {
+                    turn.status = if turn.role == "permission" {
+                        "cancelled".into()
+                    } else {
+                        "failed".into()
+                    };
+                    turn.updated_at = now.to_string();
+                    self.upsert_subagent_turn(&turn)?;
+                }
+            }
             sub_count += 1;
         }
         let mut brain_count = 0usize;
@@ -1522,12 +1537,39 @@ mod tests {
             1
         );
 
+        store
+            .upsert_subagent_turn(&SubagentTurn {
+                id: "t-stream".into(),
+                session_id: "r0".into(),
+                seq: 1,
+                role: "agent_text".into(),
+                status: "streaming".into(),
+                payload: json!({"text": "partial"}),
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_subagent_turn(&SubagentTurn {
+                id: "t-perm".into(),
+                session_id: "r0".into(),
+                seq: 2,
+                role: "permission".into(),
+                status: "pending".into(),
+                payload: json!({}),
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+            })
+            .unwrap();
         let (sub_rec, brain_rec) = store.recover_stale_runs("2026-12-05T11:00:00Z").unwrap();
         assert_eq!(sub_rec, 1);
         assert_eq!(brain_rec, 0);
         let r0 = store.get_subagent_run("r0").unwrap().unwrap();
         assert_eq!(r0.status, "failed");
         assert!(r0.finished_at.is_some());
+        let r0_turns = store.list_subagent_turns("r0", None, 10).unwrap();
+        assert_eq!(r0_turns[0].status, "failed");
+        assert_eq!(r0_turns[1].status, "cancelled");
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

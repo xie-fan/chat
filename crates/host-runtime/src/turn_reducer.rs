@@ -93,25 +93,29 @@ impl TurnReducer {
             "text_delta" | "text" | "agent_text" => {
                 let key = stream_key("agent_text", event);
                 if let Some((text, authoritative)) = stream_text(event) {
-                    out.upserted_turns.push(self.upsert_stream(
-                        key,
+                    let current = self.upsert_stream(
+                        key.clone(),
                         "agent_text",
                         text,
                         authoritative,
                         event,
-                    ));
+                    );
+                    out.upserted_turns.push(current);
+                    self.settle_other_streams(&mut out, Some(&key));
                 }
             }
             "thinking_delta" | "thought_delta" | "thinking" | "thought" => {
                 let key = stream_key("agent_thought", event);
                 if let Some((text, authoritative)) = stream_text(event) {
-                    out.upserted_turns.push(self.upsert_stream(
-                        key,
+                    let current = self.upsert_stream(
+                        key.clone(),
                         "agent_thought",
                         text,
                         authoritative,
                         event,
-                    ));
+                    );
+                    out.upserted_turns.push(current);
+                    self.settle_other_streams(&mut out, Some(&key));
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -133,6 +137,9 @@ impl TurnReducer {
                         });
                 let turn = self.upsert_value(key, "tool_call", status, event.clone(), Some(id));
                 out.upserted_turns.push(turn);
+                if kind == "tool_call" {
+                    self.settle_other_streams(&mut out, None);
+                }
             }
             "plan" => {
                 let key = format!(
@@ -233,6 +240,23 @@ impl TurnReducer {
 
     pub fn active_turns(&self) -> Vec<SubagentTurn> {
         self.turns.values().cloned().collect()
+    }
+
+    /// 切换到新一段文本/思考或发起工具调用时，将此前仍处于 `streaming` 的文本/思考轮次收口为 `completed`。
+    fn settle_other_streams(&mut self, out: &mut ReducedDelta, keep_key: Option<&str>) {
+        let ts = now();
+        for (k, turn) in self.turns.iter_mut() {
+            if keep_key.is_some_and(|keep| keep == k.as_str()) {
+                continue;
+            }
+            if matches!(turn.role.as_str(), "agent_text" | "agent_thought")
+                && turn.status == "streaming"
+            {
+                turn.status = "completed".into();
+                turn.updated_at = ts.clone();
+                out.upserted_turns.push(turn.clone());
+            }
+        }
     }
 
     fn settle(&mut self, out: &mut ReducedDelta, status: &str, error: Option<String>) {
@@ -413,5 +437,30 @@ mod tests {
         let rotated = r.apply(&json!({"kind":"text_delta","turn_key":"2","delta":"next"}));
         assert_eq!(rotated.upserted_turns[0].payload["text"], "next");
         assert_ne!(replaced.upserted_turns[0].id, rotated.upserted_turns[0].id);
+        assert!(
+            rotated
+                .upserted_turns
+                .iter()
+                .any(|t| t.id == replaced.upserted_turns[0].id && t.status == "completed"),
+            "previous streaming turn should settle on key rotation"
+        );
+    }
+
+    #[test]
+    fn switching_to_tool_or_thought_settles_previous_streaming_turn() {
+        let mut r = TurnReducer::new("s", "r");
+        let t1 = r.apply(&json!({"kind":"text_delta","turn_key":"k1","delta":"hello"}));
+        assert_eq!(t1.upserted_turns[0].status, "streaming");
+        let th = r.apply(&json!({"kind":"thought_delta","turn_key":"th1","delta":"hmm"}));
+        assert_eq!(th.upserted_turns[0].status, "streaming");
+        assert!(th
+            .upserted_turns
+            .iter()
+            .any(|t| t.id == t1.upserted_turns[0].id && t.status == "completed"));
+        let tc = r.apply(&json!({"kind":"tool_call","tool_call_id":"tc1","title":"read"}));
+        assert!(tc
+            .upserted_turns
+            .iter()
+            .any(|t| t.id == th.upserted_turns[0].id && t.status == "completed"));
     }
 }
