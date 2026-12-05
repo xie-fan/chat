@@ -1,6 +1,7 @@
 use super::adapters;
 use super::command;
 use super::dirs::expand_tilde;
+use super::job_object::{PidRegistry, ProcessJobGuard};
 use super::permission::{self, PermissionCache};
 use super::pi_rpc_client;
 use super::stream_buf::StreamCoalescer;
@@ -10,12 +11,64 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
+
+struct ProcessTracker {
+    job: Option<Arc<ProcessJobGuard>>,
+    pids: Option<Arc<Mutex<PidRegistry>>>,
+}
+
+static PROCESS_TRACKER: OnceLock<Mutex<ProcessTracker>> = OnceLock::new();
+
+fn tracker() -> &'static Mutex<ProcessTracker> {
+    PROCESS_TRACKER.get_or_init(|| {
+        Mutex::new(ProcessTracker {
+            job: ProcessJobGuard::new().ok().map(Arc::new),
+            pids: None,
+        })
+    })
+}
+
+/// 由 `HostRuntime` 在启动时注入统一的 Windows Job Object 与 `PidRegistry`。
+pub fn install_process_tracker(
+    job: Arc<ProcessJobGuard>,
+    pids: Arc<Mutex<PidRegistry>>,
+) {
+    if let Ok(mut g) = tracker().lock() {
+        g.job = Some(job);
+        g.pids = Some(pids);
+    }
+}
+
+pub fn track_child_pid(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    if let Ok(g) = tracker().lock() {
+        if let Some(ref job) = g.job {
+            let _ = job.assign_pid(pid);
+        }
+        if let Some(ref reg) = g.pids {
+            if let Ok(mut r) = reg.lock() {
+                let _ = r.register(pid);
+            }
+        }
+    }
+}
+
+pub fn untrack_child_pid(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    if let Ok(g) = tracker().lock() {
+        if let Some(ref reg) = g.pids {
+            if let Ok(mut r) = reg.lock() {
+                let _ = r.unregister(pid);
+            }
+        }
+    }
+}
 
 pub type PendingPerms = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
 
@@ -64,6 +117,8 @@ pub struct PromptStartMsg {
     pub attachments: Vec<AttachmentPayload>,
     #[serde(default)]
     pub supervisor_mode: bool,
+    #[serde(default)]
+    pub isolate_default_customizations: bool,
     #[serde(default)]
     pub wakeup_id: Option<String>,
     #[serde(default)]
@@ -118,6 +173,11 @@ struct Driver<W> {
     terminals: HashMap<String, ManagedTerminal>,
     supervisor_mode: bool,
     allowed_mcp_prefix: String,
+    allowed_global_mcp_prefixes: Vec<String>,
+    max_blocked_tool_calls: u32,
+    consecutive_blocked: u32,
+    blocked_tools: Vec<String>,
+    turn_text: String,
     policy_violation: Option<String>,
 }
 
@@ -139,13 +199,37 @@ pub async fn run_prompt_task(
     if msg.use_worktree && !msg.supervisor_mode {
         if let (Some(task_id), Some(repo_cwd)) = (msg.task_id.as_deref(), Some(dir.as_path())) {
             match super::worktree::ensure_worktree(repo_cwd, task_id, msg.base_branch.as_deref()) {
-                Ok(info) => { dir = info.path; msg.cwd = dir.to_string_lossy().into_owned(); }
-                Err(error) => { emit_done(&sink, &msg, None, &dir, Some(error), json!([]), turn_started).await; return; }
+                Ok(info) => {
+                    dir = info.path;
+                    msg.cwd = dir.to_string_lossy().into_owned();
+                }
+                Err(error) => {
+                    emit_done(
+                        &sink,
+                        &msg,
+                        None,
+                        &dir,
+                        Some(error),
+                        json!([]),
+                        turn_started,
+                    )
+                    .await;
+                    return;
+                }
             }
         }
     }
     if !dir.is_dir() {
-        emit_done(&sink, &msg, None, &dir, Some(format!("工作目录不存在：{}", dir.display())), json!([]), turn_started).await;
+        emit_done(
+            &sink,
+            &msg,
+            None,
+            &dir,
+            Some(format!("工作目录不存在：{}", dir.display())),
+            json!([]),
+            turn_started,
+        )
+        .await;
         return;
     }
 
@@ -158,22 +242,51 @@ pub async fn run_prompt_task(
     };
 
     let is_pi = pi_rpc_client::is_pi_rpc_invocation(&msg.agent.preset, &prog, &args);
-    let (launch_args, gate_token) = if is_pi {
+    let (mut launch_args, gate_token) = if is_pi {
         match pi_rpc_client::prepare_launch_args(&args, &msg, &super::host_data_dir()) {
             Ok(x) => x,
             Err(err_msg) => {
-                emit_done(&sink, &msg, None, &dir, Some(err_msg), json!([]), turn_started).await;
+                emit_done(
+                    &sink,
+                    &msg,
+                    None,
+                    &dir,
+                    Some(err_msg),
+                    json!([]),
+                    turn_started,
+                )
+                .await;
                 return;
             }
         }
     } else {
-        (args, None)
+        (args.clone(), None)
     };
 
+    if msg.supervisor_mode
+        && msg.isolate_default_customizations
+        && (msg.agent.preset.eq_ignore_ascii_case("antigravity")
+            || (prog.eq_ignore_ascii_case("agy")
+                && args.iter().any(|arg| arg.eq_ignore_ascii_case("acp"))))
+        && !launch_args
+            .iter()
+            .any(|arg| arg == "--include-default-customizations=false")
+    {
+        launch_args.push("--include-default-customizations=false".to_string());
+    }
     let mut cmd = match prepare_agent_command(&msg, &prog, &launch_args, &sink, &cancel).await {
         Ok(c) => c,
         Err(err_msg) => {
-            emit_done(&sink, &msg, None, &dir, Some(err_msg), json!([]), turn_started).await;
+            emit_done(
+                &sink,
+                &msg,
+                None,
+                &dir,
+                Some(err_msg),
+                json!([]),
+                turn_started,
+            )
+            .await;
             return;
         }
     };
@@ -193,7 +306,15 @@ pub async fn run_prompt_task(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            emit_done(&sink, &msg, None, &dir, Some(format!("启动 Agent 进程失败：{e}")), json!([]), turn_started)
+            emit_done(
+                &sink,
+                &msg,
+                None,
+                &dir,
+                Some(format!("启动 Agent 进程失败：{e}")),
+                json!([]),
+                turn_started,
+            )
             .await;
             return;
         }
@@ -222,6 +343,7 @@ pub async fn run_prompt_task(
     }
 
     let child_pid = child.id();
+    track_child_pid(child_pid);
     let upload_dir = session_upload_dir(&msg);
     let res = {
         let drive_fut = async {
@@ -282,6 +404,7 @@ pub async fn run_prompt_task(
             command::kill_pid_tree(pid).await;
         }
     }
+    untrack_child_pid(child_pid);
     if let Some(udir) = upload_dir {
         let _ = std::fs::remove_dir_all(udir);
     }
@@ -298,7 +421,16 @@ pub async fn run_prompt_task(
                     }))
                     .await;
             }
-            emit_done(&sink, &msg, acp_key.as_deref(), &dir, None, diffs, turn_started).await;
+            emit_done(
+                &sink,
+                &msg,
+                acp_key.as_deref(),
+                &dir,
+                None,
+                diffs,
+                turn_started,
+            )
+            .await;
         }
         Err(e) => {
             let extra = stderr_tail.lock().unwrap().trim().to_string();
@@ -307,7 +439,16 @@ pub async fn run_prompt_task(
             } else {
                 format!("{e} ({})", extra.chars().take(240).collect::<String>())
             };
-            emit_done(&sink, &msg, None, &dir, Some(err_msg), json!([]), turn_started).await;
+            emit_done(
+                &sink,
+                &msg,
+                None,
+                &dir,
+                Some(err_msg),
+                json!([]),
+                turn_started,
+            )
+            .await;
         }
     }
 }
@@ -365,7 +506,13 @@ pub(super) async fn ask_user_permission_via_sink(
     }
 }
 
-async fn emit_install_plan(sink: &mpsc::Sender<Value>, session_id: &str, run_key: &str, label: &str, state: &str) {
+async fn emit_install_plan(
+    sink: &mpsc::Sender<Value>,
+    session_id: &str,
+    run_key: &str,
+    label: &str,
+    state: &str,
+) {
     let _ = sink
         .send(json!({
             "type": "session_update",
@@ -415,9 +562,10 @@ pub(super) async fn emit_agent_models(
 
 pub fn extract_acp_model_catalog(session_res: &Value) -> ProbedModels {
     if let Some(arr) = session_res["configOptions"].as_array() {
-        if let Some(opt) = arr.iter().find(|o| {
-            o["category"].as_str() == Some("model") || o["id"].as_str() == Some("model")
-        }) {
+        if let Some(opt) = arr
+            .iter()
+            .find(|o| o["category"].as_str() == Some("model") || o["id"].as_str() == Some("model"))
+        {
             let mut options = collect_config_option_values(&opt["options"]);
             let cur = opt["currentValue"]
                 .as_str()
@@ -590,6 +738,8 @@ pub async fn probe_models(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 Agent 探测进程失败：{e}"))?;
+    let probe_pid = child.id();
+    track_child_pid(probe_pid);
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
 
@@ -603,6 +753,7 @@ pub async fn probe_models(
     .await;
 
     command::kill_child_tree(&mut child).await;
+    untrack_child_pid(probe_pid);
     match res {
         Ok(inner) => inner,
         Err(_) => Err("探测 Agent 模型列表超时".into()),
@@ -665,6 +816,11 @@ where
         terminals: HashMap::new(),
         supervisor_mode: false,
         allowed_mcp_prefix: "chat-supervisor".to_string(),
+        allowed_global_mcp_prefixes: Vec::new(),
+        max_blocked_tool_calls: 5,
+        consecutive_blocked: 0,
+        blocked_tools: Vec::new(),
+        turn_text: String::new(),
         policy_violation: None,
     };
 
@@ -680,7 +836,10 @@ where
             }),
         )
         .await?;
-    let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);
+    let caps = init
+        .get("agentCapabilities")
+        .cloned()
+        .unwrap_or(Value::Null);
     let new_res = drv
         .call("session/new", json!({ "cwd": dir, "mcpServers": [] }))
         .await?;
@@ -723,7 +882,8 @@ async fn prepare_agent_command(
     let pathext = command::default_pathext_env();
     let data_dir = super::host_data_dir();
 
-    if let Some(bin_path) = adapters::resolve_agent_program_in(&data_dir, prog, &path_env, &pathext) {
+    if let Some(bin_path) = adapters::resolve_agent_program_in(&data_dir, prog, &path_env, &pathext)
+    {
         return Ok(command::prepare_resolved(&bin_path, args, &path_env));
     }
 
@@ -736,7 +896,10 @@ async fn prepare_agent_command(
         sink,
         &msg.session_id,
         &install_key,
-        &format!("未检测到本地 {}，正在通过 npm 自动安装 {}…", spec.bin, spec.package),
+        &format!(
+            "未检测到本地 {}，正在通过 npm 自动安装 {}…",
+            spec.bin, spec.package
+        ),
         "active",
     )
     .await;
@@ -812,9 +975,24 @@ async fn emit_done(
         .await;
 }
 
-fn handover_facts(dir: &Path, session_key: Option<&str>, msg: &PromptStartMsg, started: Instant) -> Value {
-    let branch = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "branch", "--show-current"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    let commit = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+fn handover_facts(
+    dir: &Path,
+    session_key: Option<&str>,
+    msg: &PromptStartMsg,
+    started: Instant,
+) -> Value {
+    let branch = std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "branch", "--show-current"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let commit = std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
     json!({"branch":branch,"commit":commit,"changed_files":[],"diffstat":[],"commands":[],"duration_ms":started.elapsed().as_millis() as u64,"resume_state":if session_key.is_some(){"resumed"}else{"new"},"worktree_path":dir,"worktree_branch":if msg.use_worktree {branch.clone()} else {String::new()}})
 }
 
@@ -880,7 +1058,15 @@ where
         cancel,
         terminals: HashMap::new(),
         supervisor_mode: msg.supervisor_mode,
-        allowed_mcp_prefix: msg.allowed_mcp_prefix.clone().unwrap_or_else(|| "chat-supervisor".into()),
+        allowed_mcp_prefix: msg
+            .allowed_mcp_prefix
+            .clone()
+            .unwrap_or_else(|| "chat-supervisor".into()),
+        allowed_global_mcp_prefixes: Vec::new(),
+        max_blocked_tool_calls: 5,
+        consecutive_blocked: 0,
+        blocked_tools: Vec::new(),
+        turn_text: String::new(),
         policy_violation: None,
     };
 
@@ -898,7 +1084,10 @@ where
         .await?;
     drv.log_rpc("out", "initialize", "ACP v1 handshake").await;
 
-    let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);
+    let caps = init
+        .get("agentCapabilities")
+        .cloned()
+        .unwrap_or(Value::Null);
     let image_ok = caps
         .pointer("/promptCapabilities/image")
         .and_then(Value::as_bool)
@@ -906,36 +1095,42 @@ where
 
     let mut resumed: Option<(String, Value)> = None;
 
-    if !msg.supervisor_mode { if let Some(prev) = msg.acp_session_key.as_deref().filter(|s| !s.is_empty()) {
-        let resume_params = json!({ "sessionId": prev, "cwd": dir, "mcpServers": msg.mcp_servers.clone() });
-        if caps
-            .pointer("/sessionCapabilities/resume")
-            .is_some_and(|v| !v.is_null() && *v != json!(false))
-        {
-            if let Ok(r) = drv.call("session/resume", resume_params.clone()).await {
-                let sid = r["sessionId"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| prev.to_string());
-                resumed = Some((sid, r));
-            }
-        } else if caps.get("loadSession").and_then(Value::as_bool) == Some(true) {
-            if let Ok(r) = drv.call("session/load", resume_params).await {
-                let sid = r["sessionId"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| prev.to_string());
-                resumed = Some((sid, r));
+    if !msg.supervisor_mode {
+        if let Some(prev) = msg.acp_session_key.as_deref().filter(|s| !s.is_empty()) {
+            let resume_params =
+                json!({ "sessionId": prev, "cwd": dir, "mcpServers": msg.mcp_servers.clone() });
+            if caps
+                .pointer("/sessionCapabilities/resume")
+                .is_some_and(|v| !v.is_null() && *v != json!(false))
+            {
+                if let Ok(r) = drv.call("session/resume", resume_params.clone()).await {
+                    let sid = r["sessionId"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| prev.to_string());
+                    resumed = Some((sid, r));
+                }
+            } else if caps.get("loadSession").and_then(Value::as_bool) == Some(true) {
+                if let Ok(r) = drv.call("session/load", resume_params).await {
+                    let sid = r["sessionId"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| prev.to_string());
+                    resumed = Some((sid, r));
+                }
             }
         }
-    } }
+    }
 
     let was_resumed = resumed.is_some();
     let (resolved_sid, session_res) = if let Some(pair) = resumed {
         pair
     } else {
         let new_res = drv
-            .call("session/new", json!({ "cwd": dir, "mcpServers": msg.mcp_servers.clone() }))
+            .call(
+                "session/new",
+                json!({ "cwd": dir, "mcpServers": msg.mcp_servers.clone() }),
+            )
             .await?;
         drv.log_rpc("out", "session/new", &format!("cwd: {}", dir.display()))
             .await;
@@ -954,7 +1149,9 @@ where
     };
 
     let _ = drv.sink.send(json!({"type":"session_update","session_id":msg.session_id,"kind":"session_ready","acp_session_key":resolved_sid,"resume_state":if was_resumed{"resumed"}else{"new"}})).await;
-    if msg.supervisor_mode { apply_supervisor_mode(&mut drv, &resolved_sid, &session_res).await; }
+    if msg.supervisor_mode {
+        apply_supervisor_mode(&mut drv, &resolved_sid, &session_res).await;
+    }
 
     let catalog = extract_acp_model_catalog(&session_res);
     emit_agent_models(
@@ -965,7 +1162,7 @@ where
     )
     .await;
 
-    apply_acp_session_preferences(
+    let _applied_thinking = apply_acp_session_preferences(
         &mut drv,
         &resolved_sid,
         &session_res,
@@ -977,7 +1174,12 @@ where
     let blocks = build_prompt_blocks(msg, dir, image_ok);
     drv.suppress_chunks = false;
     drv.emit_activity("connecting", "等待 Agent 响应…").await;
-    drv.log_rpc("out", "session/prompt", &format!("blocks: {}", blocks.len())).await;
+    drv.log_rpc(
+        "out",
+        "session/prompt",
+        &format!("blocks: {}", blocks.len()),
+    )
+    .await;
     let prompt_req_id = drv
         .send_req(
             "session/prompt",
@@ -1069,7 +1271,7 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
     session_res: &Value,
     raw_model: &str,
     raw_thinking: &str,
-) {
+) -> Option<String> {
     let mut config_opts = session_res.get("configOptions").cloned();
     let want_model = raw_model.trim();
 
@@ -1167,56 +1369,82 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
         }
     }
 
+    let mut applied_thinking: Option<String> = None;
     let effort_candidates = acp_thinking_candidates(raw_thinking);
-    if !effort_candidates.is_empty() {
-        let effort_cfg = config_opts
-            .as_ref()
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter().find(|o| {
-                    o["category"].as_str() == Some("thought_level")
-                        || matches!(
-                            o["id"].as_str(),
-                            Some("reasoning_effort" | "thinking_level")
-                        )
-                })
-            });
-
-        if let Some(opt) = effort_cfg {
-            let cfg_id = opt["id"].as_str().unwrap_or("reasoning_effort").to_string();
-            let cur_val = opt["currentValue"].as_str().map(str::to_string);
+    let effort_cfg = config_opts
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|o| {
+                o["category"].as_str() == Some("thought_level")
+                    || matches!(
+                        o["id"].as_str(),
+                        Some("reasoning_effort" | "thinking_level" | "thought_level")
+                    )
+            })
+        });
+    if let Some(opt) = effort_cfg {
+        let cfg_id = opt["id"].as_str().unwrap_or("reasoning_effort").to_string();
+        let cur_val = opt["currentValue"].as_str().map(str::to_string);
+        applied_thinking = cur_val.clone();
+        if !effort_candidates.is_empty() {
             let avail = collect_config_option_values(&opt["options"]);
-            let chosen = effort_candidates.iter().find_map(|cand| {
-                avail
-                    .iter()
-                    .find(|v| v.eq_ignore_ascii_case(cand))
-                    .cloned()
-            });
+            let chosen = effort_candidates
+                .iter()
+                .find_map(|cand| avail.iter().find(|v| v.eq_ignore_ascii_case(cand)).cloned());
             if let Some(target_level) = chosen {
-                if cur_val.as_deref() != Some(target_level.as_str()) {
-                    if drv
-                        .call(
-                            "session/set_config_option",
-                            json!({
-                                "sessionId": session_id,
-                                "configId": cfg_id,
-                                "value": target_level,
-                            }),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        drv.log_rpc(
-                            "out",
-                            "session/set_config_option",
-                            &format!("{cfg_id}={target_level}"),
-                        )
-                        .await;
-                    }
+                if cur_val.as_deref() == Some(target_level.as_str()) {
+                    applied_thinking = Some(target_level);
+                } else if let Ok(resp) = drv
+                    .call(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": cfg_id,
+                            "value": target_level,
+                        }),
+                    )
+                    .await
+                {
+                    let confirmed = resp
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find(|o| o["id"].as_str() == Some(cfg_id.as_str()))
+                        })
+                        .and_then(|o| o["currentValue"].as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| target_level.clone());
+                    applied_thinking = Some(confirmed);
+                    drv.log_rpc(
+                        "out",
+                        "session/set_config_option",
+                        &format!("{cfg_id}={target_level}"),
+                    )
+                    .await;
                 }
             }
         }
     }
+    let req_trim = raw_thinking.trim();
+    if !req_trim.is_empty() || applied_thinking.is_some() {
+        let actual = applied_thinking.clone().unwrap_or_default();
+        let downgraded = !req_trim.is_empty()
+            && !actual.is_empty()
+            && !req_trim.eq_ignore_ascii_case(&actual);
+        let _ = drv
+            .sink
+            .send(json!({
+                "type": "session_update",
+                "session_id": drv.session_id,
+                "kind": "thinking_applied",
+                "requested": req_trim,
+                "actual": actual,
+                "downgraded": downgraded,
+            }))
+            .await;
+    }
+    applied_thinking
 }
 
 fn match_option_pair(pairs: &[(String, String)], want: &str) -> Option<String> {
@@ -1246,20 +1474,29 @@ fn match_legacy_acp_model(models: &[(String, String)], want: &str) -> Option<Str
         .map(|(id, _)| id.clone())
 }
 
-fn acp_thinking_candidates(raw: &str) -> &'static [&'static str] {
-    match raw.trim().to_ascii_lowercase().as_str() {
+pub fn acp_thinking_candidates(raw: &str) -> Vec<String> {
+    let key = raw.trim().to_ascii_lowercase();
+    let values: &[&str] = match key.as_str() {
         "关" | "off" | "none" => &["none", "off", "minimal", "low"],
         "低" | "low" => &["low", "minimal", "medium"],
         "中" | "medium" => &["medium", "high", "low"],
-        "高" | "high" => &["high", "xhigh", "max", "ultra", "medium"],
+        "高" | "high" => &["high", "medium", "xhigh"],
+        "xhigh" => &["xhigh", "high", "max", "ultra"],
+        "max" => &["max", "ultra", "xhigh", "high"],
+        "ultra" => &["ultra", "max", "xhigh", "high"],
+        _ if !raw.trim().is_empty() => return vec![raw.trim().to_string()],
         _ => &[],
-    }
+    };
+    values.iter().map(|value| (*value).to_string()).collect()
 }
-
 pub(super) fn session_upload_dir(msg: &PromptStartMsg) -> Option<PathBuf> {
     let session_id = Uuid::parse_str(msg.session_id.trim()).ok()?;
     let directory_id = msg.run_id.unwrap_or(session_id);
-    Some(super::host_data_dir().join("uploads").join(directory_id.to_string()))
+    Some(
+        super::host_data_dir()
+            .join("uploads")
+            .join(directory_id.to_string()),
+    )
 }
 
 pub(super) fn restrict_dir_owner(path: &Path) {
@@ -1504,12 +1741,19 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                         res?;
                         return Ok(false);
                     }
+                    if let Some(reason) = self.policy_violation.clone() {
+                        return Err(format!("policy_violation: {reason}"));
+                    }
                 }
             }
         }
     }
 
-    async fn take_msg(&mut self, id: u64, msg: Value) -> Result<Option<Result<Value, String>>, String> {
+    async fn take_msg(
+        &mut self,
+        id: u64,
+        msg: Value,
+    ) -> Result<Option<Result<Value, String>>, String> {
         if msg.get("id").and_then(Value::as_u64) == Some(id)
             && (msg.get("result").is_some() || msg.get("error").is_some())
         {
@@ -1543,6 +1787,7 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                         return;
                     }
                     let msg_id = upd["messageId"].as_str();
+                    self.turn_text.push_str(t);
                     self.emit_activity("responding", "正在生成回复…").await;
                     self.stream
                         .push_text(t, msg_id, None, &self.sink, &self.session_id)
@@ -1572,11 +1817,17 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
 
                 if is_create || !self.tool_starts.contains_key(&tool_call_id) {
-                    self.stream.finish_active(&self.sink, &self.session_id).await;
+                    self.stream
+                        .finish_active(&self.sink, &self.session_id)
+                        .await;
                 }
 
-                let raw_status = upd["status"].as_str().map(str::trim).filter(|s| !s.is_empty());
-                let effective_status = raw_status.or(if is_create { Some("pending") } else { None });
+                let raw_status = upd["status"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let effective_status =
+                    raw_status.or(if is_create { Some("pending") } else { None });
                 if matches!(effective_status, Some("pending" | "in_progress")) {
                     self.tool_starts
                         .entry(tool_call_id.clone())
@@ -1591,17 +1842,27 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                     None
                 };
 
-                let title = upd["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
-                let name = upd["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let title = upd["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = upd["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if let Some(label) = title.or(name) {
                     if !is_terminal {
-                        self.tool_titles.insert(tool_call_id.clone(), label.to_string());
+                        self.tool_titles
+                            .insert(tool_call_id.clone(), label.to_string());
                     }
                 }
                 if is_terminal {
                     self.tool_titles.remove(&tool_call_id);
                 }
-                let tool_kind = upd["kind"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let tool_kind = upd["kind"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let input = extract_acp_raw_input(&upd["rawInput"]);
                 let locations = extract_acp_locations(&upd["locations"]);
 
@@ -1622,8 +1883,10 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                                 }
                             }
                             Some("diff") => {
-                                if let Some(path) =
-                                    item["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                                if let Some(path) = item["path"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                 {
                                     diffs.push(json!({
                                         "path": path,
@@ -1633,8 +1896,10 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                                 }
                             }
                             Some("terminal") => {
-                                if let Some(tid) =
-                                    item["terminalId"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                                if let Some(tid) = item["terminalId"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                 {
                                     self.tool_terminals
                                         .lock()
@@ -1717,7 +1982,9 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 }
             }
             Some("plan") => {
-                self.stream.finish_active(&self.sink, &self.session_id).await;
+                self.stream
+                    .finish_active(&self.sink, &self.session_id)
+                    .await;
                 let steps: Vec<Value> = upd["entries"]
                     .as_array()
                     .map(|arr| {
@@ -1788,16 +2055,28 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let resp_opt = match method {
             "session/request_permission" => Some(self.handle_permission_req(id, params).await?),
             "fs/read_text_file" if self.supervisor_mode => {
-                self.policy_violation = Some("supervisor cannot call fs/read_text_file".into());
-                Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: fs disabled in supervisor mode" } }))
+                let reason = "主管模式禁止调用 fs/read_text_file".to_string();
+                self.policy_violation = Some(reason.clone());
+                let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
+                Some(
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: fs disabled in supervisor mode" } }),
+                )
             }
             "fs/write_text_file" if self.supervisor_mode => {
-                self.policy_violation = Some("supervisor cannot call fs/write_text_file".into());
-                Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: fs disabled in supervisor mode" } }))
+                let reason = "主管模式禁止调用 fs/write_text_file".to_string();
+                self.policy_violation = Some(reason.clone());
+                let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
+                Some(
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: fs disabled in supervisor mode" } }),
+                )
             }
             "terminal/create" if self.supervisor_mode => {
-                self.policy_violation = Some("supervisor cannot call terminal/create".into());
-                Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: terminal disabled in supervisor mode" } }))
+                let reason = "主管模式禁止调用 terminal/create".to_string();
+                self.policy_violation = Some(reason.clone());
+                let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
+                Some(
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: terminal disabled in supervisor mode" } }),
+                )
             }
             "fs/read_text_file" => Some(self.handle_fs_read(id, params).await?),
             "fs/write_text_file" => Some(self.handle_fs_write(id, params).await?),
@@ -1836,13 +2115,65 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let options = params.get("options").cloned().unwrap_or(Value::Null);
         if self.supervisor_mode {
             let tool_name = tool["name"].as_str().unwrap_or(title);
-            if is_allowed_supervisor_mcp_tool(tool_name, &self.allowed_mcp_prefix) {
+            let allowed = is_allowed_supervisor_mcp_tool(tool_name, &self.allowed_mcp_prefix)
+                || self.allowed_global_mcp_prefixes.iter().any(|p| {
+                    let trimmed = p.trim();
+                    !trimmed.is_empty() && is_allowed_supervisor_mcp_tool(tool_name, trimmed)
+                });
+            if allowed {
+                self.consecutive_blocked = 0;
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
-            let reason = format!("supervisor mode blocked tool permission: {kind} ({tool_name})");
-            self.policy_violation = Some(reason.clone());
-            let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
+            // 原生文件/终端工具在主管模式下直接硬拒绝并终止本轮。
+            let is_mcp_like = tool_name.starts_with("mcp_")
+                || tool_name.starts_with("mcp__")
+                || tool_name.contains(':');
+            let is_native_fs_or_term = !is_mcp_like
+                && matches!(
+                    kind,
+                    "read" | "edit" | "write" | "delete" | "execute" | "shell" | "terminal"
+                );
+            if is_native_fs_or_term {
+                let reason = format!("主管模式禁止原生文件/终端操作：{kind} ({tool_name})");
+                self.policy_violation = Some(reason.clone());
+                let _ = self.sink.send(json!({
+                    "type": "session_update",
+                    "session_id": self.session_id,
+                    "kind": "policy_violation",
+                    "policy_violation": true,
+                    "error": reason,
+                })).await;
+                let opt = permission::pick_option_id(&options, "reject_once");
+                return Ok(permission_result(id, opt.as_deref()));
+            }
+            // 未授权三方 MCP（如继承的 magpie-memory）：返回 reject_once + 可见步骤提示，让模型继续本轮；
+            // 仅连续被拦截达到 max_blocked_tool_calls（默认 5）时才中止本轮。
+            self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
+            self.blocked_tools.push(tool_name.to_string());
+            let limit = self.max_blocked_tool_calls.max(1);
+            let _ = self.sink.send(json!({
+                "type": "session_update",
+                "session_id": self.session_id,
+                "kind": "tool_blocked",
+                "tool_name": tool_name,
+                "count": self.consecutive_blocked,
+                "max": limit,
+            })).await;
+            if self.consecutive_blocked >= limit {
+                let reason = format!(
+                    "连续 {} 次调用未授权工具被拦截（最近：{}），已中止本轮",
+                    self.consecutive_blocked, tool_name
+                );
+                self.policy_violation = Some(reason.clone());
+                let _ = self.sink.send(json!({
+                    "type": "session_update",
+                    "session_id": self.session_id,
+                    "kind": "policy_violation",
+                    "policy_violation": true,
+                    "error": reason,
+                })).await;
+            }
             let opt = permission::pick_option_id(&options, "reject_once");
             return Ok(permission_result(id, opt.as_deref()));
         }
@@ -1859,10 +2190,17 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let key = permission::cache_key(&self.session_id, &self.cwd, kind, &cmd_str);
 
         if paths_in_scope {
-            if permission::can_cache_command(&cmd_str) && self.perm_cache.lock().unwrap().get(&key).is_some() { let cached = self.perm_cache.lock().unwrap().get(&key).unwrap();
+            if permission::can_cache_command(&cmd_str)
+                && self.perm_cache.lock().unwrap().get(&key).is_some()
+            {
+                let cached = self.perm_cache.lock().unwrap().get(&key).unwrap();
                 let opt = permission::pick_option_id(
                     &options,
-                    if cached { "allow_always" } else { "reject_always" },
+                    if cached {
+                        "allow_always"
+                    } else {
+                        "reject_always"
+                    },
                 );
                 return Ok(permission_result(id, opt.as_deref()));
             }
@@ -1897,7 +2235,9 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         reason: &str,
     ) -> Result<String, String> {
         if self.policy != "allow_all" {
-            self.stream.finish_active(&self.sink, &self.session_id).await;
+            self.stream
+                .finish_active(&self.sink, &self.session_id)
+                .await;
             self.emit_activity("waiting_permission", cmd).await;
         }
         Ok(ask_user_permission_via_sink(
@@ -1919,9 +2259,19 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         if !permission::path_inside_root(raw_path, &self.cwd) {
             return Ok(json_err(id, -32602, "路径不在当前工作目录内"));
         }
-        if permission::evaluate_policy(&self.policy, "fs/read_text_file", &[raw_path.to_string()], &self.cwd) != Some(true) {
+        if permission::evaluate_policy(
+            &self.policy,
+            "fs/read_text_file",
+            &[raw_path.to_string()],
+            &self.cwd,
+        ) != Some(true)
+        {
             let choice = self
-                .ask_user_permission("fs/read_text_file", raw_path, &format!("读取工作目录文件 {raw_path}"))
+                .ask_user_permission(
+                    "fs/read_text_file",
+                    raw_path,
+                    &format!("读取工作目录文件 {raw_path}"),
+                )
                 .await?;
             if !choice.starts_with("allow") {
                 return Ok(json_err(id, -32001, "用户拒绝读取"));
@@ -1939,7 +2289,9 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             }
         }
         match tokio::fs::read_to_string(&target).await {
-            Ok(content) => Ok(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content } })),
+            Ok(content) => {
+                Ok(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content } }))
+            }
             Err(e) => Ok(json_err(id, -32002, &format!("读取失败：{e}"))),
         }
     }
@@ -1952,7 +2304,11 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         }
         if self.policy != "allow_all" {
             let choice = self
-                .ask_user_permission("fs/write_text_file", raw_path, &format!("修改文件 {raw_path}"))
+                .ask_user_permission(
+                    "fs/write_text_file",
+                    raw_path,
+                    &format!("修改文件 {raw_path}"),
+                )
                 .await?;
             if !choice.starts_with("allow") {
                 return Ok(json_err(id, -32001, "用户拒绝写入"));
@@ -1977,7 +2333,11 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let prog = params["command"].as_str().unwrap_or("");
         let args: Vec<String> = params["args"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         let display_cmd = if args.is_empty() {
             prog.to_string()
@@ -1986,7 +2346,11 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         };
         if self.policy != "allow_all" {
             let choice = self
-                .ask_user_permission("terminal/run", &display_cmd, &format!("请求在 {} 执行命令", self.cwd.display()))
+                .ask_user_permission(
+                    "terminal/run",
+                    &display_cmd,
+                    &format!("请求在 {} 执行命令", self.cwd.display()),
+                )
                 .await?;
             if !choice.starts_with("allow") {
                 return Ok(json_err(id, -32001, "用户拒绝执行终端命令"));
@@ -2091,8 +2455,8 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                             }
                         }
                     }
-                    _ = done_rx.changed() => {
-                        if *done_rx.borrow() {
+                    res = done_rx.changed() => {
+                        if res.is_err() || *done_rx.borrow() {
                             break;
                         }
                     }
@@ -2130,7 +2494,11 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         }))
     }
 
-    async fn handle_term_wait(&mut self, id: Value, params: &Value) -> Result<Option<Value>, String> {
+    async fn handle_term_wait(
+        &mut self,
+        id: Value,
+        params: &Value,
+    ) -> Result<Option<Value>, String> {
         let tid = params["terminalId"].as_str().unwrap_or("").to_string();
         let Some(term) = self.terminals.get(&tid) else {
             return Ok(Some(json_err(id, -32002, "unknown terminalId")));
@@ -2151,7 +2519,9 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 code,
             )
             .await;
-            return Ok(Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "exitCode": code } })));
+            return Ok(Some(
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "exitCode": code } }),
+            ));
         }
 
         let mut exit_rx = term.exit_rx.clone();
@@ -2173,8 +2543,8 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 }
                 tokio::select! {
                     biased;
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
                             let _ = outbound_tx.send(json_err(id, -32000, "session cancelled"));
                             return;
                         }
@@ -2188,7 +2558,16 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             };
             tokio::time::sleep(Duration::from_millis(20)).await;
             let out = out_arc.lock().unwrap().clone();
-            emit_terminal_final_via(&sink, &session_id, &tool_terminals, &tid, &cmd_str, &out, code).await;
+            emit_terminal_final_via(
+                &sink,
+                &session_id,
+                &tool_terminals,
+                &tid,
+                &cmd_str,
+                &out,
+                code,
+            )
+            .await;
             let _ = outbound_tx.send(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2252,12 +2631,13 @@ fn extract_acp_raw_input(raw: &Value) -> Option<String> {
         let trimmed = s.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
-    if raw.as_object().is_some_and(|o| o.is_empty())
-        || raw.as_array().is_some_and(|a| a.is_empty())
+    if raw.as_object().is_some_and(|o| o.is_empty()) || raw.as_array().is_some_and(|a| a.is_empty())
     {
         return None;
     }
-    serde_json::to_string_pretty(raw).ok().filter(|s| !s.is_empty())
+    serde_json::to_string_pretty(raw)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 fn extract_acp_raw_output(raw: &Value) -> Option<String> {
@@ -2267,7 +2647,11 @@ fn extract_acp_raw_output(raw: &Value) -> Option<String> {
     if let Some(s) = raw.as_str() {
         return Some(s.to_string());
     }
-    if let Some(s) = raw["content"].as_str().or_else(|| raw["output"].as_str()).or_else(|| raw["text"].as_str()) {
+    if let Some(s) = raw["content"]
+        .as_str()
+        .or_else(|| raw["output"].as_str())
+        .or_else(|| raw["text"].as_str())
+    {
         return Some(s.to_string());
     }
     if raw["stdout"].is_string() || raw["stderr"].is_string() {
@@ -2281,7 +2665,9 @@ fn extract_acp_raw_output(raw: &Value) -> Option<String> {
         };
         return (!combined.is_empty()).then_some(combined);
     }
-    serde_json::to_string_pretty(raw).ok().filter(|s| !s.is_empty())
+    serde_json::to_string_pretty(raw)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 fn extract_acp_locations(raw: &Value) -> Vec<String> {
@@ -2314,13 +2700,22 @@ fn extract_acp_usage(upd: &Value) -> Option<Value> {
     if let Some(v) = upd["size"].as_u64() {
         obj.insert("context_size".into(), json!(v));
     }
-    if let Some(v) = upd["inputTokens"].as_u64().or_else(|| upd["input_tokens"].as_u64()) {
+    if let Some(v) = upd["inputTokens"]
+        .as_u64()
+        .or_else(|| upd["input_tokens"].as_u64())
+    {
         obj.insert("input_tokens".into(), json!(v));
     }
-    if let Some(v) = upd["outputTokens"].as_u64().or_else(|| upd["output_tokens"].as_u64()) {
+    if let Some(v) = upd["outputTokens"]
+        .as_u64()
+        .or_else(|| upd["output_tokens"].as_u64())
+    {
         obj.insert("output_tokens".into(), json!(v));
     }
-    if let Some(v) = upd["totalTokens"].as_u64().or_else(|| upd["total_tokens"].as_u64()) {
+    if let Some(v) = upd["totalTokens"]
+        .as_u64()
+        .or_else(|| upd["total_tokens"].as_u64())
+    {
         obj.insert("total_tokens".into(), json!(v));
     } else if let Some(v) = upd["used"].as_u64() {
         if !obj.contains_key("total_tokens") {
@@ -2388,6 +2783,427 @@ fn json_err(id: Value, code: i32, msg: &str) -> Value {
     })
 }
 
+/// 方案 B：按会话隔离的常驻热 ACP 进程配置（`AcpWarmDriver` 复用进程与 `sessionId`）。
+#[derive(Debug, Clone)]
+pub struct WarmSessionConfig {
+    pub agent: AgentConfig,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub thinking_level: String,
+    pub mcp_servers: Vec<Value>,
+    pub supervisor_mode: bool,
+    pub isolate_default_customizations: bool,
+    pub allowed_mcp_prefix: String,
+    pub allowed_global_mcp_prefixes: Vec<String>,
+    pub max_blocked_tool_calls: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WarmTurnOutcome {
+    pub final_text: String,
+    pub thinking_requested: String,
+    pub thinking_actual: String,
+    pub blocked_tools: Vec<String>,
+    pub cancelled: bool,
+    pub acp_session_id: String,
+}
+
+pub struct WarmAcpSession {
+    child: tokio::process::Child,
+    child_pid: Option<u32>,
+    drv: Driver<tokio::process::ChildStdin>,
+    session_id: String,
+    session_res: Value,
+    current_model: String,
+    applied_thinking: String,
+    turns: u32,
+    last_used: Instant,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+impl WarmAcpSession {
+    pub async fn spawn(
+        cfg: WarmSessionConfig,
+        init_sink: mpsc::Sender<Value>,
+        cancel: watch::Receiver<bool>,
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        let _ = std::fs::create_dir_all(&cfg.cwd);
+        let (prog, mut launch_args) = command::split_cmdline(&cfg.agent.cmd)?;
+        if cfg.supervisor_mode
+            && cfg.isolate_default_customizations
+            && (cfg.agent.preset.eq_ignore_ascii_case("antigravity")
+                || (prog.eq_ignore_ascii_case("agy")
+                    && launch_args.iter().any(|a| a.eq_ignore_ascii_case("acp"))))
+            && !launch_args
+                .iter()
+                .any(|a| a == "--include-default-customizations=false")
+        {
+            launch_args.push("--include-default-customizations=false".to_string());
+        }
+
+        let probe_msg = PromptStartMsg {
+            session_id: "warm-init".into(),
+            run_id: None,
+            acp_session_key: None,
+            cwd: cfg.cwd.to_string_lossy().into_owned(),
+            agent: cfg.agent.clone(),
+            model: cfg.model.clone(),
+            thinking_level: cfg.thinking_level.clone(),
+            permission_policy: "ask".into(),
+            text: String::new(),
+            files: Vec::new(),
+            attachments: Vec::new(),
+            supervisor_mode: cfg.supervisor_mode,
+            isolate_default_customizations: cfg.isolate_default_customizations,
+            wakeup_id: None,
+            wakeup_token: None,
+            server_http_url: None,
+            worker_progress_token: None,
+            use_worktree: false,
+            task_id: None,
+            base_branch: None,
+            mcp_servers: cfg.mcp_servers.clone(),
+            allowed_mcp_prefix: Some(cfg.allowed_mcp_prefix.clone()),
+            system_prompt: None,
+        };
+        let mut cmd =
+            prepare_agent_command(&probe_msg, &prog, &launch_args, &init_sink, &cancel).await?;
+        cmd.current_dir(&cfg.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command::configure_child_group(&mut cmd);
+        for (k, v) in &cfg.agent.env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动常驻主管 Agent 失败：{e}"))?;
+        let child_pid = child.id();
+        track_child_pid(child_pid);
+
+        let stdin = child.stdin.take().ok_or("missing child stdin")?;
+        let stdout = child.stdout.take().ok_or("missing child stdout")?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut se) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 1024];
+                loop {
+                    match se.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut g) = tail.lock() {
+                                if g.len() < 2048 {
+                                    g.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel::<Option<Value>>();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if tx.send(Some(v)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                }
+            }
+        });
+
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Value>();
+        let mut drv = Driver {
+            session_id: "warm-init".into(),
+            cwd: cfg.cwd.clone(),
+            policy: "ask".into(),
+            writer: stdin,
+            rx,
+            outbound_tx,
+            outbound_rx,
+            next_id: 1,
+            suppress_chunks: true,
+            startup_text: None,
+            stream: StreamCoalescer::new(),
+            plan_run_key: Uuid::new_v4().to_string(),
+            tool_starts: HashMap::new(),
+            tool_titles: HashMap::new(),
+            tool_terminals: Arc::new(Mutex::new(HashMap::new())),
+            last_activity: (String::new(), String::new()),
+            sink: init_sink,
+            pending_perms: Arc::new(Mutex::new(HashMap::new())),
+            perm_cache: Arc::new(Mutex::new(PermissionCache::default())),
+            cancel,
+            terminals: HashMap::new(),
+            supervisor_mode: cfg.supervisor_mode,
+            allowed_mcp_prefix: if cfg.allowed_mcp_prefix.is_empty() {
+                "chat-supervisor".into()
+            } else {
+                cfg.allowed_mcp_prefix
+            },
+            allowed_global_mcp_prefixes: cfg.allowed_global_mcp_prefixes,
+            max_blocked_tool_calls: cfg.max_blocked_tool_calls.max(1),
+            consecutive_blocked: 0,
+            blocked_tools: Vec::new(),
+            turn_text: String::new(),
+            policy_violation: None,
+        };
+
+        let init_res = tokio::time::timeout(startup_timeout, async {
+            let _ = drv
+                .call(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": { "readTextFile": !cfg.supervisor_mode, "writeTextFile": !cfg.supervisor_mode },
+                            "terminal": !cfg.supervisor_mode,
+                        }
+                    }),
+                )
+                .await?;
+            let new_res = drv
+                .call(
+                    "session/new",
+                    json!({ "cwd": cfg.cwd, "mcpServers": cfg.mcp_servers }),
+                )
+                .await?;
+            let sid = new_res["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Agent 未返回 sessionId".to_string())?
+                .to_string();
+            if cfg.supervisor_mode {
+                apply_supervisor_mode(&mut drv, &sid, &new_res).await;
+            }
+            let applied_thinking = apply_acp_session_preferences(
+                &mut drv,
+                &sid,
+                &new_res,
+                &cfg.model,
+                &cfg.thinking_level,
+            )
+            .await
+            .unwrap_or_default();
+            Ok::<_, String>((sid, new_res, applied_thinking))
+        })
+        .await;
+
+        let (session_id, session_res, applied_thinking) = match init_res {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(e)) => {
+                command::kill_child_tree(&mut child).await;
+                untrack_child_pid(child_pid);
+                let tail = stderr_tail.lock().map(|g| g.trim().to_string()).unwrap_or_default();
+                return Err(if tail.is_empty() { e } else { format!("{e} (stderr: {tail})") });
+            }
+            Err(_) => {
+                command::kill_child_tree(&mut child).await;
+                untrack_child_pid(child_pid);
+                return Err("常驻主管 Agent 初始化超时".into());
+            }
+        };
+
+        let (dead_tx, _) = mpsc::channel(1);
+        drv.sink = dead_tx;
+        Ok(Self {
+            child,
+            child_pid,
+            drv,
+            session_id,
+            session_res,
+            current_model: cfg.model,
+            applied_thinking,
+            turns: 0,
+            last_used: Instant::now(),
+            stderr_tail,
+        })
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
+    }
+
+    pub fn turns(&self) -> u32 {
+        self.turns
+    }
+
+    pub fn last_used(&self) -> Instant {
+        self.last_used
+    }
+
+    pub fn acp_session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn applied_thinking(&self) -> &str {
+        &self.applied_thinking
+    }
+
+    pub fn update_guard(
+        &mut self,
+        allowed_global_mcp_prefixes: Vec<String>,
+        max_blocked_tool_calls: u32,
+    ) {
+        self.drv.allowed_global_mcp_prefixes = allowed_global_mcp_prefixes;
+        self.drv.max_blocked_tool_calls = max_blocked_tool_calls.max(1);
+    }
+
+    pub async fn run_turn(
+        &mut self,
+        turn_session_id: &str,
+        text: &str,
+        model: &str,
+        thinking_level: &str,
+        sink: mpsc::Sender<Value>,
+        cancel: watch::Receiver<bool>,
+        turn_timeout: Duration,
+    ) -> Result<WarmTurnOutcome, String> {
+        if !self.is_alive() {
+            return Err("常驻主管进程已退出".into());
+        }
+        self.drv.session_id = turn_session_id.to_string();
+        self.drv.sink = sink;
+        self.drv.cancel = cancel.clone();
+        self.drv.stream = StreamCoalescer::new();
+        self.drv.plan_run_key = Uuid::new_v4().to_string();
+        self.drv.consecutive_blocked = 0;
+        self.drv.blocked_tools.clear();
+        self.drv.turn_text.clear();
+        self.drv.policy_violation = None;
+        self.drv.suppress_chunks = false;
+
+        let req_model = model.trim();
+        let req_thinking = thinking_level.trim();
+        if (!req_model.is_empty() && req_model != self.current_model)
+            || (!req_thinking.is_empty() && !req_thinking.eq_ignore_ascii_case(&self.applied_thinking))
+        {
+            if let Some(actual) = apply_acp_session_preferences(
+                &mut self.drv,
+                &self.session_id,
+                &self.session_res,
+                req_model,
+                req_thinking,
+            )
+            .await
+            {
+                self.applied_thinking = actual;
+            }
+            if !req_model.is_empty() {
+                self.current_model = req_model.to_string();
+            }
+        }
+
+        let prompt_res = tokio::time::timeout(turn_timeout, async {
+            let prompt_req_id = self
+                .drv
+                .send_req(
+                    "session/prompt",
+                    json!({
+                        "sessionId": self.session_id,
+                        "prompt": [{ "type": "text", "text": text }],
+                        "_meta": { "thinkingLevel": req_thinking },
+                    }),
+                )
+                .await?;
+            let mut cancel_rx = cancel;
+            let cancelled = self
+                .drv
+                .wait_resp_or_cancel(prompt_req_id, &mut cancel_rx)
+                .await?;
+            if cancelled {
+                let _ = self
+                    .drv
+                    .notify("session/cancel", json!({ "sessionId": self.session_id }))
+                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.drv.wait_resp(prompt_req_id),
+                )
+                .await;
+            }
+            self.drv
+                .stream
+                .finish_active(&self.drv.sink, &self.drv.session_id)
+                .await;
+            self.drv.emit_activity("idle", "").await;
+            Ok::<bool, String>(cancelled)
+        })
+        .await;
+
+        // 立即释放本轮事件通道发送端，避免调用方 `ev_task` 等待 `sink_rx` 关闭时死锁。
+        let (dead_tx, _) = mpsc::channel(1);
+        self.drv.sink = dead_tx;
+
+        let cancelled = match prompt_res {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                let tail = self
+                    .stderr_tail
+                    .lock()
+                    .map(|g| g.trim().to_string())
+                    .unwrap_or_default();
+                return Err(if tail.is_empty() || e.contains("policy_violation") {
+                    e
+                } else {
+                    format!("{e} (stderr: {tail})")
+                });
+            }
+            Err(_) => {
+                let _ = self
+                    .drv
+                    .notify("session/cancel", json!({ "sessionId": self.session_id }))
+                    .await;
+                return Err(format!("主管推理超时（{}s）", turn_timeout.as_secs()));
+            }
+        };
+
+        self.turns = self.turns.saturating_add(1);
+        self.last_used = Instant::now();
+        Ok(WarmTurnOutcome {
+            final_text: std::mem::take(&mut self.drv.turn_text),
+            thinking_requested: req_thinking.to_string(),
+            thinking_actual: self.applied_thinking.clone(),
+            blocked_tools: std::mem::take(&mut self.drv.blocked_tools),
+            cancelled,
+            acp_session_id: self.session_id.clone(),
+        })
+    }
+
+    pub async fn close(mut self) {
+        command::kill_child_tree(&mut self.child).await;
+        if let Some(pid) = self.child_pid.take() {
+            command::kill_pid_tree(pid).await;
+            untrack_child_pid(Some(pid));
+        }
+    }
+}
+
+impl Drop for WarmAcpSession {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        if let Some(pid) = self.child_pid.take() {
+            untrack_child_pid(Some(pid));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2410,7 +3226,8 @@ mod tests {
             let mut lines = BufReader::new(&mut agent_read).lines();
 
             // 1. initialize
-            let req1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req1["method"], "initialize");
             agent_write
                 .write_all(
@@ -2424,7 +3241,8 @@ mod tests {
                 .unwrap();
 
             // 2. session/new
-            let req2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req2["method"], "session/new");
             agent_write
                 .write_all(
@@ -2438,7 +3256,8 @@ mod tests {
                 .unwrap();
 
             // 3. session/prompt
-            let req3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req3["method"], "session/prompt");
 
             // Emit plan + ask permission + approve + chunk + done
@@ -2463,7 +3282,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let perm_resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let perm_resp: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(perm_resp["id"], 99);
             assert_eq!(perm_resp["result"]["outcome"]["optionId"], "allow_once");
 
@@ -2512,7 +3332,12 @@ mod tests {
             session_id: "s-1".into(),
             acp_session_key: None,
             cwd: dir.to_string_lossy().into(),
-            agent: AgentConfig { id: None, preset: String::new(), cmd: "mock".into(), env: HashMap::new() },
+            agent: AgentConfig {
+                id: None,
+                preset: String::new(),
+                cmd: "mock".into(),
+                env: HashMap::new(),
+            },
             model: String::new(),
             thinking_level: "中".into(),
             permission_policy: "ask".into(),
@@ -2520,6 +3345,7 @@ mod tests {
             files: vec![],
             attachments: vec![],
             supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -2563,7 +3389,8 @@ mod tests {
         let agent_task = tokio::spawn(async move {
             let mut lines = BufReader::new(&mut agent_read).lines();
 
-            let req1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req1["method"], "initialize");
             agent_write
                 .write_all(
@@ -2583,7 +3410,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let req2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req2["method"], "session/new");
             agent_write
                 .write_all(
@@ -2621,19 +3449,25 @@ mod tests {
                 .await
                 .unwrap();
 
-            let req3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(req3["method"], "session/delete");
             assert_eq!(req3["params"]["sessionId"], "probe-sid-1");
             agent_write
                 .write_all(
-                    format!("{}\n", json!({ "jsonrpc": "2.0", "id": req3["id"], "result": {} }))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({ "jsonrpc": "2.0", "id": req3["id"], "result": {} })
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
         });
 
-        let probed = probe_acp_stdio(client_read, client_write, &dir).await.unwrap();
+        let probed = probe_acp_stdio(client_read, client_write, &dir)
+            .await
+            .unwrap();
         assert_eq!(
             probed.default_model.as_deref(),
             Some("xy-openai/gpt-6.2-astra")
@@ -2661,17 +3495,22 @@ mod tests {
         let agent_task = tokio::spawn(async move {
             let mut lines = BufReader::new(&mut agent_read).lines();
 
-            let r1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r1["method"], "initialize");
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r1["id"],"result":{"protocolVersion":1}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r1["id"],"result":{"protocolVersion":1}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
 
-            let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r2["method"], "session/new");
             agent_write
                 .write_all(
@@ -2711,7 +3550,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let r3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r3["method"], "session/set_config_option");
             assert_eq!(r3["params"]["configId"], "model");
             assert_eq!(r3["params"]["value"], "xy-open/glm-5.3");
@@ -2742,19 +3582,24 @@ mod tests {
                 .await
                 .unwrap();
 
-            let r4: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r4: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r4["method"], "session/set_config_option");
             assert_eq!(r4["params"]["configId"], "reasoning_effort");
             assert_eq!(r4["params"]["value"], "low");
             agent_write
                 .write_all(
-                    format!("{}\n", json!({ "jsonrpc": "2.0", "id": r4["id"], "result": {} }))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({ "jsonrpc": "2.0", "id": r4["id"], "result": {} })
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
 
-            let r5: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r5: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r5["method"], "session/prompt");
             agent_write
                 .write_all(
@@ -2786,6 +3631,7 @@ mod tests {
             files: vec![],
             attachments: vec![],
             supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -2845,7 +3691,8 @@ mod tests {
         let agent_task = tokio::spawn(async move {
             let mut lines = BufReader::new(&mut agent_read).lines();
 
-            let r1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
                     format!(
@@ -2857,7 +3704,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
                     format!(
@@ -2869,7 +3717,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let r3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r3["method"], "session/prompt");
 
             let updates = vec![
@@ -2938,6 +3787,7 @@ mod tests {
             files: vec![],
             attachments: vec![],
             supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -2972,9 +3822,9 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e["kind"] == "thought_delta" && e["delta"] == "Analyzing..."));
-        assert!(events
-            .iter()
-            .any(|e| e["kind"] == "thought_delta" && e["done"] == true && e["duration_ms"].is_u64()));
+        assert!(events.iter().any(|e| e["kind"] == "thought_delta"
+            && e["done"] == true
+            && e["duration_ms"].is_u64()));
 
         let text_starts: Vec<String> = events
             .iter()
@@ -2995,10 +3845,7 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e["kind"] == "activity" && e["usage"]["context_used"] == 400));
-        assert_eq!(
-            events.last().unwrap()["phase"],
-            "idle"
-        );
+        assert_eq!(events.last().unwrap()["phase"], "idle");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3018,25 +3865,34 @@ mod tests {
         let agent_task = tokio::spawn(async move {
             let mut lines = BufReader::new(&mut agent_read).lines();
 
-            let r1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r1["id"],"result":{"protocolVersion":1}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r1["id"],"result":{"protocolVersion":1}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
 
-            let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r2["id"],"result":{"sessionId":"acp-sp-1"}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r2["id"],"result":{"sessionId":"acp-sp-1"}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
 
-            let r3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             for upd in [
                 json!({
                     "sessionUpdate":"tool_call",
@@ -3071,8 +3927,11 @@ mod tests {
             }
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r3["id"],"result":{"stopReason":"end_turn"}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r3["id"],"result":{"stopReason":"end_turn"}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
@@ -3096,6 +3955,7 @@ mod tests {
             files: vec![],
             attachments: vec![],
             supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -3170,25 +4030,34 @@ mod tests {
         let agent_task = tokio::spawn(async move {
             let mut lines = BufReader::new(&mut agent_read).lines();
 
-            let r1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r1["id"],"result":{"protocolVersion":1}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r1["id"],"result":{"protocolVersion":1}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
 
-            let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r2["id"],"result":{"sessionId":"acp-tw-1"}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r2["id"],"result":{"sessionId":"acp-tw-1"}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
 
-            let r3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             agent_write
                 .write_all(
                     format!(
@@ -3246,8 +4115,11 @@ mod tests {
 
             agent_write
                 .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":r3["id"],"result":{"stopReason":"end_turn"}}))
-                        .as_bytes(),
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":r3["id"],"result":{"stopReason":"end_turn"}})
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
@@ -3271,6 +4143,7 @@ mod tests {
             files: vec![],
             attachments: vec![],
             supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -3335,8 +4208,9 @@ mod tests {
                 "expected blocked: {blocked}"
             );
         }
-        assert!(!is_allowed_supervisor_mcp_tool("mcp_chat-supervisor_post_message", ""));
+        assert!(!is_allowed_supervisor_mcp_tool(
+            "mcp_chat-supervisor_post_message",
+            ""
+        ));
     }
 }
-
-

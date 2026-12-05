@@ -221,7 +221,11 @@ pub async fn ensure_npm_adapter_with(
         };
         let tail = last_n_chars(&raw_msg, 400);
         let msg = if tail.is_empty() {
-            format!("通过 npm 自动安装 {} 失败（退出码 {:?}）", spec.package, status.code())
+            format!(
+                "通过 npm 自动安装 {} 失败（退出码 {:?}）",
+                spec.package,
+                status.code()
+            )
         } else {
             format!("通过 npm 自动安装 {} 失败：{}", spec.package, tail)
         };
@@ -401,8 +405,22 @@ mod tests {
 
         // 并发请求同一适配器时，只应执行一次 npm install
         let (r1, r2) = tokio::join!(
-            ensure_npm_adapter_with(spec, &data, &path_env, pathext, Duration::from_secs(30), None),
-            ensure_npm_adapter_with(spec, &data, &path_env, pathext, Duration::from_secs(30), None),
+            ensure_npm_adapter_with(
+                spec,
+                &data,
+                &path_env,
+                pathext,
+                Duration::from_secs(30),
+                None
+            ),
+            ensure_npm_adapter_with(
+                spec,
+                &data,
+                &path_env,
+                pathext,
+                Duration::from_secs(30),
+                None
+            ),
         );
         let p1 = r1.unwrap();
         let p2 = r2.unwrap();
@@ -426,7 +444,11 @@ mod tests {
         assert_eq!(p3, p1);
 
         let hits = std::fs::read_to_string(&counter).unwrap();
-        assert_eq!(hits.lines().count(), 1, "expected 1 npm invocation, got: {hits}");
+        assert_eq!(
+            hits.lines().count(),
+            1,
+            "expected 1 npm invocation, got: {hits}"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -1,24 +1,32 @@
-mod acp_client;
+pub mod acp_client;
+pub mod adapters;
+pub mod command;
 pub mod daemon;
-mod adapters;
-mod command;
-mod dirs;
-mod permission;
-mod pi_rpc_client;
-mod stream_buf;
+pub mod dirs;
+pub mod permission;
+pub mod pi_rpc_client;
+pub mod stream_buf;
 
 pub mod auth;
+pub mod cron;
+pub mod job_object;
 pub mod loopback_proxy;
 pub mod mcp_bridge;
 pub mod run_survival;
+pub mod security;
+pub mod store;
+pub mod supervisor_engine;
+pub mod tools;
+pub mod turn_reducer;
 pub mod worktree;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-pub use acp_client::{AgentConfig, AttachmentPayload, PendingPerms, PromptStartMsg, ProbedModels};
+pub use acp_client::{AgentConfig, AttachmentPayload, PendingPerms, ProbedModels, PromptStartMsg};
 pub use auth::{HostAuthStore, HostCallbacks, HostId, PairResult};
+pub use chrono;
 pub use daemon::{HostRuntime, HostRuntimeOptions, PairStatus};
 pub use mcp_bridge::maybe_run_mcp_bridge;
 pub use mcp_bridge::SUPERVISOR_TOOL_NAMES;
@@ -33,8 +41,15 @@ pub(crate) fn http_client() -> reqwest::Client {
 }
 
 pub fn host_data_dir() -> PathBuf {
-    let base = ::dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("chat-acp-host");
+    let dir = std::env::var("CHAT_HOST_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let base = ::dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+            base.join("chat-acp-host")
+        });
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
@@ -79,21 +94,27 @@ pub fn host_os_label() -> String {
 
 pub fn maybe_run_acp_host_cli() -> bool {
     let args: Vec<String> = std::env::args().collect();
-    args.iter().any(|arg| arg == "--acp-host") && run_headless_cli_inner(&args)
+    if args.iter().any(|arg| arg == "--acp-host") {
+        daemon::run_cli();
+        return true;
+    }
+    false
 }
 
-pub fn run_headless_cli() { daemon::run_cli(); }
-
-fn run_headless_cli_inner(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--acp-host" || arg == "--server" || arg == "--pair" || arg == "--token")
+pub fn run_headless_cli() {
+    daemon::run_cli();
 }
 
 pub struct AcpHostRuntime;
 
 impl AcpHostRuntime {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 }
 
 impl Default for AcpHostRuntime {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }

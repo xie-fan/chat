@@ -37,19 +37,51 @@ pub fn cache_key(session_id: &str, cwd: &Path, tool_kind: &str, cmd_or_title: &s
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| cwd.to_string_lossy().to_string());
     let kind = tool_kind.to_ascii_lowercase();
-    let extra = if matches!(kind.as_str(), "execute" | "terminal/run" | "bash" | "powershell" | "shell" | "command") { normalize_command(cmd_or_title) } else { cmd_or_title.trim().split_whitespace().collect::<Vec<_>>().join(" ") };
+    let extra = if matches!(
+        kind.as_str(),
+        "execute" | "terminal/run" | "bash" | "powershell" | "shell" | "command"
+    ) {
+        normalize_command(cmd_or_title)
+    } else {
+        cmd_or_title
+            .trim()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     format!("{session_id}|{canon_cwd}|{kind}|{extra}")
 }
 
-pub fn normalize_command(command: &str) -> String { command.split_whitespace().collect::<Vec<_>>().join(" ") }
+pub fn normalize_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 pub fn has_shell_metachars(command: &str) -> bool {
-    command.contains('|') || command.contains('>') || command.contains('<') || command.contains("&&") || command.contains("||") || command.contains(';') || command.contains('`') || command.contains("$(") || command.contains('\n') || command.contains('\r')
+    command.contains('|')
+        || command.contains('>')
+        || command.contains('<')
+        || command.contains("&&")
+        || command.contains("||")
+        || command.contains(';')
+        || command.contains('`')
+        || command.contains("$(")
+        || command.contains('\n')
+        || command.contains('\r')
 }
 
 pub fn is_allowlisted_readonly_command(command: &str) -> bool {
-    if has_shell_metachars(command) { return false; }
-    matches!(normalize_command(command).as_str(), "pwd" | "git status --short" | "git branch --show-current" | "git rev-parse --show-toplevel" | "git diff --stat" | "git diff --name-only")
+    if has_shell_metachars(command) {
+        return false;
+    }
+    matches!(
+        normalize_command(command).as_str(),
+        "pwd"
+            | "git status --short"
+            | "git branch --show-current"
+            | "git rev-parse --show-toplevel"
+            | "git diff --stat"
+            | "git diff --name-only"
+    )
 }
 
 pub fn is_protected_repo_path(path: &Path, cwd: &Path) -> bool {
@@ -253,7 +285,10 @@ mod tests {
             evaluate_policy("allow_all", "terminal/run", &[], &root),
             Some(true)
         );
-        assert_eq!(evaluate_policy("ask", "read", &["a.rs".into()], &root), None);
+        assert_eq!(
+            evaluate_policy("ask", "read", &["a.rs".into()], &root),
+            None
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -263,8 +298,14 @@ mod tests {
             {"optionId": "opt-allow", "kind": "allow_once"},
             {"optionId": "opt-deny", "kind": "reject_once"}
         ]);
-        assert_eq!(pick_option_id(&opts, "allow_once").as_deref(), Some("opt-allow"));
-        assert_eq!(pick_option_id(&opts, "reject_always").as_deref(), Some("opt-deny"));
+        assert_eq!(
+            pick_option_id(&opts, "allow_once").as_deref(),
+            Some("opt-allow")
+        );
+        assert_eq!(
+            pick_option_id(&opts, "reject_always").as_deref(),
+            Some("opt-deny")
+        );
     }
 
     #[test]
@@ -294,7 +335,12 @@ mod tests {
         let ps = cache_key("s1", Path::new("/tmp/a"), "powershell", "Get-ChildItem src");
         assert_ne!(
             ps,
-            cache_key("s1", Path::new("/tmp/a"), "powershell", "Get-ChildItem tests")
+            cache_key(
+                "s1",
+                Path::new("/tmp/a"),
+                "powershell",
+                "Get-ChildItem tests"
+            )
         );
         assert_ne!(
             ps,
@@ -306,19 +352,41 @@ mod tests {
     fn protected_paths_and_shell_metachars_are_hardened() {
         let root = std::env::temp_dir().join(format!("perm_guard_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("src/hooks")).unwrap();
-        assert!(!is_protected_repo_path(&root.join("src/hooks/useAuth.ts"), &root));
-        assert!(is_protected_repo_path(&root.join(".git/hooks/pre-commit"), &root));
+        assert!(!is_protected_repo_path(
+            &root.join("src/hooks/useAuth.ts"),
+            &root
+        ));
+        assert!(is_protected_repo_path(
+            &root.join(".git/hooks/pre-commit"),
+            &root
+        ));
         assert!(is_protected_repo_path(&root.join(".env.local"), &root));
-        assert!(is_protected_repo_path(&root.join(".github/workflows/ci.yml"), &root));
+        assert!(is_protected_repo_path(
+            &root.join(".github/workflows/ci.yml"),
+            &root
+        ));
         assert!(is_protected_repo_path(&root.join("AGENTS.md"), &root));
-        assert!(is_protected_repo_path(&root.join(".husky/pre-commit"), &root));
+        assert!(is_protected_repo_path(
+            &root.join(".husky/pre-commit"),
+            &root
+        ));
         // 即使 allow_all，写受保护路径也必须退回人工审批 (None)
         assert_eq!(
-            evaluate_policy("allow_all", "edit", &[root.join(".env").to_string_lossy().into()], &root),
+            evaluate_policy(
+                "allow_all",
+                "edit",
+                &[root.join(".env").to_string_lossy().into()],
+                &root
+            ),
             None
         );
         assert_eq!(
-            evaluate_policy("allow_all", "edit", &[root.join("src/hooks/useAuth.ts").to_string_lossy().into()], &root),
+            evaluate_policy(
+                "allow_all",
+                "edit",
+                &[root.join("src/hooks/useAuth.ts").to_string_lossy().into()],
+                &root
+            ),
             Some(true)
         );
         assert!(!can_cache_command("git status && rm -rf /"));

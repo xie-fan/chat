@@ -4,6 +4,116 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct GitBaseline {
+    pub head: String,
+    pub dirty_files: Vec<String>,
+    pub untracked_files: Vec<String>,
+}
+
+fn run_git_sync(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .args(hardened_git_args(args))
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn status_paths(raw: &[u8]) -> Vec<(String, bool)> {
+    String::from_utf8_lossy(raw)
+        .split('\0')
+        .filter_map(|entry| {
+            if entry.len() < 3 {
+                return None;
+            }
+            let path = entry[3..].trim().to_string();
+            if path.is_empty() {
+                return None;
+            }
+            let untracked = entry.starts_with("??");
+            let path = path
+                .rsplit_once(" -> ")
+                .map(|(_, p)| p.to_string())
+                .unwrap_or(path);
+            Some((path, untracked))
+        })
+        .collect()
+}
+
+pub fn git_baseline_snapshot(cwd: &Path) -> GitBaseline {
+    let head = run_git_sync(cwd, &["rev-parse", "HEAD"])
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .unwrap_or_default();
+    let paths = run_git_sync(cwd, &["status", "--porcelain=v1", "-z"])
+        .map(|raw| status_paths(&raw))
+        .unwrap_or_default();
+    let mut dirty_files = Vec::new();
+    let mut untracked_files = Vec::new();
+    for (path, untracked) in paths {
+        if untracked {
+            untracked_files.push(path);
+        } else {
+            dirty_files.push(path);
+        }
+    }
+    GitBaseline {
+        head,
+        dirty_files,
+        untracked_files,
+    }
+}
+
+pub fn git_diff_since_baseline(cwd: &Path, baseline: &GitBaseline) -> Value {
+    let baseline_dirty: std::collections::HashSet<&str> =
+        baseline.dirty_files.iter().map(String::as_str).collect();
+    let baseline_untracked: std::collections::HashSet<&str> = baseline
+        .untracked_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut out = Vec::new();
+    if !baseline.head.is_empty() {
+        if let Some(raw) = run_git_sync(cwd, &["diff", "--numstat", &baseline.head]) {
+            for line in String::from_utf8_lossy(&raw).lines().take(100) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 3
+                    || baseline_dirty.contains(cols[2])
+                    || baseline_untracked.contains(cols[2])
+                {
+                    continue;
+                }
+                let added: i64 = cols[0].parse().unwrap_or(0);
+                let removed: i64 = cols[1].parse().unwrap_or(0);
+                let file = cols[2].to_string();
+                let patch = run_git_sync(cwd, &["diff", "-U2", &baseline.head, "--", &file])
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                let diff_lines: Vec<String> = patch
+                    .lines()
+                    .skip_while(|l| !l.starts_with("@@"))
+                    .take(80)
+                    .map(str::to_string)
+                    .collect();
+                out.push(json!({"file": file, "added": added, "removed": removed, "status": "modified", "diff_lines": diff_lines}));
+            }
+        }
+    }
+    let current = run_git_sync(cwd, &["status", "--porcelain=v1", "-z"])
+        .map(|raw| status_paths(&raw))
+        .unwrap_or_default();
+    for (file, untracked) in current {
+        if !untracked || baseline_untracked.contains(file.as_str()) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&std::fs::read(cwd.join(&file)).unwrap_or_default())
+            .into_owned();
+        let diff_lines: Vec<String> = text.lines().take(80).map(str::to_string).collect();
+        out.push(json!({"file": file, "added": text.lines().count(), "removed": 0, "status": "untracked", "diff_lines": diff_lines}));
+    }
+    Value::Array(out)
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -223,7 +333,8 @@ pub fn probe_agent_in(cmd: &str, data_dir: &Path, path_env: &str, pathext: &str)
     let Ok((prog, _)) = split_cmdline(cmd) else {
         return json!({ "ok": false, "installable": false });
     };
-    let ok = super::adapters::resolve_agent_program_in(data_dir, &prog, path_env, pathext).is_some();
+    let ok =
+        super::adapters::resolve_agent_program_in(data_dir, &prog, path_env, pathext).is_some();
     let adapter = super::adapters::lookup_npm_adapter(&prog);
     json!({
         "ok": ok,
@@ -255,9 +366,7 @@ fn hardened_git_args(args: &[&str]) -> Vec<String> {
 async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     let full_args = hardened_git_args(args);
     let mut cmd = prepare("git", &full_args);
-    cmd.current_dir(dir)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.current_dir(dir).stdin(Stdio::null()).kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .ok()?
@@ -385,7 +494,8 @@ mod tests {
 
     #[test]
     fn splits_quoted_commands() {
-        let (prog, args) = split_cmdline(r#""C:\Program Files\node\npx.cmd" @scope/pkg --acp"#).unwrap();
+        let (prog, args) =
+            split_cmdline(r#""C:\Program Files\node\npx.cmd" @scope/pkg --acp"#).unwrap();
         assert_eq!(prog, r"C:\Program Files\node\npx.cmd");
         assert_eq!(args, vec!["@scope/pkg", "--acp"]);
     }
@@ -418,7 +528,11 @@ mod tests {
         let prefix = super::super::adapters::managed_adapter_prefix(&data, "codex-acp");
         let bin_dir = prefix.join("node_modules").join(".bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let bin_name = if cfg!(windows) { "codex-acp.cmd" } else { "codex-acp" };
+        let bin_name = if cfg!(windows) {
+            "codex-acp.cmd"
+        } else {
+            "codex-acp"
+        };
         std::fs::write(bin_dir.join(bin_name), "echo ok\n").unwrap();
         std::fs::write(prefix.join(".acp-installed"), "{}").unwrap();
 
@@ -435,11 +549,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("acp_cmd_{}", uuid::Uuid::new_v4()));
         let dir = root.join("bin dir");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("hello.cmd"),
-            "@echo off\r\necho pong:%~1\r\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("hello.cmd"), "@echo off\r\necho pong:%~1\r\n").unwrap();
         let path_env = dir.display().to_string();
         let resolved = resolve_in("hello", &path_env, ".COM;.EXE;.BAT;.CMD").unwrap();
         assert!(resolved.extension().unwrap().eq_ignore_ascii_case("cmd"));

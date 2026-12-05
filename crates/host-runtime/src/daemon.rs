@@ -1,8 +1,19 @@
+//! 统一宿主运行时守护进程（ADR-003 Host-First，桌面端 Tauri 与无头 `chat-host` 共用）。
+
 use crate::acp_client;
+use crate::adapters;
 use crate::auth::{HostAuthStore, HostCallbacks};
-use crate::loopback_proxy::LoopbackProxy;
-use crate::run_survival::ActiveRuns;
-use crate::{host_data_dir, http_client, AgentConfig, PendingPerms, PromptStartMsg};
+use crate::command;
+use crate::dirs;
+use crate::job_object::{PidRegistry, ProcessJobGuard};
+use crate::security::{self, ExecGateOptions};
+use crate::store::{
+    ApprovalRequest, CachedMessage, GrantEntry, HostStore, LocalPolicy, PendingReply,
+    ProcessedMessage,
+};
+use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
+use crate::{host_data_dir, http_client};
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,37 +45,176 @@ pub struct HostRuntimeOptions {
 
 impl Default for HostRuntimeOptions {
     fn default() -> Self {
-        Self { server_url: None, host_name: None, trust_agents: false, allow_cwds: Vec::new(), grace: Duration::from_secs(90) }
+        Self {
+            server_url: None,
+            host_name: None,
+            trust_agents: false,
+            allow_cwds: Vec::new(),
+            grace: Duration::from_secs(90),
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct HostRuntime {
+    pub store: Arc<HostStore>,
+    pub engine: Arc<SupervisorEngine>,
+    data_dir: PathBuf,
+    _job: Option<Arc<ProcessJobGuard>>,
+    _pids: Option<Arc<Mutex<PidRegistry>>>,
     auth: Arc<Mutex<Option<HostAuthStore>>>,
     callbacks: Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>,
     status: Arc<Mutex<PairStatus>>,
     stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    bg_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     options: HostRuntimeOptions,
 }
 
-impl Default for HostRuntime { fn default() -> Self { Self::new() } }
-impl HostRuntime {
-    pub fn new() -> Self { Self::with_options(HostRuntimeOptions::default()) }
-    pub fn with_options(options: HostRuntimeOptions) -> Self {
-        let auth = HostAuthStore::load();
-        let status = auth.as_ref().map(|s| PairStatus { paired: s.paired(), host_id: s.host_id.clone(), server_url: Some(s.server_url.clone()), host_name: s.host_name.clone(), online: false }).unwrap_or_default();
-        Self { auth: Arc::new(Mutex::new(auth)), callbacks: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(status)), stop: Arc::new(Mutex::new(None)), task: Arc::new(Mutex::new(None)), options }
+impl Default for HostRuntime {
+    fn default() -> Self {
+        Self::new()
     }
-    pub fn set_callbacks(&self, callbacks: Arc<dyn HostCallbacks>) { *self.callbacks.lock().unwrap() = Some(callbacks); }
-    pub fn status(&self) -> PairStatus { self.status.lock().unwrap().clone() }
-    pub fn pair_status(&self) -> PairStatus { self.status() }
-    pub async fn pair(&self, server_url: &str, code: &str, host_name: Option<&str>) -> Result<PairStatus, String> {
-        let store = HostAuthStore::pair_with_code(&http_client(), server_url, code, host_name).await?;
-        self.set_store(store);
+}
+
+impl HostRuntime {
+    pub fn new() -> Self {
+        Self::with_options(HostRuntimeOptions::default())
+    }
+
+    pub fn with_options(options: HostRuntimeOptions) -> Self {
+        Self::with_data_dir(host_data_dir(), options).expect("failed to open host runtime SQLite store")
+    }
+
+    pub fn with_data_dir(data_dir: PathBuf, options: HostRuntimeOptions) -> Result<Self, String> {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let store = Arc::new(HostStore::open(&data_dir)?);
+        let job = ProcessJobGuard::new().ok().map(Arc::new);
+        let pids = PidRegistry::open(&data_dir).ok().map(|r| Arc::new(Mutex::new(r)));
+        if let (Some(j), Some(p)) = (job.clone(), pids.clone()) {
+            acp_client::install_process_tracker(j, p);
+        }
+        let _ = store.recover_stale_runs(&Utc::now().to_rfc3339());
+        let engine = SupervisorEngine::new(store.clone());
+        let auth_path = data_dir.join("host-auth.json");
+        let auth = HostAuthStore::load_from(&auth_path);
+        if let Some(hid) = auth.as_ref().and_then(|a| a.host_id.clone()) {
+            engine.set_host_id(hid);
+        }
+        let status = auth
+            .as_ref()
+            .map(|s| PairStatus {
+                paired: s.paired(),
+                host_id: s.host_id.clone(),
+                server_url: Some(s.server_url.clone()),
+                host_name: s.host_name.clone(),
+                online: false,
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            store,
+            engine,
+            data_dir,
+            _job: job,
+            _pids: pids,
+            auth: Arc::new(Mutex::new(auth)),
+            callbacks: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(status)),
+            stop: Arc::new(Mutex::new(None)),
+            task: Arc::new(Mutex::new(None)),
+            bg_stop: Arc::new(Mutex::new(None)),
+            options,
+        })
+    }
+
+    fn auth_path(&self) -> PathBuf {
+        self.data_dir.join("host-auth.json")
+    }
+
+    pub fn ensure_background_loop(&self) {
+        let mut g = self.bg_stop.lock().unwrap();
+        if g.is_some() {
+            return;
+        }
+        let (tx, rx) = watch::channel(false);
+        *g = Some(tx);
+        self.engine.spawn_background_loop(rx);
+    }
+
+    pub fn set_callbacks(&self, callbacks: Arc<dyn HostCallbacks>) {
+        *self.callbacks.lock().unwrap() = Some(callbacks.clone());
+        self.engine.set_callbacks(Some(callbacks));
+    }
+
+    pub fn callbacks(&self) -> Option<Arc<dyn HostCallbacks>> {
+        self.callbacks.lock().unwrap().clone()
+    }
+
+    pub fn options(&self) -> &HostRuntimeOptions {
+        &self.options
+    }
+
+    pub fn status(&self) -> PairStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn pair_status(&self) -> PairStatus {
+        self.status()
+    }
+
+    pub fn local_policy(&self) -> LocalPolicy {
+        self.store.local_policy().unwrap_or_default()
+    }
+
+    pub fn set_local_allow_all(&self, enabled: bool) -> Result<LocalPolicy, String> {
+        let mut p = self.local_policy();
+        p.allow_all_local = enabled;
+        self.store.set_local_policy(&p)?;
+        Ok(p)
+    }
+
+    /// 切换云端远程控制；关闭时**立即中止/关闭**内置宿主 WS 连接（修复旧版回归）。
+    pub fn set_cloud_control(&self, enabled: bool) -> Result<LocalPolicy, String> {
+        let mut p = self.local_policy();
+        p.cloud_control_enabled = enabled;
+        self.store.set_local_policy(&p)?;
+        if !enabled {
+            self.stop_ws_only();
+        } else if self.auth.lock().unwrap().as_ref().is_some_and(HostAuthStore::paired) {
+            let _ = self.start_embedded();
+        }
+        Ok(p)
+    }
+
+    pub fn approved_fingerprint_count(&self) -> usize {
+        self.store
+            .list_kv_prefix("trust_fingerprints:")
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+
+    pub async fn pair(
+        &self,
+        server_url: &str,
+        code: &str,
+        host_name: Option<&str>,
+    ) -> Result<PairStatus, String> {
+        let store =
+            HostAuthStore::pair_with_code(&http_client(), server_url, code, host_name).await?;
+        store.save_to(self.auth_path())?;
+        self.set_auth(store);
         Ok(self.status())
     }
-    pub async fn pair_with_code(&self, server_url: &str, code: &str, host_name: Option<&str>) -> Result<PairStatus, String> { self.pair(server_url, code, host_name).await }
+
+    pub async fn pair_with_code(
+        &self,
+        server_url: &str,
+        code: &str,
+        host_name: Option<&str>,
+    ) -> Result<PairStatus, String> {
+        self.pair(server_url, code, host_name).await
+    }
+
     pub fn pair_local(
         &self,
         server_url: &str,
@@ -73,7 +223,7 @@ impl HostRuntime {
         access_token: &str,
         host_name: &str,
     ) -> Result<PairStatus, String> {
-        let store = HostAuthStore {
+        let auth = HostAuthStore {
             server_url: server_url.trim_end_matches('/').to_owned(),
             host_id: Some(host_id.to_owned()),
             host_token: Some(host_token.to_owned()),
@@ -81,290 +231,896 @@ impl HostRuntime {
             refresh_token: None,
             host_name: Some(host_name.to_owned()),
         };
-        store.save()?;
-        self.stop(false);
-        self.set_store(store);
-        self.start_embedded()?;
+        auth.save_to(self.auth_path())?;
+        self.stop_ws_only();
+        self.set_auth(auth);
+        if self.local_policy().cloud_control_enabled {
+            self.start_embedded()?;
+        }
         Ok(self.status())
     }
+
     pub fn unpair(&self) -> Result<(), String> {
-        self.stop(false);
-        HostAuthStore::clear()?;
+        self.stop_ws_only();
+        HostAuthStore::clear_at(self.auth_path())?;
         *self.auth.lock().unwrap() = None;
         *self.status.lock().unwrap() = PairStatus::default();
+        self.engine.set_bridge(EngineBridge::default());
         Ok(())
     }
-    pub fn start_embedded(&self) -> Result<(), String> { self.start(false) }
-    pub fn start_legacy(&self) -> Result<(), String> { self.start(true) }
-    pub fn stop(&self, _keep_paired: bool) {
-        if let Some(tx) = self.stop.lock().unwrap().take() { let _ = tx.send(true); }
-        if let Some(task) = self.task.lock().unwrap().take() { task.abort(); }
-        self.status.lock().unwrap().online = false;
+
+    pub fn start_embedded(&self) -> Result<(), String> {
+        self.ensure_background_loop();
+        if !self.local_policy().cloud_control_enabled {
+            return Ok(());
+        }
+        self.start(false)
     }
-    fn set_store(&self, store: HostAuthStore) {
-        *self.status.lock().unwrap() = PairStatus { paired: store.paired(), host_id: store.host_id.clone(), server_url: Some(store.server_url.clone()), host_name: store.host_name.clone(), online: false };
-        *self.auth.lock().unwrap() = Some(store);
+
+    pub fn start_legacy(&self) -> Result<(), String> {
+        self.ensure_background_loop();
+        if !self.local_policy().cloud_control_enabled {
+            return Ok(());
+        }
+        self.start(true)
     }
+
+    pub fn stop_ws_only(&self) {
+        if let Some(tx) = self.stop.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+        let host_id = {
+            let mut st = self.status.lock().unwrap();
+            st.online = false;
+            st.host_id.clone()
+        };
+        self.engine.set_bridge(EngineBridge::default());
+        if let Some(cb) = self.callbacks() {
+            cb.on_status(false, host_id);
+        }
+    }
+
+    pub fn stop(&self, keep_paired: bool) {
+        self.stop_ws_only();
+        if !keep_paired {
+            let _ = HostAuthStore::clear_at(self.auth_path());
+            *self.auth.lock().unwrap() = None;
+            *self.status.lock().unwrap() = PairStatus::default();
+        }
+    }
+
+    /// 退出桌面应用/安装更新时干净关闭所有常驻热进程与子代理进程树。
+    pub async fn shutdown_all(&self) {
+        self.stop_ws_only();
+        if let Some(tx) = self.bg_stop.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+        self.engine.shutdown().await;
+    }
+
+    fn set_auth(&self, auth: HostAuthStore) {
+        if let Some(hid) = auth.host_id.clone() {
+            self.engine.set_host_id(hid);
+        }
+        *self.status.lock().unwrap() = PairStatus {
+            paired: auth.paired(),
+            host_id: auth.host_id.clone(),
+            server_url: Some(auth.server_url.clone()),
+            host_name: auth.host_name.clone(),
+            online: false,
+        };
+        *self.auth.lock().unwrap() = Some(auth);
+    }
+
     fn start(&self, legacy: bool) -> Result<(), String> {
-        if self.task.lock().unwrap().is_some() { return Ok(()); }
+        if self.task.lock().unwrap().is_some() {
+            return Ok(());
+        }
         let auth = self.auth.lock().unwrap().clone();
-        if !legacy && auth.is_none() { return Err("宿主尚未配对".into()); }
+        if !legacy && auth.is_none() {
+            return Err("宿主尚未配对".into());
+        }
         let (stop_tx, stop_rx) = watch::channel(false);
         *self.stop.lock().unwrap() = Some(stop_tx);
-        let task = tokio::spawn(connection_loop(self.auth.clone(), self.callbacks.clone(), self.status.clone(), self.options.clone(), stop_rx, legacy));
+        let rt = self.clone();
+        let task = tokio::spawn(async move {
+            rt.connection_loop(stop_rx, legacy).await;
+        });
         *self.task.lock().unwrap() = Some(task);
         Ok(())
     }
-}
 
-async fn connection_loop(auth_ref: Arc<Mutex<Option<HostAuthStore>>>, callbacks: Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>, status: Arc<Mutex<PairStatus>>, options: HostRuntimeOptions, mut stop_rx: watch::Receiver<bool>, legacy: bool) {
-    let active = Arc::new(Mutex::new(ActiveRuns::new(options.grace)));
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        if *stop_rx.borrow() { break; }
-        let Some(mut store) = auth_ref.lock().unwrap().clone() else {
-            if !legacy { break; }
-            tokio::select! { _ = tokio::time::sleep(backoff) => {}, _ = stop_rx.changed() => {} }
-            continue;
+    // ---- 桌面端 0ms RTT 本机直连 DM（回声驱动去重） ----
+
+    pub fn send_local_supervisor_message(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        content: &str,
+        sender_user_id: &str,
+        sender_name: &str,
+        reply_to_id: Option<String>,
+    ) -> Result<String, String> {
+        self.ensure_background_loop();
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err("消息内容不能为空".into());
+        }
+        if client_msg_id.trim().is_empty() {
+            return Err("缺少 client_msg_id".into());
+        }
+        // 本地团队租约校验（若 grant_cache 已有记录则强校验；本机首次未同步时默认 owner）
+        let grants = self.store.list_grants().unwrap_or_default();
+        let role = if grants.is_empty() {
+            "owner".to_string()
+        } else {
+            self.store
+                .check_local_lease(sender_user_id, Utc::now().timestamp())
+                .map_err(|_| "当前账号的本地主机授权租约缺失或已过期，请联网刷新".to_string())?
         };
-        let callback = callbacks.lock().unwrap().clone();
-        let ws_url = match ticket_and_ws(&mut store, callback.as_deref()).await {
-            Ok(url) => url,
-            Err(_) => { tokio::select! { _ = tokio::time::sleep(backoff) => {}, _ = stop_rx.changed() => {} }; backoff = (backoff * 2).min(Duration::from_secs(20)); continue; }
+        let now = Utc::now().to_rfc3339();
+        let inserted = self.store.record_processed_message(&ProcessedMessage {
+            dedupe_key: format!("client:{client_msg_id}"),
+            conversation_id: conversation_id.to_string(),
+            client_msg_id: Some(client_msg_id.to_string()),
+            server_msg_id: None,
+            server_seq: None,
+            created_at: now.clone(),
+        })?;
+        if !inserted {
+            return Err("该消息已提交本机主管处理".into());
+        }
+        let _ = self.store.record_cached_message(&CachedMessage {
+            id: client_msg_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            seq: Utc::now().timestamp_millis(),
+            sender_id: sender_user_id.to_string(),
+            sender_name: sender_name.to_string(),
+            content: trimmed.to_string(),
+            created_at: now,
+        });
+        let brain_run_id = self.engine.trigger_wakeup(WakeupRequest {
+            conversation_id: conversation_id.to_string(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: client_msg_id.to_string(),
+            source_server_msg_id: None,
+            requester_user_id: sender_user_id.to_string(),
+            requester_name: sender_name.to_string(),
+            requester_host_role: Some(role),
+            content: trimmed.to_string(),
+            reply_to_id,
+            extra_subagent_refs: Vec::new(),
+        });
+        Ok(brain_run_id)
+    }
+
+    pub fn discard_local_supervisor_message(&self, client_msg_id: &str) -> Result<(), String> {
+        let updated = self
+            .store
+            .mark_replies_local_only_for_source(client_msg_id, "源消息已取消发送，仅保留本机")?;
+        for r in updated {
+            self.emit_reply_status(&r);
+        }
+        Ok(())
+    }
+
+    /// 本地审批操作：若已同步到服务端则先走服务端条件更新仲裁（先到先得，落败 409）。
+    pub async fn resolve_approval_local(
+        &self,
+        approval_id: &str,
+        decision: &str,
+        decided_by_name: Option<String>,
+    ) -> Result<Value, String> {
+        if !matches!(
+            decision,
+            "allow_once" | "allow_always" | "reject_once" | "reject_always"
+        ) {
+            return Err("无效审批选项".into());
+        }
+        let appr = self
+            .store
+            .get_approval(approval_id)?
+            .or(self.store.get_approval_by_server_id(approval_id)?)
+            .ok_or_else(|| "未找到该审批请求".to_string())?;
+        if appr.status != "pending" {
+            return Err("already_resolved: 该审批已处理".into());
+        }
+
+        let online_auth = {
+            let st = self.status.lock().unwrap();
+            if st.online {
+                self.auth.lock().unwrap().clone()
+            } else {
+                None
+            }
         };
-        *auth_ref.lock().unwrap() = Some(store.clone());
-        let ended = run_connection(&store, &ws_url, &callbacks, &status, &active, &options, &mut stop_rx).await;
-        active.lock().unwrap().disconnect();
-        status.lock().unwrap().online = false;
-        if let Some(cb) = callbacks.lock().unwrap().as_ref() { cb.on_status(false, store.host_id.clone()); }
-        if ended { break; }
-        tokio::select! { _ = tokio::time::sleep(backoff) => {}, _ = stop_rx.changed() => {} }
-        backoff = (backoff * 2).min(Duration::from_secs(20));
-    }
-}
-
-async fn ticket_and_ws(store: &mut HostAuthStore, callbacks: Option<&dyn HostCallbacks>) -> Result<String, String> {
-    let base = HostAuthStore::validate_server_url(&store.server_url)?;
-    let client = http_client();
-    let ticket = if let Some(token) = store.host_token.clone() {
-        let token_resp = client.post(format!("{}/v1/acp/hosts/token", store.server_url.trim_end_matches('/'))).bearer_auth(&token).send().await.map_err(|e| e.to_string())?;
-        if !token_resp.status().is_success() { return Err(format!("host token 返回 {}", token_resp.status())); }
-        let token_body: Value = token_resp.json().await.map_err(|e| e.to_string())?;
-        if let Some(access) = token_body["access_token"].as_str() { store.access_token = access.to_string(); }
-        let ticket_resp = client.post(format!("{}/v1/acp/hosts/ws-ticket", store.server_url.trim_end_matches('/'))).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
-        if !ticket_resp.status().is_success() { return Err(format!("host ws-ticket 返回 {}", ticket_resp.status())); }
-        let body: Value = ticket_resp.json().await.map_err(|e| e.to_string())?;
-        if let Some(host_id) = body["host_id"].as_str() { store.host_id = Some(host_id.to_string()); }
-        body["ticket"].as_str().ok_or("响应缺少 ticket")?.to_string()
-    } else {
-        store.acquire_ticket(&client, callbacks).await?.0
-    };
-    let mut ws = base;
-    ws.set_scheme(if ws.scheme() == "https" { "wss" } else { "ws" }).map_err(|_| "无法转换 websocket 地址".to_string())?;
-    ws.set_path("/v1/ws");
-    ws.set_query(Some(&format!("ticket={ticket}&role=host")));
-    Ok(ws.to_string())
-}
-
-async fn run_connection(store: &HostAuthStore, ws_url: &str, callbacks: &Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>, status: &Arc<Mutex<PairStatus>>, active: &Arc<Mutex<ActiveRuns>>, options: &HostRuntimeOptions, stop_rx: &mut watch::Receiver<bool>) -> bool {
-    let Ok((socket, _)) = tokio_tungstenite::connect_async(ws_url).await else { return false; };
-    let (mut sink, mut stream) = socket.split();
-    let hello = store.host_hello(options.allow_cwds.iter().map(|p| p.to_string_lossy().into_owned()).collect(), Some("Headless".into()));
-    if sink.send(WsMessage::Text(hello.to_string().into())).await.is_err() { return false; }
-    let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
-    let pending: PendingPerms = Arc::new(Mutex::new(HashMap::new()));
-    let cache = Arc::new(Mutex::new(crate::permission::PermissionCache::default()));
-    let running: Arc<Mutex<HashMap<String, watch::Sender<bool>>>> = Arc::new(Mutex::new(HashMap::new()));
-    loop {
-        tokio::select! {
-            _ = stop_rx.changed() => { if *stop_rx.borrow() { return true; } }
-            Some(value) = out_rx.recv() => { if sink.send(WsMessage::Text(value.to_string().into())).await.is_err() { return false; } }
-            frame = stream.next() => match frame {
-                Some(Ok(WsMessage::Ping(data))) => { if sink.send(WsMessage::Pong(data)).await.is_err() { return false; } }
-                Some(Ok(WsMessage::Text(text))) => { if handle_frame(&text, &out_tx, callbacks, status, active, &running, &pending, &cache, options).await { return true; } }
-                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => return false,
-                _ => {}
-            }
-        }
-    }
-}
-
-async fn handle_frame(raw: &str, out: &mpsc::Sender<Value>, callbacks: &Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>, status: &Arc<Mutex<PairStatus>>, active: &Arc<Mutex<ActiveRuns>>, running: &Arc<Mutex<HashMap<String, watch::Sender<bool>>>>, pending: &PendingPerms, cache: &Arc<Mutex<crate::permission::PermissionCache>>, options: &HostRuntimeOptions) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else { return false; };
-    match value["type"].as_str() {
-        Some("host_ready") => {
-            status.lock().unwrap().online = true;
-            if let Some(cb) = callbacks.lock().unwrap().as_ref() { cb.on_status(true, value["host_id"].as_str().map(str::to_string)); }
-            let snapshots = active.lock().unwrap().snapshots();
-            let _ = out.send(json!({"type":"host_runs_sync","active_runs":snapshots.iter().map(|r|json!({"session_id":r.session_id,"run_id":r.run_id,"last_host_seq":r.last_host_seq})).collect::<Vec<_>>() })).await;
-            let (_, replay) = active.lock().unwrap().sync();
-            for frame in replay { let _ = out.send(frame).await; }
-        }
-        Some("force_logout") | Some("host_superseded") => return true,
-        Some("permission_reply") => {
-            if let (Some(id), Some(choice)) = (value["req_id"].as_str(), value["option_id"].as_str()) { if let Some(tx) = pending.lock().unwrap().remove(id) { let _ = tx.send(choice.to_string()); } }
-        }
-        Some("prompt_cancel") => {
-            if let Some(sid) = value["session_id"].as_str() { if let Some(tx) = running.lock().unwrap().get(sid) { let _ = tx.send(true); } }
-        }
-        Some("prompt_start") => {
-            if let Ok(mut msg) = serde_json::from_value::<PromptStartMsg>(value) {
-                let sid = msg.session_id.clone();
-                let run_id = msg.run_id.unwrap_or_else(Uuid::new_v4);
-                msg.run_id = Some(run_id);
-                if !mcp_policy_allowed(&msg) {
-                    let _ = out.send(json!({"type":"session_update","session_id":sid,"run_id":run_id,"kind":"prompt_done","error":"MCP server policy violation","policy_violation":true})).await;
-                    return false;
-                }
-                let (cancel, cancel_rx) = watch::channel(false);
-                running.lock().unwrap().insert(sid.clone(), cancel);
-                active.lock().unwrap().register(sid.clone(), run_id);
-                let (event_tx, mut event_rx) = mpsc::channel::<Value>(128);
-                let transport = out.clone();
-                let active_for_events = active.clone();
-                let event_sid = sid.clone();
-                tokio::spawn(async move {
-                    while let Some(mut event) = event_rx.recv().await {
-                        if matches!(event["type"].as_str(), Some("session_update" | "agent_status" | "agent_models")) { event["session_id"] = json!(event_sid); event["run_id"] = json!(run_id); }
-                        let prepared = active_for_events.lock().unwrap().push_event(&event_sid, event);
-                        if let Some(frame) = prepared { let _ = transport.send(frame).await; }
-                    }
-                });
-                let pending_clone = pending.clone();
-                let cache_clone = cache.clone();
-                let running_clone = running.clone();
-                let options_clone = options.clone();
-                tokio::spawn(async move {
-                    let (prepared, proxy) = prepare_prompt(msg, &options_clone).await;
-                    acp_client::run_prompt_task(prepared, event_tx, pending_clone, cache_clone, cancel_rx).await;
-                    drop(proxy);
-                    running_clone.lock().unwrap().remove(&sid);
-                });
-            }
-        }
-        Some("wakeup_start") => {
-            let out_clone = out.clone(); let pending_clone = pending.clone(); let cache_clone = cache.clone();
-            tokio::spawn(async move { let _ = start_wakeup(value, out_clone, pending_clone, cache_clone).await; });
-        }
-        _ => { if let Some(cb) = callbacks.lock().unwrap().as_ref() { cb.on_local_event(value); } }
-    }
-    false
-}
-
-fn mcp_policy_allowed(msg: &PromptStartMsg) -> bool {
-    msg.allowed_mcp_prefix.as_deref().map(|prefix| msg.mcp_servers.iter().all(|server| server["name"].as_str().unwrap_or("").starts_with(prefix))).unwrap_or(true)
-}
-
-async fn prepare_prompt(mut msg: PromptStartMsg, options: &HostRuntimeOptions) -> (PromptStartMsg, Option<LoopbackProxy>) {
-    let mut proxy = None;
-    if let Some(token) = msg.worker_progress_token.clone() {
-        if let Ok(next) = LoopbackProxy::start(msg.server_http_url.clone().unwrap_or_default(), token, true).await {
-            inject_bridge(&mut msg, &next, "worker");
-            proxy = Some(next);
-        }
-    }
-    if msg.permission_policy.is_empty() { msg.permission_policy = if options.trust_agents { "allow_all" } else { "auto_read" }.into(); }
-    (msg, proxy)
-}
-
-fn inject_bridge(msg: &mut PromptStartMsg, proxy: &LoopbackProxy, mode: &str) {
-    // 仅向 --mcp-bridge MCP 子进程注入一次性回环 nonce，避免暴露给 agent 自身的通用环境变量；
-    // env 按 ACP v1 McpServerStdio 规范传 [{ name, value }] 数组（codex-acp 严格校验，agy acp 亦支持）。
-    msg.mcp_servers.push(json!({
-        "name": "chat-supervisor",
-        "command": std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "chat-host".into()),
-        "args": ["--mcp-bridge", "--proxy", proxy.url(), "--mode", mode],
-        "env": [
-            { "name": "CHAT_BRIDGE_NONCE", "value": proxy.nonce() },
-            { "name": "CHAT_MCP_PROXY_URL", "value": proxy.url() },
-            { "name": "CHAT_MCP_PROXY_NONCE", "value": proxy.nonce() },
-            { "name": "CHAT_MCP_MODE", "value": mode }
-        ]
-    }));
-}
-
-const MAX_WAKEUP_FINAL_TEXT_BYTES: usize = 16_384;
-
-struct WakeupCollector {
-    status: String,
-    error_msg: Option<String>,
-    final_text: String,
-    active_turn_key: Option<String>,
-    active_turn_start: usize,
-}
-
-impl WakeupCollector {
-    fn new() -> Self {
-        Self {
-            status: "ok".to_string(),
-            error_msg: None,
-            final_text: String::new(),
-            active_turn_key: None,
-            active_turn_start: 0,
-        }
-    }
-
-    fn begin_turn(&mut self, turn_key: &str, incoming: &str) {
-        if !self.final_text.is_empty()
-            && !self.final_text.ends_with('\n')
-            && !incoming.starts_with('\n')
-        {
-            push_utf8_capped(&mut self.final_text, "\n", MAX_WAKEUP_FINAL_TEXT_BYTES);
-        }
-        self.active_turn_key = Some(turn_key.to_string());
-        self.active_turn_start = self.final_text.len();
-    }
-
-    /// 处理单条宿主事件；若触发 `policy_violation` 返回 `true` 以便立即取消本轮唤醒。
-    fn observe(&mut self, event: &Value) -> bool {
-        if event["policy_violation"].as_bool() == Some(true)
-            || event["kind"].as_str() == Some("policy_violation")
-        {
-            self.status = "policy_violation".into();
-            self.error_msg = event["error"].as_str().map(str::to_string).or(self.error_msg.take());
-            return true;
-        }
-        match event["kind"].as_str() {
-            Some("prompt_done") => {
-                if let Some(err) = event["error"].as_str().filter(|s| !s.is_empty()) {
-                    if self.status == "ok" {
-                        self.status = "error".into();
-                        self.error_msg = Some(err.to_string());
+        if let (Some(auth), Some(srv_id)) = (online_auth, appr.server_approval_id.clone()) {
+            if let Some(tok) = auth.host_token.as_deref() {
+                let url = format!(
+                    "{}/v1/host-runtime/approvals/{srv_id}/resolve",
+                    auth.server_url.trim_end_matches('/')
+                );
+                let resp = http_client()
+                    .post(&url)
+                    .bearer_auth(tok)
+                    .json(&json!({
+                        "decision": decision,
+                        "decided_by_name": decided_by_name,
+                    }))
+                    .send()
+                    .await;
+                if let Ok(r) = resp {
+                    if r.status() == reqwest::StatusCode::CONFLICT {
+                        let body: Value = r.json().await.unwrap_or_default();
+                        let win_status = body["approval"]["status"]
+                            .as_str()
+                            .unwrap_or("cancelled");
+                        let win_by = body["approval"]["decided_by_name"].as_str();
+                        let _ = self
+                            .engine
+                            .apply_approval_decision(&appr.id, win_status, win_by);
+                        return Err("already_resolved: 该审批已被其他成员抢先处理".into());
                     }
                 }
             }
-            Some("text_delta") => {
-                let turn_key = event["turn_key"].as_str().filter(|s| !s.is_empty());
-                if let Some(full) = event["text"].as_str() {
-                    if let Some(tk) = turn_key {
-                        if self.active_turn_key.as_deref() == Some(tk) {
-                            self.final_text.truncate(self.active_turn_start);
-                        } else {
-                            self.begin_turn(tk, full);
+        }
+
+        let resolved = self
+            .engine
+            .apply_approval_decision(&appr.id, decision, decided_by_name.as_deref())?
+            .ok_or_else(|| "already_resolved: 该审批已处理".to_string())?;
+        Ok(approval_to_view(
+            &resolved,
+            &self.engine.host_id(),
+            self.engine.supervisor_bot_id().as_deref(),
+        ))
+    }
+
+    /// 处理一条服务端投递的 `supervisor_inbox_msg`（独立公开方法，便于单测验证回声去重！）。
+    /// 返回 `(should_ack_seq, was_echo_hit)`。
+    pub async fn handle_inbox_message(&self, v: &Value) -> (Option<(String, i64)>, bool) {
+        let conv_id = match v["conversation_id"].as_str() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return (None, false),
+        };
+        let msg_id = match v["message_id"].as_str() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return (None, false),
+        };
+        let seq = v["seq"].as_i64().unwrap_or(0);
+        let client_msg_id = v["client_msg_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        // 1. 回声命中：桌面端已零延迟本机执行 -> 仅绑定 server_msg_id 并放行 pending_replies，绝不二次唤醒！
+        if let Some(ref cmid) = client_msg_id {
+            if let Ok(Some(_)) = self.store.get_processed_by_client_id(cmid) {
+                let _ = self.store.bind_processed_server_id(cmid, &msg_id, seq);
+                self.engine.emit_local(json!({
+                    "type": "message_id_bound",
+                    "conversation_id": conv_id,
+                    "client_msg_id": cmid,
+                    "server_msg_id": msg_id,
+                    "server_seq": seq,
+                }));
+                // 同步绑定活跃子代理的 source_server_msg_id，便于完成后准确引用
+                if let Ok(runs) = self.store.list_active_subagent_runs(Some(&conv_id)) {
+                    for mut r in runs {
+                        if r.source_client_msg_id.as_deref() == Some(cmid.as_str())
+                            && r.source_server_msg_id.is_none()
+                        {
+                            r.source_server_msg_id = Some(msg_id.clone());
+                            let _ = self.store.upsert_subagent_run(&r);
                         }
                     }
-                    push_utf8_capped(&mut self.final_text, full, MAX_WAKEUP_FINAL_TEXT_BYTES);
-                } else if let Some(delta) = event["delta"].as_str().filter(|s| !s.is_empty()) {
-                    if let Some(tk) = turn_key {
-                        if self.active_turn_key.as_deref() != Some(tk) {
-                            self.begin_turn(tk, delta);
+                }
+                if let Ok(ready) = self.store.mark_replies_ready_for_source(cmid, &msg_id) {
+                    for reply in ready {
+                        self.emit_reply_status(&reply);
+                        self.sync_pending_reply(reply).await;
+                    }
+                }
+                return (Some((conv_id, seq)), true);
+            }
+        }
+
+        // 2. 服务端 ID 幂等去重
+        if let Ok(Some(_)) = self.store.get_processed_by_server_id(&msg_id) {
+            return (Some((conv_id, seq)), false);
+        }
+
+        // 3. 全新远程消息（来自 Web / 手机 / 群聊其他成员）
+        let now = Utc::now().to_rfc3339();
+        let _ = self.store.record_processed_message(&ProcessedMessage {
+            dedupe_key: format!("server:{msg_id}"),
+            conversation_id: conv_id.clone(),
+            client_msg_id: client_msg_id.clone(),
+            server_msg_id: Some(msg_id.clone()),
+            server_seq: Some(seq),
+            created_at: now.clone(),
+        });
+        let content = v["content"].as_str().unwrap_or("").to_string();
+        let sender_id = v["sender_id"].as_str().unwrap_or("").to_string();
+        let sender_name = v["sender_name"]
+            .as_str()
+            .or_else(|| v["sender_username"].as_str())
+            .unwrap_or("用户")
+            .to_string();
+        let _ = self.store.record_cached_message(&CachedMessage {
+            id: msg_id.clone(),
+            conversation_id: conv_id.clone(),
+            seq,
+            sender_id: sender_id.clone(),
+            sender_name: sender_name.clone(),
+            content: content.clone(),
+            created_at: v["created_at"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or(now),
+        });
+
+        self.engine.trigger_wakeup(WakeupRequest {
+            conversation_id: conv_id.clone(),
+            conv_type: v["conv_type"].as_str().unwrap_or("dm").to_string(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: client_msg_id.unwrap_or_default(),
+            source_server_msg_id: Some(msg_id),
+            requester_user_id: sender_id,
+            requester_name: sender_name,
+            requester_host_role: v["sender_host_role"].as_str().map(str::to_owned),
+            content,
+            reply_to_id: v["reply_to_id"].as_str().map(str::to_owned),
+            extra_subagent_refs: Vec::new(),
+        });
+        (Some((conv_id, seq)), false)
+    }
+
+    fn emit_reply_status(&self, r: &PendingReply) {
+        self.engine.emit_local(json!({
+            "type": "reply_status_updated",
+            "id": r.id,
+            "conversation_id": r.conversation_id,
+            "reply_client_msg_id": r.reply_client_msg_id,
+            "status": r.status,
+            "server_msg_id": r.server_msg_id,
+            "error_text": r.error_text,
+        }));
+    }
+
+    pub async fn flush_ready_replies(&self) {
+        let ready = self
+            .store
+            .list_pending_replies(None, Some("ready"))
+            .unwrap_or_default();
+        for reply in ready {
+            self.sync_pending_reply(reply).await;
+        }
+    }
+
+    pub async fn sync_pending_reply(&self, reply: PendingReply) {
+        let Some(auth) = self.auth.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(token) = auth.host_token.as_deref() else {
+            return;
+        };
+        let url = format!(
+            "{}/v1/host-runtime/messages",
+            auth.server_url.trim_end_matches('/')
+        );
+        let mut payload = json!({
+            "conversation_id": reply.conversation_id,
+            "content": reply.content,
+            "client_msg_id": reply.reply_client_msg_id,
+        });
+        if let Some(ref rt) = reply.reply_to_server_msg_id {
+            payload["reply_to_id"] = json!(rt);
+        }
+        if reply.subagent_refs.is_array()
+            && !reply.subagent_refs.as_array().unwrap().is_empty()
+        {
+            payload["subagent_refs"] = reply.subagent_refs.clone();
+        }
+        match http_client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let body: Value = resp.json().await.unwrap_or_default();
+                let srv_id = body["id"].as_str();
+                if let Ok(Some(u)) = self.store.update_pending_reply_status(
+                    &reply.id,
+                    "synced",
+                    srv_id,
+                    None,
+                    true,
+                ) {
+                    self.emit_reply_status(&u);
+                }
+            }
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::BAD_REQUEST
+                ) =>
+            {
+                let code = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                let err = format!("同步被拒绝 ({code})：{msg}");
+                if let Ok(Some(u)) = self.store.update_pending_reply_status(
+                    &reply.id,
+                    "local_only",
+                    None,
+                    Some(&err),
+                    true,
+                ) {
+                    self.emit_reply_status(&u);
+                }
+            }
+            Ok(resp) => {
+                let err = format!("暂未同步 ({})", resp.status());
+                let _ = self.store.update_pending_reply_status(
+                    &reply.id,
+                    "ready",
+                    None,
+                    Some(&err),
+                    true,
+                );
+            }
+            Err(e) => {
+                let err = format!("网络错误：{e}");
+                let _ = self.store.update_pending_reply_status(
+                    &reply.id,
+                    "ready",
+                    None,
+                    Some(&err),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub async fn sync_approval_to_server(&self, mut appr: ApprovalRequest) {
+        if appr.server_approval_id.is_some() {
+            return;
+        }
+        let Some(auth) = self.auth.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(token) = auth.host_token.as_deref() else {
+            return;
+        };
+        let url = format!(
+            "{}/v1/host-runtime/approvals",
+            auth.server_url.trim_end_matches('/')
+        );
+        let resp = http_client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(&json!({
+                "id": appr.id,
+                "conversation_id": appr.conversation_id,
+                "subagent_run_id": appr.subagent_run_id.clone().unwrap_or_default(),
+                "identity_name": appr.identity_name,
+                "project_name": appr.project_name,
+                "tool_kind": appr.tool_kind,
+                "tool_title": appr.tool_title,
+                "command_preview": appr.command_preview,
+                "expires_at": appr.expires_at,
+                "client_msg_id": format!("appr-{}", appr.id),
+            }))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(body) = r.json::<Value>().await {
+                    if let Some(sid) = body["approval"]["id"].as_str() {
+                        appr.server_approval_id = Some(sid.to_string());
+                        let _ = self.store.upsert_approval(&appr);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_unsynced_approvals(&self) {
+        let pending = self.store.list_approvals(None, true).unwrap_or_default();
+        for a in pending {
+            if a.server_approval_id.is_none() {
+                self.sync_approval_to_server(a).await;
+            }
+        }
+    }
+
+    async fn connection_loop(&self, mut stop_rx: watch::Receiver<bool>, legacy: bool) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            if *stop_rx.borrow() || !self.local_policy().cloud_control_enabled {
+                break;
+            }
+            let Some(mut auth) = self.auth.lock().unwrap().clone() else {
+                if !legacy {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
                         }
                     }
-                    push_utf8_capped(&mut self.final_text, delta, MAX_WAKEUP_FINAL_TEXT_BYTES);
                 }
-                if event["done"].as_bool() == Some(true)
-                    && turn_key.is_some()
-                    && self.active_turn_key.as_deref() == turn_key
+                continue;
+            };
+            let cb = self.callbacks();
+            let ws_url = match ticket_and_ws(&mut auth, cb.as_deref()).await {
+                Ok(url) => url,
+                Err(_) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(20));
+                    continue;
+                }
+            };
+            *self.auth.lock().unwrap() = Some(auth.clone());
+            backoff = Duration::from_secs(1);
+            let ended = self.run_connection(&auth, &ws_url, &mut stop_rx).await;
+            self.status.lock().unwrap().online = false;
+            self.engine.set_bridge(EngineBridge::default());
+            if let Some(cb) = self.callbacks() {
+                cb.on_status(false, auth.host_id.clone());
+            }
+            if ended || !self.local_policy().cloud_control_enabled {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(20));
+        }
+    }
+
+    async fn run_connection(
+        &self,
+        auth: &HostAuthStore,
+        ws_url: &str,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let Ok((socket, _)) = tokio_tungstenite::connect_async(ws_url).await else {
+            return false;
+        };
+        let (mut sink, mut stream) = socket.split();
+        let roots = if self.options.allow_cwds.is_empty() {
+            dirs::roots()
+        } else {
+            self.options
+                .allow_cwds
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        };
+        let hello = auth.host_hello(roots, None);
+        if sink
+            .send(WsMessage::Text(hello.to_string().into()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+        loop {
+            tokio::select! {
+                biased;
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        let _ = sink.send(WsMessage::Close(None)).await;
+                        return true;
+                    }
+                }
+                Some(value) = out_rx.recv() => {
+                    if sink.send(WsMessage::Text(value.to_string().into())).await.is_err() {
+                        return false;
+                    }
+                }
+                frame = stream.next() => match frame {
+                    Some(Ok(WsMessage::Ping(data))) => {
+                        if sink.send(WsMessage::Pong(data)).await.is_err() {
+                            return false;
+                        }
+                    }
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if self.handle_frame(&text, auth, &out_tx).await {
+                            let _ = sink.send(WsMessage::Close(None)).await;
+                            return true;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => return false,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn install_online_bridge(&self, auth: &HostAuthStore, out_tx: &mpsc::Sender<Value>) {
+        let tx_act = out_tx.clone();
+        let tx_stream = out_tx.clone();
+        let rt_reply = self.clone();
+        let rt_appr = self.clone();
+        let base_url = auth.server_url.trim_end_matches('/').to_string();
+        let host_token = auth.host_token.clone();
+        let base_del = base_url.clone();
+        let tok_del = host_token.clone();
+
+        self.engine.set_bridge(EngineBridge {
+            on_remote_activity: Some(Arc::new(move |ev| {
+                let _ = tx_act.try_send(ev);
+            })),
+            on_remote_stream: Some(Arc::new(move |run_id, seq, event| {
+                let _ = tx_stream.try_send(json!({
+                    "type": "subagent_stream",
+                    "run_id": run_id,
+                    "seq": seq,
+                    "event": event,
+                }));
+            })),
+            on_sync_reply: Some(Arc::new(move |reply| {
+                let rt = rt_reply.clone();
+                Box::pin(async move {
+                    rt.sync_pending_reply(reply).await;
+                })
+            })),
+            on_sync_approval: Some(Arc::new(move |appr| {
+                let rt = rt_appr.clone();
+                Box::pin(async move {
+                    rt.sync_approval_to_server(appr).await;
+                })
+            })),
+            fetch_recent: Some(Arc::new(move |conv_id, limit| {
+                let base = base_url.clone();
+                let tok = host_token.clone();
+                Box::pin(async move {
+                    let tok = tok?;
+                    let resp = http_client()
+                        .get(format!(
+                            "{base}/v1/host-runtime/conversations/{conv_id}/recent?limit={limit}"
+                        ))
+                        .bearer_auth(tok)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.json::<Vec<Value>>().await.ok()
+                })
+            })),
+            delegate_supervisor: Some(Arc::new(move |ctx, mut args| {
+                let base = base_del.clone();
+                let tok = tok_del.clone();
+                Box::pin(async move {
+                    let tok = tok.ok_or_else(|| "缺少 host_token，无法跨机委派".to_string())?;
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.entry("conversation_id")
+                            .or_insert_with(|| json!(ctx.conversation_id));
+                        if Uuid::parse_str(&ctx.requester_user_id).is_ok() {
+                            obj.entry("requester_user_id")
+                                .or_insert_with(|| json!(ctx.requester_user_id));
+                        }
+                        if obj.get("goal").is_none() {
+                            if let Some(p) = obj.get("prompt").cloned() {
+                                obj.insert("goal".into(), p);
+                            }
+                        }
+                    }
+                    let resp = http_client()
+                        .post(format!("{base}/v1/host-runtime/delegations"))
+                        .bearer_auth(tok)
+                        .json(&args)
+                        .send()
+                        .await
+                        .map_err(|e| format!("委派请求失败：{e}"))?;
+                    let status = resp.status();
+                    let body: Value = resp.json().await.unwrap_or_default();
+                    if !status.is_success() {
+                        return Err(format!("委派被拒绝 ({status})：{body}"));
+                    }
+                    Ok(body)
+                })
+            })),
+        });
+    }
+
+    async fn handle_frame(
+        &self,
+        raw: &str,
+        auth: &HostAuthStore,
+        out: &mpsc::Sender<Value>,
+    ) -> bool {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            return false;
+        };
+        match v["type"].as_str() {
+            Some("host_ready") => {
+                let hid = v["host_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| auth.host_id.clone());
                 {
-                    self.active_turn_key = None;
+                    let mut st = self.status.lock().unwrap();
+                    st.online = true;
+                    if hid.is_some() {
+                        st.host_id = hid.clone();
+                    }
+                }
+                if let Some(ref h) = hid {
+                    self.engine.set_host_id(h.clone());
+                }
+                self.install_online_bridge(auth, out);
+                if let Some(cb) = self.callbacks() {
+                    cb.on_status(true, hid);
+                }
+                let rt = self.clone();
+                tokio::spawn(async move {
+                    rt.flush_ready_replies().await;
+                    rt.flush_unsynced_approvals().await;
+                });
+            }
+            Some("force_logout") | Some("host_superseded") => return true,
+            Some("host_grants_sync") => {
+                let version = v["grants_version"].as_i64().unwrap_or(1);
+                let ttl = v["ttl_secs"].as_i64().unwrap_or(86_400);
+                let grants: Vec<GrantEntry> = v["grants"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|g| {
+                                Some(GrantEntry {
+                                    user_id: g["user_id"].as_str()?.to_string(),
+                                    role: g["role"].as_str()?.to_string(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = self.store.replace_grants(&grants, version, ttl);
+            }
+            Some("supervisor_config_sync") => {
+                let bot_id = v["supervisor"]["bot_user_id"].as_str().map(str::to_owned);
+                self.engine.set_supervisor_bot_id(bot_id);
+                let _ = self
+                    .store
+                    .put_kv("remote_supervisor_meta", &v["supervisor"].to_string());
+            }
+            Some("supervisor_inbox_msg") => {
+                let (ack, _echo) = self.handle_inbox_message(&v).await;
+                if let Some((conv_id, seq)) = ack {
+                    let _ = out
+                        .send(json!({
+                            "type": "supervisor_inbox_ack",
+                            "conversation_id": conv_id,
+                            "seq": seq,
+                        }))
+                        .await;
                 }
             }
-            Some("agent_text") => {
-                if let Some(chunk) = event["text"].as_str().or_else(|| event["delta"].as_str()) {
-                    push_utf8_capped(&mut self.final_text, chunk, MAX_WAKEUP_FINAL_TEXT_BYTES);
+            Some("rpc_call") => {
+                let req_id = v["req_id"].as_str().unwrap_or("").to_string();
+                let method = v["method"].as_str().unwrap_or("").to_string();
+                let params = v["params"].clone();
+                let rt = self.clone();
+                let out_tx = out.clone();
+                tokio::spawn(async move {
+                    let res = rt.handle_rpc(&method, params).await;
+                    let frame = match res {
+                        Ok(data) => json!({ "type": "rpc_result", "req_id": req_id, "ok": true, "data": data }),
+                        Err(err) => json!({ "type": "rpc_result", "req_id": req_id, "ok": false, "error": err }),
+                    };
+                    let _ = out_tx.send(frame).await;
+                });
+            }
+            Some("subagent_subscribe") => {
+                if let Some(run_id) = v["run_id"].as_str() {
+                    let after = v["after_seq"].as_i64();
+                    if let Ok(turns) = self.store.list_subagent_turns(run_id, after, 200) {
+                        for t in turns {
+                            let _ = out.try_send(json!({
+                                "type": "subagent_stream",
+                                "run_id": run_id,
+                                "seq": t.seq,
+                                "event": { "kind": "turn", "turn": t },
+                            }));
+                        }
+                    }
+                    self.engine.subscribe_remote_stream(run_id);
+                }
+            }
+            Some("subagent_unsubscribe") => {
+                if let Some(run_id) = v["run_id"].as_str() {
+                    self.engine.unsubscribe_remote_stream(run_id);
+                }
+            }
+            Some("approval_resolved") => {
+                if let (Some(aid), Some(st)) =
+                    (v["approval_id"].as_str(), v["status"].as_str())
+                {
+                    let by = v["decided_by_name"].as_str();
+                    let _ = self.engine.apply_approval_decision(aid, st, by);
+                }
+            }
+            Some("delegation_dispatch") => {
+                let d = &v["delegation"];
+                let del_id = d["id"].as_str().unwrap_or("");
+                let conv = d["conversation_id"]
+                    .as_str()
+                    .unwrap_or("delegation")
+                    .to_string();
+                let goal = d["goal"].as_str().unwrap_or("");
+                let title = d["title"].as_str().unwrap_or("跨机委派");
+                self.engine.trigger_wakeup(WakeupRequest {
+                    conversation_id: conv,
+                    conv_type: "delegation".into(),
+                    trigger_kind: "delegation".into(),
+                    source_client_msg_id: String::new(),
+                    source_server_msg_id: None,
+                    requester_user_id: d["source_supervisor_id"]
+                        .as_str()
+                        .unwrap_or("delegation")
+                        .into(),
+                    requester_name: "远程主管".into(),
+                    requester_host_role: Some("operator".into()),
+                    content: format!("委派 ID: {del_id}\n标题: {title}\n目标: {goal}"),
+                    reply_to_id: None,
+                    extra_subagent_refs: Vec::new(),
+                });
+            }
+            Some("delegation_result") => {
+                let d = &v["delegation"];
+                if let Some(conv) = d["conversation_id"].as_str() {
+                    let state = d["state"].as_str().unwrap_or("completed");
+                    let summary = d["result_summary"]
+                        .as_str()
+                        .or_else(|| d["error_text"].as_str())
+                        .unwrap_or("");
+                    self.engine.trigger_wakeup(WakeupRequest {
+                        conversation_id: conv.to_string(),
+                        conv_type: "dm".into(),
+                        trigger_kind: "subagent_done".into(),
+                        source_client_msg_id: String::new(),
+                        source_server_msg_id: None,
+                        requester_user_id: "delegation".into(),
+                        requester_name: "远程主管".into(),
+                        requester_host_role: Some("owner".into()),
+                        content: format!(
+                            "跨机委派「{}」({}) 结果：{state}\n{summary}",
+                            d["title"].as_str().unwrap_or(""),
+                            d["id"].as_str().unwrap_or("")
+                        ),
+                        reply_to_id: None,
+                        extra_subagent_refs: Vec::new(),
+                    });
                 }
             }
             _ => {}
@@ -372,105 +1128,275 @@ impl WakeupCollector {
         false
     }
 
-    fn finish(self) -> (String, Option<String>, String) {
-        (self.status, self.error_msg, self.final_text)
-    }
-}
-
-fn push_utf8_capped(buf: &mut String, s: &str, max_bytes: usize) {
-    let remaining = max_bytes.saturating_sub(buf.len());
-    if remaining == 0 || s.is_empty() {
-        return;
-    }
-    if s.len() <= remaining {
-        buf.push_str(s);
-        return;
-    }
-    let mut end = remaining;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    buf.push_str(&s[..end]);
-}
-
-async fn start_wakeup(value: Value, out: mpsc::Sender<Value>, pending: PendingPerms, cache: Arc<Mutex<crate::permission::PermissionCache>>) -> Result<(), String> {
-    let wakeup_id = value["wakeup_id"].as_str().unwrap_or("").to_string();
-    let brain_session_id = value["brain_session_id"].as_str().unwrap_or("").to_string();
-    let token = value["wakeup_token"].as_str().unwrap_or("").to_string();
-    let base = value["tool_base_url"].as_str().or_else(|| value["server_url"].as_str()).unwrap_or("").to_string();
-    let proxy = LoopbackProxy::start(base, token, false).await?;
-    let agent = match &value["agent"] {
-        Value::Object(map) => AgentConfig { id: map.get("id").and_then(Value::as_str).map(str::to_string), preset: map.get("preset").and_then(Value::as_str).unwrap_or("supervisor").into(), cmd: map.get("cmd").and_then(Value::as_str).unwrap_or("").into(), env: map.get("env").and_then(Value::as_object).map(|env| env.iter().filter_map(|(k,v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default() },
-        Value::String(cmd) => AgentConfig { id: None, preset: "supervisor".into(), cmd: cmd.clone(), env: HashMap::new() },
-        _ => AgentConfig { id: None, preset: "supervisor".into(), cmd: String::new(), env: HashMap::new() },
-    };
-    let empty_cwd = host_data_dir().join("supervisor-empty").join(Uuid::new_v4().simple().to_string());
-    let _ = std::fs::create_dir_all(&empty_cwd);
-    let mut msg = PromptStartMsg {
-        run_id: Some(Uuid::new_v4()),
-        session_id: brain_session_id.clone(),
-        acp_session_key: None,
-        cwd: empty_cwd.to_string_lossy().into(),
-        agent,
-        model: value["model"].as_str().unwrap_or("").into(),
-        thinking_level: String::new(),
-        permission_policy: "ask".into(),
-        text: value["prompt"].as_str().unwrap_or("").into(),
-        files: Vec::new(),
-        attachments: Vec::new(),
-        supervisor_mode: true,
-        wakeup_id: Some(wakeup_id.clone()),
-        wakeup_token: value["wakeup_token"].as_str().map(str::to_string),
-        server_http_url: value["tool_base_url"].as_str().map(str::to_string),
-        worker_progress_token: None,
-        use_worktree: false,
-        task_id: None,
-        base_branch: None,
-        mcp_servers: Vec::new(),
-        allowed_mcp_prefix: value["allowed_mcp_prefix"].as_str().map(str::to_string).or_else(|| Some("chat-supervisor".into())),
-        system_prompt: None,
-    };
-    inject_bridge(&mut msg, &proxy, "supervisor");
-    let (event_tx, mut event_rx) = mpsc::channel::<Value>(128);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let transport = out.clone();
-    let collector = tokio::spawn(async move {
-        let mut state = WakeupCollector::new();
-        while let Some(event) = event_rx.recv().await {
-            if state.observe(&event) {
-                let _ = cancel_tx.send(true);
+    pub async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            "host_status" => Ok(json!({
+                "status": self.status(),
+                "host_id": self.engine.host_id(),
+                "os": crate::host_os_label(),
+                "active_subagents": self.store.list_active_subagent_runs(None)?.len(),
+                "protocol_version": 2,
+            })),
+            "subagent_list" => {
+                let conv = params["conversation_id"].as_str();
+                let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+                let runs = self.store.list_subagent_runs(conv, limit)?;
+                Ok(json!({ "runs": runs }))
             }
-            let _ = transport.send(event).await;
+            "subagent_detail" => {
+                let run_id = params["run_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 run_id")?;
+                let run = self
+                    .store
+                    .get_subagent_run(run_id)?
+                    .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
+                let turns = self.store.list_subagent_turns(run_id, None, 500)?;
+                Ok(json!({ "run": run, "turns": turns }))
+            }
+            "brain_history" => {
+                let conv = params["conversation_id"].as_str();
+                let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
+                let runs = self.store.list_brain_runs(conv, limit)?;
+                let mut detailed = Vec::with_capacity(runs.len());
+                for run in runs {
+                    let events = self.store.list_brain_events(&run.id, 200)?;
+                    let mut val = serde_json::to_value(&run).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("events".into(), json!(events));
+                    }
+                    detailed.push(val);
+                }
+                Ok(json!({ "runs": detailed }))
+            }
+            "subagent_cancel" => {
+                let run_id = params["run_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 run_id")?;
+                let reason = params["reason"].as_str();
+                self.engine.cancel_subagent(run_id, reason)?;
+                Ok(json!({ "ok": true }))
+            }
+            "subagent_followup" => {
+                let run_id = params["run_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 run_id")?;
+                let prompt = params["prompt"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 prompt")?;
+                let model = params["model"].as_str().map(str::to_owned);
+                let thinking = params["thinking_level"].as_str().map(str::to_owned);
+                self.engine
+                    .followup_subagent(run_id, prompt, model, thinking, None)
+                    .await
+            }
+            "list_dir" => dirs::list_dir(params["path"].as_str().unwrap_or("")),
+            "read_file" => dirs::read_file(
+                params["path"].as_str().unwrap_or(""),
+                params["cwd"].as_str(),
+                &self.options.allow_cwds,
+            ),
+            "probe_workspace" => {
+                command::probe_workspace(params["cwd"].as_str().unwrap_or("")).await
+            }
+            "git_checkout" => {
+                command::git_checkout(
+                    params["cwd"].as_str().unwrap_or(""),
+                    params["branch"].as_str().unwrap_or(""),
+                )
+                .await
+            }
+            "probe_agent" => {
+                let preset = params["preset"].as_str().unwrap_or("");
+                let cmd = params["cmd"].as_str().unwrap_or("");
+                let env: HashMap<String, String> = params["env"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                probe_agent_full(preset, cmd, &env).await
+            }
+            "ensure_agent" => {
+                let prog = params["cmd"]
+                    .as_str()
+                    .or_else(|| params["program"].as_str())
+                    .unwrap_or("");
+                let Some(spec) = adapters::lookup_npm_adapter(prog) else {
+                    return Err("不在内置 npm adapter 白名单中".into());
+                };
+                let (_tx, mut rx) = watch::channel(false);
+                let path =
+                    adapters::ensure_npm_adapter(spec, &self.data_dir, Some(&mut rx)).await?;
+                Ok(json!({ "installed": true, "path": path.to_string_lossy() }))
+            }
+            other => Err(format!("不支持的 RPC 方法：{other}")),
         }
-        state.finish()
-    });
-    acp_client::run_prompt_task(msg, event_tx, pending, cache, cancel_rx).await;
-    let (status, error_msg, final_text) = collector.await.unwrap_or_else(|_| ("error".into(), Some("collector failed".into()), String::new()));
-    let _ = out.send(json!({
-        "type": "wakeup_done",
-        "wakeup_id": wakeup_id,
-        "brain_session_id": brain_session_id,
-        "status": status,
-        "final_text": final_text,
-        "error": error_msg,
-    })).await;
-    drop(proxy);
-    let _ = std::fs::remove_dir_all(&empty_cwd);
-    Ok(())
+    }
+
+    pub async fn authorize_legacy_prompt(
+        &self,
+        msg: &mut crate::PromptStartMsg,
+    ) -> Result<(), String> {
+        let policy = self.local_policy();
+        security::apply_permission_policy(msg, policy.allow_all_local);
+        let gate = ExecGateOptions {
+            trust_agents: self.options.trust_agents,
+            allow_cwds: self.options.allow_cwds.clone(),
+        };
+        let cb = self.callbacks();
+        security::authorize_prompt_exec(&self.store, msg, &gate, cb.as_deref()).await
+    }
+}
+
+pub async fn probe_agent_full(
+    preset: &str,
+    cmd: &str,
+    env: &HashMap<String, String>,
+) -> Result<Value, String> {
+    if security::has_unsafe_probe_env(env) {
+        return Err("探测环境变量包含危险键（PATH/LD_*/NODE_OPTIONS 等），已拒绝".into());
+    }
+    let basic = command::probe_agent(cmd);
+    let installed = basic["installed"].as_bool().unwrap_or(false);
+    let installable = basic["installable"].as_bool().unwrap_or(false);
+    if !installed {
+        return Ok(json!({
+            "installed": false,
+            "installable": installable,
+            "default_model": null,
+            "models": [],
+            "error": basic["reason"].as_str(),
+        }));
+    }
+    let dir = acp_client::probe_scratch_dir();
+    match acp_client::probe_models(preset, cmd, env, dir.to_str(), Duration::from_secs(20)).await {
+        Ok(probed) => Ok(json!({
+            "installed": true,
+            "installable": installable,
+            "default_model": probed.default_model,
+            "models": probed.model_options,
+            "error": null,
+        })),
+        Err(err) => Ok(json!({
+            "installed": true,
+            "installable": installable,
+            "default_model": null,
+            "models": [],
+            "error": err,
+        })),
+    }
+}
+
+async fn ticket_and_ws(
+    store: &mut HostAuthStore,
+    callbacks: Option<&dyn HostCallbacks>,
+) -> Result<String, String> {
+    let base = HostAuthStore::validate_server_url(&store.server_url)?;
+    let client = http_client();
+    let ticket = if let Some(token) = store.host_token.clone() {
+        let ticket_resp = client
+            .post(format!(
+                "{}/v1/acp/hosts/ws-ticket",
+                store.server_url.trim_end_matches('/')
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !ticket_resp.status().is_success() {
+            return Err(format!("host ws-ticket 返回 {}", ticket_resp.status()));
+        }
+        let body: Value = ticket_resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(host_id) = body["host_id"].as_str() {
+            store.host_id = Some(host_id.to_string());
+        }
+        body["ticket"]
+            .as_str()
+            .ok_or("响应缺少 ticket")?
+            .to_string()
+    } else {
+        store.acquire_ticket(&client, callbacks).await?.0
+    };
+    let mut ws = base;
+    ws.set_scheme(if ws.scheme() == "https" { "wss" } else { "ws" })
+        .map_err(|_| "无法转换 websocket 地址".to_string())?;
+    ws.set_path("/v1/ws");
+    ws.set_query(Some(&format!("ticket={ticket}&role=host")));
+    Ok(ws.to_string())
 }
 
 pub fn run_cli() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") { println!("chat-host --server <URL> [--pair <CODE>|--token <TOKEN>] [--name <NAME>] [--trust-agents] [--allow-cwd <PATH>] [--grace-secs <N>]"); return; }
-    let value = |name: &str| args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].clone());
-    let server = value("--server"); let name = value("--name"); let pair = value("--pair"); let token = value("--token");
-    let options = HostRuntimeOptions { server_url: server.clone(), host_name: name.clone(), trust_agents: args.iter().any(|arg| arg == "--trust-agents"), allow_cwds: args.windows(2).filter(|pair| pair[0] == "--allow-cwd").map(|pair| PathBuf::from(&pair[1])).collect(), grace: Duration::from_secs(value("--grace-secs").and_then(|s| s.parse().ok()).unwrap_or(90)) };
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("chat-host --server <URL> [--pair <CODE>|--token <TOKEN>] [--name <NAME>] [--trust-agents] [--allow-cwd <PATH>] [--grace-secs <N>]");
+        return;
+    }
+    let value = |name: &str| {
+        args.windows(2)
+            .find(|pair| pair[0] == name)
+            .map(|pair| pair[1].clone())
+    };
+    let server = value("--server");
+    let name = value("--name");
+    let pair = value("--pair");
+    let token = value("--token");
+    let options = HostRuntimeOptions {
+        server_url: server.clone(),
+        host_name: name.clone(),
+        trust_agents: args.iter().any(|arg| arg == "--trust-agents"),
+        allow_cwds: args
+            .windows(2)
+            .filter(|pair| pair[0] == "--allow-cwd")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .collect(),
+        grace: Duration::from_secs(
+            value("--grace-secs")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(90),
+        ),
+    };
     let runtime = HostRuntime::with_options(options);
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else { eprintln!("无法创建 host runtime"); return; };
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("无法创建 host runtime");
+        return;
+    };
     rt.block_on(async move {
-        if let (Some(server_url), Some(code)) = (server.as_deref(), pair.as_deref()) { if let Err(error) = runtime.pair(server_url, code, name.as_deref()).await { eprintln!("配对失败：{error}"); return; } }
-        if let (Some(server_url), Some(host_token)) = (server.as_deref(), token.as_deref()) { let store = HostAuthStore { server_url: server_url.trim_end_matches('/').into(), host_id: None, host_token: Some(host_token.into()), access_token: String::new(), refresh_token: None, host_name: name.clone() }; if let Err(error) = store.save() { eprintln!("保存宿主凭据失败：{error}"); return; } }
-        if let Err(error) = runtime.start_embedded() { eprintln!("启动宿主失败：{error}"); return; }
+        if let (Some(server_url), Some(code)) = (server.as_deref(), pair.as_deref()) {
+            if let Err(error) = runtime.pair(server_url, code, name.as_deref()).await {
+                eprintln!("配对失败：{error}");
+                return;
+            }
+        }
+        if let (Some(server_url), Some(host_token)) = (server.as_deref(), token.as_deref()) {
+            let store = HostAuthStore {
+                server_url: server_url.trim_end_matches('/').into(),
+                host_id: None,
+                host_token: Some(host_token.into()),
+                access_token: String::new(),
+                refresh_token: None,
+                host_name: name.clone(),
+            };
+            if let Err(error) = store.save() {
+                eprintln!("保存宿主凭据失败：{error}");
+                return;
+            }
+            runtime.set_auth(store);
+        }
+        if let Err(error) = runtime.start_embedded() {
+            eprintln!("启动宿主失败：{error}");
+            return;
+        }
         std::future::pending::<()>().await;
     });
 }
@@ -478,21 +1404,146 @@ pub fn run_cli() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn sample_prompt_msg() -> PromptStartMsg {
-        PromptStartMsg {
+    struct CountingDriver(Arc<AtomicUsize>);
+    impl SupervisorDriver for CountingDriver {
+        fn execute_turn(
+            &self,
+            _input: DriverTurnInput,
+            _event_sink: mpsc::Sender<Value>,
+            _cancel: watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+            let c = self.0.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(DriverTurnOutput {
+                    final_text: "local-done".into(),
+                    resumed: false,
+                    model: "m".into(),
+                    thinking_requested: String::new(),
+                    thinking_actual: String::new(),
+                    blocked_tools: vec![],
+                    cancelled: false,
+                })
+            })
+        }
+        fn invalidate_session(&self, _: &str) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn shutdown(&self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn temp_rt(tag: &str, trust_agents: bool) -> (PathBuf, HostRuntime) {
+        let dir = std::env::temp_dir().join(format!("chat-daemon-test-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn echo_driven_sync_binds_id_and_avoids_double_wakeup() {
+        let (dir, rt) = temp_rt("echo", false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        rt.engine
+            .set_custom_driver(Arc::new(CountingDriver(calls.clone())));
+        rt.store
+            .upsert_agent(&crate::store::LocalAgent {
+                id: "ag1".into(),
+                preset: "custom".into(),
+                name: "Test".into(),
+                cmd: "echo".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = crate::store::SupervisorLocalConfig::default();
+        cfg.agent_id = Some("ag1".into());
+        rt.store.set_config(&cfg).unwrap();
+
+        rt.send_local_supervisor_message("conv-1", "cm-echo-1", "hi", "u1", "Alice", None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rt.store
+                .list_pending_replies(Some("conv-1"), Some("waiting_echo"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Server echoes back the exact client_msg_id -> binds server_msg_id, promotes to ready, NO 2nd wakeup!
+        let (ack, is_echo) = rt
+            .handle_inbox_message(&json!({
+                "conversation_id": "conv-1",
+                "message_id": "srv-msg-1",
+                "seq": 42,
+                "client_msg_id": "cm-echo-1",
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "hi",
+            }))
+            .await;
+        assert!(is_echo);
+        assert_eq!(ack, Some(("conv-1".into(), 42)));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "must NOT double-wakeup on echo");
+        let ready = rt
+            .store
+            .list_pending_replies(Some("conv-1"), Some("ready"))
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].reply_to_server_msg_id.as_deref(), Some("srv-msg-1"));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn security_parity_cloud_control_and_untrusted_headless() {
+        let (dir, rt) = temp_rt("sec", false);
+        let p = rt.set_cloud_control(false).unwrap();
+        assert!(!p.cloud_control_enabled);
+        assert!(rt.task.lock().unwrap().is_none());
+
+        // Unsafe probe env blocked
+        let mut bad_env = HashMap::new();
+        bad_env.insert("NODE_OPTIONS".into(), "--require evil.js".into());
+        assert!(probe_agent_full("codex", "codex-acp", &bad_env).await.is_err());
+
+        // Remote allow_all downgraded when allow_all_local=false + --trust-agents=false rejects
+        let mut msg = crate::PromptStartMsg {
             session_id: "s1".into(),
             run_id: None,
             acp_session_key: None,
-            cwd: ".".into(),
-            agent: AgentConfig { id: None, preset: "antigravity".into(), cmd: "agy acp".into(), env: HashMap::new() },
+            cwd: dir.to_string_lossy().into_owned(),
+            agent: crate::AgentConfig {
+                id: None,
+                preset: "codex".into(),
+                cmd: "codex-acp".into(),
+                env: HashMap::new(),
+            },
             model: String::new(),
             thinking_level: String::new(),
-            permission_policy: "ask".into(),
-            text: String::new(),
-            files: Vec::new(),
-            attachments: Vec::new(),
-            supervisor_mode: true,
+            permission_policy: "allow_all".into(),
+            text: "hi".into(),
+            files: vec![],
+            attachments: vec![],
+            supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -500,50 +1551,15 @@ mod tests {
             use_worktree: false,
             task_id: None,
             base_branch: None,
-            mcp_servers: Vec::new(),
-            allowed_mcp_prefix: Some("chat-supervisor".into()),
+            mcp_servers: vec![],
+            allowed_mcp_prefix: None,
             system_prompt: None,
-        }
-    }
+        };
+        let err = rt.authorize_legacy_prompt(&mut msg).await.unwrap_err();
+        assert_eq!(msg.permission_policy, "auto_read");
+        assert!(err.contains("--trust-agents"));
 
-    #[tokio::test]
-    async fn inject_bridge_formats_env_as_acp_array() {
-        let mut proxy = LoopbackProxy::start("http://127.0.0.1:1", "tok", false).await.unwrap();
-        let mut msg = sample_prompt_msg();
-        inject_bridge(&mut msg, &proxy, "supervisor");
-        assert_eq!(msg.mcp_servers.len(), 1);
-        let env = msg.mcp_servers[0]["env"].as_array().expect("ACP McpServerStdio.env must be array");
-        let nonce_entry = env.iter().find(|e| e["name"] == "CHAT_BRIDGE_NONCE").expect("nonce entry");
-        assert_eq!(nonce_entry["value"], proxy.nonce());
-        assert!(env.iter().all(|e| e["name"].is_string() && e["value"].is_string()));
-        proxy.shutdown();
-    }
-
-    #[test]
-    fn wakeup_collector_handles_text_delta_authoritative_text_and_errors() {
-        let mut c = WakeupCollector::new();
-        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k1", "delta": "⚠ ", "done": false})));
-        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k1", "delta": "INVALID", "done": false})));
-        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k1", "text": "⚠ INVALID_ARGUMENT", "done": true})));
-        assert!(!c.observe(&json!({"kind": "text_delta", "turn_key": "k2", "delta": "second block", "done": true})));
-        assert!(!c.observe(&json!({"kind": "prompt_done", "error": null})));
-        let (status, err, text) = c.finish();
-        assert_eq!(status, "ok");
-        assert_eq!(err, None);
-        assert_eq!(text, "⚠ INVALID_ARGUMENT\nsecond block");
-
-        let mut c2 = WakeupCollector::new();
-        assert!(c2.observe(&json!({"kind": "policy_violation", "policy_violation": true, "error": "blocked"})));
-        assert!(!c2.observe(&json!({"kind": "prompt_done", "error": "cancelled"})));
-        let (status2, err2, _) = c2.finish();
-        assert_eq!(status2, "policy_violation");
-        assert_eq!(err2.as_deref(), Some("blocked"));
-    }
-
-    #[test]
-    fn push_utf8_capped_never_splits_multibyte_chars() {
-        let mut out = String::new();
-        push_utf8_capped(&mut out, "咕咕嘎嘎", 7);
-        assert_eq!(out, "咕咕");
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

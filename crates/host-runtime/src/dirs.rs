@@ -42,7 +42,10 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     if trimmed == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     }
-    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
@@ -327,7 +330,11 @@ fn decode_text_bytes(buf: &[u8]) -> Option<String> {
         Ok(s) => Some(s.to_string()),
         Err(e) if e.error_len().is_none() => {
             // 仅尾部因字节截断落在多字节 UTF-8 字符中间
-            Some(std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or("").to_string())
+            Some(
+                std::str::from_utf8(&buf[..e.valid_up_to()])
+                    .unwrap_or("")
+                    .to_string(),
+            )
         }
         Err(_) => Some(String::from_utf8_lossy(buf).into_owned()),
     }
@@ -521,7 +528,12 @@ mod tests {
         // 6. allow_cwds 沙箱限制
         let other_dir = std::env::temp_dir().join(format!("acp_other_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&other_dir).unwrap();
-        assert!(read_file("src/app.ts", Some(&cwd_str), std::slice::from_ref(&other_dir)).is_err());
+        assert!(read_file(
+            "src/app.ts",
+            Some(&cwd_str),
+            std::slice::from_ref(&other_dir)
+        )
+        .is_err());
         assert!(read_file("src/app.ts", Some(&cwd_str), std::slice::from_ref(&base)).is_ok());
 
         let _ = std::fs::remove_dir_all(base);

@@ -100,7 +100,9 @@ impl HostAuthStore {
 
     pub fn validate_server_url(server_url: &str) -> Result<Url, String> {
         let url = Url::parse(server_url.trim()).map_err(|e| format!("无效服务器地址：{e}"))?;
-        let host = url.host_str().ok_or_else(|| "服务器地址缺少主机".to_string())?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| "服务器地址缺少主机".to_string())?;
         let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
         match url.scheme() {
             "https" | "wss" => Ok(url),
@@ -118,13 +120,24 @@ impl HostAuthStore {
         let base = Self::validate_server_url(&self.server_url)?;
         if let Some(token) = self.host_token.clone() {
             let url = endpoint(&base, "/v1/acp/hosts/ws-ticket");
-            let resp = client.post(url).bearer_auth(token).send().await.map_err(req_err)?;
+            let resp = client
+                .post(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(req_err)?;
             if !resp.status().is_success() {
                 return Err(format!("host ws-ticket 返回状态 {}", resp.status()));
             }
             let value: Value = resp.json().await.map_err(req_err)?;
-            let ticket = value["ticket"].as_str().ok_or_else(|| "响应缺少 ticket".to_string())?.to_string();
-            let host_id = value["host_id"].as_str().map(str::to_string).or_else(|| self.host_id.clone());
+            let ticket = value["ticket"]
+                .as_str()
+                .ok_or_else(|| "响应缺少 ticket".to_string())?
+                .to_string();
+            let host_id = value["host_id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| self.host_id.clone());
             if self.host_id.is_none() {
                 self.host_id = host_id.clone();
             }
@@ -136,13 +149,24 @@ impl HostAuthStore {
                 Ok(ticket) => return Ok((ticket, self.host_id.clone())),
                 Err(error) if error == "AUTH_EXPIRED" => {
                     let refresh_url = endpoint(&base, "/v1/auth/refresh");
-                    let resp = client.post(refresh_url).json(&json!({"refresh_token": refresh})).send().await.map_err(req_err)?;
+                    let resp = client
+                        .post(refresh_url)
+                        .json(&json!({"refresh_token": refresh}))
+                        .send()
+                        .await
+                        .map_err(req_err)?;
                     if !resp.status().is_success() {
                         return Err(format!("刷新凭据返回状态 {}", resp.status()));
                     }
                     let value: Value = resp.json().await.map_err(req_err)?;
-                    self.access_token = value["access_token"].as_str().ok_or_else(|| "刷新响应缺少 access_token".to_string())?.to_string();
-                    self.refresh_token = value["refresh_token"].as_str().map(str::to_string).or(Some(refresh));
+                    self.access_token = value["access_token"]
+                        .as_str()
+                        .ok_or_else(|| "刷新响应缺少 access_token".to_string())?
+                        .to_string();
+                    self.refresh_token = value["refresh_token"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or(Some(refresh));
                     let _ = self.save();
                     let ticket = legacy_ticket(client, &base, &self.access_token).await?;
                     return Ok((ticket, self.host_id.clone()));
@@ -151,7 +175,10 @@ impl HostAuthStore {
             }
         }
         if let Some(callbacks) = callbacks {
-            return callbacks.request_legacy_ticket().await.map(|ticket| (ticket, self.host_id.clone()));
+            return callbacks
+                .request_legacy_ticket()
+                .await
+                .map(|ticket| (ticket, self.host_id.clone()));
         }
         Err("没有可用的 host token、refresh token 或旧版取票回调".into())
     }
@@ -173,7 +200,10 @@ impl HostAuthStore {
             return Err(format!("宿主配对返回状态 {}", resp.status()));
         }
         let value: Value = resp.json().await.map_err(req_err)?;
-        let access = value["access_token"].as_str().ok_or_else(|| "配对响应缺少 access_token".to_string())?.to_string();
+        let access = value["access_token"]
+            .as_str()
+            .ok_or_else(|| "配对响应缺少 access_token".to_string())?
+            .to_string();
         let store = Self {
             server_url: server_url.trim_end_matches('/').to_string(),
             host_id: value["host_id"].as_str().map(str::to_string),
@@ -195,7 +225,7 @@ impl HostAuthStore {
             "ip": ip,
             "roots": roots,
             "run_ids": true,
-            "capabilities": ["mcp_bridge", "worktree", "run_survival", "resume_state"],
+            "capabilities": ["mcp_bridge", "worktree", "run_survival", "resume_state", "host_first_v1"],
         });
         if let Some(host_id) = &self.host_id {
             hello["host_id"] = json!(host_id);
@@ -204,7 +234,11 @@ impl HostAuthStore {
     }
 }
 
-pub async fn pair_with_code(server_url: &str, code: &str, host_name: Option<&str>) -> Result<HostAuthStore, String> {
+pub async fn pair_with_code(
+    server_url: &str,
+    code: &str,
+    host_name: Option<&str>,
+) -> Result<HostAuthStore, String> {
     let client = Client::new();
     HostAuthStore::pair_with_code(&client, server_url, code, host_name).await
 }
@@ -219,7 +253,12 @@ fn endpoint(base: &Url, suffix: &str) -> String {
 }
 
 async fn legacy_ticket(client: &Client, base: &Url, access: &str) -> Result<String, String> {
-    let resp = client.get(endpoint(base, "/v1/ws/ticket")).bearer_auth(access).send().await.map_err(req_err)?;
+    let resp = client
+        .get(endpoint(base, "/v1/ws/ticket"))
+        .bearer_auth(access)
+        .send()
+        .await
+        .map_err(req_err)?;
     if resp.status() == StatusCode::UNAUTHORIZED {
         return Err("AUTH_EXPIRED".into());
     }
@@ -227,7 +266,10 @@ async fn legacy_ticket(client: &Client, base: &Url, access: &str) -> Result<Stri
         return Err(format!("ws-ticket 返回状态 {}", resp.status()));
     }
     let value: Value = resp.json().await.map_err(req_err)?;
-    value["ticket"].as_str().map(str::to_string).ok_or_else(|| "响应缺少 ticket".into())
+    value["ticket"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "响应缺少 ticket".into())
 }
 
 fn req_err(error: reqwest::Error) -> String {
@@ -250,10 +292,21 @@ mod tests {
     #[test]
     fn roundtrip_and_legacy_deserialize() {
         let path = std::env::temp_dir().join(format!("host-auth-{}.json", Uuid::new_v4()));
-        let store = HostAuthStore { server_url: "https://chat.example".into(), host_id: Some("h".into()), host_token: Some("t".into()), access_token: "a".into(), refresh_token: Some("r".into()), host_name: Some("n".into()) };
+        let store = HostAuthStore {
+            server_url: "https://chat.example".into(),
+            host_id: Some("h".into()),
+            host_token: Some("t".into()),
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            host_name: Some("n".into()),
+        };
         store.save_to(&path).unwrap();
         assert_eq!(HostAuthStore::load_from(&path), Some(store));
-        std::fs::write(&path, r#"{"server_url":"http://localhost:3000","access_token":"a","refresh_token":"r"}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"server_url":"http://localhost:3000","access_token":"a","refresh_token":"r"}"#,
+        )
+        .unwrap();
         let legacy = HostAuthStore::load_from(&path).unwrap();
         assert_eq!(legacy.host_id, None);
         assert_eq!(legacy.host_token, None);

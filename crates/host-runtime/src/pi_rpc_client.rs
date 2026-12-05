@@ -384,7 +384,8 @@ where
         return Ok(session_key);
     }
 
-    drv.emit_activity("connecting", "等待 Agent 响应…", None).await;
+    drv.emit_activity("connecting", "等待 Agent 响应…", None)
+        .await;
 
     // E. 消费流式事件直至 agent_settled 或取消
     let mut cancel_rx = drv.cancel.clone();
@@ -454,9 +455,11 @@ where
         .as_deref()
         .is_some_and(|s| s.ends_with(".jsonl") || Path::new(s).is_file())
     {
-        if let Ok(Ok(st)) =
-            tokio::time::timeout(Duration::from_secs(1), drv.call(json!({ "type": "get_state" })))
-                .await
+        if let Ok(Ok(st)) = tokio::time::timeout(
+            Duration::from_secs(1),
+            drv.call(json!({ "type": "get_state" })),
+        )
+        .await
         {
             if st["success"].as_bool() == Some(true) {
                 session_key = extract_session_key(&st["data"]).or(session_key);
@@ -651,7 +654,10 @@ fn match_pi_model(models: &Value, want: &str) -> Option<(String, String)> {
     {
         return Some((p.to_string(), id.to_string()));
     }
-    if let Some(&(p, id, _)) = entries.iter().find(|&&(_, id, _)| id.eq_ignore_ascii_case(want)) {
+    if let Some(&(p, id, _)) = entries
+        .iter()
+        .find(|&&(_, id, _)| id.eq_ignore_ascii_case(want))
+    {
         return Some((p.to_string(), id.to_string()));
     }
     entries
@@ -775,10 +781,7 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
     async fn emit_activity(&mut self, phase: &str, detail: &str, usage: Option<Value>) {
         let phase_s = phase.trim().to_string();
         let detail_s = detail.trim().to_string();
-        if usage.is_none()
-            && self.last_activity.0 == phase_s
-            && self.last_activity.1 == detail_s
-        {
+        if usage.is_none() && self.last_activity.0 == phase_s && self.last_activity.1 == detail_s {
             return;
         }
         self.last_activity = (phase_s.clone(), detail_s.clone());
@@ -901,13 +904,15 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                         }
                     }
                     Some("text_start") => {
-                        self.emit_activity("responding", "正在生成回复…", None).await;
+                        self.emit_activity("responding", "正在生成回复…", None)
+                            .await;
                     }
                     Some("text_delta") => {
                         if let Some(delta) = ame["delta"].as_str().filter(|s| !s.is_empty()) {
                             self.emitted_text_in_msg = true;
                             self.emitted_any_text = true;
-                            self.emit_activity("responding", "正在生成回复…", None).await;
+                            self.emit_activity("responding", "正在生成回复…", None)
+                                .await;
                             self.stream
                                 .push_text(delta, msg_id, c_idx, &self.sink, &self.session_id)
                                 .await;
@@ -921,12 +926,7 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                         }
                         if content.is_some() || self.emitted_text_in_msg {
                             self.stream
-                                .finish_kind(
-                                    BlockKind::Text,
-                                    content,
-                                    &self.sink,
-                                    &self.session_id,
-                                )
+                                .finish_kind(BlockKind::Text, content, &self.sink, &self.session_id)
                                 .await;
                         }
                     }
@@ -948,7 +948,9 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                             .unwrap_or("tool")
                             .trim();
                         if !tc_id.is_empty() {
-                            self.stream.finish_active(&self.sink, &self.session_id).await;
+                            self.stream
+                                .finish_active(&self.sink, &self.session_id)
+                                .await;
                             let kind = normalize_pi_tool_kind(tc_name).to_string();
                             let args = if !ame["toolCall"]["arguments"].is_null() {
                                 &ame["toolCall"]["arguments"]
@@ -1057,7 +1059,8 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                 let message = &v["message"];
                 if message["role"].as_str() == Some("assistant") {
                     if message["stopReason"].as_str() == Some("error") {
-                        if let Some(err) = message["errorMessage"].as_str().filter(|s| !s.is_empty())
+                        if let Some(err) =
+                            message["errorMessage"].as_str().filter(|s| !s.is_empty())
                         {
                             self.last_error = Some(err.to_string());
                         }
@@ -1107,7 +1110,9 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                 }
             }
             Some("tool_execution_start") => {
-                self.stream.finish_active(&self.sink, &self.session_id).await;
+                self.stream
+                    .finish_active(&self.sink, &self.session_id)
+                    .await;
                 let call_id = v["toolCallId"]
                     .as_str()
                     .map(str::trim)
@@ -1242,7 +1247,9 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                 let _ = self.sink.send(ev).await;
             }
             Some("compaction_start") => {
-                self.stream.finish_active(&self.sink, &self.session_id).await;
+                self.stream
+                    .finish_active(&self.sink, &self.session_id)
+                    .await;
                 self.emit_activity("compacting", "正在压缩上下文…", None)
                     .await;
             }
@@ -1279,7 +1286,9 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                 let allow = if self.gate_marker.as_deref() == Some(title) {
                     self.evaluate_and_confirm_tool(message).await
                 } else {
-                    self.stream.finish_active(&self.sink, &self.session_id).await;
+                    self.stream
+                        .finish_active(&self.sink, &self.session_id)
+                        .await;
                     self.emit_activity("waiting_permission", title, None).await;
                     let choice = ask_user_permission_via_sink(
                         &self.sink,
@@ -1321,7 +1330,9 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
                 } else {
                     format!("{title}\n可选项：{}", options.join(" / "))
                 };
-                self.stream.finish_active(&self.sink, &self.session_id).await;
+                self.stream
+                    .finish_active(&self.sink, &self.session_id)
+                    .await;
                 self.emit_activity("waiting_permission", title, None).await;
                 let choice = ask_user_permission_via_sink(
                     &self.sink,
@@ -1379,7 +1390,11 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
         let input = &parsed["input"];
 
         let mut locations = Vec::new();
-        if let Some(p) = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = input["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             locations.push(p.to_string());
         } else if matches!(tool_name, "grep" | "find" | "ls") {
             locations.push(self.cwd.to_string_lossy().to_string());
@@ -1413,8 +1428,11 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
         } else {
             format!("警告：目标路径超出工作目录！Agent 请求执行 {tool_name}")
         };
-        self.stream.finish_active(&self.sink, &self.session_id).await;
-        self.emit_activity("waiting_permission", &cmd_str, None).await;
+        self.stream
+            .finish_active(&self.sink, &self.session_id)
+            .await;
+        self.emit_activity("waiting_permission", &cmd_str, None)
+            .await;
         let choice = ask_user_permission_via_sink(
             &self.sink,
             &self.pending_perms,
@@ -1491,7 +1509,11 @@ fn format_pi_tool_title(tool_name: &str, args: &Value) -> String {
 
 fn format_pi_tool_input(tool_name: &str, args: &Value) -> String {
     if matches!(tool_name, "bash" | "powershell") {
-        if let Some(cmd) = args["command"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cmd) = args["command"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return truncate_chars(cmd, 8000);
         }
     }
@@ -1520,7 +1542,11 @@ fn format_pi_tool_input(tool_name: &str, args: &Value) -> String {
 }
 
 fn extract_pi_tool_locations(tool_name: &str, args: &Value, cwd: &Path) -> Vec<String> {
-    if let Some(p) = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = args["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return vec![p.to_string()];
     }
     if matches!(tool_name, "grep" | "find" | "ls") {
@@ -1593,7 +1619,11 @@ fn tool_display_cmd(tool_name: &str, input: &Value) -> String {
             return cmd.to_string();
         }
     }
-    if let Some(path) = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(path) = input["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(pat) = input["pattern"]
             .as_str()
             .map(str::trim)
@@ -1703,6 +1733,7 @@ mod tests {
             files: vec![],
             attachments: vec![],
             supervisor_mode: false,
+            isolate_default_customizations: false,
             wakeup_id: None,
             wakeup_token: None,
             server_http_url: None,
@@ -1732,11 +1763,7 @@ mod tests {
                 &["--mode".into(), "rpc".into()]
             ));
         }
-        assert!(is_pi_rpc_invocation(
-            "custom",
-            "pi",
-            &["--mode=rpc".into()]
-        ));
+        assert!(is_pi_rpc_invocation("custom", "pi", &["--mode=rpc".into()]));
         assert!(!is_pi_rpc_invocation("custom", "pi-acp", &[]));
         assert!(!is_pi_rpc_invocation(
             "pi",
@@ -1797,7 +1824,8 @@ mod tests {
             let mut lines = BufReader::new(agent_read).lines();
 
             // 1. get_state
-            let r1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r1["type"], "get_state");
             agent_write
                 .write_all(
@@ -1821,7 +1849,8 @@ mod tests {
                 .unwrap();
 
             // 2. get_available_models + set_model (id contains '/')
-            let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r2["type"], "get_available_models");
             agent_write
                 .write_all(
@@ -1844,7 +1873,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let r3: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r3["type"], "set_model");
             assert_eq!(r3["provider"], "magpie");
             assert_eq!(r3["modelId"], "xy-open/glm-5.3");
@@ -1860,7 +1890,8 @@ mod tests {
                 .unwrap();
 
             // 3. get_available_thinking_levels ("高" falls back to "xhigh" when "high" missing)
-            let r4: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r4: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r4["type"], "get_available_thinking_levels");
             agent_write
                 .write_all(
@@ -1879,7 +1910,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let r5: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r5: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r5["type"], "set_thinking_level");
             assert_eq!(r5["level"], "xhigh");
             agent_write
@@ -1894,7 +1926,8 @@ mod tests {
                 .unwrap();
 
             // 4. prompt with image
-            let r6: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r6: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(r6["type"], "prompt");
             assert_eq!(r6["images"][0]["mimeType"], "image/png");
             agent_write
@@ -2013,7 +2046,9 @@ mod tests {
                 .await
                 .unwrap();
             agent_write
-                .write_all(format!("{}\n", json!({"type":"agent_settled","aborted":false})).as_bytes())
+                .write_all(
+                    format!("{}\n", json!({"type":"agent_settled","aborted":false})).as_bytes(),
+                )
                 .await
                 .unwrap();
         });
@@ -2242,11 +2277,8 @@ mod tests {
                 assert_eq!(abort_cmd["type"], "abort");
                 agent_write
                     .write_all(
-                        format!(
-                            "{}\n",
-                            json!({"type": "agent_settled", "aborted": true})
-                        )
-                        .as_bytes(),
+                        format!("{}\n", json!({"type": "agent_settled", "aborted": true}))
+                            .as_bytes(),
                     )
                     .await
                     .unwrap();
@@ -2399,8 +2431,12 @@ mod tests {
                 && e["duration_ms"] == 42
                 && e["output"] == "ok"
         }));
-        assert!(events.iter().any(|e| e["kind"] == "activity" && e["phase"] == "retrying"));
-        assert!(events.iter().any(|e| e["kind"] == "activity" && e["phase"] == "compacting"));
+        assert!(events
+            .iter()
+            .any(|e| e["kind"] == "activity" && e["phase"] == "retrying"));
+        assert!(events
+            .iter()
+            .any(|e| e["kind"] == "activity" && e["phase"] == "compacting"));
         assert!(events.iter().any(|e| {
             e["kind"] == "activity"
                 && e["usage"]["total_tokens"] == 195
