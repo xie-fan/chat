@@ -1,143 +1,120 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
-import { resetAcpOverlayForTests } from "../../acpOverlay";
-import { acp } from "../../api";
-import { applyAcpEvent, getState, resetSessionState, setState } from "../../store";
-import type { AcpAgent, AcpHost } from "../../types";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acp, setServer, supervisors } from "../../api";
+import { resetSessionState, setState } from "../../store";
 import AgentSettingsSection from "./AgentSettingsSection";
 
-const singleHost: AcpHost = {
-  id: "h1",
-  name: "14X",
-  os: "windows · x86_64",
-  ip: "127.0.0.1",
-  roots: ["C:\\work"],
-  online: true,
-  latency_ms: 731,
-  last_seen: "2026-11-20T00:00:00Z",
-};
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const sampleAgent: AcpAgent = {
-  id: "a1",
-  host_id: "h1",
-  preset: "gemini",
-  name: "Gemini CLI",
-  adapter: "gemini --acp",
-  cmd: "gemini --acp",
-  env: {},
-  short_tag: "GM",
-  badge_bg: "from-indigo-500 to-sky-500",
-  default_model: "Gemini 2.5 Pro",
-  model_options: ["Gemini 2.5 Pro", "Gemini 2.5 Flash"],
-  permission_override: "inherit",
-  capabilities: ["fs.read"],
-  status: "online",
-  created_at: "2026-11-20T00:00:00Z",
-  updated_at: "2026-11-20T00:00:00Z",
-};
+const invokeMock = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
 
-it("仅有一个宿主节点时点击收起按钮可正常折叠与再展开", () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  try {
-    act(() => {
-      setState({
-        acpLoaded: true,
-        acpHosts: [singleHost],
-        acpAgents: [sampleAgent],
-      });
-      root.render(<AgentSettingsSection />);
-    });
+const mounted: Array<{ root: Root; host: HTMLDivElement }> = [];
+async function mount(node: React.ReactNode): Promise<HTMLDivElement> {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  mounted.push({ root, host });
+  await act(async () => {
+    root.render(node);
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  return host;
+}
 
-    const head = container.querySelector(".host-group-head") as HTMLElement;
-    expect(head).not.toBeNull();
-    expect(head.getAttribute("aria-expanded")).toBe("true");
-    expect(container.querySelector(".host-group-body")).not.toBeNull();
-    expect(container.textContent).toContain("Gemini CLI");
+function setDesktop(on: boolean) {
+  const w = globalThis as { __TAURI_INTERNALS__?: unknown };
+  if (on) w.__TAURI_INTERNALS__ = { invoke: (...args: unknown[]) => invokeMock(...args) };
+  else delete w.__TAURI_INTERNALS__;
+}
 
-    act(() => {
-      head.click();
-    });
-    expect(head.getAttribute("aria-expanded")).toBe("false");
-    expect(container.querySelector(".host-group-body")).toBeNull();
-
-    act(() => {
-      head.click();
-    });
-    expect(head.getAttribute("aria-expanded")).toBe("true");
-    expect(container.querySelector(".host-group-body")).not.toBeNull();
-    expect(container.textContent).toContain("Gemini CLI");
-  } finally {
-    act(() => root.unmount());
-    setState(resetSessionState());
-    vi.unstubAllGlobals();
-  }
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  setServer("http://127.0.0.1:18080");
+  invokeMock.mockReset();
+  setState(resetSessionState());
+  vi.spyOn(acp, "bootstrap").mockResolvedValue({
+    settings: { default_permission: "auto_read" },
+    hosts: [],
+    agents: [],
+    workspaces: [],
+    sessions: [],
+  });
+  vi.spyOn(supervisors, "list").mockResolvedValue([]);
 });
 
-it("删除当前默认模型时优先更新本地状态并异步同步服务器，未落盘前不被旧快照覆盖", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  resetAcpOverlayForTests();
-  let resolvePatch!: (ag: AcpAgent) => void;
-  const patchSpy = vi.spyOn(acp, "updateAgent").mockImplementation(
-    () =>
-      new Promise<AcpAgent>((resolve) => {
-        resolvePatch = resolve;
-      }),
-  );
-
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  try {
-    act(() => {
-      setState({
-        acpLoaded: true,
-        acpHosts: [singleHost],
-        acpAgents: [sampleAgent],
-      });
-      root.render(<AgentSettingsSection />);
-    });
-
-    const delBtn = container.querySelector(
-      'button[aria-label="移除模型 Gemini 2.5 Pro"]',
-    ) as HTMLButtonElement;
-    expect(delBtn).not.toBeNull();
-
-    // 点击瞬间本地立即生效，无需等待服务器返回
-    act(() => {
-      delBtn.click();
-    });
-    expect(getState().acpAgents[0].model_options).toEqual(["Gemini 2.5 Flash"]);
-    expect(getState().acpAgents[0].default_model).toBe("Gemini 2.5 Flash");
-    expect(patchSpy).toHaveBeenCalledWith("a1", {
-      model_options: ["Gemini 2.5 Flash"],
-      default_model: "Gemini 2.5 Flash",
-    });
-
-    // 后台同步尚未完成时若收到服务端旧快照，本地 Overlay 保持不被覆盖
-    act(() => {
-      setState((cur) => applyAcpEvent(cur, "agent_upserted", { agent: sampleAgent }));
-    });
-    expect(getState().acpAgents[0].model_options).toEqual(["Gemini 2.5 Flash"]);
-    expect(getState().acpAgents[0].default_model).toBe("Gemini 2.5 Flash");
-
-    // 后台同步完成后清理 Overlay 并保持一致
-    await act(async () => {
-      resolvePatch({
-        ...sampleAgent,
-        default_model: "Gemini 2.5 Flash",
-        model_options: ["Gemini 2.5 Flash"],
-      });
-      await Promise.resolve();
-    });
-    expect(getState().acpAgents[0].model_options).toEqual(["Gemini 2.5 Flash"]);
-  } finally {
-    patchSpy.mockRestore();
-    resetAcpOverlayForTests();
-    act(() => root.unmount());
-    setState(resetSessionState());
-    vi.unstubAllGlobals();
+afterEach(async () => {
+  while (mounted.length) {
+    const m = mounted.pop()!;
+    await act(async () => m.root.unmount());
+    m.host.remove();
   }
+  setDesktop(false);
+  vi.restoreAllMocks();
+});
+
+describe("AgentSettingsSection (Host-First)", () => {
+  it("shows desktop local SQLite agents section and toggles cloud control", async () => {
+    setDesktop(true);
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return { paired: false, host_id: null, server_url: null, host_name: "14X", online: false };
+      }
+      if (cmd === "host_list_agents") {
+        return [
+          {
+            id: "ag-pi",
+            preset: "pi",
+            name: "Pi CLI",
+            cmd: "pi --mode rpc",
+            env: {},
+            default_model: null,
+            model_options: [],
+            supports_mcp: false,
+            supports_supervisor: false,
+            created_at: "2026-12-05T10:00:00Z",
+            updated_at: "2026-12-05T10:00:00Z",
+          },
+        ];
+      }
+      if (cmd === "acp_host_set_cloud_control") {
+        return {
+          allow_all_local: false,
+          cloud_control_enabled: Boolean(args?.enabled),
+          approved_count: 0,
+        };
+      }
+      return [];
+    });
+
+    const el = await mount(<AgentSettingsSection />);
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain("Pi CLI");
+    });
+    expect(el.textContent).toContain("本机 ACP / CLI Agent（SQLite）");
+    expect(el.textContent).toContain("仅直连（无 MCP）");
+
+    const checkbox = el.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => {
+      checkbox.click();
+    });
+    expect(invokeMock).toHaveBeenCalledWith("acp_host_set_cloud_control", { enabled: false });
+  });
+
+  it("hides local SQLite agent controls on Web", async () => {
+    setDesktop(false);
+    const el = await mount(<AgentSettingsSection />);
+    expect(el.textContent).not.toContain("本机 ACP / CLI Agent（SQLite）");
+    expect(el.textContent).not.toContain("配对本机");
+  });
 });

@@ -1,1285 +1,1562 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, auth, supervisors } from "../../api";
-import { applyAcpEvent, convTitle, setState, useApp } from "../../store";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { supervisors as supervisorsApi } from "../../api";
+import { isLocalAcpHost } from "../../acpHost";
+import { hostBridge } from "../../hostBridge";
+import { setState, useApp } from "../../store";
 import type {
   AcpHost,
-  MemoryProposalView,
+  AcpPermissionPolicy,
+  CustomMcpServer,
+  LocalAgent,
+  LocalProject,
+  LocalScheduleView,
+  PermissionRuleView,
+  ProjectCandidate,
+  ScanRoot,
+  SubagentIdentity,
   SupervisorDriverKind,
-  SupervisorScheduleView,
+  SupervisorLocalConfig,
   SupervisorTriggerPolicy,
   SupervisorView,
-  UserPublic,
 } from "../../types";
+import { openConversation } from "../../ws";
+import { CpuIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "../icons";
 import { confirmDialog } from "../Modal";
-import { CheckIcon, PlusIcon, RefreshIcon, SearchIcon, TrashIcon, XIcon } from "../icons";
 import {
   driverKindLabel,
-  hostRoleRank,
-  triggerPolicyLabel,
+  isPiPreset,
+  THINKING_LEVEL_OPTIONS,
 } from "./supervisorMeta";
+import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
 
-type ConfigTab = "basic" | "policy" | "profile" | "schedules";
+type TabKey = "general" | "identities" | "projects" | "schedules" | "rules";
 
-function suggestUsername(hostName: string): string {
-  const cleaned = hostName
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 18);
-  return cleaned ? `sup_${cleaned}` : "sup_host";
+export interface SupervisorConfigModalProps {
+  host: AcpHost;
+  initialTab?: TabKey;
+  onClose: () => void;
+}
+
+const DEFAULT_LOCAL_CFG: SupervisorLocalConfig = {
+  driver_kind: "acp_cli",
+  agent_id: null,
+  model: "",
+  thinking_level: "high",
+  profile_md: "",
+  allowed_global_mcp_prefixes: [],
+  isolate_default_customizations: true,
+  warm_ttl_secs: 900,
+  warm_max_turns: 20,
+  max_parallel_subagents: 3,
+  max_blocked_tool_calls: 5,
+  approval_timeout_secs: 600,
+};
+
+interface IdentityDraft {
+  id?: string;
+  name: string;
+  description: string;
+  agent_id: string;
+  model: string;
+  thinking_level: string;
+  permission_policy: AcpPermissionPolicy;
+  mode: "read" | "write";
+  use_worktree: boolean;
+  system_prompt: string;
+  builtin_tools: string[];
+  custom_mcp_servers: CustomMcpServer[];
+}
+
+function emptyIdentityDraft(defaultAgentId = ""): IdentityDraft {
+  return {
+    name: "",
+    description: "",
+    agent_id: defaultAgentId,
+    model: "",
+    thinking_level: "high",
+    permission_policy: "auto_read",
+    mode: "read",
+    use_worktree: false,
+    system_prompt: "",
+    builtin_tools: ["report_progress"],
+    custom_mcp_servers: [],
+  };
 }
 
 export default function SupervisorConfigModal({
   host,
+  initialTab = "general",
   onClose,
-  onOpenDm,
-}: {
-  host: AcpHost;
-  onClose: () => void;
-  onOpenDm?: (convId: string) => void;
-}) {
+}: SupervisorConfigModalProps) {
   const s = useApp();
-  const isOwner = hostRoleRank(host.my_role) >= 3;
-  const isLocalOnly = host.ip === "Local-Only";
-  const hostAgents = useMemo(
-    () => s.acpAgents.filter((a) => a.host_id === host.id),
-    [s.acpAgents, host.id],
-  );
-  const cachedSup = useMemo(
-    () =>
-      host.supervisor
-        ? s.supervisors.find((x) => x.bot_user_id === host.supervisor!.bot_user_id) ?? null
-        : null,
-    [s.supervisors, host.supervisor],
-  );
+  const titleId = useId();
+  const rawIdPrefix = useId();
+  const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, "");
+  const dialogRef = useLightDismissDialog(onClose);
 
-  const [tab, setTab] = useState<ConfigTab>("basic");
-  const [sup, setSup] = useState<SupervisorView | null>(cachedSup);
-  const [loading, setLoading] = useState(Boolean(host.supervisor));
-  const [saving, setSaving] = useState(false);
+  const isLocal = isLocalAcpHost(host.id);
+  const existing = useMemo(
+    () => s.supervisors.find((x) => x.host_id === host.id) ?? null,
+    [s.supervisors, host.id],
+  );
+  const isOwner = host.my_role === "owner" || !host.my_role;
+
+  const [tab, setTab] = useState<TabKey>(initialTab);
+  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
 
-  // Basic & Driver
-  const [username, setUsername] = useState(() => suggestUsername(host.name));
-  const [displayName, setDisplayName] = useState(() => `${host.name} 主管`);
-  const [billingMode, setBillingMode] = useState<"me" | "team">("me");
-  const [driverKind, setDriverKind] = useState<SupervisorDriverKind>("acp_cli");
-  const [driverAgentId, setDriverAgentId] = useState<string>(hostAgents[0]?.id ?? "");
-  const [apiBaseUrl, setApiBaseUrl] = useState("https://api.openai.com/v1");
-  const [apiModel, setApiModel] = useState("gpt-4o-mini");
-  const [apiKeyDraft, setApiKeyDraft] = useState("");
-  const [hasStoredApiKey, setHasStoredApiKey] = useState(false);
-  const [httpEndpoint, setHttpEndpoint] = useState("");
-  const [httpTokenDraft, setHttpTokenDraft] = useState("");
-  const [hasStoredHttpToken, setHasStoredHttpToken] = useState(false);
-  const [httpTimeoutSecs, setHttpTimeoutSecs] = useState(120);
-  const [maxParallel, setMaxParallel] = useState(2);
-  const [maxHopDepth, setMaxHopDepth] = useState(3);
-  const [disabled, setDisabled] = useState(false);
+  // ---- Server-side routing / identity fields ----
+  const [username, setUsername] = useState(
+    () =>
+      existing?.username ??
+      `sup_${host.name.toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 12) || "host"}`,
+  );
+  const [displayName, setDisplayName] = useState(
+    () => existing?.display_name ?? `${host.name} 主管`,
+  );
+  const [driverKind, setDriverKind] = useState<SupervisorDriverKind>(
+    () => (existing?.driver_kind === "builtin_api" ? "builtin_api" : "acp_cli"),
+  );
+  const [triggerPolicy, setTriggerPolicy] = useState<SupervisorTriggerPolicy>(
+    () => existing?.trigger_policy ?? "owner_only",
+  );
+  const [allowedSenders, setAllowedSenders] = useState<string[]>(
+    () => existing?.allowed_sender_ids ?? [],
+  );
+  const [maxHopDepth, setMaxHopDepth] = useState(() => existing?.max_hop_depth ?? 3);
+  const [profileMd, setProfileMd] = useState(() => existing?.profile_md ?? "");
+  const [disabled, setDisabled] = useState(() => Boolean(existing?.disabled_at));
+  const [billingMode, setBillingMode] = useState<"me" | "team">(
+    () => (host.is_team ? "team" : "me"),
+  );
 
-  // Policy & Notify
-  const [triggerPolicy, setTriggerPolicy] =
-    useState<SupervisorTriggerPolicy>("owner_only");
-  const [allowedIds, setAllowedIds] = useState<string[]>([]);
-  const [allowedUsers, setAllowedUsers] = useState<Record<string, UserPublic>>({});
-  const [allowQuery, setAllowQuery] = useState("");
-  const [allowResults, setAllowResults] = useState<UserPublic[] | null>(null);
-  const [notifyConvIds, setNotifyConvIds] = useState<string[]>([]);
+  // ---- Local SQLite states (desktop local host only) ----
+  const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
+  const [mcpPrefixInput, setMcpPrefixInput] = useState("");
+  const [agents, setAgents] = useState<LocalAgent[]>([]);
+  const [identities, setIdentities] = useState<SubagentIdentity[]>([]);
+  const [editingIdent, setEditingIdent] = useState<IdentityDraft | null>(null);
+  const [mcpDraftName, setMcpDraftName] = useState("");
+  const [mcpDraftTransport, setMcpDraftTransport] = useState<"stdio" | "http">("stdio");
+  const [mcpDraftCmd, setMcpDraftCmd] = useState("");
+  const [mcpDraftArgs, setMcpDraftArgs] = useState("");
+  const [mcpDraftUrl, setMcpDraftUrl] = useState("");
 
-  // L0 HOST.md & Memory proposals
-  const [profileMd, setProfileMd] = useState("");
-  const [profileVersion, setProfileVersion] = useState(0);
-  const [proposals, setProposals] = useState<MemoryProposalView[]>([]);
-  const [loadingProposals, setLoadingProposals] = useState(false);
+  const [scanRoots, setScanRoots] = useState<ScanRoot[]>([]);
+  const [newRootPath, setNewRootPath] = useState("");
+  const [newRootLabel, setNewRootLabel] = useState("");
+  const [projects, setProjects] = useState<LocalProject[]>([]);
+  const [newProjName, setNewProjName] = useState("");
+  const [newProjPath, setNewProjPath] = useState("");
+  const [newProjDesc, setNewProjDesc] = useState("");
+  const [probeQuery, setProbeQuery] = useState("");
+  const [probeHits, setProbeHits] = useState<ProjectCandidate[] | null>(null);
 
-  // Schedules
-  const [schedules, setSchedules] = useState<SupervisorScheduleView[]>([]);
-  const [loadingSchedules, setLoadingSchedules] = useState(false);
+  const [schedules, setSchedules] = useState<LocalScheduleView[]>([]);
   const [schedName, setSchedName] = useState("");
-  const [schedKind, setSchedKind] = useState<"interval" | "cron" | "once">("interval");
+  const [schedKind, setSchedKind] = useState<"cron" | "interval" | "once">("cron");
+  const [schedExpr, setSchedExpr] = useState("0 9 * * *");
   const [schedInterval, setSchedInterval] = useState(3600);
-  const [schedCron, setSchedCron] = useState("0 9 * * 1-5");
-  const [schedRunAt, setSchedRunAt] = useState("");
-  const [schedConvId, setSchedConvId] = useState("");
   const [schedPrompt, setSchedPrompt] = useState("");
-  const [schedMaxRuns, setSchedMaxRuns] = useState("");
+
+  const [rules, setRules] = useState<PermissionRuleView[]>([]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
+    if (!existing) return;
+    setUsername(existing.username);
+    setDisplayName(existing.display_name);
+    setDriverKind(existing.driver_kind === "builtin_api" ? "builtin_api" : "acp_cli");
+    setTriggerPolicy(existing.trigger_policy);
+    setAllowedSenders(existing.allowed_sender_ids ?? []);
+    setMaxHopDepth(existing.max_hop_depth ?? 3);
+    setProfileMd(existing.profile_md ?? "");
+    setDisabled(Boolean(existing.disabled_at));
+  }, [existing]);
+
+  const loadLocalData = useCallback(async () => {
+    if (!isLocal) return;
+    try {
+      const [cfg, ags, idents, roots, projs, scheds, perms] = await Promise.all([
+        hostBridge.getSupervisorConfig().catch(() => DEFAULT_LOCAL_CFG),
+        hostBridge.listAgents().catch(() => []),
+        hostBridge.listIdentities().catch(() => []),
+        hostBridge.listScanRoots().catch(() => []),
+        hostBridge.listProjects().catch(() => []),
+        hostBridge.listSchedules().catch(() => []),
+        hostBridge.listPermissionRules().catch(() => []),
+      ]);
+      setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
+      setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
+      setAgents(ags);
+      setIdentities(idents);
+      setScanRoots(roots);
+      setProjects(projs);
+      setSchedules(scheds);
+      setRules(perms);
+      setState({
+        localAgents: ags,
+        subagentIdentities: idents,
+        localProjects: projs,
+        scanRoots: roots,
+      });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "读取本机宿主配置失败");
+    }
+  }, [isLocal]);
+
+  useEffect(() => {
+    void loadLocalData();
+  }, [loadLocalData]);
+
+  const closeDialog = () => {
+    const el = dialogRef.current;
+    if (el && typeof el.close === "function" && el.open) el.close();
+    else onClose();
+  };
+
+  const upsertSupInStore = (item: SupervisorView) => {
+    setState((cur) => {
+      const idx = cur.supervisors.findIndex((x) => x.bot_user_id === item.bot_user_id);
+      const next =
+        idx >= 0
+          ? cur.supervisors.map((x, i) => (i === idx ? item : x))
+          : [...cur.supervisors, item];
+      return { supervisors: next };
+    });
+  };
+
+  const handleSaveGeneral = async () => {
+    setBusy(true);
+    setErr("");
+    setNotice("");
+    try {
+      let savedSup: SupervisorView | null = existing;
+      if (isOwner) {
+        if (!existing) {
+          savedSup = await supervisorsApi.create(host.id, {
+            username: username.trim(),
+            display_name: displayName.trim() || `${host.name} 主管`,
+            driver_kind: driverKind,
+            trigger_policy: triggerPolicy,
+            profile_md: profileMd,
+            billing_mode: billingMode,
+          });
+          upsertSupInStore(savedSup);
+        } else {
+          savedSup = await supervisorsApi.update(existing.bot_user_id, {
+            display_name: displayName.trim() || existing.display_name,
+            driver_kind: driverKind,
+            trigger_policy: triggerPolicy,
+            allowed_sender_ids: allowedSenders,
+            max_hop_depth: maxHopDepth,
+            profile_md: profileMd,
+            disabled,
+          });
+          upsertSupInStore(savedSup);
+        }
       }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  const hydrateFromView = useCallback(
-    (v: SupervisorView) => {
-      setSup(v);
-      setUsername(v.username);
-      setDisplayName(v.display_name);
-      setDriverKind(v.driver_kind);
-      setDriverAgentId(v.driver_agent_id ?? hostAgents[0]?.id ?? "");
-      const cfg = v.driver_config ?? {};
-      setApiBaseUrl(String(cfg.base_url ?? "https://api.openai.com/v1"));
-      setApiModel(String(cfg.model ?? "gpt-4o-mini"));
-      setHasStoredApiKey(Boolean(cfg.api_key || cfg.has_api_key));
-      setApiKeyDraft("");
-      setHttpEndpoint(String(cfg.endpoint_url ?? ""));
-      setHasStoredHttpToken(Boolean(cfg.auth_token || cfg.has_auth_token));
-      setHttpTokenDraft("");
-      setHttpTimeoutSecs(
-        typeof cfg.timeout_secs === "number" && cfg.timeout_secs > 0
-          ? cfg.timeout_secs
-          : 120,
-      );
-      setMaxParallel(v.max_parallel_workers);
-      setMaxHopDepth(v.max_hop_depth);
-      setDisabled(Boolean(v.disabled_at));
-      setTriggerPolicy(v.trigger_policy);
-      setAllowedIds(v.allowed_sender_ids ?? []);
-      setNotifyConvIds(v.notify_conv_ids ?? []);
-      setProfileMd(v.profile_md ?? "");
-      setProfileVersion(v.profile_version ?? 1);
-      setSchedConvId(
-        (prev) => prev || v.dm_conversation_id || v.notify_conv_ids?.[0] || "",
-      );
-    },
-    [hostAgents],
-  );
-
-  const loadSupervisor = useCallback(async () => {
-    const botId = sup?.bot_user_id ?? host.supervisor?.bot_user_id;
-    if (!botId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setErr("");
-    try {
-      const fresh = await supervisors.get(botId);
-      setState((cur) => applyAcpEvent(cur, "supervisor_upserted", { supervisor: fresh }));
-      hydrateFromView(fresh);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "加载主管配置失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [sup?.bot_user_id, host.supervisor?.bot_user_id, hydrateFromView]);
-
-  useEffect(() => {
-    if (host.supervisor?.bot_user_id) {
-      void loadSupervisor();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host.supervisor?.bot_user_id]);
-
-  const loadProposals = useCallback(async () => {
-    if (!sup) return;
-    setLoadingProposals(true);
-    try {
-      const list = await supervisors.listMemoryProposals(sup.bot_user_id);
-      setProposals(list);
-    } catch {
-      // 忽略老服务端未实现
-    } finally {
-      setLoadingProposals(false);
-    }
-  }, [sup]);
-
-  const loadSchedules = useCallback(async () => {
-    if (!sup) return;
-    setLoadingSchedules(true);
-    try {
-      const list = await supervisors.listSchedules(sup.bot_user_id);
-      setSchedules(list);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "加载定时巡检失败");
-    } finally {
-      setLoadingSchedules(false);
-    }
-  }, [sup]);
-
-  useEffect(() => {
-    if (tab === "profile" && sup) void loadProposals();
-    if (tab === "schedules" && sup) void loadSchedules();
-  }, [tab, sup, loadProposals, loadSchedules]);
-
-  useEffect(() => {
-    if (!sup) return;
-    const onEvt = (ev: Event) => {
-      const botId = (ev as CustomEvent).detail;
-      if (!botId || botId === sup.bot_user_id) void loadSchedules();
-    };
-    window.addEventListener("chat:supervisor-schedules", onEvt);
-    return () => window.removeEventListener("chat:supervisor-schedules", onEvt);
-  }, [sup, loadSchedules]);
-
-  const notifiableConvs = useMemo(
-    () => s.conversations.filter((c) => c.kind !== "self"),
-    [s.conversations],
-  );
-
-  const buildDriverConfig = (): Record<string, unknown> => {
-    if (driverKind === "builtin_api") {
-      const cfg: Record<string, unknown> = {
-        base_url: apiBaseUrl.trim(),
-        model: apiModel.trim(),
-      };
-      if (apiKeyDraft.trim()) cfg.api_key = apiKeyDraft.trim();
-      return cfg;
-    }
-    if (driverKind === "custom_http") {
-      const cfg: Record<string, unknown> = {
-        endpoint_url: httpEndpoint.trim(),
-        timeout_secs: Math.max(10, Math.min(600, Number(httpTimeoutSecs) || 120)),
-      };
-      if (httpTokenDraft.trim()) cfg.auth_token = httpTokenDraft.trim();
-      return cfg;
-    }
-    return {};
-  };
-
-  const handleCreate = async () => {
-    if (!username.trim()) {
-      setErr("请输入主管用户名");
-      return;
-    }
-    if (driverKind === "acp_cli" && !driverAgentId) {
-      setErr("请先在该主机上添加一个 ACP Agent 作为主管驱动");
-      return;
-    }
-    setSaving(true);
-    setErr("");
-    setNotice("");
-    try {
-      const created = await supervisors.create(host.id, {
-        username: username.trim(),
-        display_name: displayName.trim() || undefined,
-        driver_kind: driverKind,
-        driver_agent_id: driverKind === "acp_cli" ? driverAgentId || null : null,
-        driver_config: buildDriverConfig(),
-        trigger_policy: triggerPolicy,
-        profile_md: profileMd.trim() || undefined,
-        billing_mode: billingMode,
-      });
-      setState((cur) => applyAcpEvent(cur, "supervisor_upserted", { supervisor: created }));
-      hydrateFromView(created);
-      setNotice("机器主管已创建");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "创建主管失败");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSaveBasic = async () => {
-    if (!sup) return;
-    setSaving(true);
-    setErr("");
-    setNotice("");
-    try {
-      const updated = await supervisors.update(sup.bot_user_id, {
-        display_name: displayName.trim() || sup.display_name,
-        driver_kind: driverKind,
-        driver_agent_id: driverKind === "acp_cli" ? driverAgentId || null : null,
-        driver_config: buildDriverConfig(),
-        max_parallel_workers: Math.max(1, Math.min(8, Number(maxParallel) || 2)),
-        max_hop_depth: Math.max(1, Math.min(8, Number(maxHopDepth) || 3)),
-        disabled,
-      });
-      setState((cur) => applyAcpEvent(cur, "supervisor_upserted", { supervisor: updated }));
-      hydrateFromView(updated);
-      setNotice("基本配置已保存");
+      if (isLocal) {
+        const prefixes = mcpPrefixInput
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const nextLocal: SupervisorLocalConfig = {
+          ...localCfg,
+          driver_kind: driverKind,
+          profile_md: profileMd,
+          allowed_global_mcp_prefixes: prefixes,
+        };
+        const saved = await hostBridge.setSupervisorConfig(nextLocal);
+        setLocalCfg(saved);
+      }
+      setNotice("主管配置已保存");
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存失败");
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   };
 
-  const handleSavePolicy = async () => {
-    if (!sup) return;
-    setSaving(true);
-    setErr("");
-    setNotice("");
-    try {
-      const updated = await supervisors.update(sup.bot_user_id, {
-        trigger_policy: triggerPolicy,
-        allowed_sender_ids: allowedIds,
-        notify_conv_ids: notifyConvIds,
-      });
-      setState((cur) => applyAcpEvent(cur, "supervisor_upserted", { supervisor: updated }));
-      hydrateFromView(updated);
-      setNotice("权限与通知配置已保存");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "保存失败");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSaveProfile = async () => {
-    if (!sup) return;
-    setSaving(true);
-    setErr("");
-    setNotice("");
-    try {
-      const updated = await supervisors.update(sup.bot_user_id, {
-        profile_md: profileMd,
-        expected_profile_version: profileVersion,
-      });
-      setState((cur) => applyAcpEvent(cur, "supervisor_upserted", { supervisor: updated }));
-      hydrateFromView(updated);
-      setNotice(`机器档案已保存（v${updated.profile_version}）`);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        setErr("档案版本冲突：他人刚更新了 HOST.md，请点击刷新后合并。");
-      } else {
-        setErr(e instanceof Error ? e.message : "保存档案失败");
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!sup) return;
+  const handleDeleteSupervisor = async () => {
+    if (!existing) return;
     if (
       !(await confirmDialog(
-        `确定删除机器主管「${sup.display_name} (@${sup.username})」？关联的定时巡检也会停止。`,
+        `确定删除「${existing.display_name}」？删除后其账号将停用并退出群聊，聊天历史保留。`,
         { danger: true, okText: "删除主管" },
       ))
     ) {
       return;
     }
-    setSaving(true);
+    setBusy(true);
     setErr("");
     try {
-      await supervisors.remove(sup.bot_user_id);
-      setState((cur) =>
-        applyAcpEvent(cur, "supervisor_deleted", {
-          bot_user_id: sup.bot_user_id,
-          host_id: host.id,
-        }),
-      );
-      onClose();
+      await supervisorsApi.remove(existing.bot_user_id);
+      setState((cur) => ({
+        supervisors: cur.supervisors.filter((x) => x.bot_user_id !== existing.bot_user_id),
+      }));
+      closeDialog();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "删除失败");
+      setErr(e instanceof Error ? e.message : "删除主管失败");
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   };
 
   const handleOpenDm = async () => {
-    if (!sup) return;
-    setErr("");
+    if (!existing) return;
     try {
-      const { conversation_id } = await supervisors.openDm(sup.bot_user_id);
-      onOpenDm?.(conversation_id);
-      onClose();
+      const res = await supervisorsApi.openDm(existing.bot_user_id);
+      setState({ tab: "chats" });
+      openConversation(res.conversation_id);
+      closeDialog();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "打开私聊失败");
     }
   };
 
-  const searchAllowed = async () => {
-    if (!allowQuery.trim()) return;
-    try {
-      const rows = await auth.searchUser(allowQuery.trim());
-      setAllowResults(
-        rows.filter(
-          (u) =>
-            !u.is_bot &&
-            u.account_kind !== "supervisor" &&
-            !allowedIds.includes(u.id),
-        ),
-      );
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "搜索失败");
-    }
-  };
-
-  const decideProposal = async (eventId: string, approve: boolean) => {
-    if (!sup) return;
-    setErr("");
-    try {
-      const updated = await supervisors.decideMemoryProposal(
-        sup.bot_user_id,
-        eventId,
-        approve,
-      );
-      setState((cur) => applyAcpEvent(cur, "supervisor_upserted", { supervisor: updated }));
-      hydrateFromView(updated);
-      setProposals((prev) =>
-        prev.map((p) =>
-          p.event_id === eventId
-            ? { ...p, status: approve ? "approved" : "rejected" }
-            : p,
-        ),
-      );
-      setNotice(approve ? "已批准并追加至 HOST.md" : "已拒绝该记忆建议");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "操作失败");
-    }
-  };
-
-  const handleCreateSchedule = async () => {
-    if (!sup) return;
-    const convId = schedConvId || sup.dm_conversation_id || notifiableConvs[0]?.id;
-    if (!schedName.trim() || !schedPrompt.trim() || !convId) {
-      setErr("请填写巡检名称、目标会话与提示词");
+  const handleSaveIdentity = async () => {
+    if (!editingIdent) return;
+    if (!editingIdent.name.trim()) {
+      setErr("请填写身份名称（如：代码审查官）");
       return;
     }
-    if (schedKind === "interval" && Number(schedInterval) < 60) {
-      setErr("周期巡检间隔不能小于 60 秒");
-      return;
-    }
-    setSaving(true);
+    const chosenAgent = agents.find((a) => a.id === editingIdent.agent_id) ?? null;
+    const piBlocked = chosenAgent ? isPiPreset(chosenAgent.preset, chosenAgent.cmd) : false;
+    setBusy(true);
     setErr("");
     setNotice("");
     try {
-      const created = await supervisors.createSchedule(sup.bot_user_id, {
+      await hostBridge.upsertIdentity({
+        id: editingIdent.id,
+        name: editingIdent.name.trim(),
+        description: editingIdent.description.trim(),
+        agent_id: editingIdent.agent_id || null,
+        model: editingIdent.model.trim(),
+        thinking_level: editingIdent.thinking_level.trim() || "high",
+        permission_policy: editingIdent.permission_policy,
+        mode: editingIdent.mode,
+        use_worktree: editingIdent.mode === "write" ? editingIdent.use_worktree : false,
+        system_prompt: editingIdent.system_prompt,
+        builtin_tools: piBlocked ? [] : editingIdent.builtin_tools,
+        custom_mcp_servers: piBlocked ? [] : editingIdent.custom_mcp_servers,
+      });
+      setEditingIdent(null);
+      await loadLocalData();
+      setNotice("子代理身份已保存");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "保存子代理身份失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteIdentity = async (ident: SubagentIdentity) => {
+    if (!(await confirmDialog(`确定删除身份「${ident.name}」？`, { danger: true, okText: "删除" }))) {
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await hostBridge.deleteIdentity(ident.id);
+      await loadLocalData();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "删除身份失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addCustomMcpToDraft = () => {
+    if (!editingIdent) return;
+    const name = mcpDraftName.trim();
+    if (!name) return;
+    const next: CustomMcpServer =
+      mcpDraftTransport === "stdio"
+        ? {
+            name,
+            transport: "stdio",
+            command: mcpDraftCmd.trim() || null,
+            args: mcpDraftArgs
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean),
+            env: {},
+            url: null,
+            headers: {},
+          }
+        : {
+            name,
+            transport: "http",
+            command: null,
+            args: [],
+            env: {},
+            url: mcpDraftUrl.trim() || null,
+            headers: {},
+          };
+    setEditingIdent({
+      ...editingIdent,
+      custom_mcp_servers: [...editingIdent.custom_mcp_servers, next],
+    });
+    setMcpDraftName("");
+    setMcpDraftCmd("");
+    setMcpDraftArgs("");
+    setMcpDraftUrl("");
+  };
+
+  const handleAddScanRoot = async () => {
+    if (!newRootPath.trim()) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await hostBridge.upsertScanRoot({
+        path: newRootPath.trim(),
+        label: newRootLabel.trim() || newRootPath.trim().split(/[\\/]/).pop() || "",
+      });
+      setNewRootPath("");
+      setNewRootLabel("");
+      await loadLocalData();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "添加扫描根目录失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddProject = async () => {
+    if (!newProjName.trim() || !newProjPath.trim()) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await hostBridge.upsertProject({
+        name: newProjName.trim(),
+        path: newProjPath.trim(),
+        description: newProjDesc.trim(),
+        is_favorite: true,
+      });
+      setNewProjName("");
+      setNewProjPath("");
+      setNewProjDesc("");
+      await loadLocalData();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "添加常用项目失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleProbeProjects = async () => {
+    setErr("");
+    try {
+      const hits = await hostBridge.findProjects(probeQuery, true);
+      setProbeHits(hits);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "检索项目失败");
+    }
+  };
+
+  const handleAddSchedule = async () => {
+    if (!schedName.trim() || !schedPrompt.trim()) return;
+    const convId = existing?.dm_conversation_id ?? s.activeConv ?? "";
+    if (!convId) {
+      setErr("请先打开与主管的私聊会话后再创建定时任务");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await hostBridge.upsertSchedule({
         conversation_id: convId,
         name: schedName.trim(),
         schedule_kind: schedKind,
-        ...(schedKind === "interval" ? { interval_secs: Number(schedInterval) } : {}),
-        ...(schedKind === "cron" ? { cron_expr: schedCron.trim() } : {}),
-        ...(schedKind === "once" && schedRunAt
-          ? { run_at: new Date(schedRunAt).toISOString() }
-          : {}),
+        cron_expr: schedKind === "cron" ? schedExpr.trim() : null,
+        interval_secs: schedKind === "interval" ? Math.max(60, schedInterval) : null,
         prompt: schedPrompt.trim(),
-        ...(schedMaxRuns.trim() ? { max_runs: Number(schedMaxRuns) } : {}),
+        enabled: true,
       });
-      setSchedules((prev) => [created, ...prev]);
       setSchedName("");
       setSchedPrompt("");
-      setNotice("定时巡检已创建");
+      await loadLocalData();
+      setNotice("定时巡检已保存（本机宿主时钟驱动）");
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "创建定时巡检失败");
+      setErr(e instanceof Error ? e.message : "保存定时任务失败");
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   };
 
-  const toggleSchedule = async (sc: SupervisorScheduleView) => {
-    if (!sup) return;
-    setErr("");
-    try {
-      const updated = await supervisors.updateSchedule(sup.bot_user_id, sc.id, {
-        enabled: !sc.enabled,
-      });
-      setSchedules((prev) => prev.map((x) => (x.id === sc.id ? updated : x)));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "更新巡检状态失败");
-    }
-  };
-
-  const removeSchedule = async (sc: SupervisorScheduleView) => {
-    if (!sup) return;
-    setErr("");
-    try {
-      await supervisors.deleteSchedule(sup.bot_user_id, sc.id);
-      setSchedules((prev) => prev.filter((x) => x.id !== sc.id));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "删除巡检失败");
-    }
-  };
-
-  const driverConfigFields = (
-    <>
-      {driverKind === "acp_cli" && (
-        <label className="sup-field">
-          <span>主管使用的 ACP Agent</span>
-          <select
-            className="acp-select"
-            value={driverAgentId}
-            disabled={!isOwner}
-            onChange={(e) => setDriverAgentId(e.target.value)}
-          >
-            <option value="">请选择主机上的 ACP Agent…</option>
-            {hostAgents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name} ({a.cmd})
-              </option>
-            ))}
-          </select>
-          <small className="muted">
-            主管将以只读+无终端模式冷启动，仅通过 MCP 桥接工具调度 Worker 与主动发消息。
-          </small>
-        </label>
-      )}
-      {driverKind === "builtin_api" && (
-        <div className="sup-field-grid">
-          <label className="sup-field">
-            <span>API Base URL（OpenAI 兼容）</span>
-            <input
-              value={apiBaseUrl}
-              disabled={!isOwner}
-              onChange={(e) => setApiBaseUrl(e.target.value)}
-              placeholder="https://api.openai.com/v1"
-            />
-          </label>
-          <label className="sup-field">
-            <span>模型名</span>
-            <input
-              value={apiModel}
-              disabled={!isOwner}
-              onChange={(e) => setApiModel(e.target.value)}
-              placeholder="gpt-4o-mini"
-            />
-          </label>
-          <label className="sup-field" style={{ gridColumn: "1 / -1" }}>
-            <span>
-              API Key{" "}
-              {hasStoredApiKey && (
-                <em className="muted" style={{ fontStyle: "normal" }}>
-                  （已加密保存，留空表示不修改）
-                </em>
-              )}
-            </span>
-            <input
-              type="password"
-              value={apiKeyDraft}
-              disabled={!isOwner}
-              onChange={(e) => setApiKeyDraft(e.target.value)}
-              placeholder={hasStoredApiKey ? "••••••••" : "sk-..."}
-            />
-          </label>
-        </div>
-      )}
-      {driverKind === "custom_http" && (
-        <div className="sup-field-grid">
-          <label className="sup-field" style={{ gridColumn: "1 / -1" }}>
-            <span>外部 Agent 唤醒端点 (POST WakeupPacket)</span>
-            <input
-              value={httpEndpoint}
-              disabled={!isOwner}
-              onChange={(e) => setHttpEndpoint(e.target.value)}
-              placeholder="https://agent.example.com/wakeup"
-            />
-          </label>
-          <label className="sup-field">
-            <span>
-              鉴权 Token{" "}
-              {hasStoredHttpToken && (
-                <em className="muted" style={{ fontStyle: "normal" }}>
-                  （已保存，留空不变）
-                </em>
-              )}
-            </span>
-            <input
-              type="password"
-              value={httpTokenDraft}
-              disabled={!isOwner}
-              onChange={(e) => setHttpTokenDraft(e.target.value)}
-              placeholder={hasStoredHttpToken ? "••••••••" : "Bearer token"}
-            />
-          </label>
-          <label className="sup-field">
-            <span>请求超时（秒）</span>
-            <input
-              type="number"
-              min={10}
-              max={600}
-              value={httpTimeoutSecs}
-              disabled={!isOwner}
-              onChange={(e) => setHttpTimeoutSecs(Number(e.target.value))}
-            />
-          </label>
-        </div>
-      )}
-    </>
+  const editingAgent = editingIdent
+    ? agents.find((a) => a.id === editingIdent.agent_id) ?? null
+    : null;
+  const editingIsPi = editingAgent
+    ? isPiPreset(editingAgent.preset, editingAgent.cmd)
+    : false;
+  const supervisorAgents = agents.filter(
+    (a) => a.supports_supervisor && !isPiPreset(a.preset, a.cmd),
   );
+  const selectedSupAgent = agents.find((a) => a.id === localCfg.agent_id) ?? null;
 
   return (
-    <div className="acp-modal-mask" onClick={onClose}>
-      <div
-        className="acp-modal sup-modal sup-modal-wide"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`@${host.name} 机器主管配置`}
-        data-testid="supervisor-config-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="st-card-head">
-          <div>
-            <h3>
-              {sup ? `机器主管 · ${sup.display_name}` : `开启机器主管 · @${host.name}`}
-            </h3>
-            <div className="st-card-sub">
-              {sup
-                ? `@${sup.username} · ${driverKindLabel(sup.driver_kind)} · ${host.online ? "主机在线" : "主机离线"}`
-                : "为该机器绑定一个常驻主管身份账号，支持私聊/群聊 @ 派活、任务追踪与定时巡检"}
-            </div>
+    <dialog
+      ref={dialogRef}
+      {...LIGHT_DISMISS_PROPS}
+      className="sup-modal-dialog"
+      aria-labelledby={titleId}
+      data-testid="supervisor-config-modal"
+    >
+      <div className="sup-modal-panel">
+        <header className="sup-drawer-head">
+          <div className="row" style={{ gap: 8 }}>
+            <CpuIcon size={16} />
+            <h2 id={titleId} className="sup-drawer-title">
+              {existing ? `主管设置 · ${existing.display_name}` : `为 @${host.name} 启用主管`}
+            </h2>
+            {isLocal && <span className="sup-local-tag">本机 SQLite</span>}
           </div>
           <div className="row" style={{ gap: 6 }}>
-            {sup && onOpenDm && (
+            {existing && (
               <button
                 type="button"
                 className="btn-ghost sup-mini-btn"
                 onClick={() => void handleOpenDm()}
               >
-                发消息
+                去对话
               </button>
             )}
-            <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
+            {isLocal && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="刷新本机配置"
+                title="刷新本机配置"
+                onClick={() => void loadLocalData()}
+              >
+                <RefreshIcon size={14} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭"
+              title="关闭"
+              onClick={closeDialog}
+            >
               <XIcon size={16} />
             </button>
           </div>
+        </header>
+
+        <div className="sup-top-tabs" role="tablist" aria-label="主管配置分区">
+          {(
+            [
+              ["general", "基础与路由"],
+              ["identities", `子代理身份 (${identities.length})`],
+              ["projects", `常用项目 (${projects.length})`],
+              ["schedules", `定时巡检 (${schedules.length})`],
+              ["rules", `审批规则 (${rules.length})`],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={tab === k}
+              className={`sup-tab-btn${tab === k ? " on" : ""}`}
+              data-testid={`sup-cfg-tab-${k}`}
+              onClick={() => {
+                setTab(k);
+                setErr("");
+                setNotice("");
+              }}
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
-        {isLocalOnly && (
-          <div className="auth-err">
-            当前主机处于「仅本机 (Local-Only)」模式；机器主管依赖云端聊天与任务账本，请先开启「本机允许被云端控制」。
+        {!isLocal && tab !== "general" && (
+          <div className="sup-offline-banner" role="status">
+            出于最小权限与命令安全约束，子代理身份、常用项目、自定义 MCP、本地定时与审批规则仅保存在 <strong>@{host.name}</strong> 本机 SQLite 中，请在该台桌面客户端修改。
           </div>
         )}
-        {err && <div className="auth-err">{err}</div>}
-        {notice && <div className="sup-notice-ok">{notice}</div>}
 
-        {loading && !sup ? (
-          <div className="muted sup-empty-pad">正在加载主管配置…</div>
-        ) : !sup ? (
-          <div className="sup-form">
-            <div className="sup-field-grid">
-              <label className="sup-field">
-                <span>主管用户名 (@username)</span>
-                <input
-                  value={username}
-                  disabled={!isOwner || isLocalOnly}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="sup_devbox"
-                />
-              </label>
-              <label className="sup-field">
-                <span>显示名称</span>
-                <input
-                  value={displayName}
-                  disabled={!isOwner || isLocalOnly}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="DevBox 主管"
-                />
-              </label>
-              <label className="sup-field">
-                <span>归属 / 记账模式</span>
-                <select
-                  className="acp-select"
-                  value={billingMode}
-                  disabled={!isOwner || isLocalOnly}
-                  onChange={(e) => setBillingMode(e.target.value as "me" | "team")}
-                >
-                  <option value="me">个人记账（归属当前 Owner）</option>
-                  <option value="team">团队机器（无单人归属）</option>
-                </select>
-              </label>
-              <label className="sup-field">
-                <span>驱动类型</span>
-                <select
-                  className="acp-select"
-                  value={driverKind}
-                  disabled={!isOwner || isLocalOnly}
-                  onChange={(e) => setDriverKind(e.target.value as SupervisorDriverKind)}
-                >
-                  <option value="acp_cli">ACP CLI（本机 Codex / Antigravity 等）</option>
-                  <option value="builtin_api">内置 API 循环（OpenAI 兼容）</option>
-                  <option value="custom_http">自定义 HTTP Agent</option>
-                </select>
-              </label>
-            </div>
-
-            {driverConfigFields}
-
-            <label className="sup-field">
-              <span>群聊触发策略</span>
-              <select
-                className="acp-select"
-                value={triggerPolicy}
-                disabled={!isOwner || isLocalOnly}
-                onChange={(e) =>
-                  setTriggerPolicy(e.target.value as SupervisorTriggerPolicy)
-                }
-              >
-                <option value="owner_only">{triggerPolicyLabel("owner_only")}</option>
-                <option value="allowlist">{triggerPolicyLabel("allowlist")}</option>
-                <option value="group_any">{triggerPolicyLabel("group_any")}</option>
-              </select>
-            </label>
-
-            <label className="sup-field">
-              <span>初始机器档案 HOST.md（可选）</span>
-              <textarea
-                rows={4}
-                className="mono-code"
-                value={profileMd}
-                disabled={!isOwner || isLocalOnly}
-                onChange={(e) => setProfileMd(e.target.value)}
-                placeholder="例如：该机器负责前端构建与集成测试，常用仓库位于 ~/projects..."
-              />
-            </label>
-
-            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="btn-ghost" onClick={onClose}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn-accent"
-                disabled={!isOwner || isLocalOnly || saving}
-                onClick={() => void handleCreate()}
-              >
-                {saving ? "创建中…" : "开启主管"}
-              </button>
+        {err && (
+          <div style={{ padding: "8px 16px 0" }}>
+            <div className="auth-err" role="alert">
+              {err}
             </div>
           </div>
-        ) : (
-          <>
-            <div className="sup-filter-bar" role="tablist" aria-label="主管配置分页">
-              {(
-                [
-                  ["basic", "基本与驱动"],
-                  ["policy", "权限与主动通知"],
-                  ["profile", `机器档案 L0 (v${profileVersion})`],
-                  ["schedules", "定时巡检"],
-                ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === k}
-                  className={`sup-tab-btn${tab === k ? " on" : ""}`}
-                  onClick={() => {
-                    setTab(k);
-                    setErr("");
-                    setNotice("");
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
+        )}
+        {notice && (
+          <div style={{ padding: "8px 16px 0" }}>
+            <div className="sup-notice-ok" role="status">
+              {notice}
             </div>
+          </div>
+        )}
 
-            <div className="sup-modal-scroll">
-              {tab === "basic" && (
-                <div className="sup-form">
-                  <div className="sup-field-grid">
-                    <label className="sup-field">
-                      <span>用户名</span>
-                      <input value={`@${sup.username}`} disabled />
-                    </label>
-                    <label className="sup-field">
-                      <span>显示名称</span>
-                      <input
-                        value={displayName}
-                        disabled={!isOwner}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                      />
-                    </label>
-                    <label className="sup-field">
-                      <span>驱动类型</span>
-                      <select
-                        className="acp-select"
-                        value={driverKind}
-                        disabled={!isOwner}
-                        onChange={(e) =>
-                          setDriverKind(e.target.value as SupervisorDriverKind)
-                        }
-                      >
-                        <option value="acp_cli">ACP CLI</option>
-                        <option value="builtin_api">内置 API 循环</option>
-                        <option value="custom_http">自定义 HTTP Agent</option>
-                      </select>
-                    </label>
-                    <label className="sup-field">
-                      <span>最大并行 Worker</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={8}
-                        value={maxParallel}
-                        disabled={!isOwner}
-                        onChange={(e) => setMaxParallel(Number(e.target.value))}
-                      />
-                    </label>
-                    <label className="sup-field">
-                      <span>跨机委派最大跳数</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={8}
-                        value={maxHopDepth}
-                        disabled={!isOwner}
-                        onChange={(e) => setMaxHopDepth(Number(e.target.value))}
-                      />
-                    </label>
-                    <label className="sup-check-row" style={{ alignSelf: "end" }}>
-                      <input
-                        type="checkbox"
-                        checked={!disabled}
-                        disabled={!isOwner}
-                        onChange={(e) => setDisabled(!e.target.checked)}
-                      />
-                      <span>启用主管（关闭后暂停响应 @ 与巡检）</span>
-                    </label>
-                  </div>
-
-                  {driverConfigFields}
-
-                  {isOwner && (
-                    <div className="row between" style={{ marginTop: 6 }}>
-                      <button
-                        type="button"
-                        className="danger"
-                        disabled={saving}
-                        onClick={() => void handleDelete()}
-                      >
-                        <TrashIcon size={13} /> 删除主管
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-accent"
-                        disabled={saving}
-                        onClick={() => void handleSaveBasic()}
-                      >
-                        <CheckIcon size={13} /> {saving ? "保存中…" : "保存配置"}
-                      </button>
-                    </div>
-                  )}
+        <div className="sup-modal-body">
+          {/* ===== Tab 1: 基础与路由 ===== */}
+          {tab === "general" && (
+            <div className="sup-form-stack">
+              {!isOwner && (
+                <div className="sup-offline-banner">
+                  你当前角色为 <strong>{host.my_role}</strong>，仅主机 Owner 可修改服务端路由策略；敏感命令与环境变量已脱敏。
                 </div>
               )}
 
-              {tab === "policy" && (
-                <div className="sup-form">
-                  <label className="sup-field">
-                    <span>群聊 @ 触发策略</span>
-                    <select
-                      className="acp-select"
-                      value={triggerPolicy}
-                      disabled={!isOwner}
+              <div className="sup-form-grid">
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-uname`}>主管用户名（@）</label>
+                  <input
+                    id={`${idPrefix}-uname`}
+                    value={username}
+                    disabled={Boolean(existing) || !isOwner}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="如 sup_14x"
+                  />
+                </div>
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-dname`}>展示名称</label>
+                  <input
+                    id={`${idPrefix}-dname`}
+                    value={displayName}
+                    disabled={!isOwner}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="如 14X 主管"
+                  />
+                </div>
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-driver`}>主管驱动</label>
+                  <select
+                    id={`${idPrefix}-driver`}
+                    value={driverKind}
+                    disabled={!isOwner}
+                    onChange={(e) => setDriverKind(e.target.value as SupervisorDriverKind)}
+                  >
+                    <option value="acp_cli">{driverKindLabel("acp_cli")}</option>
+                    <option value="builtin_api">{driverKindLabel("builtin_api")}</option>
+                  </select>
+                </div>
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-policy`}>群聊 @ 触发策略</label>
+                  <select
+                    id={`${idPrefix}-policy`}
+                    value={triggerPolicy}
+                    disabled={!isOwner}
+                    onChange={(e) => setTriggerPolicy(e.target.value as SupervisorTriggerPolicy)}
+                  >
+                    <option value="owner_only">仅主机 Owner</option>
+                    <option value="allowlist">指定白名单成员</option>
+                    <option value="group_any">群内所有人类成员</option>
+                  </select>
+                </div>
+              </div>
+
+              {!existing && (
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-billing`}>配额归属</label>
+                  <select
+                    id={`${idPrefix}-billing`}
+                    value={billingMode}
+                    onChange={(e) => setBillingMode(e.target.value as "me" | "team")}
+                  >
+                    <option value="me">个人主机（计入我的配额）</option>
+                    <option value="team">团队主机（无单人归属）</option>
+                  </select>
+                </div>
+              )}
+
+              {triggerPolicy === "allowlist" && isOwner && (
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-allow`}>白名单用户 ID（逗号分隔）</label>
+                  <input
+                    id={`${idPrefix}-allow`}
+                    value={allowedSenders.join(", ")}
+                    onChange={(e) =>
+                      setAllowedSenders(
+                        e.target.value
+                          .split(",")
+                          .map((x) => x.trim())
+                          .filter(Boolean),
+                      )
+                    }
+                    placeholder="uuid1, uuid2"
+                  />
+                </div>
+              )}
+
+              {isLocal && (
+                <fieldset className="sup-fieldset">
+                  <legend>本机运行时（B · ACP 常驻热会话）</legend>
+                  <div className="sup-form-grid">
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-agent`}>主管 Agent（Pi 不可用）</label>
+                      <select
+                        id={`${idPrefix}-agent`}
+                        value={localCfg.agent_id ?? ""}
+                        onChange={(e) => {
+                          const ag = agents.find((x) => x.id === e.target.value);
+                          setLocalCfg({
+                            ...localCfg,
+                            agent_id: e.target.value || null,
+                            model: localCfg.model || ag?.default_model || "",
+                          });
+                        }}
+                      >
+                        <option value="">自动选择首个支持 MCP 的 Agent</option>
+                        {supervisorAgents.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({a.preset})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-model`}>主管模型</label>
+                      <input
+                        id={`${idPrefix}-model`}
+                        list={`${idPrefix}-sup-models`}
+                        value={localCfg.model}
+                        onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
+                        placeholder={selectedSupAgent?.default_model || "如 gemini-4-neon"}
+                      />
+                      <datalist id={`${idPrefix}-sup-models`}>
+                        {(selectedSupAgent?.model_options ?? []).map((m) => (
+                          <option key={m} value={m} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-think`}>思考强度</label>
+                      <input
+                        id={`${idPrefix}-think`}
+                        list={`${idPrefix}-think-opts`}
+                        value={localCfg.thinking_level}
+                        onChange={(e) =>
+                          setLocalCfg({ ...localCfg, thinking_level: e.target.value })
+                        }
+                        placeholder="high / xhigh / max"
+                      />
+                      <datalist id={`${idPrefix}-think-opts`}>
+                        {THINKING_LEVEL_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value} label={o.label} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-mcp-allow`}>允许放行的全局 MCP 前缀</label>
+                      <input
+                        id={`${idPrefix}-mcp-allow`}
+                        value={mcpPrefixInput}
+                        onChange={(e) => setMcpPrefixInput(e.target.value)}
+                        placeholder="留空则仅放行 chat-supervisor（如 ai-memory）"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="sup-check-row" htmlFor={`${idPrefix}-iso`}>
+                    <input
+                      id={`${idPrefix}-iso`}
+                      type="checkbox"
+                      checked={localCfg.isolate_default_customizations}
                       onChange={(e) =>
-                        setTriggerPolicy(e.target.value as SupervisorTriggerPolicy)
+                        setLocalCfg({
+                          ...localCfg,
+                          isolate_default_customizations: e.target.checked,
+                        })
                       }
-                    >
-                      <option value="owner_only">{triggerPolicyLabel("owner_only")}</option>
-                      <option value="allowlist">{triggerPolicyLabel("allowlist")}</option>
-                      <option value="group_any">{triggerPolicyLabel("group_any")}</option>
-                    </select>
-                    <small className="muted">
-                      无论何种策略，机器主管与机器人之间均不会通过 @ 互相触发，防止死循环。
-                    </small>
+                    />
+                    <span>
+                      主管模式自动隔离全局默认插件（对 Antigravity 追加{" "}
+                      <code>--include-default-customizations=false</code>，保留登录态且防第三方 MCP 误触发）
+                    </span>
                   </label>
 
-                  {triggerPolicy === "allowlist" && (
+                  <div className="sup-form-grid sup-grid-4">
                     <div className="sup-field">
-                      <span>
-                        允许触发的成员白名单{isOwner ? ` (${allowedIds.length})` : ""}
-                      </span>
-                      {isOwner && (
-                        <div className="row" style={{ gap: 8 }}>
-                          <div className="conv-search-bar" style={{ flex: 1 }}>
-                            <span className="conv-search-icon">
-                              <SearchIcon size={14} />
-                            </span>
-                            <input
-                              className="search"
-                              placeholder="搜索用户名加入白名单"
-                              value={allowQuery}
-                              onChange={(e) => setAllowQuery(e.target.value)}
-                              onKeyDown={(e) => e.key === "Enter" && void searchAllowed()}
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            onClick={() => void searchAllowed()}
-                          >
-                            搜索
-                          </button>
-                        </div>
-                      )}
-                      {allowResults && allowResults.length > 0 && (
-                        <div className="sup-grant-results">
-                          {allowResults.map((u) => (
-                            <div key={u.id} className="sup-grant-row">
-                              <span className="grow">
-                                {u.display_name} (@{u.username})
-                              </span>
-                              <button
-                                type="button"
-                                className="btn-ghost sup-mini-btn"
-                                onClick={() => {
-                                  setAllowedIds((prev) => [...prev, u.id]);
-                                  setAllowedUsers((m) => ({ ...m, [u.id]: u }));
-                                  setAllowResults(
-                                    (prev) => prev?.filter((x) => x.id !== u.id) ?? null,
-                                  );
-                                }}
-                              >
-                                添加
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      <div className="acp-composer-pills">
-                        {!isOwner ? (
-                          <span className="muted" style={{ fontSize: 12 }}>
-                            仅 Owner 可查看白名单成员
-                          </span>
-                        ) : allowedIds.length === 0 ? (
-                          <span className="muted" style={{ fontSize: 12 }}>
-                            尚未添加白名单成员（Owner 始终可触发）
-                          </span>
-                        ) : (
-                          allowedIds.map((uid) => {
-                            const u =
-                              allowedUsers[uid] ??
-                              s.friends.find((f) => f.user.id === uid)?.user;
-                            return (
-                              <span key={uid} className="acp-chip">
-                                <span>{u ? `${u.display_name} (@${u.username})` : uid.slice(0, 8)}</span>
-                                {isOwner && (
-                                  <button
-                                    type="button"
-                                    className="sup-chip-x"
-                                    aria-label="移除"
-                                    onClick={() =>
-                                      setAllowedIds((prev) => prev.filter((x) => x !== uid))
-                                    }
-                                  >
-                                    <XIcon size={11} />
-                                  </button>
-                                )}
-                              </span>
-                            );
-                          })
-                        )}
-                      </div>
+                      <label htmlFor={`${idPrefix}-ttl`}>热会话 TTL (秒)</label>
+                      <input
+                        id={`${idPrefix}-ttl`}
+                        type="number"
+                        min={60}
+                        max={7200}
+                        value={localCfg.warm_ttl_secs}
+                        onChange={(e) =>
+                          setLocalCfg({ ...localCfg, warm_ttl_secs: Number(e.target.value) || 900 })
+                        }
+                      />
                     </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-turns`}>滚动轮次上限</label>
+                      <input
+                        id={`${idPrefix}-turns`}
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={localCfg.warm_max_turns}
+                        onChange={(e) =>
+                          setLocalCfg({ ...localCfg, warm_max_turns: Number(e.target.value) || 20 })
+                        }
+                      />
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-par`}>最大并行子代理</label>
+                      <input
+                        id={`${idPrefix}-par`}
+                        type="number"
+                        min={1}
+                        max={8}
+                        value={localCfg.max_parallel_subagents}
+                        onChange={(e) =>
+                          setLocalCfg({
+                            ...localCfg,
+                            max_parallel_subagents: Number(e.target.value) || 3,
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-hop`}>跨机最大跳数</label>
+                      <input
+                        id={`${idPrefix}-hop`}
+                        type="number"
+                        min={1}
+                        max={8}
+                        disabled={!isOwner}
+                        value={maxHopDepth}
+                        onChange={(e) => setMaxHopDepth(Number(e.target.value) || 3)}
+                      />
+                    </div>
+                  </div>
+                </fieldset>
+              )}
+
+              <div className="sup-field">
+                <label htmlFor={`${idPrefix}-profile`}>机器档案（HOST.md / 主管偏好）</label>
+                <textarea
+                  id={`${idPrefix}-profile`}
+                  rows={5}
+                  disabled={!isOwner && !isLocal}
+                  value={profileMd}
+                  onChange={(e) => setProfileMd(e.target.value)}
+                  placeholder="例如：默认代码审查使用「代码审查官」身份（codex gpt-6.2-astra max）；常用项目都在 C:\Users\xie_f\projects\other 下。"
+                />
+              </div>
+
+              {existing && isOwner && (
+                <label className="sup-check-row" htmlFor={`${idPrefix}-dis`}>
+                  <input
+                    id={`${idPrefix}-dis`}
+                    type="checkbox"
+                    checked={disabled}
+                    onChange={(e) => setDisabled(e.target.checked)}
+                  />
+                  <span>暂停接收消息（禁用该主管）</span>
+                </label>
+              )}
+
+              <div className="row between" style={{ marginTop: 8 }}>
+                {existing && isOwner ? (
+                  <button
+                    type="button"
+                    className="danger sup-mini-btn"
+                    disabled={busy}
+                    onClick={() => void handleDeleteSupervisor()}
+                  >
+                    删除主管
+                  </button>
+                ) : (
+                  <span />
+                )}
+                {(isOwner || isLocal) && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busy}
+                    data-testid="sup-cfg-save"
+                    onClick={() => void handleSaveGeneral()}
+                  >
+                    {busy ? "保存中…" : existing ? "保存设置" : "创建主管"}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ===== Tab 2: 子代理身份（Subagent Identity） ===== */}
+          {tab === "identities" && isLocal && (
+            <div className="sup-form-stack">
+              <div className="row between">
+                <span className="muted" style={{ fontSize: 12.5 }}>
+                  按身份预设 Agent + 模型 + 思考强度 + 提示词 + 注入 MCP 工具，主管会按用途自动选用。
+                </span>
+                {!editingIdent && (
+                  <button
+                    type="button"
+                    className="btn-primary sup-mini-btn"
+                    data-testid="new-identity-btn"
+                    onClick={() => setEditingIdent(emptyIdentityDraft(agents[0]?.id ?? ""))}
+                  >
+                    <PlusIcon size={13} /> 新建身份
+                  </button>
+                )}
+              </div>
+
+              {editingIdent ? (
+                <div className="sup-fieldset">
+                  <div className="sup-form-grid">
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-iname`}>身份名称 *</label>
+                      <input
+                        id={`${idPrefix}-iname`}
+                        value={editingIdent.name}
+                        onChange={(e) =>
+                          setEditingIdent({ ...editingIdent, name: e.target.value })
+                        }
+                        placeholder="如：代码审查官"
+                      />
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-idesc`}>适用场景说明</label>
+                      <input
+                        id={`${idPrefix}-idesc`}
+                        value={editingIdent.description}
+                        onChange={(e) =>
+                          setEditingIdent({ ...editingIdent, description: e.target.value })
+                        }
+                        placeholder="如：深度 Code Review、安全与回归检查"
+                      />
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-iagent`}>底层 Agent</label>
+                      <select
+                        id={`${idPrefix}-iagent`}
+                        value={editingIdent.agent_id}
+                        onChange={(e) => {
+                          const ag = agents.find((x) => x.id === e.target.value);
+                          setEditingIdent({
+                            ...editingIdent,
+                            agent_id: e.target.value,
+                            model: editingIdent.model || ag?.default_model || "",
+                          });
+                        }}
+                      >
+                        <option value="">（请选择本机 Agent）</option>
+                        {agents.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({a.preset})
+                            {isPiPreset(a.preset, a.cmd) ? " · 不支持 MCP" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-imodel`}>模型</label>
+                      <input
+                        id={`${idPrefix}-imodel`}
+                        list={`${idPrefix}-ident-models`}
+                        value={editingIdent.model}
+                        onChange={(e) =>
+                          setEditingIdent({ ...editingIdent, model: e.target.value })
+                        }
+                        placeholder={editingAgent?.default_model || "如 xy-openai/gpt-6.2-astra"}
+                      />
+                      <datalist id={`${idPrefix}-ident-models`}>
+                        {(editingAgent?.model_options ?? []).map((m) => (
+                          <option key={m} value={m} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-ithink`}>思考强度（支持 max / 原始值）</label>
+                      <input
+                        id={`${idPrefix}-ithink`}
+                        list={`${idPrefix}-ithink-opts`}
+                        value={editingIdent.thinking_level}
+                        onChange={(e) =>
+                          setEditingIdent({ ...editingIdent, thinking_level: e.target.value })
+                        }
+                        placeholder="off / low / medium / high / xhigh / max"
+                      />
+                      <datalist id={`${idPrefix}-ithink-opts`}>
+                        {THINKING_LEVEL_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value} label={o.label} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-imode`}>读写模式</label>
+                      <select
+                        id={`${idPrefix}-imode`}
+                        value={editingIdent.mode}
+                        onChange={(e) =>
+                          setEditingIdent({
+                            ...editingIdent,
+                            mode: e.target.value as "read" | "write",
+                          })
+                        }
+                      >
+                        <option value="read">只读（同目录可自由并发）</option>
+                        <option value="write">读写（默认同目录写锁 + 基线快照）</option>
+                      </select>
+                    </div>
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-iperm`}>默认权限策略</label>
+                      <select
+                        id={`${idPrefix}-iperm`}
+                        value={editingIdent.permission_policy}
+                        onChange={(e) =>
+                          setEditingIdent({
+                            ...editingIdent,
+                            permission_policy: e.target.value as AcpPermissionPolicy,
+                          })
+                        }
+                      >
+                        <option value="auto_read">自动放行只读（推荐）</option>
+                        <option value="ask">每次询问</option>
+                        <option value="allow_all">全部允许（需本机开启全局放行）</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {editingIdent.mode === "write" && (
+                    <label className="sup-check-row" htmlFor={`${idPrefix}-iwt`}>
+                      <input
+                        id={`${idPrefix}-iwt`}
+                        type="checkbox"
+                        checked={editingIdent.use_worktree}
+                        onChange={(e) =>
+                          setEditingIdent({ ...editingIdent, use_worktree: e.target.checked })
+                        }
+                      />
+                      <span>
+                        显式使用独立 <code>git worktree</code>（不含未提交改动与 <code>.env</code>；默认关闭，改用同目录写锁）
+                      </span>
+                    </label>
                   )}
 
                   <div className="sup-field">
-                    <span>允许主动发消息的目标会话（定时巡检 / 外部事件）</span>
-                    <small className="muted">
-                      聊天触发的唤醒锁定回复原会话；后台/定时唤醒仅允许向勾选会话调用{" "}
-                      <code>post_message</code>。
-                    </small>
-                    <div className="sup-conv-check-list">
-                      {!isOwner ? (
-                        <div className="muted" style={{ fontSize: 12 }}>
-                          仅 Owner 可查看主动通知会话配置
-                        </div>
-                      ) : notifiableConvs.length === 0 ? (
-                        <div className="muted" style={{ fontSize: 12 }}>
-                          暂无可用会话
-                        </div>
-                      ) : (
-                        notifiableConvs.map((c) => {
-                          const checked = notifyConvIds.includes(c.id);
-                          return (
-                            <label key={c.id} className="sup-check-row">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={!isOwner}
-                                onChange={(e) => {
-                                  const on = e.target.checked;
-                                  setNotifyConvIds((prev) =>
-                                    on
-                                      ? Array.from(new Set([...prev, c.id]))
-                                      : prev.filter((x) => x !== c.id),
-                                  );
-                                }}
-                              />
-                              <span>{convTitle(c, s.me?.id)}</span>
-                              <span className="muted" style={{ fontSize: 11.5 }}>
-                                {c.kind === "group" ? "群聊" : "私聊"}
-                              </span>
-                            </label>
-                          );
-                        })
-                      )}
-                    </div>
-                  </div>
-
-                  {isOwner && (
-                    <div className="row" style={{ justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        className="btn-accent"
-                        disabled={saving}
-                        onClick={() => void handleSavePolicy()}
-                      >
-                        <CheckIcon size={13} /> {saving ? "保存中…" : "保存权限与通知"}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {tab === "profile" && (
-                <div className="sup-form">
-                  <div className="row between">
-                    <span className="muted" style={{ fontSize: 12 }}>
-                      HOST.md（当前版本 v{profileVersion}）· 仅人工编辑或经人工批准后追加
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-ghost sup-mini-btn"
-                      onClick={() => {
-                        void loadSupervisor();
-                        void loadProposals();
-                      }}
-                    >
-                      <RefreshIcon size={12} /> 刷新
-                    </button>
-                  </div>
-                  {!isOwner ? (
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      仅 Owner 可查看与编辑 HOST.md
-                    </div>
-                  ) : (
+                    <label htmlFor={`${idPrefix}-isys`}>角色提示词模板</label>
                     <textarea
-                      rows={10}
-                      className="mono-code sup-profile-editor"
-                      value={profileMd}
-                      onChange={(e) => setProfileMd(e.target.value)}
-                      placeholder="# 机器说明&#10;- 用途、常用仓库路径、禁止触碰的环境说明…"
+                      id={`${idPrefix}-isys`}
+                      rows={4}
+                      value={editingIdent.system_prompt}
+                      onChange={(e) =>
+                        setEditingIdent({ ...editingIdent, system_prompt: e.target.value })
+                      }
+                      placeholder="例如：你是资深代码审查官，按 P0/P1/P2 输出真实缺陷、回归风险与缺测，每条必须给出文件路径与行号。"
                     />
-                  )}
-                  {isOwner && (
-                    <div className="row" style={{ justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        className="btn-accent"
-                        disabled={saving}
-                        onClick={() => void handleSaveProfile()}
-                      >
-                        <CheckIcon size={13} /> {saving ? "保存中…" : "保存档案"}
-                      </button>
-                    </div>
-                  )}
+                  </div>
 
-                  <div className="sup-section" style={{ marginTop: 6 }}>
-                    <h4 className="sup-sec-title">
-                      待审核记忆建议 ({proposals.filter((p) => p.status === "pending").length})
-                    </h4>
-                    {loadingProposals ? (
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        加载中…
-                      </div>
-                    ) : proposals.filter((p) => p.status === "pending").length === 0 ? (
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        暂无待审批的 HOST.md 追加建议
+                  <div className="sup-field">
+                    <span className="sup-label-txt">ACP 工具 / MCP 注入</span>
+                    {editingIsPi ? (
+                      <div className="sup-offline-banner" data-testid="pi-mcp-disabled-hint">
+                        当前所选 Agent 为 <strong>Pi (RPC)</strong>，协议不支持 MCP 工具注入，已自动禁用。
                       </div>
                     ) : (
-                      proposals
-                        .filter((p) => p.status === "pending")
-                        .map((p) => (
-                          <div key={p.event_id} className="sup-proposal-card">
-                            <div style={{ fontSize: 12 }} className="muted">
-                              理由：{p.reason}
-                            </div>
-                            <pre className="sup-pre">{p.proposed_append}</pre>
-                            {isOwner && (
-                              <div className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
-                                <button
-                                  type="button"
-                                  className="btn-ghost sup-mini-btn"
-                                  onClick={() => void decideProposal(p.event_id, false)}
-                                >
-                                  拒绝
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn-accent sup-mini-btn"
-                                  onClick={() => void decideProposal(p.event_id, true)}
-                                >
-                                  批准追加
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        ))
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {tab === "schedules" && (
-                <div className="sup-form">
-                  {isOwner && (
-                    <div className="sup-section">
-                      <h4 className="sup-sec-title">新增定时巡检（每主管最多 20 条）</h4>
-                      <div className="sup-field-grid">
-                        <label className="sup-field">
-                          <span>名称</span>
+                      <>
+                        <label className="sup-check-row" htmlFor={`${idPrefix}-tool-prog`}>
                           <input
-                            value={schedName}
-                            onChange={(e) => setSchedName(e.target.value)}
-                            placeholder="每日构建健康检查"
-                          />
-                        </label>
-                        <label className="sup-field">
-                          <span>目标会话</span>
-                          <select
-                            className="acp-select"
-                            value={schedConvId}
-                            onChange={(e) => setSchedConvId(e.target.value)}
-                          >
-                            <option value="">选择会话…</option>
-                            {sup.dm_conversation_id &&
-                              !notifiableConvs.some((c) => c.id === sup.dm_conversation_id) && (
-                                <option value={sup.dm_conversation_id}>主管私聊</option>
-                              )}
-                            {notifiableConvs.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {convTitle(c, s.me?.id)}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <label className="sup-field">
-                          <span>调度类型</span>
-                          <select
-                            className="acp-select"
-                            value={schedKind}
+                            id={`${idPrefix}-tool-prog`}
+                            type="checkbox"
+                            checked={editingIdent.builtin_tools.includes("report_progress")}
                             onChange={(e) =>
-                              setSchedKind(e.target.value as "interval" | "cron" | "once")
+                              setEditingIdent({
+                                ...editingIdent,
+                                builtin_tools: e.target.checked
+                                  ? Array.from(
+                                      new Set([...editingIdent.builtin_tools, "report_progress"]),
+                                    )
+                                  : editingIdent.builtin_tools.filter(
+                                      (x) => x !== "report_progress",
+                                    ),
+                              })
                             }
-                          >
-                            <option value="interval">固定间隔 (≥60s)</option>
-                            <option value="cron">Cron 表达式</option>
-                            <option value="once">单次执行</option>
-                          </select>
-                        </label>
-                        {schedKind === "interval" && (
-                          <label className="sup-field">
-                            <span>间隔（秒，最小 60）</span>
-                            <input
-                              type="number"
-                              min={60}
-                              value={schedInterval}
-                              onChange={(e) => setSchedInterval(Number(e.target.value))}
-                            />
-                          </label>
-                        )}
-                        {schedKind === "cron" && (
-                          <label className="sup-field">
-                            <span>Cron（5 段）</span>
-                            <input
-                              className="mono-code"
-                              value={schedCron}
-                              onChange={(e) => setSchedCron(e.target.value)}
-                              placeholder="0 9 * * 1-5"
-                            />
-                          </label>
-                        )}
-                        {schedKind === "once" && (
-                          <label className="sup-field">
-                            <span>触发时间</span>
-                            <input
-                              type="datetime-local"
-                              value={schedRunAt}
-                              onChange={(e) => setSchedRunAt(e.target.value)}
-                            />
-                          </label>
-                        )}
-                        <label className="sup-field">
-                          <span>最大次数（可选）</span>
-                          <input
-                            type="number"
-                            min={1}
-                            value={schedMaxRuns}
-                            onChange={(e) => setSchedMaxRuns(e.target.value)}
-                            placeholder="不限"
                           />
+                          <span>
+                            注入内置协作工具 <code>report_progress</code>（里程碑 / 提问 / 阻塞实时汇报）
+                          </span>
                         </label>
-                      </div>
-                      <label className="sup-field" style={{ marginTop: 8 }}>
-                        <span>唤醒提示词（异常时主管通过 post_message 汇报，无异常可静默结束）</span>
-                        <textarea
-                          rows={3}
-                          value={schedPrompt}
-                          onChange={(e) => setSchedPrompt(e.target.value)}
-                          placeholder="检查磁盘占用与最近一次 CI 状态，仅在磁盘 > 85% 或构建失败时发消息提醒。"
-                        />
-                      </label>
-                      <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
-                        <button
-                          type="button"
-                          className="btn-accent sup-mini-btn"
-                          disabled={saving}
-                          onClick={() => void handleCreateSchedule()}
-                        >
-                          <PlusIcon size={13} /> 添加巡检
-                        </button>
-                      </div>
-                    </div>
-                  )}
 
-                  {loadingSchedules && schedules.length === 0 ? (
-                    <div className="muted sup-empty-pad">正在加载定时巡检…</div>
-                  ) : schedules.length === 0 ? (
-                    <div className="muted sup-empty-pad">尚未配置定时巡检</div>
-                  ) : (
-                    <div className="sup-sched-list">
-                      {schedules.map((sc) => (
-                        <div key={sc.id} className="sup-sched-card">
-                          <div className="row between" style={{ gap: 8 }}>
-                            <div className="row" style={{ gap: 8 }}>
-                              <strong>{sc.name}</strong>
-                              <span className="acp-chip mono-code">
-                                {sc.schedule_kind === "interval"
-                                  ? `每 ${sc.interval_secs}s`
-                                  : sc.schedule_kind === "cron"
-                                    ? sc.cron_expr
-                                    : "单次"}
-                              </span>
-                              <span className="muted" style={{ fontSize: 12 }}>
-                                已执行 {sc.run_count}
-                                {sc.max_runs ? `/${sc.max_runs}` : ""} 次
-                              </span>
-                            </div>
-                            {isOwner && (
-                              <div className="row" style={{ gap: 6 }}>
-                                <input
-                                  type="checkbox"
-                                  aria-label={`启用 ${sc.name}`}
-                                  checked={sc.enabled}
-                                  onChange={() => void toggleSchedule(sc)}
-                                />
+                        {editingIdent.custom_mcp_servers.length > 0 && (
+                          <ul className="sup-mini-list" role="list">
+                            {editingIdent.custom_mcp_servers.map((m, idx) => (
+                              <li key={`${m.name}-${idx}`} className="row between">
+                                <span>
+                                  <strong>{m.name}</strong> ({m.transport}) ·{" "}
+                                  <code>
+                                    {m.transport === "stdio"
+                                      ? `${m.command ?? ""} ${m.args.join(" ")}`.trim()
+                                      : m.url ?? ""}
+                                  </code>
+                                </span>
                                 <button
                                   type="button"
                                   className="icon-btn"
-                                  title="删除巡检"
-                                  aria-label={`删除 ${sc.name}`}
-                                  onClick={() => void removeSchedule(sc)}
+                                  aria-label={`移除 MCP ${m.name}`}
+                                  onClick={() =>
+                                    setEditingIdent({
+                                      ...editingIdent,
+                                      custom_mcp_servers: editingIdent.custom_mcp_servers.filter(
+                                        (_, i) => i !== idx,
+                                      ),
+                                    })
+                                  }
                                 >
                                   <TrashIcon size={13} />
                                 </button>
-                              </div>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <div className="sup-inline-add">
+                          <input
+                            aria-label="自定义 MCP 名称"
+                            value={mcpDraftName}
+                            onChange={(e) => setMcpDraftName(e.target.value)}
+                            placeholder="MCP 名称"
+                            style={{ width: 110 }}
+                          />
+                          <select
+                            aria-label="MCP 传输类型"
+                            value={mcpDraftTransport}
+                            onChange={(e) =>
+                              setMcpDraftTransport(e.target.value as "stdio" | "http")
+                            }
+                            style={{ width: 84 }}
+                          >
+                            <option value="stdio">stdio</option>
+                            <option value="http">http</option>
+                          </select>
+                          {mcpDraftTransport === "stdio" ? (
+                            <>
+                              <input
+                                aria-label="MCP 命令"
+                                value={mcpDraftCmd}
+                                onChange={(e) => setMcpDraftCmd(e.target.value)}
+                                placeholder="命令（如 npx）"
+                              />
+                              <input
+                                aria-label="MCP 参数"
+                                value={mcpDraftArgs}
+                                onChange={(e) => setMcpDraftArgs(e.target.value)}
+                                placeholder="参数（空格分隔）"
+                              />
+                            </>
+                          ) : (
+                            <input
+                              aria-label="MCP URL"
+                              value={mcpDraftUrl}
+                              onChange={(e) => setMcpDraftUrl(e.target.value)}
+                              placeholder="https://..."
+                            />
+                          )}
+                          <button
+                            type="button"
+                            className="btn-ghost sup-mini-btn"
+                            onClick={addCustomMcpToDraft}
+                          >
+                            添加 MCP
+                          </button>
+                        </div>
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          修改自定义 MCP 可执行命令时将触发本机安全确认弹窗。
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="row" style={{ gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setEditingIdent(null)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={busy}
+                      data-testid="save-identity-btn"
+                      onClick={() => void handleSaveIdentity()}
+                    >
+                      保存身份
+                    </button>
+                  </div>
+                </div>
+              ) : identities.length === 0 ? (
+                <div className="muted sup-empty-pad">
+                  还没有子代理身份。点击「新建身份」创建例如「代码审查官（Codex + gpt-6.2-astra + max）」。
+                </div>
+              ) : (
+                <ul className="sup-task-list" role="list">
+                  {identities.map((ident) => {
+                    const ag = agents.find((a) => a.id === ident.agent_id);
+                    return (
+                      <li key={ident.id} className="sup-brain-item">
+                        <div className="row between" style={{ gap: 8 }}>
+                          <div>
+                            <strong>{ident.name}</strong>
+                            {ident.description && (
+                              <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                                {ident.description}
+                              </span>
                             )}
                           </div>
-                          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                            {sc.prompt}
-                          </div>
-                          <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
-                            下次运行：{new Date(sc.next_run_at).toLocaleString()}
+                          <div className="row" style={{ gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn-ghost sup-mini-btn"
+                              onClick={() =>
+                                setEditingIdent({
+                                  id: ident.id,
+                                  name: ident.name,
+                                  description: ident.description,
+                                  agent_id: ident.agent_id ?? "",
+                                  model: ident.model,
+                                  thinking_level: ident.thinking_level,
+                                  permission_policy: ident.permission_policy,
+                                  mode: ident.mode,
+                                  use_worktree: ident.use_worktree,
+                                  system_prompt: ident.system_prompt,
+                                  builtin_tools: ident.builtin_tools ?? [],
+                                  custom_mcp_servers: ident.custom_mcp_servers ?? [],
+                                })
+                              }
+                            >
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`删除身份 ${ident.name}`}
+                              onClick={() => void handleDeleteIdentity(ident)}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
                           </div>
                         </div>
-                      ))}
+                        <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          <span className="acp-chip">{ag?.name ?? "未绑定 Agent"}</span>
+                          {ident.model && <span className="acp-chip">{ident.model}</span>}
+                          <span className="acp-chip">思考: {ident.thinking_level || "默认"}</span>
+                          <span className="acp-chip">
+                            {ident.mode === "write"
+                              ? ident.use_worktree
+                                ? "读写 · worktree"
+                                : "读写 · 写锁"
+                              : "只读"}
+                          </span>
+                          {ident.custom_mcp_servers.length > 0 && (
+                            <span className="acp-chip">
+                              MCP +{ident.custom_mcp_servers.length}
+                            </span>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* ===== Tab 3: 常用项目与扫描根目录 ===== */}
+          {tab === "projects" && isLocal && (
+            <div className="sup-form-stack">
+              <fieldset className="sup-fieldset">
+                <legend>扫描根目录（主管可自动查找其下项目，跳过点目录与 .chat-worktrees）</legend>
+                <div className="sup-inline-add">
+                  <input
+                    aria-label="扫描根目录路径"
+                    value={newRootPath}
+                    onChange={(e) => setNewRootPath(e.target.value)}
+                    placeholder="如 C:\Users\xie_f\projects\other"
+                  />
+                  <input
+                    aria-label="根目录备注"
+                    value={newRootLabel}
+                    onChange={(e) => setNewRootLabel(e.target.value)}
+                    placeholder="备注（可选）"
+                    style={{ width: 120 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary sup-mini-btn"
+                    disabled={busy || !newRootPath.trim()}
+                    onClick={() => void handleAddScanRoot()}
+                  >
+                    添加根目录
+                  </button>
+                </div>
+                {scanRoots.length > 0 && (
+                  <ul className="sup-mini-list" role="list">
+                    {scanRoots.map((r) => (
+                      <li key={r.id} className="row between">
+                        <span>
+                          <strong>{r.label || "根目录"}</strong> · <code>{r.path}</code>
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={`删除根目录 ${r.path}`}
+                          onClick={() =>
+                            void hostBridge.deleteScanRoot(r.id).then(loadLocalData)
+                          }
+                        >
+                          <TrashIcon size={13} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </fieldset>
+
+              <fieldset className="sup-fieldset">
+                <legend>常用收藏项目（唯一命中直接开跑，写入无需首次目录确认）</legend>
+                <div className="sup-inline-add">
+                  <input
+                    aria-label="项目名称"
+                    value={newProjName}
+                    onChange={(e) => setNewProjName(e.target.value)}
+                    placeholder="名称（如 chat）"
+                    style={{ width: 120 }}
+                  />
+                  <input
+                    aria-label="项目路径"
+                    value={newProjPath}
+                    onChange={(e) => setNewProjPath(e.target.value)}
+                    placeholder="绝对路径（如 C:\Users\xie_f\projects\other\chat）"
+                  />
+                  <input
+                    aria-label="项目说明"
+                    value={newProjDesc}
+                    onChange={(e) => setNewProjDesc(e.target.value)}
+                    placeholder="简介（可选）"
+                    style={{ width: 140 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary sup-mini-btn"
+                    disabled={busy || !newProjName.trim() || !newProjPath.trim()}
+                    onClick={() => void handleAddProject()}
+                  >
+                    添加项目
+                  </button>
+                </div>
+                {projects.length > 0 && (
+                  <ul className="sup-mini-list" role="list">
+                    {projects.map((p) => (
+                      <li key={p.id} className="row between">
+                        <span>
+                          <strong>{p.name}</strong> · <code>{p.path}</code>
+                          {p.description && (
+                            <span className="muted" style={{ marginLeft: 6 }}>
+                              {p.description}
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={`删除项目 ${p.name}`}
+                          onClick={() =>
+                            void hostBridge.deleteProject(p.id).then(loadLocalData)
+                          }
+                        >
+                          <TrashIcon size={13} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </fieldset>
+
+              <div className="sup-inline-add">
+                <input
+                  aria-label="测试查找项目关键词"
+                  value={probeQuery}
+                  onChange={(e) => setProbeQuery(e.target.value)}
+                  placeholder="测试主管查找项目（如输入 chat）"
+                />
+                <button
+                  type="button"
+                  className="btn-ghost sup-mini-btn"
+                  onClick={() => void handleProbeProjects()}
+                >
+                  测试查找
+                </button>
+              </div>
+              {probeHits && (
+                <ul className="sup-mini-list" role="list">
+                  {probeHits.length === 0 ? (
+                    <li className="muted">未命中任何项目</li>
+                  ) : (
+                    probeHits.slice(0, 10).map((h) => (
+                      <li key={h.path}>
+                        <strong>{h.name}</strong>{" "}
+                        <span className="acp-chip">
+                          {h.is_registered ? "已登记" : "扫描发现"} · {h.match_score}
+                        </span>{" "}
+                        <code>{h.path}</code>
+                      </li>
+                    ))
+                  )}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* ===== Tab 4: 本地定时巡检 ===== */}
+          {tab === "schedules" && isLocal && (
+            <div className="sup-form-stack">
+              <div className="sup-fieldset">
+                <div className="sup-form-grid">
+                  <div className="sup-field">
+                    <label htmlFor={`${idPrefix}-sname`}>任务名</label>
+                    <input
+                      id={`${idPrefix}-sname`}
+                      value={schedName}
+                      onChange={(e) => setSchedName(e.target.value)}
+                      placeholder="如：每日仓库健康巡检"
+                    />
+                  </div>
+                  <div className="sup-field">
+                    <label htmlFor={`${idPrefix}-skind`}>触发方式</label>
+                    <select
+                      id={`${idPrefix}-skind`}
+                      value={schedKind}
+                      onChange={(e) =>
+                        setSchedKind(e.target.value as "cron" | "interval" | "once")
+                      }
+                    >
+                      <option value="cron">Cron（5 字段 UTC）</option>
+                      <option value="interval">固定间隔（秒）</option>
+                      <option value="once">单次</option>
+                    </select>
+                  </div>
+                  {schedKind === "cron" && (
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-sexpr`}>Cron 表达式</label>
+                      <input
+                        id={`${idPrefix}-sexpr`}
+                        value={schedExpr}
+                        onChange={(e) => setSchedExpr(e.target.value)}
+                        placeholder="0 9 * * *"
+                      />
+                    </div>
+                  )}
+                  {schedKind === "interval" && (
+                    <div className="sup-field">
+                      <label htmlFor={`${idPrefix}-sint`}>间隔秒数（≥ 60）</label>
+                      <input
+                        id={`${idPrefix}-sint`}
+                        type="number"
+                        min={60}
+                        value={schedInterval}
+                        onChange={(e) => setSchedInterval(Number(e.target.value) || 3600)}
+                      />
                     </div>
                   )}
                 </div>
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-sprompt`}>巡检提示词（无异常时静默完成）</label>
+                  <textarea
+                    id={`${idPrefix}-sprompt`}
+                    rows={2}
+                    value={schedPrompt}
+                    onChange={(e) => setSchedPrompt(e.target.value)}
+                    placeholder="检查 chat 仓库测试是否通过，有异常再通过 post_message 通知我。"
+                  />
+                </div>
+                <div className="row" style={{ justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="btn-primary sup-mini-btn"
+                    disabled={busy || !schedName.trim() || !schedPrompt.trim()}
+                    onClick={() => void handleAddSchedule()}
+                  >
+                    添加定时巡检
+                  </button>
+                </div>
+              </div>
+
+              {schedules.length === 0 ? (
+                <div className="muted sup-empty-pad">暂无本地定时巡检任务</div>
+              ) : (
+                <ul className="sup-mini-list" role="list">
+                  {schedules.map((sc) => (
+                    <li key={sc.id} className="row between">
+                      <div>
+                        <strong>{sc.name}</strong>{" "}
+                        <span className="acp-chip">
+                          {sc.schedule_kind === "cron"
+                            ? sc.cron_expr
+                            : sc.schedule_kind === "interval"
+                              ? `每 ${sc.interval_secs}s`
+                              : "单次"}
+                        </span>{" "}
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          已跑 {sc.run_count} 次 · 下次 {sc.next_run_at.slice(0, 16)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`删除定时任务 ${sc.name}`}
+                        onClick={() =>
+                          void hostBridge.deleteSchedule(sc.id).then(loadLocalData)
+                        }
+                      >
+                        <TrashIcon size={13} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
-          </>
-        )}
+          )}
+
+          {/* ===== Tab 5: 持久化审批规则 ===== */}
+          {tab === "rules" && isLocal && (
+            <div className="sup-form-stack">
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                点击「始终允许」后按（身份 × 项目 × 归一化命令）持久化在本机，可随时撤销。
+              </span>
+              {rules.length === 0 ? (
+                <div className="muted sup-empty-pad">暂无已保存的「始终允许」规则</div>
+              ) : (
+                <ul className="sup-mini-list" role="list">
+                  {rules.map((r) => (
+                    <li key={r.id} className="row between">
+                      <div>
+                        <span className="acp-chip">{r.decision}</span>{" "}
+                        <code>{r.normalized_cmd}</code>{" "}
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          · {r.project_cwd}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost sup-mini-btn"
+                        onClick={() =>
+                          void hostBridge.deletePermissionRule(r.id).then(loadLocalData)
+                        }
+                      >
+                        撤销
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </dialog>
   );
 }

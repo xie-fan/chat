@@ -58,3 +58,17 @@ jobs:
       - name: 服务端集成与迁移测试
         working-directory: server
         run: cargo test --locked
+
+  host-runtime-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/host-runtime
+            crates/host-cli
+      - name: Windows Host Runtime 单测（含 Job Object 进程树回收）
+        run: |
+          cargo test --manifest-path crates/host-runtime/Cargo.toml
+          cargo check --manifest-path crates/host-cli/Cargo.toml

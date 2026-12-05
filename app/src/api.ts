@@ -26,8 +26,6 @@ export type { SavedAccount, ServerEntry } from "./servers";
 import type {
   AcpAgent,
   AcpAttachment,
-  AcpHostSnapshot,
-  AcpSnapshotAttachment,
   AcpBootstrap,
   AcpDirListing,
   AcpHost,
@@ -39,14 +37,16 @@ import type {
   AcpThinkingLevel,
   AcpTurn,
   AcpWorkspace,
+  ApprovalDecision,
+  BrainRunDetailView,
   HostGrantView,
   HostRole,
   HostTokenBundle,
-  MemoryProposalView,
+  SubagentDetailView,
+  SubagentRunView,
+  SupervisorApprovalView,
+  SupervisorDelegationView,
   SupervisorDriverKind,
-  SupervisorScheduleView,
-  SupervisorTaskState,
-  SupervisorTaskView,
   SupervisorTriggerPolicy,
   SupervisorView,
   AdminOverview,
@@ -1279,24 +1279,6 @@ export const acp = {
     get<AcpBootstrap>(
       opts?.includeTurns === false ? "/acp/bootstrap?include_turns=0" : "/acp/bootstrap",
     ),
-  exportHostSnapshot: (installId: string) =>
-    get<{ revision: string; import_id: string | null; snapshot: AcpHostSnapshot } | null>(
-      `/acp/local-hosts/${installId}/snapshot`,
-    ),
-  deleteHostSnapshot: (installId: string, revision: string) =>
-    del<void>(`/acp/local-hosts/${installId}/snapshot?${new URLSearchParams({ revision })}`),
-  importHostSnapshot: (installId: string, transferId: string, snapshot: AcpHostSnapshot) =>
-    post<{ host_id: string; transfer_id: string }>(`/acp/local-hosts/${installId}/snapshot`, {
-      transfer_id: transferId,
-      snapshot,
-    }),
-  uploadTransferFile: (attachment: AcpSnapshotAttachment, blob: Blob) => {
-    const body = new FormData();
-    body.append("file", new Blob([blob], { type: attachment.mime }), attachment.file_name);
-    return call<AcpAttachment>(`/acp/transfer-files/${attachment.id}`, { method: "PUT", body }, {
-      timeoutMs: 0,
-    });
-  },
   updateSettings: (default_permission: AcpPermissionPolicy) =>
     put<AcpSettings>("/acp/settings", { default_permission }),
   createPairCode: () => post<{ code: string; expires_in: number }>("/acp/hosts/pair-code"),
@@ -1471,7 +1453,7 @@ export const acp = {
     `${getServer()}/v1/acp/files/${id}${dl ? "?dl=1" : ""}`,
 };
 
-// ---------- Machine Supervisor Agent (ADR-002) ----------
+// ---------- Machine Supervisor Agent (ADR-003 Host-First) ----------
 export const supervisors = {
   list: () => get<SupervisorView[]>("/supervisors"),
   create: (
@@ -1507,75 +1489,51 @@ export const supervisors = {
   ) => patch<SupervisorView>(`/supervisors/${botUserId}`, body),
   remove: (botUserId: string) => del<void>(`/supervisors/${botUserId}`),
   openDm: (botUserId: string) => post<{ conversation_id: string }>(`/supervisors/${botUserId}/dm`, {}),
-  listTasks: (
+  /** 远程按需读取子代理列表（经服务端 RPC 透传宿主 SQLite；宿主离线返回 host_online: false） */
+  listSubagents: (
     botUserId: string,
-    opts?: { conversationId?: string; state?: SupervisorTaskState; limit?: number },
+    opts?: { conversationId?: string; limit?: number },
   ) => {
     const qs = new URLSearchParams();
     if (opts?.conversationId) qs.set("conversation_id", opts.conversationId);
-    if (opts?.state) qs.set("state", opts.state);
     if (opts?.limit != null) qs.set("limit", String(opts.limit));
     const q = qs.toString();
-    return get<SupervisorTaskView[]>(`/supervisors/${botUserId}/tasks${q ? `?${q}` : ""}`);
+    return get<{ host_online: boolean; runs: SubagentRunView[] }>(
+      `/supervisors/${botUserId}/subagents${q ? `?${q}` : ""}`,
+    );
   },
-  listAllTasks: (opts?: {
-    conversationId?: string;
-    state?: SupervisorTaskState;
-    limit?: number;
-  }) => {
+  getSubagentDetail: (botUserId: string, runId: string) =>
+    get<SubagentDetailView>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}`,
+    ),
+  getBrainHistory: (
+    botUserId: string,
+    opts?: { conversationId?: string; limit?: number },
+  ) => {
     const qs = new URLSearchParams();
     if (opts?.conversationId) qs.set("conversation_id", opts.conversationId);
-    if (opts?.state) qs.set("state", opts.state);
     if (opts?.limit != null) qs.set("limit", String(opts.limit));
     const q = qs.toString();
-    return get<SupervisorTaskView[]>(`/supervisor-tasks${q ? `?${q}` : ""}`);
+    return get<{ host_online: boolean; runs: BrainRunDetailView[] }>(
+      `/supervisors/${botUserId}/brain${q ? `?${q}` : ""}`,
+    );
   },
-  getTask: (taskId: string) => get<SupervisorTaskView>(`/supervisor-tasks/${taskId}`),
-  cancelTask: (taskId: string, reason?: string) =>
-    post<SupervisorTaskView>(`/supervisor-tasks/${taskId}/cancel`, reason ? { reason } : {}),
-  listSchedules: (botUserId: string) =>
-    get<SupervisorScheduleView[]>(`/supervisors/${botUserId}/schedules`),
-  createSchedule: (
-    botUserId: string,
-    body: {
-      conversation_id: string;
-      name: string;
-      schedule_kind: "once" | "interval" | "cron";
-      interval_secs?: number;
-      cron_expr?: string;
-      run_at?: string;
-      prompt: string;
-      max_runs?: number;
-      expires_at?: string;
-    },
-  ) => post<SupervisorScheduleView>(`/supervisors/${botUserId}/schedules`, body),
-  updateSchedule: (
-    botUserId: string,
-    schedId: string,
-    body: {
-      name?: string;
-      enabled?: boolean;
-      interval_secs?: number;
-      cron_expr?: string;
-      prompt?: string;
-      max_runs?: number | null;
-    },
-  ) => patch<SupervisorScheduleView>(`/supervisors/${botUserId}/schedules/${schedId}`, body),
-  deleteSchedule: (botUserId: string, schedId: string) =>
-    del<void>(`/supervisors/${botUserId}/schedules/${schedId}`),
-  listMemoryProposals: (botUserId: string) =>
-    get<MemoryProposalView[]>(`/supervisors/${botUserId}/memory-proposals`),
-  decideMemoryProposal: (botUserId: string, eventId: string, approve: boolean) =>
-    post<SupervisorView>(`/supervisors/${botUserId}/memory-proposals/${eventId}/decide`, {
-      approve,
-    }),
-  emitEvent: (
-    botUserId: string,
-    body: {
-      title: string;
-      detail?: string;
-      conversation_id?: string;
-      dedupe_key?: string;
-    },
-  ) => post<{ event_id: string; queued: boolean }>(`/supervisors/${botUserId}/events`, body),
+  cancelSubagent: (botUserId: string, runId: string, reason?: string) =>
+    post<{ ok: boolean }>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/cancel`,
+      reason ? { reason } : {},
+    ),
+  followupSubagent: (botUserId: string, runId: string, prompt: string) =>
+    post<{ ok: boolean }>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/followup`,
+      { prompt },
+    ),
+  listDelegations: (botUserId: string) =>
+    get<SupervisorDelegationView[]>(`/supervisors/${botUserId}/delegations`),
+  /** 在线审批仲裁（先到先得，落败返回 409 already_resolved） */
+  resolveApproval: (approvalId: string, decision: ApprovalDecision) =>
+    post<SupervisorApprovalView>(
+      `/supervisor-approvals/${encodeURIComponent(approvalId)}/resolve`,
+      { decision },
+    ),
 };

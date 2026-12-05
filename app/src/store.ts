@@ -1,17 +1,8 @@
 import { newClientId } from "./clientId";
 import { useSyncExternalStore } from "react";
-import { mergeLocalVaultWithBootstrap } from "./acpLocalVault";
-import {
-  applyAgentOverlay,
-  applySessionOverlay,
-  applySettingsOverlay,
-  applyWorkspaceOverlay,
-  clearPendingAgentPatch,
-  clearPendingSessionPatch,
-  clearPendingWorkspacePatch,
-} from "./acpOverlay";
-import { getServer, loadSession, serverScope } from "./api";
+import { loadSession, serverScope } from "./api";
 import { writeDrafts, type DraftEntry, type DraftReuse } from "./drafts";
+import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
 import { recordLabel } from "./ui/chat/chatRecord";
 import type {
@@ -26,13 +17,23 @@ import type {
   AcpTurn,
   AcpUsageStats,
   AcpWorkspace,
+  BrainEventView,
+  BrainRunView,
   ConversationPref,
   ConversationView,
+  DirectSessionView,
   FriendView,
   HostGrantView,
+  LocalAgent,
+  LocalProject,
   MessageView,
+  PendingReplyView,
   RequestsView,
-  SupervisorTaskView,
+  ScanRoot,
+  SubagentIdentity,
+  SubagentRunView,
+  SupervisorActivityState,
+  SupervisorApprovalView,
   SupervisorView,
   UserPublic,
 } from "./types";
@@ -93,10 +94,22 @@ export interface AppState {
   activeAcpHostId: string | null;
   activeAcpWorkspaceId: string | null;
   activeAcpSessionId: string | null;
-  /** Machine Supervisor Agent (ADR-002) */
+  /** Machine Supervisor Agent (ADR-003 Host-First) */
   supervisors: SupervisorView[];
-  supervisorTasks: SupervisorTaskView[];
   hostGrants: Record<string, HostGrantView[]>;
+  localAgents: LocalAgent[];
+  subagentIdentities: SubagentIdentity[];
+  localProjects: LocalProject[];
+  scanRoots: ScanRoot[];
+  subagentRuns: SubagentRunView[];
+  subagentTurns: Record<string, AcpTurn[]>;
+  brainRuns: BrainRunView[];
+  brainEvents: Record<string, BrainEventView[]>;
+  supervisorActivity: Record<string, SupervisorActivityState>;
+  localPendingReplies: Record<string, PendingReplyView[]>;
+  localApprovals: Record<string, SupervisorApprovalView[]>;
+  directSessions: DirectSessionView[];
+  directTurns: Record<string, AcpTurn[]>;
   /** 懒加载过的 ACP 会话 id（避免重复拉全量 turns） */
   acpTurnsLoaded: Record<string, boolean>;
 }
@@ -139,8 +152,20 @@ const emptySessionData = () => ({
   activeAcpWorkspaceId: null as string | null,
   activeAcpSessionId: null as string | null,
   supervisors: [] as SupervisorView[],
-  supervisorTasks: [] as SupervisorTaskView[],
   hostGrants: {} as Record<string, HostGrantView[]>,
+  localAgents: [] as LocalAgent[],
+  subagentIdentities: [] as SubagentIdentity[],
+  localProjects: [] as LocalProject[],
+  scanRoots: [] as ScanRoot[],
+  subagentRuns: [] as SubagentRunView[],
+  subagentTurns: {} as Record<string, AcpTurn[]>,
+  brainRuns: [] as BrainRunView[],
+  brainEvents: {} as Record<string, BrainEventView[]>,
+  supervisorActivity: {} as Record<string, SupervisorActivityState>,
+  localPendingReplies: {} as Record<string, PendingReplyView[]>,
+  localApprovals: {} as Record<string, SupervisorApprovalView[]>,
+  directSessions: [] as DirectSessionView[],
+  directTurns: {} as Record<string, AcpTurn[]>,
   acpTurnsLoaded: {} as Record<string, boolean>,
 });
 
@@ -293,6 +318,11 @@ function selectMessage(local: MessageView, incoming: MessageView): MessageView {
     reply_to_preview: local.deleted_at || local.reply_to_preview?.deleted
       ? local.reply_to_preview
       : incoming.reply_to_preview ?? local.reply_to_preview,
+    ...(incoming.subagent_refs !== undefined ? { subagent_refs: incoming.subagent_refs } : {}),
+    ...(incoming.supervisor_approval !== undefined
+      ? { supervisor_approval: incoming.supervisor_approval }
+      : {}),
+    ...(incoming.client_msg_id !== undefined ? { client_msg_id: incoming.client_msg_id } : {}),
     ...(local.poll && incoming.poll?.expired ? { poll: { ...local.poll, expired: true } } : {}),
   };
 }
@@ -636,8 +666,43 @@ export function applyRefreshed(
   };
   const ids = new Set([...cached.map((m) => m.id), ...incoming.filter((m) => m.conversation_id === convId).map((m) => m.id)]);
   const list = [...ids].map((id) => withReply(byId.get(id)!)).sort((a, b) => a.seq - b.seq);
+  // 服务端消息回显到达后，清除对应的本机待补传回复与重复审批条目（零重复气泡）
+  const convIncoming = incoming.filter((m) => m.conversation_id === convId && !m.id.startsWith("client:"));
+  let localPendingReplies = s.localPendingReplies;
+  const curPending = s.localPendingReplies[convId];
+  if (curPending?.length && convIncoming.length) {
+    const seenIds = new Set(convIncoming.map((m) => m.id));
+    const seenClientIds = new Set(convIncoming.map((m) => m.client_msg_id).filter(Boolean));
+    const filtered = curPending.filter(
+      (r) =>
+        !(r.server_msg_id && seenIds.has(r.server_msg_id)) &&
+        !seenClientIds.has(r.reply_client_msg_id),
+    );
+    if (filtered.length !== curPending.length) {
+      localPendingReplies = { ...s.localPendingReplies, [convId]: filtered };
+    }
+  }
+  let localApprovals = s.localApprovals;
+  const curAppr = s.localApprovals[convId];
+  if (curAppr?.length && convIncoming.length) {
+    const syncedApprIds = new Set(
+      convIncoming
+        .map((m) => m.supervisor_approval?.id)
+        .filter((id): id is string => Boolean(id)),
+    );
+    if (syncedApprIds.size > 0) {
+      const filtered = curAppr.filter(
+        (a) => !syncedApprIds.has(a.id) && !(a.server_approval_id && syncedApprIds.has(a.server_approval_id)),
+      );
+      if (filtered.length !== curAppr.length) {
+        localApprovals = { ...s.localApprovals, [convId]: filtered };
+      }
+    }
+  }
   return {
     messages: { ...s.messages, [convId]: list },
+    ...(localPendingReplies !== s.localPendingReplies ? { localPendingReplies } : {}),
+    ...(localApprovals !== s.localApprovals ? { localApprovals } : {}),
     conversations: s.conversations.map((c) => c.id === convId && c.last_message
       ? { ...c, last_message: withReply(byId.get(c.last_message.id)!) }
       : c),
@@ -807,9 +872,8 @@ function settleInactiveActivity(
   return next;
 }
 
-export function applyAcpBootstrap(s: AppState, bsRaw: AcpBootstrap): Partial<AppState> {
-  const bs = mergeLocalVaultWithBootstrap(bsRaw, JSON.stringify([getServer(), s.me?.id]));
-  const acpSessions = bs.sessions.map(applySessionOverlay);
+export function applyAcpBootstrap(s: AppState, bs: AcpBootstrap): Partial<AppState> {
+  const acpSessions = bs.sessions;
   const pruned = pruneAcpActivity(s.acpActivity, acpSessions);
   let acpActivity = pruned;
   const sessById = new Map(acpSessions.map((x) => [x.id, x]));
@@ -821,10 +885,10 @@ export function applyAcpBootstrap(s: AppState, bsRaw: AcpBootstrap): Partial<App
     }
   }
   const nextBase = {
-    acpSettings: applySettingsOverlay(bs.settings),
+    acpSettings: bs.settings,
     acpHosts: bs.hosts,
-    acpAgents: bs.agents.map(applyAgentOverlay),
-    acpWorkspaces: bs.workspaces.map(applyWorkspaceOverlay),
+    acpAgents: bs.agents,
+    acpWorkspaces: bs.workspaces,
     acpSessions,
     acpLoaded: true,
     acpActivity,
@@ -858,7 +922,7 @@ export function mergeSessionTurns(
   for (const t of prev?.turns ?? []) byId.set(t.id, t);
   for (const t of page.turns) byId.set(t.id, t);
   const turns = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
-  const merged: AcpSession = applySessionOverlay({ ...prev, ...incoming, turns });
+  const merged: AcpSession = { ...prev, ...incoming, turns };
   return {
     acpSessions: upsertById(s.acpSessions, merged, false),
     acpTurnsLoaded: { ...s.acpTurnsLoaded, [incoming.id]: true },
@@ -875,6 +939,257 @@ function upsertSupervisor(list: SupervisorView[], item: SupervisorView): Supervi
   return [item, ...list];
 }
 
+export function applySupervisorActivity(
+  s: AppState,
+  act: SupervisorActivityState,
+): Partial<AppState> {
+  const convId = act.conversation_id;
+  if (!convId) return {};
+  if (act.phase === "idle" || act.phase === "done") {
+    const prev = s.supervisorActivity[convId];
+    if (!prev) return {};
+    // 保留错误态直到用户关闭或下一轮开始
+    if (prev.is_error && act.run_id && prev.run_id === act.run_id && !act.is_error) {
+      return {};
+    }
+    const next = { ...s.supervisorActivity };
+    delete next[convId];
+    return { supervisorActivity: next };
+  }
+  return {
+    supervisorActivity: {
+      ...s.supervisorActivity,
+      [convId]: { ...act, ts: act.ts || Date.now() },
+    },
+  };
+}
+
+export function clearSupervisorActivity(s: AppState, convId: string): Partial<AppState> {
+  if (!s.supervisorActivity[convId]) return {};
+  const next = { ...s.supervisorActivity };
+  delete next[convId];
+  return { supervisorActivity: next };
+}
+
+export function applyApprovalUpdated(
+  s: AppState,
+  convId: string,
+  messageId: string | null | undefined,
+  approval: SupervisorApprovalView,
+): Partial<AppState> {
+  const matchMsg = (m: MessageView) =>
+    (messageId && m.id === messageId) || m.supervisor_approval?.id === approval.id;
+  const list = s.messages[convId];
+  const messages = list?.some(matchMsg)
+    ? {
+        ...s.messages,
+        [convId]: list.map((m) => (matchMsg(m) ? { ...m, supervisor_approval: approval } : m)),
+      }
+    : s.messages;
+  const conversations = s.conversations.some((c) => c.id === convId && c.last_message && matchMsg(c.last_message))
+    ? s.conversations.map((c) =>
+        c.id === convId && c.last_message && matchMsg(c.last_message)
+          ? { ...c, last_message: { ...c.last_message, supervisor_approval: approval } }
+          : c,
+      )
+    : s.conversations;
+  const curLocal = s.localApprovals[convId];
+  const localApprovals = curLocal?.some(
+    (a) => a.id === approval.id || a.server_approval_id === approval.id,
+  )
+    ? {
+        ...s.localApprovals,
+        [convId]: curLocal.map((a) =>
+          a.id === approval.id || a.server_approval_id === approval.id
+            ? { ...a, ...approval }
+            : a,
+        ),
+      }
+    : s.localApprovals;
+  return {
+    ...(messages !== s.messages ? { messages } : {}),
+    ...(conversations !== s.conversations ? { conversations } : {}),
+    ...(localApprovals !== s.localApprovals ? { localApprovals } : {}),
+  };
+}
+
+export function applySubagentStreamEvent(
+  s: AppState,
+  runId: string,
+  rawEvent: unknown,
+): Partial<AppState> {
+  if (!runId || !rawEvent || typeof rawEvent !== "object") return {};
+  const ev = rawEvent as Record<string, unknown>;
+  const items: Record<string, unknown>[] = Array.isArray(ev.batch)
+    ? ev.batch.filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+    : [ev];
+  let curTurns = s.subagentTurns[runId] ?? [];
+  let turnsChanged = false;
+  let curRuns = s.subagentRuns;
+  let runsChanged = false;
+  for (const item of items) {
+    const turn = (item.turn ?? (item.role && item.id ? item : null)) as AcpTurn | null;
+    if (turn && typeof turn.id === "string") {
+      curTurns = upsertById(curTurns, turn);
+      turnsChanged = true;
+    }
+    const run = item.run as SubagentRunView | undefined;
+    if (run && typeof run.id === "string") {
+      curRuns = upsertById(curRuns, run, false);
+      runsChanged = true;
+    }
+  }
+  const patch: Partial<AppState> = {};
+  if (turnsChanged) {
+    patch.subagentTurns = {
+      ...s.subagentTurns,
+      [runId]: [...curTurns].sort((a, b) => a.seq - b.seq),
+    };
+  }
+  if (runsChanged) {
+    patch.subagentRuns = curRuns;
+  }
+  return patch;
+}
+
+export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<AppState> {
+  switch (ev.type) {
+    case "host_status": {
+      if (!ev.host_id) return {};
+      const acpHosts = s.acpHosts.map((h) =>
+        h.id === ev.host_id ? { ...h, online: ev.online } : h,
+      );
+      const supervisors = s.supervisors.map((sup) =>
+        sup.host_id === ev.host_id ? { ...sup, host_online: ev.online } : sup,
+      );
+      return { acpHosts, supervisors };
+    }
+    case "supervisor_step":
+      return applySupervisorActivity(s, ev);
+    case "supervisor_local_reply": {
+      const convId = ev.conversation_id;
+      const serverMsgs = s.messages[convId] ?? [];
+      if (
+        serverMsgs.some(
+          (m) =>
+            !m.id.startsWith("client:") &&
+            ((ev.reply_client_msg_id && m.client_msg_id === ev.reply_client_msg_id) ||
+              (ev.server_msg_id && m.id === ev.server_msg_id)),
+        )
+      ) {
+        return {};
+      }
+      const prev = s.localPendingReplies[convId] ?? [];
+      const idx = prev.findIndex(
+        (r) => r.id === ev.id || r.reply_client_msg_id === ev.reply_client_msg_id,
+      );
+      const nextList =
+        idx >= 0
+          ? prev.map((r, i) => (i === idx ? ev : r))
+          : [...prev, ev];
+      const act = s.supervisorActivity[convId];
+      const clearAct = act && !act.is_error ? clearSupervisorActivity(s, convId) : {};
+      return {
+        ...clearAct,
+        localPendingReplies: { ...s.localPendingReplies, [convId]: nextList },
+      };
+    }
+    case "reply_status_updated": {
+      const convId = ev.conversation_id;
+      const prev = s.localPendingReplies[convId];
+      if (!prev?.length) return {};
+      const serverMsgs = s.messages[convId] ?? [];
+      const echoed =
+        ev.status === "synced" &&
+        serverMsgs.some(
+          (m) =>
+            !m.id.startsWith("client:") &&
+            ((ev.server_msg_id && m.id === ev.server_msg_id) ||
+              m.client_msg_id === ev.reply_client_msg_id),
+        );
+      const nextList = echoed
+        ? prev.filter((r) => r.id !== ev.id && r.reply_client_msg_id !== ev.reply_client_msg_id)
+        : prev.map((r) =>
+            r.id === ev.id || r.reply_client_msg_id === ev.reply_client_msg_id
+              ? {
+                  ...r,
+                  status: ev.status,
+                  server_msg_id: ev.server_msg_id ?? r.server_msg_id,
+                  error_text: ev.error_text ?? r.error_text,
+                }
+              : r,
+          );
+      return {
+        localPendingReplies: { ...s.localPendingReplies, [convId]: nextList },
+      };
+    }
+    case "message_id_bound": {
+      const convId = ev.conversation_id;
+      const prev = s.localPendingReplies[convId];
+      if (!prev?.length) return {};
+      const nextList = prev.map((r) =>
+        r.source_client_msg_id === ev.client_msg_id
+          ? { ...r, reply_to_server_msg_id: ev.server_msg_id }
+          : r,
+      );
+      return {
+        localPendingReplies: { ...s.localPendingReplies, [convId]: nextList },
+      };
+    }
+    case "subagent_upserted":
+      return { subagentRuns: upsertById(s.subagentRuns, ev.run, false) };
+    case "subagent_turn": {
+      const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
+        (a, b) => a.seq - b.seq,
+      );
+      return { subagentTurns: { ...s.subagentTurns, [ev.run_id]: nextTurns } };
+    }
+    case "brain_run_upserted":
+      return { brainRuns: upsertById(s.brainRuns, ev.run, false) };
+    case "brain_event": {
+      const cur = s.brainEvents[ev.run_id] ?? [];
+      if (cur.some((e) => e.id === ev.event.id && e.seq === ev.event.seq)) return {};
+      const next = [...cur, ev.event].sort((a, b) => a.seq - b.seq).slice(-400);
+      return { brainEvents: { ...s.brainEvents, [ev.run_id]: next } };
+    }
+    case "approval_created":
+    case "approval_updated": {
+      const convId = ev.conversation_id;
+      const appr = ev.approval;
+      const serverHas = (s.messages[convId] ?? []).some(
+        (m) =>
+          m.supervisor_approval &&
+          (m.supervisor_approval.id === appr.id ||
+            (appr.server_approval_id && m.supervisor_approval.id === appr.server_approval_id)),
+      );
+      const updatedMsgs = applyApprovalUpdated(s, convId, appr.message_id, appr);
+      if (serverHas) return updatedMsgs;
+      const prev = s.localApprovals[convId] ?? [];
+      const idx = prev.findIndex(
+        (a) =>
+          a.id === appr.id ||
+          (appr.server_approval_id && a.server_approval_id === appr.server_approval_id),
+      );
+      const nextList =
+        idx >= 0 ? prev.map((a, i) => (i === idx ? { ...a, ...appr } : a)) : [...prev, appr];
+      return {
+        ...updatedMsgs,
+        localApprovals: { ...s.localApprovals, [convId]: nextList },
+      };
+    }
+    case "direct_session_upserted":
+      return { directSessions: upsertById(s.directSessions, ev.session, false) };
+    case "direct_turn": {
+      const nextTurns = upsertById(s.directTurns[ev.session_id] ?? [], ev.turn).sort(
+        (a, b) => a.seq - b.seq,
+      );
+      return { directTurns: { ...s.directTurns, [ev.session_id]: nextTurns } };
+    }
+    default:
+      return {};
+  }
+}
+
 export function applyAcpEvent(
   s: AppState,
   event: string,
@@ -884,7 +1199,7 @@ export function applyAcpEvent(
   switch (event) {
     case "settings_updated": {
       const settings = data.settings as AcpSettings | undefined;
-      return settings ? { acpSettings: applySettingsOverlay(settings) } : {};
+      return settings ? { acpSettings: settings } : {};
     }
     case "host_upserted": {
       const host = data.host as AcpHost | undefined;
@@ -901,15 +1216,6 @@ export function applyAcpEvent(
       const removedWsIds = new Set(
         s.acpWorkspaces.filter((w) => w.host_id === hostId).map((w) => w.id),
       );
-      for (const a of s.acpAgents) {
-        if (a.host_id === hostId) clearPendingAgentPatch(a.id);
-      }
-      for (const ws of s.acpWorkspaces) {
-        if (ws.host_id === hostId) clearPendingWorkspacePatch(ws.id);
-      }
-      for (const sess of s.acpSessions) {
-        if (removedWsIds.has(sess.workspace_id)) clearPendingSessionPatch(sess.id);
-      }
       const acpWorkspaces = s.acpWorkspaces.filter((w) => w.host_id !== hostId);
       const acpAgents = s.acpAgents.filter((a) => a.host_id !== hostId);
       const acpSessions = s.acpSessions.filter((x) => !removedWsIds.has(x.workspace_id));
@@ -931,11 +1237,10 @@ export function applyAcpEvent(
     case "agent_upserted": {
       const agent = data.agent as AcpAgent | undefined;
       if (!agent) return {};
-      return { acpAgents: upsertById(s.acpAgents, applyAgentOverlay(agent)) };
+      return { acpAgents: upsertById(s.acpAgents, agent) };
     }
     case "agent_deleted": {
       const agentId = String(data.agent_id ?? "");
-      clearPendingAgentPatch(agentId);
       const acpAgents = s.acpAgents.filter((a) => a.id !== agentId);
       const acpSessions = s.acpSessions.filter((x) => x.agent_id !== agentId);
       const acpActivity = pruneAcpActivity(s.acpActivity, acpSessions);
@@ -949,7 +1254,7 @@ export function applyAcpEvent(
     case "workspace_upserted": {
       const ws = data.workspace as AcpWorkspace | undefined;
       if (!ws) return {};
-      const acpWorkspaces = upsertById(s.acpWorkspaces, applyWorkspaceOverlay(ws), false);
+      const acpWorkspaces = upsertById(s.acpWorkspaces, ws, false);
       return {
         acpWorkspaces,
         ...reconcileAcpSelection({ ...s, acpWorkspaces }),
@@ -957,7 +1262,6 @@ export function applyAcpEvent(
     }
     case "workspace_deleted": {
       const wsId = String(data.workspace_id ?? "");
-      clearPendingWorkspacePatch(wsId);
       const acpWorkspaces = s.acpWorkspaces.filter((w) => w.id !== wsId);
       const acpSessions = s.acpSessions.filter((x) => x.workspace_id !== wsId);
       const acpActivity = pruneAcpActivity(s.acpActivity, acpSessions);
@@ -972,10 +1276,10 @@ export function applyAcpEvent(
       const incoming = data.session as AcpSession | undefined;
       if (!incoming) return {};
       const prev = s.acpSessions.find((x) => x.id === incoming.id);
-      const merged: AcpSession = applySessionOverlay({
+      const merged: AcpSession = {
         ...incoming,
         turns: incoming.turns ?? prev?.turns,
-      });
+      };
       const acpSessions = upsertById(s.acpSessions, merged, false);
       const settledActivity = settleInactiveActivity(s.acpActivity, merged);
       return {
@@ -986,7 +1290,6 @@ export function applyAcpEvent(
     }
     case "session_deleted": {
       const sessId = String(data.session_id ?? "");
-      clearPendingSessionPatch(sessId);
       const acpSessions = s.acpSessions.filter((x) => x.id !== sessId);
       const acpActivity = pruneAcpActivity(s.acpActivity, acpSessions);
       return {
@@ -1090,20 +1393,6 @@ export function applyAcpEvent(
           : h,
       );
       return { supervisors, acpHosts };
-    }
-    case "supervisor_task_upserted": {
-      const task = data.task as SupervisorTaskView | undefined;
-      if (!task?.id) return {};
-      const supervisorTasks = upsertById(s.supervisorTasks ?? [], task, false);
-      return { supervisorTasks };
-    }
-    case "supervisor_schedule_updated": {
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(
-          new CustomEvent("chat:supervisor-schedules", { detail: data.supervisor_bot_id }),
-        );
-      }
-      return {};
     }
     default:
       return {};

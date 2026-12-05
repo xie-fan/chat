@@ -1,7 +1,8 @@
 import type {
+  ApprovalStatus,
   HostRole,
+  SubagentRunStatus,
   SupervisorDriverKind,
-  SupervisorTaskState,
   SupervisorTriggerPolicy,
   UserPublic,
 } from "../../types";
@@ -20,31 +21,21 @@ export function userRoleBadgeText(u?: Pick<UserPublic, "is_bot" | "account_kind"
   return null;
 }
 
-export function isTaskActive(state: SupervisorTaskState): boolean {
-  return (
-    state === "pending" ||
-    state === "planning" ||
-    state === "running" ||
-    state === "waiting_permission" ||
-    state === "waiting_delegation"
-  );
+export function isSubagentActive(status: SubagentRunStatus | string): boolean {
+  return status === "pending" || status === "running" || status === "waiting_approval";
 }
 
-export function taskStateMeta(state: SupervisorTaskState): {
+export function subagentStateMeta(status: SubagentRunStatus | string): {
   label: string;
   tone: "run" | "warn" | "ok" | "err" | "muted";
 } {
-  switch (state) {
+  switch (status) {
     case "pending":
       return { label: "排队中", tone: "muted" };
-    case "planning":
-      return { label: "规划中", tone: "run" };
     case "running":
-      return { label: "执行中", tone: "run" };
-    case "waiting_permission":
-      return { label: "等待审批", tone: "warn" };
-    case "waiting_delegation":
-      return { label: "等待跨机协同", tone: "run" };
+      return { label: "运行中", tone: "run" };
+    case "waiting_approval":
+      return { label: "待审批", tone: "warn" };
     case "completed":
       return { label: "已完成", tone: "ok" };
     case "failed":
@@ -53,7 +44,74 @@ export function taskStateMeta(state: SupervisorTaskState): {
       return { label: "已取消", tone: "muted" };
     case "timed_out":
       return { label: "已超时", tone: "err" };
+    default:
+      return { label: status || "未知", tone: "muted" };
   }
+}
+
+export function approvalStatusMeta(status: ApprovalStatus | string): {
+  label: string;
+  symbol: string;
+  tone: "warn" | "ok" | "err" | "muted";
+} {
+  switch (status) {
+    case "pending":
+      return { label: "待确认", symbol: "!", tone: "warn" };
+    case "allow_once":
+      return { label: "已允许一次", symbol: "✓", tone: "ok" };
+    case "allow_always":
+      return { label: "已始终允许", symbol: "✓", tone: "ok" };
+    case "reject_once":
+      return { label: "已拒绝", symbol: "✕", tone: "err" };
+    case "reject_always":
+      return { label: "已始终拒绝", symbol: "✕", tone: "err" };
+    case "timed_out":
+      return { label: "已超时自动拒绝", symbol: "⏱", tone: "muted" };
+    case "cancelled":
+      return { label: "已取消", symbol: "—", tone: "muted" };
+    default:
+      return { label: status, symbol: "·", tone: "muted" };
+  }
+}
+
+export const THINKING_LEVEL_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "off", label: "off（关闭）" },
+  { value: "low", label: "low（低）" },
+  { value: "medium", label: "medium（中）" },
+  { value: "high", label: "high（高）" },
+  { value: "xhigh", label: "xhigh（极高）" },
+  { value: "max", label: "max（最大）" },
+  { value: "ultra", label: "ultra（超高）" },
+];
+
+export function normalizeThinkingDisplay(raw?: string | null): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  switch (s) {
+    case "关":
+      return "off";
+    case "低":
+      return "low";
+    case "中":
+      return "medium";
+    case "高":
+      return "high";
+    default:
+      return s;
+  }
+}
+
+/** 若请求档位与 CLI 实际生效档位不一致（如 max → xhigh），显式标出降级避免静默吞掉 */
+export function formatThinkingBadge(
+  requested?: string | null,
+  actual?: string | null,
+): string {
+  const req = normalizeThinkingDisplay(requested);
+  const act = normalizeThinkingDisplay(actual);
+  if (req && act && req.toLowerCase() !== act.toLowerCase()) {
+    return `${req} → ${act}`;
+  }
+  return act || req || "";
 }
 
 export function hostRoleLabel(role?: HostRole | null): string {
@@ -65,7 +123,7 @@ export function hostRoleLabel(role?: HostRole | null): string {
     case "viewer":
       return "Viewer";
     default:
-      return "Owner";
+      return "Viewer";
   }
 }
 
@@ -73,17 +131,17 @@ export function hostRoleRank(role?: HostRole | null): number {
   if (role === "owner") return 3;
   if (role === "operator") return 2;
   if (role === "viewer") return 1;
-  return 3; // 兼容旧服务端未返回 my_role
+  return 0;
 }
 
-export function driverKindLabel(kind: SupervisorDriverKind): string {
+export function driverKindLabel(kind: SupervisorDriverKind | string): string {
   switch (kind) {
     case "acp_cli":
-      return "ACP CLI";
+      return "ACP 常驻热会话（B）";
     case "builtin_api":
-      return "内置 API 循环";
-    case "custom_http":
-      return "自定义 HTTP Agent";
+      return "直连强模型 API（A · 即将支持）";
+    default:
+      return kind;
   }
 }
 
@@ -104,21 +162,95 @@ export function fmtElapsedMs(ms?: number | null): string {
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
-  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  if (mins < 60) return rem > 0 ? `${mins}m${rem}s` : `${mins}m`;
   const hrs = Math.floor(mins / 60);
   const remM = mins % 60;
-  return remM > 0 ? `${hrs}h ${remM}m` : `${hrs}h`;
+  return remM > 0 ? `${hrs}h${remM}m` : `${hrs}h`;
 }
 
-export function progressKindLabel(kind: string): { label: string; tone: "ok" | "warn" | "err" | "muted" } {
-  switch (kind) {
-    case "milestone":
-      return { label: "里程碑", tone: "ok" };
-    case "question":
-      return { label: "待确认", tone: "warn" };
-    case "blocker":
-      return { label: "阻塞", tone: "err" };
-    default:
-      return { label: "进度", tone: "muted" };
-  }
+export function isPiPreset(preset?: string | null, cmd?: string | null): boolean {
+  const p = (preset ?? "").trim().toLowerCase();
+  if (p === "pi") return true;
+  const c = (cmd ?? "").trim().toLowerCase();
+  return c.startsWith("pi ") && c.includes("--mode") && c.includes("rpc");
+}
+
+export const LOCAL_PRESET_DEFAULTS: ReadonlyArray<{
+  preset: string;
+  name: string;
+  cmd: string;
+  shortTag: string;
+  badgeBg: string;
+  supportsMcp: boolean;
+  supportsSupervisor: boolean;
+}> = [
+  {
+    preset: "codex",
+    name: "Codex CLI",
+    cmd: "codex-acp",
+    shortTag: "CX",
+    badgeBg: "#111827",
+    supportsMcp: true,
+    supportsSupervisor: true,
+  },
+  {
+    preset: "antigravity",
+    name: "Antigravity",
+    cmd: "agy acp",
+    shortTag: "AG",
+    badgeBg: "#2563eb",
+    supportsMcp: true,
+    supportsSupervisor: true,
+  },
+  {
+    preset: "claude",
+    name: "Claude Code",
+    cmd: "claude-agent-acp",
+    shortTag: "CC",
+    badgeBg: "#b45309",
+    supportsMcp: true,
+    supportsSupervisor: true,
+  },
+  {
+    preset: "gemini",
+    name: "Gemini CLI",
+    cmd: "gemini --experimental-acp",
+    shortTag: "GM",
+    badgeBg: "#4f46e5",
+    supportsMcp: true,
+    supportsSupervisor: true,
+  },
+  {
+    preset: "opencode",
+    name: "OpenCode",
+    cmd: "opencode acp",
+    shortTag: "OC",
+    badgeBg: "#0f766e",
+    supportsMcp: true,
+    supportsSupervisor: true,
+  },
+  {
+    preset: "pi",
+    name: "Pi (RPC)",
+    cmd: "pi --mode rpc",
+    shortTag: "PI",
+    badgeBg: "#6d28d9",
+    supportsMcp: false,
+    supportsSupervisor: false,
+  },
+];
+
+export function presetMeta(preset?: string | null) {
+  const found = LOCAL_PRESET_DEFAULTS.find((x) => x.preset === preset);
+  return (
+    found ?? {
+      preset: preset || "custom",
+      name: preset || "自定义 Agent",
+      cmd: "",
+      shortTag: (preset || "AG").slice(0, 2).toUpperCase(),
+      badgeBg: "#334155",
+      supportsMcp: !isPiPreset(preset),
+      supportsSupervisor: !isPiPreset(preset),
+    }
+  );
 }

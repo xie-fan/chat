@@ -1,24 +1,24 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { acp, isDesktopShell, supervisors } from "../../api";
 import {
-  deleteAgentLocalFirst,
   getHostPairStatus,
   getLocalPolicy,
   isLocalAcpHost,
-  mutateAgentLocalFirst,
-  mutateSettingsLocalFirst,
   pairLocalHost,
-  probeAgentModelsLocalFirst,
   renameHostLocalFirst,
   setCloudControlEnabled,
   setLocalAllowAll,
   unpairLocalHost,
 } from "../../acpHost";
+import { hostBridge } from "../../hostBridge";
 import { applyAcpBootstrap, setState, useApp } from "../../store";
-import type { AcpAgent, AcpHost, AcpPermissionPolicy, HostPairStatus } from "../../types";
+import type {
+  AcpHost,
+  AcpPermissionPolicy,
+  HostPairStatus,
+  LocalAgent,
+} from "../../types";
 import { openConversation } from "../../ws";
-import { AttachAgentModal } from "../acp/AcpModals";
-import { agentStatusLabel } from "../acp/adapterHint";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -33,7 +33,13 @@ import {
 import { confirmDialog } from "../Modal";
 import HostGrantsModal from "../supervisor/HostGrantsModal";
 import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
-import { hostRoleLabel, hostRoleRank } from "../supervisor/supervisorMeta";
+import {
+  hostRoleLabel,
+  hostRoleRank,
+  isPiPreset,
+  LOCAL_PRESET_DEFAULTS,
+  presetMeta,
+} from "../supervisor/supervisorMeta";
 
 const GLOBAL_POLICIES: {
   v: AcpPermissionPolicy;
@@ -59,12 +65,15 @@ const GLOBAL_POLICIES: {
 
 export default function AgentSettingsSection() {
   const s = useApp();
+  const idPrefix = useId();
+  const desktop = isDesktopShell();
+
   const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(() => new Set());
   const [customInputs, setCustomInputs] = useState<Record<string, string>>({});
   const [renamingHostId, setRenamingHostId] = useState<string | null>(null);
   const [hostNameDraft, setHostNameDraft] = useState("");
-  const [attachHostId, setAttachHostId] = useState<string | null | undefined>(undefined);
   const [err, setErr] = useState("");
+  const [infoMsg, setInfoMsg] = useState("");
   const [probingAgents, setProbingAgents] = useState<Record<string, boolean>>({});
   const [localAllowAll, setLocalAllowAllState] = useState(false);
   const [cloudControl, setCloudControlState] = useState(true);
@@ -74,10 +83,25 @@ export default function AgentSettingsSection() {
   const [pairBusy, setPairBusy] = useState(false);
   const [grantsHost, setGrantsHost] = useState<AcpHost | null>(null);
   const [supHost, setSupHost] = useState<AcpHost | null>(null);
-  const [infoMsg, setInfoMsg] = useState("");
+
+  // 本机添加 Agent 轻量表单（直写本机 SQLite）
+  const [showAddAgent, setShowAddAgent] = useState(false);
+  const [newPreset, setNewPreset] = useState("codex");
+  const [newName, setNewName] = useState("Codex CLI");
+  const [newCmd, setNewCmd] = useState(() => presetMeta("codex").cmd);
+  const [newModel, setNewModel] = useState("");
+  const [addingAgent, setAddingAgent] = useState(false);
+
+  const reloadLocalAgents = useCallback(async () => {
+    if (!desktop) return;
+    try {
+      const list = await hostBridge.listAgents();
+      setState({ localAgents: list });
+    } catch {}
+  }, [desktop]);
 
   useEffect(() => {
-    if (isDesktopShell()) {
+    if (desktop) {
       void getLocalPolicy().then((p) => {
         setLocalAllowAllState(p.allow_all_local);
         setCloudControlState(p.cloud_control_enabled);
@@ -85,21 +109,32 @@ export default function AgentSettingsSection() {
       void getHostPairStatus()
         .then(setPairStatus)
         .catch(() => {});
+      void reloadLocalAgents();
     }
-  }, []);
+  }, [desktop, reloadLocalAgents]);
 
   useEffect(() => {
     if (!s.acpLoaded) {
       void acp
-        .bootstrap()
+        .bootstrap({ includeTurns: false })
         .then((bs) => setState((cur) => applyAcpBootstrap(cur, bs)))
         .catch(() => {});
     }
+    void supervisors
+      .list()
+      .then((list) => setState({ supervisors: list }))
+      .catch(() => {});
   }, [s.acpLoaded]);
 
-  const setPolicy = (policy: AcpPermissionPolicy) => {
+  const setPolicy = async (policy: AcpPermissionPolicy) => {
     setErr("");
-    mutateSettingsLocalFirst(policy);
+    setState({ acpSettings: { default_permission: policy } });
+    try {
+      const saved = await acp.updateSettings(policy);
+      setState({ acpSettings: saved });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "保存默认策略失败");
+    }
   };
 
   const toggleHost = (id: string) => {
@@ -111,37 +146,84 @@ export default function AgentSettingsSection() {
     });
   };
 
-  const addModelOption = (ag: AcpAgent) => {
-    const val = (customInputs[ag.id] ?? "").trim();
-    if (!val || ag.model_options.includes(val)) return;
-    const nextOptions = [...ag.model_options, val];
-    setErr("");
-    setCustomInputs((m) => ({ ...m, [ag.id]: "" }));
-    mutateAgentLocalFirst(ag.id, { model_options: nextOptions });
+  const handlePresetChange = (preset: string) => {
+    setNewPreset(preset);
+    const d = LOCAL_PRESET_DEFAULTS.find((x) => x.preset === preset);
+    if (d) {
+      setNewName(d.name);
+      setNewCmd(d.cmd);
+    }
   };
 
-  const removeModelOption = (ag: AcpAgent, target: string) => {
-    const nextOptions = ag.model_options.filter((m) => m !== target);
-    if (nextOptions.length === 0) return;
-    const nextDefault = nextOptions.includes(ag.default_model)
-      ? ag.default_model
-      : nextOptions[0];
+  const handleAddLocalAgent = async () => {
+    if (!newName.trim() || !newCmd.trim()) {
+      setErr("请填写 Agent 名称与启动命令");
+      return;
+    }
+    setAddingAgent(true);
     setErr("");
-    mutateAgentLocalFirst(ag.id, {
-      model_options: nextOptions,
-      default_model: nextDefault,
-    });
+    try {
+      const pi = isPiPreset(newPreset);
+      const modelOptions = newModel.trim() ? [newModel.trim()] : [];
+      const saved = await hostBridge.upsertAgent({
+        preset: newPreset,
+        name: newName.trim(),
+        cmd: newCmd.trim(),
+        env: {},
+        default_model: newModel.trim() || null,
+        model_options: modelOptions,
+        supports_mcp: !pi,
+        supports_supervisor: !pi,
+      });
+      setState((cur) => ({
+        localAgents: [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
+      }));
+      setShowAddAgent(false);
+      setNewModel("");
+      setInfoMsg(`已保存本机 Agent「${saved.name}」（直存本机 SQLite）`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "添加本机 Agent 失败");
+    } finally {
+      setAddingAgent(false);
+    }
   };
 
-  const refreshAgentModels = async (ag: AcpAgent) => {
+  const handleProbeLocalAgent = async (ag: LocalAgent) => {
     if (probingAgents[ag.id]) return;
     setErr("");
+    setInfoMsg("");
     setProbingAgents((m) => ({ ...m, [ag.id]: true }));
     try {
-      const updated = await probeAgentModelsLocalFirst(ag, { wait: true });
+      const probed = await hostBridge.probeAgent({
+        preset: ag.preset,
+        cmd: ag.cmd,
+        env: ag.env,
+      });
+      if (probed.error) {
+        setErr(probed.error);
+        return;
+      }
+      const mergedModels = Array.from(
+        new Set([...(probed.models ?? []), ...(ag.model_options ?? [])].filter(Boolean)),
+      );
+      const nextDefault =
+        probed.default_model ||
+        (ag.default_model && mergedModels.includes(ag.default_model)
+          ? ag.default_model
+          : mergedModels[0] ?? ag.default_model ?? null);
+      const saved = await hostBridge.upsertAgent({
+        ...ag,
+        default_model: nextDefault,
+        model_options: mergedModels,
+      });
       setState((cur) => ({
-        acpAgents: cur.acpAgents.map((a) => (a.id === updated.id ? updated : a)),
+        localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
       }));
+      setInfoMsg(
+        mergedModels.length > 0
+          ? `探测完成：${saved.name} 发现 ${mergedModels.length} 个模型`
+          : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
+      );
     } catch (e) {
       setErr(e instanceof Error ? e.message : "探测模型失败");
     } finally {
@@ -149,19 +231,53 @@ export default function AgentSettingsSection() {
     }
   };
 
-  const removeAgent = async (agentId: string, name: string) => {
+  const updateLocalAgentModels = async (
+    ag: LocalAgent,
+    modelOptions: string[],
+    defaultModel: string | null,
+  ) => {
+    setErr("");
+    try {
+      const saved = await hostBridge.upsertAgent({
+        ...ag,
+        model_options: modelOptions,
+        default_model: defaultModel,
+      });
+      setState((cur) => ({
+        localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
+      }));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "更新模型列表失败");
+    }
+  };
+
+  const addModelOption = (ag: LocalAgent) => {
+    const val = (customInputs[ag.id] ?? "").trim();
+    if (!val || ag.model_options.includes(val)) return;
+    setCustomInputs((m) => ({ ...m, [ag.id]: "" }));
+    void updateLocalAgentModels(ag, [...ag.model_options, val], ag.default_model || val);
+  };
+
+  const removeModelOption = (ag: LocalAgent, target: string) => {
+    const next = ag.model_options.filter((m) => m !== target);
+    const nextDefault =
+      ag.default_model && next.includes(ag.default_model) ? ag.default_model : (next[0] ?? null);
+    void updateLocalAgentModels(ag, next, nextDefault);
+  };
+
+  const removeLocalAgent = async (ag: LocalAgent) => {
     if (
-      !(await confirmDialog(`确定移除 Agent「${name}」？关联的对话也将删除。`, {
+      !(await confirmDialog(`确定移除本机 Agent「${ag.name}」？`, {
         danger: true,
         okText: "移除",
       }))
-    )
+    ) {
       return;
+    }
     try {
-      await deleteAgentLocalFirst(agentId);
+      await hostBridge.deleteAgent(ag.id);
       setState((cur) => ({
-        acpAgents: cur.acpAgents.filter((a) => a.id !== agentId),
-        acpSessions: cur.acpSessions.filter((sess) => sess.agent_id !== agentId),
+        localAgents: cur.localAgents.filter((a) => a.id !== ag.id),
       }));
     } catch (e) {
       setErr(e instanceof Error ? e.message : "移除失败");
@@ -170,18 +286,18 @@ export default function AgentSettingsSection() {
 
   const removeHost = async (hostId: string, name: string) => {
     if (
-      !(await confirmDialog(`确定解绑机器「@${name}」及其下所有工作区与 Agent？`, {
+      !(await confirmDialog(`确定解绑机器「@${name}」？本机 SQLite 中的数据不会被删除。`, {
         danger: true,
         okText: "解绑",
       }))
-    )
+    ) {
       return;
+    }
     try {
       await acp.deleteHost(hostId);
       setState((cur) => ({
         acpHosts: cur.acpHosts.filter((h) => h.id !== hostId),
-        acpAgents: cur.acpAgents.filter((a) => a.host_id !== hostId),
-        acpWorkspaces: cur.acpWorkspaces.filter((w) => w.host_id !== hostId),
+        supervisors: cur.supervisors.filter((x) => x.host_id !== hostId),
       }));
     } catch (e) {
       setErr(e instanceof Error ? e.message : "解绑失败");
@@ -195,11 +311,9 @@ export default function AgentSettingsSection() {
     try {
       const next = await pairLocalHost();
       setPairStatus(next);
-      setInfoMsg("本机已生成独立宿主凭据，切换聊天账号不会断开连接。");
-      void acp
-        .bootstrap()
-        .then((bs) => setState((cur) => applyAcpBootstrap(cur, bs)))
-        .catch(() => {});
+      setInfoMsg("本机已配对独立宿主凭据，切换聊天账号不会断开连接。");
+      const bs = await acp.bootstrap({ includeTurns: false }).catch(() => null);
+      if (bs) setState((cur) => applyAcpBootstrap(cur, bs));
     } catch (e) {
       setErr(e instanceof Error ? e.message : "配对本机宿主失败");
     } finally {
@@ -209,7 +323,7 @@ export default function AgentSettingsSection() {
 
   const handleUnpairLocal = async () => {
     if (
-      !(await confirmDialog("确定清除本机独立宿主凭据？本机将停止以嵌入式宿主身份连云。", {
+      !(await confirmDialog("确定清除本机独立宿主凭据？本机将停止连接云端中继。", {
         danger: true,
         okText: "清除配对",
       }))
@@ -222,7 +336,7 @@ export default function AgentSettingsSection() {
     try {
       const next = await unpairLocalHost();
       setPairStatus(next);
-      setInfoMsg("已解除本机独立配对凭据。");
+      setInfoMsg("已解除本机独立配对凭据（本地 SQLite 配置与记录已保留）。");
     } catch (e) {
       setErr(e instanceof Error ? e.message : "解除配对失败");
     } finally {
@@ -233,7 +347,7 @@ export default function AgentSettingsSection() {
   const handleRotateHostToken = async (host: AcpHost) => {
     if (
       !(await confirmDialog(
-        `确定轮换「@${host.name}」的宿主凭据？旧凭据将立即失效，远端无头节点需更新新令牌。`,
+        `确定轮换「@${host.name}」的宿主凭据？仅该节点旧凭据立即失效，其他节点不受影响。`,
         { danger: true, okText: "轮换凭据" },
       ))
     ) {
@@ -262,14 +376,16 @@ export default function AgentSettingsSection() {
 
   return (
     <div className="st-container">
-      {err && <div className="auth-err">{err}</div>}
+      {err && <div className="auth-err" role="alert">{err}</div>}
       {infoMsg && <div className="sup-notice-ok">{infoMsg}</div>}
 
       <section className="st-card">
         <div className="st-card-head">
           <div>
-            <h3>全局权限策略</h3>
-            <div className="st-card-sub">作为新对话及未单独覆写 Agent 的默认审批策略</div>
+            <h3>全局权限策略与本机宿主</h3>
+            <div className="st-card-sub">
+              Host-First 架构：Agent、子代理身份、常用项目与完整输出均保存在本机 SQLite
+            </div>
           </div>
         </div>
 
@@ -287,7 +403,7 @@ export default function AgentSettingsSection() {
           ))}
         </div>
 
-        {isDesktopShell() && (
+        {desktop && (
           <>
             <div
               className="row between"
@@ -298,17 +414,17 @@ export default function AgentSettingsSection() {
                 gap: 12,
               }}
             >
-              <div>
+              <label htmlFor={`${idPrefix}-cloud`} style={{ cursor: "pointer" }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                  本机允许被云端控制（多端同步）
+                  本机允许被云端中继控制
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  开启时手机与网页端可查看并远程操控本机 Agent；关闭后其他端不可见，且本机数据立即从云端全部删除、不再同步（本机自身仍可纯本地正常使用）。
+                  开启时手机与网页端可向本机主管发消息并在线查看子代理实时流；关闭后立即断开内嵌 WS，本机数据永驻本地 SQLite（无需搬迁快照，私聊仍可离线使用）。
                 </div>
-              </div>
+              </label>
               <input
+                id={`${idPrefix}-cloud`}
                 type="checkbox"
-                aria-label="本机允许被云端控制"
                 checked={cloudControl}
                 disabled={cloudControlBusy}
                 onChange={(e) => {
@@ -334,17 +450,17 @@ export default function AgentSettingsSection() {
                 gap: 12,
               }}
             >
-              <div>
+              <label htmlFor={`${idPrefix}-allowall`} style={{ cursor: "pointer" }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                   本机允许完全自动执行 (allow_all)
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  未开启本机放行时，传入的 allow_all 将在本机自动降级为 auto_read。
+                  未开启本机放行时，传入的 allow_all 将自动降级为 auto_read。
                 </div>
-              </div>
+              </label>
               <input
+                id={`${idPrefix}-allowall`}
                 type="checkbox"
-                aria-label="本机允许完全自动执行"
                 checked={localAllowAll}
                 disabled={localPolicyBusy}
                 onChange={(e) => {
@@ -358,6 +474,7 @@ export default function AgentSettingsSection() {
                 }}
               />
             </div>
+
             <div
               className="row between"
               style={{
@@ -373,8 +490,8 @@ export default function AgentSettingsSection() {
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
                   {pairStatus?.paired
-                    ? `已配对 @${pairStatus.host_name || "本机"}（${pairStatus.online ? "在线" : "离线"}）· 独立宿主凭据与当前登录账号隔离`
-                    : "未配对独立凭据；配对后本机主管与 Agent 在切换界面账号时保持在线。"}
+                    ? `已配对 @${pairStatus.host_name || "本机"}（${pairStatus.online ? "在线" : "离线"}）· 独立宿主凭据与聊天账号隔离`
+                    : "未配对独立凭据；配对后可创建机器主管并支持远程按需查看。"}
                 </div>
               </div>
               <div className="row" style={{ gap: 6, flexShrink: 0 }}>
@@ -405,38 +522,238 @@ export default function AgentSettingsSection() {
         )}
       </section>
 
+      {desktop && (
+        <section className="st-card">
+          <div className="st-card-head">
+            <div>
+              <h3>本机 ACP / CLI Agent（SQLite）</h3>
+              <div className="st-card-sub">
+                仅保存在本机，修改启动命令会触发原生执行确认；供机器主管、子代理身份与桌面直连页复用
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-accent"
+              onClick={() => setShowAddAgent((v) => !v)}
+            >
+              <PlusIcon size={14} /> {showAddAgent ? "收起" : "添加本机 Agent"}
+            </button>
+          </div>
+
+          {showAddAgent && (
+            <div className="sup-fieldset" style={{ marginBottom: 12 }}>
+              <div className="sup-form-grid">
+                <div>
+                  <label htmlFor={`${idPrefix}-preset`}>预设协议</label>
+                  <select
+                    id={`${idPrefix}-preset`}
+                    className="acp-select"
+                    value={newPreset}
+                    onChange={(e) => handlePresetChange(e.target.value)}
+                  >
+                    <option value="codex">Codex CLI (codex-acp)</option>
+                    <option value="antigravity">Antigravity (agy acp)</option>
+                    <option value="claude">Claude Code (ACP)</option>
+                    <option value="gemini">Gemini CLI (ACP)</option>
+                    <option value="opencode">OpenCode (ACP)</option>
+                    <option value="pi">Pi (pi --mode rpc · 不支持 MCP/主管)</option>
+                    <option value="custom">自定义 ACP 命令</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor={`${idPrefix}-name`}>显示名称</label>
+                  <input
+                    id={`${idPrefix}-name`}
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="如 Codex CLI"
+                  />
+                </div>
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <label htmlFor={`${idPrefix}-cmd`}>启动命令</label>
+                  <input
+                    id={`${idPrefix}-cmd`}
+                    value={newCmd}
+                    onChange={(e) => setNewCmd(e.target.value)}
+                    placeholder="如 codex-acp 或 agy acp"
+                  />
+                </div>
+                <div>
+                  <label htmlFor={`${idPrefix}-model`}>默认模型（可选，添加后可探测）</label>
+                  <input
+                    id={`${idPrefix}-model`}
+                    value={newModel}
+                    onChange={(e) => setNewModel(e.target.value)}
+                    placeholder="如 xy-openai/gpt-6.2-astra"
+                  />
+                </div>
+              </div>
+              {isPiPreset(newPreset) && (
+                <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                  注意：Pi (`pi --mode rpc`) 协议不支持 MCP 注入与主管模式，仅可用于直连会话或无 MCP 子代理。
+                </div>
+              )}
+              <div className="row" style={{ gap: 8, marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="btn-accent"
+                  disabled={addingAgent}
+                  onClick={() => void handleAddLocalAgent()}
+                >
+                  {addingAgent ? "保存中…" : "保存到本机"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setShowAddAgent(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {s.localAgents.length === 0 ? (
+            <div className="empty-state" style={{ padding: "20px 16px" }}>
+              <CpuIcon size={26} />
+              <div className="empty-title">尚未配置本机 Agent</div>
+              <div className="empty-hint-sm">
+                点击右上角添加 Antigravity (`agy acp`) 或 Codex CLI (`codex-acp`) 后，即可在主管配置中绑定与创建子代理身份。
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {s.localAgents.map((ag) => {
+                const pm = presetMeta(ag.preset);
+                const pi = !ag.supports_mcp || isPiPreset(ag.preset);
+                return (
+                  <div key={ag.id} className="agent-item-card">
+                    <div className="row between">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span className="acp-chip" style={{ background: pm.badgeBg, color: "#fff" }}>
+                          {pm.shortTag}
+                        </span>
+                        <b>{ag.name}</b>
+                        {pi && <span className="acp-chip">仅直连（无 MCP）</span>}
+                        <code className="muted" style={{ fontSize: 12 }}>
+                          {ag.cmd}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="移除本机 Agent"
+                        aria-label={`移除本机 Agent ${ag.name}`}
+                        onClick={() => void removeLocalAgent(ag)}
+                      >
+                        <TrashIcon size={14} />
+                      </button>
+                    </div>
+
+                    <div className="row" style={{ flexWrap: "wrap", gap: 10, marginTop: 8 }}>
+                      <label htmlFor={`${idPrefix}-dm-${ag.id}`} className="muted" style={{ fontSize: 12.5 }}>
+                        默认模型
+                      </label>
+                      <select
+                        id={`${idPrefix}-dm-${ag.id}`}
+                        className="acp-select"
+                        value={ag.default_model ?? ""}
+                        onChange={(e) =>
+                          void updateLocalAgentModels(ag, ag.model_options, e.target.value || null)
+                        }
+                      >
+                        <option value="">(跟随 CLI 默认)</option>
+                        {ag.model_options.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: "4px 8px", fontSize: 12 }}
+                        disabled={Boolean(probingAgents[ag.id])}
+                        onClick={() => void handleProbeLocalAgent(ag)}
+                      >
+                        <RefreshIcon size={12} />{" "}
+                        {probingAgents[ag.id] ? "探测中…" : "探测模型"}
+                      </button>
+                    </div>
+
+                    <div className="acp-composer-pills" style={{ marginTop: 8 }}>
+                      {ag.model_options.map((m) => (
+                        <span key={m} className="acp-chip">
+                          <span>{m}</span>
+                          <button
+                            type="button"
+                            style={{ border: "none", background: "none", cursor: "pointer", padding: 0 }}
+                            title="移除模型选项"
+                            aria-label={`移除模型 ${m}`}
+                            onClick={() => removeModelOption(ag, m)}
+                          >
+                            <XIcon size={11} />
+                          </button>
+                        </span>
+                      ))}
+                      <div className="row" style={{ gap: 6 }}>
+                        <label htmlFor={`${idPrefix}-addm-${ag.id}`} className="visually-hidden">
+                          自定义模型名
+                        </label>
+                        <input
+                          id={`${idPrefix}-addm-${ag.id}`}
+                          style={{ width: 170, height: 28, fontSize: 12, padding: "0 8px" }}
+                          value={customInputs[ag.id] ?? ""}
+                          onChange={(e) =>
+                            setCustomInputs((map) => ({ ...map, [ag.id]: e.target.value }))
+                          }
+                          placeholder="自定义模型名…"
+                          onKeyDown={(e) => e.key === "Enter" && addModelOption(ag)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          onClick={() => addModelOption(ag)}
+                        >
+                          添加模型
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       <section className="st-card">
         <div className="st-card-head">
           <div>
-            <h3>已接入宿主节点 (@Host) 与 Agent 列表</h3>
+            <h3>已接入宿主节点 (@Host) 与机器主管</h3>
             <div className="st-card-sub">
-              管理各机器上注册的 ACP CLI Agent、默认模型、自定义模型与权限覆写
+              管理宿主配对、团队授权、凭据轮换与机器主管（子代理身份与常用项目仅在本机桌面端可改）
             </div>
           </div>
-          <button
-            type="button"
-            className="btn-accent"
-            onClick={() => setAttachHostId(s.acpHosts[0]?.id ?? null)}
-          >
-            <PlusIcon size={14} /> 通过 ACP 协议接入本地 Agent
-          </button>
         </div>
 
         {s.acpHosts.length === 0 ? (
-          <div className="empty-state" style={{ padding: "28px 16px" }}>
-            <CpuIcon size={30} />
+          <div className="empty-state" style={{ padding: "24px 16px" }}>
+            <CpuIcon size={28} />
             <div className="empty-title">还没有已接入的机器节点</div>
             <div className="empty-hint-sm">
-              使用桌面端登录本账号后本机将自动上线，或点击右上角查看远程无头接入命令。
+              {desktop
+                ? "点击上方「配对本机」后即可开启本机机器主管，并在聊天窗与其对话。"
+                : "请先在桌面端配对宿主并开启机器主管，随后即可在网页/手机端与其对话。"}
             </div>
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {s.acpHosts.map((h) => {
               const open = !collapsedHosts.has(h.id);
-              const agents = s.acpAgents.filter((a) => a.host_id === h.id);
               const isOwner = hostRoleRank(h.my_role) >= 3;
-              const isLocalOnly = h.ip === "Local-Only";
+              const isLocal = isLocalAcpHost(h.id);
               return (
                 <div key={h.id} className="host-group-card">
                   <div
@@ -452,7 +769,11 @@ export default function AgentSettingsSection() {
                       />
                       {renamingHostId === h.id ? (
                         <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                          <label htmlFor={`${idPrefix}-rn-${h.id}`} className="visually-hidden">
+                            新主机名
+                          </label>
                           <input
+                            id={`${idPrefix}-rn-${h.id}`}
                             value={hostNameDraft}
                             onChange={(e) => setHostNameDraft(e.target.value)}
                           />
@@ -462,9 +783,7 @@ export default function AgentSettingsSection() {
                             onClick={() => {
                               setErr("");
                               void renameHostLocalFirst(h.id, hostNameDraft.trim())
-                                .then(() => {
-                                  setRenamingHostId(null);
-                                })
+                                .then(() => setRenamingHostId(null))
                                 .catch((e) =>
                                   setErr(e instanceof Error ? e.message : "重命名主机失败"),
                                 );
@@ -476,13 +795,10 @@ export default function AgentSettingsSection() {
                       ) : (
                         <span>@{h.name}</span>
                       )}
+                      {isLocal && <span className="acp-chip">本机</span>}
                       <span className="acp-chip">{h.os}</span>
                       <span className="acp-chip">
-                        {isLocalOnly
-                          ? "仅本机"
-                          : h.online
-                            ? `${h.latency_ms}ms`
-                            : "离线"}
+                        {h.online ? `${h.latency_ms}ms` : "离线"}
                       </span>
                       {h.my_role && (
                         <span className={`acp-chip sup-role-${h.my_role}`}>
@@ -526,26 +842,16 @@ export default function AgentSettingsSection() {
                           <CpuIcon size={12} /> {h.supervisor ? "主管配置" : "开启主管"}
                         </button>
                       )}
-                      {!isLocalOnly && (
-                        <button
-                          type="button"
-                          className="btn-ghost sup-inline-btn"
-                          style={{ padding: "4px 8px", fontSize: 12 }}
-                          onClick={() => setGrantsHost(h)}
-                        >
-                          <UsersIcon /> 团队授权
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost sup-inline-btn"
+                        style={{ padding: "4px 8px", fontSize: 12 }}
+                        onClick={() => setGrantsHost(h)}
+                      >
+                        <UsersIcon /> 团队授权
+                      </button>
                       {isOwner && (
                         <>
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            onClick={() => setAttachHostId(h.id)}
-                          >
-                            + 添加 Agent
-                          </button>
                           <button
                             type="button"
                             className="btn-ghost"
@@ -557,27 +863,24 @@ export default function AgentSettingsSection() {
                           >
                             重命名
                           </button>
-                          {!isLocalOnly && (
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              title="轮换宿主凭据"
-                              aria-label="轮换宿主凭据"
-                              onClick={() => void handleRotateHostToken(h)}
-                            >
-                              <KeyIcon size={14} />
-                            </button>
-                          )}
-                          {!isLocalOnly && (
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              title="解绑节点"
-                              onClick={() => void removeHost(h.id, h.name)}
-                            >
-                              <TrashIcon size={14} />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="轮换宿主凭据"
+                            aria-label="轮换宿主凭据"
+                            onClick={() => void handleRotateHostToken(h)}
+                          >
+                            <KeyIcon size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="解绑节点"
+                            aria-label="解绑节点"
+                            onClick={() => void removeHost(h.id, h.name)}
+                          >
+                            <TrashIcon size={14} />
+                          </button>
                         </>
                       )}
                     </div>
@@ -585,143 +888,11 @@ export default function AgentSettingsSection() {
 
                   {open && (
                     <div className="host-group-body">
-                      {agents.length === 0 ? (
-                        <div className="muted" style={{ paddingTop: 10, fontSize: 12.5 }}>
-                          该机器上尚未注册 Agent。
-                        </div>
-                      ) : (
-                        agents.map((ag) => {
-                          const st = agentStatusLabel(ag.status);
-                          return (
-                            <div key={ag.id} className="agent-item-card">
-                              <div className="row between">
-                                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                  <span className="acp-chip">{ag.short_tag}</span>
-                                  <b>{ag.name}</b>
-                                  <span
-                                    className={`status-pill${st.tone === "online" || st.tone === "installing" ? " online" : ""}`}
-                                  >
-                                    {st.text}
-                                  </span>
-                                  <code className="muted" style={{ fontSize: 12 }}>
-                                    {ag.cmd}
-                                  </code>
-                                </div>
-                              <button
-                                type="button"
-                                className="icon-btn"
-                                title="移除 Agent"
-                                onClick={() => void removeAgent(ag.id, ag.name)}
-                              >
-                                <TrashIcon size={14} />
-                              </button>
-                            </div>
-
-                            <div className="row" style={{ flexWrap: "wrap", gap: 12 }}>
-                              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
-                                <span className="muted">默认模型</span>
-                                <select
-                                  className="acp-select"
-                                  value={ag.default_model}
-                                  onChange={(e) => {
-                                    setErr("");
-                                    mutateAgentLocalFirst(ag.id, { default_model: e.target.value });
-                                  }}
-                                >
-                                  {ag.model_options.map((m) => (
-                                    <option key={m} value={m}>
-                                      {m}
-                                    </option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  className="btn-ghost"
-                                  style={{ padding: "4px 8px", fontSize: 12 }}
-                                  disabled={
-                                    (!h.online && !isLocalAcpHost(h.id)) ||
-                                    Boolean(probingAgents[ag.id])
-                                  }
-                                  title={
-                                    h.online || isLocalAcpHost(h.id)
-                                      ? "重新探测可用模型列表"
-                                      : "宿主节点离线，无法探测模型"
-                                  }
-                                  onClick={() => void refreshAgentModels(ag)}
-                                >
-                                  <RefreshIcon size={12} />{" "}
-                                  {probingAgents[ag.id] ? "探测中…" : "探测模型"}
-                                </button>
-                              </label>
-
-                              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
-                                <span className="muted">权限策略</span>
-                                <select
-                                  className="acp-select"
-                                  value={ag.permission_override}
-                                  onChange={(e) => {
-                                    setErr("");
-                                    mutateAgentLocalFirst(ag.id, {
-                                      permission_override: e.target.value as
-                                        | "inherit"
-                                        | AcpPermissionPolicy,
-                                    });
-                                  }}
-                                >
-                                  <option value="inherit">继承全局策略</option>
-                                  <option value="ask">每次询问</option>
-                                  <option value="auto_read">自动允许只读</option>
-                                  <option value="allow_all">完全自动执行</option>
-                                </select>
-                              </label>
-                            </div>
-
-                            <div className="acp-composer-pills">
-                              {ag.model_options.map((m) => (
-                                <span key={m} className="acp-chip">
-                                  <span>{m}</span>
-                                  {ag.model_options.length > 1 && (
-                                    <button
-                                      type="button"
-                                      style={{ border: "none", background: "none", cursor: "pointer", padding: 0 }}
-                                      title="移除模型选项"
-                                      aria-label={`移除模型 ${m}`}
-                                      onClick={() => removeModelOption(ag, m)}
-                                    >
-                                      <XIcon size={11} />
-                                    </button>
-                                  )}
-                                </span>
-                              ))}
-                              <div className="row" style={{ gap: 6 }}>
-                                <input
-                                  style={{ width: 160, height: 28, fontSize: 12, padding: "0 8px" }}
-                                  value={customInputs[ag.id] ?? ""}
-                                  onChange={(e) =>
-                                    setCustomInputs((map) => ({
-                                      ...map,
-                                      [ag.id]: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="自定义模型名…"
-                                  onKeyDown={(e) =>
-                                    e.key === "Enter" && addModelOption(ag)
-                                  }
-                                />
-                                <button
-                                  type="button"
-                                  className="btn-ghost"
-                                  style={{ padding: "4px 8px", fontSize: 12 }}
-                                  onClick={() => addModelOption(ag)}
-                                >
-                                  添加模型
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                          );
-                        })
-                      )}
+                      <div className="muted" style={{ paddingTop: 8, fontSize: 12.5 }}>
+                        {isLocal
+                          ? `本机 SQLite 已登记 ${s.localAgents.length} 个 Agent、${s.subagentIdentities.length} 个子代理身份、${s.localProjects.length} 个项目。点击「${h.supervisor ? "主管配置" : "开启主管"}」管理身份、常用项目、定时巡检与审批规则。`
+                          : "远端宿主节点的 Agent 命令、子代理身份与输出仅存储在该宿主的本地 SQLite 中；请直接与其机器主管对话或在对应桌面端配置。"}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -731,12 +902,6 @@ export default function AgentSettingsSection() {
         )}
       </section>
 
-      {attachHostId !== undefined && (
-        <AttachAgentModal
-          defaultHostId={attachHostId}
-          onClose={() => setAttachHostId(undefined)}
-        />
-      )}
       {grantsHost && (
         <HostGrantsModal
           host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
@@ -747,10 +912,6 @@ export default function AgentSettingsSection() {
         <SupervisorConfigModal
           host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
           onClose={() => setSupHost(null)}
-          onOpenDm={(convId) => {
-            setState({ tab: "chats" });
-            openConversation(convId);
-          }}
         />
       )}
     </div>

@@ -54,7 +54,7 @@ export const RECALL_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const EDIT_WINDOW_MS = 15 * 60 * 1000;
 
 export function isPending(m: MessageView): boolean {
-  return m.id.startsWith("client:");
+  return m.id.startsWith("client:") || m.id.startsWith("local:");
 }
 
 export function isTombstone(m: MessageView): boolean {
@@ -102,7 +102,7 @@ export function canForward(m: MessageView): boolean {
     !isPending(m) &&
     m.kind !== "poll" &&
     m.kind !== "system" &&
-    m.kind !== "supervisor_card"
+    m.kind !== "supervisor_approval"
   );
 }
 
@@ -294,7 +294,9 @@ export function msgDeletedText(m: MessageView): string {
 /** 「复制」项的文本：文本→正文（@按原文）；附件→文件名；投票→标题 */
 export function copyTextFor(m: MessageView): string {
   if (m.kind === "poll") return m.poll?.question ?? m.content;
-  if (m.kind === "supervisor_card") return m.supervisor_card?.title ?? m.content;
+  if (m.kind === "supervisor_approval") {
+    return m.supervisor_approval?.command_preview || m.supervisor_approval?.tool_title || m.content;
+  }
   if (m.attachment) return m.attachment.file_name;
   return m.content;
 }

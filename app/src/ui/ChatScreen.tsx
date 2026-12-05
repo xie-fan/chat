@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
   dismissToast,
@@ -58,12 +59,19 @@ export default function ChatScreen() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  const desktop = isDesktopShell();
+  useEffect(() => {
+    if (!desktop && s.tab === "agents") {
+      setState({ tab: "chats" });
+    }
+  }, [desktop, s.tab]);
+
   const totalUnread = s.conversations.reduce(
     (n, c) => (isMuted(c) && !c.has_mention ? n : n + c.unread_count),
     0,
   );
   const pendingReq = s.requests.incoming.length;
-  const pendingApprovals = pendingAcpApprovalsCount(s.acpSessions);
+  const pendingApprovals = desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0;
 
   return (
     <div className="shell">
@@ -106,17 +114,20 @@ export default function ChatScreen() {
           {pendingReq > 0 && <em className="badge">{pendingReq}</em>}
         </button>
 
-        <button
-          className={`rail-btn${s.tab === "agents" ? " on" : ""}`}
-          onClick={() => setState({ tab: "agents" })}
-          data-testid="rail-agents"
-        >
-          <CpuIcon size={20} />
-          <span>Agent</span>
-          {pendingApprovals > 0 && (
-            <em className="badge amber">{pendingApprovals}</em>
-          )}
-        </button>
+        {desktop && (
+          <button
+            className={`rail-btn${s.tab === "agents" ? " on" : ""}`}
+            onClick={() => setState({ tab: "agents" })}
+            data-testid="rail-agents"
+            title="本机直连 Agent（仅桌面端）"
+          >
+            <CpuIcon size={20} />
+            <span>Agent</span>
+            {pendingApprovals > 0 && (
+              <em className="badge amber">{pendingApprovals}</em>
+            )}
+          </button>
+        )}
 
         <button
           className={`rail-btn${s.tab === "me" ? " on" : ""}`}
@@ -164,7 +175,7 @@ export default function ChatScreen() {
         </>
       )}
       {s.tab === "contacts" && <ContactsPanel />}
-      {s.tab === "agents" && <AcpWorkspaceView />}
+      {s.tab === "agents" && desktop && <AcpWorkspaceView />}
       {s.tab === "me" && <MePanel />}
       {s.tab === "admin" && s.me?.role === "admin" && <AdminPanel />}
 

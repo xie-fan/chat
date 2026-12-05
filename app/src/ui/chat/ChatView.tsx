@@ -2,8 +2,10 @@ import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
+  applyApprovalUpdated,
   applyLiveMessage,
   applyUpdatedMessage,
+  clearSupervisorActivity,
   convAvatarText,
   convTitle,
   getState,
@@ -12,12 +14,15 @@ import {
   isReadonlyDm,
   prependMessages,
   pushToast,
+  replyPreview,
   setDraft,
   setDraftReuse,
   setState,
   upsertMessage,
   useApp,
 } from "../../store";
+import { isLocalAcpHost, isLocalSupervisorDm } from "../../acpHost";
+import { hostBridge } from "../../hostBridge";
 import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
 import { unsentText, type DraftReuse } from "../../drafts";
@@ -32,6 +37,7 @@ import {
   type ReeditEntry,
 } from "../../reedit";
 import type {
+  ApprovalDecision,
   AttachmentView,
   ChatRecord,
   ConversationView,
@@ -39,6 +45,8 @@ import type {
   MessageView,
   PinEntry,
   ReplyPreview,
+  SubagentRefView,
+  SupervisorApprovalView,
 } from "../../types";
 import { discardSend, retrySend, sendChat,
   sendMeeting, sendTyping } from "../../ws";
@@ -144,13 +152,21 @@ import {
   CodeIcon,
   CpuIcon,
   FolderSyncIcon,
+  GearIcon,
   ImageIcon,
   SearchIcon,
   SmileIcon,
 } from "../icons";
-import SupervisorTaskCard from "../supervisor/SupervisorTaskCard";
-import SupervisorTaskDrawer from "../supervisor/SupervisorTaskDrawer";
-import { isSupervisorUser, isTaskActive } from "../supervisor/supervisorMeta";
+import ApprovalInlineBar from "../supervisor/ApprovalInlineBar";
+import SubagentDrawer from "../supervisor/SubagentDrawer";
+import SubagentRefPills from "../supervisor/SubagentRefPills";
+import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
+import SupervisorStepBar from "../supervisor/SupervisorStepBar";
+import {
+  hostRoleRank,
+  isSubagentActive,
+  isSupervisorUser,
+} from "../supervisor/supervisorMeta";
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -161,7 +177,7 @@ function fmtSize(n: number): string {
 /** 附件消息的 content 是服务端占位文本时不再重复渲染 */
 function showText(m: MessageView): boolean {
   if (m.kind === "meeting" || m.kind === "system") return false;
-  if (m.kind === "supervisor_card" && m.supervisor_card) return false;
+  if (m.kind === "supervisor_approval" && m.supervisor_approval) return false;
   if (!m.attachment) return true;
   return (
     m.content !== "[图片]" &&
@@ -211,7 +227,7 @@ function kindLabel(kind: string): string {
   if (kind === "audio") return "[语音]";
   if (kind === "poll") return "[投票]";
   if (kind === "chat_record") return "[聊天记录]";
-  if (kind === "supervisor_card") return "[主管任务]";
+  if (kind === "supervisor_approval") return "[权限审批]";
   return "";
 }
 
@@ -264,10 +280,18 @@ export default function ChatView() {
     return st.activeConv ? (st.drafts[st.activeConv]?.text ?? "") : "";
   });
   const [showInfo, setShowInfo] = useState(false);
-  const [supDrawer, setSupDrawer] = useState<{ open: boolean; taskId: string | null }>({
+  const [supDrawer, setSupDrawer] = useState<{
+    open: boolean;
+    tab: "subagents" | "brain" | "delegations";
+    runId: string | null;
+    hostId?: string | null;
+    fallbackRef?: SubagentRefView | null;
+  }>({
     open: false,
-    taskId: null,
+    tab: "subagents",
+    runId: null,
   });
+  const [showSupConfig, setShowSupConfig] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
@@ -320,39 +344,132 @@ export default function ChatView() {
   const hintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setSupDrawer({ open: false, taskId: null });
+    setSupDrawer({ open: false, tab: "subagents", runId: null });
+    setShowSupConfig(false);
   }, [s.activeConv]);
 
   const activeConvObj = s.conversations.find((c) => c.id === s.activeConv) ?? null;
+  const activeSupervisor = activeConvObj
+    ? activeConvObj.kind === "dm" && activeConvObj.peer
+      ? s.supervisors.find((x) => x.bot_user_id === activeConvObj.peer!.id) ?? null
+      : members
+          .map((m) => s.supervisors.find((x) => x.bot_user_id === m.user.id))
+          .find((x): x is NonNullable<typeof x> => Boolean(x)) ?? null
+    : null;
+  const activeSupervisorHost = activeSupervisor
+    ? s.acpHosts.find((h) => h.id === activeSupervisor.host_id) ?? null
+    : activeConvObj?.kind === "dm" && activeConvObj.peer
+      ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
+      : null;
+  const isLocalSupDm = Boolean(activeConvObj && isLocalSupervisorDm(activeConvObj.id));
   const activeConvHasSupervisor = Boolean(
     activeConvObj &&
-      ((activeConvObj.kind === "dm" && isSupervisorUser(activeConvObj.peer)) ||
+      (activeSupervisor ||
+        (activeConvObj.kind === "dm" && isSupervisorUser(activeConvObj.peer)) ||
         members.some((m) => isSupervisorUser(m.user)) ||
-        (s.messages[activeConvObj.id] ?? []).some((m) => m.kind === "supervisor_card")),
+        (s.messages[activeConvObj.id] ?? []).some(
+          (m) => m.kind === "supervisor_approval" || (m.subagent_refs?.length ?? 0) > 0,
+        )),
   );
 
+  // 打开包含主管的会话时，刷新一次可见子代理摘要（本机走 SQLite IPC，远端在线走 RPC）
   useEffect(() => {
     if (!activeConvObj || !activeConvHasSupervisor) return;
     let alive = true;
-    void supervisors
-      .listAllTasks({ conversationId: activeConvObj.id, limit: 30 })
-      .then((rows) => {
-        if (!alive || rows.length === 0) return;
+    const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
+    if (hostId && isLocalAcpHost(hostId)) {
+      void Promise.all([
+        hostBridge.listSubagents(activeConvObj.id, 60).catch(() => []),
+        hostBridge.listPendingReplies(activeConvObj.id).catch(() => []),
+        hostBridge.listPendingApprovals(activeConvObj.id).catch(() => []),
+      ]).then(([runs, replies, approvals]) => {
+        if (!alive) return;
         setState((cur) => {
-          const byId = new Map(cur.supervisorTasks.map((t) => [t.id, t]));
-          for (const t of rows) byId.set(t.id, t);
+          const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
+          for (const r of runs) byId.set(r.id, r);
+          const serverMsgs = cur.messages[activeConvObj.id] ?? [];
+          const seenIds = new Set(serverMsgs.filter((m) => !m.id.startsWith("client:")).map((m) => m.id));
+          const seenCids = new Set(serverMsgs.map((m) => m.client_msg_id).filter(Boolean));
+          const unsynced = replies.filter(
+            (r) =>
+              r.status !== "synced" &&
+              !(r.server_msg_id && seenIds.has(r.server_msg_id)) &&
+              !seenCids.has(r.reply_client_msg_id),
+          );
+          const seenApprs = new Set(
+            serverMsgs.map((m) => m.supervisor_approval?.id).filter((x): x is string => Boolean(x)),
+          );
+          const localOnlyApprs = approvals.filter(
+            (a) => !seenApprs.has(a.id) && !(a.server_approval_id && seenApprs.has(a.server_approval_id)),
+          );
           return {
-            supervisorTasks: Array.from(byId.values()).sort(
+            subagentRuns: Array.from(byId.values()).sort(
               (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
             ),
+            localPendingReplies: { ...cur.localPendingReplies, [activeConvObj.id]: unsynced },
+            localApprovals: { ...cur.localApprovals, [activeConvObj.id]: localOnlyApprs },
           };
         });
-      })
-      .catch(() => {});
+      });
+    } else if (activeSupervisor && activeSupervisor.host_online) {
+      void supervisors
+        .listSubagents(activeSupervisor.bot_user_id, {
+          conversationId: activeConvObj.id,
+          limit: 40,
+        })
+        .then((res) => {
+          if (!alive || !res.runs?.length) return;
+          setState((cur) => {
+            const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
+            for (const r of res.runs) byId.set(r.id, r);
+            return {
+              subagentRuns: Array.from(byId.values()).sort(
+                (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
+              ),
+            };
+          });
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
     };
-  }, [activeConvObj?.id, activeConvHasSupervisor]);
+  }, [activeConvObj?.id, activeConvHasSupervisor, activeSupervisor?.bot_user_id, activeSupervisor?.host_online, activeSupervisorHost?.id]);
+
+  const handleResolveApproval = async (
+    approval: SupervisorApprovalView,
+    decision: ApprovalDecision,
+  ) => {
+    const serverId = approval.server_approval_id ?? (approval.host_id ? approval.id : null);
+    const localHost = isLocalAcpHost(approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+    if (s.wsReady && serverId && !serverId.startsWith("local:")) {
+      try {
+        const updated = await supervisors.resolveApproval(serverId, decision);
+        setState((cur) =>
+          applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
+        );
+        return;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          setHint("该审批已被其他端处理");
+          return;
+        }
+        if (!localHost) throw e;
+      }
+    }
+    if (localHost) {
+      const updated = await hostBridge.resolveApprovalLocal({
+        approvalId: approval.id,
+        decision,
+        decidedByName: s.me?.display_name,
+      });
+      setState((cur) =>
+        applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
+      );
+      return;
+    }
+    throw new Error("当前离线且非本机宿主，无法提交审批");
+  };
   // 点按/右键手势追踪（触屏 tap → 动作面板；contextmenu 只对鼠标/笔放行）
   const tapStart = useRef<{ x: number; y: number; t: number; type: string } | null>(null);
   // pointerup 记下的完整手势，交给随后的 click 判定（开面板挪到 click 阶段——幽灵点击修复）
@@ -1468,6 +1585,10 @@ export default function ChatView() {
     // 已过期的 chip 不参与发送，也不自动重发。
     const chip = reuse && !reuse.expired ? reuse : undefined;
     if (!t && pendingFiles.length === 0 && !chip) return;
+    if (isLocalSupDm && !s.wsReady && (pendingFiles.length > 0 || chip)) {
+      setSendErr("离线本机主管私聊仅支持纯文本消息，附件请联网后发送");
+      return;
+    }
     setSending(true);
     setSendErr(null);
     // 上传期间用户可能继续输入、加附件、切会话：完成后只清本次发出的那部分
@@ -1800,9 +1921,13 @@ export default function ChatView() {
               ? "在你的设备间同步消息与文件"
               : conv.kind === "dm"
                 ? isSupervisorUser(conv.peer)
-                  ? peerOnline
-                    ? "机器主管 · 在线"
-                    : "机器主管 · 离线"
+                  ? isLocalSupDm && !s.wsReady
+                    ? "机器主管 · 本机离线直连（纯文本）"
+                    : peerOnline || isLocalSupDm
+                      ? isLocalSupDm
+                        ? "机器主管 · 本机在线"
+                        : "机器主管 · 在线"
+                      : "机器主管 · 离线"
                   : conv.peer?.is_bot
                     ? "机器人"
                     : peerOnline
@@ -1814,21 +1939,41 @@ export default function ChatView() {
           </div>
         </div>
         {(() => {
-          const convTasks = s.supervisorTasks.filter((t) => t.conversation_id === conv.id);
-          const activeCnt = convTasks.filter((t) => isTaskActive(t.state)).length;
-          if (!activeConvHasSupervisor && convTasks.length === 0) return null;
+          const convRuns = s.subagentRuns.filter((r) => r.conversation_id === conv.id);
+          const activeCnt = convRuns.filter((r) => isSubagentActive(r.status)).length;
+          if (!activeConvHasSupervisor && convRuns.length === 0) return null;
           return (
-            <button
-              type="button"
-              className="icon-btn chat-head-btn sup-head-btn"
-              title="查看主管任务"
-              data-testid="chat-supervisor-tasks-btn"
-              onClick={() => setSupDrawer({ open: true, taskId: null })}
-            >
-              <CpuIcon size={15} />
-              <span>主管任务</span>
-              {activeCnt > 0 && <span className="sup-head-badge">{activeCnt}</span>}
-            </button>
+            <>
+              <button
+                type="button"
+                className="icon-btn chat-head-btn sup-head-btn"
+                title="查看子代理与主管推理"
+                data-testid="chat-subagents-btn"
+                onClick={() =>
+                  setSupDrawer({
+                    open: true,
+                    tab: convRuns.length > 0 ? "subagents" : "brain",
+                    runId: null,
+                  })
+                }
+              >
+                <CpuIcon size={15} />
+                <span>子代理</span>
+                {activeCnt > 0 && <span className="sup-head-badge">{activeCnt}</span>}
+              </button>
+              {activeSupervisorHost && conv.kind === "dm" && (
+                <button
+                  type="button"
+                  className="icon-btn chat-head-btn"
+                  title="主管与子代理身份配置"
+                  aria-label="主管与子代理身份配置"
+                  data-testid="chat-supervisor-config-btn"
+                  onClick={() => setShowSupConfig(true)}
+                >
+                  <GearIcon />
+                </button>
+              )}
+            </>
           );
         })()}
         {meetingBase && conv.kind !== "self" && !readonly && (
@@ -1900,10 +2045,57 @@ export default function ChatView() {
       <div className="msg-scroll chat-dot-bg" ref={scrollRef} onScroll={onScroll}>
         {loadingMore && (<><div className="msg-sys">加载历史…</div><Skeleton rows={2} /></>)}
         {!hasMore && msgs.length > 0 && <div className="msg-sys">— 没有更多了 —</div>}
-        {msgs.map((m, i) => {
+        {(() => {
+          const pendingReplies = s.localPendingReplies[conv.id] ?? [];
+          const syntheticReplies: MessageView[] = pendingReplies
+            .filter((r) => {
+              if (r.status === "synced") {
+                return !msgs.some(
+                  (m) =>
+                    !m.id.startsWith("client:") &&
+                    ((r.server_msg_id && m.id === r.server_msg_id) ||
+                      m.client_msg_id === r.reply_client_msg_id),
+                );
+              }
+              return true;
+            })
+            .map((r, idx) => {
+              const quoteTarget =
+                (r.reply_to_server_msg_id
+                  ? msgs.find((x) => x.id === r.reply_to_server_msg_id)
+                  : undefined) ??
+                (r.source_client_msg_id
+                  ? msgs.find((x) => x.id === `client:${r.source_client_msg_id}`)
+                  : undefined);
+              return {
+                id: `local:reply:${r.id}`,
+                conversation_id: conv.id,
+                seq: Number.MAX_SAFE_INTEGER - 1000 + idx,
+                sender_id: activeSupervisor?.bot_user_id ?? conv.peer?.id ?? "supervisor",
+                sender_username: activeSupervisor?.username ?? conv.peer?.username ?? "supervisor",
+                sender_name: activeSupervisor?.display_name ?? conv.peer?.display_name ?? "机器主管",
+                content: r.content,
+                kind: "text",
+                attachment: null,
+                mentions: [],
+                reply_to_id: quoteTarget?.id ?? r.reply_to_server_msg_id ?? null,
+                reply_to_preview: quoteTarget ? replyPreview(quoteTarget) : null,
+                edited_at: null,
+                edit_version: 0,
+                deleted_at: null,
+                reactions: [],
+                subagent_refs: r.subagent_refs?.length ? r.subagent_refs : null,
+                client_msg_id: r.reply_client_msg_id,
+                local_sync_status: r.status,
+                local_only_reason: r.error_text ?? null,
+                created_at: r.created_at,
+              };
+            });
+          const displayMsgs = syntheticReplies.length > 0 ? [...msgs, ...syntheticReplies] : msgs;
+          return displayMsgs.map((m, i) => {
           const mine = isOwnMessage(m, s.me?.id);
           const pending = m.id.startsWith("client:");
-          const prev = msgs[i - 1];
+          const prev = displayMsgs[i - 1];
           const grouped = inBubbleGroup(m, prev);
           const showTime =
             !prev || new Date(m.created_at).getTime() - new Date(prev.created_at).getTime() > 300000;
@@ -2224,10 +2416,29 @@ export default function ChatView() {
                               </button>
                             </div>
                           </div>
-                        ) : m.kind === "supervisor_card" && m.supervisor_card ? (
-                          <SupervisorTaskCard
-                            card={m.supervisor_card}
-                            onOpenTask={(taskId) => setSupDrawer({ open: true, taskId })}
+                        ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
+                          <ApprovalInlineBar
+                            approval={m.supervisor_approval}
+                            canOperate={
+                              isLocalAcpHost(
+                                m.supervisor_approval.host_id ??
+                                  activeSupervisor?.host_id ??
+                                  activeSupervisorHost?.id,
+                              ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                            }
+                            onResolve={handleResolveApproval}
+                            onOpenSubagent={(runId) =>
+                              setSupDrawer({
+                                open: true,
+                                tab: "subagents",
+                                runId,
+                                hostId:
+                                  m.supervisor_approval?.host_id ??
+                                  activeSupervisor?.host_id ??
+                                  activeSupervisorHost?.id ??
+                                  null,
+                              })
+                            }
                           />
                         ) : m.kind === "poll" && m.poll ? (
                           <PollCard
@@ -2251,7 +2462,34 @@ export default function ChatView() {
                           )
                         )}
                         {m.edited_at && <span className="edited-mark">（已编辑）</span>}
+                        {m.local_sync_status && m.local_sync_status !== "synced" && (
+                          <span
+                            className={`sup-local-tag is-${m.local_sync_status}`}
+                            title={
+                              m.local_sync_status === "local_only"
+                                ? m.local_only_reason || "原消息已丢弃或同步被拒绝，仅保存在本机"
+                                : "离线本机生成，联网回声确认后将自动同步"
+                            }
+                          >
+                            {m.local_sync_status === "local_only" ? "仅本机" : "待同步"}
+                          </span>
+                        )}
                       </div>
+                    )}
+                    {!isTombstone(m) && (m.subagent_refs?.length ?? 0) > 0 && (
+                      <SubagentRefPills
+                        refs={m.subagent_refs!}
+                        liveRuns={s.subagentRuns}
+                        onOpenSubagent={(ref) =>
+                          setSupDrawer({
+                            open: true,
+                            tab: "subagents",
+                            runId: ref.run_id,
+                            hostId: ref.host_id,
+                            fallbackRef: ref,
+                          })
+                        }
+                      />
                     )}
                     {(m.reactions?.length ?? 0) > 0 && (
                       <div className="reactions">
@@ -2286,7 +2524,45 @@ export default function ChatView() {
               </div>
             </div>
           );
-        })}
+          });
+        })()}
+        {(s.localApprovals[conv.id] ?? []).map((appr) => (
+          <div key={`local-appr-${appr.id}`} className="sup-local-appr-wrap">
+            <ApprovalInlineBar
+              approval={appr}
+              canOperate={
+                isLocalAcpHost(
+                  appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
+                ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+              }
+              onResolve={handleResolveApproval}
+              onOpenSubagent={(runId) =>
+                setSupDrawer({
+                  open: true,
+                  tab: "subagents",
+                  runId,
+                  hostId:
+                    appr.host_id ??
+                    activeSupervisor?.host_id ??
+                    activeSupervisorHost?.id ??
+                    null,
+                })
+              }
+            />
+          </div>
+        ))}
+        {s.supervisorActivity[conv.id] && (
+          <SupervisorStepBar
+            supervisorName={
+              activeSupervisor?.display_name ??
+              (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
+              "机器主管"
+            }
+            activity={s.supervisorActivity[conv.id]}
+            onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
+            onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+          />
+        )}
         {typingFresh && <div className="msg-sys">{typing.user.display_name} 正在输入…</div>}
       </div>
 
@@ -2397,10 +2673,10 @@ export default function ChatView() {
                     ? msgDeletedText(s.replyingTo)
                     : s.replyingTo.kind === "chat_record"
                       ? recordLabel(s.replyingTo)
-                      : s.replyingTo.kind === "supervisor_card"
-                        ? s.replyingTo.supervisor_card
-                          ? `[主管任务] ${s.replyingTo.supervisor_card.title}`
-                          : "[主管任务]"
+                      : s.replyingTo.kind === "supervisor_approval"
+                        ? s.replyingTo.supervisor_approval
+                          ? `[权限审批] ${s.replyingTo.supervisor_approval.tool_title}`
+                          : "[权限审批]"
                         : s.replyingTo.attachment
                           ? kindLabel(s.replyingTo.kind)
                           : s.replyingTo.content.slice(0, 60)}
@@ -2855,10 +3131,34 @@ export default function ChatView() {
       )}
 
       {supDrawer.open && (
-        <SupervisorTaskDrawer
+        <SubagentDrawer
+          supervisor={activeSupervisor}
           conversationId={conv.id}
-          initialTaskId={supDrawer.taskId}
-          onClose={() => setSupDrawer({ open: false, taskId: null })}
+          hostId={
+            supDrawer.hostId ??
+            activeSupervisor?.host_id ??
+            activeSupervisorHost?.id ??
+            null
+          }
+          initialTab={supDrawer.tab}
+          initialRunId={supDrawer.runId}
+          initialFallbackRef={supDrawer.fallbackRef ?? null}
+          onOpenConfig={
+            activeSupervisorHost
+              ? () => {
+                  setSupDrawer({ open: false, tab: "subagents", runId: null });
+                  setShowSupConfig(true);
+                }
+              : undefined
+          }
+          onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
+        />
+      )}
+
+      {showSupConfig && activeSupervisorHost && (
+        <SupervisorConfigModal
+          host={activeSupervisorHost}
+          onClose={() => setShowSupConfig(false)}
         />
       )}
 

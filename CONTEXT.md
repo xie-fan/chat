@@ -28,11 +28,13 @@
 - **SelfConversation（文件传输助手）**：每个用户恰好一个只有自己的会话，用来在自己的设备之间传文件和记备忘。不能拉人、改名、退出或解散。
 - **Forward（转发）**：把一条已有消息复制到自己参与的其他会话。来源名是发送者当时的昵称，之后改名不影响这条标签。同一次操作重试不会产生重复消息。收藏就是转发到自己的文件传输助手。转发的文本不再解析 @；被转发的附件在目标会话克隆一行归转发者所有，但共享物理文件不占转发者配额。
 - **Multi-Account Switcher（多账号切换）**：客户端本地持久化多套服务端地址与登录凭证（同站多号或跨服务器），单活 WebSocket 连接一键切换身份，无需重复输密。
-- **ACP Agent Workspace（ACP 智能体工作区）**：以 **@Host（宿主机器）→ Working Directory（项目目录 `cwd`）→ Session（并发对话）** 三层组织本地或远程 AI Agent。桌面客户端可独立配对本机嵌入式宿主（切换界面账号不断线）；无头服务器可通过 `chat-host` CLI 接入。
-- **HostGrant（主机团队授权）**：用户在某台宿主机器上的角色（`owner` / `operator` / `viewer`）。支持无单人归属的团队/组织机器，并带**末位 Owner 保护**，防止零所有者死锁。
-- **Machine Supervisor（机器主管）**：绑定到单台在线宿主机器的受管身份账号（`account_kind = supervisor`），每台主机至多一个。不可登录、不出现在普通好友搜索中；对外仅通过显式主动发消息工具写入聊天，不与其它机器人或主管通过 `@` 互相触发。支持多种可插拔驱动（本机 ACP CLI、内置 API 循环、自定义 HTTP Agent）。
-- **SupervisorTask（主管任务）**：机器主管维护的任务账本条目，记录不可篡改的原始指令、执行计划、Worker 进度汇报、预算与超时、跨机委派链（`hop_depth` / `visited_hosts`）及聊天内脱敏任务卡片（未获该主机授权的群成员仅见脱敏状态，不可下钻）。
-- **HandoverBrief（交接摘要）**：Worker 结束一次运行后回传给主管的结构化交接记录，区分为宿主/服务端采集的确定性事实（分支、提交、变更文件与 diffstat、执行命令与退出码、耗时）与模型叙述摘要。
+- **ACP Agent Workspace（本机直连 Agent 页）**：桌面端专属、直接读写本机宿主 SQLite（`direct_sessions` / `direct_turns`），网页与移动端隐藏该导航页。桌面客户端可独立配对本机嵌入式宿主（切换界面账号不断线）；无头服务器可通过 `chat-host` CLI 接入。
+- **HostGrant（主机团队授权）**：用户在某台宿主机器上的角色（`owner` / `operator` / `viewer`）。支持无单人归属的团队/组织机器，并带**末位 Owner 保护**，防止零所有者死锁；变更时推送 `host_grants_sync` 更新宿主本地 24h 短租约缓存。
+- **Machine Supervisor（机器主管，Host-First / ADR-003）**：绑定到单台宿主机器的受管身份账号（`account_kind = supervisor`），每台主机至多一个。不可登录、不出现在普通好友搜索中，硬防环仅响应人类消息（`account_kind = human`）。编排控制面、常驻热进程池（按 `conversation_id` 隔离）、常用项目、扫描根目录、本地定时巡检、推理与子代理完整输出均驻留宿主本地 SQLite；本机桌面私聊支持零服务端往返与离线纯文本对话，联网后经**回声驱动同步**（复用既有 `client_msg_id` 与 `memberships.delivered_seq` 游标）零重复补传。
+- **SubagentIdentity（子代理身份）**：宿主本地预设的固定角色配置（`Agent + Model + Thinking(off/low/medium/high/xhigh/max/ultra) + 权限策略 + read/write 模式 + 可选 git worktree + 角色提示词 + 内置 report_progress + 自定义 MCP`；`pi --mode rpc` 禁用 MCP 注入与主管模式）。`write` 模式默认采用同目录串行写锁 + 运行前 Git 基线快照。
+- **SubagentRef（紧凑子代理小标签）**：主管回复消息上附带的轻量摘要标签（替代占屏大卡片），随消息同步到 Postgres；群聊未获主机 `viewer` 授权的成员自动脱敏（不可下钻、隐藏项目名/模型）。远程授权成员在宿主在线时按需经 RPC + 100ms 限频流查看实时输出，宿主离线时仅见摘要。
+- **SupervisorApproval（紧凑内联审批条）**：`kind = supervisor_approval` 的非阻塞聊天内权限审批消息（允许一次 / 始终允许 / 拒绝；已决后折叠为单行）。在线由服务端条件更新先到先得仲裁（落败返回 `409 already_resolved`），离线私聊由宿主本地仲裁；「始终允许」写入宿主本地 `permission_rules`。
+- **SupervisorDelegation（跨机异步委派）**：由服务端权威维护 `hop_depth`、`visited_hosts` 与级联取消的跨主机主管委派账本（宿主不可自报跳数）。
 
 > 注：旧版「会话归档（Archive）」功能已下线并移除；迁移 `0042` 自动清理历史归档状态。
 - **ChatRecord（聊天记录）**：把多条消息合并成一条 `kind=chat_record` 的特殊消息（类似微信「合并转发」）。消息体带一份冻结快照 JSON（标题、来源类型、条目列表），列表与 WS 只下发摘要 `record_preview`，完整快照经 `GET /v1/messages/{id}/record` 取回；嵌套最深 3 层。撤回整条记录会把记录里的附件克隆一并标撤回。批量转发 `POST /v1/messages/forward-batch` 一次可合并（merged）或逐条（separate）转发到多个目标。

@@ -5,7 +5,7 @@ import {
   pendingAcpApprovalsCount,
   type AppState,
 } from "../../store";
-import { localPresetMeta } from "../../acpLocalVault";
+import { presetMeta } from "../supervisor/supervisorMeta";
 import { nextQuickTheme, resolveRenderedDark } from "../../theme";
 import type { AcpAgent, AcpBootstrap, AcpHost, AcpSession, AcpTurn, AcpWorkspace } from "../../types";
 import { groupTurnsForDisplay } from "./AcpTurnView";
@@ -49,8 +49,20 @@ function baseState(): AppState {
     activeAcpWorkspaceId: null,
     activeAcpSessionId: null,
     supervisors: [],
-    supervisorTasks: [],
     hostGrants: {},
+    localAgents: [],
+    subagentIdentities: [],
+    localProjects: [],
+    scanRoots: [],
+    subagentRuns: [],
+    subagentTurns: {},
+    brainRuns: [],
+    brainEvents: {},
+    supervisorActivity: {},
+    localPendingReplies: {},
+    localApprovals: {},
+    directSessions: [],
+    directTurns: {},
     acpTurnsLoaded: {},
   };
 }
@@ -236,11 +248,15 @@ describe("ACP adapter auto-install hints & status labels", () => {
     expect(autoInstallPackageForCmd("opencode acp")).toBeNull();
     expect(autoInstallPackageForCmd("pi --mode rpc")).toBeNull();
     expect(autoInstallPackageForCmd("agy acp")).toBeNull();
-    expect(localPresetMeta("antigravity")).toEqual({
-      short_tag: "AGY",
-      badge_bg: "from-sky-500 to-blue-600",
-      adapter: "agy acp",
-      capabilities: ["fs.read", "fs.write", "terminal.run"],
+    expect(presetMeta("antigravity")).toMatchObject({
+      shortTag: "AG",
+      cmd: "agy acp",
+      supportsMcp: true,
+      supportsSupervisor: true,
+    });
+    expect(presetMeta("pi")).toMatchObject({
+      supportsMcp: false,
+      supportsSupervisor: false,
     });
     expect(autoInstallPackageForCmd("C:\\tools\\codex-acp.cmd")).toBeNull();
     expect(autoInstallPackageForCmd("/usr/local/bin/codex-acp")).toBeNull();

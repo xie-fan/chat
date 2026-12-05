@@ -44,9 +44,9 @@ export function convPreview(c: ConversationView, o: ConvPreviewInput): ConvPrevi
   if (m.kind === "chat_record") {
     return { kind: "message", text: `${who}${recordLabel(m, RECORD_TITLE_MAX)}` };
   }
-  if (m.kind === "supervisor_card") {
-    const title = m.supervisor_card?.title?.trim() || m.content.trim() || "任务";
-    return { kind: "message", text: `${who}[主管任务] ${title}` };
+  if (m.kind === "supervisor_approval") {
+    const title = m.supervisor_approval?.tool_title?.trim() || m.content.trim() || "待处理";
+    return { kind: "message", text: `${who}[权限审批] ${title}` };
   }
   if (m.kind === "system") {
     return { kind: "message", text: systemPreviewText(m.content) };

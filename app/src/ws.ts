@@ -9,8 +9,11 @@ import {
   msgs,
   serverScope,
   session,
+  supervisors,
   wsBase,
 } from "./api";
+import { isLocalSupervisorDm } from "./acpHost";
+import { hostBridge } from "./hostBridge";
 import { messageLine, notifyIncoming } from "./notify";
 import { clearReuseOnAck, failReuseSend } from "./drafts";
 import { kickReasonKey } from "./servers";
@@ -18,12 +21,16 @@ import {
   absorbAvatarUsers,
   applyAcpBootstrap,
   applyAcpEvent,
+  applyApprovalUpdated,
   applyGroupLeft,
   applyLiveMessage,
   applyPrefUpdate,
   applyRefreshed,
+  applySubagentStreamEvent,
+  applySupervisorActivity,
   applySyncMessages,
   applyUpdatedMessage,
+  clearSupervisorActivity,
   convTitle,
   dropConversationCache,
   dropOptimistic,
@@ -317,9 +324,15 @@ async function afterOpen(sock: WebSocket, gen: number) {
     }),
     refreshCatalogs().catch((e: unknown) => console.warn("refresh failed", e)),
     acp
-      .bootstrap()
+      .bootstrap({ includeTurns: false })
       .then((bs) => {
         if (alive()) setState((cur) => applyAcpBootstrap(cur, bs));
+      })
+      .catch(() => {}),
+    supervisors
+      .list()
+      .then((list) => {
+        if (alive()) setState({ supervisors: list });
       })
       .catch(() => {}),
   ]);
@@ -470,18 +483,33 @@ function dispatch(f: WsOut) {
           : s.conversations,
       });
       break;
-    case "message":
-      onMessage(f.message);
+    case "message": {
+      const msgWithCid =
+        f.client_msg_id && !f.message.client_msg_id
+          ? { ...f.message, client_msg_id: f.client_msg_id }
+          : f.message;
+      onMessage(msgWithCid);
       if (
         f.client_msg_id &&
-        f.message.sender_id === s.me?.id &&
-        outbox.some((item) => item.clientMsgId === f.client_msg_id && item.convId === f.message.conversation_id)
+        msgWithCid.sender_id === s.me?.id &&
+        outbox.some((item) => item.clientMsgId === f.client_msg_id && item.convId === msgWithCid.conversation_id)
       ) {
-        resolveSend(f.client_msg_id, f.message);
+        resolveSend(f.client_msg_id, msgWithCid);
       } else {
-        trackIncomingSeq(f.message.conversation_id, f.message.seq);
+        trackIncomingSeq(msgWithCid.conversation_id, msgWithCid.seq);
+      }
+      // 主管发出正式回复后，自动收起非错误态的瞬态步骤条
+      const curAct = getState().supervisorActivity[msgWithCid.conversation_id];
+      if (
+        curAct &&
+        !curAct.is_error &&
+        msgWithCid.kind !== "supervisor_approval" &&
+        getState().supervisors.some((sup) => sup.bot_user_id === msgWithCid.sender_id)
+      ) {
+        setState((cur) => clearSupervisorActivity(cur, msgWithCid.conversation_id));
       }
       break;
+    }
     case "message_ack": {
       resolveSend(f.client_msg_id, f.message);
       break;
@@ -558,7 +586,7 @@ function dispatch(f: WsOut) {
     case "acp_event":
       if (f.event === "bootstrap_changed") {
         const gen = wsGen;
-        void acp.bootstrap().then((snapshot) => {
+        void acp.bootstrap({ includeTurns: false }).then((snapshot) => {
           if (!stopped && gen === wsGen && gen === session()) {
             setState((cur) => applyAcpBootstrap(cur, snapshot));
           }
@@ -566,6 +594,28 @@ function dispatch(f: WsOut) {
       } else {
         setState((cur) => applyAcpEvent(cur, f.event, f.data));
       }
+      break;
+    case "supervisor_activity":
+      setState((cur) =>
+        applySupervisorActivity(cur, {
+          conversation_id: f.conversation_id,
+          supervisor_bot_id: f.supervisor_bot_id,
+          run_id: f.run_id,
+          phase: f.phase,
+          label: f.label,
+          detail: f.detail ?? null,
+          is_error: Boolean(f.is_error),
+          ts: f.ts || Date.now(),
+        }),
+      );
+      break;
+    case "supervisor_approval_updated":
+      setState((cur) =>
+        applyApprovalUpdated(cur, f.conversation_id, f.message_id, f.approval),
+      );
+      break;
+    case "subagent_stream":
+      setState((cur) => applySubagentStreamEvent(cur, f.run_id, f.event));
       break;
     case "force_logout": {
       // 被踢下线（禁用/重置密码/改密/移出设备）：记本服务器的原因 → 停连接 → 回登录页
@@ -716,6 +766,9 @@ function markFailed(clientMsgId: string, reason: string) {
   item.sentOn = undefined;
   saveOutbox();
   setOptimisticError(item, reason);
+  if (isLocalSupervisorDm(item.convId)) {
+    void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
+  }
 }
 
 /** 失败气泡「重试」：同一 client_msg_id 再发（失败的那次没落库，服务端不会重复） */
@@ -728,10 +781,15 @@ export function retrySend(clientMsgId: string) {
   flushOutbox();
 }
 
-/** 失败气泡「删除」：放弃这条 */
+/** 失败气泡「删除」：放弃这条（若关联离线本机主管回复则降级为仅本机） */
 export function discardSend(clientMsgId: string) {
   const item = takeOutbox(clientMsgId);
-  if (item) setState((s) => dropOptimistic(s, item.convId, clientMsgId));
+  if (item) {
+    setState((s) => dropOptimistic(s, item.convId, clientMsgId));
+    if (isLocalSupervisorDm(item.convId)) {
+      void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
+    }
+  }
 }
 
 function flushOutbox() {
@@ -761,14 +819,58 @@ export function wsSend(obj: unknown) {
   if (wsGen === session() && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 
-// ---------- ACP 会话按需订阅（引用计数 + 断线重连自动续订） ----------
+// ---------- ACP / 子代理按需订阅（引用计数 + 断线重连自动续订） ----------
 const acpSubCounts = new Map<string, number>();
+const subagentSubs = new Map<string, { hostId: string; runId: string; afterSeq?: number; count: number }>();
 
 function flushAcpSubscriptions(sock: WebSocket) {
   for (const sessionId of acpSubCounts.keys()) {
     try {
       sock.send(JSON.stringify({ type: "acp_subscribe", session_id: sessionId }));
     } catch {}
+  }
+  for (const sub of subagentSubs.values()) {
+    try {
+      sock.send(
+        JSON.stringify({
+          type: "subagent_subscribe",
+          host_id: sub.hostId,
+          run_id: sub.runId,
+          ...(sub.afterSeq != null ? { after_seq: sub.afterSeq } : {}),
+        }),
+      );
+    } catch {}
+  }
+}
+
+export function subscribeSubagentRun(hostId: string, runId: string, afterSeq?: number) {
+  if (!hostId || !runId) return;
+  const key = `${hostId}:${runId}`;
+  const prev = subagentSubs.get(key);
+  if (prev) {
+    prev.count += 1;
+    if (afterSeq != null) prev.afterSeq = afterSeq;
+    return;
+  }
+  subagentSubs.set(key, { hostId, runId, afterSeq, count: 1 });
+  wsSend({
+    type: "subagent_subscribe",
+    host_id: hostId,
+    run_id: runId,
+    ...(afterSeq != null ? { after_seq: afterSeq } : {}),
+  });
+}
+
+export function unsubscribeSubagentRun(hostId: string, runId: string) {
+  if (!hostId || !runId) return;
+  const key = `${hostId}:${runId}`;
+  const prev = subagentSubs.get(key);
+  if (!prev) return;
+  if (prev.count <= 1) {
+    subagentSubs.delete(key);
+    wsSend({ type: "subagent_unsubscribe", host_id: hostId, run_id: runId });
+  } else {
+    prev.count -= 1;
   }
 }
 
@@ -854,6 +956,25 @@ export function sendChat(
     },
   }));
   flushOutbox();
+  // Host-First 回声驱动同步：桌面端给本机主管发纯文本私聊时，同时经 IPC 立即本地唤醒（离线可用；零新发信字段）
+  if (!attachment && content.trim() && isLocalSupervisorDm(convId)) {
+    const serverReplyId =
+      replyTo && !replyTo.id.startsWith("client:") && !replyTo.id.startsWith("local:")
+        ? replyTo.id
+        : null;
+    void hostBridge
+      .sendLocalSupervisorMessage({
+        conversationId: convId,
+        clientMsgId,
+        content,
+        senderUserId: me.id,
+        senderName: me.display_name,
+        replyToId: serverReplyId,
+      })
+      .catch((e) => {
+        console.warn("local supervisor wake failed, relying on server relay", e);
+      });
+  }
   return clientMsgId;
 }
 

@@ -1,0 +1,1020 @@
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { supervisors as supervisorsApi } from "../../api";
+import { hostBridge } from "../../hostBridge";
+import { isLocalAcpHost } from "../../acpHost";
+import { setState, useApp } from "../../store";
+import type {
+  AcpDiffItem,
+  AcpTurn,
+  BrainRunDetailView,
+  SubagentRefView,
+  SubagentRunView,
+  SupervisorDelegationView,
+  SupervisorView,
+} from "../../types";
+import { subscribeSubagentRun, unsubscribeSubagentRun } from "../../ws";
+import {
+  AcpTurnItem,
+  groupTurnsForDisplay,
+  ProcessGroupCard,
+} from "../acp/AcpTurnView";
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  CpuIcon,
+  GitBranchIcon,
+  RefreshIcon,
+  XIcon,
+} from "../icons";
+import { confirmDialog } from "../Modal";
+import {
+  fmtElapsedMs,
+  formatThinkingBadge,
+  hostRoleRank,
+  isSubagentActive,
+  subagentStateMeta,
+} from "./supervisorMeta";
+import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+
+type TopTab = "subagents" | "brain" | "delegations";
+type FilterTab = "all" | "active" | "done";
+type DetailTab = "output" | "prompt" | "diff";
+
+export interface SubagentDrawerProps {
+  supervisor?: SupervisorView | null;
+  conversationId?: string | null;
+  hostId?: string | null;
+  initialTab?: TopTab;
+  initialRunId?: string | null;
+  initialFallbackRef?: SubagentRefView | null;
+  onOpenConfig?: () => void;
+  onClose: () => void;
+}
+
+function fmtShortTime(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function extractDiffItems(diff: SubagentRunView["diff"]): AcpDiffItem[] {
+  if (!diff) return [];
+  if (Array.isArray(diff)) return diff;
+  const files = (diff as { files?: unknown }).files;
+  if (Array.isArray(files)) return files as AcpDiffItem[];
+  return [];
+}
+
+export default function SubagentDrawer({
+  supervisor,
+  conversationId,
+  hostId,
+  initialTab = "subagents",
+  initialRunId = null,
+  initialFallbackRef = null,
+  onOpenConfig,
+  onClose,
+}: SubagentDrawerProps) {
+  const s = useApp();
+  const titleId = useId();
+  const followupInputId = useId();
+  const dialogRef = useLightDismissDialog(onClose);
+
+  const resolvedHostId = hostId ?? supervisor?.host_id ?? initialFallbackRef?.host_id ?? null;
+  const resolvedSup = useMemo(
+    () =>
+      supervisor ??
+      (resolvedHostId
+        ? s.supervisors.find((x) => x.host_id === resolvedHostId) ?? null
+        : null),
+    [supervisor, resolvedHostId, s.supervisors],
+  );
+  const isLocal = isLocalAcpHost(resolvedHostId);
+  const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
+  const canOperate = isLocal || hostRoleRank(resolvedSup?.my_role) >= 2;
+
+  const [topTab, setTopTab] = useState<TopTab>(initialTab);
+  const [filter, setFilter] = useState<FilterTab>("all");
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
+  const [detailTab, setDetailTab] = useState<DetailTab>("output");
+  const [loading, setLoading] = useState(false);
+  const [remoteOffline, setRemoteOffline] = useState(false);
+  const [err, setErr] = useState("");
+  const [brainRuns, setBrainRuns] = useState<BrainRunDetailView[]>([]);
+  const [delegations, setDelegations] = useState<SupervisorDelegationView[]>([]);
+  const [followupText, setFollowupText] = useState("");
+  const [acting, setActing] = useState(false);
+  const [worktreeMsg, setWorktreeMsg] = useState("");
+
+  useEffect(() => {
+    setTopTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    setSelectedRunId(initialRunId);
+    setDetailTab("output");
+    setWorktreeMsg("");
+  }, [initialRunId]);
+
+  const upsertRuns = useCallback((runs: SubagentRunView[]) => {
+    if (runs.length === 0) return;
+    setState((cur) => {
+      const map = new Map(cur.subagentRuns.map((r) => [r.id, r]));
+      for (const r of runs) map.set(r.id, r);
+      const next = Array.from(map.values()).sort(
+        (a, b) => Date.parse(b.updated_at || b.started_at) - Date.parse(a.updated_at || a.started_at),
+      );
+      return { subagentRuns: next };
+    });
+  }, []);
+
+  const refreshSubagents = useCallback(async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      if (isLocal) {
+        setRemoteOffline(false);
+        const rows = await hostBridge.listSubagents(conversationId ?? null, 80);
+        upsertRuns(rows);
+      } else if (resolvedSup) {
+        const res = await supervisorsApi.listSubagents(resolvedSup.bot_user_id, {
+          conversationId: conversationId ?? undefined,
+          limit: 80,
+        });
+        setRemoteOffline(!res.host_online);
+        upsertRuns(res.runs ?? []);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "加载子代理列表失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [isLocal, resolvedSup, conversationId, upsertRuns]);
+
+  const refreshBrain = useCallback(async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      if (isLocal) {
+        setRemoteOffline(false);
+        const rows = await hostBridge.listBrainRuns(conversationId ?? null, 40);
+        setBrainRuns(rows);
+      } else if (resolvedSup) {
+        const res = await supervisorsApi.getBrainHistory(resolvedSup.bot_user_id, {
+          conversationId: conversationId ?? undefined,
+          limit: 40,
+        });
+        setRemoteOffline(!res.host_online);
+        setBrainRuns(res.runs ?? []);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "加载主管推理记录失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [isLocal, resolvedSup, conversationId]);
+
+  const refreshDelegations = useCallback(async () => {
+    if (!resolvedSup) return;
+    setLoading(true);
+    setErr("");
+    try {
+      const rows = await supervisorsApi.listDelegations(resolvedSup.bot_user_id);
+      setDelegations(rows);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "加载跨机委派记录失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [resolvedSup]);
+
+  const loadRunDetail = useCallback(
+    async (runId: string) => {
+      setLoading(true);
+      setErr("");
+      try {
+        if (isLocal) {
+          setRemoteOffline(false);
+          const detail = await hostBridge.getSubagentDetail(runId);
+          upsertRuns([detail.run]);
+          setState((cur) => ({
+            subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
+          }));
+        } else if (resolvedSup) {
+          if (!resolvedSup.host_online) {
+            setRemoteOffline(true);
+            return;
+          }
+          const detail = await supervisorsApi.getSubagentDetail(
+            resolvedSup.bot_user_id,
+            runId,
+          );
+          setRemoteOffline(false);
+          upsertRuns([detail.run]);
+          setState((cur) => ({
+            subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
+          }));
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "加载子代理详情失败";
+        if (msg.includes("离线") || msg.includes("offline") || msg.includes("503")) {
+          setRemoteOffline(true);
+        } else {
+          setErr(msg);
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [isLocal, resolvedSup, upsertRuns],
+  );
+
+  useEffect(() => {
+    if (topTab === "subagents") void refreshSubagents();
+    else if (topTab === "brain") void refreshBrain();
+    else if (topTab === "delegations") void refreshDelegations();
+  }, [topTab, refreshSubagents, refreshBrain, refreshDelegations]);
+
+  useEffect(() => {
+    if (!selectedRunId) return;
+    void loadRunDetail(selectedRunId);
+    if (!isLocal && resolvedHostId && hostOnline) {
+      const existing = s.subagentTurns[selectedRunId] ?? [];
+      const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
+      subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
+      return () => unsubscribeSubagentRun(resolvedHostId, selectedRunId);
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRunId, isLocal, resolvedHostId, hostOnline]);
+
+  // 合并 store 中实时推送的本地 brainRuns
+  const mergedBrainRuns = useMemo(() => {
+    const map = new Map<string, BrainRunDetailView>();
+    for (const r of brainRuns) map.set(r.id, r);
+    for (const r of s.brainRuns) {
+      if (conversationId && r.conversation_id !== conversationId) continue;
+      const prev = map.get(r.id);
+      map.set(r.id, {
+        ...prev,
+        ...r,
+        events: s.brainEvents[r.id] ?? prev?.events ?? [],
+      });
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => Date.parse(b.started_at) - Date.parse(a.started_at),
+    );
+  }, [brainRuns, s.brainRuns, s.brainEvents, conversationId]);
+
+  const scopedRuns = useMemo(() => {
+    return s.subagentRuns.filter((r) => {
+      if (conversationId && r.conversation_id && r.conversation_id !== conversationId) {
+        return false;
+      }
+      return true;
+    });
+  }, [s.subagentRuns, conversationId]);
+
+  const filteredRuns = useMemo(() => {
+    return scopedRuns.filter((r) => {
+      if (filter === "active") return isSubagentActive(r.status);
+      if (filter === "done") return !isSubagentActive(r.status);
+      return true;
+    });
+  }, [scopedRuns, filter]);
+
+  const selectedRun = useMemo(
+    () => (selectedRunId ? s.subagentRuns.find((r) => r.id === selectedRunId) ?? null : null),
+    [s.subagentRuns, selectedRunId],
+  );
+  const selectedTurns: AcpTurn[] = useMemo(
+    () => (selectedRunId ? s.subagentTurns[selectedRunId] ?? [] : []),
+    [s.subagentTurns, selectedRunId],
+  );
+  const groupedTurns = useMemo(() => groupTurnsForDisplay(selectedTurns), [selectedTurns]);
+  const diffItems = useMemo(() => extractDiffItems(selectedRun?.diff), [selectedRun?.diff]);
+  const activeCount = useMemo(
+    () => scopedRuns.filter((r) => isSubagentActive(r.status)).length,
+    [scopedRuns],
+  );
+  const currentStep = conversationId ? s.supervisorActivity[conversationId] ?? null : null;
+
+  const handleCancel = async (run: SubagentRunView) => {
+    if (!(await confirmDialog(`确定取消子代理「${run.title || run.identity_name}」？`, { danger: true, okText: "取消执行" }))) {
+      return;
+    }
+    setActing(true);
+    setErr("");
+    try {
+      if (isLocal) {
+        await hostBridge.cancelSubagent(run.id, "用户手动取消");
+      } else if (resolvedSup) {
+        await supervisorsApi.cancelSubagent(resolvedSup.bot_user_id, run.id, "用户手动取消");
+      }
+      await loadRunDetail(run.id);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "取消失败");
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleFollowup = async (run: SubagentRunView) => {
+    const text = followupText.trim();
+    if (!text) return;
+    setActing(true);
+    setErr("");
+    try {
+      if (isLocal) {
+        await hostBridge.followupSubagent(run.id, text);
+      } else if (resolvedSup) {
+        await supervisorsApi.followupSubagent(resolvedSup.bot_user_id, run.id, text);
+      }
+      setFollowupText("");
+      await loadRunDetail(run.id);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "追问失败");
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleMergeWorktree = async (run: SubagentRunView) => {
+    if (!(await confirmDialog(`将 worktree 分支 ${run.worktree_branch ?? ""} 的改动合回主工作区？`, { okText: "合回" }))) {
+      return;
+    }
+    setActing(true);
+    setErr("");
+    setWorktreeMsg("");
+    try {
+      const res = await hostBridge.mergeWorktree(run.id);
+      setWorktreeMsg(res.message || "已合回主工作区");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "合回失败");
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleCleanupWorktree = async (run: SubagentRunView) => {
+    if (!(await confirmDialog("确定清理该子代理的临时 worktree 目录？", { danger: true, okText: "清理" }))) {
+      return;
+    }
+    setActing(true);
+    setErr("");
+    try {
+      await hostBridge.cleanupWorktree(run.id);
+      setWorktreeMsg("worktree 已清理");
+      await loadRunDetail(run.id);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "清理失败");
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const closeDialog = () => {
+    const el = dialogRef.current;
+    if (el && typeof el.close === "function" && el.open) el.close();
+    else onClose();
+  };
+
+  const activeFallback =
+    !selectedRun && selectedRunId && initialFallbackRef?.run_id === selectedRunId
+      ? initialFallbackRef
+      : null;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      {...LIGHT_DISMISS_PROPS}
+      className="sup-drawer-dialog"
+      aria-labelledby={titleId}
+      data-testid="subagent-drawer"
+    >
+      <div className="sup-drawer-panel">
+        <header className="sup-drawer-head">
+          <div className="row" style={{ gap: 8, minWidth: 0 }}>
+            {selectedRunId && topTab === "subagents" ? (
+              <button
+                type="button"
+                className="icon-btn"
+                title="返回子代理列表"
+                aria-label="返回子代理列表"
+                onClick={() => {
+                  setSelectedRunId(null);
+                  setErr("");
+                  setWorktreeMsg("");
+                }}
+              >
+                <ChevronLeftIcon size={16} />
+              </button>
+            ) : (
+              <CpuIcon size={16} />
+            )}
+            <h2 id={titleId} className="sup-drawer-title">
+              {selectedRun && topTab === "subagents"
+                ? selectedRun.title || selectedRun.identity_name
+                : activeFallback && topTab === "subagents"
+                  ? activeFallback.title || activeFallback.identity_name
+                  : resolvedSup
+                    ? `${resolvedSup.display_name} · 子代理`
+                    : "子代理"}
+            </h2>
+            {isLocal && <span className="sup-local-tag">本机直连</span>}
+          </div>
+          <div className="row" style={{ gap: 4 }}>
+            {onOpenConfig && (
+              <button
+                type="button"
+                className="btn-ghost sup-mini-btn"
+                onClick={onOpenConfig}
+              >
+                配置
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              title="刷新"
+              aria-label="刷新"
+              disabled={loading}
+              onClick={() => {
+                if (selectedRunId && topTab === "subagents") void loadRunDetail(selectedRunId);
+                else if (topTab === "subagents") void refreshSubagents();
+                else if (topTab === "brain") void refreshBrain();
+                else void refreshDelegations();
+              }}
+            >
+              <RefreshIcon size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="关闭"
+              aria-label="关闭"
+              onClick={closeDialog}
+            >
+              <XIcon size={16} />
+            </button>
+          </div>
+        </header>
+
+        {/* 顶层导航：即使 0 个子代理也可随时直达「主管推理」 */}
+        <div className="sup-top-tabs" role="tablist" aria-label="侧栏视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={topTab === "subagents"}
+            className={`sup-tab-btn${topTab === "subagents" ? " on" : ""}`}
+            data-testid="drawer-tab-subagents"
+            onClick={() => setTopTab("subagents")}
+          >
+            子代理 ({scopedRuns.length}
+            {activeCount > 0 ? ` · ${activeCount} 活跃` : ""})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={topTab === "brain"}
+            className={`sup-tab-btn${topTab === "brain" ? " on" : ""}`}
+            data-testid="drawer-tab-brain"
+            onClick={() => setTopTab("brain")}
+          >
+            主管推理
+          </button>
+          {resolvedSup && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === "delegations"}
+              className={`sup-tab-btn${topTab === "delegations" ? " on" : ""}`}
+              data-testid="drawer-tab-delegations"
+              onClick={() => setTopTab("delegations")}
+            >
+              跨机委派
+            </button>
+          )}
+        </div>
+
+        {remoteOffline && (
+          <div className="sup-offline-banner" role="status">
+            宿主机当前离线，仅展示消息内缓存的精简摘要；连线后可按需拉取完整实时输出。
+          </div>
+        )}
+
+        {err && (
+          <div style={{ padding: "8px 16px 0" }}>
+            <div className="auth-err" role="alert">
+              {err}
+            </div>
+          </div>
+        )}
+
+        {worktreeMsg && (
+          <div style={{ padding: "8px 16px 0" }}>
+            <div className="sup-notice-ok" role="status">
+              {worktreeMsg}
+            </div>
+          </div>
+        )}
+
+        {/* ===== Tab 1: 子代理列表 / 详情 ===== */}
+        {topTab === "subagents" && !selectedRunId && (
+          <>
+            <div className="sup-filter-bar" role="tablist" aria-label="子代理状态筛选">
+              {(
+                [
+                  ["all", `全部 (${scopedRuns.length})`],
+                  ["active", `运行中 (${activeCount})`],
+                  ["done", `已结束 (${scopedRuns.length - activeCount})`],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === k}
+                  className={`sup-pill-filter${filter === k ? " on" : ""}`}
+                  onClick={() => setFilter(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="sup-drawer-body">
+              {loading && scopedRuns.length === 0 ? (
+                <div className="muted sup-empty-pad">正在加载子代理…</div>
+              ) : filteredRuns.length === 0 ? (
+                <div className="muted sup-empty-pad">
+                  {remoteOffline
+                    ? "宿主机离线，暂无可拉取的子代理明细"
+                    : "当前暂无子代理运行记录，可直接切换「主管推理」查看主管状态"}
+                </div>
+              ) : (
+                <ul className="sup-task-list" role="list">
+                  {filteredRuns.map((run) => {
+                    const meta = subagentStateMeta(run.status);
+                    const active = isSubagentActive(run.status);
+                    const thinking = formatThinkingBadge(
+                      run.thinking_requested,
+                      run.thinking_actual,
+                    );
+                    const elapsed = fmtElapsedMs(run.elapsed_ms);
+                    return (
+                      <li key={run.id}>
+                        <button
+                          type="button"
+                          className="sup-task-row"
+                          data-testid={`subagent-row-${run.id}`}
+                          onClick={() => {
+                            setSelectedRunId(run.id);
+                            setDetailTab("output");
+                          }}
+                        >
+                          <div className="row between" style={{ gap: 8 }}>
+                            <span className="sup-task-row-title">
+                              {run.identity_name || "子代理"}
+                              {run.project_name ? ` · ${run.project_name}` : ""}
+                            </span>
+                            <span className={`sup-state-pill tone-${meta.tone}`}>
+                              {active && <i className="sup-state-dot" aria-hidden="true" />}
+                              {meta.label}
+                            </span>
+                          </div>
+                          {run.title && run.title !== run.identity_name && (
+                            <div className="sup-task-row-prog">{run.title}</div>
+                          )}
+                          <div className="sup-task-row-sub">
+                            {run.agent_name && <span>{run.agent_name}</span>}
+                            {run.model && <span>· {run.model}</span>}
+                            {thinking && (
+                              <span className={thinking.includes("→") ? "sup-warn-text" : ""}>
+                                · {thinking}
+                              </span>
+                            )}
+                            <span style={{ marginLeft: "auto" }}>
+                              {elapsed || fmtShortTime(run.updated_at || run.started_at)}
+                            </span>
+                          </div>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </>
+        )}
+
+        {topTab === "subagents" && selectedRunId && (
+          <>
+            {selectedRun ? (
+              <>
+                <div className="sup-detail-meta">
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {(() => {
+                      const meta = subagentStateMeta(selectedRun.status);
+                      return (
+                        <span className={`sup-state-pill tone-${meta.tone}`}>
+                          {isSubagentActive(selectedRun.status) && (
+                            <i className="sup-state-dot" aria-hidden="true" />
+                          )}
+                          {meta.label}
+                        </span>
+                      );
+                    })()}
+                    <span className="acp-chip">{selectedRun.identity_name}</span>
+                    {selectedRun.agent_name && (
+                      <span className="acp-chip">{selectedRun.agent_name}</span>
+                    )}
+                    {selectedRun.model && (
+                      <span className="acp-chip">{selectedRun.model}</span>
+                    )}
+                    {(() => {
+                      const th = formatThinkingBadge(
+                        selectedRun.thinking_requested,
+                        selectedRun.thinking_actual,
+                      );
+                      if (!th) return null;
+                      return (
+                        <span
+                          className={`acp-chip${th.includes("→") ? " is-warn" : ""}`}
+                          title={
+                            th.includes("→")
+                              ? `请求 ${selectedRun.thinking_requested}，实际生效 ${selectedRun.thinking_actual}`
+                              : `思考强度：${th}`
+                          }
+                        >
+                          思考: {th}
+                        </span>
+                      );
+                    })()}
+                    <span className="acp-chip">
+                      {selectedRun.mode === "write" ? "读写" : "只读"}
+                    </span>
+                    {selectedRun.worktree_branch && (
+                      <span className="acp-chip">
+                        <GitBranchIcon size={11} /> {selectedRun.worktree_branch}
+                      </span>
+                    )}
+                  </div>
+                  <div className="row between" style={{ gap: 8, marginTop: 6 }}>
+                    <span className="muted sup-cwd-text" title={selectedRun.cwd}>
+                      {selectedRun.project_name} · {selectedRun.cwd}
+                    </span>
+                    <div className="row" style={{ gap: 6 }}>
+                      {selectedRun.elapsed_ms != null && (
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          {fmtElapsedMs(selectedRun.elapsed_ms)}
+                        </span>
+                      )}
+                      {isSubagentActive(selectedRun.status) && canOperate && (
+                        <button
+                          type="button"
+                          className="danger sup-mini-btn"
+                          disabled={acting}
+                          onClick={() => void handleCancel(selectedRun)}
+                        >
+                          取消
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {isLocal &&
+                    selectedRun.use_worktree &&
+                    selectedRun.worktree_path &&
+                    !isSubagentActive(selectedRun.status) && (
+                      <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="btn-ghost sup-mini-btn"
+                          disabled={acting}
+                          onClick={() => void handleMergeWorktree(selectedRun)}
+                        >
+                          合回主工作区
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost sup-mini-btn"
+                          disabled={acting}
+                          onClick={() => void handleCleanupWorktree(selectedRun)}
+                        >
+                          清理 worktree
+                        </button>
+                      </div>
+                    )}
+                  {selectedRun.error_text && (
+                    <div className="sup-notice-err" style={{ marginTop: 8 }} role="alert">
+                      {selectedRun.error_text}
+                    </div>
+                  )}
+                </div>
+
+                <div className="sup-filter-bar" role="tablist" aria-label="子代理详情视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "output"}
+                    className={`sup-pill-filter${detailTab === "output" ? " on" : ""}`}
+                    onClick={() => setDetailTab("output")}
+                  >
+                    实时输出 ({selectedTurns.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "prompt"}
+                    className={`sup-pill-filter${detailTab === "prompt" ? " on" : ""}`}
+                    onClick={() => setDetailTab("prompt")}
+                  >
+                    任务提示词
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "diff"}
+                    className={`sup-pill-filter${detailTab === "diff" ? " on" : ""}`}
+                    onClick={() => setDetailTab("diff")}
+                  >
+                    变更 Diff ({diffItems.length})
+                  </button>
+                </div>
+
+                <div className="sup-drawer-body">
+                  {detailTab === "output" && (
+                    <div className="sup-turns-list">
+                      {groupedTurns.length === 0 ? (
+                        <div className="muted sup-empty-pad">
+                          {isSubagentActive(selectedRun.status)
+                            ? "等待子代理首个输出…"
+                            : "暂无过程输出"}
+                        </div>
+                      ) : (
+                        groupedTurns.map((entry) =>
+                          entry.kind === "turn" ? (
+                            <AcpTurnItem
+                              key={entry.turn.id}
+                              turn={entry.turn}
+                              onDownloadAttachment={() => {}}
+                              onReplyPermission={() => {}}
+                            />
+                          ) : (
+                            <ProcessGroupCard
+                              key={entry.id}
+                              turns={entry.turns}
+                              onDownloadAttachment={() => {}}
+                              onReplyPermission={() => {}}
+                            />
+                          ),
+                        )
+                      )}
+                    </div>
+                  )}
+
+                  {detailTab === "prompt" && (
+                    <div className="sup-section">
+                      <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                        主管编写并下发给「{selectedRun.identity_name}」的完整提示词
+                      </div>
+                      <pre className="sup-pre">{selectedRun.prompt || "(空)"}</pre>
+                      {selectedRun.summary && (
+                        <>
+                          <div className="muted" style={{ fontSize: 12, margin: "12px 0 6px" }}>
+                            回传摘要
+                          </div>
+                          <pre className="sup-pre">{selectedRun.summary}</pre>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {detailTab === "diff" && (
+                    <div className="sup-section">
+                      {diffItems.length === 0 ? (
+                        <div className="muted sup-empty-pad">
+                          本轮运行相对基线无新增文件变更
+                        </div>
+                      ) : (
+                        diffItems.map((d, idx) => (
+                          <details key={`${d.file}-${idx}`} className="sup-details" open={idx < 2}>
+                            <summary className="sup-sec-summary">
+                              <ChevronRightIcon size={13} className="sup-chev" />
+                              <code>{d.file}</code>
+                              <span className="muted" style={{ marginLeft: "auto", fontSize: 11 }}>
+                                +{d.added} / -{d.removed}
+                              </span>
+                            </summary>
+                            <pre className="sup-pre">
+                              {d.diff_lines?.length ? d.diff_lines.join("\n") : "(无 diff 预览)"}
+                            </pre>
+                          </details>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {canOperate && hostOnline && (
+                  <form
+                    className="sup-followup-bar"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleFollowup(selectedRun);
+                    }}
+                  >
+                    <label htmlFor={followupInputId} className="visually-hidden">
+                      向该子代理追问
+                    </label>
+                    <input
+                      id={followupInputId}
+                      type="text"
+                      value={followupText}
+                      onChange={(e) => setFollowupText(e.target.value)}
+                      placeholder="向该子代理追加要求或追问…"
+                      disabled={acting}
+                    />
+                    <button
+                      type="submit"
+                      className="btn-primary sup-mini-btn"
+                      disabled={acting || !followupText.trim()}
+                    >
+                      追问
+                    </button>
+                  </form>
+                )}
+              </>
+            ) : activeFallback ? (
+              <div className="sup-drawer-body">
+                <div className="sup-section">
+                  <div className="row between" style={{ gap: 8, marginBottom: 8 }}>
+                    <strong>{activeFallback.identity_name}</strong>
+                    <span
+                      className={`sup-state-pill tone-${subagentStateMeta(activeFallback.status).tone}`}
+                    >
+                      {subagentStateMeta(activeFallback.status).label}
+                    </span>
+                  </div>
+                  <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                    <div>标题：{activeFallback.title || "—"}</div>
+                    {activeFallback.agent_name && <div>Agent：{activeFallback.agent_name}</div>}
+                    {activeFallback.project_name && <div>项目：{activeFallback.project_name}</div>}
+                    {activeFallback.model && <div>模型：{activeFallback.model}</div>}
+                    {activeFallback.elapsed_ms != null && (
+                      <div>耗时：{fmtElapsedMs(activeFallback.elapsed_ms)}</div>
+                    )}
+                    {activeFallback.summary && (
+                      <pre className="sup-pre" style={{ marginTop: 8 }}>
+                        {activeFallback.summary}
+                      </pre>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="muted sup-empty-pad">
+                {loading ? "正在拉取子代理详情…" : "未找到该子代理记录"}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* ===== Tab 2: 主管推理（0 子代理时也能直接看） ===== */}
+        {topTab === "brain" && (
+          <div className="sup-drawer-body">
+            {currentStep && (
+              <div className={`sup-brain-live${currentStep.is_error ? " is-error" : ""}`}>
+                <strong>{currentStep.is_error ? "最近异常" : "当前步骤"}：</strong>
+                <span>{currentStep.label}</span>
+                {currentStep.detail && <div className="muted">{currentStep.detail}</div>}
+              </div>
+            )}
+            {loading && mergedBrainRuns.length === 0 ? (
+              <div className="muted sup-empty-pad">正在加载主管推理记录…</div>
+            ) : mergedBrainRuns.length === 0 ? (
+              <div className="muted sup-empty-pad">暂无主管唤醒记录</div>
+            ) : (
+              <ul className="sup-brain-list" role="list">
+                {mergedBrainRuns.map((run) => {
+                  const th = formatThinkingBadge(
+                    run.thinking_requested,
+                    run.thinking_actual,
+                  );
+                  const isErr = run.status === "failed" || run.status === "error" || Boolean(run.error_text);
+                  return (
+                    <li key={run.id} className={`sup-brain-item${isErr ? " is-error" : ""}`}>
+                      <div className="row between" style={{ gap: 6 }}>
+                        <span className="sup-brain-head">
+                          {run.trigger_kind === "chat"
+                            ? "对话唤醒"
+                            : run.trigger_kind === "subagent_done"
+                              ? "子代理汇报"
+                              : run.trigger_kind === "schedule"
+                                ? "定时巡检"
+                                : run.trigger_kind}
+                          {run.resumed ? " · 热复用" : " · 冷启动"}
+                        </span>
+                        <span
+                          className={`sup-state-pill tone-${isErr ? "err" : run.status === "running" ? "run" : "ok"}`}
+                        >
+                          {run.status}
+                        </span>
+                      </div>
+                      <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
+                        {run.model && <span>{run.model}</span>}
+                        {th && <span>· {th}</span>}
+                        <span style={{ marginLeft: "auto" }}>{fmtShortTime(run.started_at)}</span>
+                      </div>
+                      {run.error_text && (
+                        <div className="sup-notice-err" style={{ marginTop: 6 }}>
+                          {run.error_text}
+                        </div>
+                      )}
+                      {run.events && run.events.length > 0 && (
+                        <details className="sup-details" style={{ marginTop: 6 }}>
+                          <summary className="sup-sec-summary">
+                            <ChevronRightIcon size={12} className="sup-chev" />
+                            <span>执行步骤 ({run.events.length})</span>
+                          </summary>
+                          <ul className="sup-brain-steps" role="list">
+                            {run.events.map((ev) => (
+                              <li key={`${run.id}-${ev.seq}`}>
+                                <span className="sup-brain-ev-kind">{ev.kind}</span>
+                                <span className="sup-brain-ev-text">
+                                  {String(
+                                    ev.payload?.label ??
+                                      ev.payload?.tool ??
+                                      ev.payload?.error ??
+                                      ev.payload?.text ??
+                                      JSON.stringify(ev.payload),
+                                  ).slice(0, 260)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                      {run.final_text && (
+                        <pre className="sup-pre" style={{ marginTop: 6 }}>
+                          {run.final_text}
+                        </pre>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* ===== Tab 3: 跨机委派 ===== */}
+        {topTab === "delegations" && (
+          <div className="sup-drawer-body">
+            {loading && delegations.length === 0 ? (
+              <div className="muted sup-empty-pad">正在加载跨机委派…</div>
+            ) : delegations.length === 0 ? (
+              <div className="muted sup-empty-pad">暂无跨机委派记录</div>
+            ) : (
+              <ul className="sup-task-list" role="list">
+                {delegations.map((d) => (
+                  <li key={d.id} className="sup-brain-item">
+                    <div className="row between" style={{ gap: 8 }}>
+                      <strong>{d.title || d.goal.slice(0, 40)}</strong>
+                      <span
+                        className={`sup-state-pill tone-${subagentStateMeta(d.state).tone}`}
+                      >
+                        {subagentStateMeta(d.state).label}
+                      </span>
+                    </div>
+                    <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
+                      <span>跳数 L{d.hop_depth}</span>
+                      <span style={{ marginLeft: "auto" }}>{fmtShortTime(d.updated_at)}</span>
+                    </div>
+                    <div className="sup-task-row-prog">{d.goal}</div>
+                    {d.result_summary && (
+                      <pre className="sup-pre" style={{ marginTop: 6 }}>
+                        {d.result_summary}
+                      </pre>
+                    )}
+                    {d.error_text && (
+                      <div className="sup-notice-err" style={{ marginTop: 6 }}>
+                        {d.error_text}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+    </dialog>
+  );
+}

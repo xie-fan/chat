@@ -185,8 +185,16 @@ export interface MessageView {
   recalled_attachment_id?: string | null;
   /** kind='chat_record' 时的卡片摘要（前 4 条、每条 ≤60 字；撤回后为 null） */
   record_preview?: RecordPreview | null;
-  /** kind='supervisor_card' 时的脱敏任务卡片摘要（非授权群成员无 acp_session_id） */
-  supervisor_card?: SupervisorCardView | null;
+  /** 轻量紧凑子代理引用小标签（ADR-003，替代大卡片；服务端按观看者权限脱敏水合） */
+  subagent_refs?: SubagentRefView[] | null;
+  /** kind='supervisor_approval' 时的紧凑权限审批条 */
+  supervisor_approval?: SupervisorApprovalView | null;
+  /** 仅客户端：本地发送/回声绑定用 client_msg_id */
+  client_msg_id?: string | null;
+  /** 仅客户端：离线主管回复同步状态 */
+  local_sync_status?: "waiting_echo" | "ready" | "synced" | "local_only";
+  /** 仅客户端：无法同步到服务端时的「仅本机」原因 */
+  local_only_reason?: string | null;
   /** 仅客户端：乐观消息被服务端永久拒绝的原因（显示失败气泡，可重试/删除） */
   send_error?: string;
 }
@@ -348,6 +356,30 @@ export type WsOut =
   | { type: "pins_updated"; conversation_id: string }
   | { type: "force_logout"; reason: string }
   | { type: "acp_event"; event: string; data: unknown }
+  | {
+      type: "supervisor_activity";
+      conversation_id: string;
+      supervisor_bot_id: string;
+      run_id: string;
+      phase: string;
+      label: string;
+      detail?: string | null;
+      is_error?: boolean;
+      ts: number;
+    }
+  | {
+      type: "supervisor_approval_updated";
+      conversation_id: string;
+      message_id?: string | null;
+      approval: SupervisorApprovalView;
+    }
+  | {
+      type: "subagent_stream";
+      host_id: string;
+      run_id: string;
+      seq: number;
+      event: unknown;
+    }
   | {
       type: "error";
       code: string;
@@ -547,7 +579,19 @@ export interface RestoreResult {
 
 // ---------- ACP Agent Workspace ----------
 export type AcpPermissionPolicy = "ask" | "auto_read" | "allow_all";
-export type AcpThinkingLevel = "关" | "低" | "中" | "高";
+export type AcpThinkingLevel =
+  | "关"
+  | "低"
+  | "中"
+  | "高"
+  | "off"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | (string & {});
 
 export interface AcpSettings {
   default_permission: AcpPermissionPolicy;
@@ -750,20 +794,31 @@ export interface AcpHostFileContent {
   reason?: string | null;
 }
 
-// ---------- Machine Supervisor Agent (ADR-002) ----------
+// ---------- Machine Supervisor Agent (ADR-003 Host-First) ----------
 export type HostRole = "owner" | "operator" | "viewer";
-export type SupervisorDriverKind = "acp_cli" | "builtin_api" | "custom_http";
+export type SupervisorDriverKind = "acp_cli" | "builtin_api";
 export type SupervisorTriggerPolicy = "owner_only" | "allowlist" | "group_any";
-export type SupervisorTaskState =
+export type SubagentRunStatus =
   | "pending"
-  | "planning"
   | "running"
-  | "waiting_permission"
-  | "waiting_delegation"
+  | "waiting_approval"
   | "completed"
   | "failed"
   | "cancelled"
   | "timed_out";
+export type ApprovalStatus =
+  | "pending"
+  | "allow_once"
+  | "allow_always"
+  | "reject_once"
+  | "reject_always"
+  | "timed_out"
+  | "cancelled";
+export type ApprovalDecision =
+  | "allow_once"
+  | "allow_always"
+  | "reject_once"
+  | "reject_always";
 
 export interface HostTokenBundle {
   host_id: string;
@@ -801,20 +856,59 @@ export interface SupervisorBrief {
   disabled: boolean;
 }
 
-export interface SupervisorCardView {
-  task_id: string;
-  supervisor_bot_id: string;
-  supervisor_name: string;
+/** 紧贴主管消息下方的极简子代理小标签（群聊无权限成员由服务端脱敏） */
+export interface SubagentRefView {
+  run_id: string;
   host_id: string;
-  host_name: string;
+  conversation_id?: string;
+  identity_name: string;
+  agent_name: string;
+  project_name: string;
   title: string;
-  state: SupervisorTaskState;
-  progress_label?: string | null;
-  agent_name?: string | null;
-  delegated_to_name?: string | null;
+  model?: string | null;
+  thinking_requested?: string | null;
+  thinking_actual?: string | null;
+  status: SubagentRunStatus;
+  summary?: string | null;
   elapsed_ms?: number | null;
-  acp_session_id?: string | null;
   can_drill_down: boolean;
+}
+
+/** 聊天内紧凑权限审批条（在线由服务端先到先得仲裁，离线 DM 由宿主本地仲裁） */
+export interface SupervisorApprovalView {
+  id: string;
+  server_approval_id?: string | null;
+  host_id?: string;
+  supervisor_bot_id?: string;
+  conversation_id: string;
+  message_id?: string | null;
+  subagent_run_id?: string | null;
+  identity_name: string;
+  project_name: string;
+  tool_kind: string;
+  tool_title: string;
+  command_preview: string;
+  status: ApprovalStatus;
+  decided_by_user_id?: string | null;
+  decided_by_name?: string | null;
+  can_operate?: boolean;
+  expires_at?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+/** 瞬态主管实时步骤状态（不落库，完成后自动收起；出错态显式保留） */
+export interface SupervisorActivityState {
+  conversation_id: string;
+  supervisor_bot_id?: string;
+  run_id: string;
+  phase: string;
+  label: string;
+  detail?: string | null;
+  thinking_requested?: string | null;
+  thinking_actual?: string | null;
+  is_error?: boolean;
+  ts: number;
 }
 
 export interface SupervisorView {
@@ -845,93 +939,176 @@ export interface SupervisorView {
   updated_at: string;
 }
 
-export interface SupervisorHandoverDiffstat {
-  file: string;
-  added: number;
-  removed: number;
-}
-
-export interface SupervisorHandoverCommand {
-  command: string;
-  exit_code: number | null;
-}
-
-export interface SupervisorHandoverFacts {
-  branch?: string;
-  commit?: string;
-  changed_files?: string[];
-  diffstat?: SupervisorHandoverDiffstat[];
-  commands?: SupervisorHandoverCommand[];
-  duration_ms?: number;
-  resume_state?: string | null;
-  worktree_branch?: string | null;
-}
-
-export interface SupervisorHandover {
-  status?: string;
-  facts?: SupervisorHandoverFacts;
-  narrative?: string | null;
-  error?: string | null;
-}
-
-export interface SupervisorProgressEntry {
-  kind: "milestone" | "question" | "blocker" | string;
-  summary: string;
-  ts?: string;
-}
-
-export interface SupervisorTaskBudget {
-  max_wakeups: number;
-  used_wakeups: number;
-  max_workers: number;
-  used_workers: number;
-}
-
-export interface SupervisorTaskView {
-  id: string;
-  parent_task_id: string | null;
-  root_task_id: string;
-  hop_depth: number;
-  supervisor_bot_id: string;
-  supervisor_username: string;
-  supervisor_name: string;
-  host_id: string;
-  host_name: string;
-  conversation_id: string;
-  source_msg_seq?: number | null;
-  requester_user_id?: string | null;
-  title: string;
-  origin_prompt: string;
-  plan: AcpPlanStep[];
-  state: SupervisorTaskState;
-  hard_deadline_at?: string | null;
-  idle_timeout_secs: number;
-  last_activity_at: string;
+export interface SupervisorLocalConfig {
+  driver_kind: SupervisorDriverKind;
+  agent_id: string | null;
+  model: string;
+  thinking_level: string;
+  profile_md: string;
+  allowed_global_mcp_prefixes: string[];
+  isolate_default_customizations: boolean;
+  warm_ttl_secs: number;
+  warm_max_turns: number;
+  max_parallel_subagents: number;
+  max_blocked_tool_calls: number;
   approval_timeout_secs: number;
-  approval_waiting_since?: string | null;
-  budget: SupervisorTaskBudget;
-  cancel_reason?: string | null;
-  acp_workspace_id?: string | null;
-  acp_agent_id?: string | null;
-  agent_name?: string | null;
-  acp_session_id?: string | null;
-  brain_session_id?: string | null;
-  worktree_branch?: string | null;
-  run_id?: string | null;
-  resumed_state?: "resumed" | "new" | null;
-  handover?: SupervisorHandover | null;
-  progress: SupervisorProgressEntry[];
-  correlation_id: string;
-  visited_hosts: string[];
-  card_message_id?: string | null;
-  child_count: number;
+}
+
+export interface LocalAgent {
+  id: string;
+  preset: string;
+  name: string;
+  cmd: string;
+  env: Record<string, string>;
+  default_model?: string | null;
+  model_options: string[];
+  supports_mcp: boolean;
+  supports_supervisor: boolean;
   created_at: string;
   updated_at: string;
 }
 
-export interface SupervisorScheduleView {
+export interface ScanRoot {
   id: string;
-  supervisor_bot_id: string;
+  path: string;
+  label: string;
+  created_at: string;
+}
+
+export interface LocalProject {
+  id: string;
+  name: string;
+  path: string;
+  description: string;
+  is_favorite: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectCandidate {
+  project_id: string | null;
+  name: string;
+  path: string;
+  is_registered: boolean;
+  is_favorite: boolean;
+  match_score: number;
+}
+
+export interface CustomMcpServer {
+  name: string;
+  transport: "stdio" | "http";
+  command?: string | null;
+  args: string[];
+  env: Record<string, string>;
+  url?: string | null;
+  headers: Record<string, string>;
+}
+
+export interface SubagentIdentity {
+  id: string;
+  name: string;
+  description: string;
+  agent_id: string | null;
+  model: string;
+  thinking_level: string;
+  permission_policy: AcpPermissionPolicy;
+  mode: "read" | "write";
+  use_worktree: boolean;
+  system_prompt: string;
+  builtin_tools: string[];
+  custom_mcp_servers: CustomMcpServer[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubagentRunView {
+  id: string;
+  conversation_id: string;
+  brain_run_id?: string | null;
+  source_client_msg_id?: string | null;
+  source_server_msg_id?: string | null;
+  identity_id?: string | null;
+  identity_name: string;
+  agent_id?: string | null;
+  agent_name: string;
+  preset: string;
+  project_name: string;
+  cwd: string;
+  mode: "read" | "write" | string;
+  use_worktree: boolean;
+  worktree_path?: string | null;
+  worktree_branch?: string | null;
+  baseline_commit?: string | null;
+  title: string;
+  prompt: string;
+  model: string;
+  thinking_requested: string;
+  thinking_actual: string;
+  status: SubagentRunStatus;
+  acp_session_key?: string | null;
+  summary?: string | null;
+  error_text?: string | null;
+  diff?: AcpDiffItem[] | Record<string, unknown> | null;
+  elapsed_ms?: number | null;
+  started_at: string;
+  finished_at?: string | null;
+  updated_at: string;
+}
+
+export interface SubagentDetailView {
+  run: SubagentRunView;
+  turns: AcpTurn[];
+}
+
+export interface BrainRunView {
+  id: string;
+  conversation_id: string;
+  trigger_kind: string;
+  source_client_msg_id?: string | null;
+  source_server_msg_id?: string | null;
+  status: string;
+  resumed: boolean;
+  model: string;
+  thinking_requested: string;
+  thinking_actual: string;
+  final_text?: string | null;
+  error_text?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface BrainEventView {
+  id: number;
+  run_id: string;
+  conversation_id: string;
+  seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BrainRunDetailView extends BrainRunView {
+  events?: BrainEventView[];
+}
+
+export interface PendingReplyView {
+  id: string;
+  conversation_id: string;
+  source_client_msg_id: string;
+  reply_to_server_msg_id?: string | null;
+  reply_client_msg_id: string;
+  server_msg_id?: string | null;
+  content: string;
+  subagent_refs: SubagentRefView[];
+  status: "waiting_echo" | "ready" | "synced" | "local_only";
+  error_text?: string | null;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LocalScheduleView {
+  id: string;
   conversation_id: string;
   name: string;
   schedule_kind: "once" | "interval" | "cron";
@@ -948,12 +1125,47 @@ export interface SupervisorScheduleView {
   updated_at: string;
 }
 
-export interface MemoryProposalView {
-  event_id: string;
-  supervisor_bot_id: string;
-  task_id?: string | null;
-  proposed_append: string;
-  reason: string;
-  status: "pending" | "approved" | "rejected";
+export interface PermissionRuleView {
+  id: string;
+  identity_id: string;
+  project_cwd: string;
+  normalized_cmd: string;
+  decision: string;
   created_at: string;
+}
+
+export interface DirectSessionView {
+  id: string;
+  agent_id: string;
+  cwd: string;
+  title: string;
+  selected_model: string;
+  thinking_level: string;
+  permission_policy: AcpPermissionPolicy;
+  acp_session_key?: string | null;
+  running: boolean;
+  diff?: AcpDiffItem[] | Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+  turns?: AcpTurn[];
+}
+
+export interface SupervisorDelegationView {
+  id: string;
+  parent_delegation_id?: string | null;
+  root_delegation_id: string;
+  hop_depth: number;
+  visited_hosts: string[];
+  source_host_id: string;
+  target_host_id: string;
+  source_supervisor_id: string;
+  target_supervisor_id: string;
+  conversation_id?: string | null;
+  title: string;
+  goal: string;
+  state: "pending" | "running" | "completed" | "failed" | "cancelled";
+  result_summary?: string | null;
+  error_text?: string | null;
+  created_at: string;
+  updated_at: string;
 }
