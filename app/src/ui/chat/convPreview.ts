@@ -28,6 +28,35 @@ export interface ConvPreview {
   text: string;
 }
 
+/** 剥离会话列表单行预览里的基础 Markdown 装饰符（保留纯文本与 `[语音]` 等占位）。 */
+export function stripMarkdownPreview(raw: string): string {
+  const firstMeaningful = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !/^```/.test(line) && !/^[-*_]{3,}$/.test(line));
+  if (!firstMeaningful) return raw.trim();
+  return firstMeaningful
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^>\s?/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/^\|(.+)\|$/, (_, inner: string) =>
+      inner
+        .split("|")
+        .map((c) => c.trim())
+        .filter(Boolean)
+        .join(" · "),
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function convPreview(c: ConversationView, o: ConvPreviewInput): ConvPreview {
   if (o.typing) return { kind: "typing", text: "对方正在输入…" };
   const entry = typeof o.draft === "string" ? { text: o.draft } : o.draft;
@@ -59,5 +88,7 @@ export function convPreview(c: ConversationView, o: ConvPreviewInput): ConvPrevi
   if (m.kind === "system") {
     return { kind: "message", text: systemPreviewText(m.content) };
   }
-  return { kind: "message", text: `${who}${m.content}` };
+  const body =
+    m.kind === "text" || !m.kind ? stripMarkdownPreview(m.content) : m.content;
+  return { kind: "message", text: `${who}${body}` };
 }

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, setServer, supervisors } from "../../api";
@@ -20,13 +20,14 @@ import type {
   SupervisorApprovalView,
   SupervisorView,
 } from "../../types";
-import { convPreview } from "../chat/convPreview";
+import { convPreview, stripMarkdownPreview } from "../chat/convPreview";
 import { canForward, copyTextFor, isPending } from "../chat/msgMenu";
 import ApprovalInlineBar from "./ApprovalInlineBar";
-import SubagentDrawer from "./SubagentDrawer";
+import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
 import SubagentRefPills from "./SubagentRefPills";
 import SupervisorConfigModal from "./SupervisorConfigModal";
 import SupervisorStepBar from "./SupervisorStepBar";
+import { useLightDismissDialog } from "./useLightDismissDialog";
 import {
   formatThinkingBadge,
   isPiPreset,
@@ -295,6 +296,67 @@ describe("ApprovalInlineBar", () => {
     expect(el.querySelector(".sup-appr-cmd-full")?.textContent).toBe(longCmd);
     expect(el.textContent).toContain("收起");
     expect(el.textContent).toContain("复制");
+  });
+
+  it("disables allow_always for compound shell commands and displays local cwd", async () => {
+    const el = await mount(
+      <ApprovalInlineBar
+        approval={{
+          ...baseApproval,
+          cwd: "C:\\repo\\demo-repo",
+          command_preview: "git status --short; git diff HEAD",
+        }}
+        canOperate
+        onResolve={vi.fn()}
+      />,
+    );
+    const alwaysBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("始终允许"),
+    ) as HTMLButtonElement | undefined;
+    expect(alwaysBtn).toBeTruthy();
+    expect(alwaysBtn!.disabled).toBe(true);
+    expect(el.querySelector(".sup-appr-cwd")?.textContent).toBe("C:\\repo\\demo-repo");
+  });
+});
+
+describe("SupervisorStepBar cancel button", () => {
+  it("invokes onCancel while running and hides cancel on error state", async () => {
+    const onCancel = vi.fn();
+    const el = await mount(
+      <SupervisorStepBar
+        supervisorName="Local 主管"
+        activity={{
+          conversation_id: "conv-1",
+          run_id: "brain-1",
+          phase: "starting",
+          label: "正在冷启动…",
+          ts: Date.now(),
+        }}
+        onCancel={onCancel}
+      />,
+    );
+    const btn = el.querySelector('[data-testid="supervisor-step-cancel"]') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    await act(async () => {
+      btn.click();
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    const errEl = await mount(
+      <SupervisorStepBar
+        supervisorName="Local 主管"
+        activity={{
+          conversation_id: "conv-1",
+          run_id: "brain-1",
+          phase: "error",
+          label: "执行失败",
+          is_error: true,
+          ts: Date.now(),
+        }}
+        onCancel={onCancel}
+      />,
+    );
+    expect(errEl.querySelector('[data-testid="supervisor-step-cancel"]')).toBeNull();
   });
 });
 
@@ -602,5 +664,108 @@ describe("echo-driven store reducers & preview helpers", () => {
     );
     // Error stays visible on same run_id until explicitly dismissed
     expect(getState().supervisorActivity["conv-1"]?.is_error).toBe(true);
+  });
+
+  it("useLightDismissDialog ignores delayed async close from StrictMode and nonModal toggle", async () => {
+    const proto = HTMLDialogElement.prototype as HTMLDialogElement & {
+      showModal?: () => void;
+      show?: () => void;
+      close?: () => void;
+    };
+    const origShowModal = proto.showModal;
+    const origShow = proto.show;
+    const origClose = proto.close;
+    const pendingCloses: Array<() => void> = [];
+    proto.showModal = function showModal(this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    };
+    proto.show = function show(this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    };
+    proto.close = function close(this: HTMLDialogElement) {
+      this.removeAttribute("open");
+      pendingCloses.push(() => this.dispatchEvent(new Event("close")));
+    };
+
+    const onClose = vi.fn();
+    function Probe({ nonModal }: { nonModal: boolean }) {
+      const ref = useLightDismissDialog(onClose, { nonModal });
+      return <dialog ref={ref} data-testid="async-dialog">ok</dialog>;
+    }
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const r: Root = createRoot(hostEl);
+    try {
+      await act(async () => {
+        r.render(
+          <StrictMode>
+            <Probe nonModal={false} />
+          </StrictMode>,
+        );
+      });
+      // Flush delayed close events queued by StrictMode's first cleanup
+      await act(async () => {
+        while (pendingCloses.length) pendingCloses.shift()!();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Switch nonModal (simulates resizing drawer across wide/narrow breakpoint)
+      await act(async () => {
+        r.render(
+          <StrictMode>
+            <Probe nonModal={true} />
+          </StrictMode>,
+        );
+      });
+      await act(async () => {
+        while (pendingCloses.length) pendingCloses.shift()!();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Genuine user close (dialog stays closed when async close event arrives)
+      const dlg = hostEl.querySelector("dialog") as HTMLDialogElement;
+      await act(async () => {
+        dlg.close();
+        while (pendingCloses.length) pendingCloses.shift()!();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => r.unmount());
+      hostEl.remove();
+      proto.showModal = origShowModal;
+      proto.show = origShow;
+      proto.close = origClose;
+    }
+  });
+
+  it("stripMarkdownPreview removes headings, bold, inline code and table pipes", () => {
+    expect(stripMarkdownPreview("# `mini-calc` 代码审查报告\n\n细节")).toBe(
+      "mini-calc 代码审查报告",
+    );
+    expect(stripMarkdownPreview("**Coder** 子代理已完成 `src.js` 开发")).toBe(
+      "Coder 子代理已完成 src.js 开发",
+    );
+    expect(stripMarkdownPreview("| P1 | src.js:16 | 缺少校验 |")).toBe(
+      "P1 · src.js:16 · 缺少校验",
+    );
+    expect(stripMarkdownPreview("[语音]")).toBe("[语音]");
+  });
+
+  it("parseDiffLinesWithNumbers computes old/new line numbers from hunk headers", () => {
+    const rows = parseDiffLinesWithNumbers([
+      "@@ -10,2 +10,3 @@ export function demo() {",
+      " const a = 1;",
+      "-const b = 2;",
+      "+const b = 3;",
+      "+const c = 4;",
+    ]);
+    expect(rows.map((x) => [x.oldNo, x.newNo])).toEqual([
+      [null, null],
+      [10, 10],
+      [11, null],
+      [null, 11],
+      [null, 12],
+    ]);
   });
 });

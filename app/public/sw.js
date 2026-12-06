@@ -15,9 +15,10 @@ self.addEventListener("install", (e) => {
           await Promise.all([cache.put("/index.html", res.clone()), cache.put("/", res.clone())]);
           const html = await res.text();
           const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
-          await Promise.allSettled(assets.map((u) => cache.add(u)));
+          const extras = ["/startup.js"];
+          await Promise.allSettled([...assets, ...extras].map((u) => cache.add(u)));
           // 资源名带内容哈希：上版缓存的 /assets/* 已经过期，清掉避免无限堆积
-          const keep = new Set(["/", "/index.html", ...assets]);
+          const keep = new Set(["/", "/index.html", ...extras, ...assets]);
           const reqs = await cache.keys();
           await Promise.allSettled(
             reqs.map((r) => (keep.has(new URL(r.url).pathname) ? null : cache.delete(r))),

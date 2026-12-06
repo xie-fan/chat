@@ -406,6 +406,13 @@ pub struct PruneStats {
     pub bytes_after: u64,
 }
 
+// 说明：
+// - scan_roots / projects / brain_events / grant_cache / kv_meta / processed_messages /
+//   pending_replies / tool_idempotency / permission_rules / cached_messages 直接读写各自关系表；
+// - local_agents / subagent_identities / brain_runs / subagent_runs / subagent_turns /
+//   approval_requests / schedules / direct_sessions / direct_turns 当前权威数据统一存于
+//   entity_json(kind, id, payload)（同名关系表仅为向后兼容旧库结构保留，切勿手写 SQL 写入；
+//   无头环境请使用 `chat-host init|status|agent|identity|project|supervisor` 子命令管理）。
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);

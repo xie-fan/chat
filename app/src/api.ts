@@ -1522,6 +1522,24 @@ export const supervisors = {
   /** 远程按需读取脱敏只读配置摘要（不暴露 cmd / env / MCP 凭证或宿主机绝对路径） */
   summary: (botUserId: string) =>
     get<SupervisorSummaryView>(`/supervisors/${botUserId}/summary`),
+  cancelBrainRun: (
+    botUserId: string,
+    opts: {
+      runId?: string;
+      conversationId?: string;
+      cancelSubagents?: boolean;
+      reason?: string;
+    },
+  ) =>
+    post<{ ok: boolean; data?: { cancelled?: boolean; cancelled_subagents?: number } }>(
+      `/supervisors/${botUserId}/brain/cancel`,
+      {
+        ...(opts.runId ? { run_id: opts.runId } : {}),
+        ...(opts.conversationId ? { conversation_id: opts.conversationId } : {}),
+        cancel_subagents: Boolean(opts.cancelSubagents),
+        ...(opts.reason ? { reason: opts.reason } : {}),
+      },
+    ),
   cancelSubagent: (botUserId: string, runId: string, reason?: string) =>
     post<{ ok: boolean }>(
       `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/cancel`,

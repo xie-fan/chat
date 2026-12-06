@@ -10,6 +10,18 @@ export interface ApprovalInlineBarProps {
 }
 
 const LONG_CMD_THRESHOLD = 56;
+const EXEC_TOOL_KINDS = new Set([
+  "execute",
+  "terminal/run",
+  "bash",
+  "powershell",
+  "shell",
+  "command",
+]);
+
+function hasShellMetachars(cmd: string): boolean {
+  return /[|><;`\n\r]|&&|\|\||\$\(/.test(cmd);
+}
 
 function copyText(text: string, onDone: () => void) {
   try {
@@ -45,6 +57,10 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
   ).trim();
   const isLongCmd = cmdText.length > LONG_CMD_THRESHOLD || cmdText.includes("\n");
   const allowButtons = approval.can_operate ?? canOperate;
+  const isExecTool = EXEC_TOOL_KINDS.has((approval.tool_kind || "").trim().toLowerCase());
+  const canPersistRule = !isExecTool || !hasShellMetachars(cmdText);
+  const cwdText = (approval.cwd || "").trim();
+  const isOutOfScopeWarn = (approval.tool_title || "").startsWith("警告：");
 
   const triggerCopy = () => {
     if (!cmdText) return;
@@ -127,7 +143,19 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
     >
       <div className="sup-appr-main">
         <span className="sup-appr-badge">审批</span>
-        <span className="sup-appr-scope">{scopeLabel}</span>
+        <span className="sup-appr-scope" title={cwdText || undefined}>
+          {scopeLabel}
+        </span>
+        {cwdText && (
+          <span className="sup-appr-cwd" title={cwdText}>
+            {cwdText}
+          </span>
+        )}
+        {isOutOfScopeWarn && (
+          <span className="sup-appr-warn" title={approval.tool_title}>
+            路径越界
+          </span>
+        )}
         {cmdText && !expanded && (
           <code className="sup-appr-cmd" title={cmdText}>
             {cmdText}
@@ -175,7 +203,12 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
           <button
             type="button"
             className="sup-appr-btn"
-            disabled={busy !== null}
+            disabled={busy !== null || !canPersistRule}
+            title={
+              canPersistRule
+                ? "记住当前工作目录下该命令的允许规则（精确匹配）"
+                : "包含复合/多行 Shell 语法，无法持久化规则，仅支持「允许一次」"
+            }
             onClick={() => void trigger("allow_always")}
           >
             始终允许

@@ -25,12 +25,18 @@ export function useLightDismissDialog(
     if (!dialog) return;
 
     let closingFromUnmount = false;
+    let closedEmitted = false;
 
     const handleClose = () => {
-      dialog.returnValue = "";
-      if (!closingFromUnmount) {
-        onCloseRef.current();
+      // 原生 dialog.close() 会按 HTML 规范异步入队 close 事件：
+      // React StrictMode 双挂载或 nonModal 切换重跑 effect 时，前一次 cleanup 的
+      // 延迟 close 事件到达时当前 dialog 已被重新打开（dialog.open === true），必须忽略。
+      if (closingFromUnmount || dialog.open || closedEmitted) {
+        return;
       }
+      closedEmitted = true;
+      dialog.returnValue = "";
+      onCloseRef.current();
     };
     dialog.addEventListener("close", handleClose);
 

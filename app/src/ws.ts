@@ -604,6 +604,8 @@ function dispatch(f: WsOut) {
           phase: f.phase,
           label: f.label,
           detail: f.detail ?? null,
+          thinking_requested: f.thinking_requested ?? null,
+          thinking_actual: f.thinking_actual ?? null,
           is_error: Boolean(f.is_error),
           ts: f.ts || Date.now(),
         }),

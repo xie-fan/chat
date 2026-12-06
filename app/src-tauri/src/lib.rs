@@ -116,6 +116,7 @@ pub fn run() {
             acp_host::host_supervisor_discard_local,
             acp_host::host_list_subagents,
             acp_host::host_get_subagent_detail,
+            acp_host::host_cancel_brain_run,
             acp_host::host_cancel_subagent,
             acp_host::host_followup_subagent,
             acp_host::host_list_brain_runs,

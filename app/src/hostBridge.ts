@@ -242,6 +242,19 @@ export const hostBridge = {
   getSubagentDetail: (runId: string) =>
     invoke<SubagentDetailView>("host_get_subagent_detail", { runId }),
 
+  cancelBrainRun: (opts: {
+    runId?: string | null;
+    conversationId?: string | null;
+    cancelSubagents?: boolean;
+    reason?: string;
+  }) =>
+    invoke<{ cancelled?: boolean; cancelled_subagents?: number }>("host_cancel_brain_run", {
+      runId: opts.runId ?? null,
+      conversationId: opts.conversationId ?? null,
+      cancelSubagents: Boolean(opts.cancelSubagents),
+      reason: opts.reason ?? null,
+    }),
+
   cancelSubagent: (runId: string, reason?: string) =>
     invoke<void>("host_cancel_subagent", { runId, reason: reason ?? null }),
 

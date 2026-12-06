@@ -42,15 +42,13 @@ export const SubagentRefPills = memo(function SubagentRefPills({
           item.thinking_requested,
           item.thinking_actual,
         );
-        const parts: string[] = [];
-        parts.push(item.identity_name || item.title || "子代理");
-        if (item.agent_name) parts.push(item.agent_name);
-        if (item.project_name) parts.push(item.project_name);
-        if (thinking && thinking.includes("→")) parts.push(thinking);
-        if (elapsed) parts.push(elapsed);
-        else parts.push(meta.label);
-
-        const label = parts.join(" · ");
+        const headParts: string[] = [];
+        headParts.push(item.identity_name || item.title || "子代理");
+        if (item.agent_name) headParts.push(item.agent_name);
+        if (item.project_name) headParts.push(item.project_name);
+        if (thinking && thinking.includes("→")) headParts.push(thinking);
+        const headLabel = headParts.join(" · ");
+        const tailLabel = elapsed || meta.label;
 
         if (!item.can_drill_down) {
           return (
@@ -63,7 +61,8 @@ export const SubagentRefPills = memo(function SubagentRefPills({
                 className={`sup-ref-dot${active ? " is-pulse" : ""}`}
                 aria-hidden="true"
               />
-              <span className="sup-ref-text">{label}</span>
+              <span className="sup-ref-text">{headLabel}</span>
+              <span className="sup-ref-tail"> · {tailLabel}</span>
             </span>
           );
         }
@@ -81,7 +80,8 @@ export const SubagentRefPills = memo(function SubagentRefPills({
               className={`sup-ref-dot${active ? " is-pulse" : ""}`}
               aria-hidden="true"
             />
-            <span className="sup-ref-text">{label}</span>
+            <span className="sup-ref-text">{headLabel}</span>
+            <span className="sup-ref-tail"> · {tailLabel}</span>
             <span className="sup-ref-arrow" aria-hidden="true">
               ↗
             </span>

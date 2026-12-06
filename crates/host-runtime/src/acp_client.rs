@@ -139,6 +139,9 @@ pub struct PromptStartMsg {
     pub allowed_mcp_prefix: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// 子代理读写模式（`"read"` | `"write"`），用于协议级下发 ACP `mode` 与只读写操作拦截。
+    #[serde(default)]
+    pub subagent_mode: Option<String>,
 }
 
 struct ManagedTerminal {
@@ -172,6 +175,7 @@ struct Driver<W> {
     cancel: watch::Receiver<bool>,
     terminals: HashMap<String, ManagedTerminal>,
     supervisor_mode: bool,
+    read_only_subagent: bool,
     allowed_mcp_prefix: String,
     allowed_global_mcp_prefixes: Vec<String>,
     max_blocked_tool_calls: u32,
@@ -815,6 +819,7 @@ where
         cancel: cancel_rx,
         terminals: HashMap::new(),
         supervisor_mode: false,
+        read_only_subagent: false,
         allowed_mcp_prefix: "chat-supervisor".to_string(),
         allowed_global_mcp_prefixes: Vec::new(),
         max_blocked_tool_calls: 5,
@@ -1058,6 +1063,11 @@ where
         cancel,
         terminals: HashMap::new(),
         supervisor_mode: msg.supervisor_mode,
+        read_only_subagent: !msg.supervisor_mode
+            && msg
+                .subagent_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("read")),
         allowed_mcp_prefix: msg
             .allowed_mcp_prefix
             .clone()
@@ -1151,6 +1161,15 @@ where
     let _ = drv.sink.send(json!({"type":"session_update","session_id":msg.session_id,"kind":"session_ready","acp_session_key":resolved_sid,"resume_state":if was_resumed{"resumed"}else{"new"}})).await;
     if msg.supervisor_mode {
         apply_supervisor_mode(&mut drv, &resolved_sid, &session_res).await;
+    } else {
+        apply_subagent_mode(
+            &mut drv,
+            &resolved_sid,
+            &session_res,
+            msg.subagent_mode.as_deref(),
+            &msg.permission_policy,
+        )
+        .await;
     }
 
     let catalog = extract_acp_model_catalog(&session_res);
@@ -1264,6 +1283,156 @@ async fn apply_supervisor_mode<W: AsyncWrite + Unpin + Send>(
         return;
     }
     drv.log_rpc("sys", "supervisor_mode", "unsupported").await;
+}
+
+/// 根据子代理 `(mode, permission_policy)` 尝试通过 ACP `session/set_config_option`
+/// 协议级下发只读模式或按需审批模式，避免静默继承外部 CLI 的全自动放行配置。
+async fn apply_subagent_mode<W: AsyncWrite + Unpin + Send>(
+    drv: &mut Driver<W>,
+    session_id: &str,
+    session_res: &Value,
+    subagent_mode: Option<&str>,
+    permission_policy: &str,
+) {
+    let Some(options) = session_res.get("configOptions").and_then(Value::as_array) else {
+        return;
+    };
+    let is_read = subagent_mode.is_some_and(|m| m.eq_ignore_ascii_case("read"));
+    let policy = if permission_policy.trim().is_empty() {
+        "auto_read"
+    } else {
+        permission_policy.trim()
+    };
+
+    // 1. 优先下发 mode 类配置：read 强制 read-only/plan；非 allow_all 尽量选 default/on-request 避免 full-access。
+    let mode_targets: &[&str] = if is_read {
+        &["read-only", "plan"]
+    } else if matches!(policy, "ask" | "auto_read") {
+        &["default"]
+    } else {
+        &[]
+    };
+    let mut applied_mode: Option<String> = None;
+    for wanted in mode_targets {
+        let Some((config_id, value)) = options.iter().find_map(|option| {
+            let id = option["id"].as_str().unwrap_or("");
+            let category = option["category"].as_str().unwrap_or("");
+            let name = option["name"].as_str().unwrap_or("");
+            let mode_like = [id, category, name]
+                .iter()
+                .any(|part| part.to_ascii_lowercase().contains("mode"));
+            if !mode_like {
+                return None;
+            }
+            let value = collect_config_option_values(&option["options"])
+                .into_iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(wanted))?;
+            Some((if id.is_empty() { "mode" } else { id }.to_string(), value))
+        }) else {
+            continue;
+        };
+        if drv
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            )
+            .await
+            .is_ok()
+        {
+            applied_mode = Some(format!("{config_id}={value}"));
+            drv.log_rpc("out", "session/set_config_option", &format!("{config_id}={value}"))
+                .await;
+            break;
+        }
+    }
+
+    // 2. 若策略为 ask / auto_read，尝试下发独立的 approval 选项（如 on-request / untrusted）。
+    let mut applied_approval: Option<String> = None;
+    if matches!(policy, "ask" | "auto_read") {
+        let approval_targets: &[&str] = if policy == "ask" {
+            &["untrusted", "on-request", "ask", "default"]
+        } else {
+            &["on-request", "untrusted", "ask", "default"]
+        };
+        for wanted in approval_targets {
+            let Some((config_id, value)) = options.iter().find_map(|option| {
+                let id = option["id"].as_str().unwrap_or("");
+                let category = option["category"].as_str().unwrap_or("");
+                let name = option["name"].as_str().unwrap_or("");
+                let appr_like = [id, category, name]
+                    .iter()
+                    .any(|part| part.to_ascii_lowercase().contains("approv"));
+                if !appr_like {
+                    return None;
+                }
+                let value = collect_config_option_values(&option["options"])
+                    .into_iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(wanted))?;
+                Some((if id.is_empty() { "approval_policy" } else { id }.to_string(), value))
+            }) else {
+                continue;
+            };
+            if drv
+                .call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }),
+                )
+                .await
+                .is_ok()
+            {
+                applied_approval = Some(format!("{config_id}={value}"));
+                drv.log_rpc("out", "session/set_config_option", &format!("{config_id}={value}"))
+                    .await;
+                break;
+            }
+        }
+    }
+
+    if applied_mode.is_none() && applied_approval.is_none() && (is_read || matches!(policy, "ask" | "auto_read")) {
+        drv.log_rpc(
+            "sys",
+            "subagent_mode",
+            &format!("unmanaged(mode={},policy={policy})", subagent_mode.unwrap_or("default")),
+        )
+        .await;
+    }
+}
+
+fn extract_tool_preview(tool: &Value) -> String {
+    if let Some(name) = tool["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return name.chars().take(80).collect();
+    }
+    if let Some(title) = tool["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return title.chars().take(80).collect();
+    }
+    if let Some(raw) = tool.get("rawInput") {
+        for key in ["command", "cmd", "path", "file_path", "file", "pattern", "query"] {
+            if let Some(s) = raw.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return s.chars().take(80).collect();
+            }
+        }
+        if let Some(arr) = raw.get("command").and_then(Value::as_array) {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return joined.join(" ").chars().take(80).collect();
+            }
+        }
+        if !raw.is_null() {
+            let compact = raw.to_string();
+            if compact != "{}" && compact != "[]" && !compact.is_empty() {
+                return compact.chars().take(80).collect();
+            }
+        }
+    }
+    String::new()
 }
 async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
     drv: &mut Driver<W>,
@@ -2118,22 +2287,45 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let options = params.get("options").cloned().unwrap_or(Value::Null);
         if self.supervisor_mode {
             let explicit_name = tool["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            let display_name = explicit_name.unwrap_or(title);
-            // 1. 先拦截所有原生文件/终端 kind，防止通过 title 前缀（如 chat-supervisor/../../cmd.exe）绕过。
+            let preview = extract_tool_preview(tool);
+            // 1. 先拦截所有原生文件/终端 kind，防止通过 title 前缀绕过；
+            //    始终返回 reject_once 阻止执行，并计入 max_blocked_tool_calls 允许模型自纠改用 dispatch_subagent。
             let is_native_kind = matches!(
                 kind,
                 "read" | "edit" | "write" | "delete" | "execute" | "shell" | "terminal"
             );
             if is_native_kind {
-                let reason = format!("主管模式禁止原生文件/终端操作：{kind} ({display_name})");
-                self.policy_violation = Some(reason.clone());
+                let label = if preview.is_empty() {
+                    kind.to_string()
+                } else {
+                    format!("{kind}: {preview}")
+                };
+                self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
+                self.blocked_tools.push(label.clone());
+                let limit = self.max_blocked_tool_calls.max(1);
                 let _ = self.sink.send(json!({
                     "type": "session_update",
                     "session_id": self.session_id,
-                    "kind": "policy_violation",
-                    "policy_violation": true,
-                    "error": reason,
+                    "kind": "tool_blocked",
+                    "tool_name": label,
+                    "native": true,
+                    "count": self.consecutive_blocked,
+                    "max": limit,
                 })).await;
+                if self.consecutive_blocked >= limit {
+                    let reason = format!(
+                        "主管模式禁止原生文件/终端操作，连续 {} 次被拦截（最近：{}），已中止本轮",
+                        self.consecutive_blocked, label
+                    );
+                    self.policy_violation = Some(reason.clone());
+                    let _ = self.sink.send(json!({
+                        "type": "session_update",
+                        "session_id": self.session_id,
+                        "kind": "policy_violation",
+                        "policy_violation": true,
+                        "error": reason,
+                    })).await;
+                }
                 let opt = permission::pick_option_id(&options, "reject_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
@@ -2155,7 +2347,7 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
-            let tool_name = display_name;
+            let tool_name = if preview.is_empty() { kind } else { preview.as_str() };
             // 未授权三方 MCP（如继承的 magpie-memory）：返回 reject_once + 可见步骤提示，让模型继续本轮；
             // 仅连续被拦截达到 max_blocked_tool_calls（默认 5）时才中止本轮。
             self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
@@ -2183,6 +2375,12 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                     "error": reason,
                 })).await;
             }
+            let opt = permission::pick_option_id(&options, "reject_once");
+            return Ok(permission_result(id, opt.as_deref()));
+        }
+
+        // 只读子代理硬防线：遇到显式写/删权限请求直接 reject_once，避免弹出误导性审批条。
+        if self.read_only_subagent && matches!(kind, "edit" | "write" | "delete") {
             let opt = permission::pick_option_id(&options, "reject_once");
             return Ok(permission_result(id, opt.as_deref()));
         }
@@ -2215,6 +2413,13 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             }
 
             if permission::evaluate_policy(&self.policy, kind, &locations, &self.cwd) == Some(true)
+                || permission::is_auto_approved_readonly_exec(
+                    &self.policy,
+                    kind,
+                    &cmd_str,
+                    &locations,
+                    &self.cwd,
+                )
             {
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
@@ -2230,7 +2435,9 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         if choice.starts_with("allow") {
             self.emit_activity("tooling", &cmd_str).await;
         }
-        if paths_in_scope {
+        if paths_in_scope
+            && (!permission::is_exec_tool_kind(kind) || permission::can_cache_command(&cmd_str))
+        {
             self.perm_cache.lock().unwrap().record(key, &choice);
         }
         let opt = permission::pick_option_id(&options, &choice);
@@ -2890,6 +3097,7 @@ impl WarmAcpSession {
             mcp_servers: cfg.mcp_servers.clone(),
             allowed_mcp_prefix: Some(cfg.allowed_mcp_prefix.clone()),
             system_prompt: None,
+        subagent_mode: None,
         };
         let mut cmd =
             prepare_agent_command(&probe_msg, &prog, &launch_args, &init_sink, &cancel).await?;
@@ -2976,6 +3184,7 @@ impl WarmAcpSession {
             cancel,
             terminals: HashMap::new(),
             supervisor_mode: cfg.supervisor_mode,
+            read_only_subagent: false,
             allowed_mcp_prefix: if cfg.allowed_mcp_prefix.is_empty() {
                 "chat-supervisor".into()
             } else {
@@ -3380,6 +3589,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+        subagent_mode: None,
         };
 
         let out_key = drive_stdio(
@@ -3666,6 +3876,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+        subagent_mode: None,
         };
 
         let out_key = drive_stdio(
@@ -3822,6 +4033,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+        subagent_mode: None,
         };
 
         drive_stdio(
@@ -3990,6 +4202,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+        subagent_mode: None,
         };
 
         drive_stdio(
@@ -4178,6 +4391,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+        subagent_mode: None,
         };
 
         tokio::time::timeout(
@@ -4239,5 +4453,26 @@ mod tests {
             "mcp_chat-supervisor_post_message",
             ""
         ));
+    }
+
+    #[test]
+    fn extract_tool_preview_falls_back_to_raw_input() {
+        assert_eq!(
+            extract_tool_preview(&json!({ "name": "mcp_chat-supervisor_find_projects" })),
+            "mcp_chat-supervisor_find_projects"
+        );
+        assert_eq!(
+            extract_tool_preview(&json!({ "title": "", "rawInput": { "command": "git status --short" } })),
+            "git status --short"
+        );
+        assert_eq!(
+            extract_tool_preview(&json!({ "rawInput": { "command": ["node", "--test"] } })),
+            "node --test"
+        );
+        assert_eq!(
+            extract_tool_preview(&json!({ "rawInput": { "path": "src.js" } })),
+            "src.js"
+        );
+        assert_eq!(extract_tool_preview(&json!({})), "");
     }
 }

@@ -20,6 +20,39 @@ type MdBlock =
 
 const SAFE_URL_RE = /^https?:\/\/\S+$/i;
 
+function isAbsoluteHostPathText(raw: string): boolean {
+  const s = raw.trim();
+  return /^file:\/\//i.test(s) || /^[A-Za-z]:[\\/]/.test(s) || /^\/(?:Users|home|var|etc|opt|srv|root|mnt|tmp)\//i.test(s);
+}
+
+/**
+ * 在缺少 onOpenFilePath 回调（如聊天主区或无 Diff 预览的远端 Web）时，
+ * 将 `[math.js](file:///C:/.../math.js#L16-L22)` 或裸 `file://` 降级为紧凑且不泄露宿主机绝对路径的引用文本。
+ */
+function formatCompactFileRef(ref: ParsedFileRef, label?: string): string {
+  const cleanPath = ref.path.replace(/[\\/]+$/, "");
+  const parts = cleanPath.split(/[\\/]/).filter(Boolean);
+  const base = parts[parts.length - 1] || cleanPath || "file";
+  const lineSuffix = ref.lineStart
+    ? ref.lineEnd && ref.lineEnd !== ref.lineStart
+      ? `:${ref.lineStart}-${ref.lineEnd}`
+      : `:${ref.lineStart}`
+    : "";
+  const trimmedLabel = (label ?? "").trim().replace(/^`([^`]+)`$/, "$1");
+  if (trimmedLabel && !isAbsoluteHostPathText(trimmedLabel)) {
+    if (
+      ref.lineStart &&
+      (trimmedLabel.includes(`:${ref.lineStart}`) ||
+        new RegExp(`#L${ref.lineStart}\\b`, "i").test(trimmedLabel) ||
+        new RegExp(`\\bL${ref.lineStart}\\b`).test(trimmedLabel))
+    ) {
+      return trimmedLabel;
+    }
+    return `${trimmedLabel}${lineSuffix}`;
+  }
+  return `${base}${lineSuffix}`;
+}
+
 function isTableSeparator(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed.includes("-") || !trimmed.includes("|")) return false;
@@ -235,16 +268,14 @@ function renderInline(
           </a>,
         );
       } else {
-        const fileRef = onOpenFilePath
-          ? parseFileReference(url, { fromMarkdownLink: true })
-          : null;
+        const fileRef = parseFileReference(url, { fromMarkdownLink: true });
         if (fileRef && onOpenFilePath) {
           out.push(
             <a
               key={k}
               href={`#file-preview:${encodeURIComponent(fileRef.path)}`}
               className="acp-md-link acp-md-file-link"
-              title={`预览文件：${fileRef.path}${fileRef.lineStart ? ` (L${fileRef.lineStart})` : ""}`}
+              title={`预览文件：${formatCompactFileRef(fileRef, m[2])}`}
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -253,6 +284,17 @@ function renderInline(
             >
               {renderInline(m[2], k, onOpenFilePath, depth + 1)}
             </a>,
+          );
+        } else if (fileRef) {
+          const compact = formatCompactFileRef(fileRef, m[2]);
+          out.push(
+            <code
+              key={k}
+              className="acp-md-inline-code acp-md-file-badge"
+              title={compact}
+            >
+              {compact}
+            </code>,
           );
         } else {
           out.push(m[0]);
@@ -271,22 +313,34 @@ function renderInline(
       const cleaned = rawUrl.replace(/[.,;:!?。，；：！？、）》】」』]+$/, "");
       const trailing = rawUrl.slice(cleaned.length);
       if (/^file:\/\//i.test(cleaned)) {
-        const fileRef = onOpenFilePath ? parseFileReference(cleaned) : null;
+        const fileRef = parseFileReference(cleaned);
         if (fileRef && onOpenFilePath) {
           out.push(
             <a
               key={k}
               href={`#file-preview:${encodeURIComponent(fileRef.path)}`}
               className="acp-md-link acp-md-file-link"
-              title={`预览文件：${fileRef.path}`}
+              title={`预览文件：${formatCompactFileRef(fileRef)}`}
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
                 onOpenFilePath(fileRef);
               }}
             >
-              {cleaned}
+              {formatCompactFileRef(fileRef)}
             </a>,
+          );
+          if (trailing) out.push(trailing);
+        } else if (fileRef) {
+          const compact = formatCompactFileRef(fileRef);
+          out.push(
+            <code
+              key={k}
+              className="acp-md-inline-code acp-md-file-badge"
+              title={compact}
+            >
+              {compact}
+            </code>,
           );
           if (trailing) out.push(trailing);
         } else {

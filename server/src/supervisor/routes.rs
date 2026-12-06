@@ -45,6 +45,7 @@ pub fn router() -> Router<SharedState> {
             post(followup_subagent),
         )
         .route("/supervisors/{id}/brain", get(get_brain_history))
+        .route("/supervisors/{id}/brain/cancel", post(cancel_brain_run))
         .route("/supervisors/{id}/summary", get(get_supervisor_summary))
         .route("/supervisors/{id}/delegations", get(list_delegations))
         .route("/supervisor-approvals/{id}/resolve", post(resolve_approval))
@@ -761,6 +762,55 @@ async fn get_supervisor_summary(
 #[derive(Deserialize)]
 struct CancelReq {
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CancelBrainReq {
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    cancel_subagents: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_brain_run(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Option<Json<CancelBrainReq>>,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Operator).await?;
+    let req = body.map(|b| b.0).unwrap_or(CancelBrainReq {
+        run_id: None,
+        conversation_id: None,
+        cancel_subagents: false,
+        reason: None,
+    });
+    if let Some(ref rid) = req.run_id {
+        if rid.len() > 128 {
+            return Err(AppError::bad_request("invalid run_id"));
+        }
+    }
+    let data = crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "brain_cancel",
+        json!({
+            "run_id": req.run_id,
+            "conversation_id": req.conversation_id,
+            "cancel_subagents": req.cancel_subagents,
+            "reason": req.reason,
+            "actor_user_id": uid,
+        }),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "data": data })))
 }
 
 async fn cancel_subagent(

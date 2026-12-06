@@ -8,12 +8,13 @@ use crate::dirs;
 use crate::job_object::{PidRegistry, ProcessJobGuard};
 use crate::security::{self, ExecGateOptions};
 use crate::store::{
-    ApprovalRequest, CachedMessage, GrantEntry, HostStore, LocalPolicy, PendingReply,
-    ProcessedMessage,
+    ApprovalRequest, CachedMessage, GrantEntry, HostStore, LocalAgent, LocalPolicy, PendingReply,
+    ProcessedMessage, Project, ScanRoot, SubagentIdentity, SubagentRun, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
 use crate::{host_data_dir, http_client};
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,8 +24,158 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-#[cfg(test)]
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnOutcome {
+    Stop,
+    Reconnect { was_ready: bool },
+}
+
+fn is_fatal_ws_close_code(code: u16) -> bool {
+    matches!(code, 4001..=4004)
+}
+
+fn redact_remote_subagent_run(run: &mut SubagentRun) {
+    // 远程 RPC 与 supervisor_summary 保持一致，不暴露宿主机绝对路径。
+    run.cwd.clear();
+    run.worktree_path = None;
+}
+
+fn redact_remote_stream_event(mut event: Value) -> Value {
+    if let Some(run_obj) = event.get_mut("run").and_then(Value::as_object_mut) {
+        run_obj.insert("cwd".into(), json!(""));
+        run_obj.insert("worktree_path".into(), Value::Null);
+    }
+    if let Some(batch) = event.get_mut("batch").and_then(Value::as_array_mut) {
+        for item in batch {
+            if let Some(run_obj) = item.get_mut("run").and_then(Value::as_object_mut) {
+                run_obj.insert("cwd".into(), json!(""));
+                run_obj.insert("worktree_path".into(), Value::Null);
+            }
+        }
+    }
+    event
+}
+
+struct CliLogCallbacks;
+
+impl CliLogCallbacks {
+    fn now_hms() -> String {
+        chrono::Local::now().format("%H:%M:%S").to_string()
+    }
+
+    fn trunc(s: &str, max_chars: usize) -> String {
+        let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.chars().count() <= max_chars {
+            line
+        } else {
+            let cut: String = line.chars().take(max_chars).collect();
+            format!("{cut}…")
+        }
+    }
+}
+
+impl HostCallbacks for CliLogCallbacks {
+    fn on_status(&self, online: bool, host_id: Option<String>) {
+        if !online {
+            println!(
+                "[chat-host {}] 连接断开（host_id={}），等待重连…",
+                Self::now_hms(),
+                host_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+
+    fn on_local_event(&self, event: Value) {
+        let typ = event["type"].as_str().unwrap_or("");
+        match typ {
+            "brain_run_upserted" => {
+                let r = &event["run"];
+                let st = r["status"].as_str().unwrap_or("-");
+                let id = r["id"].as_str().unwrap_or("-");
+                let trig = r["trigger_kind"].as_str().unwrap_or("-");
+                let err = r["error_text"].as_str().filter(|s| !s.is_empty());
+                if let Some(e) = err {
+                    println!(
+                        "[chat-host {}] brain {} trigger={} status={} error={}",
+                        Self::now_hms(),
+                        &id[..id.len().min(8)],
+                        trig,
+                        st,
+                        Self::trunc(e, 140)
+                    );
+                } else {
+                    println!(
+                        "[chat-host {}] brain {} trigger={} status={}",
+                        Self::now_hms(),
+                        &id[..id.len().min(8)],
+                        trig,
+                        st
+                    );
+                }
+            }
+            "subagent_upserted" => {
+                let r = &event["run"];
+                let st = r["status"].as_str().unwrap_or("-");
+                let id = r["id"].as_str().unwrap_or("-");
+                let who = r["identity_name"].as_str().unwrap_or("subagent");
+                let proj = r["project_name"].as_str().unwrap_or("-");
+                let elapsed = r["elapsed_ms"]
+                    .as_i64()
+                    .map(|ms| format!(" elapsed={:.1}s", ms as f64 / 1000.0))
+                    .unwrap_or_default();
+                println!(
+                    "[chat-host {}] subagent {} ({who} @ {proj}) status={st}{elapsed}",
+                    Self::now_hms(),
+                    &id[..id.len().min(8)]
+                );
+            }
+            "approval_created" | "approval_updated" => {
+                let a = &event["approval"];
+                let st = a["status"].as_str().unwrap_or("-");
+                let who = a["identity_name"].as_str().unwrap_or("agent");
+                let proj = a["project_name"].as_str().unwrap_or("-");
+                let cmd = Self::trunc(
+                    a["command_preview"]
+                        .as_str()
+                        .or_else(|| a["tool_title"].as_str())
+                        .unwrap_or(""),
+                    80,
+                );
+                let by = a["decided_by_name"]
+                    .as_str()
+                    .map(|n| format!(" by={n}"))
+                    .unwrap_or_default();
+                println!(
+                    "[chat-host {}] approval ({who} @ {proj}) status={st}{by} cmd={cmd:?}",
+                    Self::now_hms()
+                );
+            }
+            "supervisor_activity" => {
+                if event["is_error"].as_bool() == Some(true) {
+                    let label = event["label"].as_str().unwrap_or("错误");
+                    let detail = event["detail"].as_str().unwrap_or("");
+                    println!(
+                        "[chat-host {}] activity ERROR: {} {}",
+                        Self::now_hms(),
+                        label,
+                        Self::trunc(detail, 140)
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
+
+    fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("headless mode uses host_token".into()) })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
@@ -308,6 +459,14 @@ impl HostRuntime {
             let _ = HostAuthStore::clear_at(self.auth_path());
             *self.auth.lock().unwrap() = None;
             *self.status.lock().unwrap() = PairStatus::default();
+        }
+    }
+
+    /// 等待当前后台 WS 连接循环结束（供无头 CLI 在遇到 4001–4004 致命拒绝时及时退出）。
+    pub async fn wait_for_connection_exit(&self) {
+        let handle = self.task.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.await;
         }
     }
 
@@ -834,15 +993,22 @@ impl HostRuntime {
                 }
             };
             *self.auth.lock().unwrap() = Some(auth.clone());
-            backoff = Duration::from_secs(1);
-            let ended = self.run_connection(&auth, &ws_url, &mut stop_rx).await;
+            let outcome = self.run_connection(&auth, &ws_url, &mut stop_rx).await;
             self.status.lock().unwrap().online = false;
             self.engine.set_bridge(EngineBridge::default());
             if let Some(cb) = self.callbacks() {
                 cb.on_status(false, auth.host_id.clone());
             }
-            if ended || !self.local_policy().cloud_control_enabled {
-                break;
+            match outcome {
+                ConnOutcome::Stop => break,
+                ConnOutcome::Reconnect { was_ready } => {
+                    if !self.local_policy().cloud_control_enabled {
+                        break;
+                    }
+                    if was_ready {
+                        backoff = Duration::from_secs(1);
+                    }
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
@@ -861,14 +1027,14 @@ impl HostRuntime {
         auth: &HostAuthStore,
         ws_url: &str,
         stop_rx: &mut watch::Receiver<bool>,
-    ) -> bool {
+    ) -> ConnOutcome {
         let (socket, _) = match tokio_tungstenite::connect_async(ws_url).await {
             Ok(pair) => pair,
             Err(err) => {
                 let msg = format!("WebSocket 连接失败：{err}");
                 eprintln!("[chat-host] {msg}");
                 self.status.lock().unwrap().last_error = Some(msg);
-                return false;
+                return ConnOutcome::Reconnect { was_ready: false };
             }
         };
         let (mut sink, mut stream) = socket.split();
@@ -886,16 +1052,17 @@ impl HostRuntime {
             let msg = format!("发送 host_hello 失败：{err}");
             eprintln!("[chat-host] {msg}");
             self.status.lock().unwrap().last_error = Some(msg);
-            return false;
+            return ConnOutcome::Reconnect { was_ready: false };
         }
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+        let mut was_ready = false;
         loop {
             tokio::select! {
                 biased;
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         let _ = sink.send(WsMessage::Close(None)).await;
-                        return true;
+                        return ConnOutcome::Stop;
                     }
                 }
                 Some(value) = out_rx.recv() => {
@@ -903,22 +1070,26 @@ impl HostRuntime {
                         let msg = format!("WebSocket 发送失败：{err}");
                         eprintln!("[chat-host] {msg}");
                         self.status.lock().unwrap().last_error = Some(msg);
-                        return false;
+                        return ConnOutcome::Reconnect { was_ready };
                     }
                 }
                 frame = stream.next() => match frame {
                     Some(Ok(WsMessage::Ping(data))) => {
                         if sink.send(WsMessage::Pong(data)).await.is_err() {
-                            return false;
+                            return ConnOutcome::Reconnect { was_ready };
                         }
                     }
                     Some(Ok(WsMessage::Text(text))) => {
                         if self.handle_frame(&text, auth, &out_tx).await {
                             let _ = sink.send(WsMessage::Close(None)).await;
-                            return true;
+                            return ConnOutcome::Stop;
+                        }
+                        if !was_ready && self.status.lock().unwrap().online {
+                            was_ready = true;
                         }
                     }
                     Some(Ok(WsMessage::Close(frame))) => {
+                        let code_u16 = frame.as_ref().map(|f| u16::from(f.code));
                         let detail = match frame {
                             Some(ref f) if !f.reason.is_empty() => {
                                 format!("服务端关闭连接 ({})：{}", f.code, f.reason)
@@ -928,19 +1099,23 @@ impl HostRuntime {
                         };
                         eprintln!("[chat-host] {detail}");
                         self.status.lock().unwrap().last_error = Some(detail);
-                        return false;
+                        if code_u16.is_some_and(is_fatal_ws_close_code) {
+                            eprintln!("[chat-host] 遇到不可自动恢复的连接拒绝，已停止重连；请重新配对或检查主机授权。");
+                            return ConnOutcome::Stop;
+                        }
+                        return ConnOutcome::Reconnect { was_ready };
                     }
                     Some(Err(err)) => {
                         let msg = format!("WebSocket 读取失败：{err}");
                         eprintln!("[chat-host] {msg}");
                         self.status.lock().unwrap().last_error = Some(msg);
-                        return false;
+                        return ConnOutcome::Reconnect { was_ready };
                     }
                     None => {
                         let msg = "WebSocket 连接意外断开".to_string();
                         eprintln!("[chat-host] {msg}");
                         self.status.lock().unwrap().last_error = Some(msg);
-                        return false;
+                        return ConnOutcome::Reconnect { was_ready };
                     }
                     _ => {}
                 }
@@ -967,7 +1142,7 @@ impl HostRuntime {
                     "type": "subagent_stream",
                     "run_id": run_id,
                     "seq": seq,
-                    "event": event,
+                    "event": redact_remote_stream_event(event),
                 }));
             })),
             on_sync_reply: Some(Arc::new(move |reply| {
@@ -1086,6 +1261,18 @@ impl HostRuntime {
                 self.grants_awaiting_sync
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.install_online_bridge(auth, out);
+                let display_name = auth
+                    .host_name
+                    .clone()
+                    .unwrap_or_else(crate::default_host_name);
+                println!(
+                    "[chat-host] 已连接并上线：@{display_name} -> {} (host_id={})",
+                    auth.server_url,
+                    hid.as_deref().unwrap_or("-")
+                );
+                if self.store.list_agents().map(|v| v.is_empty()).unwrap_or(false) {
+                    println!("[chat-host] 提示：本机尚未登记 Agent；无头环境可运行 `chat-host init --with-defaults` 自动探测并初始化。");
+                }
                 if let Some(cb) = self.callbacks() {
                     cb.on_status(true, hid);
                 }
@@ -1270,7 +1457,10 @@ impl HostRuntime {
             "subagent_list" => {
                 let conv = params["conversation_id"].as_str();
                 let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-                let runs = self.store.list_subagent_runs(conv, limit)?;
+                let mut runs = self.store.list_subagent_runs(conv, limit)?;
+                for run in &mut runs {
+                    redact_remote_subagent_run(run);
+                }
                 Ok(json!({ "runs": runs }))
             }
             "subagent_detail" => {
@@ -1278,10 +1468,11 @@ impl HostRuntime {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("缺少 run_id")?;
-                let run = self
+                let mut run = self
                     .store
                     .get_subagent_run(run_id)?
                     .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
+                redact_remote_subagent_run(&mut run);
                 let turns = self.store.list_subagent_turns(run_id, None, 500)?;
                 Ok(json!({ "run": run, "turns": turns }))
             }
@@ -1302,15 +1493,35 @@ impl HostRuntime {
             }
             "supervisor_summary" => {
                 // 仅返回脱敏后的只读摘要：绝不暴露 cmd / env / MCP 凭证或宿主机绝对路径。
+                let all_agents = self.store.list_agents()?;
+                let agent_meta: HashMap<String, (String, String)> = all_agents
+                    .iter()
+                    .map(|a| (a.id.clone(), (a.name.clone(), a.preset.clone())))
+                    .collect();
+                let sup_cfg = self.store.config().unwrap_or_default();
+                let (sup_agent_name, sup_agent_preset) = sup_cfg
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| agent_meta.get(id))
+                    .map(|(n, p)| (Some(n.clone()), Some(p.clone())))
+                    .unwrap_or((None, None));
                 let identities: Vec<Value> = self
                     .store
                     .list_identities()?
                     .into_iter()
                     .map(|it| {
+                        let (ag_name, ag_preset) = it
+                            .agent_id
+                            .as_deref()
+                            .and_then(|id| agent_meta.get(id))
+                            .map(|(n, p)| (Some(n.clone()), Some(p.clone())))
+                            .unwrap_or((None, None));
                         json!({
                             "id": it.id,
                             "name": it.name,
                             "description": it.description,
+                            "agent_name": ag_name,
+                            "agent_preset": ag_preset,
                             "model": it.model,
                             "thinking_level": it.thinking_level,
                             "mode": it.mode,
@@ -1364,15 +1575,39 @@ impl HostRuntime {
                         })
                     })
                     .collect();
-                let agent_count = self.store.list_agents()?.len();
+                let agents_summary: Vec<Value> = all_agents
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "id": a.id,
+                            "name": a.name,
+                            "preset": a.preset,
+                            "default_model": a.default_model,
+                            "supports_mcp": a.supports_mcp,
+                        })
+                    })
+                    .collect();
                 Ok(json!({
                     "identities": identities,
                     "projects": projects,
                     "scan_roots_count": scan_roots_count,
                     "schedules": schedules,
                     "permission_rules": permission_rules,
-                    "agent_count": agent_count,
+                    "agent_count": all_agents.len(),
+                    "agents": agents_summary,
+                    "supervisor_agent_name": sup_agent_name,
+                    "supervisor_agent_preset": sup_agent_preset,
+                    "supervisor_model": sup_cfg.model,
+                    "supervisor_thinking_level": sup_cfg.thinking_level,
                 }))
+            }
+            "brain_cancel" => {
+                let run_id = params["run_id"].as_str();
+                let conv_id = params["conversation_id"].as_str();
+                let cancel_subagents = params["cancel_subagents"].as_bool().unwrap_or(false);
+                let reason = params["reason"].as_str();
+                self.engine
+                    .cancel_brain_run(run_id, conv_id, cancel_subagents, reason)
             }
             "subagent_cancel" => {
                 let run_id = params["run_id"]
@@ -1570,72 +1805,818 @@ async fn ticket_and_ws(
     Ok(ws.to_string())
 }
 
-pub fn run_cli() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("chat-host --server <URL> [--pair <CODE>|--token <TOKEN>] [--name <NAME>] [--trust-agents] [--allow-cwd <PATH>] [--grace-secs <N>]");
-        return;
+const CLI_USAGE: &str = "\
+用法：
+  chat-host pair --server <URL> --code <CODE> [--name <NAME>] [--allow-cwd <PATH>] [--trust-agents] [--grace-secs <N>] [--no-run]
+  chat-host [run] [--server <URL>] [--pair <CODE>|--token <HOST_TOKEN>] [--name <NAME>] [--allow-cwd <PATH>] [--trust-agents] [--grace-secs <N>]
+  chat-host init [--allow-cwd <PATH>] [--with-defaults]
+  chat-host status
+  chat-host agent list
+  chat-host agent add --preset <codex|antigravity|claude|pi|custom> --name <NAME> --cmd <CMD> [--id <ID>] [--model <MODEL>]
+  chat-host agent remove <ID>
+  chat-host project list
+  chat-host project add --path <PATH> [--name <NAME>] [--desc <DESC>] [--favorite]
+  chat-host project remove <ID>
+  chat-host identity list
+  chat-host identity add --name <NAME> --agent <AGENT_ID> [--mode <read|write>] [--policy <ask|auto_read|allow_all>] [--thinking <LEVEL>] [--model <MODEL>] [--desc <DESC>] [--prompt <TEXT>] [--worktree]
+  chat-host identity remove <ID>
+  chat-host supervisor show
+  chat-host supervisor set [--agent <AGENT_ID>] [--model <MODEL>] [--thinking <LEVEL>] [--profile <TEXT>]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunCliArgs {
+    server: Option<String>,
+    name: Option<String>,
+    pair: Option<String>,
+    token: Option<String>,
+    trust_agents: bool,
+    allow_cwds: Vec<PathBuf>,
+    grace_secs: u64,
+    no_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Run(RunCliArgs),
+    Init {
+        allow_cwds: Vec<PathBuf>,
+        with_defaults: bool,
+    },
+    Status,
+    AgentList,
+    AgentAdd {
+        id: Option<String>,
+        preset: String,
+        name: String,
+        cmd: String,
+        model: Option<String>,
+    },
+    AgentRemove(String),
+    ProjectList,
+    ProjectAdd {
+        path: String,
+        name: Option<String>,
+        desc: String,
+        favorite: bool,
+    },
+    ProjectRemove(String),
+    IdentityList,
+    IdentityAdd {
+        name: String,
+        agent_id: String,
+        mode: String,
+        policy: String,
+        thinking: String,
+        model: String,
+        desc: String,
+        prompt: String,
+        worktree: bool,
+    },
+    IdentityRemove(String),
+    SupervisorShow,
+    SupervisorSet {
+        agent_id: Option<String>,
+        model: Option<String>,
+        thinking: Option<String>,
+        profile: Option<String>,
+    },
+}
+
+fn next_flag_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    if *idx + 1 >= args.len() {
+        return Err(format!("参数 {flag} 缺少取值"));
     }
-    let value = |name: &str| {
-        args.windows(2)
-            .find(|pair| pair[0] == name)
-            .map(|pair| pair[1].clone())
+    *idx += 1;
+    Ok(args[*idx].clone())
+}
+
+fn parse_run_flags(args: &[String], is_pair_subcmd: bool) -> Result<RunCliArgs, String> {
+    let mut out = RunCliArgs {
+        server: None,
+        name: None,
+        pair: None,
+        token: None,
+        trust_agents: false,
+        allow_cwds: Vec::new(),
+        grace_secs: 90,
+        no_run: false,
     };
-    let server = value("--server");
-    let name = value("--name");
-    let pair = value("--pair");
-    let token = value("--token");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--acp-host" => {}
+            "--server" => out.server = Some(next_flag_val(args, &mut i, "--server")?),
+            "--name" => out.name = Some(next_flag_val(args, &mut i, "--name")?),
+            "--pair" | "--code" => {
+                let flag = args[i].clone();
+                out.pair = Some(next_flag_val(args, &mut i, &flag)?);
+            }
+            "--token" => out.token = Some(next_flag_val(args, &mut i, "--token")?),
+            "--trust-agents" => out.trust_agents = true,
+            "--no-run" => out.no_run = true,
+            "--allow-cwd" => {
+                let p = next_flag_val(args, &mut i, "--allow-cwd")?;
+                out.allow_cwds.push(PathBuf::from(p));
+            }
+            "--grace-secs" => {
+                let raw = next_flag_val(args, &mut i, "--grace-secs")?;
+                out.grace_secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("--grace-secs 必须为非负整数，收到：{raw}"))?;
+            }
+            other => return Err(format!("未知参数：{other}")),
+        }
+        i += 1;
+    }
+    if is_pair_subcmd {
+        if out.server.is_none() {
+            return Err("pair 子命令需要 --server <URL>".into());
+        }
+        if out.pair.is_none() {
+            return Err("pair 子命令需要 --code <CODE>（或 --pair <CODE>）".into());
+        }
+    }
+    if out.pair.is_some() && out.token.is_some() {
+        return Err("--pair/--code 与 --token 不能同时指定".into());
+    }
+    if (out.pair.is_some() || out.token.is_some()) && out.server.is_none() {
+        return Err("使用 --pair/--code 或 --token 时必须同时指定 --server <URL>".into());
+    }
+    Ok(out)
+}
+
+fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
+    let args: Vec<String> = raw.iter().skip(1).cloned().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        return Ok(CliAction::Help);
+    }
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(CliAction::Run(parse_run_flags(&[], false)?));
+    };
+    if first.starts_with('-') {
+        return Ok(CliAction::Run(parse_run_flags(&args, false)?));
+    }
+    let rest = &args[1..];
+    match first {
+        "pair" => Ok(CliAction::Run(parse_run_flags(rest, true)?)),
+        "run" => Ok(CliAction::Run(parse_run_flags(rest, false)?)),
+        "status" => {
+            if !rest.is_empty() {
+                return Err(format!("status 不接受多余参数：{}", rest.join(" ")));
+            }
+            Ok(CliAction::Status)
+        }
+        "init" => {
+            let mut allow_cwds = Vec::new();
+            let mut with_defaults = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--allow-cwd" => {
+                        allow_cwds.push(PathBuf::from(next_flag_val(rest, &mut i, "--allow-cwd")?));
+                    }
+                    "--with-defaults" => with_defaults = true,
+                    other => return Err(format!("init 未知参数：{other}")),
+                }
+                i += 1;
+            }
+            Ok(CliAction::Init {
+                allow_cwds,
+                with_defaults,
+            })
+        }
+        "agent" => match rest.first().map(String::as_str) {
+            Some("list") if rest.len() == 1 => Ok(CliAction::AgentList),
+            Some("remove") if rest.len() == 2 => Ok(CliAction::AgentRemove(rest[1].clone())),
+            Some("add") => {
+                let (mut id, mut preset, mut name, mut cmd, mut model) =
+                    (None, None, None, None, None);
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--id" => id = Some(next_flag_val(rest, &mut i, "--id")?),
+                        "--preset" => preset = Some(next_flag_val(rest, &mut i, "--preset")?),
+                        "--name" => name = Some(next_flag_val(rest, &mut i, "--name")?),
+                        "--cmd" => cmd = Some(next_flag_val(rest, &mut i, "--cmd")?),
+                        "--model" => model = Some(next_flag_val(rest, &mut i, "--model")?),
+                        other => return Err(format!("agent add 未知参数：{other}")),
+                    }
+                    i += 1;
+                }
+                Ok(CliAction::AgentAdd {
+                    id,
+                    preset: preset.unwrap_or_else(|| "custom".into()),
+                    name: name.ok_or("agent add 缺少 --name")?,
+                    cmd: cmd.ok_or("agent add 缺少 --cmd")?,
+                    model,
+                })
+            }
+            _ => Err("agent 子命令仅支持 list | add | remove <ID>".into()),
+        },
+        "project" => match rest.first().map(String::as_str) {
+            Some("list") if rest.len() == 1 => Ok(CliAction::ProjectList),
+            Some("remove") if rest.len() == 2 => Ok(CliAction::ProjectRemove(rest[1].clone())),
+            Some("add") => {
+                let (mut path, mut name, mut desc, mut favorite) =
+                    (None, None, String::new(), false);
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--path" => path = Some(next_flag_val(rest, &mut i, "--path")?),
+                        "--name" => name = Some(next_flag_val(rest, &mut i, "--name")?),
+                        "--desc" => desc = next_flag_val(rest, &mut i, "--desc")?,
+                        "--favorite" => favorite = true,
+                        other => return Err(format!("project add 未知参数：{other}")),
+                    }
+                    i += 1;
+                }
+                Ok(CliAction::ProjectAdd {
+                    path: path.ok_or("project add 缺少 --path")?,
+                    name,
+                    desc,
+                    favorite,
+                })
+            }
+            _ => Err("project 子命令仅支持 list | add | remove <ID>".into()),
+        },
+        "identity" => match rest.first().map(String::as_str) {
+            Some("list") if rest.len() == 1 => Ok(CliAction::IdentityList),
+            Some("remove") if rest.len() == 2 => Ok(CliAction::IdentityRemove(rest[1].clone())),
+            Some("add") => {
+                let (mut name, mut agent_id) = (None, None);
+                let (mut mode, mut policy, mut thinking) =
+                    ("read".to_string(), "auto_read".to_string(), "high".to_string());
+                let (mut model, mut desc, mut prompt, mut worktree) =
+                    (String::new(), String::new(), String::new(), false);
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--name" => name = Some(next_flag_val(rest, &mut i, "--name")?),
+                        "--agent" => agent_id = Some(next_flag_val(rest, &mut i, "--agent")?),
+                        "--mode" => mode = next_flag_val(rest, &mut i, "--mode")?,
+                        "--policy" => policy = next_flag_val(rest, &mut i, "--policy")?,
+                        "--thinking" => thinking = next_flag_val(rest, &mut i, "--thinking")?,
+                        "--model" => model = next_flag_val(rest, &mut i, "--model")?,
+                        "--desc" => desc = next_flag_val(rest, &mut i, "--desc")?,
+                        "--prompt" => prompt = next_flag_val(rest, &mut i, "--prompt")?,
+                        "--worktree" => worktree = true,
+                        other => return Err(format!("identity add 未知参数：{other}")),
+                    }
+                    i += 1;
+                }
+                if !matches!(mode.as_str(), "read" | "write") {
+                    return Err(format!("--mode 仅支持 read 或 write，收到：{mode}"));
+                }
+                if !matches!(policy.as_str(), "ask" | "auto_read" | "allow_all") {
+                    return Err(format!(
+                        "--policy 仅支持 ask / auto_read / allow_all，收到：{policy}"
+                    ));
+                }
+                Ok(CliAction::IdentityAdd {
+                    name: name.ok_or("identity add 缺少 --name")?,
+                    agent_id: agent_id.ok_or("identity add 缺少 --agent <AGENT_ID>")?,
+                    mode,
+                    policy,
+                    thinking,
+                    model,
+                    desc,
+                    prompt,
+                    worktree,
+                })
+            }
+            _ => Err("identity 子命令仅支持 list | add | remove <ID>".into()),
+        },
+        "supervisor" => match rest.first().map(String::as_str) {
+            Some("show") if rest.len() == 1 => Ok(CliAction::SupervisorShow),
+            Some("set") => {
+                let (mut agent_id, mut model, mut thinking, mut profile) =
+                    (None, None, None, None);
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--agent" => agent_id = Some(next_flag_val(rest, &mut i, "--agent")?),
+                        "--model" => model = Some(next_flag_val(rest, &mut i, "--model")?),
+                        "--thinking" => thinking = Some(next_flag_val(rest, &mut i, "--thinking")?),
+                        "--profile" => profile = Some(next_flag_val(rest, &mut i, "--profile")?),
+                        other => return Err(format!("supervisor set 未知参数：{other}")),
+                    }
+                    i += 1;
+                }
+                Ok(CliAction::SupervisorSet {
+                    agent_id,
+                    model,
+                    thinking,
+                    profile,
+                })
+            }
+            _ => Err("supervisor 子命令仅支持 show | set".into()),
+        },
+        other => Err(format!("未知子命令：{other}")),
+    }
+}
+
+fn sync_allow_cwds_to_store(store: &HostStore, cwds: &[PathBuf]) -> Result<usize, String> {
+    if cwds.is_empty() {
+        return Ok(0);
+    }
+    let now_iso = Utc::now().to_rfc3339();
+    let existing_roots = store.list_scan_roots()?;
+    let existing_projects = store.list_projects()?;
+    let mut added = 0usize;
+    for raw in cwds {
+        let abs = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
+        let path_str = abs
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let label = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+        if !existing_roots
+            .iter()
+            .any(|r| r.path.eq_ignore_ascii_case(&path_str))
+        {
+            store.upsert_scan_root(&ScanRoot {
+                id: format!("root-{}", Uuid::new_v4()),
+                path: path_str.clone(),
+                label: label.clone(),
+                created_at: now_iso.clone(),
+            })?;
+        }
+        if !existing_projects
+            .iter()
+            .any(|p| p.path.eq_ignore_ascii_case(&path_str))
+        {
+            store.upsert_project(&Project {
+                id: format!("proj-{}", Uuid::new_v4()),
+                name: label,
+                path: path_str,
+                description: String::new(),
+                is_favorite: true,
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })?;
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+fn run_cli_init(
+    store: &HostStore,
+    allow_cwds: &[PathBuf],
+    with_defaults: bool,
+) -> Result<(), String> {
+    let now_iso = Utc::now().to_rfc3339();
+    let presets = [
+        ("codex", "Codex CLI", "codex-acp", true),
+        ("antigravity", "Antigravity", "agy acp", true),
+        ("claude", "Claude Code", "claude-agent-acp", true),
+        ("pi", "Pi CLI", "pi --mode rpc", false),
+    ];
+    let mut agents = store.list_agents()?;
+    let mut added_agents = 0usize;
+    for (preset, name, cmd, supports_mcp) in presets {
+        if agents.iter().any(|a| a.preset == preset) {
+            continue;
+        }
+        let probe = command::probe_agent(cmd);
+        let available = probe["ok"].as_bool() == Some(true)
+            || probe["found"].as_bool() == Some(true)
+            || probe["resolved"].as_str().is_some_and(|s| !s.is_empty());
+        if !available {
+            // 本机装有原生 codex / claude CLI 但缺少对应 ACP 适配器时给出明确引导
+            let native_cli = match preset {
+                "codex" => Some(("codex", "@agentclientprotocol/codex-acp")),
+                "claude" => Some(("claude", "@agentclientprotocol/claude-agent-acp")),
+                _ => None,
+            };
+            if let Some((native, pkg)) = native_cli {
+                let np = command::probe_agent(native);
+                let native_found = np["ok"].as_bool() == Some(true)
+                    || np["found"].as_bool() == Some(true)
+                    || np["resolved"].as_str().is_some_and(|s| !s.is_empty());
+                if native_found {
+                    println!(
+                        "[chat-host] 提示：检测到本机已安装 `{native}`，但未找到 ACP 适配器 `{cmd}`（{pkg}）。可执行：\n  chat-host agent add --preset {preset} --name \"{name}\" --cmd {cmd}（首次运行时自动通过 npm 安装适配器）"
+                    );
+                }
+            }
+            continue;
+        }
+        let resolved_cmd = probe["resolved"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !cmd.contains(' '))
+            .unwrap_or(cmd)
+            .to_string();
+        let ag = LocalAgent {
+            id: format!("agent-{preset}"),
+            preset: preset.into(),
+            name: name.into(),
+            cmd: resolved_cmd,
+            env: HashMap::new(),
+            default_model: None,
+            model_options: Vec::new(),
+            supports_mcp,
+            supports_supervisor: supports_mcp,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        store.upsert_agent(&ag)?;
+        println!("[chat-host] 已自动登记 Agent：{} ({}) -> {}", ag.name, ag.id, ag.cmd);
+        agents.push(ag);
+        added_agents += 1;
+    }
+
+    let first_sup_agent = agents
+        .iter()
+        .find(|a| a.supports_supervisor && a.supports_mcp)
+        .map(|a| a.id.clone());
+    let mut cfg = store.config().unwrap_or_default();
+    if cfg.agent_id.as_deref().unwrap_or("").is_empty() {
+        if let Some(ref aid) = first_sup_agent {
+            cfg.agent_id = Some(aid.clone());
+            if cfg.thinking_level.is_empty() {
+                cfg.thinking_level = "high".into();
+            }
+            store.set_config(&cfg)?;
+            println!("[chat-host] 已设置默认主管 Agent：{aid}");
+        }
+    }
+
+    if with_defaults {
+        if let Some(default_aid) = first_sup_agent.or_else(|| agents.first().map(|a| a.id.clone())) {
+            let existing = store.list_identities()?;
+            for (id, name, desc, mode, prompt) in [
+                (
+                    "ident-coder",
+                    "Coder",
+                    "实现功能并编写单元测试",
+                    "write",
+                    "你是专注简洁实现的开发工程师。只修改必要文件，补充并运行相关测试验证。",
+                ),
+                (
+                    "ident-reviewer",
+                    "Reviewer",
+                    "只读代码审查，检查边界条件、缺陷与测试覆盖",
+                    "read",
+                    "你是严谨的只读代码审查员。不要修改任何文件，按严重度分级输出含文件行号与复现场景的审查意见。",
+                ),
+            ] {
+                if existing.iter().any(|x| x.name.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                store.upsert_identity(&SubagentIdentity {
+                    id: id.into(),
+                    name: name.into(),
+                    description: desc.into(),
+                    agent_id: Some(default_aid.clone()),
+                    model: String::new(),
+                    thinking_level: "high".into(),
+                    permission_policy: "auto_read".into(),
+                    mode: mode.into(),
+                    use_worktree: false,
+                    system_prompt: prompt.into(),
+                    builtin_tools: vec!["report_progress".into()],
+                    custom_mcp_servers: Vec::new(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                })?;
+                println!("[chat-host] 已创建默认子代理身份：{name} ({mode}, auto_read)");
+            }
+        } else {
+            eprintln!("[chat-host] 警告：未探测到可用本机 Agent，跳过默认子代理身份创建。");
+        }
+    }
+
+    let added_projects = sync_allow_cwds_to_store(store, allow_cwds)?;
+    println!(
+        "[chat-host] 初始化完成：新增 Agent {added_agents} 个（总计 {}），新增项目 {added_projects} 个（总计 {}），子代理身份 {} 个。",
+        agents.len(),
+        store.list_projects()?.len(),
+        store.list_identities()?.len()
+    );
+    Ok(())
+}
+
+fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(), String> {
+    let store = HostStore::open(data_dir)?;
+    let now_iso = Utc::now().to_rfc3339();
+    match action {
+        CliAction::Init {
+            allow_cwds,
+            with_defaults,
+        } => run_cli_init(&store, &allow_cwds, with_defaults),
+        CliAction::Status => {
+            let auth = HostAuthStore::load_from(data_dir.join("host-auth.json"));
+            let cfg = store.config().unwrap_or_default();
+            println!("data_dir: {}", data_dir.display());
+            println!("install_id: {}", crate::install_id());
+            match auth {
+                Some(a) if a.paired() => println!(
+                    "paired: yes (server={}, host_id={}, name={})",
+                    a.server_url,
+                    a.host_id.as_deref().unwrap_or("-"),
+                    a.host_name.as_deref().unwrap_or("-")
+                ),
+                _ => println!("paired: no"),
+            }
+            println!(
+                "supervisor: agent={} model={} thinking={}",
+                cfg.agent_id.as_deref().unwrap_or("(auto)"),
+                if cfg.model.is_empty() { "(default)" } else { &cfg.model },
+                if cfg.thinking_level.is_empty() { "(default)" } else { &cfg.thinking_level }
+            );
+            println!("agents: {}", store.list_agents()?.len());
+            println!("identities: {}", store.list_identities()?.len());
+            println!("projects: {}", store.list_projects()?.len());
+            println!("scan_roots: {}", store.list_scan_roots()?.len());
+            Ok(())
+        }
+        CliAction::AgentList => {
+            for a in store.list_agents()? {
+                println!(
+                    "{}\t{}\t{}\tmcp={}\tcmd={}",
+                    a.id, a.preset, a.name, a.supports_mcp, a.cmd
+                );
+            }
+            Ok(())
+        }
+        CliAction::AgentAdd {
+            id,
+            preset,
+            name,
+            cmd,
+            model,
+        } => {
+            let is_pi = preset.eq_ignore_ascii_case("pi")
+                || cmd.to_ascii_lowercase().contains("pi --mode rpc");
+            let aid = id.unwrap_or_else(|| format!("agent-{}", Uuid::new_v4()));
+            store.upsert_agent(&LocalAgent {
+                id: aid.clone(),
+                preset,
+                name: name.clone(),
+                cmd,
+                env: HashMap::new(),
+                default_model: model,
+                model_options: Vec::new(),
+                supports_mcp: !is_pi,
+                supports_supervisor: !is_pi,
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })?;
+            println!("已保存 Agent：{name} ({aid})");
+            Ok(())
+        }
+        CliAction::AgentRemove(id) => {
+            store.delete_agent(&id)?;
+            println!("已删除 Agent：{id}");
+            Ok(())
+        }
+        CliAction::ProjectList => {
+            for p in store.list_projects()? {
+                println!(
+                    "{}\t{}\tfav={}\t{}",
+                    p.id, p.name, p.is_favorite, p.path
+                );
+            }
+            Ok(())
+        }
+        CliAction::ProjectAdd {
+            path,
+            name,
+            desc,
+            favorite,
+        } => {
+            let pb = PathBuf::from(&path);
+            let abs = std::fs::canonicalize(&pb).unwrap_or(pb);
+            let clean = abs
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            let pname = name.unwrap_or_else(|| {
+                abs.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project")
+                    .to_string()
+            });
+            let pid = format!("proj-{}", Uuid::new_v4());
+            store.upsert_project(&Project {
+                id: pid.clone(),
+                name: pname.clone(),
+                path: clean,
+                description: desc,
+                is_favorite: favorite,
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })?;
+            println!("已保存项目：{pname} ({pid})");
+            Ok(())
+        }
+        CliAction::ProjectRemove(id) => {
+            store.delete_project(&id)?;
+            println!("已删除项目：{id}");
+            Ok(())
+        }
+        CliAction::IdentityList => {
+            for x in store.list_identities()? {
+                println!(
+                    "{}\t{}\tmode={}\tpolicy={}\tagent={}\tthinking={}",
+                    x.id,
+                    x.name,
+                    x.mode,
+                    x.permission_policy,
+                    x.agent_id.as_deref().unwrap_or("-"),
+                    x.thinking_level
+                );
+            }
+            Ok(())
+        }
+        CliAction::IdentityAdd {
+            name,
+            agent_id,
+            mode,
+            policy,
+            thinking,
+            model,
+            desc,
+            prompt,
+            worktree,
+        } => {
+            if store.get_agent(&agent_id)?.is_none() {
+                return Err(format!("指定的 Agent 不存在：{agent_id}（请先执行 chat-host agent list）"));
+            }
+            let iid = format!("ident-{}", Uuid::new_v4());
+            store.upsert_identity(&SubagentIdentity {
+                id: iid.clone(),
+                name: name.clone(),
+                description: desc,
+                agent_id: Some(agent_id),
+                model,
+                thinking_level: thinking,
+                permission_policy: policy,
+                mode,
+                use_worktree: worktree,
+                system_prompt: prompt,
+                builtin_tools: vec!["report_progress".into()],
+                custom_mcp_servers: Vec::new(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })?;
+            println!("已保存子代理身份：{name} ({iid})");
+            Ok(())
+        }
+        CliAction::IdentityRemove(id) => {
+            store.delete_identity(&id)?;
+            println!("已删除子代理身份：{id}");
+            Ok(())
+        }
+        CliAction::SupervisorShow => {
+            let cfg = store.config().unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
+            );
+            Ok(())
+        }
+        CliAction::SupervisorSet {
+            agent_id,
+            model,
+            thinking,
+            profile,
+        } => {
+            let mut cfg: SupervisorLocalConfig = store.config().unwrap_or_default();
+            if let Some(aid) = agent_id {
+                if aid.is_empty() {
+                    cfg.agent_id = None;
+                } else {
+                    let ag = store
+                        .get_agent(&aid)?
+                        .ok_or_else(|| format!("指定的 Agent 不存在：{aid}"))?;
+                    if !ag.supports_supervisor || !ag.supports_mcp {
+                        return Err(format!("Agent {aid} 不支持主管模式（需支持 MCP）"));
+                    }
+                    cfg.agent_id = Some(aid);
+                }
+            }
+            if let Some(m) = model {
+                cfg.model = m;
+            }
+            if let Some(t) = thinking {
+                cfg.thinking_level = t;
+            }
+            if let Some(p) = profile {
+                cfg.profile_md = p;
+            }
+            store.set_config(&cfg)?;
+            println!("已更新主管本地配置。");
+            Ok(())
+        }
+        CliAction::Help | CliAction::Run(_) => Ok(()),
+    }
+}
+
+pub fn run_cli() {
+    let raw: Vec<String> = std::env::args().collect();
+    let action = match parse_cli_args(&raw) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("参数错误：{err}\n\n{CLI_USAGE}");
+            std::process::exit(1);
+        }
+    };
+    let run_args = match action {
+        CliAction::Help => {
+            println!("{CLI_USAGE}");
+            return;
+        }
+        CliAction::Run(r) => r,
+        other => {
+            if let Err(err) = execute_cli_store_action(other, &host_data_dir()) {
+                eprintln!("执行失败：{err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    };
+
     let options = HostRuntimeOptions {
-        server_url: server.clone(),
-        host_name: name.clone(),
-        trust_agents: args.iter().any(|arg| arg == "--trust-agents"),
-        allow_cwds: args
-            .windows(2)
-            .filter(|pair| pair[0] == "--allow-cwd")
-            .map(|pair| PathBuf::from(&pair[1]))
-            .collect(),
-        grace: Duration::from_secs(
-            value("--grace-secs")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(90),
-        ),
+        server_url: run_args.server.clone(),
+        host_name: run_args.name.clone(),
+        trust_agents: run_args.trust_agents,
+        allow_cwds: run_args.allow_cwds.clone(),
+        grace: Duration::from_secs(run_args.grace_secs),
     };
     let runtime = HostRuntime::with_options(options);
+    runtime.set_callbacks(Arc::new(CliLogCallbacks));
+    if !run_args.allow_cwds.is_empty() {
+        let _ = sync_allow_cwds_to_store(&runtime.store, &run_args.allow_cwds);
+    }
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     else {
         eprintln!("无法创建 host runtime");
-        return;
+        std::process::exit(1);
     };
-    rt.block_on(async move {
-        if let (Some(server_url), Some(code)) = (server.as_deref(), pair.as_deref()) {
-            if let Err(error) = runtime.pair(server_url, code, name.as_deref()).await {
-                eprintln!("配对失败：{error}");
-                return;
+    let exit_code = rt.block_on(async move {
+        if let (Some(server_url), Some(code)) = (run_args.server.as_deref(), run_args.pair.as_deref())
+        {
+            match runtime
+                .pair(server_url, code, run_args.name.as_deref())
+                .await
+            {
+                Ok(st) => println!(
+                    "[chat-host] 配对成功：host_id={} server={server_url}",
+                    st.host_id.as_deref().unwrap_or("-")
+                ),
+                Err(error) => {
+                    eprintln!("配对失败：{error}");
+                    return 1;
+                }
+            }
+            if run_args.no_run {
+                return 0;
             }
         }
-        if let (Some(server_url), Some(host_token)) = (server.as_deref(), token.as_deref()) {
+        if let (Some(server_url), Some(host_token)) =
+            (run_args.server.as_deref(), run_args.token.as_deref())
+        {
             let store = HostAuthStore {
                 server_url: server_url.trim_end_matches('/').into(),
                 host_id: None,
                 host_token: Some(host_token.into()),
                 access_token: String::new(),
                 refresh_token: None,
-                host_name: name.clone(),
+                host_name: run_args.name.clone(),
             };
             if let Err(error) = store.save() {
                 eprintln!("保存宿主凭据失败：{error}");
-                return;
+                return 1;
             }
             runtime.set_auth(store);
+            if run_args.no_run {
+                return 0;
+            }
         }
         if let Err(error) = runtime.start_embedded() {
             eprintln!("启动宿主失败：{error}");
-            return;
+            return 1;
         }
-        std::future::pending::<()>().await;
+        runtime.wait_for_connection_exit().await;
+        if let Some(err) = runtime.status().last_error {
+            eprintln!("[chat-host] 宿主已退出：{err}");
+            return 1;
+        }
+        0
     });
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }
 
 #[cfg(test)]
@@ -1799,6 +2780,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+            subagent_mode: None,
         };
         let err = rt.authorize_legacy_prompt(&mut msg).await.unwrap_err();
         assert_eq!(msg.permission_policy, "auto_read");
@@ -1949,6 +2931,91 @@ mod tests {
         assert_eq!(tools.read_only.get_subagent(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
         assert_eq!(tools.read_only.read_subagent_output(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
         assert_eq!(tools.read_only.read_subagent_diff(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_ui_pair_command_and_rejects_unknown_flags() {
+        let ui_cmd: Vec<String> = [
+            "chat-host",
+            "pair",
+            "--server",
+            "http://127.0.0.1:28080",
+            "--code",
+            "ACP-1234",
+            "--name",
+            "DevBox",
+            "--no-run",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        match parse_cli_args(&ui_cmd).expect("UI pair cmd should parse") {
+            CliAction::Run(r) => {
+                assert_eq!(r.server.as_deref(), Some("http://127.0.0.1:28080"));
+                assert_eq!(r.pair.as_deref(), Some("ACP-1234"));
+                assert_eq!(r.name.as_deref(), Some("DevBox"));
+                assert!(r.no_run);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let legacy: Vec<String> = [
+            "chat-host",
+            "--server",
+            "http://127.0.0.1:28080",
+            "--pair",
+            "ACP-9999",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(matches!(parse_cli_args(&legacy), Ok(CliAction::Run(_))));
+
+        let bad: Vec<String> = ["chat-host", "--bogus"].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&bad).is_err());
+
+        let missing_code: Vec<String> = ["chat-host", "pair", "--server", "http://127.0.0.1:28080"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_cli_args(&missing_code).is_err());
+
+        assert!(is_fatal_ws_close_code(4003));
+        assert!(!is_fatal_ws_close_code(1013));
+    }
+
+    #[tokio::test]
+    async fn remote_rpc_redacts_subagent_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("chat-redact-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-path".into(),
+                conversation_id: "c1".into(),
+                project_name: "demo".into(),
+                cwd: r"C:\Users\alice\secret\demo".into(),
+                worktree_path: Some(r"C:\Users\alice\.chat-worktrees\wt1".into()),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let detail = rt
+            .handle_rpc("subagent_detail", json!({ "run_id": "run-path" }))
+            .await
+            .unwrap();
+        assert_eq!(detail["run"]["project_name"], "demo");
+        assert_eq!(detail["run"]["cwd"], "");
+        assert!(detail["run"]["worktree_path"].is_null());
+
+        let list = rt
+            .handle_rpc("subagent_list", json!({ "conversation_id": "c1" }))
+            .await
+            .unwrap();
+        assert_eq!(list["runs"][0]["cwd"], "");
+        assert!(list["runs"][0]["worktree_path"].is_null());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

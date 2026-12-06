@@ -673,13 +673,26 @@ export default function SupervisorConfigModal({
 
         {!isLocal && tab !== "general" && (
           <div className="sup-offline-banner" role="status">
-            {remoteOnline ? (
+            {!existing ? (
+              host.online ? (
+                <>
+                  宿主机 <strong>@{host.name}</strong> 当前在线；请先在「基础与路由」中创建主管，随后可在此查看脱敏只读摘要。修改本地配置请前往宿主机桌面端或使用{" "}
+                  <code className="sup-mono">chat-host</code> CLI。
+                </>
+              ) : (
+                <>
+                  请先在「基础与路由」中创建主管，并在宿主机 <strong>@{host.name}</strong> 上线后查看脱敏只读摘要。
+                </>
+              )
+            ) : remoteOnline ? (
               <>
-                <strong>只读预览</strong> · 已通过安全 RPC 拉取 <strong>@{host.name}</strong> 的脱敏摘要（隐藏命令、环境变量与本机路径），修改请前往宿主机桌面客户端。
+                <strong>只读预览</strong> · 已通过安全 RPC 拉取 <strong>@{host.name}</strong> 的脱敏摘要（隐藏命令、环境变量与本机路径），修改请前往宿主机桌面客户端或使用{" "}
+                <code className="sup-mono">chat-host</code> CLI。
               </>
             ) : (
               <>
-                宿主机 <strong>@{host.name}</strong> 当前离线或未连线；连线后可在此查看脱敏只读摘要，修改子代理身份、常用项目、定时与审批规则请前往宿主机桌面客户端。
+                宿主机 <strong>@{host.name}</strong> 当前离线或未连线；连线后可在此查看脱敏只读摘要，修改子代理身份、常用项目、定时与审批规则请前往宿主机桌面客户端或使用{" "}
+                <code className="sup-mono">chat-host</code> CLI。
               </>
             )}
           </div>
@@ -773,7 +786,7 @@ export default function SupervisorConfigModal({
                 </div>
               </div>
 
-              {!existing && (
+              {!existing ? (
                 <div className="sup-field">
                   <label htmlFor={`${idPrefix}-billing`}>配额归属</label>
                   <select
@@ -784,6 +797,35 @@ export default function SupervisorConfigModal({
                     <option value="me">个人主机（计入我的配额）</option>
                     <option value="team">团队主机（无单人归属）</option>
                   </select>
+                </div>
+              ) : (
+                <div className="sup-field-row">
+                  <div className="sup-field">
+                    <span className="sup-label-txt">配额归属</span>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+                      <span className="acp-chip" data-testid="supervisor-billing-readonly">
+                        {existing.billing_user_id
+                          ? "个人主机（计入归属人配额）"
+                          : "团队主机（无单人归属）"}
+                      </span>
+                    </div>
+                  </div>
+                  {!isLocal && remoteSummary?.host_online && remoteSummary.supervisor_agent_name && (
+                    <div className="sup-field">
+                      <span className="sup-label-txt">宿主机主管 Agent（只读摘要）</span>
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+                        <span className="acp-chip">{remoteSummary.supervisor_agent_name}</span>
+                        <span className="acp-chip">
+                          {remoteSummary.supervisor_model?.trim() || "默认模型"}
+                        </span>
+                        {remoteSummary.supervisor_thinking_level && (
+                          <span className="acp-chip">
+                            思考: {remoteSummary.supervisor_thinking_level}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1839,6 +1881,10 @@ export default function SupervisorConfigModal({
             <div className="sup-form-stack" data-testid={`sup-remote-summary-${tab}`}>
               {summaryLoading && !remoteSummary ? (
                 <div className="muted sup-empty-pad">正在从宿主机拉取只读摘要…</div>
+              ) : !existing ? (
+                <div className="muted sup-empty-pad">
+                  尚未启用主管，请先在「基础与路由」标签页点击「创建主管」。
+                </div>
               ) : !remoteOnline ? (
                 <div className="muted sup-empty-pad">
                   宿主机当前离线，暂无可预览的配置摘要。
@@ -1859,7 +1905,14 @@ export default function SupervisorConfigModal({
                           )}
                         </div>
                         <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                          {it.model && <span className="acp-chip">{it.model}</span>}
+                          {(it.agent_name || it.agent_preset) && (
+                            <span className="acp-chip">
+                              Agent: {it.agent_name || it.agent_preset}
+                            </span>
+                          )}
+                          <span className="acp-chip">
+                            模型: {it.model?.trim() ? it.model : "默认"}
+                          </span>
                           <span className="acp-chip">思考: {it.thinking_level || "默认"}</span>
                           <span className="acp-chip">
                             {it.mode === "write"
@@ -1879,8 +1932,11 @@ export default function SupervisorConfigModal({
               ) : tab === "projects" ? (
                 <>
                   <div className="muted" style={{ fontSize: 12.5 }}>
-                    已登记本机 Agent：{remoteSummary!.agent_count} 个 · 扫描根目录：
-                    {remoteSummary!.scan_roots_count} 个（绝对路径已脱敏）
+                    已登记本机 Agent：{remoteSummary!.agent_count} 个
+                    {remoteSummary!.agents && remoteSummary!.agents.length > 0
+                      ? `（${remoteSummary!.agents.map((a) => a.name).join("、")}）`
+                      : ""}{" "}
+                    · 扫描根目录：{remoteSummary!.scan_roots_count} 个（绝对路径已脱敏）
                   </div>
                   {remoteSummary!.projects.length === 0 ? (
                     <div className="muted sup-empty-pad">宿主机暂未收藏常用项目</div>

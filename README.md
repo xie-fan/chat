@@ -20,7 +20,7 @@
 - 链接与代码：消息里的链接可点击（桌面端用系统浏览器打开），支持行内代码和带复制按钮的代码块
 - 暗色模式与主题色：跟随系统 / 浅色 / 深色一键切换，提供靛蓝 / 翡翠绿 / 深海蓝三套强调色
 - 多账号登录与秒级切换：支持同服多身份或跨服务器账号管理，一键切换会话身份
-- ACP 智能体工作区（Desktop + Headless CLI）：`@Host（宿主机器）→ 工作目录（cwd）→ 多并发会话` 管理本地 Claude Code / Codex / Gemini / OpenCode 等 ACP CLI Agent，支持流式输出、执行计划、终端回显、Git 分支切换与四态工具审批；桌面端登录后自动托管本机接入，远程主机可用 `--acp-host --server <URL> --token <JWT>` 无头接入
+- ACP 智能体工作区与机器主管（Desktop + Headless CLI）：`@Host（宿主机器）→ 工作目录（cwd）→ 多并发会话` 管理本地 Claude Code / Codex / Antigravity / Pi 等 CLI Agent，支持流式输出、执行计划、终端回显、Git 分支切换与四态工具审批；桌面端可独立配对本机嵌入式宿主，无头服务器可在「设置 → Agent 配置」生成配对码后执行 `chat-host pair --server <URL> --code <CODE>` 接入，并用 `chat-host init --with-defaults --allow-cwd <项目目录>` 自动探测本机 Agent 与初始化默认身份
 - 存储配额：管理员可设每人附件总量上限，「设置 → 通用设置」显示已用空间
 - 注册开关：管理员可切换开放注册 / 邀请码 / 关闭注册，并可签发、撤销邀请码
 - 登录设备与改密：可查看本账号的登录设备并移出；自助改密码后其他设备立即下线

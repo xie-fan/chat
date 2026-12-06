@@ -528,6 +528,10 @@ pub enum WsOut {
         label: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thinking_requested: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thinking_actual: Option<String>,
         #[serde(default)]
         is_error: bool,
         ts: i64,

@@ -190,14 +190,30 @@ impl HostAuthStore {
         host_name: Option<&str>,
     ) -> Result<Self, String> {
         let base = Self::validate_server_url(server_url)?;
+        let install_id = crate::install_id();
         let resp = client
             .post(endpoint(&base, "/v1/acp/hosts/pair"))
-            .json(&json!({"code": code, "host_name": host_name}))
+            .json(&json!({
+                "code": code,
+                "host_name": host_name,
+                "install_id": install_id,
+                "os": crate::host_os_label(),
+                "roots": [],
+            }))
             .send()
             .await
             .map_err(req_err)?;
         if !resp.status().is_success() {
-            return Err(format!("宿主配对返回状态 {}", resp.status()));
+            let status = resp.status();
+            let detail = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string));
+            return Err(match detail {
+                Some(msg) if !msg.is_empty() => format!("宿主配对返回状态 {status}：{msg}"),
+                _ => format!("宿主配对返回状态 {status}"),
+            });
         }
         let value: Value = resp.json().await.map_err(req_err)?;
         let access = value["access_token"]

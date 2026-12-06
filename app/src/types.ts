@@ -364,6 +364,8 @@ export type WsOut =
       phase: string;
       label: string;
       detail?: string | null;
+      thinking_requested?: string | null;
+      thinking_actual?: string | null;
       is_error?: boolean;
       ts: number;
     }
@@ -842,6 +844,8 @@ export interface SupervisorSummaryView {
     id: string;
     name: string;
     description: string;
+    agent_name?: string | null;
+    agent_preset?: string | null;
     model: string;
     thinking_level: string;
     mode: "read" | "write" | string;
@@ -873,6 +877,17 @@ export interface SupervisorSummaryView {
     decision: string;
   }>;
   agent_count: number;
+  agents?: Array<{
+    id: string;
+    name: string;
+    preset: string;
+    default_model?: string | null;
+    supports_mcp: boolean;
+  }>;
+  supervisor_agent_name?: string | null;
+  supervisor_agent_preset?: string | null;
+  supervisor_model?: string | null;
+  supervisor_thinking_level?: string | null;
 }
 
 export interface HostGrantView {
@@ -925,6 +940,8 @@ export interface SupervisorApprovalView {
   subagent_run_id?: string | null;
   identity_name: string;
   project_name: string;
+  /** 仅本机桌面端 IPC 事件携带完整工作目录；远端服务端保持脱敏为空 */
+  cwd?: string | null;
   tool_kind: string;
   tool_title: string;
   command_preview: string;

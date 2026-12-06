@@ -409,6 +409,18 @@ pub async fn broadcast_supervisor_activity(st: &SharedState, host_id: Uuid, v: &
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let thinking_requested = v
+        .get("thinking_requested")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let thinking_actual = v
+        .get("thinking_actual")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
     let ts = v
         .get("ts")
@@ -422,6 +434,8 @@ pub async fn broadcast_supervisor_activity(st: &SharedState, host_id: Uuid, v: &
         phase: phase.clone(),
         label: label.clone(),
         detail: full_detail,
+        thinking_requested,
+        thinking_actual,
         is_error,
         ts,
     })
@@ -433,6 +447,8 @@ pub async fn broadcast_supervisor_activity(st: &SharedState, host_id: Uuid, v: &
         phase,
         label,
         detail: None,
+        thinking_requested: None,
+        thinking_actual: None,
         is_error,
         ts,
     })

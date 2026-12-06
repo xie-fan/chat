@@ -43,6 +43,7 @@ import type {
   ConversationView,
   MemberView,
   MessageView,
+  SupervisorSummaryView,
   PinEntry,
   ReplyPreview,
   SubagentRefView,
@@ -52,6 +53,7 @@ import { discardSend, retrySend, sendChat,
   sendMeeting, sendTyping } from "../../ws";
 import { confirmDialog } from "../Modal";
 import RichText from "../../richText";
+import { AcpMarkdown } from "../acp/AcpMarkdown";
 import AnnouncementBar from "./AnnouncementBar";
 import AttachmentImage from "./AttachmentImage";
 import AudioBubble from "./AudioBubble";
@@ -472,6 +474,107 @@ export default function ChatView() {
     }
     throw new Error("当前离线且非本机宿主，无法提交审批");
   };
+
+  const [cancellingBrain, setCancellingBrain] = useState(false);
+  const [starterSummary, setStarterSummary] = useState<SupervisorSummaryView | null>(null);
+  const activeConvMsgCount = activeConvObj ? (s.messages[activeConvObj.id]?.length ?? 0) : 0;
+
+  useEffect(() => {
+    setCancellingBrain(false);
+  }, [activeConvObj?.id, activeConvObj ? s.supervisorActivity[activeConvObj.id]?.run_id : undefined]);
+
+  useEffect(() => {
+    if (!activeConvObj || activeConvObj.kind !== "dm" || !activeSupervisor || activeConvMsgCount > 0) {
+      setStarterSummary(null);
+      return;
+    }
+    let cancelled = false;
+    const localHost = isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
+    if (localHost) {
+      void Promise.all([hostBridge.listIdentities(), hostBridge.listProjects()])
+        .then(([ids, projs]) => {
+          if (cancelled) return;
+          setStarterSummary({
+            host_online: true,
+            identities: ids.map((it) => ({
+              id: it.id,
+              name: it.name,
+              description: it.description,
+              model: it.model,
+              thinking_level: it.thinking_level,
+              mode: it.mode,
+              permission_policy: it.permission_policy,
+              use_worktree: it.use_worktree,
+              mcp_count: it.custom_mcp_servers?.length ?? 0,
+            })),
+            projects: projs.map((p) => ({
+              id: p.id,
+              name: p.name,
+              description: p.description,
+              is_favorite: p.is_favorite,
+            })),
+            scan_roots_count: 0,
+            schedules: [],
+            permission_rules: [],
+            agent_count: s.localAgents.length,
+          });
+        })
+        .catch(() => {});
+    } else if (activeSupervisor.host_online) {
+      void supervisors
+        .summary(activeSupervisor.bot_user_id)
+        .then((sum) => {
+          if (!cancelled) setStarterSummary(sum);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeConvObj?.id,
+    activeConvObj?.kind,
+    activeSupervisor?.bot_user_id,
+    activeSupervisor?.host_id,
+    activeSupervisor?.host_online,
+    activeSupervisorHost?.id,
+    activeConvMsgCount,
+    s.localAgents.length,
+  ]);
+
+  const handleCancelBrainRun = async (convId: string, runId?: string) => {
+    if (cancellingBrain) return;
+    setCancellingBrain(true);
+    try {
+      const localHost = isLocalAcpHost(activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+      if (localHost) {
+        await hostBridge.cancelBrainRun({
+          runId: runId ?? null,
+          conversationId: convId,
+          cancelSubagents: false,
+          reason: "用户手动停止",
+        });
+      } else if (activeSupervisor) {
+        await supervisors.cancelBrainRun(activeSupervisor.bot_user_id, {
+          runId,
+          conversationId: convId,
+          cancelSubagents: false,
+          reason: "用户手动停止",
+        });
+      }
+      const runningSubs = s.subagentRuns.filter(
+        (r) => r.conversation_id === convId && isSubagentActive(r.status),
+      ).length;
+      setHint(
+        runningSubs > 0
+          ? `已请求停止主管执行（仍有 ${runningSubs} 个子代理在运行，可在右侧「子代理」栏单独取消）`
+          : "已请求停止主管执行",
+      );
+    } catch (e) {
+      setMutErr(e instanceof Error ? e.message : "停止主管执行失败");
+      setCancellingBrain(false);
+    }
+  };
   // 点按/右键手势追踪（触屏 tap → 动作面板；contextmenu 只对鼠标/笔放行）
   const tapStart = useRef<{ x: number; y: number; t: number; type: string } | null>(null);
   // pointerup 记下的完整手势，交给随后的 click 判定（开面板挪到 click 阶段——幽灵点击修复）
@@ -772,12 +875,24 @@ export default function ChatView() {
       .finally(() => historyInflight.delete(conv.id));
   }, [conv?.id]);
 
-  // 新消息滚到底（若本来就在底部）
+  // 新消息 / 主管步骤条 / 审批条 / 输入态出现时滚到底（若本来就在底部）
+  const activeStep = conv ? s.supervisorActivity[conv.id] : undefined;
+  const localApprovalCount = conv ? (s.localApprovals[conv.id]?.length ?? 0) : 0;
+  const typingTs = conv ? s.typing[conv.id]?.ts : undefined;
   useEffect(() => {
     if (stickBottom.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [msgs.length, conv?.id]);
+  }, [
+    msgs.length,
+    conv?.id,
+    activeStep?.ts,
+    activeStep?.phase,
+    activeStep?.label,
+    activeStep?.is_error,
+    localApprovalCount,
+    typingTs,
+  ]);
 
   // V2 P3-1：消费全局搜索跳转 —— 会话打开后定位并闪烁目标消息，随后清空
   useEffect(() => {
@@ -2110,8 +2225,118 @@ export default function ChatView() {
               };
             });
           const displayMsgs = syntheticReplies.length > 0 ? [...msgs, ...syntheticReplies] : msgs;
+          if (
+            displayMsgs.length === 0 &&
+            conv.kind === "dm" &&
+            activeSupervisor &&
+            !s.supervisorActivity[conv.id]
+          ) {
+            const starterProjects = starterSummary?.projects ?? [];
+            const starterIdentities = starterSummary?.identities ?? [];
+            const primaryProj = starterProjects[0]?.name || "<项目名>";
+            const coderName =
+              starterIdentities.find((x) => x.mode === "write")?.name || "Coder";
+            const reviewerName =
+              starterIdentities.find((x) => x.mode === "read")?.name || "Reviewer";
+            const fillStarter = (prompt: string) => {
+              setText(prompt);
+              setDraft(conv.id, prompt);
+              window.requestAnimationFrame(() => taRef.current?.focus());
+            };
+            return (
+              <div className="sup-empty-starter" data-testid="supervisor-empty-starter">
+                <div className="sup-empty-starter-head">
+                  <div className="avatar sm sup-avatar">
+                    <CpuIcon size={16} />
+                  </div>
+                  <div>
+                    <div className="sup-empty-starter-title">{activeSupervisor.display_name}</div>
+                    <div className="sup-empty-starter-sub">
+                      @{activeSupervisor.username} · 宿主 @{activeSupervisor.host_name}
+                      {activeSupervisor.host_online ? " · 在线" : " · 离线"}
+                    </div>
+                  </div>
+                </div>
+                {(starterProjects.length > 0 || starterIdentities.length > 0) && (
+                  <div className="sup-empty-starter-chips">
+                    {starterProjects.slice(0, 6).map((p) => (
+                      <span key={p.id} className="acp-chip" title={p.description || undefined}>
+                        项目: {p.name}
+                      </span>
+                    ))}
+                    {starterIdentities.slice(0, 6).map((it) => (
+                      <span key={it.id} className="acp-chip" title={it.description || undefined}>
+                        {it.name}（{it.mode === "write" ? "读写" : "只读"}）
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="sup-empty-starter-prompts">
+                  <button
+                    type="button"
+                    className="sup-starter-btn"
+                    onClick={() =>
+                      fillStarter(
+                        `请在 ${primaryProj} 项目中让 ${coderName} 实现一个小功能并补充单元测试，完成后让 ${reviewerName} 做只读 code review 并给出总结。`,
+                      )
+                    }
+                  >
+                    <strong>开发 + Review 闭环</strong>
+                    <span>派发 {coderName} 实现并由 {reviewerName} 审查</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sup-starter-btn"
+                    onClick={() =>
+                      fillStarter(
+                        `请让 ${reviewerName} 对 ${primaryProj} 当前未提交改动做只读 code review，重点检查边界条件、回归风险与测试覆盖。`,
+                      )
+                    }
+                  >
+                    <strong>只读 Code Review</strong>
+                    <span>检查 {primaryProj} 的 diff 与边界缺陷</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sup-starter-btn"
+                    onClick={() =>
+                      fillStarter(
+                        `请帮我梳理 ${primaryProj} 的目录结构、核心入口和本地启动/测试命令。`,
+                      )
+                    }
+                  >
+                    <strong>熟悉项目结构</strong>
+                    <span>快速定位入口文件与验证命令</span>
+                  </button>
+                </div>
+              </div>
+            );
+          }
+          const supervisorSenderIds = new Set<string>();
+          for (const sup of s.supervisors) supervisorSenderIds.add(sup.bot_user_id);
+          if (conv.kind === "dm" && isSupervisorUser(conv.peer)) {
+            supervisorSenderIds.add(conv.peer!.id);
+          }
+          for (const mem of members) {
+            if (isSupervisorUser(mem.user)) supervisorSenderIds.add(mem.user.id);
+          }
+          // 同一 run_id 若在多条连续主管消息（派发/追问/汇报）中重复出现，仅在最新一条下展示紧凑小标签。
+          const latestRefIndex = new Map<string, number>();
+          displayMsgs.forEach((msgItem, idx) => {
+            if (isTombstone(msgItem) || !msgItem.subagent_refs?.length) return;
+            for (const r of msgItem.subagent_refs) {
+              latestRefIndex.set(r.run_id, idx);
+            }
+          });
           return displayMsgs.map((m, i) => {
           const mine = isOwnMessage(m, s.me?.id);
+          const isSupervisorMsg =
+            !mine &&
+            (supervisorSenderIds.has(m.sender_id) || (m.subagent_refs?.length ?? 0) > 0);
+          const visibleSubagentRefs =
+            !isTombstone(m) && m.subagent_refs?.length
+              ? m.subagent_refs.filter((r) => latestRefIndex.get(r.run_id) === i)
+              : [];
           const pending = m.id.startsWith("client:");
           const prev = displayMsgs[i - 1];
           const grouped = inBubbleGroup(m, prev);
@@ -2206,8 +2431,10 @@ export default function ChatView() {
                     <div className="msg-sender">{m.sender_name}</div>
                   )}
                   <div className="bubble-wrap">
-                    {/* UI6：悬停显示时间 + 回复/复制/转发/更多 */}
-                    {!FEATURE_HOVER_TOOLBAR && !isTombstone(m) && (
+                    {/* UI6：悬停显示时间 + 回复/复制/转发/更多（审批条内置复制与详情入口，不叠加浮动栏以免遮挡「审批」角标） */}
+                    {!FEATURE_HOVER_TOOLBAR &&
+                      !isTombstone(m) &&
+                      m.kind !== "supervisor_approval" && (
                       <div className="msg-actions" data-testid="msg-hover-actions">
                         <button type="button" title="回复" aria-label="回复" onClick={() => startReply(m)}>↩</button>
                         <button type="button" title="复制" aria-label="复制" onClick={() => void doCopy(m)}>复制</button>
@@ -2348,6 +2575,10 @@ export default function ChatView() {
                             ? "is-approval"
                             : ""
                         } ${
+                          isSupervisorMsg && !m.forwarded_from && m.kind === "text"
+                            ? "is-supervisor-md"
+                            : ""
+                        } ${
                           m.mentions.includes(s.me?.id ?? "") ? "mentioned" : ""
                         } ${flashId === m.id ? "flash" : ""}`}
                       >
@@ -2483,14 +2714,17 @@ export default function ChatView() {
                             onErr={setMutErr}
                           />
                         ) : (
-                          showText(m) && (
-                            <RichText
-                              text={m.content}
-                              mentions={m.forwarded_from || !m.mentions.length ? false : new Set(
-                                members.filter(({ user }) => m.mentions.includes(user.id)).map(({ user }) => user.username),
-                              )}
-                            />
-                          )
+                          showText(m) &&
+                            (isSupervisorMsg && !m.forwarded_from && m.mentions.length === 0 ? (
+                              <AcpMarkdown text={m.content} />
+                            ) : (
+                              <RichText
+                                text={m.content}
+                                mentions={m.forwarded_from || !m.mentions.length ? false : new Set(
+                                  members.filter(({ user }) => m.mentions.includes(user.id)).map(({ user }) => user.username),
+                                )}
+                              />
+                            ))
                         )}
                         {m.edited_at && <span className="edited-mark">（已编辑）</span>}
                         {m.local_sync_status && m.local_sync_status !== "synced" && (
@@ -2507,9 +2741,9 @@ export default function ChatView() {
                         )}
                       </div>
                     )}
-                    {!isTombstone(m) && (m.subagent_refs?.length ?? 0) > 0 && (
+                    {visibleSubagentRefs.length > 0 && (
                       <SubagentRefPills
-                        refs={m.subagent_refs!}
+                        refs={visibleSubagentRefs}
                         liveRuns={s.subagentRuns}
                         onOpenSubagent={(ref) =>
                           setSupDrawer({
@@ -2583,18 +2817,39 @@ export default function ChatView() {
             />
           </div>
         ))}
-        {s.supervisorActivity[conv.id] && (
-          <SupervisorStepBar
-            supervisorName={
-              activeSupervisor?.display_name ??
-              (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
-              "机器主管"
-            }
-            activity={s.supervisorActivity[conv.id]}
-            onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
-            onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
-          />
-        )}
+        {s.supervisorActivity[conv.id] && (() => {
+          const act = s.supervisorActivity[conv.id];
+          const lastMsg = msgs[msgs.length - 1];
+          const detailText = (act.detail ?? "").trim();
+          const lastContent = lastMsg && !isTombstone(lastMsg) ? lastMsg.content : "";
+          const dupInBubble = Boolean(
+            (act.is_error || act.phase === "error") &&
+              lastContent.includes("主管执行失败") &&
+              (!detailText || lastContent.includes(detailText)),
+          );
+          const canCancelBrain = Boolean(
+            activeSupervisor &&
+              (isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id) ||
+                (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
+          );
+          return (
+            <SupervisorStepBar
+              supervisorName={
+                activeSupervisor?.display_name ??
+                (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
+                "机器主管"
+              }
+              activity={act}
+              compactError={dupInBubble}
+              cancelling={cancellingBrain}
+              onCancel={
+                canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
+              }
+              onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
+              onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+            />
+          );
+        })()}
         {typingFresh && <div className="msg-sys">{typing.user.display_name} 正在输入…</div>}
       </div>
 

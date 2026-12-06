@@ -32,15 +32,19 @@ impl PermissionCache {
     }
 }
 
+pub fn is_exec_tool_kind(tool_kind: &str) -> bool {
+    matches!(
+        tool_kind.trim().to_ascii_lowercase().as_str(),
+        "execute" | "terminal/run" | "bash" | "powershell" | "shell" | "command"
+    )
+}
+
 pub fn cache_key(session_id: &str, cwd: &Path, tool_kind: &str, cmd_or_title: &str) -> String {
     let canon_cwd = resolve_path(cwd)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| cwd.to_string_lossy().to_string());
     let kind = tool_kind.to_ascii_lowercase();
-    let extra = if matches!(
-        kind.as_str(),
-        "execute" | "terminal/run" | "bash" | "powershell" | "shell" | "command"
-    ) {
+    let extra = if is_exec_tool_kind(&kind) {
         normalize_command(cmd_or_title)
     } else {
         cmd_or_title
@@ -70,18 +74,104 @@ pub fn has_shell_metachars(command: &str) -> bool {
 }
 
 pub fn is_allowlisted_readonly_command(command: &str) -> bool {
-    if has_shell_metachars(command) {
+    if has_shell_metachars(command)
+        || command.contains('$')
+        || command.contains('"')
+        || command.contains('\'')
+        || command.contains('(')
+        || command.contains(')')
+        || command.contains('&')
+    {
         return false;
     }
-    matches!(
-        normalize_command(command).as_str(),
+    let norm = normalize_command(command);
+    if matches!(
+        norm.as_str(),
         "pwd"
+            | "ls"
+            | "ls -l"
+            | "ls -a"
+            | "ls -la"
+            | "ls -al"
+            | "Get-ChildItem"
+            | "Get-ChildItem -Force"
+            | "git status"
+            | "git status -s"
+            | "git status -sb"
             | "git status --short"
+            | "git branch"
             | "git branch --show-current"
             | "git rev-parse --show-toplevel"
+            | "git rev-parse HEAD"
+            | "git diff"
+            | "git diff HEAD"
+            | "git diff --cached"
+            | "git diff --staged"
             | "git diff --stat"
             | "git diff --name-only"
-    )
+            | "git diff --name-status"
+            | "git diff HEAD --stat"
+            | "git diff HEAD --name-only"
+            | "git diff HEAD --name-status"
+            | "git show --stat"
+            | "git show --stat HEAD"
+    ) {
+        return true;
+    }
+    // 严格放行无副作用的 `git log` 常见只读组合（仅允许 --oneline / --stat / -n <1..=200> / -<1..=200>）
+    let tokens: Vec<&str> = norm.split(' ').collect();
+    if tokens.len() >= 2 && tokens[0] == "git" && tokens[1] == "log" {
+        let mut i = 2;
+        while i < tokens.len() {
+            match tokens[i] {
+                "--oneline" | "--stat" => i += 1,
+                "-n" => {
+                    let Some(val) = tokens.get(i + 1) else {
+                        return false;
+                    };
+                    let Ok(n) = val.parse::<u32>() else {
+                        return false;
+                    };
+                    if n == 0 || n > 200 {
+                        return false;
+                    }
+                    i += 2;
+                }
+                tok if tok.starts_with('-') && tok.len() > 1 => {
+                    let Ok(n) = tok[1..].parse::<u32>() else {
+                        return false;
+                    };
+                    if n == 0 || n > 200 {
+                        return false;
+                    }
+                    i += 1;
+                }
+                _ => return false,
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 在 `auto_read` 策略下自动放行无副作用的只读白名单单命令（仍拒绝受保护路径）。
+pub fn is_auto_approved_readonly_exec(
+    policy: &str,
+    tool_kind: &str,
+    command: &str,
+    locations: &[String],
+    cwd: &Path,
+) -> bool {
+    if policy != "auto_read" || !is_exec_tool_kind(tool_kind) {
+        return false;
+    }
+    if locations
+        .iter()
+        .any(|loc| is_protected_repo_path(Path::new(loc), cwd))
+    {
+        return false;
+    }
+    is_allowlisted_readonly_command(command)
 }
 
 pub fn is_protected_repo_path(path: &Path, cwd: &Path) -> bool {
@@ -392,6 +482,36 @@ mod tests {
         assert!(!can_cache_command("git status && rm -rf /"));
         assert!(!can_cache_command("cat a | grep b"));
         assert!(can_cache_command("cargo test --lib"));
+        assert!(is_allowlisted_readonly_command("git status --short"));
+        assert!(is_allowlisted_readonly_command("git diff HEAD"));
+        assert!(is_allowlisted_readonly_command("git log -n 5 --oneline"));
+        assert!(is_allowlisted_readonly_command("git log --oneline -10"));
+        assert!(is_allowlisted_readonly_command("Get-ChildItem -Force"));
+        assert!(!is_allowlisted_readonly_command("git status; rm -rf /"));
+        assert!(!is_allowlisted_readonly_command("git log -n 5 --format=%H"));
+        assert!(!is_allowlisted_readonly_command("git -c core.pager=sh diff"));
+        assert!(!is_allowlisted_readonly_command("node --test"));
+        assert!(is_auto_approved_readonly_exec(
+            "auto_read",
+            "execute",
+            "git diff HEAD",
+            &[],
+            &root
+        ));
+        assert!(!is_auto_approved_readonly_exec(
+            "ask",
+            "execute",
+            "git diff HEAD",
+            &[],
+            &root
+        ));
+        assert!(!is_auto_approved_readonly_exec(
+            "auto_read",
+            "execute",
+            "git diff HEAD",
+            &[root.join(".env").to_string_lossy().into()],
+            &root
+        ));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -305,6 +305,14 @@ impl SupervisorDriver for AcpWarmDriver {
             }
 
             // 冷启动新热会话（若之前热会话崩溃，这里正是那 1 次冷启动重试）
+            let _ = event_sink
+                .send(json!({
+                    "type": "session_update",
+                    "session_id": input.brain_run_id,
+                    "kind": "cold_start",
+                    "agent_name": input.agent.name,
+                }))
+                .await;
             let mut slot = Self::spawn_slot(
                 tools.clone(),
                 &input,
@@ -511,6 +519,7 @@ pub struct SupervisorEngine {
     warm_driver: Arc<Mutex<Option<Arc<AcpWarmDriver>>>>,
     conv_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_brain_cancels: Arc<Mutex<HashMap<String, (String, watch::Sender<bool>)>>>,
     active_direct_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_delegation_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     direct_pending_perms: PendingPerms,
@@ -660,6 +669,7 @@ impl SupervisorEngine {
                 warm_driver: Arc::new(Mutex::new(Some(warm))),
                 conv_locks: Arc::new(TokioMutex::new(HashMap::new())),
                 active_subagent_cancels: Default::default(),
+                active_brain_cancels: Default::default(),
                 active_direct_cancels: Default::default(),
                 active_delegation_cancels: Default::default(),
                 direct_pending_perms: Default::default(),
@@ -786,9 +796,35 @@ impl SupervisorEngine {
         detail: Option<String>,
         is_error: bool,
     ) {
+        self.emit_step_ext(
+            conversation_id,
+            brain_run_id,
+            phase,
+            label,
+            detail,
+            is_error,
+            None,
+            None,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_step_ext(
+        &self,
+        conversation_id: &str,
+        brain_run_id: &str,
+        phase: &str,
+        label: &str,
+        detail: Option<String>,
+        is_error: bool,
+        thinking_requested: Option<&str>,
+        thinking_actual: Option<&str>,
+        persist: bool,
+    ) {
         let ts = Utc::now().timestamp_millis();
         let sup_id = self.supervisor_bot_id().unwrap_or_default();
-        if !brain_run_id.is_empty() && phase != "idle" && !label.trim().is_empty() {
+        if persist && !brain_run_id.is_empty() && phase != "idle" && !label.trim().is_empty() {
             if let Ok(ev) = self.store.append_brain_event(
                 brain_run_id,
                 conversation_id,
@@ -811,6 +847,8 @@ impl SupervisorEngine {
             "phase": phase,
             "label": label,
             "detail": detail,
+            "thinking_requested": thinking_requested,
+            "thinking_actual": thinking_actual,
             "is_error": is_error,
             "ts": ts,
         });
@@ -823,6 +861,8 @@ impl SupervisorEngine {
                 "phase": phase,
                 "label": label,
                 "detail": detail,
+                "thinking_requested": thinking_requested,
+                "thinking_actual": thinking_actual,
                 "is_error": is_error,
                 "ts": ts,
             }));
@@ -1035,6 +1075,10 @@ impl SupervisorEngine {
 
         let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_brain_cancels.lock().unwrap().insert(
+            brain_run_id.clone(),
+            (req.conversation_id.clone(), cancel_tx.clone()),
+        );
         let active_del_id = (req.trigger_kind == "delegation"
             && !req.source_client_msg_id.trim().is_empty())
         .then(|| req.source_client_msg_id.trim().to_string());
@@ -1048,30 +1092,94 @@ impl SupervisorEngine {
         let ev_conv = req.conversation_id.clone();
         let ev_run = brain_run_id.clone();
         let ev_task = tokio::spawn(async move {
+            let mut last_thought_push = Instant::now() - Duration::from_secs(10);
+            let mut thought_buf = String::new();
+            let mut active_req_thinking: Option<String> = None;
+            let mut active_act_thinking: Option<String> = None;
             while let Some(ev) = sink_rx.recv().await {
                 let kind = ev["kind"].as_str().unwrap_or("");
                 match kind {
+                    "cold_start" => {
+                        let ag_name = ev["agent_name"].as_str().unwrap_or("主管");
+                        eng_ev.emit_step_ext(
+                            &ev_conv,
+                            &ev_run,
+                            "starting",
+                            &format!("正在冷启动 {ag_name} 进程…"),
+                            None,
+                            false,
+                            active_req_thinking.as_deref(),
+                            active_act_thinking.as_deref(),
+                            true,
+                        );
+                    }
                     "thinking_delta" | "thought_delta" => {
-                        if let Some(txt) = ev["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        let chunk = ev["text"]
+                            .as_str()
+                            .or_else(|| ev["delta"].as_str())
+                            .unwrap_or("");
+                        if !chunk.trim().is_empty() {
                             let _ = eng_ev.store.append_brain_event(
                                 &ev_run,
                                 &ev_conv,
                                 "thought",
-                                &json!({ "text": txt }),
+                                &json!({ "text": chunk }),
                             );
+                        }
+                        if !chunk.is_empty() {
+                            thought_buf.push_str(chunk);
+                            if thought_buf.len() > 1600 {
+                                let keep_from = thought_buf
+                                    .char_indices()
+                                    .rev()
+                                    .nth(240)
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                thought_buf.drain(..keep_from);
+                            }
+                            if last_thought_push.elapsed() >= Duration::from_secs(4) {
+                                let snippet = thought_buf
+                                    .lines()
+                                    .rev()
+                                    .map(str::trim)
+                                    .find(|l| !l.is_empty())
+                                    .map(|l| l.chars().take(60).collect::<String>());
+                                if let Some(s) = snippet {
+                                    last_thought_push = Instant::now();
+                                    eng_ev.emit_step_ext(
+                                        &ev_conv,
+                                        &ev_run,
+                                        "thinking",
+                                        "正在思考…",
+                                        Some(s),
+                                        false,
+                                        active_req_thinking.as_deref(),
+                                        active_act_thinking.as_deref(),
+                                        false,
+                                    );
+                                }
+                            }
                         }
                     }
                     "tool_blocked" => {
                         let tname = ev["tool_name"].as_str().unwrap_or("unknown");
                         let count = ev["count"].as_u64().unwrap_or(1);
                         let max = ev["max"].as_u64().unwrap_or(5);
-                        eng_ev.emit_step(
+                        let prefix = if ev["native"].as_bool() == Some(true) {
+                            "已拒绝原生工具（等待主管改用子代理）"
+                        } else {
+                            "已拦截未授权工具"
+                        };
+                        eng_ev.emit_step_ext(
                             &ev_conv,
                             &ev_run,
                             "guard",
-                            &format!("已拦截工具: {tname}"),
+                            &format!("{prefix}: {tname}"),
                             Some(format!("{count}/{max}")),
                             false,
+                            active_req_thinking.as_deref(),
+                            active_act_thinking.as_deref(),
+                            true,
                         );
                     }
                     "policy_violation" => {
@@ -1089,15 +1197,36 @@ impl SupervisorEngine {
                         );
                     }
                     "thinking_applied" => {
-                        let req_l = ev["requested"].as_str().unwrap_or("");
-                        let act_l = ev["actual"].as_str().unwrap_or("");
+                        let req_l = ev["requested"].as_str().unwrap_or("").trim();
+                        let act_l = ev["actual"].as_str().unwrap_or("").trim();
+                        if !req_l.is_empty() {
+                            active_req_thinking = Some(req_l.to_string());
+                        }
+                        if !act_l.is_empty() {
+                            active_act_thinking = Some(act_l.to_string());
+                        }
                         if ev["downgraded"].as_bool() == Some(true) {
-                            eng_ev.emit_step(
+                            eng_ev.emit_step_ext(
                                 &ev_conv,
                                 &ev_run,
                                 "notice",
                                 &format!("思考档位已降级: {req_l} → {act_l}"),
                                 None,
+                                false,
+                                active_req_thinking.as_deref(),
+                                active_act_thinking.as_deref(),
+                                true,
+                            );
+                        } else if !req_l.is_empty() || !act_l.is_empty() {
+                            eng_ev.emit_step_ext(
+                                &ev_conv,
+                                &ev_run,
+                                "thinking",
+                                "正在思考…",
+                                None,
+                                false,
+                                active_req_thinking.as_deref(),
+                                active_act_thinking.as_deref(),
                                 false,
                             );
                         }
@@ -1130,6 +1259,10 @@ impl SupervisorEngine {
             )
             .await;
         let _ = ev_task.await;
+        self.active_brain_cancels
+            .lock()
+            .unwrap()
+            .remove(&brain_run_id);
         if let Some(ref did) = active_del_id {
             self.active_delegation_cancels.lock().unwrap().remove(did);
         }
@@ -1705,6 +1838,68 @@ impl SupervisorEngine {
         Ok(json!({ "run_id": run_id, "status": "running" }))
     }
 
+    fn push_remote_run_status(&self, run: &SubagentRun) {
+        if self.remote_stream_subs.lock().unwrap().contains(&run.id) {
+            if let Some(f) = self.bridge.lock().unwrap().on_remote_stream.clone() {
+                f(
+                    run.id.clone(),
+                    0,
+                    json!({ "kind": "run_status", "status": run.status, "run": run }),
+                );
+            }
+        }
+    }
+
+    /// 中止运行中的主管脑轮次；支持按 `run_id` 精确取消或按 `conversation_id` 取消当前活动轮次。
+    pub fn cancel_brain_run(
+        &self,
+        run_id: Option<&str>,
+        conversation_id: Option<&str>,
+        cancel_subagents: bool,
+        reason: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut matched: Vec<(String, String, watch::Sender<bool>)> = Vec::new();
+        {
+            let map = self.active_brain_cancels.lock().unwrap();
+            if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((cid, tx)) = map.get(rid) {
+                    matched.push((rid.to_string(), cid.clone(), tx.clone()));
+                }
+            }
+            if matched.is_empty() {
+                if let Some(target_cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    for (rid, (cid, tx)) in map.iter() {
+                        if cid == target_cid {
+                            matched.push((rid.clone(), cid.clone(), tx.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut cancelled_runs = Vec::new();
+        for (rid, cid, tx) in matched {
+            let _ = tx.send(true);
+            self.emit_step(&cid, &rid, "cancelling", "正在停止主管执行…", None, false);
+            cancelled_runs.push(rid);
+        }
+        let mut cancelled_subagents = 0usize;
+        if cancel_subagents {
+            let conv_filter = conversation_id.map(str::trim).filter(|s| !s.is_empty());
+            if let Ok(active) = self.store.list_active_subagent_runs(conv_filter) {
+                for r in active {
+                    if self.cancel_subagent(&r.id, reason).is_ok() {
+                        cancelled_subagents += 1;
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "cancelled": !cancelled_runs.is_empty(),
+            "run_ids": cancelled_runs,
+            "cancelled_subagents": cancelled_subagents,
+        }))
+    }
+
     pub fn cancel_subagent(&self, run_id: &str, reason: Option<&str>) -> Result<(), String> {
         if let Some(tx) = self.active_subagent_cancels.lock().unwrap().get(run_id) {
             let _ = tx.send(true);
@@ -1717,6 +1912,7 @@ impl SupervisorEngine {
                 run.updated_at = Utc::now().to_rfc3339();
                 let _ = self.store.upsert_subagent_run(&run);
                 self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
+                self.push_remote_run_status(&run);
             }
         }
         Ok(())
@@ -1736,7 +1932,10 @@ impl SupervisorEngine {
         let Some(appr) = updated else {
             return Ok(None);
         };
-        if matches!(decision, "allow_always" | "reject_always") {
+        if matches!(decision, "allow_always" | "reject_always")
+            && (!crate::permission::is_exec_tool_kind(&appr.tool_kind)
+                || crate::permission::can_cache_command(&appr.command_preview))
+        {
             let rule = PermissionRule {
                 id: Uuid::new_v4().to_string(),
                 identity_id: appr.identity_id.clone().unwrap_or_else(|| "*".into()),
@@ -1991,6 +2190,7 @@ impl SupervisorEngine {
                 mcp_servers,
                 allowed_mcp_prefix: None,
                 system_prompt: None,
+                subagent_mode: Some(run.mode.clone()),
             };
 
             let perms_for_task = pending_perms.clone();
@@ -2040,6 +2240,7 @@ impl SupervisorEngine {
                         sync_bound_source_server_id(&eng.store, &mut run);
                         let _ = eng.store.upsert_subagent_run(&run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
+                        eng.push_remote_run_status(&run);
                     }
                     continue;
                 }
@@ -2108,6 +2309,7 @@ impl SupervisorEngine {
                     run.status = "waiting_approval".into();
                     let _ = eng.store.upsert_subagent_run(&run);
                     eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
+                    eng.push_remote_run_status(&run);
                     eng.notify_approval_created(appr).await;
 
                     let perms_clone = pending_perms.clone();
@@ -2144,6 +2346,7 @@ impl SupervisorEngine {
                                 r.status = "running".into();
                                 let _ = eng_wait.store.upsert_subagent_run(&r);
                                 eng_wait.emit_local(json!({ "type": "subagent_upserted", "run": r }));
+                                eng_wait.push_remote_run_status(&r);
                             }
                         }
                     });
@@ -2439,6 +2642,7 @@ impl SupervisorEngine {
                 mcp_servers: Vec::new(),
                 allowed_mcp_prefix: None,
                 system_prompt: None,
+                subagent_mode: None,
             };
             let perms = eng.direct_pending_perms.clone();
             let pcache = eng.perm_cache.clone();
@@ -2680,6 +2884,7 @@ pub fn approval_to_view(
         "subagent_run_id": a.subagent_run_id,
         "identity_name": a.identity_name,
         "project_name": a.project_name,
+        "cwd": a.cwd,
         "tool_kind": a.tool_kind,
         "tool_title": a.tool_title,
         "command_preview": a.command_preview,

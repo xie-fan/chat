@@ -295,6 +295,7 @@ async fn exchange_pair_code(
     tx.commit().await?;
     Ok(Json(json!({
         "host_id": bundle.host_id,
+        "install_id": install_id,
         "host_token": bundle.host_token,
         "access_token": bundle.access_token,
         "access_expires_in": bundle.access_expires_in,

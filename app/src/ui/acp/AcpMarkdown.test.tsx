@@ -167,4 +167,29 @@ describe("AcpMarkdown", () => {
       host.remove();
     }
   });
+
+  it("degrades file:// markdown links and bare URIs into compact badges without leaking host paths when onOpenFilePath is absent", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      act(() => {
+        root.render(
+          <AcpMarkdown
+            text="请看 [math.js](file:///C:/Users/secret/repo/math.js#L16-L22) 以及 [math.js:18](file:///C:/Users/secret/repo/math.js#L18) 和 file:///home/dev/README.md。"
+          />,
+        );
+      });
+      const badges = Array.from(host.querySelectorAll("code.acp-md-file-badge")).map(
+        (el) => el.textContent,
+      );
+      expect(badges).toEqual(["math.js:16-22", "math.js:18", "README.md"]);
+      expect(host.textContent).not.toContain("file:///");
+      expect(host.textContent).not.toContain("C:/Users/secret");
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
 });

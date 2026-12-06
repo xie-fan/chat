@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { supervisors as supervisorsApi } from "../../api";
 import { hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
@@ -19,6 +19,7 @@ import {
   groupTurnsForDisplay,
   ProcessGroupCard,
 } from "../acp/AcpTurnView";
+import type { ParsedFileRef } from "../filePathRef";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -57,6 +58,63 @@ export interface SubagentDrawerProps {
   onClose: () => void;
 }
 
+interface NumberedDiffLine {
+  raw: string;
+  oldNo: number | null;
+  newNo: number | null;
+  cls: string;
+}
+
+const HUNK_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+
+export function parseDiffLinesWithNumbers(lines: string[]): NumberedDiffLine[] {
+  let oldLine: number | null = null;
+  let newLine: number | null = null;
+  return lines.map((raw) => {
+    const hunk = HUNK_RE.exec(raw);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[2]);
+      return { raw, oldNo: null, newNo: null, cls: "sup-diff-line is-hunk" };
+    }
+    if (raw.startsWith("+++") || raw.startsWith("---")) {
+      return { raw, oldNo: null, newNo: null, cls: "sup-diff-line is-meta" };
+    }
+    if (raw.startsWith("+")) {
+      const cur = newLine;
+      if (newLine !== null) newLine += 1;
+      return { raw, oldNo: null, newNo: cur, cls: "sup-diff-line is-add" };
+    }
+    if (raw.startsWith("-")) {
+      const cur = oldLine;
+      if (oldLine !== null) oldLine += 1;
+      return { raw, oldNo: cur, newNo: null, cls: "sup-diff-line is-del" };
+    }
+    const o = oldLine;
+    const n = newLine;
+    if (oldLine !== null) oldLine += 1;
+    if (newLine !== null) newLine += 1;
+    return { raw, oldNo: o, newNo: n, cls: "sup-diff-line" };
+  });
+}
+
+function fmtStepClock(tsMs: number | null): string {
+  if (tsMs === null || !Number.isFinite(tsMs)) return "";
+  const d = new Date(tsMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function eventTsMs(ev: { created_at?: string; payload?: Record<string, unknown> }): number | null {
+  const rawTs = ev.payload?.ts;
+  if (typeof rawTs === "number" && Number.isFinite(rawTs)) return rawTs;
+  if (ev.created_at) {
+    const parsed = Date.parse(ev.created_at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
 function diffStatusLabel(status?: string | null): string | null {
   switch (status) {
     case "added":
@@ -68,13 +126,6 @@ function diffStatusLabel(status?: string | null): string | null {
     default:
       return null;
   }
-}
-
-function diffLineClass(line: string): string {
-  if (line.startsWith("@@")) return "sup-diff-line is-hunk";
-  if (line.startsWith("+") && !line.startsWith("+++")) return "sup-diff-line is-add";
-  if (line.startsWith("-") && !line.startsWith("---")) return "sup-diff-line is-del";
-  return "sup-diff-line";
 }
 
 function useIsWideViewport(): boolean {
@@ -105,6 +156,39 @@ function fmtShortTime(iso?: string | null): string {
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+const DRAWER_WIDTH_STORAGE_KEY = "chat.supDrawerWidth";
+const DEFAULT_DRAWER_WIDTH = 440;
+const MIN_DRAWER_WIDTH = 360;
+const MAX_DRAWER_WIDTH = 900;
+const WIDE_DIFF_DRAWER_WIDTH = 760;
+
+function readSavedDrawerWidth(): number {
+  try {
+    const raw = window.localStorage?.getItem(DRAWER_WIDTH_STORAGE_KEY);
+    const n = raw ? Number(raw) : NaN;
+    if (Number.isFinite(n) && n >= MIN_DRAWER_WIDTH && n <= MAX_DRAWER_WIDTH) {
+      return Math.round(n);
+    }
+  } catch {}
+  return DEFAULT_DRAWER_WIDTH;
+}
+
+function matchDiffFile(diffFile: string, refPath: string): boolean {
+  const normA = diffFile.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  const normB = refPath.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (normB.endsWith(`/${normA}`) || normA.endsWith(`/${normB}`)) return true;
+  const baseA = normA.split("/").pop() ?? "";
+  const baseB = normB.split("/").pop() ?? "";
+  return Boolean(baseA && baseA === baseB);
+}
+
+function diffRowDomId(file: string, lineNo: number): string {
+  const safe = file.replace(/[^A-Za-z0-9_-]/g, "_");
+  return `sup-diff-line-${safe}-${lineNo}`;
 }
 
 function extractDiffItems(diff: SubagentRunView["diff"]): AcpDiffItem[] {
@@ -156,8 +240,36 @@ export default function SubagentDrawer({
   const [brainRuns, setBrainRuns] = useState<BrainRunDetailView[]>([]);
   const [delegations, setDelegations] = useState<SupervisorDelegationView[]>([]);
   const [followupText, setFollowupText] = useState("");
+  const followupInputRef = useRef<HTMLInputElement | null>(null);
+  const [copiedDiffKey, setCopiedDiffKey] = useState<string | null>(null);
+  const [expandedBrainIds, setExpandedBrainIds] = useState<Record<string, boolean>>({});
   const [acting, setActing] = useState(false);
   const [worktreeMsg, setWorktreeMsg] = useState("");
+  const [drawerWidth, setDrawerWidth] = useState<number>(readSavedDrawerWidth);
+  const [wideDiffMode, setWideDiffMode] = useState(false);
+  const [resizing, setResizing] = useState(false);
+  const [diffJumpTarget, setDiffJumpTarget] = useState<{ file: string; line?: number } | null>(
+    null,
+  );
+  const lastAutoSyncSigRef = useRef<string>("");
+
+  const insertDiffLineRef = useCallback((file: string, lineNo: number) => {
+    const token = `\`${file}:${lineNo}\` `;
+    setFollowupText((prev) => {
+      if (!prev.trim()) return token;
+      return prev.endsWith(" ") ? `${prev}${token}` : `${prev} ${token}`;
+    });
+    window.requestAnimationFrame(() => {
+      const el = followupInputRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {}
+      }
+    });
+  }, []);
 
   useEffect(() => {
     setTopTab(initialTab);
@@ -360,11 +472,150 @@ export default function SubagentDrawer({
   }, [s.subagentTurns, selectedRunId, selectedRun]);
   const groupedTurns = useMemo(() => groupTurnsForDisplay(selectedTurns), [selectedTurns]);
   const diffItems = useMemo(() => extractDiffItems(selectedRun?.diff), [selectedRun?.diff]);
+  const effectiveDrawerCssWidth = useMemo(() => {
+    const target = wideDiffMode ? Math.max(drawerWidth, WIDE_DIFF_DRAWER_WIDTH) : drawerWidth;
+    return `min(${target}px, ${wideDiffMode ? "76vw" : "68vw"})`;
+  }, [drawerWidth, wideDiffMode]);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    const hostEl = dlg?.closest(".chat-view, .acp-shell") as HTMLElement | null;
+    if (!hostEl) return;
+    if (isWide) {
+      hostEl.style.setProperty("--sup-drawer-w", effectiveDrawerCssWidth);
+      return () => {
+        hostEl.style.removeProperty("--sup-drawer-w");
+      };
+    }
+    hostEl.style.removeProperty("--sup-drawer-w");
+    return undefined;
+  }, [dialogRef, isWide, effectiveDrawerCssWidth]);
+
+  const startResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isWide) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = wideDiffMode ? Math.max(drawerWidth, WIDE_DIFF_DRAWER_WIDTH) : drawerWidth;
+      if (wideDiffMode) setWideDiffMode(false);
+      setResizing(true);
+      const onMove = (ev: PointerEvent) => {
+        const delta = startX - ev.clientX;
+        const maxAllowed = Math.min(
+          MAX_DRAWER_WIDTH,
+          Math.max(MIN_DRAWER_WIDTH, Math.round(window.innerWidth * 0.72)),
+        );
+        const next = Math.max(MIN_DRAWER_WIDTH, Math.min(maxAllowed, Math.round(startW + delta)));
+        setDrawerWidth(next);
+      };
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        setResizing(false);
+        const delta = startX - ev.clientX;
+        const maxAllowed = Math.min(
+          MAX_DRAWER_WIDTH,
+          Math.max(MIN_DRAWER_WIDTH, Math.round(window.innerWidth * 0.72)),
+        );
+        const finalW = Math.max(MIN_DRAWER_WIDTH, Math.min(maxAllowed, Math.round(startW + delta)));
+        try {
+          window.localStorage?.setItem(DRAWER_WIDTH_STORAGE_KEY, String(finalW));
+        } catch {}
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [isWide, drawerWidth, wideDiffMode],
+  );
+
   const activeCount = useMemo(
     () => scopedRuns.filter((r) => isSubagentActive(r.status)).length,
     [scopedRuns],
   );
   const currentStep = conversationId ? s.supervisorActivity[conversationId] ?? null : null;
+
+  // 远端模式：当会话内出现新的 subagent_refs / 审批关联 run_id 或状态变化时自动刷新子代理列表，无需手动点刷新
+  const convSyncSig = useMemo(() => {
+    if (!conversationId) return "";
+    const list = s.messages[conversationId] ?? [];
+    const tokens: string[] = [];
+    for (let i = Math.max(0, list.length - 40); i < list.length; i++) {
+      const m = list[i];
+      if (m.subagent_refs?.length) {
+        for (const r of m.subagent_refs) tokens.push(`ref:${r.run_id}:${r.status}`);
+      }
+      if (m.supervisor_approval?.subagent_run_id) {
+        tokens.push(`appr:${m.supervisor_approval.subagent_run_id}:${m.supervisor_approval.status}`);
+      }
+    }
+    if (currentStep?.run_id) {
+      tokens.push(`step:${currentStep.run_id}:${currentStep.phase}`);
+    }
+    return tokens.join("|");
+  }, [conversationId, s.messages, currentStep?.run_id, currentStep?.phase]);
+
+  useEffect(() => {
+    if (isLocal || !hostOnline || topTab !== "subagents" || !convSyncSig) return;
+    if (lastAutoSyncSigRef.current === convSyncSig) return;
+    const isInitial = lastAutoSyncSigRef.current === "";
+    lastAutoSyncSigRef.current = convSyncSig;
+    if (isInitial) return;
+    const timer = window.setTimeout(() => {
+      void refreshSubagents();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [isLocal, hostOnline, topTab, convSyncSig, refreshSubagents]);
+
+  // 点击输出中的 file:// 文件引用时，优先跳转到当前或同会话最近包含该文件变更的「变更 Diff」行
+  const handlePreviewFileRef = useCallback(
+    (ref: ParsedFileRef) => {
+      const hitSelf = diffItems.find((d) => matchDiffFile(d.file, ref.path));
+      if (hitSelf) {
+        setDetailTab("diff");
+        setDiffJumpTarget({ file: hitSelf.file, line: ref.lineStart });
+        return;
+      }
+      const sibling = scopedRuns.find((r) =>
+        extractDiffItems(r.diff).some((d) => matchDiffFile(d.file, ref.path)),
+      );
+      if (sibling) {
+        const hitSib = extractDiffItems(sibling.diff).find((d) => matchDiffFile(d.file, ref.path));
+        if (hitSib) {
+          setSelectedRunId(sibling.id);
+          setDetailTab("diff");
+          setDiffJumpTarget({ file: hitSib.file, line: ref.lineStart });
+        }
+      }
+    },
+    [diffItems, scopedRuns],
+  );
+
+  const hasAnyDiffInConv = useMemo(
+    () =>
+      diffItems.length > 0 ||
+      scopedRuns.some((r) => extractDiffItems(r.diff).length > 0),
+    [diffItems, scopedRuns],
+  );
+
+  useEffect(() => {
+    if (!diffJumpTarget || detailTab !== "diff") return;
+    const raf = window.requestAnimationFrame(() => {
+      const targetId = diffJumpTarget.line
+        ? diffRowDomId(diffJumpTarget.file, diffJumpTarget.line)
+        : null;
+      const el = targetId ? document.getElementById(targetId) : null;
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+    const clearTimer = window.setTimeout(() => setDiffJumpTarget(null), 3200);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(clearTimer);
+    };
+  }, [diffJumpTarget, detailTab, selectedRunId]);
 
   const handleCancel = async (run: SubagentRunView) => {
     if (!(await confirmDialog(`确定取消子代理「${run.title || run.identity_name}」？`, { danger: true, okText: "取消执行" }))) {
@@ -468,10 +719,22 @@ export default function SubagentDrawer({
     <dialog
       ref={dialogRef}
       {...(isWide ? {} : LIGHT_DISMISS_PROPS)}
-      className={`sup-drawer-dialog${isWide ? " is-docked" : ""}`}
+      className={`sup-drawer-dialog${isWide ? " is-docked" : ""}${resizing ? " is-resizing" : ""}`}
+      style={isWide ? ({ width: effectiveDrawerCssWidth } as React.CSSProperties) : undefined}
       aria-labelledby={titleId}
       data-testid="subagent-drawer"
     >
+      {isWide && (
+        <div
+          className="sup-drawer-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整侧栏宽度"
+          title="拖拽调整侧栏宽度"
+          data-testid="subagent-drawer-resizer"
+          onPointerDown={startResize}
+        />
+      )}
       <div className="sup-drawer-panel">
         <header className="sup-drawer-head">
           <div className="row" style={{ gap: 8, minWidth: 0 }}>
@@ -506,6 +769,17 @@ export default function SubagentDrawer({
             {isLocal && <span className="sup-local-tag">本机直连</span>}
           </div>
           <div className="row" style={{ gap: 4 }}>
+            {isWide && (
+              <button
+                type="button"
+                className="btn-ghost sup-mini-btn"
+                data-testid="drawer-wide-toggle"
+                title={wideDiffMode ? "恢复默认侧栏宽度" : "加宽侧栏以便阅读输出与 Diff"}
+                onClick={() => setWideDiffMode((v) => !v)}
+              >
+                {wideDiffMode ? "还原" : "宽屏"}
+              </button>
+            )}
             {onOpenConfig && (
               <button
                 type="button"
@@ -744,8 +1018,13 @@ export default function SubagentDrawer({
                     )}
                   </div>
                   <div className="row between" style={{ gap: 8, marginTop: 6 }}>
-                    <span className="muted sup-cwd-text" title={selectedRun.cwd}>
-                      {selectedRun.project_name} · {selectedRun.cwd}
+                    <span
+                      className="muted sup-cwd-text"
+                      title={selectedRun.cwd || selectedRun.project_name}
+                    >
+                      {selectedRun.cwd
+                        ? `${selectedRun.project_name} · ${selectedRun.cwd}`
+                        : selectedRun.project_name}
                     </span>
                     <div className="row" style={{ gap: 6 }}>
                       {selectedRun.elapsed_ms != null && (
@@ -850,6 +1129,7 @@ export default function SubagentDrawer({
                               turn={entry.turn}
                               onDownloadAttachment={() => {}}
                               onReplyPermission={() => {}}
+                              onPreviewFilePath={hasAnyDiffInConv ? handlePreviewFileRef : undefined}
                             />
                           ) : (
                             <ProcessGroupCard
@@ -857,6 +1137,7 @@ export default function SubagentDrawer({
                               turns={entry.turns}
                               onDownloadAttachment={() => {}}
                               onReplyPermission={() => {}}
+                              onPreviewFilePath={hasAnyDiffInConv ? handlePreviewFileRef : undefined}
                             />
                           ),
                         )
@@ -885,13 +1166,25 @@ export default function SubagentDrawer({
                     <div className="sup-section">
                       {diffItems.length === 0 ? (
                         <div className="muted sup-empty-pad">
-                          本轮运行相对基线无新增文件变更
+                          {isSubagentActive(selectedRun.status)
+                            ? "任务运行中，完成后将生成相对基线的变更 Diff"
+                            : "本轮运行相对基线无新增文件变更"}
                         </div>
                       ) : (
                         diffItems.map((d, idx) => {
                           const stLabel = diffStatusLabel(d.status);
+                          const diffKey = `${d.file}-${idx}`;
+                          const numbered = d.diff_lines?.length
+                            ? parseDiffLinesWithNumbers(d.diff_lines)
+                            : [];
+                          const allowQuote = canOperate && hostOnline;
+                          const isJumpFile = diffJumpTarget?.file === d.file;
                           return (
-                            <details key={`${d.file}-${idx}`} className="sup-details" open={idx < 2}>
+                            <details
+                              key={diffKey}
+                              className="sup-details"
+                              open={idx < 2 || isJumpFile}
+                            >
                               <summary className="sup-sec-summary">
                                 <ChevronRightIcon size={13} className="sup-chev" />
                                 <code className="sup-mono">{d.file}</code>
@@ -903,17 +1196,80 @@ export default function SubagentDrawer({
                                   {" / "}
                                   <span className="is-del">-{d.removed}</span>
                                 </span>
+                                {d.diff_lines && d.diff_lines.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost sup-diff-copy"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      try {
+                                        void navigator.clipboard?.writeText(
+                                          d.diff_lines!.join("\n"),
+                                        );
+                                      } catch {}
+                                      setCopiedDiffKey(diffKey);
+                                      window.setTimeout(
+                                        () =>
+                                          setCopiedDiffKey((cur) =>
+                                            cur === diffKey ? null : cur,
+                                          ),
+                                        1500,
+                                      );
+                                    }}
+                                  >
+                                    {copiedDiffKey === diffKey ? "已复制" : "复制"}
+                                  </button>
+                                )}
                               </summary>
-                              <pre className="sup-pre sup-diff-pre">
-                                {d.diff_lines?.length
-                                  ? d.diff_lines.map((line, i) => (
-                                      <span key={i} className={diffLineClass(line)}>
-                                        {line}
-                                        {"\n"}
-                                      </span>
-                                    ))
-                                  : "(无 diff 预览)"}
-                              </pre>
+                              <div className="sup-pre sup-diff-pre" role="region" aria-label={`${d.file} 变更预览`}>
+                                {numbered.length > 0 ? (
+                                  numbered.map((row, i) => {
+                                    const targetLine = row.newNo ?? row.oldNo;
+                                    const isHighlighted = Boolean(
+                                      isJumpFile &&
+                                        diffJumpTarget?.line !== undefined &&
+                                        (row.newNo === diffJumpTarget.line ||
+                                          row.oldNo === diffJumpTarget.line),
+                                    );
+                                    return (
+                                      <div
+                                        key={i}
+                                        id={
+                                          targetLine !== null
+                                            ? diffRowDomId(d.file, targetLine)
+                                            : undefined
+                                        }
+                                        className={`${row.cls} sup-diff-row${isHighlighted ? " is-highlight" : ""}`}
+                                      >
+                                        <span className="sup-diff-ln is-old" aria-hidden="true">
+                                          {row.oldNo ?? ""}
+                                        </span>
+                                        {allowQuote && targetLine !== null ? (
+                                          <button
+                                            type="button"
+                                            className="sup-diff-ln is-new is-quoteable"
+                                            title={`点击引用 ${d.file}:${targetLine} 到追问框`}
+                                            aria-label={`引用 ${d.file} 第 ${targetLine} 行`}
+                                            onClick={() => insertDiffLineRef(d.file, targetLine)}
+                                          >
+                                            {row.newNo ?? ""}
+                                          </button>
+                                        ) : (
+                                          <span className="sup-diff-ln is-new" aria-hidden="true">
+                                            {row.newNo ?? ""}
+                                          </span>
+                                        )}
+                                        <span className="sup-diff-code">{row.raw}</span>
+                                      </div>
+                                    );
+                                  })
+                                ) : (
+                                  <div className="muted" style={{ padding: "4px 10px" }}>
+                                    (无 diff 预览)
+                                  </div>
+                                )}
+                              </div>
                             </details>
                           );
                         })
@@ -934,6 +1290,7 @@ export default function SubagentDrawer({
                       向该子代理追问
                     </label>
                     <input
+                      ref={followupInputRef}
                       id={followupInputId}
                       type="text"
                       value={followupText}
@@ -1103,7 +1460,14 @@ export default function SubagentDrawer({
                       </div>
                       <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
                         {run.model && <span>{run.model}</span>}
-                        {th && <span>· {th}</span>}
+                        {th && <span>{run.model ? `· ${th}` : th}</span>}
+                        {run.started_at && run.finished_at && (() => {
+                          const ms = Date.parse(run.finished_at) - Date.parse(run.started_at);
+                          const label = ms >= 0 ? fmtElapsedMs(ms) : "";
+                          return label ? (
+                            <span>{run.model || th ? `· ${label}` : label}</span>
+                          ) : null;
+                        })()}
                         <span style={{ marginLeft: "auto" }}>{fmtShortTime(run.started_at)}</span>
                       </div>
                       {run.error_text && (
@@ -1112,28 +1476,64 @@ export default function SubagentDrawer({
                         </div>
                       )}
                       {visibleEvents.length > 0 && (
-                        <details className="sup-details" style={{ marginTop: 6 }}>
+                        <details
+                          className="sup-details"
+                          style={{ marginTop: 6 }}
+                          open={Boolean(expandedBrainIds[run.id])}
+                          onToggle={(e) => {
+                            const isOpen = e.currentTarget.open;
+                            setExpandedBrainIds((prev) =>
+                              Boolean(prev[run.id]) === isOpen
+                                ? prev
+                                : { ...prev, [run.id]: isOpen },
+                            );
+                          }}
+                        >
                           <summary className="sup-sec-summary">
                             <ChevronRightIcon size={12} className="sup-chev" />
                             <span>执行步骤 ({visibleEvents.length})</span>
                           </summary>
                           <ul className="sup-brain-steps" role="list">
-                            {visibleEvents.map((ev) => (
-                              <li key={`${run.id}-${ev.seq}`}>
-                                <span className="sup-brain-ev-kind">
-                                  {brainEventKindLabel(ev.kind)}
-                                </span>
-                                <span className="sup-brain-ev-text">
-                                  {String(
-                                    ev.payload?.label ??
-                                      ev.payload?.tool ??
-                                      ev.payload?.error ??
-                                      ev.payload?.text ??
-                                      JSON.stringify(ev.payload),
-                                  ).slice(0, 260)}
-                                </span>
-                              </li>
-                            ))}
+                            {visibleEvents.map((ev, evIdx) => {
+                              const curTs = eventTsMs(ev);
+                              const prevTs = evIdx > 0 ? eventTsMs(visibleEvents[evIdx - 1]) : null;
+                              const deltaLabel =
+                                curTs !== null && prevTs !== null && curTs > prevTs
+                                  ? `+${fmtElapsedMs(curTs - prevTs)}`
+                                  : "";
+                              const clock = fmtStepClock(curTs);
+                              const evMain = String(
+                                ev.payload?.label ??
+                                  ev.payload?.tool ??
+                                  ev.payload?.error ??
+                                  ev.payload?.text ??
+                                  JSON.stringify(ev.payload),
+                              ).slice(0, 260);
+                              const evDetail =
+                                typeof ev.payload?.detail === "string" &&
+                                ev.payload.detail.trim() &&
+                                ev.payload.detail.trim() !== evMain
+                                  ? ev.payload.detail.trim().slice(0, 240)
+                                  : "";
+                              return (
+                                <li key={`${run.id}-${ev.seq}`} className="sup-brain-step-row">
+                                  <span className="sup-brain-ev-kind">
+                                    {brainEventKindLabel(ev.kind)}
+                                  </span>
+                                  <span className="sup-brain-ev-text">
+                                    <span>{evMain}</span>
+                                    {evDetail && (
+                                      <span className="sup-brain-ev-detail">{evDetail}</span>
+                                    )}
+                                  </span>
+                                  {(clock || deltaLabel) && (
+                                    <span className="sup-brain-ev-time">
+                                      {deltaLabel ? `${deltaLabel} · ${clock}` : clock}
+                                    </span>
+                                  )}
+                                </li>
+                              );
+                            })}
                           </ul>
                         </details>
                       )}

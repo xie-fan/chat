@@ -871,6 +871,23 @@ pub async fn host_get_subagent_detail(
 }
 
 #[tauri::command]
+pub async fn host_cancel_brain_run(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    run_id: Option<String>,
+    conversation_id: Option<String>,
+    cancel_subagents: Option<bool>,
+    reason: Option<String>,
+) -> Result<Value, String> {
+    state.bind_app(&app).engine.cancel_brain_run(
+        run_id.as_deref(),
+        conversation_id.as_deref(),
+        cancel_subagents.unwrap_or(false),
+        reason.as_deref(),
+    )
+}
+
+#[tauri::command]
 pub async fn host_cancel_subagent(
     app: AppHandle,
     state: State<'_, AcpHostState>,

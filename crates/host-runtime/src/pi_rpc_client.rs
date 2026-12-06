@@ -1418,6 +1418,13 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
             }
             if permission::evaluate_policy(&self.policy, tool_name, &locations, &self.cwd)
                 == Some(true)
+                || permission::is_auto_approved_readonly_exec(
+                    &self.policy,
+                    tool_name,
+                    &cmd_str,
+                    &locations,
+                    &self.cwd,
+                )
             {
                 return true;
             }
@@ -1744,6 +1751,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_mcp_prefix: None,
             system_prompt: None,
+            subagent_mode: None,
         }
     }
 

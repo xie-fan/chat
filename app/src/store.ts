@@ -1012,10 +1012,40 @@ export function applyApprovalUpdated(
         ),
       }
     : s.localApprovals;
+  // 审批状态变更后同步更新对应 subagentRun 的 waiting_approval ↔ running，避免远端 UI 角标滞留
+  let subagentRuns = s.subagentRuns;
+  const runId = approval.subagent_run_id;
+  if (runId) {
+    const target = s.subagentRuns.find((r) => r.id === runId);
+    if (target) {
+      if (approval.status === "pending" && (target.status === "running" || target.status === "pending")) {
+        subagentRuns = s.subagentRuns.map((r) =>
+          r.id === runId ? { ...r, status: "waiting_approval" } : r,
+        );
+      } else if (approval.status !== "pending" && target.status === "waiting_approval") {
+        const nextMsgs = messages[convId] ?? [];
+        const nextLocal = localApprovals[convId] ?? [];
+        const hasOtherPending =
+          nextMsgs.some(
+            (m) =>
+              m.supervisor_approval &&
+              m.supervisor_approval.subagent_run_id === runId &&
+              m.supervisor_approval.status === "pending",
+          ) ||
+          nextLocal.some((a) => a.subagent_run_id === runId && a.status === "pending");
+        if (!hasOtherPending) {
+          subagentRuns = s.subagentRuns.map((r) =>
+            r.id === runId ? { ...r, status: "running" } : r,
+          );
+        }
+      }
+    }
+  }
   return {
     ...(messages !== s.messages ? { messages } : {}),
     ...(conversations !== s.conversations ? { conversations } : {}),
     ...(localApprovals !== s.localApprovals ? { localApprovals } : {}),
+    ...(subagentRuns !== s.subagentRuns ? { subagentRuns } : {}),
   };
 }
 

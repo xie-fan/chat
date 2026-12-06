@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useId, useState } from "react";
 import { acp, isDesktopShell, supervisors } from "../../api";
+
+declare const __CHAT_DEV_API_TARGET__: string | undefined;
 import {
   getHostPairStatus,
   getLocalPolicy,
@@ -117,7 +119,12 @@ export default function AgentSettingsSection() {
   const [addingAgent, setAddingAgent] = useState(false);
 
   // 一次性配对码（供无头 CLI / 远端桌面端接入）
-  const [pairCode, setPairCode] = useState<{ code: string; expiresIn: number } | null>(null);
+  const [pairCode, setPairCode] = useState<{
+    code: string;
+    expiresIn: number;
+    baseHostIds: string[];
+    pairedHostName?: string;
+  } | null>(null);
   const [pairCodeBusy, setPairCodeBusy] = useState(false);
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
 
@@ -185,13 +192,36 @@ export default function AgentSettingsSection() {
     }
   };
 
+  useEffect(() => {
+    if (!pairCode || pairCode.pairedHostName) return;
+    const base = new Set(pairCode.baseHostIds);
+    const added = s.acpHosts.find((h) => !base.has(h.id));
+    if (!added) return;
+    setPairCode((prev) =>
+      prev && prev.code === pairCode.code ? { ...prev, pairedHostName: added.name } : prev,
+    );
+  }, [s.acpHosts, pairCode]);
+
+  useEffect(() => {
+    if (!pairCode?.pairedHostName) return;
+    const code = pairCode.code;
+    const timer = window.setTimeout(() => {
+      setPairCode((prev) => (prev && prev.code === code ? null : prev));
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [pairCode]);
+
   const handleCreatePairCode = async () => {
     setPairCodeBusy(true);
     setErr("");
     setCopiedPairCmd(false);
     try {
       const res = await acp.createPairCode();
-      setPairCode({ code: res.code, expiresIn: res.expires_in });
+      setPairCode({
+        code: res.code,
+        expiresIn: res.expires_in,
+        baseHostIds: s.acpHosts.map((h) => h.id),
+      });
     } catch (e) {
       setErr(e instanceof Error ? e.message : "生成配对码失败");
     } finally {
@@ -927,7 +957,8 @@ export default function AgentSettingsSection() {
           <div>
             <h3>已接入宿主节点 (@Host) 与机器主管</h3>
             <div className="st-card-sub">
-              管理宿主配对、团队授权、凭据轮换与机器主管（子代理身份与常用项目仅在本机桌面端可改）
+              管理宿主配对、团队授权、凭据轮换与机器主管（子代理身份与常用项目可在宿主机桌面端或{" "}
+              <code className="sup-mono">chat-host</code> CLI 中修改）
             </div>
           </div>
           <button
@@ -942,9 +973,34 @@ export default function AgentSettingsSection() {
         </div>
 
         {pairCode && (() => {
-          const srv =
-            pairStatus?.server_url ||
-            (typeof window !== "undefined" ? window.location.origin : "");
+          if (pairCode.pairedHostName) {
+            return (
+              <div
+                className="sup-notice-ok"
+                style={{ marginBottom: 12 }}
+                data-testid="pair-code-consumed"
+              >
+                <div className="row between" style={{ gap: 8 }}>
+                  <span>
+                    <strong>配对完成：</strong>@{pairCode.pairedHostName} 已接入上线，一次性配对码已失效。
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭提示"
+                    onClick={() => setPairCode(null)}
+                  >
+                    <XIcon size={13} />
+                  </button>
+                </div>
+              </div>
+            );
+          }
+          const origin = typeof window !== "undefined" ? window.location.origin : "";
+          const devBackend =
+            typeof __CHAT_DEV_API_TARGET__ === "string" ? __CHAT_DEV_API_TARGET__.trim() : "";
+          const usedDevBackend = Boolean(!pairStatus?.server_url && devBackend && devBackend !== origin);
+          const srv = pairStatus?.server_url || devBackend || origin;
           const cli = `chat-host pair --server ${srv} --code ${pairCode.code}`;
           return (
             <div className="sup-notice-ok" style={{ marginBottom: 12 }} data-testid="pair-code-box">
@@ -955,7 +1011,7 @@ export default function AgentSettingsSection() {
                     {pairCode.code}
                   </code>{" "}
                   <span className="muted" style={{ fontSize: 12 }}>
-                    （{Math.max(1, Math.round(pairCode.expiresIn / 60))} 分钟内有效）
+                    （{Math.max(1, Math.round(pairCode.expiresIn / 60))} 分钟内有效，配对成功后自动失效）
                   </span>
                 </div>
                 <div className="row" style={{ gap: 6 }}>
@@ -982,7 +1038,26 @@ export default function AgentSettingsSection() {
                   </button>
                 </div>
               </div>
-              <pre className="sup-pre sup-mono" style={{ marginTop: 6 }}>{cli}</pre>
+              <pre
+                className="sup-pre sup-mono"
+                style={{ marginTop: 6, whiteSpace: "pre", overflowX: "auto" }}
+              >
+                {cli}
+              </pre>
+              {usedDevBackend && (
+                <div className="muted" style={{ marginTop: 4, fontSize: 11.5 }}>
+                  开发模式提示：<code className="sup-mono">--server</code> 已自动指向后端地址{" "}
+                  <code className="sup-mono">{srv}</code>（而非 Vite 代理{" "}
+                  <code className="sup-mono">{origin}</code>），避免前端重启导致宿主断连。
+                </div>
+              )}
+              <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+                无头服务器首次接入前（或另开终端），可运行{" "}
+                <code className="sup-mono">
+                  chat-host init --with-defaults --allow-cwd &lt;项目目录&gt;
+                </code>{" "}
+                自动探测本机 Agent 并初始化默认子代理身份。
+              </div>
             </div>
           );
         })()}
@@ -993,8 +1068,8 @@ export default function AgentSettingsSection() {
             <div className="empty-title">还没有已接入的机器节点</div>
             <div className="empty-hint-sm">
               {desktop
-                ? "点击上方「配对本机」后即可开启本机机器主管，并在聊天窗与其对话。"
-                : "请先在桌面端配对宿主并开启机器主管，随后即可在网页/手机端与其对话。"}
+                ? "点击上方「配对本机」接入本机，或点右上角「生成配对码」通过 chat-host CLI 接入无头服务器。"
+                : "点击右上角「生成配对码」通过 chat-host CLI 接入无头服务器，或在桌面端配对宿主并开启机器主管。"}
             </div>
           </div>
         ) : (
