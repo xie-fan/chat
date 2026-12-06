@@ -15,6 +15,7 @@ import {
   XIcon,
 } from "../icons";
 import { confirmDialog } from "../Modal";
+import DirPickerModal from "../supervisor/DirPickerModal";
 import SubagentDrawer from "../supervisor/SubagentDrawer";
 import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
 import {
@@ -56,6 +57,7 @@ export default function AcpWorkspaceView() {
   const [err, setErr] = useState("");
   const [showSubagents, setShowSubagents] = useState(false);
   const [showSupConfig, setShowSupConfig] = useState(false);
+  const [showDirPicker, setShowDirPicker] = useState(false);
 
   const localHostId = getLocalAcpHostId();
   const localHost = useMemo(
@@ -351,13 +353,24 @@ export default function AcpWorkspaceView() {
               </div>
               <div className="sup-field">
                 <label htmlFor={`${idPrefix}-cwd`}>工作目录</label>
-                <input
-                  id={`${idPrefix}-cwd`}
-                  list={`${idPrefix}-proj-list`}
-                  value={newCwd}
-                  onChange={(e) => setNewCwd(e.target.value)}
-                  placeholder="输入路径或选常用项目…"
-                />
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    id={`${idPrefix}-cwd`}
+                    className="sup-mono"
+                    style={{ flex: 1, minWidth: 0 }}
+                    list={`${idPrefix}-proj-list`}
+                    value={newCwd}
+                    onChange={(e) => setNewCwd(e.target.value)}
+                    placeholder="输入路径或点击浏览…"
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost sup-mini-btn"
+                    onClick={() => setShowDirPicker(true)}
+                  >
+                    浏览…
+                  </button>
+                </div>
                 <datalist id={`${idPrefix}-proj-list`}>
                   {s.localProjects.map((p) => (
                     <option key={p.id} value={p.path}>
@@ -365,6 +378,21 @@ export default function AcpWorkspaceView() {
                     </option>
                   ))}
                 </datalist>
+                {s.localProjects.length > 0 && (
+                  <div className="sup-quick-chips">
+                    {s.localProjects.slice(0, 6).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`sup-pill-filter${newCwd === p.path ? " on" : ""}`}
+                        title={p.path}
+                        onClick={() => setNewCwd(p.path)}
+                      >
+                        ★ {p.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="sup-field">
                 <label htmlFor={`${idPrefix}-title`}>标题（可选）</label>
@@ -456,8 +484,17 @@ export default function AcpWorkspaceView() {
 
       <main className="acp-main">
         {err && (
-          <div className="auth-err" role="alert" style={{ margin: "10px 16px 0" }}>
-            {err}
+          <div style={{ padding: "10px 16px 0" }}>
+            <div className="sup-notice-err row between" role="alert" style={{ gap: 8 }}>
+              <span style={{ wordBreak: "break-word" }}>{err}</span>
+              <button
+                type="button"
+                className="btn-ghost sup-mini-btn"
+                onClick={() => void refreshAll()}
+              >
+                重试
+              </button>
+            </div>
           </div>
         )}
         {!activeSession ? (
@@ -490,7 +527,7 @@ export default function AcpWorkspaceView() {
               <div style={{ minWidth: 0 }}>
                 <div className="chat-title">{activeSession.title}</div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  {activeAgent?.name ?? "未知 Agent"} · <code>{activeSession.cwd}</code>
+                  {activeAgent?.name ?? "未知 Agent"} · <code className="sup-mono">{activeSession.cwd}</code>
                 </div>
               </div>
               {activeSession.running && (
@@ -620,6 +657,15 @@ export default function AcpWorkspaceView() {
           host={localHost}
           initialTab="identities"
           onClose={() => setShowSupConfig(false)}
+        />
+      )}
+      {showDirPicker && (
+        <DirPickerModal
+          title="选择直连会话工作目录"
+          initialPath={newCwd || s.localProjects[0]?.path || ""}
+          favorites={s.localProjects}
+          onSelect={(p) => setNewCwd(p)}
+          onClose={() => setShowDirPicker(false)}
         />
       )}
     </div>

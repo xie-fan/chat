@@ -833,6 +833,46 @@ export interface HostPairStatus {
   server_url: string | null;
   host_name: string;
   online: boolean;
+  last_error?: string | null;
+}
+
+export interface SupervisorSummaryView {
+  host_online: boolean;
+  identities: Array<{
+    id: string;
+    name: string;
+    description: string;
+    model: string;
+    thinking_level: string;
+    mode: "read" | "write" | string;
+    permission_policy: string;
+    use_worktree: boolean;
+    mcp_count: number;
+  }>;
+  projects: Array<{
+    id: string;
+    name: string;
+    description: string;
+    is_favorite: boolean;
+  }>;
+  scan_roots_count: number;
+  schedules: Array<{
+    id: string;
+    name: string;
+    schedule_kind: "cron" | "interval" | "once" | string;
+    cron_expr?: string | null;
+    interval_secs?: number | null;
+    enabled: boolean;
+    next_run_at: string;
+    run_count: number;
+  }>;
+  permission_rules: Array<{
+    id: string;
+    identity_id: string;
+    normalized_cmd: string;
+    decision: string;
+  }>;
+  agent_count: number;
 }
 
 export interface HostGrantView {

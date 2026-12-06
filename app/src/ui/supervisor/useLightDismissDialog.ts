@@ -1,11 +1,21 @@
 import { useEffect, useRef } from "react";
 
+export interface DialogBehaviorOptions {
+  /** 为 true 时以非模态 `show()` 打开，不阻断背后聊天输入与滚动 */
+  nonModal?: boolean;
+}
+
 /**
- * 为原生 `<dialog closedby="any">` 提供 `showModal()` 挂载、close 同步，
- * 以及对尚不支持 `HTMLDialogElement.prototype.closedBy` 的浏览器（如 Safari）提供背景点击回退。
- * 同时兼容 jsdom（无 `showModal` 方法时降级为 `open` 属性 + `Escape` 监听）。
+ * 为原生 `<dialog>` 提供模态 `showModal()` / 非模态 `show()` 挂载、close 同步，
+ * 以及对尚不支持 `HTMLDialogElement.prototype.closedBy` 的浏览器提供
+ * pointerdown + pointerup 框外轻触关闭回退（避免文本拖选误关）。
+ * 同时兼容 jsdom（无 `showModal`/`show` 时降级为 `open` 属性 + `Escape` 监听）。
  */
-export function useLightDismissDialog(onClose: () => void) {
+export function useLightDismissDialog(
+  onClose: () => void,
+  options: DialogBehaviorOptions = {},
+) {
+  const { nonModal = false } = options;
   const ref = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -17,6 +27,7 @@ export function useLightDismissDialog(onClose: () => void) {
     let closingFromUnmount = false;
 
     const handleClose = () => {
+      dialog.returnValue = "";
       if (!closingFromUnmount) {
         onCloseRef.current();
       }
@@ -24,13 +35,31 @@ export function useLightDismissDialog(onClose: () => void) {
     dialog.addEventListener("close", handleClose);
 
     const hasShowModal = typeof dialog.showModal === "function";
-    if (hasShowModal) {
-      if (!dialog.open) {
+    const hasShow = typeof dialog.show === "function";
+
+    if (dialog.open && typeof dialog.close === "function") {
+      closingFromUnmount = true;
+      try {
+        dialog.close();
+      } catch {}
+      closingFromUnmount = false;
+    }
+
+    if (nonModal) {
+      if (hasShow) {
         try {
-          dialog.showModal();
+          dialog.show();
         } catch {
           dialog.setAttribute("open", "");
         }
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    } else if (hasShowModal) {
+      try {
+        dialog.showModal();
+      } catch {
+        dialog.setAttribute("open", "");
       }
     } else {
       dialog.setAttribute("open", "");
@@ -40,45 +69,61 @@ export function useLightDismissDialog(onClose: () => void) {
       typeof HTMLDialogElement !== "undefined" &&
       "closedBy" in HTMLDialogElement.prototype;
 
-    const handleBackdropClick = (event: MouseEvent) => {
-      if (event.target !== dialog) return;
+    const isOutside = (event: PointerEvent) => {
       const rect = dialog.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return;
-      const inside =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.top + rect.height &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.left + rect.width;
-      if (!inside) {
-        if (typeof dialog.close === "function" && dialog.open) {
-          dialog.close();
-        } else {
-          onCloseRef.current();
-        }
-      }
+      if (rect.width === 0 && rect.height === 0) return false;
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      );
     };
 
-    const handleKeyFallback = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
+    let pressedOutside = false;
+    const handlePointerDown = (event: PointerEvent) => {
+      pressedOutside = isOutside(event);
+    };
+    const handlePointerUp = (event: PointerEvent) => {
+      if (!pressedOutside || !isOutside(event)) return;
+      pressedOutside = false;
+      if (typeof dialog.close === "function" && dialog.open) {
+        dialog.close();
+      } else {
         onCloseRef.current();
       }
     };
 
-    if (!supportsClosedBy) {
-      dialog.addEventListener("click", handleBackdropClick);
+    const handleKeyFallback = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (nonModal && document.querySelector("dialog:modal")) return;
+      event.stopPropagation();
+      if (typeof dialog.close === "function" && dialog.open) {
+        dialog.close();
+      } else {
+        onCloseRef.current();
+      }
+    };
+
+    const needBackdropFallback = !nonModal && !supportsClosedBy;
+    const needEscFallback = nonModal || !hasShowModal;
+
+    if (needBackdropFallback) {
+      dialog.addEventListener("pointerdown", handlePointerDown);
+      dialog.addEventListener("pointerup", handlePointerUp);
     }
-    if (!hasShowModal) {
+    if (needEscFallback) {
       window.addEventListener("keydown", handleKeyFallback);
     }
 
     return () => {
       closingFromUnmount = true;
       dialog.removeEventListener("close", handleClose);
-      if (!supportsClosedBy) {
-        dialog.removeEventListener("click", handleBackdropClick);
+      if (needBackdropFallback) {
+        dialog.removeEventListener("pointerdown", handlePointerDown);
+        dialog.removeEventListener("pointerup", handlePointerUp);
       }
-      if (!hasShowModal) {
+      if (needEscFallback) {
         window.removeEventListener("keydown", handleKeyFallback);
       }
       if (typeof dialog.close === "function" && dialog.open) {
@@ -87,7 +132,7 @@ export function useLightDismissDialog(onClose: () => void) {
         } catch {}
       }
     };
-  }, []);
+  }, [nonModal]);
 
   return ref;
 }

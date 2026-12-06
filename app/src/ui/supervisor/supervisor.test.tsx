@@ -275,6 +275,27 @@ describe("ApprovalInlineBar", () => {
     );
     expect(el.textContent).not.toContain("允许一次");
   });
+
+  it("expands long commands inline and provides copy button", async () => {
+    const longCmd = "cargo test --manifest-path crates/host-runtime/Cargo.toml --offline -- --nocapture";
+    const el = await mount(
+      <ApprovalInlineBar
+        approval={{ ...baseApproval, command_preview: longCmd }}
+        canOperate
+        onResolve={vi.fn()}
+      />,
+    );
+    const expandBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("展开全文"),
+    );
+    expect(expandBtn).toBeTruthy();
+    await act(async () => {
+      expandBtn!.click();
+    });
+    expect(el.querySelector(".sup-appr-cmd-full")?.textContent).toBe(longCmd);
+    expect(el.textContent).toContain("收起");
+    expect(el.textContent).toContain("复制");
+  });
 });
 
 describe("SubagentDrawer", () => {
@@ -295,6 +316,76 @@ describe("SubagentDrawer", () => {
     expect(el.textContent).toContain("主管推理");
     expect(el.textContent).toContain("跨机委派");
     expect(el.textContent).toContain("离线");
+  });
+
+  it("renders approval fallback card instead of empty not-found when run missing", async () => {
+    vi.spyOn(supervisors, "listSubagents").mockResolvedValue({ host_online: false, runs: [] });
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={{ ...baseSup, host_online: false }}
+        conversationId="conv-1"
+        initialRunId="run-missing"
+        initialFallbackApproval={{ ...baseApproval, subagent_run_id: "run-missing" }}
+        onClose={() => {}}
+      />,
+    );
+    expect(el.querySelector('[data-testid="approval-fallback-card"]')).toBeTruthy();
+    expect(el.textContent).toContain("cargo test --offline");
+    expect(el.textContent).not.toContain("未找到该子代理记录");
+  });
+
+  it("localizes brain run enums and hides duplicated final_text step", async () => {
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({
+      host_online: true,
+      runs: [
+        {
+          id: "br-1",
+          conversation_id: "conv-1",
+          trigger_kind: "chat_message",
+          status: "completed",
+          resumed: false,
+          model: "test-model",
+          thinking_requested: "high",
+          thinking_actual: "high",
+          final_text: "审查完毕",
+          started_at: "2026-12-06T06:50:00Z",
+          events: [
+            {
+              id: 1,
+              run_id: "br-1",
+              conversation_id: "conv-1",
+              seq: 1,
+              kind: "step",
+              payload: { label: "调度子代理" },
+              created_at: "2026-12-06T06:50:01Z",
+            },
+            {
+              id: 2,
+              run_id: "br-1",
+              conversation_id: "conv-1",
+              seq: 2,
+              kind: "final_text",
+              payload: { text: "审查完毕" },
+              created_at: "2026-12-06T06:50:02Z",
+            },
+          ],
+        },
+      ],
+    });
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={{ ...baseSup, host_online: true }}
+        conversationId="conv-1"
+        initialTab="brain"
+        onClose={() => {}}
+      />,
+    );
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain("用户消息");
+    });
+    expect(el.textContent).toContain("已完成");
+    expect(el.textContent).toContain("执行步骤 (1)");
+    expect(el.textContent).not.toContain("chat_message");
   });
 });
 
@@ -420,30 +511,59 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(canForward(apprMsg)).toBe(false);
     expect(copyTextFor(apprMsg)).toBe("cargo test --offline");
     expect(isPending({ ...apprMsg, id: "local:reply:1" })).toBe(true);
+    const sampleConv = {
+      id: "conv-1",
+      kind: "dm" as const,
+      name: null,
+      owner_id: null,
+      peer: null,
+      member_count: 2,
+      last_seq: 12,
+      unread_count: 0,
+      has_mention: false,
+      last_message: apprMsg,
+      created_at: "2026-12-05T10:00:00Z",
+    };
+    expect(convPreview(sampleConv, { active: false, typing: false }).text).toBe(
+      "[权限审批·待审批] 运行 cargo test",
+    );
     expect(
       convPreview(
         {
-          id: "conv-1",
-          kind: "dm",
-          name: null,
-          owner_id: null,
-          peer: null,
-          member_count: 2,
-          last_seq: 12,
-          unread_count: 0,
-          has_mention: false,
-          last_message: apprMsg,
-          created_at: "2026-12-05T10:00:00Z",
+          ...sampleConv,
+          last_message: {
+            ...apprMsg,
+            supervisor_approval: { ...baseApproval, status: "allow_once" },
+          },
         },
         { active: false, typing: false },
       ).text,
-    ).toBe("[权限审批] 运行 cargo test");
+    ).toBe("[权限审批·已允许] 运行 cargo test");
+    expect(
+      convPreview(
+        {
+          ...sampleConv,
+          kind: "group",
+          last_message: {
+            ...apprMsg,
+            sender_id: "bot-1",
+            sender_name: "14X 主管",
+            content: "[权限审批]",
+            supervisor_approval: { ...baseApproval, tool_title: "", command_preview: "" },
+          },
+        },
+        { active: false, typing: false, meId: "u-other" },
+      ).text,
+    ).toBe("14X 主管：[权限审批·待审批]");
 
-    setState({ messages: { "conv-1": [apprMsg] } });
+    setState({ messages: { "conv-1": [apprMsg] }, conversations: [sampleConv] });
     setState((s) =>
       applyApprovalUpdated(s, "conv-1", "msg-appr-1", { ...baseApproval, status: "reject_once" }),
     );
     expect(getState().messages["conv-1"][0].supervisor_approval?.status).toBe("reject_once");
+    expect(getState().conversations[0].last_message?.supervisor_approval?.status).toBe(
+      "reject_once",
+    );
 
     setState((s) =>
       applySubagentStreamEvent(s, "run-1", {

@@ -27,12 +27,14 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct PairStatus {
     pub paired: bool,
     pub host_id: Option<String>,
     pub server_url: Option<String>,
     pub host_name: Option<String>,
     pub online: bool,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +117,7 @@ impl HostRuntime {
                 server_url: Some(s.server_url.clone()),
                 host_name: s.host_name.clone(),
                 online: false,
+                last_error: None,
             })
             .unwrap_or_default();
         Ok(Self {
@@ -327,6 +330,7 @@ impl HostRuntime {
             server_url: Some(auth.server_url.clone()),
             host_name: auth.host_name.clone(),
             online: false,
+            last_error: None,
         };
         *self.auth.lock().unwrap() = Some(auth);
     }
@@ -813,7 +817,10 @@ impl HostRuntime {
             let cb = self.callbacks();
             let ws_url = match ticket_and_ws(&mut auth, cb.as_deref()).await {
                 Ok(url) => url,
-                Err(_) => {
+                Err(err) => {
+                    let msg = format!("获取连接凭证失败：{err}");
+                    eprintln!("[chat-host] {msg}");
+                    self.status.lock().unwrap().last_error = Some(msg);
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
                         res = stop_rx.changed() => {
@@ -855,8 +862,14 @@ impl HostRuntime {
         ws_url: &str,
         stop_rx: &mut watch::Receiver<bool>,
     ) -> bool {
-        let Ok((socket, _)) = tokio_tungstenite::connect_async(ws_url).await else {
-            return false;
+        let (socket, _) = match tokio_tungstenite::connect_async(ws_url).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = format!("WebSocket 连接失败：{err}");
+                eprintln!("[chat-host] {msg}");
+                self.status.lock().unwrap().last_error = Some(msg);
+                return false;
+            }
         };
         let (mut sink, mut stream) = socket.split();
         let roots = if self.options.allow_cwds.is_empty() {
@@ -869,11 +882,10 @@ impl HostRuntime {
                 .collect()
         };
         let hello = auth.host_hello(roots, None);
-        if sink
-            .send(WsMessage::Text(hello.to_string().into()))
-            .await
-            .is_err()
-        {
+        if let Err(err) = sink.send(WsMessage::Text(hello.to_string().into())).await {
+            let msg = format!("发送 host_hello 失败：{err}");
+            eprintln!("[chat-host] {msg}");
+            self.status.lock().unwrap().last_error = Some(msg);
             return false;
         }
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
@@ -887,7 +899,10 @@ impl HostRuntime {
                     }
                 }
                 Some(value) = out_rx.recv() => {
-                    if sink.send(WsMessage::Text(value.to_string().into())).await.is_err() {
+                    if let Err(err) = sink.send(WsMessage::Text(value.to_string().into())).await {
+                        let msg = format!("WebSocket 发送失败：{err}");
+                        eprintln!("[chat-host] {msg}");
+                        self.status.lock().unwrap().last_error = Some(msg);
                         return false;
                     }
                 }
@@ -903,7 +918,30 @@ impl HostRuntime {
                             return true;
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => return false,
+                    Some(Ok(WsMessage::Close(frame))) => {
+                        let detail = match frame {
+                            Some(ref f) if !f.reason.is_empty() => {
+                                format!("服务端关闭连接 ({})：{}", f.code, f.reason)
+                            }
+                            Some(ref f) => format!("服务端关闭连接 ({})", f.code),
+                            None => "服务端关闭连接（未返回原因）".to_string(),
+                        };
+                        eprintln!("[chat-host] {detail}");
+                        self.status.lock().unwrap().last_error = Some(detail);
+                        return false;
+                    }
+                    Some(Err(err)) => {
+                        let msg = format!("WebSocket 读取失败：{err}");
+                        eprintln!("[chat-host] {msg}");
+                        self.status.lock().unwrap().last_error = Some(msg);
+                        return false;
+                    }
+                    None => {
+                        let msg = "WebSocket 连接意外断开".to_string();
+                        eprintln!("[chat-host] {msg}");
+                        self.status.lock().unwrap().last_error = Some(msg);
+                        return false;
+                    }
                     _ => {}
                 }
             }
@@ -1037,6 +1075,7 @@ impl HostRuntime {
                 {
                     let mut st = self.status.lock().unwrap();
                     st.online = true;
+                    st.last_error = None;
                     if hid.is_some() {
                         st.host_id = hid.clone();
                     }
@@ -1260,6 +1299,80 @@ impl HostRuntime {
                     detailed.push(val);
                 }
                 Ok(json!({ "runs": detailed }))
+            }
+            "supervisor_summary" => {
+                // 仅返回脱敏后的只读摘要：绝不暴露 cmd / env / MCP 凭证或宿主机绝对路径。
+                let identities: Vec<Value> = self
+                    .store
+                    .list_identities()?
+                    .into_iter()
+                    .map(|it| {
+                        json!({
+                            "id": it.id,
+                            "name": it.name,
+                            "description": it.description,
+                            "model": it.model,
+                            "thinking_level": it.thinking_level,
+                            "mode": it.mode,
+                            "permission_policy": it.permission_policy,
+                            "use_worktree": it.use_worktree,
+                            "mcp_count": it.custom_mcp_servers.len(),
+                        })
+                    })
+                    .collect();
+                let projects: Vec<Value> = self
+                    .store
+                    .list_projects()?
+                    .into_iter()
+                    .map(|p| {
+                        json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "description": p.description,
+                            "is_favorite": p.is_favorite,
+                        })
+                    })
+                    .collect();
+                let scan_roots_count = self.store.list_scan_roots()?.len();
+                let schedules: Vec<Value> = self
+                    .store
+                    .list_schedules(None)?
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "name": s.name,
+                            "schedule_kind": s.schedule_kind,
+                            "cron_expr": s.cron_expr,
+                            "interval_secs": s.interval_secs,
+                            "enabled": s.enabled,
+                            "next_run_at": s.next_run_at,
+                            "run_count": s.run_count,
+                        })
+                    })
+                    .collect();
+                let permission_rules: Vec<Value> = self
+                    .store
+                    .list_permission_rules()?
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.id,
+                            "identity_id": r.identity_id,
+                            "normalized_cmd": r.normalized_cmd,
+                            "decision": r.decision,
+                        })
+                    })
+                    .collect();
+                let agent_count = self.store.list_agents()?.len();
+                Ok(json!({
+                    "identities": identities,
+                    "projects": projects,
+                    "scan_roots_count": scan_roots_count,
+                    "schedules": schedules,
+                    "permission_rules": permission_rules,
+                    "agent_count": agent_count,
+                }))
             }
             "subagent_cancel" => {
                 let run_id = params["run_id"]

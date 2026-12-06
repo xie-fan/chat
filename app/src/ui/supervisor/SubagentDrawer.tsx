@@ -9,6 +9,7 @@ import type {
   BrainRunDetailView,
   SubagentRefView,
   SubagentRunView,
+  SupervisorApprovalView,
   SupervisorDelegationView,
   SupervisorView,
 } from "../../types";
@@ -28,6 +29,10 @@ import {
 } from "../icons";
 import { confirmDialog } from "../Modal";
 import {
+  approvalStatusMeta,
+  brainEventKindLabel,
+  brainStatusMeta,
+  brainTriggerLabel,
   fmtElapsedMs,
   formatThinkingBadge,
   hostRoleRank,
@@ -47,8 +52,46 @@ export interface SubagentDrawerProps {
   initialTab?: TopTab;
   initialRunId?: string | null;
   initialFallbackRef?: SubagentRefView | null;
+  initialFallbackApproval?: SupervisorApprovalView | null;
   onOpenConfig?: () => void;
   onClose: () => void;
+}
+
+function diffStatusLabel(status?: string | null): string | null {
+  switch (status) {
+    case "added":
+      return "新增";
+    case "deleted":
+      return "删除";
+    case "renamed":
+      return "重命名";
+    default:
+      return null;
+  }
+}
+
+function diffLineClass(line: string): string {
+  if (line.startsWith("@@")) return "sup-diff-line is-hunk";
+  if (line.startsWith("+") && !line.startsWith("+++")) return "sup-diff-line is-add";
+  if (line.startsWith("-") && !line.startsWith("---")) return "sup-diff-line is-del";
+  return "sup-diff-line";
+}
+
+function useIsWideViewport(): boolean {
+  const [wide, setWide] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 960px)").matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 960px)");
+    const onChange = (e: MediaQueryListEvent) => setWide(e.matches);
+    setWide(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return wide;
 }
 
 function fmtShortTime(iso?: string | null): string {
@@ -79,13 +122,16 @@ export default function SubagentDrawer({
   initialTab = "subagents",
   initialRunId = null,
   initialFallbackRef = null,
+  initialFallbackApproval = null,
   onOpenConfig,
   onClose,
 }: SubagentDrawerProps) {
   const s = useApp();
   const titleId = useId();
   const followupInputId = useId();
-  const dialogRef = useLightDismissDialog(onClose);
+  const isWide = useIsWideViewport();
+  const dialogRef = useLightDismissDialog(onClose, { nonModal: isWide });
+  const [copiedFallbackCmd, setCopiedFallbackCmd] = useState(false);
 
   const resolvedHostId = hostId ?? supervisor?.host_id ?? initialFallbackRef?.host_id ?? null;
   const resolvedSup = useMemo(
@@ -408,12 +454,21 @@ export default function SubagentDrawer({
     !selectedRun && selectedRunId && initialFallbackRef?.run_id === selectedRunId
       ? initialFallbackRef
       : null;
+  const activeFallbackApproval =
+    !selectedRun &&
+    !activeFallback &&
+    selectedRunId &&
+    initialFallbackApproval &&
+    (!initialFallbackApproval.subagent_run_id ||
+      initialFallbackApproval.subagent_run_id === selectedRunId)
+      ? initialFallbackApproval
+      : null;
 
   return (
     <dialog
       ref={dialogRef}
-      {...LIGHT_DISMISS_PROPS}
-      className="sup-drawer-dialog"
+      {...(isWide ? {} : LIGHT_DISMISS_PROPS)}
+      className={`sup-drawer-dialog${isWide ? " is-docked" : ""}`}
       aria-labelledby={titleId}
       data-testid="subagent-drawer"
     >
@@ -442,9 +497,11 @@ export default function SubagentDrawer({
                 ? selectedRun.title || selectedRun.identity_name
                 : activeFallback && topTab === "subagents"
                   ? activeFallback.title || activeFallback.identity_name
-                  : resolvedSup
-                    ? `${resolvedSup.display_name} · 子代理`
-                    : "子代理"}
+                  : activeFallbackApproval && topTab === "subagents"
+                    ? `${activeFallbackApproval.identity_name || "子代理"} · 审批详情`
+                    : resolvedSup
+                      ? `${resolvedSup.display_name} · 子代理`
+                      : "子代理"}
             </h2>
             {isLocal && <span className="sup-local-tag">本机直连</span>}
           </div>
@@ -731,6 +788,14 @@ export default function SubagentDrawer({
                         </button>
                       </div>
                     )}
+                  {!isLocal &&
+                    selectedRun.use_worktree &&
+                    selectedRun.worktree_branch &&
+                    !isSubagentActive(selectedRun.status) && (
+                      <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+                        worktree 分支需在宿主机桌面客户端中合回或清理
+                      </div>
+                    )}
                   {selectedRun.error_text && (
                     <div className="sup-notice-err" style={{ marginTop: 8 }} role="alert">
                       {selectedRun.error_text}
@@ -823,20 +888,35 @@ export default function SubagentDrawer({
                           本轮运行相对基线无新增文件变更
                         </div>
                       ) : (
-                        diffItems.map((d, idx) => (
-                          <details key={`${d.file}-${idx}`} className="sup-details" open={idx < 2}>
-                            <summary className="sup-sec-summary">
-                              <ChevronRightIcon size={13} className="sup-chev" />
-                              <code>{d.file}</code>
-                              <span className="muted" style={{ marginLeft: "auto", fontSize: 11 }}>
-                                +{d.added} / -{d.removed}
-                              </span>
-                            </summary>
-                            <pre className="sup-pre">
-                              {d.diff_lines?.length ? d.diff_lines.join("\n") : "(无 diff 预览)"}
-                            </pre>
-                          </details>
-                        ))
+                        diffItems.map((d, idx) => {
+                          const stLabel = diffStatusLabel(d.status);
+                          return (
+                            <details key={`${d.file}-${idx}`} className="sup-details" open={idx < 2}>
+                              <summary className="sup-sec-summary">
+                                <ChevronRightIcon size={13} className="sup-chev" />
+                                <code className="sup-mono">{d.file}</code>
+                                {stLabel && (
+                                  <span className={`sup-diff-badge is-${d.status}`}>{stLabel}</span>
+                                )}
+                                <span className="sup-diff-stat" style={{ marginLeft: "auto" }}>
+                                  <span className="is-add">+{d.added}</span>
+                                  {" / "}
+                                  <span className="is-del">-{d.removed}</span>
+                                </span>
+                              </summary>
+                              <pre className="sup-pre sup-diff-pre">
+                                {d.diff_lines?.length
+                                  ? d.diff_lines.map((line, i) => (
+                                      <span key={i} className={diffLineClass(line)}>
+                                        {line}
+                                        {"\n"}
+                                      </span>
+                                    ))
+                                  : "(无 diff 预览)"}
+                              </pre>
+                            </details>
+                          );
+                        })
                       )}
                     </div>
                   )}
@@ -858,7 +938,13 @@ export default function SubagentDrawer({
                       type="text"
                       value={followupText}
                       onChange={(e) => setFollowupText(e.target.value)}
-                      placeholder="向该子代理追加要求或追问…"
+                      placeholder={
+                        selectedRun.status === "failed" ||
+                        selectedRun.status === "cancelled" ||
+                        selectedRun.status === "timed_out"
+                          ? "任务已中断，输入内容将重新追问…"
+                          : "向该子代理追加要求或追问…"
+                      }
                       disabled={acting}
                     />
                     <button
@@ -866,7 +952,11 @@ export default function SubagentDrawer({
                       className="btn-primary sup-mini-btn"
                       disabled={acting || !followupText.trim()}
                     >
-                      追问
+                      {selectedRun.status === "failed" ||
+                      selectedRun.status === "cancelled" ||
+                      selectedRun.status === "timed_out"
+                        ? "重新追问"
+                        : "追问"}
                     </button>
                   </form>
                 )}
@@ -898,6 +988,71 @@ export default function SubagentDrawer({
                   </div>
                 </div>
               </div>
+            ) : activeFallbackApproval ? (
+              <div className="sup-drawer-body">
+                <div className="sup-section sup-appr-fallback-card" data-testid="approval-fallback-card">
+                  {(() => {
+                    const am = approvalStatusMeta(activeFallbackApproval.status);
+                    const fullCmd =
+                      activeFallbackApproval.command_preview ||
+                      activeFallbackApproval.tool_title ||
+                      activeFallbackApproval.tool_kind ||
+                      "";
+                    return (
+                      <>
+                        <div className="row between" style={{ gap: 8, marginBottom: 10 }}>
+                          <strong>{activeFallbackApproval.identity_name || "子代理"} · 审批详情</strong>
+                          <span className={`sup-state-pill tone-${am.tone}`}>
+                            {am.symbol} {am.label}
+                          </span>
+                        </div>
+                        <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
+                          {activeFallbackApproval.project_name && (
+                            <div>项目：{activeFallbackApproval.project_name}</div>
+                          )}
+                          {activeFallbackApproval.tool_title && (
+                            <div>操作：{activeFallbackApproval.tool_title}</div>
+                          )}
+                          {activeFallbackApproval.decided_by_name && (
+                            <div>处理人：{activeFallbackApproval.decided_by_name}</div>
+                          )}
+                          {activeFallbackApproval.subagent_run_id && (
+                            <div>
+                              关联运行：<code className="sup-mono">{activeFallbackApproval.subagent_run_id}</code>
+                            </div>
+                          )}
+                        </div>
+                        {fullCmd && (
+                          <div style={{ marginTop: 10 }}>
+                            <div className="row between" style={{ marginBottom: 4 }}>
+                              <span className="muted" style={{ fontSize: 12 }}>完整命令</span>
+                              <button
+                                type="button"
+                                className="sup-step-link"
+                                onClick={() => {
+                                  try {
+                                    void navigator.clipboard?.writeText(fullCmd);
+                                  } catch {}
+                                  setCopiedFallbackCmd(true);
+                                  window.setTimeout(() => setCopiedFallbackCmd(false), 1500);
+                                }}
+                              >
+                                {copiedFallbackCmd ? "已复制" : "复制命令"}
+                              </button>
+                            </div>
+                            <pre className="sup-pre sup-mono">{fullCmd}</pre>
+                          </div>
+                        )}
+                        <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+                          {remoteOffline
+                            ? "宿主机当前离线，连线后点击右上角刷新可拉取关联子代理完整输出。"
+                            : "宿主机暂未保留该关联子代理的运行明细（可能已清理或尚未落盘），当前展示消息内缓存的审批信息。"}
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+              </div>
             ) : (
               <div className="muted sup-empty-pad">
                 {loading ? "正在拉取子代理详情…" : "未找到该子代理记录"}
@@ -927,24 +1082,23 @@ export default function SubagentDrawer({
                     run.thinking_requested,
                     run.thinking_actual,
                   );
-                  const isErr = run.status === "failed" || run.status === "error" || Boolean(run.error_text);
+                  const stMeta = brainStatusMeta(run.status);
+                  const isErr = stMeta.tone === "err" || Boolean(run.error_text);
+                  const trimmedFinal = (run.final_text ?? "").trim();
+                  const visibleEvents = (run.events ?? []).filter((ev) => {
+                    if (ev.kind !== "final_text" || !trimmedFinal) return true;
+                    const evText = String(ev.payload?.text ?? "").trim();
+                    return evText !== trimmedFinal;
+                  });
                   return (
                     <li key={run.id} className={`sup-brain-item${isErr ? " is-error" : ""}`}>
                       <div className="row between" style={{ gap: 6 }}>
                         <span className="sup-brain-head">
-                          {run.trigger_kind === "chat"
-                            ? "对话唤醒"
-                            : run.trigger_kind === "subagent_done"
-                              ? "子代理汇报"
-                              : run.trigger_kind === "schedule"
-                                ? "定时巡检"
-                                : run.trigger_kind}
+                          {brainTriggerLabel(run.trigger_kind)}
                           {run.resumed ? " · 热复用" : " · 冷启动"}
                         </span>
-                        <span
-                          className={`sup-state-pill tone-${isErr ? "err" : run.status === "running" ? "run" : "ok"}`}
-                        >
-                          {run.status}
+                        <span className={`sup-state-pill tone-${isErr ? "err" : stMeta.tone}`}>
+                          {stMeta.label}
                         </span>
                       </div>
                       <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
@@ -957,16 +1111,18 @@ export default function SubagentDrawer({
                           {run.error_text}
                         </div>
                       )}
-                      {run.events && run.events.length > 0 && (
+                      {visibleEvents.length > 0 && (
                         <details className="sup-details" style={{ marginTop: 6 }}>
                           <summary className="sup-sec-summary">
                             <ChevronRightIcon size={12} className="sup-chev" />
-                            <span>执行步骤 ({run.events.length})</span>
+                            <span>执行步骤 ({visibleEvents.length})</span>
                           </summary>
                           <ul className="sup-brain-steps" role="list">
-                            {run.events.map((ev) => (
+                            {visibleEvents.map((ev) => (
                               <li key={`${run.id}-${ev.seq}`}>
-                                <span className="sup-brain-ev-kind">{ev.kind}</span>
+                                <span className="sup-brain-ev-kind">
+                                  {brainEventKindLabel(ev.kind)}
+                                </span>
                                 <span className="sup-brain-ev-text">
                                   {String(
                                     ev.payload?.label ??

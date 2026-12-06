@@ -242,6 +242,7 @@ export default function HostGrantsModal({
           ) : (
             grants.map((g) => {
               const isMe = g.user.id === s.me?.id;
+              const hideDelete = isMe || g.role === "owner";
               return (
                 <div key={g.user.id} className="sup-grant-row">
                   <Avatar
@@ -279,16 +280,20 @@ export default function HostGrantsModal({
                         <option value="operator">Operator</option>
                         <option value="owner">Owner</option>
                       </select>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="移除授权"
-                        aria-label={`移除 ${g.user.username}`}
-                        disabled={busyId === g.user.id}
-                        onClick={() => void removeMember(g.user.id)}
-                      >
-                        <TrashIcon size={14} />
-                      </button>
+                      {!hideDelete ? (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="移除授权"
+                          aria-label={`移除 ${g.user.username}`}
+                          disabled={busyId === g.user.id}
+                          onClick={() => void removeMember(g.user.id)}
+                        >
+                          <TrashIcon size={14} />
+                        </button>
+                      ) : (
+                        <span style={{ width: 28, flexShrink: 0 }} aria-hidden="true" />
+                      )}
                     </>
                   ) : (
                     <span className="acp-chip">{hostRoleLabel(g.role)}</span>

@@ -156,6 +156,7 @@ import {
   ImageIcon,
   SearchIcon,
   SmileIcon,
+  VideoIcon,
 } from "../icons";
 import ApprovalInlineBar from "../supervisor/ApprovalInlineBar";
 import SubagentDrawer from "../supervisor/SubagentDrawer";
@@ -286,6 +287,7 @@ export default function ChatView() {
     runId: string | null;
     hostId?: string | null;
     fallbackRef?: SubagentRefView | null;
+    fallbackApproval?: SupervisorApprovalView | null;
   }>({
     open: false,
     tab: "subagents",
@@ -1976,11 +1978,27 @@ export default function ChatView() {
             </>
           );
         })()}
-        {meetingBase && conv.kind !== "self" && !readonly && (
-          <button className="icon-btn chat-head-btn" title="发起会议" onClick={startMeeting}>
-            📹 发起会议
-          </button>
-        )}
+        {meetingBase &&
+          conv.kind !== "self" &&
+          !readonly &&
+          !(
+            conv.kind === "dm" &&
+            (conv.peer?.is_bot ||
+              conv.peer?.account_kind === "bot" ||
+              conv.peer?.account_kind === "supervisor" ||
+              Boolean(activeSupervisor))
+          ) && (
+            <button
+              type="button"
+              className="icon-btn chat-head-btn chat-head-label-btn"
+              title="发起会议"
+              aria-label="发起会议"
+              onClick={startMeeting}
+            >
+              <VideoIcon size={15} />
+              <span>发起会议</span>
+            </button>
+          )}
         <button
           className="icon-btn chat-head-btn"
           title="搜索聊天记录"
@@ -2159,6 +2177,14 @@ export default function ChatView() {
                 {!mine && (
                   grouped ? (
                     <div className="msg-avatar-spacer" aria-hidden />
+                  ) : (conv.kind === "dm" && isSupervisorUser(conv.peer)) ||
+                    s.supervisors.some((x) => x.bot_user_id === m.sender_id) ||
+                    members.some(
+                      (mm) => mm.user.id === m.sender_id && isSupervisorUser(mm.user),
+                    ) ? (
+                    <div className="avatar sm sup-avatar" title={m.sender_name}>
+                      <CpuIcon size={15} />
+                    </div>
                   ) : (
                     <Avatar
                       userId={m.sender_id}
@@ -2318,6 +2344,10 @@ export default function ChatView() {
                     ) : (
                       <div
                         className={`bubble ${pending ? "pending" : ""} ${
+                          m.kind === "supervisor_approval" && m.supervisor_approval
+                            ? "is-approval"
+                            : ""
+                        } ${
                           m.mentions.includes(s.me?.id ?? "") ? "mentioned" : ""
                         } ${flashId === m.id ? "flash" : ""}`}
                       >
@@ -2427,16 +2457,17 @@ export default function ChatView() {
                               ) || hostRoleRank(activeSupervisor?.my_role) >= 2
                             }
                             onResolve={handleResolveApproval}
-                            onOpenSubagent={(runId) =>
+                            onOpenSubagent={(runId, approval) =>
                               setSupDrawer({
                                 open: true,
                                 tab: "subagents",
                                 runId,
                                 hostId:
-                                  m.supervisor_approval?.host_id ??
+                                  approval.host_id ??
                                   activeSupervisor?.host_id ??
                                   activeSupervisorHost?.id ??
                                   null,
+                                fallbackApproval: approval,
                               })
                             }
                           />
@@ -2536,16 +2567,17 @@ export default function ChatView() {
                 ) || hostRoleRank(activeSupervisor?.my_role) >= 2
               }
               onResolve={handleResolveApproval}
-              onOpenSubagent={(runId) =>
+              onOpenSubagent={(runId, approval) =>
                 setSupDrawer({
                   open: true,
                   tab: "subagents",
                   runId,
                   hostId:
-                    appr.host_id ??
+                    approval.host_id ??
                     activeSupervisor?.host_id ??
                     activeSupervisorHost?.id ??
                     null,
+                  fallbackApproval: approval,
                 })
               }
             />
@@ -3143,6 +3175,7 @@ export default function ChatView() {
           initialTab={supDrawer.tab}
           initialRunId={supDrawer.runId}
           initialFallbackRef={supDrawer.fallbackRef ?? null}
+          initialFallbackApproval={supDrawer.fallbackApproval ?? null}
           onOpenConfig={
             activeSupervisorHost
               ? () => {

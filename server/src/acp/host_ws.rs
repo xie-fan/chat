@@ -4,7 +4,7 @@ use super::{
 };
 use crate::error::AppResult;
 use crate::state::{ConnMsg, SharedState};
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -37,6 +37,15 @@ pub async fn host_session_scoped(
     host_session_inner(socket, st, None, Some((host_id, token_id)), 0, None).await
 }
 
+async fn close_with_reason(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
 async fn host_session_inner(
     mut socket: WebSocket,
     st: SharedState,
@@ -63,14 +72,16 @@ async fn host_session_inner(
         _ => None,
     };
     let Some(hello) = hello.filter(|v| v["type"] == "host_hello") else {
-        let _ = socket.send(Message::Close(None)).await;
+        tracing::warn!(scoped = ?scoped.map(|(h, _)| h), "host ws rejected: missing or invalid host_hello");
+        close_with_reason(&mut socket, 4001, "missing or invalid host_hello").await;
         return Ok(());
     };
     let Some(install_id) = hello["install_id"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
     else {
-        let _ = socket.send(Message::Close(None)).await;
+        tracing::warn!(scoped = ?scoped.map(|(h, _)| h), "host ws rejected: invalid install_id");
+        close_with_reason(&mut socket, 4002, "invalid install_id").await;
         return Ok(());
     };
 
@@ -108,7 +119,8 @@ async fn host_session_inner(
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("host_first_v1")));
     let Some(storage) = crate::backup::storage_operation(&st) else {
-        let _ = socket.send(Message::Close(None)).await;
+        tracing::warn!(scoped = ?scoped.map(|(h, _)| h), "host ws rejected: storage maintenance busy");
+        close_with_reason(&mut socket, 1013, "server storage busy, retry later").await;
         return Ok(());
     };
     let host_id = if let Some((host_id, _)) = scoped {
@@ -117,10 +129,19 @@ async fn host_session_inner(
                 .bind(host_id)
                 .fetch_optional(&st.pool)
                 .await?;
-        if expected_install != Some(install_id)
-            || !crate::auth::host_has_active_owner(&st.pool, host_id).await
-        {
-            let _ = socket.send(Message::Close(None)).await;
+        if expected_install != Some(install_id) {
+            tracing::warn!(
+                %host_id,
+                %install_id,
+                ?expected_install,
+                "host ws rejected: install_id mismatch"
+            );
+            close_with_reason(&mut socket, 4003, "install_id mismatch, please re-pair").await;
+            return Ok(());
+        }
+        if !crate::auth::host_has_active_owner(&st.pool, host_id).await {
+            tracing::warn!(%host_id, "host ws rejected: host has no active owner");
+            close_with_reason(&mut socket, 4004, "host has no active owner").await;
             return Ok(());
         }
         sqlx::query("UPDATE acp_hosts SET name = $2, os = $3, ip = $4, roots_json = $5, protocol_version = CASE WHEN $6 THEN 2 ELSE 1 END WHERE id = $1")

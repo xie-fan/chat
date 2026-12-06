@@ -23,6 +23,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CpuIcon,
+  EditIcon,
   KeyIcon,
   PlusIcon,
   RefreshIcon,
@@ -63,6 +64,27 @@ const GLOBAL_POLICIES: {
   },
 ];
 
+function parseEnvLines(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function formatEnvLines(env?: Record<string, string> | null): string {
+  if (!env) return "";
+  return Object.entries(env)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
 export default function AgentSettingsSection() {
   const s = useApp();
   const idPrefix = useId();
@@ -84,13 +106,20 @@ export default function AgentSettingsSection() {
   const [grantsHost, setGrantsHost] = useState<AcpHost | null>(null);
   const [supHost, setSupHost] = useState<AcpHost | null>(null);
 
-  // 本机添加 Agent 轻量表单（直写本机 SQLite）
+  // 本机添加/编辑 Agent 表单（直写本机 SQLite）
   const [showAddAgent, setShowAddAgent] = useState(false);
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [newPreset, setNewPreset] = useState("codex");
   const [newName, setNewName] = useState("Codex CLI");
   const [newCmd, setNewCmd] = useState(() => presetMeta("codex").cmd);
   const [newModel, setNewModel] = useState("");
+  const [newEnvText, setNewEnvText] = useState("");
   const [addingAgent, setAddingAgent] = useState(false);
+
+  // 一次性配对码（供无头 CLI / 远端桌面端接入）
+  const [pairCode, setPairCode] = useState<{ code: string; expiresIn: number } | null>(null);
+  const [pairCodeBusy, setPairCodeBusy] = useState(false);
+  const [copiedPairCmd, setCopiedPairCmd] = useState(false);
 
   const reloadLocalAgents = useCallback(async () => {
     if (!desktop) return;
@@ -128,12 +157,45 @@ export default function AgentSettingsSection() {
 
   const setPolicy = async (policy: AcpPermissionPolicy) => {
     setErr("");
+    setInfoMsg("");
+    if (desktop && policy === "allow_all" && !localAllowAll) {
+      const ok = await confirmDialog(
+        "开启「完全自动执行 (Full Auto)」将同时打开本机全局放行 (allow_all)，允许自动执行工作目录内的读写与终端命令，确定继续？",
+        { danger: true, okText: "确认开启" },
+      );
+      if (!ok) return;
+      setLocalPolicyBusy(true);
+      try {
+        const pol = await setLocalAllowAll(true);
+        setLocalAllowAllState(pol.allow_all_local);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "开启本机放行失败");
+        setLocalPolicyBusy(false);
+        return;
+      } finally {
+        setLocalPolicyBusy(false);
+      }
+    }
     setState({ acpSettings: { default_permission: policy } });
     try {
       const saved = await acp.updateSettings(policy);
       setState({ acpSettings: saved });
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存默认策略失败");
+    }
+  };
+
+  const handleCreatePairCode = async () => {
+    setPairCodeBusy(true);
+    setErr("");
+    setCopiedPairCmd(false);
+    try {
+      const res = await acp.createPairCode();
+      setPairCode({ code: res.code, expiresIn: res.expires_in });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "生成配对码失败");
+    } finally {
+      setPairCodeBusy(false);
     }
   };
 
@@ -147,15 +209,46 @@ export default function AgentSettingsSection() {
   };
 
   const handlePresetChange = (preset: string) => {
+    const prevDefault = LOCAL_PRESET_DEFAULTS.find((x) => x.preset === newPreset);
     setNewPreset(preset);
     const d = LOCAL_PRESET_DEFAULTS.find((x) => x.preset === preset);
     if (d) {
-      setNewName(d.name);
-      setNewCmd(d.cmd);
+      if (!editingAgentId || !newName.trim() || newName === prevDefault?.name) {
+        setNewName(d.name);
+      }
+      if (!editingAgentId || !newCmd.trim() || newCmd === prevDefault?.cmd) {
+        setNewCmd(d.cmd);
+      }
     }
   };
 
-  const handleAddLocalAgent = async () => {
+  const openAddAgentForm = () => {
+    if (showAddAgent && !editingAgentId) {
+      setShowAddAgent(false);
+      return;
+    }
+    setEditingAgentId(null);
+    setNewPreset("codex");
+    setNewName("Codex CLI");
+    setNewCmd(presetMeta("codex").cmd);
+    setNewModel("");
+    setNewEnvText("");
+    setShowAddAgent(true);
+  };
+
+  const openEditAgentForm = (ag: LocalAgent) => {
+    setEditingAgentId(ag.id);
+    setNewPreset(ag.preset || "custom");
+    setNewName(ag.name);
+    setNewCmd(ag.cmd);
+    setNewModel(ag.default_model ?? "");
+    setNewEnvText(formatEnvLines(ag.env));
+    setShowAddAgent(true);
+    setErr("");
+    setInfoMsg("");
+  };
+
+  const handleSaveLocalAgent = async () => {
     if (!newName.trim() || !newCmd.trim()) {
       setErr("请填写 Agent 名称与启动命令");
       return;
@@ -163,26 +256,41 @@ export default function AgentSettingsSection() {
     setAddingAgent(true);
     setErr("");
     try {
-      const pi = isPiPreset(newPreset);
-      const modelOptions = newModel.trim() ? [newModel.trim()] : [];
+      const prev = editingAgentId
+        ? s.localAgents.find((a) => a.id === editingAgentId) ?? null
+        : null;
+      const pi = isPiPreset(newPreset, newCmd);
+      const trimmedModel = newModel.trim();
+      const modelOptions = Array.from(
+        new Set([...(prev?.model_options ?? []), ...(trimmedModel ? [trimmedModel] : [])]),
+      );
       const saved = await hostBridge.upsertAgent({
+        ...(prev ? { id: prev.id } : {}),
         preset: newPreset,
         name: newName.trim(),
         cmd: newCmd.trim(),
-        env: {},
-        default_model: newModel.trim() || null,
+        env: parseEnvLines(newEnvText),
+        default_model: trimmedModel || null,
         model_options: modelOptions,
         supports_mcp: !pi,
         supports_supervisor: !pi,
       });
       setState((cur) => ({
-        localAgents: [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
+        localAgents: prev
+          ? cur.localAgents.map((a) => (a.id === saved.id ? saved : a))
+          : [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
       }));
       setShowAddAgent(false);
+      setEditingAgentId(null);
       setNewModel("");
-      setInfoMsg(`已保存本机 Agent「${saved.name}」（直存本机 SQLite）`);
+      setNewEnvText("");
+      setInfoMsg(
+        prev
+          ? `已更新本机 Agent「${saved.name}」`
+          : `已保存本机 Agent「${saved.name}」（直存本机 SQLite）`,
+      );
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "添加本机 Agent 失败");
+      setErr(e instanceof Error ? e.message : "保存本机 Agent 失败");
     } finally {
       setAddingAgent(false);
     }
@@ -382,25 +490,41 @@ export default function AgentSettingsSection() {
       <section className="st-card">
         <div className="st-card-head">
           <div>
-            <h3>全局权限策略与本机宿主</h3>
+            <h3>{desktop ? "全局权限策略与本机宿主" : "全局权限策略"}</h3>
             <div className="st-card-sub">
-              Host-First 架构：Agent、子代理身份、常用项目与完整输出均保存在本机 SQLite
+              {desktop
+                ? "Host-First 架构：Agent、子代理身份、常用项目与完整输出均保存在本机 SQLite"
+                : "Agent、子代理身份与完整输出保存在各自宿主机本地 SQLite；此处设置你的默认审批策略"}
             </div>
           </div>
         </div>
 
         <div className="agent-policy-grid">
-          {GLOBAL_POLICIES.map((p) => (
-            <button
-              key={p.v}
-              type="button"
-              className={`agent-policy-card${s.acpSettings.default_permission === p.v ? " on" : ""}`}
-              onClick={() => void setPolicy(p.v)}
-            >
-              <strong>{p.title}</strong>
-              <span>{p.desc}</span>
-            </button>
-          ))}
+          {GLOBAL_POLICIES.map((p) => {
+            const isActive = s.acpSettings.default_permission === p.v;
+            const degraded = desktop && p.v === "allow_all" && !localAllowAll;
+            return (
+              <button
+                key={p.v}
+                type="button"
+                className={`agent-policy-card${isActive ? " on" : ""}`}
+                onClick={() => void setPolicy(p.v)}
+              >
+                <div className="row between" style={{ gap: 6, width: "100%" }}>
+                  <strong>{p.title}</strong>
+                  {desktop && p.v === "allow_all" && (
+                    <span className={`acp-chip${degraded ? " is-warn" : ""}`}>
+                      {localAllowAll ? "本机已放行" : "需本机放行"}
+                    </span>
+                  )}
+                </div>
+                <span>
+                  {p.desc}
+                  {isActive && degraded ? "（当前未放行，实际将降级为 Auto Safe）" : ""}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         {desktop && (
@@ -455,7 +579,7 @@ export default function AgentSettingsSection() {
                   本机允许完全自动执行 (allow_all)
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  未开启本机放行时，传入的 allow_all 将自动降级为 auto_read。
+                  与上方「完全自动执行」联动：关闭时会自动将全局默认策略降回 Auto Safe，并对子代理的 allow_all 生效降级保护。
                 </div>
               </label>
               <input
@@ -468,7 +592,15 @@ export default function AgentSettingsSection() {
                   setErr("");
                   setLocalPolicyBusy(true);
                   void setLocalAllowAll(next)
-                    .then((v) => setLocalAllowAllState(v.allow_all_local))
+                    .then(async (v) => {
+                      setLocalAllowAllState(v.allow_all_local);
+                      if (!v.allow_all_local && s.acpSettings.default_permission === "allow_all") {
+                        setState({ acpSettings: { default_permission: "auto_read" } });
+                        const saved = await acp.updateSettings("auto_read").catch(() => null);
+                        if (saved) setState({ acpSettings: saved });
+                        setInfoMsg("已关闭本机全局放行，默认策略已同步切回 Auto Safe。");
+                      }
+                    })
                     .catch((ex) => setErr(ex instanceof Error ? ex.message : "更新本机策略失败"))
                     .finally(() => setLocalPolicyBusy(false));
                 }}
@@ -484,7 +616,7 @@ export default function AgentSettingsSection() {
                 gap: 12,
               }}
             >
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                   本机独立宿主配对（切换账号不断线）
                 </div>
@@ -493,8 +625,26 @@ export default function AgentSettingsSection() {
                     ? `已配对 @${pairStatus.host_name || "本机"}（${pairStatus.online ? "在线" : "离线"}）· 独立宿主凭据与聊天账号隔离`
                     : "未配对独立凭据；配对后可创建机器主管并支持远程按需查看。"}
                 </div>
+                {pairStatus?.paired && !pairStatus.online && pairStatus.last_error && (
+                  <div className="sup-notice-err" style={{ marginTop: 6, fontSize: 12 }} role="status">
+                    最近连接异常：{pairStatus.last_error}
+                  </div>
+                )}
               </div>
               <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="刷新连接状态"
+                  aria-label="刷新连接状态"
+                  onClick={() =>
+                    void getHostPairStatus()
+                      .then(setPairStatus)
+                      .catch(() => {})
+                  }
+                >
+                  <RefreshIcon size={13} />
+                </button>
                 {pairStatus?.paired ? (
                   <button
                     type="button"
@@ -533,17 +683,27 @@ export default function AgentSettingsSection() {
             </div>
             <button
               type="button"
-              className="btn-accent"
-              onClick={() => setShowAddAgent((v) => !v)}
+              className="btn-accent sup-nowrap-btn"
+              onClick={openAddAgentForm}
             >
-              <PlusIcon size={14} /> {showAddAgent ? "收起" : "添加本机 Agent"}
+              <PlusIcon size={14} /> {showAddAgent && !editingAgentId ? "收起" : "添加本机 Agent"}
             </button>
           </div>
 
           {showAddAgent && (
-            <div className="sup-fieldset" style={{ marginBottom: 12 }}>
+            <div className="sup-fieldset" style={{ marginBottom: 12 }} data-testid="local-agent-form">
+              <div className="row between" style={{ marginBottom: 8 }}>
+                <strong style={{ fontSize: 13 }}>
+                  {editingAgentId ? `编辑本机 Agent：${newName || "未命名"}` : "添加本机 Agent"}
+                </strong>
+                {editingAgentId && (
+                  <span className="muted" style={{ fontSize: 11.5 }}>
+                    修改启动命令或环境变量时将触发本机安全确认
+                  </span>
+                )}
+              </div>
               <div className="sup-form-grid">
-                <div>
+                <div className="sup-field">
                   <label htmlFor={`${idPrefix}-preset`}>预设协议</label>
                   <select
                     id={`${idPrefix}-preset`}
@@ -560,7 +720,7 @@ export default function AgentSettingsSection() {
                     <option value="custom">自定义 ACP 命令</option>
                   </select>
                 </div>
-                <div>
+                <div className="sup-field">
                   <label htmlFor={`${idPrefix}-name`}>显示名称</label>
                   <input
                     id={`${idPrefix}-name`}
@@ -569,17 +729,18 @@ export default function AgentSettingsSection() {
                     placeholder="如 Codex CLI"
                   />
                 </div>
-                <div style={{ gridColumn: "1 / -1" }}>
+                <div className="sup-field" style={{ gridColumn: "1 / -1" }}>
                   <label htmlFor={`${idPrefix}-cmd`}>启动命令</label>
                   <input
                     id={`${idPrefix}-cmd`}
+                    className="sup-mono"
                     value={newCmd}
                     onChange={(e) => setNewCmd(e.target.value)}
                     placeholder="如 codex-acp 或 agy acp"
                   />
                 </div>
-                <div>
-                  <label htmlFor={`${idPrefix}-model`}>默认模型（可选，添加后可探测）</label>
+                <div className="sup-field">
+                  <label htmlFor={`${idPrefix}-model`}>默认模型（可选，保存后可探测）</label>
                   <input
                     id={`${idPrefix}-model`}
                     value={newModel}
@@ -587,25 +748,42 @@ export default function AgentSettingsSection() {
                     placeholder="如 xy-openai/gpt-6.2-astra"
                   />
                 </div>
+                <div className="sup-field" style={{ gridColumn: "1 / -1" }}>
+                  <label htmlFor={`${idPrefix}-env`}>
+                    环境变量（可选，每行一条 <code className="sup-mono">KEY=VALUE</code>）
+                  </label>
+                  <textarea
+                    id={`${idPrefix}-env`}
+                    className="sup-mono"
+                    rows={2}
+                    value={newEnvText}
+                    onChange={(e) => setNewEnvText(e.target.value)}
+                    placeholder={"HTTP_PROXY=http://127.0.0.1:7890"}
+                  />
+                </div>
               </div>
-              {isPiPreset(newPreset) && (
+              {isPiPreset(newPreset, newCmd) && (
                 <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                  注意：Pi (`pi --mode rpc`) 协议不支持 MCP 注入与主管模式，仅可用于直连会话或无 MCP 子代理。
+                  注意：Pi (<code className="sup-mono">pi --mode rpc</code>) 协议不支持 MCP 注入与主管模式，仅可用于直连会话或无 MCP 子代理。
                 </div>
               )}
               <div className="row" style={{ gap: 8, marginTop: 10 }}>
                 <button
                   type="button"
-                  className="btn-accent"
+                  className="btn-primary"
                   disabled={addingAgent}
-                  onClick={() => void handleAddLocalAgent()}
+                  data-testid="save-local-agent-btn"
+                  onClick={() => void handleSaveLocalAgent()}
                 >
-                  {addingAgent ? "保存中…" : "保存到本机"}
+                  {addingAgent ? "保存中…" : editingAgentId ? "保存修改" : "保存到本机"}
                 </button>
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setShowAddAgent(false)}
+                  onClick={() => {
+                    setShowAddAgent(false);
+                    setEditingAgentId(null);
+                  }}
                 >
                   取消
                 </button>
@@ -635,19 +813,35 @@ export default function AgentSettingsSection() {
                         </span>
                         <b>{ag.name}</b>
                         {pi && <span className="acp-chip">仅直连（无 MCP）</span>}
-                        <code className="muted" style={{ fontSize: 12 }}>
+                        <code className="muted sup-mono" style={{ fontSize: 12 }}>
                           {ag.cmd}
                         </code>
+                        {Object.keys(ag.env ?? {}).length > 0 && (
+                          <span className="acp-chip">
+                            env {Object.keys(ag.env).length}
+                          </span>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="移除本机 Agent"
-                        aria-label={`移除本机 Agent ${ag.name}`}
-                        onClick={() => void removeLocalAgent(ag)}
-                      >
-                        <TrashIcon size={14} />
-                      </button>
+                      <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn-ghost sup-mini-btn"
+                          title="编辑本机 Agent"
+                          aria-label={`编辑本机 Agent ${ag.name}`}
+                          onClick={() => openEditAgentForm(ag)}
+                        >
+                          <EditIcon /> 编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="移除本机 Agent"
+                          aria-label={`移除本机 Agent ${ag.name}`}
+                          onClick={() => void removeLocalAgent(ag)}
+                        >
+                          <TrashIcon size={14} />
+                        </button>
+                      </div>
                     </div>
 
                     <div className="row" style={{ flexWrap: "wrap", gap: 10, marginTop: 8 }}>
@@ -736,7 +930,62 @@ export default function AgentSettingsSection() {
               管理宿主配对、团队授权、凭据轮换与机器主管（子代理身份与常用项目仅在本机桌面端可改）
             </div>
           </div>
+          <button
+            type="button"
+            className="btn-ghost sup-nowrap-btn"
+            disabled={pairCodeBusy}
+            data-testid="generate-pair-code-btn"
+            onClick={() => void handleCreatePairCode()}
+          >
+            <KeyIcon size={13} /> {pairCodeBusy ? "生成中…" : "生成配对码"}
+          </button>
         </div>
+
+        {pairCode && (() => {
+          const srv =
+            pairStatus?.server_url ||
+            (typeof window !== "undefined" ? window.location.origin : "");
+          const cli = `chat-host pair --server ${srv} --code ${pairCode.code}`;
+          return (
+            <div className="sup-notice-ok" style={{ marginBottom: 12 }} data-testid="pair-code-box">
+              <div className="row between" style={{ gap: 8, flexWrap: "wrap" }}>
+                <div>
+                  <strong>一次性配对码：</strong>
+                  <code className="sup-mono" style={{ fontSize: 14, fontWeight: 700 }}>
+                    {pairCode.code}
+                  </code>{" "}
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    （{Math.max(1, Math.round(pairCode.expiresIn / 60))} 分钟内有效）
+                  </span>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-ghost sup-mini-btn"
+                    onClick={() => {
+                      try {
+                        void navigator.clipboard?.writeText(cli);
+                      } catch {}
+                      setCopiedPairCmd(true);
+                      window.setTimeout(() => setCopiedPairCmd(false), 1500);
+                    }}
+                  >
+                    {copiedPairCmd ? "已复制命令" : "复制配对命令"}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭配对码"
+                    onClick={() => setPairCode(null)}
+                  >
+                    <XIcon size={13} />
+                  </button>
+                </div>
+              </div>
+              <pre className="sup-pre sup-mono" style={{ marginTop: 6 }}>{cli}</pre>
+            </div>
+          );
+        })()}
 
         {s.acpHosts.length === 0 ? (
           <div className="empty-state" style={{ padding: "24px 16px" }}>
@@ -818,8 +1067,7 @@ export default function AgentSettingsSection() {
                     </div>
 
                     <div
-                      className="row"
-                      style={{ gap: 6, flexWrap: "wrap" }}
+                      className="row host-group-actions"
                       onClick={(e) => e.stopPropagation()}
                     >
                       {h.supervisor && (

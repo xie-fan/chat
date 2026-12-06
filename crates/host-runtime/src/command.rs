@@ -455,35 +455,131 @@ pub async fn git_checkout(raw_cwd: &str, branch: &str) -> Result<Value, String> 
     }))
 }
 
+const MAX_DIFF_FILES: usize = 20;
+const MAX_DIFF_LINES_PER_FILE: usize = 120;
+const MAX_UNTRACKED_BYTES: u64 = 256 * 1024;
+
 pub async fn collect_git_diffs(dir: &Path) -> Value {
-    let Some(numstat) = run_git(dir, &["diff", "--numstat", "HEAD"]).await else {
-        return json!([]);
-    };
-    let mut out = Vec::new();
-    for line in numstat.lines().take(10) {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 3 {
-            continue;
+    collect_git_diffs_since(dir, None).await
+}
+
+pub async fn collect_git_diffs_since(dir: &Path, baseline_commit: Option<&str>) -> Value {
+    let base_ref = match baseline_commit.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')) {
+        Some(c)
+            if run_git(dir, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")])
+                .await
+                .is_some() =>
+        {
+            c
         }
-        let added: i64 = cols[0].parse().unwrap_or(0);
-        let removed: i64 = cols[1].parse().unwrap_or(0);
-        let file = cols[2].to_string();
-        let patch = run_git(dir, &["diff", "-U2", "HEAD", "--", &file])
-            .await
-            .unwrap_or_default();
-        let diff_lines: Vec<String> = patch
-            .lines()
-            .skip_while(|l| !l.starts_with("@@"))
-            .take(80)
-            .map(str::to_string)
-            .collect();
-        out.push(json!({
-            "file": file,
-            "added": added,
-            "removed": removed,
-            "status": "modified",
-            "diff_lines": diff_lines,
-        }));
+        _ => "HEAD",
+    };
+
+    let mut statuses: std::collections::HashMap<String, &'static str> =
+        std::collections::HashMap::new();
+    if let Some(name_status) = run_git(dir, &["diff", "--name-status", base_ref]).await {
+        for line in name_status.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let code = cols[0].trim();
+            let st = if code.starts_with('A') {
+                "added"
+            } else if code.starts_with('D') {
+                "deleted"
+            } else if code.starts_with('R') {
+                "renamed"
+            } else {
+                "modified"
+            };
+            let path = cols.last().copied().unwrap_or("").trim();
+            if !path.is_empty() {
+                statuses.insert(path.to_string(), st);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(numstat) = run_git(dir, &["diff", "--numstat", base_ref]).await {
+        for line in numstat.lines() {
+            if out.len() >= MAX_DIFF_FILES {
+                break;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 3 {
+                continue;
+            }
+            let added: i64 = cols[0].parse().unwrap_or(0);
+            let removed: i64 = cols[1].parse().unwrap_or(0);
+            let file = cols[2].to_string();
+            let patch = run_git(dir, &["diff", "-U2", base_ref, "--", &file])
+                .await
+                .unwrap_or_default();
+            let diff_lines: Vec<String> = patch
+                .lines()
+                .skip_while(|l| !l.starts_with("@@"))
+                .take(MAX_DIFF_LINES_PER_FILE)
+                .map(str::to_string)
+                .collect();
+            let status = statuses.get(&file).copied().unwrap_or("modified");
+            seen.insert(file.clone());
+            out.push(json!({
+                "file": file,
+                "added": added,
+                "removed": removed,
+                "status": status,
+                "diff_lines": diff_lines,
+            }));
+        }
+    }
+
+    if out.len() < MAX_DIFF_FILES {
+        if let Some(untracked) =
+            run_git(dir, &["ls-files", "--others", "--exclude-standard"]).await
+        {
+            for rel in untracked.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if out.len() >= MAX_DIFF_FILES {
+                    break;
+                }
+                if seen.contains(rel) {
+                    continue;
+                }
+                let full = dir.join(rel);
+                let Ok(meta) = std::fs::metadata(&full) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > MAX_UNTRACKED_BYTES {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&full) else {
+                    continue;
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let total_lines = text.lines().count() as i64;
+                let mut diff_lines = Vec::with_capacity(
+                    (total_lines as usize).min(MAX_DIFF_LINES_PER_FILE) + 1,
+                );
+                if total_lines > 0 {
+                    diff_lines.push(format!("@@ -0,0 +1,{total_lines} @@ (untracked)"));
+                    for l in text.lines().take(MAX_DIFF_LINES_PER_FILE) {
+                        diff_lines.push(format!("+{l}"));
+                    }
+                }
+                seen.insert(rel.to_string());
+                out.push(json!({
+                    "file": rel,
+                    "added": total_lines,
+                    "removed": 0,
+                    "status": "added",
+                    "diff_lines": diff_lines,
+                }));
+            }
+        }
     }
     json!(out)
 }
@@ -595,5 +691,52 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn collect_git_diffs_since_includes_committed_and_untracked_files() {
+        let dir = std::env::temp_dir().join(format!("acp_diff_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if run_git(&dir, &["init"]).await.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = run_git(&dir, &["config", "user.email", "test@example.com"]).await;
+        let _ = run_git(&dir, &["config", "user.name", "Test"]).await;
+        std::fs::write(dir.join("tracked.txt"), "line1\n").unwrap();
+        let _ = run_git(&dir, &["add", "tracked.txt"]).await;
+        let _ = run_git(&dir, &["commit", "-m", "init"]).await;
+        let base = run_git(&dir, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // 已提交变更（相对 baseline_commit）
+        std::fs::write(dir.join("tracked.txt"), "line1\nline2\n").unwrap();
+        let _ = run_git(&dir, &["add", "tracked.txt"]).await;
+        let _ = run_git(&dir, &["commit", "-m", "update"]).await;
+
+        // 未跟踪文本文件与二进制文件
+        std::fs::write(dir.join("new_file.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), b"abc\0def").unwrap();
+
+        let diffs = collect_git_diffs_since(&dir, Some(&base)).await;
+        let arr = diffs.as_array().expect("diff array");
+        assert!(
+            arr.iter().any(|d| d["file"] == "tracked.txt" && d["added"] == 1),
+            "should include committed change relative to baseline: {arr:?}"
+        );
+        let added = arr
+            .iter()
+            .find(|d| d["file"] == "new_file.txt")
+            .expect("should include untracked text file");
+        assert_eq!(added["status"], "added");
+        assert_eq!(added["added"], 2);
+        assert!(
+            !arr.iter().any(|d| d["file"] == "bin.dat"),
+            "should skip binary untracked file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,7 @@ import type { DraftEntry } from "../../drafts";
 import { tombstoneText } from "./msgMenu";
 import { RECORD_TITLE_MAX, recordLabel } from "./chatRecord";
 import { systemPreviewText } from "./systemMessage";
+import { approvalShortStatus } from "../supervisor/supervisorMeta";
 
 // ===== V2 P1-3 =====
 // 会话列表副标题预览：typing > 草稿 > 最后一条消息 > 空。
@@ -45,8 +46,15 @@ export function convPreview(c: ConversationView, o: ConvPreviewInput): ConvPrevi
     return { kind: "message", text: `${who}${recordLabel(m, RECORD_TITLE_MAX)}` };
   }
   if (m.kind === "supervisor_approval") {
-    const title = m.supervisor_approval?.tool_title?.trim() || m.content.trim() || "待处理";
-    return { kind: "message", text: `${who}[权限审批] ${title}` };
+    const appr = m.supervisor_approval;
+    const statusLabel = appr?.status ? approvalShortStatus(appr.status) : "待审批";
+    const rawTitle = appr?.tool_title?.trim() || "";
+    const fallback = m.content.trim();
+    const detail = rawTitle || (fallback && fallback !== "[权限审批]" ? fallback : "");
+    return {
+      kind: "message",
+      text: detail ? `${who}[权限审批·${statusLabel}] ${detail}` : `${who}[权限审批·${statusLabel}]`,
+    };
   }
   if (m.kind === "system") {
     return { kind: "message", text: systemPreviewText(m.content) };

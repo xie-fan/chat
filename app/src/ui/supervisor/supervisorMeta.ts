@@ -74,6 +74,85 @@ export function approvalStatusMeta(status: ApprovalStatus | string): {
   }
 }
 
+export function approvalShortStatus(status: ApprovalStatus | string): string {
+  switch (status) {
+    case "pending":
+      return "待审批";
+    case "allow_once":
+    case "allow_always":
+      return "已允许";
+    case "reject_once":
+    case "reject_always":
+      return "已拒绝";
+    case "timed_out":
+      return "已超时";
+    case "cancelled":
+      return "已取消";
+    default:
+      return status || "待处理";
+  }
+}
+
+export function brainTriggerLabel(kind?: string | null): string {
+  switch (kind) {
+    case "chat":
+    case "chat_message":
+      return "用户消息";
+    case "subagent_done":
+      return "子代理汇报";
+    case "approval_resolved":
+      return "审批结果";
+    case "schedule":
+    case "cron":
+      return "定时巡检";
+    case "delegation":
+      return "跨机委派";
+    default:
+      return kind || "唤醒";
+  }
+}
+
+export function brainStatusMeta(status?: string | null): {
+  label: string;
+  tone: "run" | "ok" | "err" | "muted";
+} {
+  switch (status) {
+    case "completed":
+      return { label: "已完成", tone: "ok" };
+    case "running":
+      return { label: "推理中", tone: "run" };
+    case "pending":
+      return { label: "排队中", tone: "muted" };
+    case "failed":
+    case "error":
+      return { label: "失败", tone: "err" };
+    case "cancelled":
+      return { label: "已取消", tone: "muted" };
+    default:
+      return { label: status || "未知", tone: "muted" };
+  }
+}
+
+export function brainEventKindLabel(kind?: string | null): string {
+  switch (kind) {
+    case "step":
+      return "步骤";
+    case "thought":
+      return "思考";
+    case "tool_call":
+    case "tool":
+      return "工具";
+    case "tool_result":
+      return "结果";
+    case "final_text":
+      return "回复";
+    case "error":
+      return "异常";
+    default:
+      return kind || "事件";
+  }
+}
+
 export const THINKING_LEVEL_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "off", label: "off（关闭）" },
   { value: "low", label: "low（低）" },
@@ -137,9 +216,9 @@ export function hostRoleRank(role?: HostRole | null): number {
 export function driverKindLabel(kind: SupervisorDriverKind | string): string {
   switch (kind) {
     case "acp_cli":
-      return "ACP 常驻热会话（B）";
+      return "本地 CLI 常驻热会话";
     case "builtin_api":
-      return "直连强模型 API（A · 即将支持）";
+      return "直连模型 API（即将支持）";
     default:
       return kind;
   }

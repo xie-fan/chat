@@ -2210,8 +2210,12 @@ impl SupervisorEngine {
                 }
             }
 
-            // 差量 diff：过滤掉运行前已存在的脏文件（除非本次 worktree 隔离）
-            let raw_diffs = crate::command::collect_git_diffs(&exec_dir).await;
+            // 差量 diff：以运行前 baseline_commit 为基准并包含未跟踪新文件，过滤运行前脏文件（除非 worktree 隔离）
+            let raw_diffs = crate::command::collect_git_diffs_since(
+                &exec_dir,
+                run.baseline_commit.as_deref(),
+            )
+            .await;
             run.diff = filter_baseline_diffs(raw_diffs, &base_dirty, run.use_worktree);
 
             let status = if *cancel_rx.borrow() {

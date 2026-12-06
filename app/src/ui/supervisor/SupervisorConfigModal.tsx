@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { supervisors as supervisorsApi } from "../../api";
+import { acp, supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { setState, useApp } from "../../store";
@@ -16,12 +16,15 @@ import type {
   SubagentIdentity,
   SupervisorDriverKind,
   SupervisorLocalConfig,
+  SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
+  UserPublic,
 } from "../../types";
 import { openConversation } from "../../ws";
-import { CpuIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "../icons";
+import { CpuIcon, FolderIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "../icons";
 import { confirmDialog } from "../Modal";
+import DirPickerModal from "./DirPickerModal";
 import {
   driverKindLabel,
   isPiPreset,
@@ -104,7 +107,15 @@ export default function SupervisorConfigModal({
   const [tab, setTab] = useState<TabKey>(initialTab);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [loadWarn, setLoadWarn] = useState("");
   const [notice, setNotice] = useState("");
+  const [dirPickerTarget, setDirPickerTarget] = useState<null | "scan_root" | "project">(null);
+  const [remoteSummary, setRemoteSummary] = useState<SupervisorSummaryView | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [supModelCustom, setSupModelCustom] = useState(false);
+  const [supThinkCustom, setSupThinkCustom] = useState(false);
+  const [identModelCustom, setIdentModelCustom] = useState(false);
+  const [identThinkCustom, setIdentThinkCustom] = useState(false);
 
   // ---- Server-side routing / identity fields ----
   const [username, setUsername] = useState(
@@ -176,38 +187,111 @@ export default function SupervisorConfigModal({
 
   const loadLocalData = useCallback(async () => {
     if (!isLocal) return;
-    try {
-      const [cfg, ags, idents, roots, projs, scheds, perms] = await Promise.all([
-        hostBridge.getSupervisorConfig().catch(() => DEFAULT_LOCAL_CFG),
-        hostBridge.listAgents().catch(() => []),
-        hostBridge.listIdentities().catch(() => []),
-        hostBridge.listScanRoots().catch(() => []),
-        hostBridge.listProjects().catch(() => []),
-        hostBridge.listSchedules().catch(() => []),
-        hostBridge.listPermissionRules().catch(() => []),
-      ]);
+    setLoadWarn("");
+    const labels = [
+      "主管运行配置",
+      "本机 Agent",
+      "子代理身份",
+      "扫描根目录",
+      "常用项目",
+      "定时巡检",
+      "审批规则",
+    ] as const;
+    const results = await Promise.allSettled([
+      hostBridge.getSupervisorConfig(),
+      hostBridge.listAgents(),
+      hostBridge.listIdentities(),
+      hostBridge.listScanRoots(),
+      hostBridge.listProjects(),
+      hostBridge.listSchedules(),
+      hostBridge.listPermissionRules(),
+    ]);
+    const failed: string[] = [];
+    const pick = <T,>(idx: number, fallback: T): T => {
+      const r = results[idx];
+      if (r.status === "fulfilled") return r.value as T;
+      const reason = r.reason instanceof Error ? r.reason.message : String(r.reason ?? "未知错误");
+      failed.push(`${labels[idx]}（${reason}）`);
+      return fallback;
+    };
+    const cfg = pick<SupervisorLocalConfig>(0, DEFAULT_LOCAL_CFG);
+    const ags = pick<LocalAgent[]>(1, []);
+    const idents = pick<SubagentIdentity[]>(2, []);
+    const roots = pick<ScanRoot[]>(3, []);
+    const projs = pick<LocalProject[]>(4, []);
+    const scheds = pick<LocalScheduleView[]>(5, []);
+    const perms = pick<PermissionRuleView[]>(6, []);
+
+    if (results[0].status === "fulfilled") {
       setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
       setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
-      setAgents(ags);
-      setIdentities(idents);
-      setScanRoots(roots);
-      setProjects(projs);
-      setSchedules(scheds);
-      setRules(perms);
-      setState({
-        localAgents: ags,
-        subagentIdentities: idents,
-        localProjects: projs,
-        scanRoots: roots,
-      });
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "读取本机宿主配置失败");
+    }
+    if (results[1].status === "fulfilled") setAgents(ags);
+    if (results[2].status === "fulfilled") setIdentities(idents);
+    if (results[3].status === "fulfilled") setScanRoots(roots);
+    if (results[4].status === "fulfilled") setProjects(projs);
+    if (results[5].status === "fulfilled") setSchedules(scheds);
+    if (results[6].status === "fulfilled") setRules(perms);
+    setState({
+      ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
+      ...(results[2].status === "fulfilled" ? { subagentIdentities: idents } : {}),
+      ...(results[4].status === "fulfilled" ? { localProjects: projs } : {}),
+      ...(results[3].status === "fulfilled" ? { scanRoots: roots } : {}),
+    });
+    if (failed.length > 0) {
+      setLoadWarn(`部分本机配置读取失败：${failed.join("；")}`);
     }
   }, [isLocal]);
+
+  const loadRemoteSummary = useCallback(async () => {
+    if (isLocal || !existing) return;
+    setSummaryLoading(true);
+    try {
+      const sum = await supervisorsApi.summary(existing.bot_user_id);
+      setRemoteSummary(sum);
+    } catch {
+      setRemoteSummary(null);
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, [isLocal, existing]);
 
   useEffect(() => {
     void loadLocalData();
   }, [loadLocalData]);
+
+  useEffect(() => {
+    void loadRemoteSummary();
+  }, [loadRemoteSummary]);
+
+  // 白名单选择器：加载主机授权成员，与好友列表合并去重
+  useEffect(() => {
+    if (triggerPolicy !== "allowlist" || !isOwner) return;
+    if (s.hostGrants[host.id]?.length) return;
+    void acp
+      .listGrants(host.id)
+      .then((list) =>
+        setState((cur) => ({ hostGrants: { ...cur.hostGrants, [host.id]: list } })),
+      )
+      .catch(() => {});
+  }, [triggerPolicy, isOwner, host.id, s.hostGrants]);
+
+  const allowlistCandidates = useMemo<UserPublic[]>(() => {
+    const map = new Map<string, UserPublic>();
+    for (const g of s.hostGrants[host.id] ?? []) {
+      if (!g.user.is_bot && g.user.account_kind !== "supervisor") {
+        map.set(g.user.id, g.user);
+      }
+    }
+    for (const f of s.friends ?? []) {
+      if (!f.user.is_bot && f.user.account_kind !== "supervisor" && !map.has(f.user.id)) {
+        map.set(f.user.id, f.user);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.display_name.localeCompare(b.display_name, "zh-CN"),
+    );
+  }, [s.hostGrants, host.id, s.friends]);
 
   const closeDialog = () => {
     const el = dialogRef.current;
@@ -495,6 +579,18 @@ export default function SupervisorConfigModal({
     (a) => a.supports_supervisor && !isPiPreset(a.preset, a.cmd),
   );
   const selectedSupAgent = agents.find((a) => a.id === localCfg.agent_id) ?? null;
+  const supModelOpts = selectedSupAgent?.model_options ?? [];
+  const editingModelOpts = editingAgent?.model_options ?? [];
+  const thinkValues = useMemo(() => new Set(THINKING_LEVEL_OPTIONS.map((o) => o.value)), []);
+  const remoteOnline = !isLocal && Boolean(remoteSummary?.host_online);
+  const identCount = isLocal ? identities.length : remoteOnline ? remoteSummary!.identities.length : null;
+  const projCount = isLocal ? projects.length : remoteOnline ? remoteSummary!.projects.length : null;
+  const schedCount = isLocal ? schedules.length : remoteOnline ? remoteSummary!.schedules.length : null;
+  const ruleCount = isLocal
+    ? rules.length
+    : remoteOnline
+      ? remoteSummary!.permission_rules.length
+      : null;
 
   return (
     <dialog
@@ -523,13 +619,14 @@ export default function SupervisorConfigModal({
                 去对话
               </button>
             )}
-            {isLocal && (
+            {(isLocal || existing) && (
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="刷新本机配置"
-                title="刷新本机配置"
-                onClick={() => void loadLocalData()}
+                aria-label={isLocal ? "刷新本机配置" : "刷新只读摘要"}
+                title={isLocal ? "刷新本机配置" : "刷新只读摘要"}
+                disabled={summaryLoading}
+                onClick={() => void (isLocal ? loadLocalData() : loadRemoteSummary())}
               >
                 <RefreshIcon size={14} />
               </button>
@@ -550,10 +647,10 @@ export default function SupervisorConfigModal({
           {(
             [
               ["general", "基础与路由"],
-              ["identities", `子代理身份 (${identities.length})`],
-              ["projects", `常用项目 (${projects.length})`],
-              ["schedules", `定时巡检 (${schedules.length})`],
-              ["rules", `审批规则 (${rules.length})`],
+              ["identities", identCount === null ? "子代理身份" : `子代理身份 (${identCount})`],
+              ["projects", projCount === null ? "常用项目" : `常用项目 (${projCount})`],
+              ["schedules", schedCount === null ? "定时巡检" : `定时巡检 (${schedCount})`],
+              ["rules", ruleCount === null ? "审批规则" : `审批规则 (${ruleCount})`],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -576,7 +673,30 @@ export default function SupervisorConfigModal({
 
         {!isLocal && tab !== "general" && (
           <div className="sup-offline-banner" role="status">
-            出于最小权限与命令安全约束，子代理身份、常用项目、自定义 MCP、本地定时与审批规则仅保存在 <strong>@{host.name}</strong> 本机 SQLite 中，请在该台桌面客户端修改。
+            {remoteOnline ? (
+              <>
+                <strong>只读预览</strong> · 已通过安全 RPC 拉取 <strong>@{host.name}</strong> 的脱敏摘要（隐藏命令、环境变量与本机路径），修改请前往宿主机桌面客户端。
+              </>
+            ) : (
+              <>
+                宿主机 <strong>@{host.name}</strong> 当前离线或未连线；连线后可在此查看脱敏只读摘要，修改子代理身份、常用项目、定时与审批规则请前往宿主机桌面客户端。
+              </>
+            )}
+          </div>
+        )}
+
+        {loadWarn && (
+          <div style={{ padding: "8px 16px 0" }}>
+            <div className="sup-notice-err row between" role="alert" style={{ gap: 8 }}>
+              <span style={{ wordBreak: "break-word" }}>{loadWarn}</span>
+              <button
+                type="button"
+                className="btn-ghost sup-mini-btn"
+                onClick={() => void loadLocalData()}
+              >
+                重试
+              </button>
+            </div>
           </div>
         )}
 
@@ -669,26 +789,65 @@ export default function SupervisorConfigModal({
 
               {triggerPolicy === "allowlist" && isOwner && (
                 <div className="sup-field">
-                  <label htmlFor={`${idPrefix}-allow`}>白名单用户 ID（逗号分隔）</label>
-                  <input
-                    id={`${idPrefix}-allow`}
-                    value={allowedSenders.join(", ")}
-                    onChange={(e) =>
-                      setAllowedSenders(
-                        e.target.value
-                          .split(",")
-                          .map((x) => x.trim())
-                          .filter(Boolean),
-                      )
-                    }
-                    placeholder="uuid1, uuid2"
-                  />
+                  <span className="sup-label-txt">允许在群聊 @ 触发的成员</span>
+                  {allowlistCandidates.length > 0 ? (
+                    <div className="sup-member-pick-grid" data-testid="allowlist-picker">
+                      {allowlistCandidates.map((u) => {
+                        const checked = allowedSenders.includes(u.id);
+                        return (
+                          <label key={u.id} className={`sup-member-chip${checked ? " on" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setAllowedSenders((prev) =>
+                                  e.target.checked
+                                    ? Array.from(new Set([...prev, u.id]))
+                                    : prev.filter((id) => id !== u.id),
+                                )
+                              }
+                            />
+                            <span>{u.display_name}</span>
+                            <span className="muted">@{u.username}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      暂无可选好友或主机授权成员，可先添加好友或在下方手动填入用户 ID。
+                    </div>
+                  )}
+                  <details className="sup-details" style={{ marginTop: 6 }}>
+                    <summary className="sup-sec-summary" style={{ fontSize: 12 }}>
+                      手动输入用户 ID（高级 · 已选 {allowedSenders.length} 人）
+                    </summary>
+                    <div style={{ padding: "8px 10px" }}>
+                      <label htmlFor={`${idPrefix}-allow`} className="visually-hidden">
+                        白名单用户 ID（逗号分隔）
+                      </label>
+                      <input
+                        id={`${idPrefix}-allow`}
+                        className="sup-mono"
+                        value={allowedSenders.join(", ")}
+                        onChange={(e) =>
+                          setAllowedSenders(
+                            e.target.value
+                              .split(",")
+                              .map((x) => x.trim())
+                              .filter(Boolean),
+                          )
+                        }
+                        placeholder="uuid1, uuid2"
+                      />
+                    </div>
+                  </details>
                 </div>
               )}
 
               {isLocal && (
                 <fieldset className="sup-fieldset">
-                  <legend>本机运行时（B · ACP 常驻热会话）</legend>
+                  <legend>本机运行时设置</legend>
                   <div className="sup-form-grid">
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-agent`}>主管 Agent（Pi 不可用）</label>
@@ -697,6 +856,7 @@ export default function SupervisorConfigModal({
                         value={localCfg.agent_id ?? ""}
                         onChange={(e) => {
                           const ag = agents.find((x) => x.id === e.target.value);
+                          setSupModelCustom(false);
                           setLocalCfg({
                             ...localCfg,
                             agent_id: e.target.value || null,
@@ -714,35 +874,101 @@ export default function SupervisorConfigModal({
                     </div>
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-model`}>主管模型</label>
-                      <input
-                        id={`${idPrefix}-model`}
-                        list={`${idPrefix}-sup-models`}
-                        value={localCfg.model}
-                        onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
-                        placeholder={selectedSupAgent?.default_model || "如 gemini-4-neon"}
-                      />
-                      <datalist id={`${idPrefix}-sup-models`}>
-                        {(selectedSupAgent?.model_options ?? []).map((m) => (
-                          <option key={m} value={m} />
-                        ))}
-                      </datalist>
+                      {supModelOpts.length > 0 ? (
+                        <>
+                          <select
+                            id={`${idPrefix}-model`}
+                            value={
+                              supModelCustom ||
+                              (localCfg.model && !supModelOpts.includes(localCfg.model))
+                                ? "__custom__"
+                                : localCfg.model
+                            }
+                            onChange={(e) => {
+                              if (e.target.value === "__custom__") {
+                                setSupModelCustom(true);
+                              } else {
+                                setSupModelCustom(false);
+                                setLocalCfg({ ...localCfg, model: e.target.value });
+                              }
+                            }}
+                          >
+                            <option value="">
+                              （跟随 Agent 默认
+                              {selectedSupAgent?.default_model
+                                ? `：${selectedSupAgent.default_model}`
+                                : ""}
+                              ）
+                            </option>
+                            {supModelOpts.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                            <option value="__custom__">自定义模型…</option>
+                          </select>
+                          {(supModelCustom ||
+                            (localCfg.model && !supModelOpts.includes(localCfg.model))) && (
+                            <input
+                              aria-label="自定义主管模型"
+                              value={localCfg.model}
+                              onChange={(e) =>
+                                setLocalCfg({ ...localCfg, model: e.target.value })
+                              }
+                              placeholder="输入模型 ID…"
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <input
+                          id={`${idPrefix}-model`}
+                          value={localCfg.model}
+                          onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
+                          placeholder={
+                            selectedSupAgent?.default_model || "可在设置页探测模型，或手动输入"
+                          }
+                        />
+                      )}
                     </div>
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-think`}>思考强度</label>
-                      <input
+                      <select
                         id={`${idPrefix}-think`}
-                        list={`${idPrefix}-think-opts`}
-                        value={localCfg.thinking_level}
-                        onChange={(e) =>
-                          setLocalCfg({ ...localCfg, thinking_level: e.target.value })
+                        value={
+                          supThinkCustom ||
+                          (localCfg.thinking_level && !thinkValues.has(localCfg.thinking_level))
+                            ? "__custom__"
+                            : localCfg.thinking_level
                         }
-                        placeholder="high / xhigh / max"
-                      />
-                      <datalist id={`${idPrefix}-think-opts`}>
+                        onChange={(e) => {
+                          if (e.target.value === "__custom__") {
+                            setSupThinkCustom(true);
+                          } else {
+                            setSupThinkCustom(false);
+                            setLocalCfg({ ...localCfg, thinking_level: e.target.value });
+                          }
+                        }}
+                      >
+                        <option value="">（跟随默认）</option>
                         {THINKING_LEVEL_OPTIONS.map((o) => (
-                          <option key={o.value} value={o.value} label={o.label} />
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
                         ))}
-                      </datalist>
+                        <option value="__custom__">自定义…</option>
+                      </select>
+                      {(supThinkCustom ||
+                        (localCfg.thinking_level &&
+                          !thinkValues.has(localCfg.thinking_level))) && (
+                        <input
+                          aria-label="自定义思考强度"
+                          value={localCfg.thinking_level}
+                          onChange={(e) =>
+                            setLocalCfg({ ...localCfg, thinking_level: e.target.value })
+                          }
+                          placeholder="输入自定义思考档位…"
+                        />
+                      )}
                     </div>
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-mcp-allow`}>允许放行的全局 MCP 前缀</label>
@@ -769,7 +995,7 @@ export default function SupervisorConfigModal({
                     />
                     <span>
                       主管模式自动隔离全局默认插件（对 Antigravity 追加{" "}
-                      <code>--include-default-customizations=false</code>，保留登录态且防第三方 MCP 误触发）
+                      <code className="sup-mono">--include-default-customizations=false</code>，保留登录态且防第三方 MCP 误触发）
                     </span>
                   </label>
 
@@ -840,7 +1066,7 @@ export default function SupervisorConfigModal({
                   disabled={!isOwner && !isLocal}
                   value={profileMd}
                   onChange={(e) => setProfileMd(e.target.value)}
-                  placeholder="例如：默认代码审查使用「代码审查官」身份（codex gpt-6.2-astra max）；常用项目都在 C:\Users\xie_f\projects\other 下。"
+                  placeholder="例如：默认代码审查使用「代码审查官」身份；常用项目位于 D:\projects 或 ~/projects 下。"
                 />
               </div>
 
@@ -855,32 +1081,6 @@ export default function SupervisorConfigModal({
                   <span>暂停接收消息（禁用该主管）</span>
                 </label>
               )}
-
-              <div className="row between" style={{ marginTop: 8 }}>
-                {existing && isOwner ? (
-                  <button
-                    type="button"
-                    className="danger sup-mini-btn"
-                    disabled={busy}
-                    onClick={() => void handleDeleteSupervisor()}
-                  >
-                    删除主管
-                  </button>
-                ) : (
-                  <span />
-                )}
-                {(isOwner || isLocal) && (
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={busy}
-                    data-testid="sup-cfg-save"
-                    onClick={() => void handleSaveGeneral()}
-                  >
-                    {busy ? "保存中…" : existing ? "保存设置" : "创建主管"}
-                  </button>
-                )}
-              </div>
             </div>
           )}
 
@@ -896,7 +1096,11 @@ export default function SupervisorConfigModal({
                     type="button"
                     className="btn-primary sup-mini-btn"
                     data-testid="new-identity-btn"
-                    onClick={() => setEditingIdent(emptyIdentityDraft(agents[0]?.id ?? ""))}
+                    onClick={() => {
+                      setIdentModelCustom(false);
+                      setIdentThinkCustom(false);
+                      setEditingIdent(emptyIdentityDraft(agents[0]?.id ?? ""));
+                    }}
                   >
                     <PlusIcon size={13} /> 新建身份
                   </button>
@@ -935,6 +1139,7 @@ export default function SupervisorConfigModal({
                         value={editingIdent.agent_id}
                         onChange={(e) => {
                           const ag = agents.find((x) => x.id === e.target.value);
+                          setIdentModelCustom(false);
                           setEditingIdent({
                             ...editingIdent,
                             agent_id: e.target.value,
@@ -953,37 +1158,110 @@ export default function SupervisorConfigModal({
                     </div>
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-imodel`}>模型</label>
-                      <input
-                        id={`${idPrefix}-imodel`}
-                        list={`${idPrefix}-ident-models`}
-                        value={editingIdent.model}
-                        onChange={(e) =>
-                          setEditingIdent({ ...editingIdent, model: e.target.value })
-                        }
-                        placeholder={editingAgent?.default_model || "如 xy-openai/gpt-6.2-astra"}
-                      />
-                      <datalist id={`${idPrefix}-ident-models`}>
-                        {(editingAgent?.model_options ?? []).map((m) => (
-                          <option key={m} value={m} />
-                        ))}
-                      </datalist>
+                      {editingModelOpts.length > 0 ? (
+                        <>
+                          <select
+                            id={`${idPrefix}-imodel`}
+                            value={
+                              identModelCustom ||
+                              (editingIdent.model &&
+                                !editingModelOpts.includes(editingIdent.model))
+                                ? "__custom__"
+                                : editingIdent.model
+                            }
+                            onChange={(e) => {
+                              if (e.target.value === "__custom__") {
+                                setIdentModelCustom(true);
+                              } else {
+                                setIdentModelCustom(false);
+                                setEditingIdent({ ...editingIdent, model: e.target.value });
+                              }
+                            }}
+                          >
+                            <option value="">
+                              （跟随 Agent 默认
+                              {editingAgent?.default_model
+                                ? `：${editingAgent.default_model}`
+                                : ""}
+                              ）
+                            </option>
+                            {editingModelOpts.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                            <option value="__custom__">自定义模型…</option>
+                          </select>
+                          {(identModelCustom ||
+                            (editingIdent.model &&
+                              !editingModelOpts.includes(editingIdent.model))) && (
+                            <input
+                              aria-label="自定义身份模型"
+                              value={editingIdent.model}
+                              onChange={(e) =>
+                                setEditingIdent({ ...editingIdent, model: e.target.value })
+                              }
+                              placeholder="输入模型 ID…"
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <input
+                          id={`${idPrefix}-imodel`}
+                          value={editingIdent.model}
+                          onChange={(e) =>
+                            setEditingIdent({ ...editingIdent, model: e.target.value })
+                          }
+                          placeholder={editingAgent?.default_model || "输入模型名或先探测模型"}
+                        />
+                      )}
                     </div>
                     <div className="sup-field">
-                      <label htmlFor={`${idPrefix}-ithink`}>思考强度（支持 max / 原始值）</label>
-                      <input
+                      <label htmlFor={`${idPrefix}-ithink`}>思考强度</label>
+                      <select
                         id={`${idPrefix}-ithink`}
-                        list={`${idPrefix}-ithink-opts`}
-                        value={editingIdent.thinking_level}
-                        onChange={(e) =>
-                          setEditingIdent({ ...editingIdent, thinking_level: e.target.value })
+                        value={
+                          identThinkCustom ||
+                          (editingIdent.thinking_level &&
+                            !thinkValues.has(editingIdent.thinking_level))
+                            ? "__custom__"
+                            : editingIdent.thinking_level
                         }
-                        placeholder="off / low / medium / high / xhigh / max"
-                      />
-                      <datalist id={`${idPrefix}-ithink-opts`}>
+                        onChange={(e) => {
+                          if (e.target.value === "__custom__") {
+                            setIdentThinkCustom(true);
+                          } else {
+                            setIdentThinkCustom(false);
+                            setEditingIdent({
+                              ...editingIdent,
+                              thinking_level: e.target.value,
+                            });
+                          }
+                        }}
+                      >
+                        <option value="">（跟随默认）</option>
                         {THINKING_LEVEL_OPTIONS.map((o) => (
-                          <option key={o.value} value={o.value} label={o.label} />
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
                         ))}
-                      </datalist>
+                        <option value="__custom__">自定义…</option>
+                      </select>
+                      {(identThinkCustom ||
+                        (editingIdent.thinking_level &&
+                          !thinkValues.has(editingIdent.thinking_level))) && (
+                        <input
+                          aria-label="自定义身份思考强度"
+                          value={editingIdent.thinking_level}
+                          onChange={(e) =>
+                            setEditingIdent({
+                              ...editingIdent,
+                              thinking_level: e.target.value,
+                            })
+                          }
+                          placeholder="输入自定义思考档位…"
+                        />
+                      )}
                     </div>
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-imode`}>读写模式</label>
@@ -1168,25 +1446,6 @@ export default function SupervisorConfigModal({
                       </>
                     )}
                   </div>
-
-                  <div className="row" style={{ gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => setEditingIdent(null)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={busy}
-                      data-testid="save-identity-btn"
-                      onClick={() => void handleSaveIdentity()}
-                    >
-                      保存身份
-                    </button>
-                  </div>
                 </div>
               ) : identities.length === 0 ? (
                 <div className="muted sup-empty-pad">
@@ -1211,7 +1470,9 @@ export default function SupervisorConfigModal({
                             <button
                               type="button"
                               className="btn-ghost sup-mini-btn"
-                              onClick={() =>
+                              onClick={() => {
+                                setIdentModelCustom(false);
+                                setIdentThinkCustom(false);
                                 setEditingIdent({
                                   id: ident.id,
                                   name: ident.name,
@@ -1225,8 +1486,8 @@ export default function SupervisorConfigModal({
                                   system_prompt: ident.system_prompt,
                                   builtin_tools: ident.builtin_tools ?? [],
                                   custom_mcp_servers: ident.custom_mcp_servers ?? [],
-                                })
-                              }
+                                });
+                              }}
                             >
                               编辑
                             </button>
@@ -1273,16 +1534,24 @@ export default function SupervisorConfigModal({
                 <div className="sup-inline-add">
                   <input
                     aria-label="扫描根目录路径"
+                    className="sup-mono"
                     value={newRootPath}
                     onChange={(e) => setNewRootPath(e.target.value)}
-                    placeholder="如 C:\Users\xie_f\projects\other"
+                    placeholder="如 D:\projects 或 /path/to/projects"
                   />
+                  <button
+                    type="button"
+                    className="btn-ghost sup-mini-btn"
+                    onClick={() => setDirPickerTarget("scan_root")}
+                  >
+                    <FolderIcon size={12} /> 浏览…
+                  </button>
                   <input
                     aria-label="根目录备注"
                     value={newRootLabel}
                     onChange={(e) => setNewRootLabel(e.target.value)}
                     placeholder="备注（可选）"
-                    style={{ width: 120 }}
+                    style={{ width: 110 }}
                   />
                   <button
                     type="button"
@@ -1298,7 +1567,8 @@ export default function SupervisorConfigModal({
                     {scanRoots.map((r) => (
                       <li key={r.id} className="row between">
                         <span>
-                          <strong>{r.label || "根目录"}</strong> · <code>{r.path}</code>
+                          <strong>{r.label || "根目录"}</strong> ·{" "}
+                          <code className="sup-mono">{r.path}</code>
                         </span>
                         <button
                           type="button"
@@ -1323,21 +1593,29 @@ export default function SupervisorConfigModal({
                     aria-label="项目名称"
                     value={newProjName}
                     onChange={(e) => setNewProjName(e.target.value)}
-                    placeholder="名称（如 chat）"
-                    style={{ width: 120 }}
+                    placeholder="名称（如 my-app）"
+                    style={{ width: 110 }}
                   />
                   <input
                     aria-label="项目路径"
+                    className="sup-mono"
                     value={newProjPath}
                     onChange={(e) => setNewProjPath(e.target.value)}
-                    placeholder="绝对路径（如 C:\Users\xie_f\projects\other\chat）"
+                    placeholder="绝对路径（如 D:\projects\my-app）"
                   />
+                  <button
+                    type="button"
+                    className="btn-ghost sup-mini-btn"
+                    onClick={() => setDirPickerTarget("project")}
+                  >
+                    <FolderIcon size={12} /> 浏览…
+                  </button>
                   <input
                     aria-label="项目说明"
                     value={newProjDesc}
                     onChange={(e) => setNewProjDesc(e.target.value)}
                     placeholder="简介（可选）"
-                    style={{ width: 140 }}
+                    style={{ width: 120 }}
                   />
                   <button
                     type="button"
@@ -1353,7 +1631,7 @@ export default function SupervisorConfigModal({
                     {projects.map((p) => (
                       <li key={p.id} className="row between">
                         <span>
-                          <strong>{p.name}</strong> · <code>{p.path}</code>
+                          <strong>{p.name}</strong> · <code className="sup-mono">{p.path}</code>
                           {p.description && (
                             <span className="muted" style={{ marginLeft: 6 }}>
                               {p.description}
@@ -1535,8 +1813,8 @@ export default function SupervisorConfigModal({
                     <li key={r.id} className="row between">
                       <div>
                         <span className="acp-chip">{r.decision}</span>{" "}
-                        <code>{r.normalized_cmd}</code>{" "}
-                        <span className="muted" style={{ fontSize: 11.5 }}>
+                        <code className="sup-mono">{r.normalized_cmd}</code>{" "}
+                        <span className="muted sup-mono" style={{ fontSize: 11.5 }}>
                           · {r.project_cwd}
                         </span>
                       </div>
@@ -1555,8 +1833,195 @@ export default function SupervisorConfigModal({
               )}
             </div>
           )}
+
+          {/* ===== Web / 远端在线只读脱敏摘要 ===== */}
+          {!isLocal && tab !== "general" && (
+            <div className="sup-form-stack" data-testid={`sup-remote-summary-${tab}`}>
+              {summaryLoading && !remoteSummary ? (
+                <div className="muted sup-empty-pad">正在从宿主机拉取只读摘要…</div>
+              ) : !remoteOnline ? (
+                <div className="muted sup-empty-pad">
+                  宿主机当前离线，暂无可预览的配置摘要。
+                </div>
+              ) : tab === "identities" ? (
+                remoteSummary!.identities.length === 0 ? (
+                  <div className="muted sup-empty-pad">宿主机暂未配置子代理身份</div>
+                ) : (
+                  <ul className="sup-task-list" role="list">
+                    {remoteSummary!.identities.map((it) => (
+                      <li key={it.id} className="sup-brain-item">
+                        <div>
+                          <strong>{it.name}</strong>
+                          {it.description && (
+                            <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                              {it.description}
+                            </span>
+                          )}
+                        </div>
+                        <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          {it.model && <span className="acp-chip">{it.model}</span>}
+                          <span className="acp-chip">思考: {it.thinking_level || "默认"}</span>
+                          <span className="acp-chip">
+                            {it.mode === "write"
+                              ? it.use_worktree
+                                ? "读写 · worktree"
+                                : "读写 · 写锁"
+                              : "只读"}
+                          </span>
+                          {it.mcp_count > 0 && (
+                            <span className="acp-chip">MCP +{it.mcp_count}</span>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )
+              ) : tab === "projects" ? (
+                <>
+                  <div className="muted" style={{ fontSize: 12.5 }}>
+                    已登记本机 Agent：{remoteSummary!.agent_count} 个 · 扫描根目录：
+                    {remoteSummary!.scan_roots_count} 个（绝对路径已脱敏）
+                  </div>
+                  {remoteSummary!.projects.length === 0 ? (
+                    <div className="muted sup-empty-pad">宿主机暂未收藏常用项目</div>
+                  ) : (
+                    <ul className="sup-mini-list" role="list">
+                      {remoteSummary!.projects.map((p) => (
+                        <li key={p.id}>
+                          <strong>{p.name}</strong>
+                          {p.is_favorite && (
+                            <span className="acp-chip" style={{ marginLeft: 6 }}>
+                              收藏
+                            </span>
+                          )}
+                          {p.description && (
+                            <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                              {p.description}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              ) : tab === "schedules" ? (
+                remoteSummary!.schedules.length === 0 ? (
+                  <div className="muted sup-empty-pad">宿主机暂无定时巡检任务</div>
+                ) : (
+                  <ul className="sup-mini-list" role="list">
+                    {remoteSummary!.schedules.map((sc) => (
+                      <li key={sc.id} className="row between">
+                        <div>
+                          <strong>{sc.name}</strong>{" "}
+                          <span className="acp-chip">
+                            {sc.schedule_kind === "cron"
+                              ? sc.cron_expr
+                              : sc.schedule_kind === "interval"
+                                ? `每 ${sc.interval_secs}s`
+                                : "单次"}
+                          </span>{" "}
+                          <span className="acp-chip">{sc.enabled ? "启用" : "暂停"}</span>{" "}
+                          <span className="muted" style={{ fontSize: 11.5 }}>
+                            已跑 {sc.run_count} 次 · 下次 {sc.next_run_at.slice(0, 16)}
+                          </span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )
+              ) : remoteSummary!.permission_rules.length === 0 ? (
+                <div className="muted sup-empty-pad">宿主机暂无已保存的审批规则</div>
+              ) : (
+                <ul className="sup-mini-list" role="list">
+                  {remoteSummary!.permission_rules.map((r) => (
+                    <li key={r.id}>
+                      <span className="acp-chip">{r.decision}</span>{" "}
+                      <code className="sup-mono">{r.normalized_cmd}</code>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
+
+        {/* Sticky 底部操作栏：避免长表单滚动到底才找到保存按钮 */}
+        {tab === "general" && (isOwner || isLocal) && (
+          <footer className="sup-modal-footer">
+            {existing && isOwner ? (
+              <button
+                type="button"
+                className="danger sup-mini-btn"
+                disabled={busy}
+                onClick={() => void handleDeleteSupervisor()}
+              >
+                删除主管
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="row" style={{ gap: 8 }}>
+              <button type="button" className="btn-ghost" onClick={closeDialog}>
+                关闭
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                data-testid="sup-cfg-save"
+                onClick={() => void handleSaveGeneral()}
+              >
+                {busy ? "保存中…" : existing ? "保存设置" : "创建主管"}
+              </button>
+            </div>
+          </footer>
+        )}
+
+        {tab === "identities" && isLocal && editingIdent && (
+          <footer className="sup-modal-footer">
+            <span className="muted" style={{ fontSize: 12 }}>
+              {editingIdent.id ? `正在编辑「${editingIdent.name || "未命名"}」` : "正在新建子代理身份"}
+            </span>
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setEditingIdent(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                data-testid="save-identity-btn"
+                onClick={() => void handleSaveIdentity()}
+              >
+                {busy ? "保存中…" : "保存身份"}
+              </button>
+            </div>
+          </footer>
+        )}
       </div>
+
+      {dirPickerTarget && (
+        <DirPickerModal
+          title={dirPickerTarget === "scan_root" ? "选择扫描根目录" : "选择常用项目目录"}
+          initialPath={dirPickerTarget === "scan_root" ? newRootPath : newProjPath}
+          favorites={projects}
+          onSelect={(chosen) => {
+            const base = chosen.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+            if (dirPickerTarget === "scan_root") {
+              setNewRootPath(chosen);
+              if (!newRootLabel.trim() && base) setNewRootLabel(base);
+            } else {
+              setNewProjPath(chosen);
+              if (!newProjName.trim() && base) setNewProjName(base);
+            }
+          }}
+          onClose={() => setDirPickerTarget(null)}
+        />
+      )}
     </dialog>
   );
 }

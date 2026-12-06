@@ -978,7 +978,13 @@ export function applyApprovalUpdated(
   approval: SupervisorApprovalView,
 ): Partial<AppState> {
   const matchMsg = (m: MessageView) =>
-    (messageId && m.id === messageId) || m.supervisor_approval?.id === approval.id;
+    Boolean(
+      (messageId && m.id === messageId) ||
+        m.supervisor_approval?.id === approval.id ||
+        m.supervisor_approval?.server_approval_id === approval.id ||
+        (approval.server_approval_id &&
+          m.supervisor_approval?.id === approval.server_approval_id),
+    );
   const list = s.messages[convId];
   const messages = list?.some(matchMsg)
     ? {

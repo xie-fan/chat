@@ -111,8 +111,14 @@ function formatDurationMs(ms: unknown): string | null {
 
 function firstNonEmptyLine(text: string): string {
   for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed) return trimmed;
+    const cleaned = line
+      .trim()
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^\*{1,3}(.+?)\*{1,3}$/, "$1")
+      .replace(/^_{1,3}(.+?)_{1,3}$/, "$1")
+      .replace(/^\*{1,3}/, "")
+      .trim();
+    if (cleaned) return cleaned;
   }
   return "";
 }

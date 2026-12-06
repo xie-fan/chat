@@ -47,6 +47,7 @@ import type {
   SupervisorApprovalView,
   SupervisorDelegationView,
   SupervisorDriverKind,
+  SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
   AdminOverview,
@@ -1518,6 +1519,9 @@ export const supervisors = {
       `/supervisors/${botUserId}/brain${q ? `?${q}` : ""}`,
     );
   },
+  /** 远程按需读取脱敏只读配置摘要（不暴露 cmd / env / MCP 凭证或宿主机绝对路径） */
+  summary: (botUserId: string) =>
+    get<SupervisorSummaryView>(`/supervisors/${botUserId}/summary`),
   cancelSubagent: (botUserId: string, runId: string, reason?: string) =>
     post<{ ok: boolean }>(
       `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/cancel`,

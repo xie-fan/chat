@@ -106,12 +106,14 @@ impl Default for LocalPolicy {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GrantEntry {
     pub user_id: String,
     pub role: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct PermissionRule {
     pub id: String,
     pub identity_id: String,
@@ -121,6 +123,7 @@ pub struct PermissionRule {
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct LocalAgent {
     pub id: String,
     pub preset: String,
@@ -135,6 +138,7 @@ pub struct LocalAgent {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ScanRoot {
     pub id: String,
     pub path: String,
@@ -142,6 +146,7 @@ pub struct ScanRoot {
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -152,6 +157,7 @@ pub struct Project {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct CustomMcpServer {
     pub name: String,
     pub transport: String,
@@ -162,6 +168,7 @@ pub struct CustomMcpServer {
     pub headers: HashMap<String, String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SubagentIdentity {
     pub id: String,
     pub name: String,
@@ -179,6 +186,7 @@ pub struct SubagentIdentity {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct BrainRun {
     pub id: String,
     pub conversation_id: String,
@@ -196,6 +204,7 @@ pub struct BrainRun {
     pub finished_at: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct BrainEvent {
     pub id: i64,
     pub run_id: String,
@@ -206,6 +215,7 @@ pub struct BrainEvent {
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SubagentRun {
     pub id: String,
     pub conversation_id: String,
@@ -261,6 +271,7 @@ impl SubagentRun {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SubagentTurn {
     pub id: String,
     #[serde(alias = "run_id")]
@@ -273,6 +284,7 @@ pub struct SubagentTurn {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ApprovalRequest {
     pub id: String,
     pub server_approval_id: Option<String>,
@@ -293,6 +305,7 @@ pub struct ApprovalRequest {
     pub decided_at: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct CachedMessage {
     pub id: String,
     pub conversation_id: String,
@@ -303,12 +316,12 @@ pub struct CachedMessage {
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct PendingReply {
     pub id: String,
     pub conversation_id: String,
     pub source_client_msg_id: String,
     pub reply_to_server_msg_id: Option<String>,
-    #[serde(default)]
     pub server_msg_id: Option<String>,
     pub reply_client_msg_id: String,
     pub content: String,
@@ -320,6 +333,7 @@ pub struct PendingReply {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ProcessedMessage {
     pub dedupe_key: String,
     pub conversation_id: String,
@@ -329,6 +343,7 @@ pub struct ProcessedMessage {
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ToolIdempotency {
     pub key: String,
     pub brain_run_id: String,
@@ -336,6 +351,7 @@ pub struct ToolIdempotency {
     pub response_json: Value,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Schedule {
     pub id: String,
     pub conversation_id: String,
@@ -354,6 +370,7 @@ pub struct Schedule {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DirectSession {
     pub id: String,
     pub agent_id: String,
@@ -369,6 +386,7 @@ pub struct DirectSession {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DirectTurn {
     pub id: String,
     pub session_id: String,
@@ -380,6 +398,7 @@ pub struct DirectTurn {
     pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct PruneStats {
     pub runs: usize,
     pub replies: usize,
@@ -1573,6 +1592,30 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_entity_json_deserializes_with_missing_fields() {
+        let identity: SubagentIdentity = serde_json::from_value(json!({
+            "id": "id-legacy",
+            "name": "旧版身份",
+            "mode": "read_only"
+        }))
+        .expect("legacy SubagentIdentity without builtin_tools should deserialize");
+        assert_eq!(identity.id, "id-legacy");
+        assert!(identity.builtin_tools.is_empty());
+        assert!(identity.custom_mcp_servers.is_empty());
+
+        let direct: DirectSession = serde_json::from_value(json!({
+            "id": "ds-legacy",
+            "agent_id": "ag-1",
+            "cwd": "/tmp",
+            "title": "旧会话"
+        }))
+        .expect("legacy DirectSession without diff should deserialize");
+        assert_eq!(direct.id, "ds-legacy");
+        assert!(direct.diff.is_null());
+        assert!(!direct.running);
     }
 }
 impl Drop for HostStore {

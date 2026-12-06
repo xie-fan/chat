@@ -45,6 +45,7 @@ pub fn router() -> Router<SharedState> {
             post(followup_subagent),
         )
         .route("/supervisors/{id}/brain", get(get_brain_history))
+        .route("/supervisors/{id}/summary", get(get_supervisor_summary))
         .route("/supervisors/{id}/delegations", get(list_delegations))
         .route("/supervisor-approvals/{id}/resolve", post(resolve_approval))
 }
@@ -713,6 +714,46 @@ async fn get_brain_history(
             code: "host_offline",
             ..
         }) => Ok(Json(json!({ "host_online": false, "runs": [] }))),
+        Err(e) => Err(e),
+    }
+}
+
+fn offline_summary_json() -> Value {
+    json!({
+        "host_online": false,
+        "identities": [],
+        "projects": [],
+        "scan_roots_count": 0,
+        "schedules": [],
+        "permission_rules": [],
+        "agent_count": 0,
+    })
+}
+
+async fn get_supervisor_summary(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Viewer).await?;
+    if !st.acp_hosts.contains_key(&cur.host_id) {
+        return Ok(Json(offline_summary_json()));
+    }
+    match crate::acp::call_host_rpc(&st, uid, cur.host_id, "supervisor_summary", json!({})).await {
+        Ok(mut data) => {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("host_online".into(), json!(true));
+                Ok(Json(data))
+            } else {
+                Ok(Json(offline_summary_json()))
+            }
+        }
+        Err(AppError::Coded {
+            code: "host_offline",
+            ..
+        }) => Ok(Json(offline_summary_json())),
         Err(e) => Err(e),
     }
 }

@@ -359,13 +359,20 @@ export default function GroupInfo({
                     <div className="grow">
                       {m.user.display_name}
                       {m.role === "owner" && <span className="tag">群主</span>}
-                      {m.user.is_bot && <span className="tag">机器人</span>}
+                      {m.user.account_kind === "supervisor" ? (
+                        <span className="tag">主管</span>
+                      ) : (
+                        m.user.is_bot && <span className="tag">机器人</span>
+                      )}
                     </div>
                     {isOwner && m.user.id !== s.me?.id && (
                       <>
-                        <button onClick={() => act(convs.transfer(conv.id, m.user.id))}>
-                          转让群主
-                        </button>
+                        {!m.user.is_bot &&
+                          (!m.user.account_kind || m.user.account_kind === "human") && (
+                            <button onClick={() => act(convs.transfer(conv.id, m.user.id))}>
+                              转让群主
+                            </button>
+                          )}
                         <button
                           className="danger"
                           onClick={() => void kick(m.user.id, m.user.display_name)}
