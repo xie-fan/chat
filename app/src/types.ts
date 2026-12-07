@@ -662,7 +662,7 @@ export interface AcpTurn {
   id: string;
   session_id: string;
   seq: number;
-  role: "user" | "agent_thought" | "tool_call" | "agent_plan" | "permission" | "terminal_out" | "agent_text";
+  role: "user" | "agent_thought" | "tool_call" | "agent_plan" | "permission" | "terminal_out" | "agent_text" | "system";
   status: string;
   payload: Record<string, unknown>;
   created_at: string;
@@ -838,8 +838,32 @@ export interface HostPairStatus {
   last_error?: string | null;
 }
 
+export interface SupervisorSummaryProfileItem {
+  order: number;
+  profile_id: string;
+  profile_name: string;
+  agent_name?: string | null;
+  agent_preset?: string | null;
+  supports_mcp?: boolean;
+  model: string;
+  thinking_level: string;
+  preference?: string;
+}
+
 export interface SupervisorSummaryView {
   host_online: boolean;
+  model_profiles?: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    agent_id: string;
+    agent_name?: string | null;
+    agent_preset?: string | null;
+    supports_mcp?: boolean;
+    model: string;
+    thinking_level: string;
+    missing_agent?: boolean;
+  }>;
   identities: Array<{
     id: string;
     name: string;
@@ -848,6 +872,7 @@ export interface SupervisorSummaryView {
     agent_preset?: string | null;
     model: string;
     thinking_level: string;
+    profiles?: SupervisorSummaryProfileItem[];
     mode: "read" | "write" | string;
     permission_policy: string;
     use_worktree: boolean;
@@ -1061,6 +1086,35 @@ export interface CustomMcpServer {
   headers: Record<string, string>;
 }
 
+export interface ModelProfile {
+  id: string;
+  name: string;
+  description: string;
+  agent_id: string;
+  model: string;
+  thinking_level: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IdentityProfileBinding {
+  profile_id: string;
+  preference: string;
+}
+
+export interface SubagentAttemptView {
+  attempt_index: number;
+  profile_id?: string | null;
+  profile_name: string;
+  agent_id?: string | null;
+  agent_name: string;
+  model: string;
+  status: string;
+  error_text?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
 export interface SubagentIdentity {
   id: string;
   name: string;
@@ -1068,6 +1122,7 @@ export interface SubagentIdentity {
   agent_id: string | null;
   model: string;
   thinking_level: string;
+  profiles?: IdentityProfileBinding[];
   permission_policy: AcpPermissionPolicy;
   mode: "read" | "write";
   use_worktree: boolean;
@@ -1086,6 +1141,8 @@ export interface SubagentRunView {
   source_server_msg_id?: string | null;
   identity_id?: string | null;
   identity_name: string;
+  profile_id?: string | null;
+  profile_name?: string;
   agent_id?: string | null;
   agent_name: string;
   preset: string;
@@ -1107,6 +1164,7 @@ export interface SubagentRunView {
   error_text?: string | null;
   diff?: AcpDiffItem[] | Record<string, unknown> | null;
   elapsed_ms?: number | null;
+  attempts?: SubagentAttemptView[];
   started_at: string;
   finished_at?: string | null;
   updated_at: string;

@@ -131,17 +131,27 @@ async function ensureHostEventBridge(): Promise<void> {
 export async function hydrateLocalHostState(): Promise<void> {
   if (!isDesktopShell()) return;
   try {
-    const [agents, identities, projects, scanRoots, subagents, replies, approvals, directSessions] =
-      await Promise.all([
-        hostBridge.listAgents().catch(() => []),
-        hostBridge.listIdentities().catch(() => []),
-        hostBridge.listProjects().catch(() => []),
-        hostBridge.listScanRoots().catch(() => []),
-        hostBridge.listSubagents(null, 80).catch(() => []),
-        hostBridge.listPendingReplies(null).catch(() => []),
-        hostBridge.listPendingApprovals(null).catch(() => []),
-        hostBridge.listDirectSessions().catch(() => []),
-      ]);
+    const [
+      agents,
+      modelProfiles,
+      identities,
+      projects,
+      scanRoots,
+      subagents,
+      replies,
+      approvals,
+      directSessions,
+    ] = await Promise.all([
+      hostBridge.listAgents().catch(() => []),
+      hostBridge.listModelProfiles().catch(() => []),
+      hostBridge.listIdentities().catch(() => []),
+      hostBridge.listProjects().catch(() => []),
+      hostBridge.listScanRoots().catch(() => []),
+      hostBridge.listSubagents(null, 80).catch(() => []),
+      hostBridge.listPendingReplies(null).catch(() => []),
+      hostBridge.listPendingApprovals(null).catch(() => []),
+      hostBridge.listDirectSessions().catch(() => []),
+    ]);
     const localPendingReplies: Record<string, PendingReplyView[]> = {};
     for (const r of replies) {
       if (r.status === "synced") continue;
@@ -153,6 +163,7 @@ export async function hydrateLocalHostState(): Promise<void> {
     }
     setState({
       localAgents: agents,
+      modelProfiles,
       subagentIdentities: identities,
       localProjects: projects,
       scanRoots,

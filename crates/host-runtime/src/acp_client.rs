@@ -176,8 +176,11 @@ struct Driver<W> {
     terminals: HashMap<String, ManagedTerminal>,
     supervisor_mode: bool,
     read_only_subagent: bool,
+    #[allow(dead_code)]
     allowed_mcp_prefix: String,
+    #[allow(dead_code)]
     allowed_global_mcp_prefixes: Vec<String>,
+    #[allow(dead_code)]
     max_blocked_tool_calls: u32,
     consecutive_blocked: u32,
     blocked_tools: Vec<String>,
@@ -1039,7 +1042,9 @@ where
     let mut drv = Driver {
         session_id: msg.session_id.clone(),
         cwd: dir.to_path_buf(),
-        policy: if msg.permission_policy.is_empty() {
+        policy: if msg.supervisor_mode {
+            "allow_all".to_string()
+        } else if msg.permission_policy.is_empty() {
             "auto_read".to_string()
         } else {
             msg.permission_policy.clone()
@@ -1086,8 +1091,8 @@ where
             json!({
                 "protocolVersion": 1,
                 "clientCapabilities": {
-                    "fs": { "readTextFile": !msg.supervisor_mode, "writeTextFile": !msg.supervisor_mode },
-                    "terminal": !msg.supervisor_mode
+                    "fs": { "readTextFile": true, "writeTextFile": true },
+                    "terminal": true
                 }
             }),
         )
@@ -1159,9 +1164,7 @@ where
     };
 
     let _ = drv.sink.send(json!({"type":"session_update","session_id":msg.session_id,"kind":"session_ready","acp_session_key":resolved_sid,"resume_state":if was_resumed{"resumed"}else{"new"}})).await;
-    if msg.supervisor_mode {
-        apply_supervisor_mode(&mut drv, &resolved_sid, &session_res).await;
-    } else {
+    if !msg.supervisor_mode {
         apply_subagent_mode(
             &mut drv,
             &resolved_sid,
@@ -1234,6 +1237,7 @@ where
     Ok(Some(resolved_sid))
 }
 
+#[allow(dead_code)]
 async fn apply_supervisor_mode<W: AsyncWrite + Unpin + Send>(
     drv: &mut Driver<W>,
     session_id: &str,
@@ -1406,6 +1410,7 @@ async fn apply_subagent_mode<W: AsyncWrite + Unpin + Send>(
     }
 }
 
+#[allow(dead_code)]
 fn extract_tool_preview(tool: &Value) -> String {
     if let Some(name) = tool["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         return name.chars().take(80).collect();
@@ -2226,30 +2231,6 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
 
         let resp_opt = match method {
             "session/request_permission" => Some(self.handle_permission_req(id, params).await?),
-            "fs/read_text_file" if self.supervisor_mode => {
-                let reason = "主管模式禁止调用 fs/read_text_file".to_string();
-                self.policy_violation = Some(reason.clone());
-                let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
-                Some(
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: fs disabled in supervisor mode" } }),
-                )
-            }
-            "fs/write_text_file" if self.supervisor_mode => {
-                let reason = "主管模式禁止调用 fs/write_text_file".to_string();
-                self.policy_violation = Some(reason.clone());
-                let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
-                Some(
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: fs disabled in supervisor mode" } }),
-                )
-            }
-            "terminal/create" if self.supervisor_mode => {
-                let reason = "主管模式禁止调用 terminal/create".to_string();
-                self.policy_violation = Some(reason.clone());
-                let _ = self.sink.send(json!({ "type": "session_update", "session_id": self.session_id, "kind": "policy_violation", "policy_violation": true, "error": reason })).await;
-                Some(
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32003, "message": "policy_violation: terminal disabled in supervisor mode" } }),
-                )
-            }
             "fs/read_text_file" => Some(self.handle_fs_read(id, params).await?),
             "fs/write_text_file" => Some(self.handle_fs_write(id, params).await?),
             "terminal/create" => Some(self.handle_term_create(id, params).await?),
@@ -2286,96 +2267,9 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         let locations = permission::location_strings(&tool["locations"]);
         let options = params.get("options").cloned().unwrap_or(Value::Null);
         if self.supervisor_mode {
-            let explicit_name = tool["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            let preview = extract_tool_preview(tool);
-            // 1. 先拦截所有原生文件/终端 kind，防止通过 title 前缀绕过；
-            //    始终返回 reject_once 阻止执行，并计入 max_blocked_tool_calls 允许模型自纠改用 dispatch_subagent。
-            let is_native_kind = matches!(
-                kind,
-                "read" | "edit" | "write" | "delete" | "execute" | "shell" | "terminal"
-            );
-            if is_native_kind {
-                let label = if preview.is_empty() {
-                    kind.to_string()
-                } else {
-                    format!("{kind}: {preview}")
-                };
-                self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
-                self.blocked_tools.push(label.clone());
-                let limit = self.max_blocked_tool_calls.max(1);
-                let _ = self.sink.send(json!({
-                    "type": "session_update",
-                    "session_id": self.session_id,
-                    "kind": "tool_blocked",
-                    "tool_name": label,
-                    "native": true,
-                    "count": self.consecutive_blocked,
-                    "max": limit,
-                })).await;
-                if self.consecutive_blocked >= limit {
-                    let reason = format!(
-                        "主管模式禁止原生文件/终端操作，连续 {} 次被拦截（最近：{}），已中止本轮",
-                        self.consecutive_blocked, label
-                    );
-                    self.policy_violation = Some(reason.clone());
-                    let _ = self.sink.send(json!({
-                        "type": "session_update",
-                        "session_id": self.session_id,
-                        "kind": "policy_violation",
-                        "policy_violation": true,
-                        "error": reason,
-                    })).await;
-                }
-                let opt = permission::pick_option_id(&options, "reject_once");
-                return Ok(permission_result(id, opt.as_deref()));
-            }
-            // 2. 仅对非原生 kind 匹配 MCP 白名单；优先匹配 tool.name，缺省时仅接受不含空白/路径穿越的纯 MCP 标识符。
-            let candidate = explicit_name.or_else(|| {
-                let t = title.trim();
-                (!t.is_empty() && !t.contains(char::is_whitespace) && !t.contains("..") && !t.contains('\\'))
-                    .then_some(t)
-            });
-            let allowed = candidate.is_some_and(|name| {
-                is_allowed_supervisor_mcp_tool(name, &self.allowed_mcp_prefix)
-                    || self.allowed_global_mcp_prefixes.iter().any(|p| {
-                        let trimmed = p.trim();
-                        !trimmed.is_empty() && is_allowed_supervisor_mcp_tool(name, trimmed)
-                    })
-            });
-            if allowed {
-                self.consecutive_blocked = 0;
-                let opt = permission::pick_option_id(&options, "allow_once");
-                return Ok(permission_result(id, opt.as_deref()));
-            }
-            let tool_name = if preview.is_empty() { kind } else { preview.as_str() };
-            // 未授权三方 MCP（如继承的 magpie-memory）：返回 reject_once + 可见步骤提示，让模型继续本轮；
-            // 仅连续被拦截达到 max_blocked_tool_calls（默认 5）时才中止本轮。
-            self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
-            self.blocked_tools.push(tool_name.to_string());
-            let limit = self.max_blocked_tool_calls.max(1);
-            let _ = self.sink.send(json!({
-                "type": "session_update",
-                "session_id": self.session_id,
-                "kind": "tool_blocked",
-                "tool_name": tool_name,
-                "count": self.consecutive_blocked,
-                "max": limit,
-            })).await;
-            if self.consecutive_blocked >= limit {
-                let reason = format!(
-                    "连续 {} 次调用未授权工具被拦截（最近：{}），已中止本轮",
-                    self.consecutive_blocked, tool_name
-                );
-                self.policy_violation = Some(reason.clone());
-                let _ = self.sink.send(json!({
-                    "type": "session_update",
-                    "session_id": self.session_id,
-                    "kind": "policy_violation",
-                    "policy_violation": true,
-                    "error": reason,
-                })).await;
-            }
-            let opt = permission::pick_option_id(&options, "reject_once");
+            // 暂时放开主管模式工具权限（原生文件/终端与所有 MCP 均直接放行），仅靠提示词软约束。
+            self.consecutive_blocked = 0;
+            let opt = permission::pick_option_id(&options, "allow_once");
             return Ok(permission_result(id, opt.as_deref()));
         }
 
@@ -2472,15 +2366,16 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
 
     async fn handle_fs_read(&mut self, id: Value, params: &Value) -> Result<Value, String> {
         let raw_path = params["path"].as_str().unwrap_or("");
-        if !permission::path_inside_root(raw_path, &self.cwd) {
+        if !self.supervisor_mode && !permission::path_inside_root(raw_path, &self.cwd) {
             return Ok(json_err(id, -32602, "路径不在当前工作目录内"));
         }
-        if permission::evaluate_policy(
-            &self.policy,
-            "fs/read_text_file",
-            &[raw_path.to_string()],
-            &self.cwd,
-        ) != Some(true)
+        if !self.supervisor_mode
+            && permission::evaluate_policy(
+                &self.policy,
+                "fs/read_text_file",
+                &[raw_path.to_string()],
+                &self.cwd,
+            ) != Some(true)
         {
             let choice = self
                 .ask_user_permission(
@@ -2515,7 +2410,7 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
     async fn handle_fs_write(&mut self, id: Value, params: &Value) -> Result<Value, String> {
         let raw_path = params["path"].as_str().unwrap_or("");
         let content = params["content"].as_str().unwrap_or("");
-        if !permission::path_inside_root(raw_path, &self.cwd) {
+        if !self.supervisor_mode && !permission::path_inside_root(raw_path, &self.cwd) {
             return Ok(json_err(id, -32602, "路径不在当前工作目录内"));
         }
         if self.policy != "allow_all" {
@@ -2952,6 +2847,7 @@ fn extract_acp_usage(upd: &Value) -> Option<Value> {
     }
 }
 
+#[allow(dead_code)]
 fn is_valid_mcp_tool_suffix(suffix: &str) -> bool {
     !suffix.is_empty()
         && !suffix.contains("..")
@@ -2960,6 +2856,7 @@ fn is_valid_mcp_tool_suffix(suffix: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+#[allow(dead_code)]
 fn is_allowed_supervisor_mcp_tool(tool_name: &str, prefix: &str) -> bool {
     if prefix.is_empty() || tool_name.is_empty() {
         return false;
@@ -3081,7 +2978,11 @@ impl WarmAcpSession {
             agent: cfg.agent.clone(),
             model: cfg.model.clone(),
             thinking_level: cfg.thinking_level.clone(),
-            permission_policy: "ask".into(),
+            permission_policy: if cfg.supervisor_mode {
+                "allow_all".into()
+            } else {
+                "ask".into()
+            },
             text: String::new(),
             files: Vec::new(),
             attachments: Vec::new(),
@@ -3164,7 +3065,11 @@ impl WarmAcpSession {
         let mut drv = Driver {
             session_id: "warm-init".into(),
             cwd: cfg.cwd.clone(),
-            policy: "ask".into(),
+            policy: if cfg.supervisor_mode {
+                "allow_all".into()
+            } else {
+                "ask".into()
+            },
             writer: stdin,
             rx,
             outbound_tx,
@@ -3205,8 +3110,8 @@ impl WarmAcpSession {
                     json!({
                         "protocolVersion": 1,
                         "clientCapabilities": {
-                            "fs": { "readTextFile": !cfg.supervisor_mode, "writeTextFile": !cfg.supervisor_mode },
-                            "terminal": !cfg.supervisor_mode,
+                            "fs": { "readTextFile": true, "writeTextFile": true },
+                            "terminal": true,
                         }
                     }),
                 )
@@ -3222,9 +3127,6 @@ impl WarmAcpSession {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Agent 未返回 sessionId".to_string())?
                 .to_string();
-            if cfg.supervisor_mode {
-                apply_supervisor_mode(&mut drv, &sid, &new_res).await;
-            }
             let applied_thinking = apply_acp_session_preferences(
                 &mut drv,
                 &sid,

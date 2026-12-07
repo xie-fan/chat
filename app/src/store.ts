@@ -27,6 +27,7 @@ import type {
   LocalAgent,
   LocalProject,
   MessageView,
+  ModelProfile,
   PendingReplyView,
   RequestsView,
   ScanRoot,
@@ -98,6 +99,7 @@ export interface AppState {
   supervisors: SupervisorView[];
   hostGrants: Record<string, HostGrantView[]>;
   localAgents: LocalAgent[];
+  modelProfiles: ModelProfile[];
   subagentIdentities: SubagentIdentity[];
   localProjects: LocalProject[];
   scanRoots: ScanRoot[];
@@ -154,6 +156,7 @@ const emptySessionData = () => ({
   supervisors: [] as SupervisorView[],
   hostGrants: {} as Record<string, HostGrantView[]>,
   localAgents: [] as LocalAgent[],
+  modelProfiles: [] as ModelProfile[],
   subagentIdentities: [] as SubagentIdentity[],
   localProjects: [] as LocalProject[],
   scanRoots: [] as ScanRoot[],

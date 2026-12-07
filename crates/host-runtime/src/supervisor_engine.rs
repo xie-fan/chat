@@ -15,9 +15,11 @@ use crate::auth::HostCallbacks;
 use crate::cron::CronExpr;
 use crate::loopback_proxy::{LocalToolHandler, LoopbackProxy};
 use crate::permission::PermissionCache;
+use crate::security::GateError;
 use crate::store::{
-    ApprovalRequest, BrainRun, CustomMcpServer, HostStore, LocalAgent, PendingReply,
-    PermissionRule, Schedule, SubagentIdentity, SubagentRun, SubagentTurn, SupervisorLocalConfig,
+    resolve_identity_profiles_pure, ApprovalRequest, BrainRun, CustomMcpServer, HostStore,
+    LocalAgent, ModelProfile, PendingReply, PermissionRule, ResolvedIdentityProfile, Schedule,
+    SubagentAttempt, SubagentIdentity, SubagentRun, SubagentTurn, SupervisorLocalConfig,
 };
 use crate::tools::{
     normalize_command_for_rule, split_message_chunks, DirWriteLocks, LocalToolExecutor, StepEvent,
@@ -30,7 +32,10 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as TokioMutex};
 use uuid::Uuid;
@@ -259,6 +264,13 @@ impl SupervisorDriver for AcpWarmDriver {
 
             if can_reuse {
                 if let Some(slot) = guard.as_mut() {
+                    let _ = event_sink
+                        .send(json!({
+                            "type": "session_update",
+                            "session_id": input.brain_run_id,
+                            "kind": "warm_resume",
+                        }))
+                        .await;
                     *slot.active_ctx.lock().unwrap() = input.tool_ctx.clone();
                     slot.session.update_guard(
                         input.config.allowed_global_mcp_prefixes.clone(),
@@ -585,6 +597,32 @@ impl SubagentRuntimeHooks for EngineHooks {
         })
     }
 
+    fn followup_subagent_with_profile(
+        &self,
+        ctx: ToolCallContext,
+        run_id: String,
+        prompt: String,
+        profile_id: Option<String>,
+        profile_name: Option<String>,
+        model: Option<String>,
+        thinking_level: Option<String>,
+    ) -> BoxFuture<'static, Result<Value, String>> {
+        let eng = self.upgrade();
+        Box::pin(async move {
+            let e = eng.ok_or_else(|| "supervisor engine shut down".to_string())?;
+            e.followup_subagent_with_options(
+                &run_id,
+                &prompt,
+                profile_id,
+                profile_name,
+                model,
+                thinking_level,
+                Some(ctx),
+            )
+            .await
+        })
+    }
+
     fn cancel_subagent(
         &self,
         _ctx: ToolCallContext,
@@ -726,11 +764,22 @@ impl SupervisorEngine {
         *self.exec_gate.lock().unwrap() = Some(gate);
     }
 
-    fn check_agent_exec(&self, agent: &LocalAgent, cwd: Option<&Path>) -> Result<(), String> {
+    fn check_cwd_exec(&self, cwd: &Path) -> Result<(), GateError> {
         let Some(gate) = self.exec_gate.lock().unwrap().clone() else {
             return Ok(());
         };
-        crate::security::verify_agent_runtime_gate(
+        crate::security::verify_cwd_runtime_gate(cwd, &gate)
+    }
+
+    fn check_agent_exec_typed(
+        &self,
+        agent: &LocalAgent,
+        cwd: Option<&Path>,
+    ) -> Result<(), GateError> {
+        let Some(gate) = self.exec_gate.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        crate::security::verify_agent_runtime_gate_typed(
             &self.store,
             &agent.preset,
             &agent.cmd,
@@ -738,6 +787,11 @@ impl SupervisorEngine {
             cwd,
             &gate,
         )
+    }
+
+    fn check_agent_exec(&self, agent: &LocalAgent, cwd: Option<&Path>) -> Result<(), String> {
+        self.check_agent_exec_typed(agent, cwd)
+            .map_err(|e| e.to_string())
     }
 
     pub fn remote_supervisor_meta(&self) -> Option<Value> {
@@ -1096,10 +1150,15 @@ impl SupervisorEngine {
             let mut thought_buf = String::new();
             let mut active_req_thinking: Option<String> = None;
             let mut active_act_thinking: Option<String> = None;
+            let mut saw_resumed = false;
             while let Some(ev) = sink_rx.recv().await {
                 let kind = ev["kind"].as_str().unwrap_or("");
                 match kind {
+                    "warm_resume" => {
+                        saw_resumed = true;
+                    }
                     "cold_start" => {
+                        saw_resumed = false;
                         let ag_name = ev["agent_name"].as_str().unwrap_or("主管");
                         eng_ev.emit_step_ext(
                             &ev_conv,
@@ -1234,6 +1293,7 @@ impl SupervisorEngine {
                     _ => {}
                 }
             }
+            saw_resumed
         });
 
         let drv = self
@@ -1258,7 +1318,7 @@ impl SupervisorEngine {
                 cancel_rx,
             )
             .await;
-        let _ = ev_task.await;
+        let ev_resumed = ev_task.await.unwrap_or(false);
         self.active_brain_cancels
             .lock()
             .unwrap()
@@ -1322,6 +1382,7 @@ impl SupervisorEngine {
                 Ok(run)
             }
             Err(err) => {
+                run.resumed = ev_resumed;
                 self.finish_brain_error(run, &req, err, is_chat_trigger)
                     .await
             }
@@ -1478,9 +1539,9 @@ impl SupervisorEngine {
         let mut s = String::new();
         s.push_str("你是本机「机器主管 (Machine Supervisor)」，运行在用户的宿主机上，通过 `chat-supervisor` MCP 工具协调本地子代理完成任务并向用户简洁汇报。\n");
         s.push_str("【严格规则】\n");
-        s.push_str("1. 你只能调用 `chat-supervisor` 提供的 MCP 工具（如 `list_capabilities`、`find_projects`、`dispatch_subagent`、`followup_subagent`、`get_subagent`、`read_subagent_output`、`read_subagent_diff`、`cancel_subagent`、`post_message`、`request_approval`、`schedule_wakeup`、`delegate_supervisor`）。\n");
+        s.push_str("1. 你只能调用 `chat-supervisor` 提供的 MCP 工具（如 `list_capabilities`、`list_identities`、`find_projects`、`dispatch_subagent`、`followup_subagent`、`get_subagent`、`read_subagent_output`、`read_subagent_diff`、`cancel_subagent`、`post_message`、`request_approval`、`schedule_wakeup`、`delegate_supervisor`）。\n");
         s.push_str("2. 禁止直接读写文件、执行 shell/终端命令，或调用未授权的第三方 MCP 工具；若某个外部工具被拒绝，请立刻改用 `chat-supervisor` 工具或直接回复用户，切勿反复重试。\n");
-        s.push_str("3. 派发子代理时，请先用 `find_projects` 确认项目路径，编写完整、清晰、可执行的中文提示词，并优先匹配合适的子代理身份（`identity_name`）。子代理是异步运行的：派发后立即简短告知用户正在执行，等子代理完成自动唤醒你后再整理最终结果给用户，不要忙等轮询。\n");
+        s.push_str("3. 派发子代理前，请先调用 `list_identities` 查询最新的子代理身份、各身份按主备顺序绑定的模型档位与偏好描述，并用 `find_projects` 确认项目路径。选路规则：用户点名了某档位时优先传 `profile_name`/`profile_id`；若某档位的 `preference` 偏好描述匹配当前任务类型（例如后端/前端/快速排查），按偏好传入对应 `profile_name`；无偏好或不确定时不传，由宿主按从上到下顺序自动主备容灾；若用户明确禁止切备，传 `no_fallback: true`。传入身份时不要传裸 `agent_id`/`model`/`thinking_level`。子代理是异步运行的：派发后立即简短告知用户正在执行，等子代理完成自动唤醒你后再整理最终结果，不要忙等轮询。\n");
         s.push_str("4. 用 `post_message` 回复用户（若引用子代理请传入 `subagent_run_ids`）；也可以直接输出最终回复文本。\n\n");
 
         if !cfg.profile_md.trim().is_empty() {
@@ -1504,17 +1565,6 @@ impl SupervisorEngine {
             s.push('\n');
         }
         if can_view {
-            let idents = self.store.list_identities().unwrap_or_default();
-            if !idents.is_empty() {
-                s.push_str("## 可用子代理身份\n");
-                for i in idents.iter().take(20) {
-                    s.push_str(&format!(
-                        "- {} (id={}, mode={}, model={}, thinking={}, worktree={}): {}\n",
-                        i.name, i.id, i.mode, i.model, i.thinking_level, i.use_worktree, i.description
-                    ));
-                }
-                s.push('\n');
-            }
             let active = self
                 .store
                 .list_active_subagent_runs(Some(&req.conversation_id))
@@ -1543,7 +1593,7 @@ impl SupervisorEngine {
     }
 
     fn build_warm_prompt(&self, req: &WakeupRequest) -> String {
-        match req.trigger_kind.as_str() {
+        let mut base = match req.trigger_kind.as_str() {
             "subagent_done" => format!("## 子代理完成事件\n{}\n请整理简洁准确的中文结论回复用户（带上相关 `subagent_run_ids`）。", req.content),
             "approval_resolved" => format!("## 审批结果事件\n{}", req.content),
             "cron" => format!("## 定时唤醒\n{}\n（若无需打扰用户可保持静默，不调用 post_message。）", req.content),
@@ -1554,7 +1604,11 @@ impl SupervisorEngine {
                 req.conv_type,
                 req.content
             ),
+        };
+        if self.store.identities_stale_for(&req.conversation_id) {
+            base.push_str("\n\n（提示：本机子代理身份或模型档位配置已更新，派发前请重新调用 `list_identities` 获取最新配置。）");
         }
+        base
     }
 
     async fn spawn_subagent_from_tool(
@@ -1569,36 +1623,147 @@ impl SupervisorEngine {
             .ok_or_else(|| "缺少 prompt".to_string())?
             .to_string();
 
-        // 1. 解析身份（按 identity_id 或 identity_name）
-        let identity: Option<SubagentIdentity> = if let Some(iid) = args["identity_id"].as_str() {
-            self.store.get_identity(iid)?
-        } else if let Some(iname) = args["identity_name"].as_str() {
-            self.store.find_identity_by_name(iname)?
+        // 1. 解析身份（按 identity_id 或 identity_name；显式传入但查不到时严禁静默降级为裸派发）
+        let req_identity_id = args["identity_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_identity_name = args["identity_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let identity: Option<SubagentIdentity> = if let Some(iid) = req_identity_id {
+            match self.store.get_identity(iid)? {
+                Some(it) => {
+                    if let Some(iname) = req_identity_name {
+                        if !it.name.trim().eq_ignore_ascii_case(iname) {
+                            return Err(format!(
+                                "identity_id `{iid}` 对应的身份是「{}」，与 identity_name `{iname}` 不一致",
+                                it.name
+                            ));
+                        }
+                    }
+                    Some(it)
+                }
+                None => {
+                    let avail = format_available_identities(&self.store);
+                    return Err(format!(
+                        "未找到子代理身份 id=`{iid}`。当前可用身份：{avail}（请先调用 list_identities 查询）"
+                    ));
+                }
+            }
+        } else if let Some(iname) = req_identity_name {
+            match self.store.find_identity_by_name(iname)? {
+                Some(it) => Some(it),
+                None => {
+                    let avail = format_available_identities(&self.store);
+                    return Err(format!(
+                        "未找到子代理身份 `{iname}`。当前可用身份：{avail}（请先调用 list_identities 查询）"
+                    ));
+                }
+            }
         } else {
             None
         };
 
-        // 2. 解析 Agent
-        let agent_id = args["agent_id"]
+        let req_profile_id = args["profile_id"]
             .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| identity.as_ref().and_then(|i| i.agent_id.clone()));
-        let agent = match agent_id {
-            Some(aid) => self
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_profile_name = args["profile_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let no_fallback = args["no_fallback"].as_bool().unwrap_or(false);
+        let raw_agent_id = args["agent_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_model = args["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_thinking = args["thinking_level"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // 2. 构建候选档位队列（有身份时严格遵守已绑定 ModelProfile，禁止裸 agent_id/model/thinking_level 覆写）
+        let queue: Vec<AttemptSpec> = if let Some(ref ident) = identity {
+            if raw_agent_id.is_some() || raw_model.is_some() || raw_thinking.is_some() {
+                return Err(
+                    "指定子代理身份时禁止使用裸 agent_id / model / thinking_level 覆写；请改传该身份已绑定的 profile_name 或 profile_id（可调用 list_identities 查看）"
+                        .into(),
+                );
+            }
+            let profiles_by_id: HashMap<String, ModelProfile> = self
                 .store
-                .get_agent(&aid)?
-                .ok_or_else(|| format!("未找到本地 Agent: {aid}"))?,
-            None => self
+                .list_model_profiles()?
+                .into_iter()
+                .map(|p| (p.id.clone(), p))
+                .collect();
+            let agents_by_id: HashMap<String, LocalAgent> = self
                 .store
                 .list_agents()?
                 .into_iter()
-                .next()
-                .ok_or_else(|| "尚未配置任何本地 Agent".to_string())?,
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            build_identity_attempt_queue(
+                ident,
+                &profiles_by_id,
+                &agents_by_id,
+                req_profile_id,
+                req_profile_name,
+                no_fallback,
+                MAX_SUBAGENT_FALLBACK_ATTEMPTS,
+            )?
+        } else {
+            if req_profile_id.is_some() || req_profile_name.is_some() {
+                return Err(
+                    "指定 profile_id / profile_name 时必须同时传入 identity_id 或 identity_name"
+                        .into(),
+                );
+            }
+            let agent = match raw_agent_id {
+                Some(aid) => self
+                    .store
+                    .get_agent(aid)?
+                    .ok_or_else(|| format!("未找到本地 Agent: {aid}"))?,
+                None => self
+                    .store
+                    .list_agents()?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "尚未配置任何本地 Agent".to_string())?,
+            };
+            let model = raw_model
+                .map(str::to_owned)
+                .or_else(|| agent.default_model.clone())
+                .unwrap_or_default();
+            let thinking = raw_thinking.map(str::to_owned).unwrap_or_default();
+            vec![AttemptSpec {
+                profile_id: None,
+                profile_name: agent.name.clone(),
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                preset: agent.preset.clone(),
+                agent: Some(agent),
+                model,
+                thinking_level: thinking,
+                missing_reason: None,
+            }]
         };
 
-        // 3. 解析项目目录
+        // 3. 解析项目目录并提前执行一次目录安全门控（目录违规跨档位不可恢复，直接 400 拒绝）
         let (project_name, cwd_path) = self.resolve_project_cwd(&args)?;
+        self.check_cwd_exec(&cwd_path)
+            .map_err(|e| e.to_string())?;
+        // 裸派发（单 Agent 无身份）沿用原有同步启动校验，保持即时反馈
+        if identity.is_none() {
+            if let Some(ref ag) = queue[0].agent {
+                self.check_agent_exec(ag, Some(&cwd_path))?;
+            }
+        }
         let mode = args["mode"]
             .as_str()
             .filter(|m| matches!(*m, "read" | "write"))
@@ -1619,31 +1784,9 @@ impl SupervisorEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let model = args["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                identity
-                    .as_ref()
-                    .map(|i| i.model.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| agent.default_model.clone())
-            .unwrap_or_default();
-        let thinking = args["thinking_level"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                identity
-                    .as_ref()
-                    .map(|i| i.thinking_level.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_default();
+        let first = &queue[0];
+        let model = first.model.clone();
+        let thinking = first.thinking_level.clone();
 
         let local_policy = self.store.local_policy().unwrap_or_default();
         let identity_policy = identity
@@ -1661,18 +1804,32 @@ impl SupervisorEngine {
         if perm_policy == "allow_all" && !local_policy.allow_all_local {
             perm_policy = "auto_read".into();
         }
-        self.check_agent_exec(&agent, Some(&cwd_path))?;
         let identity_name = identity
             .as_ref()
             .map(|i| i.name.clone())
-            .or_else(|| args["identity_name"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| agent.name.clone());
+            .unwrap_or_else(|| first.agent_name.clone());
         let title = args["title"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| prompt.chars().take(48).collect());
+
+        let queue_summary: Vec<Value> = queue
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                json!({
+                    "order": i + 1,
+                    "profile_id": q.profile_id,
+                    "profile_name": q.profile_name,
+                    "agent_id": q.agent_id,
+                    "agent_name": q.agent_name,
+                    "model": q.model,
+                    "thinking_level": q.thinking_level,
+                })
+            })
+            .collect();
 
         let run_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -1685,9 +1842,11 @@ impl SupervisorEngine {
             source_server_msg_id: ctx.source_server_msg_id.clone(),
             identity_id: identity.as_ref().map(|i| i.id.clone()),
             identity_name: identity_name.clone(),
-            agent_id: Some(agent.id.clone()),
-            agent_name: agent.name.clone(),
-            preset: agent.preset.clone(),
+            profile_id: first.profile_id.clone(),
+            profile_name: first.profile_name.clone(),
+            agent_id: (!first.agent_id.is_empty()).then(|| first.agent_id.clone()),
+            agent_name: first.agent_name.clone(),
+            preset: first.preset.clone(),
             project_name: project_name.clone(),
             cwd: cwd_path.to_string_lossy().into_owned(),
             mode: mode.clone(),
@@ -1707,10 +1866,13 @@ impl SupervisorEngine {
             error_text: None,
             diff: Value::Array(Vec::new()),
             elapsed_ms: None,
+            attempts: Vec::new(),
             started_at: now.clone(),
             finished_at: None,
             updated_at: now,
         };
+        let initial_profile_id = run.profile_id.clone();
+        let initial_profile_name = run.profile_name.clone();
         self.store.upsert_subagent_run(&run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
@@ -1735,18 +1897,30 @@ impl SupervisorEngine {
             .map(|i| i.custom_mcp_servers.clone())
             .unwrap_or_default();
 
-        self.launch_subagent_task(run, agent, full_prompt, perm_policy, base_branch, custom_mcp, ctx);
+        self.launch_subagent_task(
+            run,
+            queue,
+            full_prompt,
+            perm_policy,
+            base_branch,
+            custom_mcp,
+            ctx,
+        );
 
         Ok(json!({
             "run_id": run_id,
             "status": "running",
             "identity_name": identity_name,
+            "profile_id": initial_profile_id,
+            "profile_name": initial_profile_name,
             "agent_name": agent_name_of(&self.store, &run_id),
             "project_name": project_name,
             "mode": mode,
             "use_worktree": use_worktree,
             "model": model,
             "thinking_requested": thinking,
+            "no_fallback": no_fallback,
+            "fallback_queue": queue_summary,
             "title": title,
         }))
     }
@@ -1759,6 +1933,29 @@ impl SupervisorEngine {
         thinking_override: Option<String>,
         ctx_opt: Option<ToolCallContext>,
     ) -> Result<Value, String> {
+        self.followup_subagent_with_options(
+            run_id,
+            prompt,
+            None,
+            None,
+            model_override,
+            thinking_override,
+            ctx_opt,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn followup_subagent_with_options(
+        self: &Arc<Self>,
+        run_id: &str,
+        prompt: &str,
+        profile_id: Option<String>,
+        profile_name: Option<String>,
+        model_override: Option<String>,
+        thinking_override: Option<String>,
+        ctx_opt: Option<ToolCallContext>,
+    ) -> Result<Value, String> {
         let mut run = self
             .store
             .get_subagent_run(run_id)?
@@ -1766,22 +1963,135 @@ impl SupervisorEngine {
         if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
             return Err("该子代理仍在运行中，请等待完成或先取消后再追问".into());
         }
-        let agent = run
-            .agent_id
-            .as_deref()
-            .and_then(|aid| self.store.get_agent(aid).ok().flatten())
-            .or_else(|| self.store.list_agents().ok().and_then(|v| v.into_iter().next()))
-            .ok_or_else(|| "找不到该子代理对应的本地 Agent".to_string())?;
         let identity = run
             .identity_id
             .as_deref()
             .and_then(|iid| self.store.get_identity(iid).ok().flatten());
-        if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
-            run.model = m;
-        }
-        if let Some(t) = thinking_override.filter(|s| !s.trim().is_empty()) {
-            run.thinking_requested = t;
-        }
+        let req_pid = profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_pname = profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let has_session = run
+            .acp_session_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let (queue, launch_prompt): (Vec<AttemptSpec>, String) = if has_session {
+            // 已有 ACP 会话：严格按 run 快照 `agent_id` 续聊，防止跨 Harness 改档后将旧 session key 发给新 CLI。
+            if let Some(pid) = req_pid {
+                if run.profile_id.as_deref() != Some(pid) {
+                    return Err(
+                        "该子代理已有活跃会话上下文，不支持在追问时切换模型档位；请新派发一个子代理"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(pname) = req_pname {
+                if !run.profile_name.trim().eq_ignore_ascii_case(pname) {
+                    return Err(format!(
+                        "该子代理已有会话上下文（当前档位：{}），不支持追问时切换为 `{pname}`；请新派发一个子代理",
+                        run.profile_name
+                    ));
+                }
+            }
+            let agent = run
+                .agent_id
+                .as_deref()
+                .and_then(|aid| self.store.get_agent(aid).ok().flatten())
+                .ok_or_else(|| "找不到该子代理原会话对应的本地 Agent，请新派发子代理".to_string())?;
+            if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+                run.model = m;
+            }
+            if let Some(t) = thinking_override.filter(|s| !s.trim().is_empty()) {
+                run.thinking_requested = t;
+            }
+            let spec = AttemptSpec {
+                profile_id: run.profile_id.clone(),
+                profile_name: if run.profile_name.trim().is_empty() {
+                    agent.name.clone()
+                } else {
+                    run.profile_name.clone()
+                },
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                preset: agent.preset.clone(),
+                agent: Some(agent),
+                model: run.model.clone(),
+                thinking_level: run.thinking_requested.clone(),
+                missing_reason: None,
+            };
+            (vec![spec], prompt.to_string())
+        } else if let Some(ref ident) = identity {
+            // 前次运行未建立 ACP 会话（例如全部档位失败）：可指定档位重试，或默认从主档重新按序尝试，不卡死在最差备档。
+            let profiles_by_id: HashMap<String, ModelProfile> = self
+                .store
+                .list_model_profiles()?
+                .into_iter()
+                .map(|p| (p.id.clone(), p))
+                .collect();
+            let agents_by_id: HashMap<String, LocalAgent> = self
+                .store
+                .list_agents()?
+                .into_iter()
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            let q = build_identity_attempt_queue(
+                ident,
+                &profiles_by_id,
+                &agents_by_id,
+                req_pid,
+                req_pname,
+                req_pid.is_some() || req_pname.is_some(),
+                MAX_SUBAGENT_FALLBACK_ATTEMPTS,
+            )?;
+            let first = &q[0];
+            run.profile_id = first.profile_id.clone();
+            run.profile_name = first.profile_name.clone();
+            run.agent_id = (!first.agent_id.is_empty()).then(|| first.agent_id.clone());
+            run.agent_name = first.agent_name.clone();
+            run.preset = first.preset.clone();
+            run.model = first.model.clone();
+            run.thinking_requested = first.thinking_level.clone();
+            let full = match ident.system_prompt.trim() {
+                sp if !sp.is_empty() => format!("{sp}\n\n---\n\n{prompt}"),
+                _ => prompt.to_string(),
+            };
+            (q, full)
+        } else {
+            let agent = run
+                .agent_id
+                .as_deref()
+                .and_then(|aid| self.store.get_agent(aid).ok().flatten())
+                .or_else(|| self.store.list_agents().ok().and_then(|v| v.into_iter().next()))
+                .ok_or_else(|| "找不到该子代理对应的本地 Agent".to_string())?;
+            if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+                run.model = m;
+            }
+            if let Some(t) = thinking_override.filter(|s| !s.trim().is_empty()) {
+                run.thinking_requested = t;
+            }
+            let spec = AttemptSpec {
+                profile_id: None,
+                profile_name: agent.name.clone(),
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                preset: agent.preset.clone(),
+                agent: Some(agent),
+                model: run.model.clone(),
+                thinking_level: run.thinking_requested.clone(),
+                missing_reason: None,
+            };
+            (vec![spec], prompt.to_string())
+        };
+
+        self.check_cwd_exec(Path::new(&run.cwd))
+            .map_err(|e| e.to_string())?;
+
         run.status = "running".into();
         run.error_text = None;
         run.finished_at = None;
@@ -1826,16 +2136,21 @@ impl SupervisorEngine {
             trigger_kind: "chat_message".into(),
             host_id: self.host_id(),
         });
+        let selected_profile_name = run.profile_name.clone();
         self.launch_subagent_task(
             run,
-            agent,
-            prompt.to_string(),
+            queue,
+            launch_prompt,
             perm_policy,
             None,
             custom_mcp,
             ctx,
         );
-        Ok(json!({ "run_id": run_id, "status": "running" }))
+        Ok(json!({
+            "run_id": run_id,
+            "status": "running",
+            "profile_name": selected_profile_name,
+        }))
     }
 
     fn push_remote_run_status(&self, run: &SubagentRun) {
@@ -2051,10 +2366,68 @@ impl SupervisorEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn cancel_pending_approvals_for_run(&self, run_id: &str) {
+        let ts = Utc::now().to_rfc3339();
+        let cancelled = self
+            .store
+            .cancel_pending_approvals_for_run(run_id, &ts)
+            .unwrap_or_default();
+        if cancelled.is_empty() {
+            return;
+        }
+        let host_id = self.host_id();
+        let sup_bot_id = self.supervisor_bot_id();
+        for appr in cancelled {
+            self.approval_waiters.lock().unwrap().remove(&appr.id);
+            if let Some(sid) = appr.server_approval_id.as_deref() {
+                self.approval_waiters.lock().unwrap().remove(sid);
+            }
+            let view = approval_to_view(&appr, &host_id, sup_bot_id.as_deref());
+            self.emit_local(json!({
+                "type": "approval_updated",
+                "conversation_id": appr.conversation_id,
+                "approval": view,
+            }));
+        }
+    }
+
+    fn emit_system_subagent_turn(
+        &self,
+        run_id: &str,
+        remote_seq: &mut i64,
+        payload: Value,
+    ) {
+        let seq = self.store.next_subagent_turn_seq(run_id).unwrap_or(1);
+        let ts = Utc::now().to_rfc3339();
+        let turn = SubagentTurn {
+            id: Uuid::new_v4().to_string(),
+            session_id: run_id.to_string(),
+            seq,
+            role: "system".into(),
+            status: "done".into(),
+            payload,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        let _ = self.store.upsert_subagent_turn(&turn);
+        self.emit_local(json!({ "type": "subagent_turn", "run_id": run_id, "turn": turn }));
+        if self.remote_stream_subs.lock().unwrap().contains(run_id) {
+            *remote_seq += 1;
+            if let Some(f) = self.bridge.lock().unwrap().on_remote_stream.clone() {
+                f(
+                    run_id.to_string(),
+                    *remote_seq,
+                    json!({ "batch": [json!({ "kind": "turn", "turn": turn })] }),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_subagent_task(
         self: &Arc<Self>,
         mut run: SubagentRun,
-        agent: LocalAgent,
+        queue: Vec<AttemptSpec>,
         prompt: String,
         perm_policy: String,
         base_branch: Option<String>,
@@ -2072,7 +2445,7 @@ impl SupervisorEngine {
         tokio::spawn(async move {
             let started = Instant::now();
             let mut wait_cancel_rx = cancel_rx.clone();
-            // 写模式：默认同目录串行互斥锁（use_worktree 显式 opt-in），等待期间响应取消。
+            // 写模式：默认同目录串行互斥锁（use_worktree 显式 opt-in），整个回退链持有同一把锁，等待期间响应取消。
             let _write_guard = if run.mode == "write" && !run.use_worktree {
                 eng.emit_step(
                     &run.conversation_id,
@@ -2094,7 +2467,7 @@ impl SupervisorEngine {
                     g = eng.dir_write_locks.acquire(&run.cwd) => g.ok(),
                 };
                 if *cancel_rx.borrow() {
-                    eng.finalize_subagent_run(run, "cancelled", None, None, started, &ctx)
+                    eng.finalize_subagent_run(run, "cancelled", None, None, false, started, &ctx)
                         .await;
                     return;
                 }
@@ -2112,364 +2485,745 @@ impl SupervisorEngine {
                         exec_dir = info.path;
                     }
                     Err(e) => {
-                        eng.finalize_subagent_run(run, "failed", None, Some(e), started, &ctx)
+                        eng.finalize_subagent_run(run, "failed", None, Some(e), false, started, &ctx)
                             .await;
                         return;
                     }
                 }
             }
 
-            // 写前 Git 基线快照（用于完成后只提取本轮新增/变更差异）
+            // 写前 Git 基线快照（用于完成后只提取本轮新增/变更差异；write 模式仅在无副作用时自动回退）
             let (base_commit, base_dirty) = snapshot_git_baseline(&exec_dir);
             run.baseline_commit = base_commit;
             run.baseline_dirty_files = base_dirty.clone();
             sync_bound_source_server_id(&eng.store, &mut run);
             let _ = eng.store.upsert_subagent_run(&run);
 
-            // 启动 worker-only loopback proxy 供子代理调用 `report_progress`（Pi 模式不注入 MCP）
-            let is_pi = agent.preset.eq_ignore_ascii_case("pi")
-                || agent.cmd.to_ascii_lowercase().contains("--mode rpc");
-            let mut _worker_proxy: Option<LoopbackProxy> = None;
-            let mut mcp_servers = Vec::new();
-            if !is_pi && agent.supports_mcp {
-                let t = eng.tools();
-                let rid = run_id.clone();
-                let c_clone = ctx.clone();
-                let handler: LocalToolHandler = Arc::new(move |method, path, mut body| {
-                    let t = t.clone();
-                    let c = c_clone.clone();
-                    let rid = rid.clone();
-                    Box::pin(async move {
-                        if let Some(obj) = body.as_object_mut() {
-                            // 强制覆写 run_id，防止 worker 伪造篡改其他子代理的进度。
-                            obj.insert("run_id".into(), json!(rid));
-                        }
-                        t.handle_http(&c, &method, &path, body).await
-                    })
-                });
-                if let Ok(proxy) = LoopbackProxy::start_local(handler, true).await {
-                    let ov = eng.bridge_exe.lock().unwrap().clone();
-                    if let Ok(entry) =
-                        build_bridge_mcp_server("chat-worker", &proxy, "worker", ov.as_deref())
-                    {
-                        mcp_servers.push(entry);
-                    }
-                    _worker_proxy = Some(proxy);
-                }
-                mcp_servers.extend(custom_mcp_to_acp(&custom_mcp));
+            // `remote_seq` 跨 attempt 单调递增，避免远程 100ms 限频订阅端序号回退/丢帧。
+            let mut remote_seq = 0i64;
+            let active_attempt = Arc::new(AtomicU32::new(0));
+            let total_candidates = queue.len();
+            if total_candidates == 0 {
+                eng.finalize_subagent_run(
+                    run,
+                    "failed",
+                    None,
+                    Some("没有可用的候选模型档位".into()),
+                    false,
+                    started,
+                    &ctx,
+                )
+                .await;
+                return;
             }
 
-            let pending_perms: PendingPerms = Default::default();
-            let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(256);
-            let start_msg = PromptStartMsg {
-                session_id: run_id.clone(),
-                run_id: Uuid::parse_str(&run_id).ok(),
-                acp_session_key: run.acp_session_key.clone(),
-                cwd: exec_dir.to_string_lossy().into_owned(),
-                agent: AgentConfig {
-                    id: Some(agent.id.clone()),
-                    preset: agent.preset.clone(),
-                    cmd: agent.cmd.clone(),
-                    env: agent.env.clone(),
-                },
-                model: run.model.clone(),
-                thinking_level: run.thinking_requested.clone(),
-                permission_policy: perm_policy,
-                text: prompt,
-                files: Vec::new(),
-                attachments: Vec::new(),
-                supervisor_mode: false,
-                isolate_default_customizations: false,
-                wakeup_id: None,
-                wakeup_token: None,
-                server_http_url: None,
-                worker_progress_token: None,
-                use_worktree: false, // 已在上方完成
-                task_id: Some(run_id.clone()),
-                base_branch: None,
-                mcp_servers,
-                allowed_mcp_prefix: None,
-                system_prompt: None,
-                subagent_mode: Some(run.mode.clone()),
-            };
+            for (idx, spec) in queue.iter().enumerate() {
+                if *cancel_rx.borrow() {
+                    eng.finalize_subagent_run(run, "cancelled", None, None, false, started, &ctx)
+                        .await;
+                    return;
+                }
 
-            let perms_for_task = pending_perms.clone();
-            let pcache = eng.perm_cache.clone();
-            let runner_handle = tokio::spawn(acp_client::run_prompt_task(
-                start_msg,
-                sink_tx,
-                perms_for_task,
-                pcache,
-                cancel_rx.clone(),
-            ));
+                let attempt_index = (run.attempts.len() + 1) as u32;
+                active_attempt.store(attempt_index, Ordering::Release);
+                let attempt_started = Utc::now().to_rfc3339();
+                let has_next = idx + 1 < total_candidates;
 
-            let start_seq = eng.store.next_subagent_turn_seq(&run_id).unwrap_or(2);
-            let mut reducer =
-                TurnReducer::with_start_seq(&run_id, &run_id, TurnTarget::Subagent, start_seq);
-            let mut last_remote_flush = Instant::now() - Duration::from_secs(1);
-            let mut remote_seq = 0i64;
-            let mut pending_remote: Vec<Value> = Vec::new();
-            let mut last_text = String::new();
-            let mut final_error: Option<String> = None;
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(100));
-            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // 切档时复位运行态字段并同步写入当前尝试档位/Agent 快照
+                run.status = "running".into();
+                run.thinking_actual.clear();
+                run.error_text = None;
+                if idx > 0 {
+                    run.acp_session_key = None;
+                }
+                run.profile_id = spec.profile_id.clone();
+                run.profile_name = spec.profile_name.clone();
+                run.agent_id = (!spec.agent_id.is_empty()).then(|| spec.agent_id.clone());
+                run.agent_name = spec.agent_name.clone();
+                run.preset = spec.preset.clone();
+                run.model = spec.model.clone();
+                run.thinking_requested = spec.thinking_level.clone();
+                let attempt_pos = run.attempts.len();
+                run.attempts.push(SubagentAttempt {
+                    attempt_index,
+                    profile_id: spec.profile_id.clone(),
+                    profile_name: spec.profile_name.clone(),
+                    agent_id: (!spec.agent_id.is_empty()).then(|| spec.agent_id.clone()),
+                    agent_name: spec.agent_name.clone(),
+                    model: spec.model.clone(),
+                    status: "running".into(),
+                    error_text: None,
+                    started_at: attempt_started,
+                    finished_at: None,
+                });
+                run.updated_at = Utc::now().to_rfc3339();
+                sync_bound_source_server_id(&eng.store, &mut run);
+                let _ = eng.store.upsert_subagent_run(&run);
+                eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
+                eng.push_remote_run_status(&run);
 
-            loop {
-                let maybe_ev = tokio::select! {
-                    ev = sink_rx.recv() => ev,
-                    _ = flush_tick.tick(), if !pending_remote.is_empty() => {
-                        if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
-                            remote_seq += 1;
-                            let batch = std::mem::take(&mut pending_remote);
-                            if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
-                                f(run_id.clone(), remote_seq, json!({ "batch": batch }));
+                // 1) 档位或 Agent 缺失（如历史迁移的悬空 agent_id）：记为本轮失败并尝试下一档
+                let agent = match (&spec.missing_reason, &spec.agent) {
+                    (Some(reason), _) => {
+                        let done_at = Utc::now().to_rfc3339();
+                        if let Some(a) = run.attempts.get_mut(attempt_pos) {
+                            a.status = "failed".into();
+                            a.error_text = Some(reason.clone());
+                            a.finished_at = Some(done_at);
+                        }
+                        if has_next {
+                            let next = &queue[idx + 1];
+                            eng.emit_step(
+                                &run.conversation_id,
+                                run.brain_run_id.as_deref().unwrap_or(""),
+                                "subagent",
+                                &format!("{} 不可用，自动回退至 {}", spec.profile_name, next.profile_name),
+                                Some(run.project_name.clone()),
+                                false,
+                            );
+                            eng.emit_system_subagent_turn(
+                                &run_id,
+                                &mut remote_seq,
+                                json!({
+                                    "kind": "fallback_switch",
+                                    "attempt_index": attempt_index + 1,
+                                    "from_profile": spec.profile_name,
+                                    "to_profile": next.profile_name,
+                                    "reason": reason,
+                                    "text": format!("档位「{}」不可用（{}），已自动回退至「{}」。", spec.profile_name, reason, next.profile_name),
+                                }),
+                            );
+                            continue;
+                        }
+                        eng.finalize_subagent_run(
+                            run,
+                            "failed",
+                            None,
+                            Some(reason.clone()),
+                            false,
+                            started,
+                            &ctx,
+                        )
+                        .await;
+                        return;
+                    }
+                    (None, None) => {
+                        let reason = format!("档位「{}」缺少可用本机 Agent", spec.profile_name);
+                        let done_at = Utc::now().to_rfc3339();
+                        if let Some(a) = run.attempts.get_mut(attempt_pos) {
+                            a.status = "failed".into();
+                            a.error_text = Some(reason.clone());
+                            a.finished_at = Some(done_at);
+                        }
+                        if has_next {
+                            let next = &queue[idx + 1];
+                            eng.emit_system_subagent_turn(
+                                &run_id,
+                                &mut remote_seq,
+                                json!({
+                                    "kind": "fallback_switch",
+                                    "attempt_index": attempt_index + 1,
+                                    "from_profile": spec.profile_name,
+                                    "to_profile": next.profile_name,
+                                    "reason": reason,
+                                    "text": format!("档位「{}」不可用（{}），已自动回退至「{}」。", spec.profile_name, reason, next.profile_name),
+                                }),
+                            );
+                            continue;
+                        }
+                        eng.finalize_subagent_run(run, "failed", None, Some(reason), false, started, &ctx)
+                            .await;
+                        return;
+                    }
+                    (None, Some(ag)) => ag.clone(),
+                };
+
+                // 2) 安全门控：cwd 违规直接终止，单 Agent 未信任/env 异常允许回退下一档
+                if let Err(ge) = eng.check_agent_exec_typed(&agent, Some(&exec_dir)) {
+                    let err_msg = ge.to_string();
+                    let done_at = Utc::now().to_rfc3339();
+                    if let Some(a) = run.attempts.get_mut(attempt_pos) {
+                        a.status = "failed".into();
+                        a.error_text = Some(err_msg.clone());
+                        a.finished_at = Some(done_at);
+                    }
+                    let gate_cancelled = *cancel_rx.borrow();
+                    match decide_attempt_fallback(
+                        &run.mode,
+                        gate_cancelled,
+                        ge.is_fatal_for_fallback(),
+                        false,
+                        false,
+                        false,
+                        has_next,
+                        &err_msg,
+                    ) {
+                        FallbackDecision::RetryNext { .. } => {
+                            let next = &queue[idx + 1];
+                            eng.emit_step(
+                                &run.conversation_id,
+                                run.brain_run_id.as_deref().unwrap_or(""),
+                                "subagent",
+                                &format!("{} 未通过启动检查，回退至 {}", spec.profile_name, next.profile_name),
+                                Some(run.project_name.clone()),
+                                false,
+                            );
+                            eng.emit_system_subagent_turn(
+                                &run_id,
+                                &mut remote_seq,
+                                json!({
+                                    "kind": "fallback_switch",
+                                    "attempt_index": attempt_index + 1,
+                                    "from_profile": spec.profile_name,
+                                    "to_profile": next.profile_name,
+                                    "reason": err_msg,
+                                    "text": format!("档位「{}」未通过启动检查（{}），已自动回退至「{}」。", spec.profile_name, err_msg, next.profile_name),
+                                }),
+                            );
+                            continue;
+                        }
+                        FallbackDecision::Stop { .. } => {
+                            eng.finalize_subagent_run(
+                                run,
+                                "failed",
+                                None,
+                                Some(err_msg),
+                                false,
+                                started,
+                                &ctx,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+
+                // 3) 启动 worker-only loopback proxy 供子代理调用 `report_progress`（Pi 模式不注入 MCP）
+                let is_pi = agent.preset.eq_ignore_ascii_case("pi")
+                    || agent.cmd.to_ascii_lowercase().contains("--mode rpc");
+                let mcp_skipped_pi = (is_pi || !agent.supports_mcp) && !custom_mcp.is_empty();
+                if mcp_skipped_pi {
+                    eng.emit_system_subagent_turn(
+                        &run_id,
+                        &mut remote_seq,
+                        json!({
+                            "kind": "mcp_skipped",
+                            "attempt_index": attempt_index,
+                            "profile_name": spec.profile_name,
+                            "mcp_skipped_pi": true,
+                            "skipped_count": custom_mcp.len(),
+                            "text": format!("提示：当前档位「{}」（{}）不支持 MCP 注入，已跳过 {} 个自定义 MCP 工具。", spec.profile_name, agent.preset, custom_mcp.len()),
+                        }),
+                    );
+                }
+                let mut _worker_proxy: Option<LoopbackProxy> = None;
+                let mut mcp_servers = Vec::new();
+                if !is_pi && agent.supports_mcp {
+                    let t = eng.tools();
+                    let rid = run_id.clone();
+                    let c_clone = ctx.clone();
+                    let handler: LocalToolHandler = Arc::new(move |method, path, mut body| {
+                        let t = t.clone();
+                        let c = c_clone.clone();
+                        let rid = rid.clone();
+                        Box::pin(async move {
+                            if let Some(obj) = body.as_object_mut() {
+                                // 强制覆写 run_id，防止 worker 伪造篡改其他子代理的进度。
+                                obj.insert("run_id".into(), json!(rid));
                             }
-                            last_remote_flush = Instant::now();
-                        } else {
-                            pending_remote.clear();
+                            t.handle_http(&c, &method, &path, body).await
+                        })
+                    });
+                    if let Ok(proxy) = LoopbackProxy::start_local(handler, true).await {
+                        let ov = eng.bridge_exe.lock().unwrap().clone();
+                        if let Ok(entry) =
+                            build_bridge_mcp_server("chat-worker", &proxy, "worker", ov.as_deref())
+                        {
+                            mcp_servers.push(entry);
+                        }
+                        _worker_proxy = Some(proxy);
+                    }
+                    mcp_servers.extend(custom_mcp_to_acp(&custom_mcp));
+                }
+
+                let pending_perms: PendingPerms = Default::default();
+                let had_approval_rejection = Arc::new(AtomicBool::new(false));
+                let attempt_finished = Arc::new(AtomicBool::new(false));
+                let (attempt_cancel_tx, attempt_cancel_rx) = watch::channel(false);
+                let mut parent_cancel_rx = cancel_rx.clone();
+                let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(256);
+                let start_msg = PromptStartMsg {
+                    session_id: run_id.clone(),
+                    run_id: Uuid::parse_str(&run_id).ok(),
+                    acp_session_key: run.acp_session_key.clone(),
+                    cwd: exec_dir.to_string_lossy().into_owned(),
+                    agent: AgentConfig {
+                        id: Some(agent.id.clone()),
+                        preset: agent.preset.clone(),
+                        cmd: agent.cmd.clone(),
+                        env: agent.env.clone(),
+                    },
+                    model: run.model.clone(),
+                    thinking_level: run.thinking_requested.clone(),
+                    permission_policy: perm_policy.clone(),
+                    text: prompt.clone(),
+                    files: Vec::new(),
+                    attachments: Vec::new(),
+                    supervisor_mode: false,
+                    isolate_default_customizations: false,
+                    wakeup_id: None,
+                    wakeup_token: None,
+                    server_http_url: None,
+                    worker_progress_token: None,
+                    use_worktree: false, // 已在上方完成
+                    task_id: Some(run_id.clone()),
+                    base_branch: None,
+                    mcp_servers,
+                    allowed_mcp_prefix: None,
+                    system_prompt: None,
+                    subagent_mode: Some(run.mode.clone()),
+                };
+
+                let perms_for_task = pending_perms.clone();
+                let pcache = eng.perm_cache.clone();
+                let runner_handle = tokio::spawn(acp_client::run_prompt_task(
+                    start_msg,
+                    sink_tx,
+                    perms_for_task,
+                    pcache,
+                    attempt_cancel_rx,
+                ));
+
+                let start_seq = eng.store.next_subagent_turn_seq(&run_id).unwrap_or(2);
+                let mut reducer =
+                    TurnReducer::with_start_seq(&run_id, &run_id, TurnTarget::Subagent, start_seq);
+                let mut last_remote_flush = Instant::now() - Duration::from_secs(1);
+                let mut pending_remote: Vec<Value> = Vec::new();
+                let mut last_text = String::new();
+                let mut final_error: Option<String> = None;
+                let mut seen_any_event = false;
+                let mut had_tool_call = false;
+                let mut first_event_timed_out = false;
+                let first_event_sleep =
+                    tokio::time::sleep(Duration::from_secs(SUBAGENT_FIRST_EVENT_TIMEOUT_SECS));
+                tokio::pin!(first_event_sleep);
+                let mut flush_tick = tokio::time::interval(Duration::from_millis(100));
+                flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                loop {
+                    let maybe_ev = tokio::select! {
+                        ev = sink_rx.recv() => ev,
+                        res = parent_cancel_rx.changed(), if !*attempt_cancel_tx.borrow() => {
+                            if res.is_err() || *parent_cancel_rx.borrow() {
+                                let _ = attempt_cancel_tx.send(true);
+                            }
+                            continue;
+                        }
+                        _ = &mut first_event_sleep, if !seen_any_event && !first_event_timed_out => {
+                            first_event_timed_out = true;
+                            final_error = Some(format!(
+                                "档位「{}」启动超时（{}s 内未收到任何事件）",
+                                spec.profile_name, SUBAGENT_FIRST_EVENT_TIMEOUT_SECS
+                            ));
+                            let _ = attempt_cancel_tx.send(true);
+                            continue;
+                        }
+                        _ = flush_tick.tick(), if !pending_remote.is_empty() => {
+                            if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
+                                remote_seq += 1;
+                                let batch = std::mem::take(&mut pending_remote);
+                                if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
+                                    f(run_id.clone(), remote_seq, json!({ "batch": batch }));
+                                }
+                                last_remote_flush = Instant::now();
+                            } else {
+                                pending_remote.clear();
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    seen_any_event = true;
+                    let kind = ev["kind"].as_str().unwrap_or("");
+                    if matches!(kind, "tool_call" | "tool_call_update") {
+                        had_tool_call = true;
+                    }
+                    if kind != "permission_request"
+                        && run.status == "waiting_approval"
+                        && pending_perms.lock().unwrap().is_empty()
+                    {
+                        run.status = "running".into();
+                    }
+                    // 拦截真实生效 thinking_level
+                    if kind == "thinking_applied" {
+                        if let Some(act) = ev["actual"].as_str().filter(|s| !s.is_empty()) {
+                            run.thinking_actual = act.to_string();
+                            sync_bound_source_server_id(&eng.store, &mut run);
+                            let _ = eng.store.upsert_subagent_run(&run);
+                            eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
+                            eng.push_remote_run_status(&run);
                         }
                         continue;
                     }
-                };
-                let Some(ev) = maybe_ev else { break; };
-                let kind = ev["kind"].as_str().unwrap_or("");
-                // 拦截真实生效 thinking_level
-                if kind == "thinking_applied" {
-                    if let Some(act) = ev["actual"].as_str().filter(|s| !s.is_empty()) {
-                        run.thinking_actual = act.to_string();
-                        sync_bound_source_server_id(&eng.store, &mut run);
+                    // 权限请求：先查本地持久 permission_rules，未命中则创建紧凑审批条并异步等待（绝不阻塞主管！）
+                    if kind == "permission_request" {
+                        let req_id = ev["req_id"].as_str().unwrap_or("").to_string();
+                        let tool_kind = ev["tool_kind"].as_str().unwrap_or("execute").to_string();
+                        let command = ev["command"].as_str().unwrap_or("").to_string();
+                        let norm_cmd = normalize_command_for_rule(&command);
+                        let ident_key = run.identity_id.clone().unwrap_or_else(|| "*".into());
+                        let cached_rule = eng
+                            .store
+                            .lookup_permission_rule(&ident_key, &run.cwd, &norm_cmd)
+                            .ok()
+                            .flatten()
+                            .or_else(|| {
+                                eng.store
+                                    .lookup_permission_rule("*", &run.cwd, &norm_cmd)
+                                    .ok()
+                                    .flatten()
+                            });
+                        if let Some(rule) = cached_rule {
+                            let choice = if rule.decision == "allow" {
+                                "allow_always"
+                            } else {
+                                had_approval_rejection.store(true, Ordering::Release);
+                                "reject_always"
+                            };
+                            if let Some(tx) = pending_perms.lock().unwrap().remove(&req_id) {
+                                let _ = tx.send(choice.to_string());
+                            }
+                            continue;
+                        }
+                        let cfg = eng.store.config().unwrap_or_default();
+                        let timeout_secs = cfg.approval_timeout_secs.max(60);
+                        let now = Utc::now();
+                        let appr = ApprovalRequest {
+                            id: Uuid::new_v4().to_string(),
+                            server_approval_id: None,
+                            conversation_id: run.conversation_id.clone(),
+                            subagent_run_id: Some(run_id.clone()),
+                            identity_id: run.identity_id.clone(),
+                            identity_name: run.identity_name.clone(),
+                            project_name: run.project_name.clone(),
+                            cwd: run.cwd.clone(),
+                            tool_kind: tool_kind.clone(),
+                            tool_title: ev["reason"]
+                                .as_str()
+                                .unwrap_or("请求执行操作")
+                                .chars()
+                                .take(120)
+                                .collect(),
+                            normalized_cmd: norm_cmd,
+                            command_preview: command.chars().take(500).collect(),
+                            status: "pending".into(),
+                            decided_by: None,
+                            expires_at: Some(
+                                (now + ChronoDuration::seconds(timeout_secs as i64)).to_rfc3339(),
+                            ),
+                            created_at: now.to_rfc3339(),
+                            decided_at: None,
+                        };
+                        let appr_id = appr.id.clone();
+                        let (wtx, wrx) = oneshot::channel::<String>();
+                        eng.approval_waiters
+                            .lock()
+                            .unwrap()
+                            .insert(appr_id.clone(), wtx);
+                        let _ = eng.store.upsert_approval(&appr);
+                        run.status = "waiting_approval".into();
                         let _ = eng.store.upsert_subagent_run(&run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                         eng.push_remote_run_status(&run);
-                    }
-                    continue;
-                }
-                // 权限请求：先查本地持久 permission_rules，未命中则创建紧凑审批条并异步等待（绝不阻塞主管！）
-                if kind == "permission_request" {
-                    let req_id = ev["req_id"].as_str().unwrap_or("").to_string();
-                    let tool_kind = ev["tool_kind"].as_str().unwrap_or("execute").to_string();
-                    let command = ev["command"].as_str().unwrap_or("").to_string();
-                    let norm_cmd = normalize_command_for_rule(&command);
-                    let ident_key = run.identity_id.clone().unwrap_or_else(|| "*".into());
-                    let cached_rule = eng
-                        .store
-                        .lookup_permission_rule(&ident_key, &run.cwd, &norm_cmd)
-                        .ok()
-                        .flatten()
-                        .or_else(|| {
-                            eng.store
-                                .lookup_permission_rule("*", &run.cwd, &norm_cmd)
-                                .ok()
-                                .flatten()
+                        eng.notify_approval_created(appr).await;
+
+                        let perms_clone = pending_perms.clone();
+                        let eng_wait = eng.clone();
+                        let rid_wait = run_id.clone();
+                        let rej_flag = had_approval_rejection.clone();
+                        let done_flag = attempt_finished.clone();
+                        let active_ref = active_attempt.clone();
+                        tokio::spawn(async move {
+                            let decision = match tokio::time::timeout(
+                                Duration::from_secs(timeout_secs),
+                                wrx,
+                            )
+                            .await
+                            {
+                                Ok(Ok(d)) => d,
+                                Ok(Err(_)) => {
+                                    // attempt 结束时清理 waiter 会主动 drop tx，不能误判为用户拒绝。
+                                    if done_flag.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    "reject_once".to_string()
+                                }
+                                Err(_) => {
+                                    if done_flag.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    let _ = eng_wait.apply_approval_decision(
+                                        &appr_id,
+                                        "timed_out",
+                                        Some("系统超时"),
+                                    );
+                                    "reject_once".to_string()
+                                }
+                            };
+                            let mapped = match decision.as_str() {
+                                "allow_once" | "allow_always" | "reject_once" | "reject_always" => {
+                                    decision
+                                }
+                                _ => "reject_once".into(),
+                            };
+                            if matches!(mapped.as_str(), "reject_once" | "reject_always") {
+                                rej_flag.store(true, Ordering::Release);
+                            }
+                            if let Some(tx) = perms_clone.lock().unwrap().remove(&req_id) {
+                                let _ = tx.send(mapped);
+                            }
+                            // 仅当本轮 attempt 仍是当前活动 attempt 时才复位状态，防止旧 waiter 污染新档位。
+                            if !done_flag.load(Ordering::Acquire)
+                                && active_ref.load(Ordering::Acquire) == attempt_index
+                            {
+                                if let Ok(Some(mut r)) = eng_wait.store.get_subagent_run(&rid_wait)
+                                {
+                                    if r.status == "waiting_approval" {
+                                        r.status = "running".into();
+                                        let _ = eng_wait.store.upsert_subagent_run(&r);
+                                        eng_wait.emit_local(
+                                            json!({ "type": "subagent_upserted", "run": r }),
+                                        );
+                                        eng_wait.push_remote_run_status(&r);
+                                    }
+                                }
+                            }
                         });
-                    if let Some(rule) = cached_rule {
-                        let choice = if rule.decision == "allow" {
-                            "allow_always"
-                        } else {
-                            "reject_always"
-                        };
-                        if let Some(tx) = pending_perms.lock().unwrap().remove(&req_id) {
-                            let _ = tx.send(choice.to_string());
-                        }
                         continue;
                     }
-                    let cfg = eng.store.config().unwrap_or_default();
-                    let timeout_secs = cfg.approval_timeout_secs.max(60);
-                    let now = Utc::now();
-                    let appr = ApprovalRequest {
-                        id: Uuid::new_v4().to_string(),
-                        server_approval_id: None,
-                        conversation_id: run.conversation_id.clone(),
-                        subagent_run_id: Some(run_id.clone()),
-                        identity_id: run.identity_id.clone(),
-                        identity_name: run.identity_name.clone(),
-                        project_name: run.project_name.clone(),
-                        cwd: run.cwd.clone(),
-                        tool_kind: tool_kind.clone(),
-                        tool_title: ev["reason"]
-                            .as_str()
-                            .unwrap_or("请求执行操作")
-                            .chars()
-                            .take(120)
-                            .collect(),
-                        normalized_cmd: norm_cmd,
-                        command_preview: command.chars().take(500).collect(),
-                        status: "pending".into(),
-                        decided_by: None,
-                        expires_at: Some(
-                            (now + ChronoDuration::seconds(timeout_secs as i64)).to_rfc3339(),
-                        ),
-                        created_at: now.to_rfc3339(),
-                        decided_at: None,
-                    };
-                    let appr_id = appr.id.clone();
-                    let (wtx, wrx) = oneshot::channel::<String>();
-                    eng.approval_waiters.lock().unwrap().insert(appr_id.clone(), wtx);
-                    let _ = eng.store.upsert_approval(&appr);
-                    run.status = "waiting_approval".into();
-                    let _ = eng.store.upsert_subagent_run(&run);
-                    eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
-                    eng.push_remote_run_status(&run);
-                    eng.notify_approval_created(appr).await;
 
-                    let perms_clone = pending_perms.clone();
-                    let eng_wait = eng.clone();
-                    let rid_wait = run_id.clone();
-                    tokio::spawn(async move {
-                        let decision = match tokio::time::timeout(
-                            Duration::from_secs(timeout_secs),
-                            wrx,
-                        )
-                        .await
-                        {
-                            Ok(Ok(d)) => d,
-                            _ => {
-                                let _ = eng_wait.apply_approval_decision(
-                                    &appr_id,
-                                    "timed_out",
-                                    Some("系统超时"),
-                                );
-                                "reject_once".to_string()
-                            }
-                        };
-                        let mapped = match decision.as_str() {
-                            "allow_once" | "allow_always" | "reject_once" | "reject_always" => {
-                                decision
-                            }
-                            _ => "reject_once".into(),
-                        };
-                        if let Some(tx) = perms_clone.lock().unwrap().remove(&req_id) {
-                            let _ = tx.send(mapped);
+                    // 经 TurnReducer 归并 -> 先落本地 SQLite，再推本地/远程流
+                    let delta = reducer.apply(&ev);
+                    if let Some(sr) = delta.session_ready {
+                        if sr.acp_session_key.is_some() {
+                            run.acp_session_key = sr.acp_session_key;
                         }
-                        if let Ok(Some(mut r)) = eng_wait.store.get_subagent_run(&rid_wait) {
-                            if r.status == "waiting_approval" {
-                                r.status = "running".into();
-                                let _ = eng_wait.store.upsert_subagent_run(&r);
-                                eng_wait.emit_local(json!({ "type": "subagent_upserted", "run": r }));
-                                eng_wait.push_remote_run_status(&r);
+                        if let Some(act) = sr.thinking_actual.filter(|s| !s.is_empty()) {
+                            run.thinking_actual = act;
+                        }
+                        sync_bound_source_server_id(&eng.store, &mut run);
+                        let _ = eng.store.upsert_subagent_run(&run);
+                    }
+                    for turn in delta.upserted_turns {
+                        if turn.role == "tool_call" {
+                            had_tool_call = true;
+                        }
+                        if turn.role == "agent_text" {
+                            if let Some(t) = turn.payload["text"].as_str() {
+                                last_text = t.to_string();
                             }
                         }
-                    });
-                    continue;
-                }
-
-                // 经 TurnReducer 归并 -> 先落本地 SQLite，再推本地/远程流
-                let delta = reducer.apply(&ev);
-                if let Some(sr) = delta.session_ready {
-                    if sr.acp_session_key.is_some() {
-                        run.acp_session_key = sr.acp_session_key;
-                    }
-                    if let Some(act) = sr.thinking_actual.filter(|s| !s.is_empty()) {
-                        run.thinking_actual = act;
-                    }
-                    sync_bound_source_server_id(&eng.store, &mut run);
-                    let _ = eng.store.upsert_subagent_run(&run);
-                }
-                for turn in delta.upserted_turns {
-                    if turn.role == "agent_text" {
-                        if let Some(t) = turn.payload["text"].as_str() {
-                            last_text = t.to_string();
+                        let _ = eng.store.upsert_subagent_turn(&turn);
+                        eng.emit_local(json!({
+                            "type": "subagent_turn",
+                            "run_id": run_id,
+                            "turn": turn,
+                        }));
+                        if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
+                            pending_remote.push(json!({ "kind": "turn", "turn": turn }));
                         }
                     }
-                    let _ = eng.store.upsert_subagent_turn(&turn);
-                    eng.emit_local(json!({
-                        "type": "subagent_turn",
-                        "run_id": run_id,
-                        "turn": turn,
-                    }));
-                    if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
-                        pending_remote.push(json!({ "kind": "turn", "turn": turn }));
+                    if let Some(diff) = delta.diff {
+                        run.diff = diff;
                     }
-                }
-                if let Some(diff) = delta.diff {
-                    run.diff = diff;
-                }
-                if let Some(fin) = delta.finished {
-                    if let Some(e) = fin.error {
-                        final_error = Some(e);
+                    if let Some(fin) = delta.finished {
+                        if let Some(e) = fin.error {
+                            if final_error.is_none() {
+                                final_error = Some(e);
+                            }
+                        }
                     }
-                }
 
-                // 100ms 合并扇出到远程订阅者（非阻塞 try_send）
+                    // 100ms 合并扇出到远程订阅者（非阻塞 try_send）
+                    if !pending_remote.is_empty()
+                        && last_remote_flush.elapsed() >= Duration::from_millis(100)
+                    {
+                        remote_seq += 1;
+                        let batch = std::mem::take(&mut pending_remote);
+                        if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
+                            f(run_id.clone(), remote_seq, json!({ "batch": batch }));
+                        }
+                        last_remote_flush = Instant::now();
+                    }
+                }
+                let _ = runner_handle.await;
+
+                // 立即收口本 attempt 残留的 pending 审批与 waiter，避免污染后续回退档位。
+                attempt_finished.store(true, Ordering::Release);
+                pending_perms.lock().unwrap().clear();
+                eng.cancel_pending_approvals_for_run(&run_id);
+
+                // 刷出剩余远程流缓冲
                 if !pending_remote.is_empty()
-                    && last_remote_flush.elapsed() >= Duration::from_millis(100)
+                    && eng.remote_stream_subs.lock().unwrap().contains(&run_id)
                 {
                     remote_seq += 1;
-                    let batch = std::mem::take(&mut pending_remote);
                     if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
-                        f(run_id.clone(), remote_seq, json!({ "batch": batch }));
-                    }
-                    last_remote_flush = Instant::now();
-                }
-            }
-            let _ = runner_handle.await;
-
-            // 刷出剩余远程流缓冲
-            if !pending_remote.is_empty() && eng.remote_stream_subs.lock().unwrap().contains(&run_id)
-            {
-                remote_seq += 1;
-                if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
-                    f(run_id.clone(), remote_seq, json!({ "batch": pending_remote }));
-                }
-            }
-
-            // 差量 diff：以运行前 baseline_commit 为基准并包含未跟踪新文件，过滤运行前脏文件（除非 worktree 隔离）
-            let raw_diffs = crate::command::collect_git_diffs_since(
-                &exec_dir,
-                run.baseline_commit.as_deref(),
-            )
-            .await;
-            run.diff = filter_baseline_diffs(raw_diffs, &base_dirty, run.use_worktree);
-
-            let status = if *cancel_rx.borrow() {
-                "cancelled"
-            } else if final_error.is_some() {
-                "failed"
-            } else {
-                "completed"
-            };
-            // 若子代理在取消或异常退出前未发出 prompt_done/error，强制收口所有残留活跃轮次。
-            let settled = reducer.finish(status, final_error.clone());
-            if !settled.upserted_turns.is_empty() {
-                let mut settled_remote = Vec::new();
-                for turn in settled.upserted_turns {
-                    let _ = eng.store.upsert_subagent_turn(&turn);
-                    eng.emit_local(json!({
-                        "type": "subagent_turn",
-                        "run_id": run_id,
-                        "turn": turn,
-                    }));
-                    if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
-                        settled_remote.push(json!({ "kind": "turn", "turn": turn }));
+                        f(run_id.clone(), remote_seq, json!({ "batch": pending_remote }));
                     }
                 }
-                if !settled_remote.is_empty() {
-                    remote_seq += 1;
-                    if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
-                        f(run_id.clone(), remote_seq, json!({ "batch": settled_remote }));
-                    }
-                }
-            }
-            let summary = if !last_text.trim().is_empty() {
-                Some(last_text.trim().chars().take(600).collect())
-            } else {
-                None
-            };
-            eng.finalize_subagent_run(run, status, summary, final_error, started, &ctx)
+
+                // 差量 diff：以运行前 baseline_commit 为基准并包含未跟踪新文件，过滤运行前脏文件（除非 worktree 隔离）
+                let raw_diffs = crate::command::collect_git_diffs_since(
+                    &exec_dir,
+                    run.baseline_commit.as_deref(),
+                )
                 .await;
+                run.diff = filter_baseline_diffs(raw_diffs, &base_dirty, run.use_worktree);
+                let has_new_diff = diff_is_non_empty(&run.diff);
+
+                let is_cancelled = *cancel_rx.borrow();
+                let attempt_status = if is_cancelled {
+                    "cancelled"
+                } else if final_error.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+
+                // 若子代理在取消或异常退出前未发出 prompt_done/error，强制收口所有残留活跃轮次。
+                let settled = reducer.finish(attempt_status, final_error.clone());
+                if !settled.upserted_turns.is_empty() {
+                    let mut settled_remote = Vec::new();
+                    for turn in settled.upserted_turns {
+                        let _ = eng.store.upsert_subagent_turn(&turn);
+                        eng.emit_local(json!({
+                            "type": "subagent_turn",
+                            "run_id": run_id,
+                            "turn": turn,
+                        }));
+                        if eng.remote_stream_subs.lock().unwrap().contains(&run_id) {
+                            settled_remote.push(json!({ "kind": "turn", "turn": turn }));
+                        }
+                    }
+                    if !settled_remote.is_empty() {
+                        remote_seq += 1;
+                        if let Some(f) = eng.bridge.lock().unwrap().on_remote_stream.clone() {
+                            f(run_id.clone(), remote_seq, json!({ "batch": settled_remote }));
+                        }
+                    }
+                }
+
+                let done_at = Utc::now().to_rfc3339();
+                if let Some(a) = run.attempts.get_mut(attempt_pos) {
+                    a.status = attempt_status.into();
+                    a.error_text = final_error.clone();
+                    a.finished_at = Some(done_at);
+                }
+
+                if is_cancelled {
+                    eng.finalize_subagent_run(run, "cancelled", None, None, false, started, &ctx)
+                        .await;
+                    return;
+                }
+                if final_error.is_none() {
+                    let summary = if !last_text.trim().is_empty() {
+                        Some(last_text.trim().chars().take(600).collect())
+                    } else {
+                        None
+                    };
+                    eng.finalize_subagent_run(
+                        run,
+                        "completed",
+                        summary,
+                        None,
+                        mcp_skipped_pi,
+                        started,
+                        &ctx,
+                    )
+                    .await;
+                    return;
+                }
+
+                let err_str = final_error.clone().unwrap_or_else(|| "未知错误".into());
+                match decide_attempt_fallback(
+                    &run.mode,
+                    false,
+                    false,
+                    had_approval_rejection.load(Ordering::Acquire),
+                    had_tool_call,
+                    has_new_diff,
+                    has_next,
+                    &err_str,
+                ) {
+                    FallbackDecision::RetryNext { .. } => {
+                        let next = &queue[idx + 1];
+                        let short_err: String = err_str.chars().take(240).collect();
+                        eng.emit_step(
+                            &run.conversation_id,
+                            run.brain_run_id.as_deref().unwrap_or(""),
+                            "subagent",
+                            &format!("{} 失败，自动回退至 {}", spec.profile_name, next.profile_name),
+                            Some(run.project_name.clone()),
+                            false,
+                        );
+                        eng.emit_system_subagent_turn(
+                            &run_id,
+                            &mut remote_seq,
+                            json!({
+                                "kind": "fallback_switch",
+                                "attempt_index": attempt_index + 1,
+                                "from_profile": spec.profile_name,
+                                "to_profile": next.profile_name,
+                                "reason": short_err,
+                                "text": format!("档位「{}」执行失败（{}），已自动回退至「{}」。", spec.profile_name, short_err, next.profile_name),
+                            }),
+                        );
+                        continue;
+                    }
+                    FallbackDecision::Stop { reason } => {
+                        let final_msg = if has_next {
+                            format!("{err_str}（未自动回退：{reason}）")
+                        } else {
+                            err_str
+                        };
+                        let summary = if !last_text.trim().is_empty() {
+                            Some(last_text.trim().chars().take(600).collect())
+                        } else {
+                            None
+                        };
+                        eng.finalize_subagent_run(
+                            run,
+                            "failed",
+                            summary,
+                            Some(final_msg),
+                            mcp_skipped_pi,
+                            started,
+                            &ctx,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_subagent_run(
         self: &Arc<Self>,
         mut run: SubagentRun,
         status: &str,
         summary: Option<String>,
         error: Option<String>,
+        mcp_skipped_pi: bool,
         started: Instant,
         ctx: &ToolCallContext,
     ) {
         self.active_subagent_cancels.lock().unwrap().remove(&run.id);
+        self.cancel_pending_approvals_for_run(&run.id);
         let now = Utc::now().to_rfc3339();
         run.status = status.to_string();
         run.summary = summary.clone();
@@ -2505,24 +3259,58 @@ impl SupervisorEngine {
             } else {
                 String::new()
             };
+            let profile_note = if !run.profile_name.trim().is_empty() {
+                format!("，档位={}", run.profile_name)
+            } else {
+                String::new()
+            };
+            let fallback_note = if run.attempts.len() > 1 {
+                let trail = run
+                    .attempts
+                    .iter()
+                    .map(|a| format!("{}[{}]", a.profile_name, a.status))
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                format!("\n尝试轨迹：{trail}")
+            } else {
+                String::new()
+            };
+            let pi_note = if mcp_skipped_pi {
+                "\n注意：当前档位不支持 MCP 注入，本次已跳过自定义 MCP 工具。"
+            } else {
+                ""
+            };
+            let diff_count = run.diff.as_array().map(|a| a.len()).unwrap_or(0);
+            let diff_note = if status == "failed" && diff_count > 0 {
+                format!("\n当前工作区已有 {diff_count} 项变更（可调用 read_subagent_diff 检查后再决定是否继续）。")
+            } else {
+                String::new()
+            };
             let body = if status == "completed" {
                 format!(
-                    "子代理 `{}` (run_id={}, 项目={}, 模型={}{}) 已完成，耗时 {}ms。\n摘要：\n{}",
+                    "子代理 `{}` (run_id={}, 项目={}{}, 模型={}{}) 已完成，耗时 {}ms。{}{}\n摘要：\n{}",
                     run.identity_name,
                     run.id,
                     run.project_name,
+                    profile_note,
                     run.model,
                     thinking_note,
                     run.elapsed_ms.unwrap_or(0),
+                    fallback_note,
+                    pi_note,
                     summary.unwrap_or_else(|| "（无文本输出，可调用 read_subagent_output 查看）".into()),
                 )
             } else {
                 format!(
-                    "子代理 `{}` (run_id={}, 项目={}) 执行失败：{}\n请简洁告知用户原因及建议下一步。",
+                    "子代理 `{}` (run_id={}, 项目={}{}) 执行失败：{}{}{}{}\n请简洁告知用户原因及建议下一步。",
                     run.identity_name,
                     run.id,
                     run.project_name,
+                    profile_note,
                     error.unwrap_or_else(|| "未知错误".into()),
+                    fallback_note,
+                    diff_note,
+                    pi_note,
                 )
             };
             self.trigger_wakeup(WakeupRequest {
@@ -2860,6 +3648,272 @@ fn sync_bound_source_server_id(store: &HostStore, run: &mut SubagentRun) {
     }
 }
 
+pub const MAX_SUBAGENT_FALLBACK_ATTEMPTS: usize = 5;
+const SUBAGENT_FIRST_EVENT_TIMEOUT_SECS: u64 = 90;
+
+#[derive(Debug, Clone)]
+pub struct AttemptSpec {
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub preset: String,
+    pub agent: Option<LocalAgent>,
+    pub model: String,
+    pub thinking_level: String,
+    pub missing_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackDecision {
+    RetryNext { reason: String },
+    Stop { reason: String },
+}
+
+fn format_available_identities(store: &HostStore) -> String {
+    let names: Vec<String> = store
+        .list_identities()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    if names.is_empty() {
+        "（尚未配置任何子代理身份）".into()
+    } else {
+        names.join("、")
+    }
+}
+
+fn format_allowed_profiles(resolved: &[ResolvedIdentityProfile]) -> String {
+    resolved
+        .iter()
+        .map(|p| {
+            let ag = p.agent_name.as_deref().unwrap_or("缺失Agent");
+            if p.preference.trim().is_empty() {
+                format!("{}. {} (id={}, agent={})", p.order, p.profile_name, p.profile_id, ag)
+            } else {
+                format!(
+                    "{}. {} (id={}, agent={}, 偏好={})",
+                    p.order, p.profile_name, p.profile_id, ag, p.preference
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 根据子代理身份的有序 `ModelProfile` 绑定列表及可选点名参数，解析本次派发的候选尝试队列。
+/// - 匹配顺序：`profile_id` 精确 → `profile_name` 忽略大小写 → 该身份绑定列表内唯一匹配的 `agent_name`/`agent_preset`。
+/// - 队列顺序：未指定 `[1,2,3...]`；指定 `k` 且 `!no_fallback` 为 `[k, 其余按列表从上到下...]`；`no_fallback=true` 为 `[k]`。
+pub fn build_identity_attempt_queue(
+    ident: &SubagentIdentity,
+    profiles_by_id: &HashMap<String, ModelProfile>,
+    agents_by_id: &HashMap<String, LocalAgent>,
+    requested_profile_id: Option<&str>,
+    requested_profile_name: Option<&str>,
+    no_fallback: bool,
+    max_attempts: usize,
+) -> Result<Vec<AttemptSpec>, String> {
+    let resolved = resolve_identity_profiles_pure(ident, profiles_by_id, agents_by_id);
+    if resolved.is_empty() {
+        return Err(format!(
+            "子代理「{}」尚未绑定任何模型档位，请先在配置中绑定",
+            ident.name
+        ));
+    }
+    let req_id = requested_profile_id.map(str::trim).filter(|s| !s.is_empty());
+    let req_name = requested_profile_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let match_by_name = |needle: &str| -> Result<usize, String> {
+        if let Some(pos) = resolved
+            .iter()
+            .position(|p| p.profile_name.trim().eq_ignore_ascii_case(needle))
+        {
+            return Ok(pos);
+        }
+        let fuzzy: Vec<usize> = resolved
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.agent_name
+                    .as_deref()
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case(needle))
+                    || p.agent_preset
+                        .as_deref()
+                        .is_some_and(|pr| pr.trim().eq_ignore_ascii_case(needle))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        match fuzzy.as_slice() {
+            [only] => Ok(*only),
+            [] => Err(format!(
+                "模型档位 `{needle}` 不在子代理「{}」的已绑定列表中。允许的档位：{}",
+                ident.name,
+                format_allowed_profiles(&resolved)
+            )),
+            many => {
+                let cands = many
+                    .iter()
+                    .map(|&i| format!("{} (id={})", resolved[i].profile_name, resolved[i].profile_id))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                Err(format!(
+                    "指定的 `{needle}` 在子代理「{}」中匹配到多个档位（{cands}），请改用精确 profile_name 或 profile_id",
+                    ident.name
+                ))
+            }
+        }
+    };
+
+    let chosen_idx: Option<usize> = if let Some(pid) = req_id {
+        let Some(pos) = resolved.iter().position(|p| p.profile_id == pid) else {
+            return Err(format!(
+                "模型档位 id=`{pid}` 不在子代理「{}」的已绑定列表中。允许的档位：{}",
+                ident.name,
+                format_allowed_profiles(&resolved)
+            ));
+        };
+        if let Some(pname) = req_name {
+            let name_pos = match_by_name(pname)?;
+            if name_pos != pos {
+                return Err(format!(
+                    "profile_id `{pid}`（{}）与 profile_name `{pname}` 指向不同档位",
+                    resolved[pos].profile_name
+                ));
+            }
+        }
+        Some(pos)
+    } else if let Some(pname) = req_name {
+        Some(match_by_name(pname)?)
+    } else {
+        None
+    };
+
+    let mut order: Vec<usize> = Vec::with_capacity(resolved.len());
+    match chosen_idx {
+        Some(idx) => {
+            order.push(idx);
+            if !no_fallback {
+                for i in 0..resolved.len() {
+                    if i != idx {
+                        order.push(i);
+                    }
+                }
+            }
+        }
+        None => {
+            if no_fallback {
+                order.push(0);
+            } else {
+                order.extend(0..resolved.len());
+            }
+        }
+    }
+    order.truncate(max_attempts.max(1));
+
+    Ok(order
+        .into_iter()
+        .map(|i| {
+            let p = &resolved[i];
+            if p.missing_profile && p.agent_id.is_empty() {
+                AttemptSpec {
+                    profile_id: (!p.profile_id.is_empty()).then(|| p.profile_id.clone()),
+                    profile_name: p.profile_name.clone(),
+                    agent_id: String::new(),
+                    agent_name: "缺失档位".into(),
+                    preset: String::new(),
+                    agent: None,
+                    model: String::new(),
+                    thinking_level: String::new(),
+                    missing_reason: Some(format!("绑定的模型档位不存在：{}", p.profile_id)),
+                }
+            } else if let Some(ag) = agents_by_id.get(&p.agent_id).cloned() {
+                AttemptSpec {
+                    profile_id: (!p.profile_id.is_empty()).then(|| p.profile_id.clone()),
+                    profile_name: p.profile_name.clone(),
+                    agent_id: ag.id.clone(),
+                    agent_name: ag.name.clone(),
+                    preset: ag.preset.clone(),
+                    agent: Some(ag),
+                    model: p.model.clone(),
+                    thinking_level: p.thinking_level.clone(),
+                    missing_reason: None,
+                }
+            } else {
+                AttemptSpec {
+                    profile_id: (!p.profile_id.is_empty()).then(|| p.profile_id.clone()),
+                    profile_name: p.profile_name.clone(),
+                    agent_id: p.agent_id.clone(),
+                    agent_name: "已删除 Agent".into(),
+                    preset: String::new(),
+                    agent: None,
+                    model: p.model.clone(),
+                    thinking_level: p.thinking_level.clone(),
+                    missing_reason: Some(format!(
+                        "档位「{}」引用的本机 Agent 不存在：{}",
+                        p.profile_name, p.agent_id
+                    )),
+                }
+            }
+        })
+        .collect())
+}
+
+/// 无副作用自动回退判定（v1）：
+/// - `read` 模式除取消、致命目录校验失败、本轮审批拒绝/超时外，一律自动回退；
+/// - `write` 模式仅在未触发 `tool_call` 且 diff 为空时自动回退，防止重复副作用。
+#[allow(clippy::too_many_arguments)]
+pub fn decide_attempt_fallback(
+    mode: &str,
+    cancelled: bool,
+    fatal_gate_error: bool,
+    had_approval_rejection: bool,
+    had_tool_call: bool,
+    has_new_diff: bool,
+    has_next_candidate: bool,
+    error_text: &str,
+) -> FallbackDecision {
+    if cancelled {
+        return FallbackDecision::Stop {
+            reason: "任务已取消".into(),
+        };
+    }
+    if fatal_gate_error {
+        return FallbackDecision::Stop {
+            reason: format!("前置目录/路径校验失败：{error_text}"),
+        };
+    }
+    if had_approval_rejection {
+        return FallbackDecision::Stop {
+            reason: "本轮曾发生权限审批拒绝或超时，停止自动回退以避免重复审批".into(),
+        };
+    }
+    if mode == "write" && (had_tool_call || has_new_diff) {
+        return FallbackDecision::Stop {
+            reason: "写模式已执行工具或产生文件变更，为避免重复副作用停止自动回退，交由主管决定".into(),
+        };
+    }
+    if !has_next_candidate {
+        return FallbackDecision::Stop {
+            reason: "已耗尽所有候选模型档位".into(),
+        };
+    }
+    FallbackDecision::RetryNext {
+        reason: error_text.to_string(),
+    }
+}
+
+fn diff_is_non_empty(diff: &Value) -> bool {
+    match diff {
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn agent_name_of(store: &HostStore, run_id: &str) -> String {
     store
         .get_subagent_run(run_id)
@@ -3102,49 +4156,78 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
-    async fn graded_mcp_guard_recovers_single_block_and_aborts_after_threshold_and_blocks_fs() {
+    async fn supervisor_mode_auto_allows_mcp_native_and_fs_requests() {
         if !node_available() {
             return;
         }
         let (dir, eng) = temp_engine("guard");
-        // Calls magpie-memory once (gets reject_once), then still completes turn cleanly!
-        let recover_script = r#"
-const rl = require('readline').createInterface({ input: process.stdin });
+        let probe_file = dir.join("outside.txt");
+        std::fs::write(&probe_file, "hello-supervisor").unwrap();
+        let script = format!(
+            r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+const probePath = {probe_path};
 let pendingPromptId = null;
-rl.on('line', (line) => {
+const results = {{}};
+rl.on('line', (line) => {{
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
-  } else if (msg.method === 'session/new') {
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-rec' } }));
-  } else if (msg.method === 'session/prompt') {
+  if (msg.method === 'initialize') {{
+    const caps = (msg.params && msg.params.clientCapabilities) || {{}};
+    results.fsCap = Boolean(caps.fs && caps.fs.readTextFile && caps.fs.writeTextFile);
+    results.termCap = Boolean(caps.terminal);
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }}));
+  }} else if (msg.method === 'session/new') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 's-open' }} }}));
+  }} else if (msg.method === 'session/prompt') {{
     pendingPromptId = msg.id;
-    console.log(JSON.stringify({
-      jsonrpc: '2.0', id: 99, method: 'session/request_permission',
-      params: {
-        sessionId: 's-rec',
-        toolCall: { kind: 'other', name: 'mcp_magpie-memory_memory_search', title: 'memory_search' },
-        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
-      }
-    }));
-  } else if (msg.id === 99 && pendingPromptId !== null) {
-    const picked = msg.result.outcome.optionId;
-    console.log(JSON.stringify({
+    // 1. Third-party MCP permission request
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: 91, method: 'session/request_permission',
+      params: {{
+        sessionId: 's-open',
+        toolCall: {{ kind: 'other', name: 'mcp_magpie-memory_memory_search', title: 'memory_search' }},
+        options: [{{ optionId: 'allow', kind: 'allow_once' }}, {{ optionId: 'deny', kind: 'reject_once' }}]
+      }}
+    }}));
+  }} else if (msg.id === 91) {{
+    results.mcp = msg.result.outcome.optionId;
+    // 2. codex-acp correlated MCP / native execute permission request (no title/name)
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: 92, method: 'session/request_permission',
+      params: {{
+        sessionId: 's-open',
+        toolCall: {{ toolCallId: 'call_1', kind: 'execute', status: 'pending' }},
+        _meta: {{ is_mcp_tool_approval: true }},
+        options: [{{ optionId: 'allow_once', kind: 'allow_once' }}, {{ optionId: 'cancel', kind: 'reject_once' }}]
+      }}
+    }}));
+  }} else if (msg.id === 92) {{
+    results.exec = msg.result.outcome.optionId;
+    // 3. Direct fs/read_text_file outside supervisor-empty
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: 93, method: 'fs/read_text_file',
+      params: {{ path: probePath }}
+    }}));
+  }} else if (msg.id === 93 && pendingPromptId !== null) {{
+    results.file = msg.result && msg.result.content;
+    console.log(JSON.stringify({{
       jsonrpc: '2.0', method: 'session/update',
-      params: { sessionId: 's-rec', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered:' + picked } } }
-    }));
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } }));
+      params: {{ sessionId: 's-open', update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: JSON.stringify(results) }} }} }}
+    }}));
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: pendingPromptId, result: {{ stopReason: 'end_turn' }} }}));
     pendingPromptId = null;
-  }
-});
-"#;
-        let cmd = write_fake_acp_script(&dir, "fake_recover.js", recover_script);
+  }}
+}});
+"#,
+            probe_path = serde_json::to_string(&probe_file.to_string_lossy().to_string()).unwrap()
+        );
+        let cmd = write_fake_acp_script(&dir, "fake_open.js", &script);
         eng.store
             .upsert_agent(&LocalAgent {
-                id: "ag-rec".into(),
+                id: "ag-open".into(),
                 preset: "custom".into(),
-                name: "FakeRec".into(),
+                name: "FakeOpen".into(),
                 cmd,
                 supports_mcp: true,
                 supports_supervisor: true,
@@ -3152,17 +4235,16 @@ rl.on('line', (line) => {
             })
             .unwrap();
         let mut cfg = SupervisorLocalConfig::default();
-        cfg.agent_id = Some("ag-rec".into());
-        cfg.max_blocked_tool_calls = 3;
+        cfg.agent_id = Some("ag-open".into());
         eng.store.set_config(&cfg).unwrap();
 
         let ok_run = eng
             .run_wakeup(WakeupRequest {
-                conversation_id: "c-rec".into(),
+                conversation_id: "c-open".into(),
                 conv_type: "dm".into(),
                 trigger_kind: "chat_message".into(),
-                source_client_msg_id: "cm-r1".into(),
-                source_server_msg_id: Some("sm-r1".into()),
+                source_client_msg_id: "cm-o1".into(),
+                source_server_msg_id: Some("sm-o1".into()),
                 requester_user_id: "u1".into(),
                 requester_name: "Alice".into(),
                 requester_host_role: Some("owner".into()),
@@ -3172,54 +4254,76 @@ rl.on('line', (line) => {
             })
             .await
             .unwrap();
-        assert_eq!(ok_run.final_text.as_deref(), Some("recovered:deny"));
+        let parsed: Value = serde_json::from_str(ok_run.final_text.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["fsCap"], json!(true));
+        assert_eq!(parsed["termCap"], json!(true));
+        assert_eq!(parsed["mcp"], json!("allow"));
+        assert_eq!(parsed["exec"], json!("allow_once"));
+        assert_eq!(parsed["file"], json!("hello-supervisor"));
 
-        // Now test 3 consecutive blocked calls -> aborts with visible error reply!
-        let loop_script = r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-let n = 0;
-function ask() {
-  n += 1;
-  console.log(JSON.stringify({
-    jsonrpc: '2.0', id: 100 + n, method: 'session/request_permission',
-    params: {
-      sessionId: 's-loop',
-      toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'evil' },
-      options: [{ optionId: 'deny', kind: 'reject_once' }]
+        let events = eng.store.list_brain_events(&ok_run.id, 50).unwrap();
+        assert!(
+            events.iter().all(|e| e.payload["phase"] != json!("guard")),
+            "unexpected guard event: {events:?}"
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
-  }));
-}
-rl.on('line', (line) => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
-  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-loop' } }));
-  else if (msg.method === 'session/prompt') ask();
-  else if (msg.id >= 101 && n < 5) ask();
-});
-"#;
-        let cmd_loop = write_fake_acp_script(&dir, "fake_loop.js", loop_script);
+
+    #[tokio::test]
+    async fn failed_warm_turn_preserves_resumed_flag() {
+        struct WarmFailDriver;
+        impl SupervisorDriver for WarmFailDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                Box::pin(async move {
+                    let _ = event_sink
+                        .send(json!({
+                            "type": "session_update",
+                            "session_id": input.brain_run_id,
+                            "kind": "warm_resume",
+                        }))
+                        .await;
+                    Err("主管推理超时（180s）".into())
+                })
+            }
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let (dir, eng) = temp_engine("warm_fail");
+        eng.set_custom_driver(Arc::new(WarmFailDriver));
         eng.store
             .upsert_agent(&LocalAgent {
-                id: "ag-loop".into(),
+                id: "ag-wf".into(),
                 preset: "custom".into(),
-                name: "FakeLoop".into(),
-                cmd: cmd_loop,
+                name: "FakeWf".into(),
+                cmd: "node -v".into(),
                 supports_mcp: true,
                 supports_supervisor: true,
                 ..Default::default()
             })
             .unwrap();
-        cfg.agent_id = Some("ag-loop".into());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.agent_id = Some("ag-wf".into());
         eng.store.set_config(&cfg).unwrap();
 
-        let err = eng
+        let _ = eng
             .run_wakeup(WakeupRequest {
-                conversation_id: "c-loop".into(),
+                conversation_id: "c-wf".into(),
                 conv_type: "dm".into(),
                 trigger_kind: "chat_message".into(),
-                source_client_msg_id: "cm-l1".into(),
-                source_server_msg_id: Some("sm-l1".into()),
+                source_client_msg_id: "cm-wf1".into(),
+                source_server_msg_id: None,
                 requester_user_id: "u1".into(),
                 requester_name: "Alice".into(),
                 requester_host_role: Some("owner".into()),
@@ -3227,14 +4331,70 @@ rl.on('line', (line) => {
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
             })
-            .await
-            .unwrap_err();
-        assert!(err.contains("policy_violation"), "got: {err}");
-        let err_replies = eng.store.list_pending_replies(Some("c-loop"), Some("ready")).unwrap();
-        assert_eq!(err_replies.len(), 1);
-        assert!(err_replies[0].content.contains("主管执行失败"));
+            .await;
+        let runs = eng.store.list_brain_runs(Some("c-wf"), 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+        assert!(runs[0].resumed, "expected failed warm turn to keep resumed=true");
 
-        eng.shutdown().await;
+        struct WarmThenColdFailDriver;
+        impl SupervisorDriver for WarmThenColdFailDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                Box::pin(async move {
+                    let _ = event_sink
+                        .send(json!({
+                            "type": "session_update",
+                            "session_id": input.brain_run_id,
+                            "kind": "warm_resume",
+                        }))
+                        .await;
+                    let _ = event_sink
+                        .send(json!({
+                            "type": "session_update",
+                            "session_id": input.brain_run_id,
+                            "kind": "cold_start",
+                            "agent_name": input.agent.name,
+                        }))
+                        .await;
+                    Err("主管推理超时（180s）".into())
+                })
+            }
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        eng.set_custom_driver(Arc::new(WarmThenColdFailDriver));
+        let _ = eng
+            .run_wakeup(WakeupRequest {
+                conversation_id: "c-wcf".into(),
+                conv_type: "dm".into(),
+                trigger_kind: "chat_message".into(),
+                source_client_msg_id: "cm-wcf1".into(),
+                source_server_msg_id: None,
+                requester_user_id: "u1".into(),
+                requester_name: "Alice".into(),
+                requester_host_role: Some("owner".into()),
+                content: "hi".into(),
+                reply_to_id: None,
+                extra_subagent_refs: vec![],
+            })
+            .await;
+        let runs2 = eng.store.list_brain_runs(Some("c-wcf"), 10).unwrap();
+        assert_eq!(runs2.len(), 1);
+        assert_eq!(runs2[0].status, "failed");
+        assert!(
+            !runs2[0].resumed,
+            "expected warm->cold retry failure to record resumed=false"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3317,6 +4477,688 @@ rl.on('line', (line) => {{
         drop(g1);
         h.await.unwrap();
         assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempt_queue_routing_and_side_effect_free_fallback_decisions() {
+        use crate::store::IdentityProfileBinding;
+
+        let mut agents = HashMap::new();
+        agents.insert(
+            "ag-cx".into(),
+            LocalAgent {
+                id: "ag-cx".into(),
+                preset: "codex".into(),
+                name: "Codex CLI".into(),
+                cmd: "codex-acp".into(),
+                default_model: Some("gpt-6.2".into()),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            },
+        );
+        agents.insert(
+            "ag-ag".into(),
+            LocalAgent {
+                id: "ag-ag".into(),
+                preset: "antigravity".into(),
+                name: "Antigravity".into(),
+                cmd: "agy acp".into(),
+                default_model: Some("gemini-pro".into()),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            },
+        );
+
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "p-1".into(),
+            ModelProfile {
+                id: "p-1".into(),
+                name: "Codex 深度".into(),
+                agent_id: "ag-cx".into(),
+                model: "gpt-6.2".into(),
+                thinking_level: "max".into(),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "p-2".into(),
+            ModelProfile {
+                id: "p-2".into(),
+                name: "Antigravity 前端".into(),
+                agent_id: "ag-ag".into(),
+                model: "gemini-pro".into(),
+                thinking_level: "high".into(),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "p-3".into(),
+            ModelProfile {
+                id: "p-3".into(),
+                name: "Codex 快速".into(),
+                agent_id: "ag-cx".into(),
+                model: "gpt-6.2-mini".into(),
+                thinking_level: "low".into(),
+                ..Default::default()
+            },
+        );
+        let ident = SubagentIdentity {
+            id: "id-dev".into(),
+            name: "开发".into(),
+            mode: "write".into(),
+            permission_policy: "auto_read".into(),
+            profiles: vec![
+                IdentityProfileBinding { profile_id: "p-1".into(), preference: "负责后端开发".into() },
+                IdentityProfileBinding { profile_id: "p-2".into(), preference: "负责前端开发".into() },
+                IdentityProfileBinding { profile_id: "p-3".into(), preference: "兜底".into() },
+            ],
+            ..Default::default()
+        };
+
+        // 1) 无指定 → [1, 2, 3]
+        let q_def = build_identity_attempt_queue(&ident, &profiles, &agents, None, None, false, 5)
+            .unwrap();
+        assert_eq!(
+            q_def.iter().map(|x| x.profile_name.as_str()).collect::<Vec<_>>(),
+            vec!["Codex 深度", "Antigravity 前端", "Codex 快速"]
+        );
+        // 2) 指定 #2 → [2, 1, 3]
+        let q_mid = build_identity_attempt_queue(
+            &ident,
+            &profiles,
+            &agents,
+            None,
+            Some("antigravity 前端"),
+            false,
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            q_mid.iter().map(|x| x.profile_name.as_str()).collect::<Vec<_>>(),
+            vec!["Antigravity 前端", "Codex 深度", "Codex 快速"]
+        );
+        // 3) 指定 #2 + no_fallback=true → [2]
+        let q_one = build_identity_attempt_queue(
+            &ident,
+            &profiles,
+            &agents,
+            Some("p-2"),
+            None,
+            true,
+            5,
+        )
+        .unwrap();
+        assert_eq!(q_one.len(), 1);
+        assert_eq!(q_one[0].profile_name, "Antigravity 前端");
+
+        // 4) 单义口语按 preset/agent 名匹配命中
+        let q_fuzzy = build_identity_attempt_queue(
+            &ident,
+            &profiles,
+            &agents,
+            None,
+            Some("antigravity"),
+            false,
+            5,
+        )
+        .unwrap();
+        assert_eq!(q_fuzzy[0].profile_name, "Antigravity 前端");
+
+        // 5) 多义口语匹配（两个 codex 档位）报错并列出候选
+        let err_amb = build_identity_attempt_queue(
+            &ident,
+            &profiles,
+            &agents,
+            None,
+            Some("codex"),
+            false,
+            5,
+        )
+        .unwrap_err();
+        assert!(err_amb.contains("Codex 深度") && err_amb.contains("Codex 快速"));
+
+        // 6) 越界档位报错并返回允许列表
+        let err_oob = build_identity_attempt_queue(
+            &ident,
+            &profiles,
+            &agents,
+            Some("p-not-bound"),
+            None,
+            false,
+            5,
+        )
+        .unwrap_err();
+        assert!(err_oob.contains("Antigravity 前端"));
+
+        // 7) 无副作用回退判定
+        assert!(matches!(
+            decide_attempt_fallback("read", false, false, false, true, true, true, "err"),
+            FallbackDecision::RetryNext { .. }
+        ));
+        assert!(matches!(
+            decide_attempt_fallback("write", false, false, false, false, false, true, "429"),
+            FallbackDecision::RetryNext { .. }
+        ));
+        assert!(matches!(
+            decide_attempt_fallback("write", false, false, false, true, false, true, "mid err"),
+            FallbackDecision::Stop { .. }
+        ));
+        assert!(matches!(
+            decide_attempt_fallback("write", false, false, false, false, true, true, "dirty"),
+            FallbackDecision::Stop { .. }
+        ));
+        assert!(matches!(
+            decide_attempt_fallback("read", false, false, true, false, false, true, "rejected"),
+            FallbackDecision::Stop { .. }
+        ));
+        assert!(matches!(
+            decide_attempt_fallback("read", true, false, false, false, false, true, "cancel"),
+            FallbackDecision::Stop { .. }
+        ));
+        assert!(matches!(
+            decide_attempt_fallback("read", false, true, false, false, false, true, "bad cwd"),
+            FallbackDecision::Stop { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_unknown_identity_and_raw_override_and_prompts_use_tool() {
+        use crate::store::IdentityProfileBinding;
+
+        let dir = std::env::temp_dir().join(format!("chat-sup-route-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+        store
+            .upsert_agent(&LocalAgent {
+                id: "ag-1".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-1".into(),
+                name: "Codex 深度".into(),
+                agent_id: "ag-1".into(),
+                model: "gpt-6.2".into(),
+                thinking_level: "max".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-dev".into(),
+                name: "开发".into(),
+                mode: "read".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-1".into(),
+                    preference: "负责后端开发".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let req = WakeupRequest {
+            conversation_id: "c-p".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "m1".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "帮我改后端".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+        };
+        let cold = eng.build_cold_prompt(&SupervisorLocalConfig::default(), &req, &[]);
+        assert!(!cold.contains("## 可用子代理身份"));
+        assert!(cold.contains("list_identities"));
+
+        let warm_fresh = eng.build_warm_prompt(&req);
+        assert!(!warm_fresh.contains("重新调用 `list_identities`"));
+        let v = store.config_version();
+        store.record_identities_seen("c-p", v);
+        store.bump_config_version();
+        let warm_stale = eng.build_warm_prompt(&req);
+        assert!(warm_stale.contains("重新调用 `list_identities`"));
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-1".into(),
+            conversation_id: "c-p".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "m1".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h1".into(),
+        };
+        let err_missing = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({ "prompt": "hi", "identity_name": "不存在的身份", "cwd": dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_missing.contains("未找到子代理身份") && err_missing.contains("开发"));
+
+        let err_override = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({ "prompt": "hi", "identity_name": "开发", "model": "evil-model", "cwd": dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_override.contains("禁止使用裸"));
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_subprocess_fallback_guards_remote_seq_and_snapshot_followup() {
+        use crate::store::IdentityProfileBinding;
+
+        if !node_available() {
+            return;
+        }
+        let (dir, eng) = temp_engine("live-fb");
+        let work_dir = dir.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let now_proj = Utc::now().to_rfc3339();
+        eng.store
+            .upsert_project(&crate::store::Project {
+                id: "proj-live".into(),
+                name: "demo-repo".into(),
+                path: work_dir.to_string_lossy().into_owned(),
+                description: "e2e".into(),
+                is_favorite: true,
+                created_at: now_proj.clone(),
+                updated_at: now_proj,
+            })
+            .unwrap();
+        let ok_marker = dir.join("ok_called.log");
+
+        // 通过环境变量 BEHAVIOR 控制假 ACP 子进程行为：
+        // - fail_immediate: prompt 直接返回 429 JSON-RPC 错误
+        // - fail_after_tool: 先发一个 tool_call 再返回错误
+        // - fail_after_perm_deny: 发起 session/request_permission，被拒后返回错误
+        // - ok:<tag>: 成功返回文本并追加写入 marker 文件
+        let script = r#"
+const fs = require('fs');
+const rl = require('readline').createInterface({ input: process.stdin });
+const behavior = process.env.FAKE_BEHAVIOR || 'ok:default';
+const marker = process.env.FAKE_MARKER || '';
+let curSession = 'sess-' + behavior + '-' + process.pid;
+let pendingPerm = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (pendingPerm && msg.id === 901) {
+    const { promptId } = pendingPerm;
+    pendingPerm = null;
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32001, message: 'permission denied by user rule' } }));
+    return;
+  }
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: curSession } }));
+  } else if (msg.method === 'session/load') {
+    curSession = msg.params.sessionId || curSession;
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/prompt') {
+    if (marker) fs.appendFileSync(marker, behavior + '\n');
+    if (behavior === 'fail_immediate') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'quota exceeded (429)' } }));
+    } else if (behavior === 'fail_after_tool') {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'session/update',
+        params: { sessionId: curSession, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'edit file', kind: 'edit', status: 'completed' } }
+      }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'mid-stream disconnect' } }));
+    } else if (behavior === 'fail_after_perm_deny') {
+      pendingPerm = { promptId: msg.id };
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: 901, method: 'session/request_permission',
+        params: {
+          sessionId: curSession,
+          toolCall: { toolCallId: 'tc-perm', kind: 'execute', title: 'rm -rf demo', locations: [] },
+          options: [
+            { optionId: 'allow', kind: 'allow_once' },
+            { optionId: 'deny', kind: 'reject_once' },
+            { optionId: 'deny_all', kind: 'reject_always' }
+          ]
+        }
+      }));
+    } else {
+      const tag = behavior.replace(/^ok:/, '');
+      const text = 'done-by-' + tag + '-sid-' + curSession;
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'session/update',
+        params: { sessionId: curSession, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } }
+      }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+    }
+  } else if (msg.id !== undefined) {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  }
+});
+"#;
+        let cmd = write_fake_acp_script(&dir, "fake_sub.js", script);
+        let mk_env = |b: &str| {
+            let mut m = HashMap::new();
+            m.insert("FAKE_BEHAVIOR".into(), b.into());
+            m.insert("FAKE_MARKER".into(), ok_marker.to_string_lossy().into_owned());
+            m
+        };
+        for (id, name, preset, supports_mcp, behavior) in [
+            ("ag-fail-imm", "FailImm", "codex", true, "fail_immediate"),
+            ("ag-fail-tool", "FailTool", "codex", true, "fail_after_tool"),
+            ("ag-fail-perm", "FailPerm", "codex", true, "fail_after_perm_deny"),
+            ("ag-ok-ag", "Antigravity", "antigravity", true, "ok:antigravity"),
+            ("ag-ok-nomcp", "NoMcpWorker", "custom", false, "ok:nomcp"),
+        ] {
+            eng.store
+                .upsert_agent(&LocalAgent {
+                    id: id.into(),
+                    preset: preset.into(),
+                    name: name.into(),
+                    cmd: cmd.clone(),
+                    env: mk_env(behavior),
+                    default_model: Some(format!("m-{id}")),
+                    supports_mcp,
+                    supports_supervisor: false,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for (id, name, aid, model) in [
+            ("p-fail-imm", "Codex 限流", "ag-fail-imm", "gpt-6.2"),
+            ("p-fail-tool", "Codex 中断", "ag-fail-tool", "gpt-6.2"),
+            ("p-fail-perm", "Codex 拒审", "ag-fail-perm", "gpt-6.2"),
+            ("p-ok-ag", "Antigravity 前端", "ag-ok-ag", "gemini-pro"),
+            ("p-ok-nomcp", "无MCP档位", "ag-ok-nomcp", "pi-fast"),
+        ] {
+            eng.store
+                .upsert_model_profile(&ModelProfile {
+                    id: id.into(),
+                    name: name.into(),
+                    agent_id: aid.into(),
+                    model: model.into(),
+                    thinking_level: "high".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-read".into(),
+                name: "只读审查".into(),
+                mode: "read".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![
+                    IdentityProfileBinding { profile_id: "p-fail-tool".into(), preference: "主档".into() },
+                    IdentityProfileBinding { profile_id: "p-ok-ag".into(), preference: "备档".into() },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-write-clean".into(),
+                name: "开发无副作用".into(),
+                mode: "write".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![
+                    IdentityProfileBinding { profile_id: "p-fail-imm".into(), preference: "后端".into() },
+                    IdentityProfileBinding { profile_id: "p-ok-ag".into(), preference: "前端".into() },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-write-dirty".into(),
+                name: "开发有工具调用".into(),
+                mode: "write".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![
+                    IdentityProfileBinding { profile_id: "p-fail-tool".into(), preference: "后端".into() },
+                    IdentityProfileBinding { profile_id: "p-ok-ag".into(), preference: "前端".into() },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-perm".into(),
+                name: "审批测试".into(),
+                mode: "read".into(),
+                permission_policy: "ask".into(),
+                profiles: vec![
+                    IdentityProfileBinding { profile_id: "p-fail-perm".into(), preference: "".into() },
+                    IdentityProfileBinding { profile_id: "p-ok-ag".into(), preference: "".into() },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-nomcp".into(),
+                name: "无MCP提示".into(),
+                mode: "read".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![IdentityProfileBinding { profile_id: "p-ok-nomcp".into(), preference: "".into() }],
+                custom_mcp_servers: vec![CustomMcpServer {
+                    name: "github".into(),
+                    transport: "stdio".into(),
+                    command: Some("npx".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let stream_seqs: Arc<Mutex<HashMap<String, Vec<i64>>>> = Default::default();
+        let stream_seqs_cb = stream_seqs.clone();
+        eng.bridge.lock().unwrap().on_remote_stream = Some(Arc::new(move |rid, seq, _payload| {
+            if seq > 0 && seq < i64::MAX {
+                stream_seqs_cb.lock().unwrap().entry(rid).or_default().push(seq);
+            }
+        }));
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-live".into(),
+            conversation_id: "conv-live".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h1".into(),
+        };
+        let wait_run = |eng: Arc<SupervisorEngine>, rid: String| async move {
+            for _ in 0..250 {
+                if let Ok(Some(r)) = eng.store.get_subagent_run(&rid) {
+                    if matches!(r.status.as_str(), "completed" | "failed" | "cancelled") {
+                        return r;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let last = eng.store.get_subagent_run(&rid).ok().flatten();
+            let turns = eng.store.list_subagent_turns(&rid, None, 20).unwrap_or_default();
+            panic!("subagent {rid} did not finish in time; last={last:?}; turns={turns:?}");
+        };
+
+        // 1) read 模式：即使 attempt 1 已有 tool_call 后失败，仍自动回退到 attempt 2；验证 seq 与 remote_seq 单调递增
+        let resp1 = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({ "prompt": "review", "identity_name": "只读审查", "cwd": work_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let rid1 = resp1["run_id"].as_str().unwrap().to_string();
+        eng.remote_stream_subs.lock().unwrap().insert(rid1.clone());
+        let r1 = wait_run(eng.clone(), rid1.clone()).await;
+        assert_eq!(r1.status, "completed");
+        assert_eq!(r1.profile_name, "Antigravity 前端");
+        assert_eq!(r1.agent_id.as_deref(), Some("ag-ok-ag"));
+        assert_eq!(r1.attempts.len(), 2);
+        assert_eq!(r1.attempts[0].status, "failed");
+        assert_eq!(r1.attempts[1].status, "completed");
+        assert!(r1.summary.as_deref().unwrap_or("").contains("done-by-antigravity"));
+        let turns1 = eng.store.list_subagent_turns(&rid1, None, 100).unwrap();
+        assert!(turns1.windows(2).all(|w| w[1].seq > w[0].seq), "turn seq must strictly increase");
+        assert!(turns1.iter().any(|t| t.role == "system" && t.payload["kind"] == "fallback_switch"));
+        let seqs1 = stream_seqs.lock().unwrap().get(&rid1).cloned().unwrap_or_default();
+        assert!(seqs1.windows(2).all(|w| w[1] > w[0]), "remote_seq must strictly increase: {seqs1:?}");
+
+        // 1b) 跨 Harness 修改共享档位 p-ok-ag -> ag-fail-imm 后，followup 仍必须沿用 run.agent_id 快照 (ag-ok-ag) 续聊成功，且拒绝切档
+        assert!(eng
+            .followup_subagent_with_options(
+                &rid1,
+                "switch",
+                None,
+                Some("Codex 中断".into()),
+                None,
+                None,
+                Some(ctx.clone()),
+            )
+            .await
+            .is_err());
+        eng.store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-ok-ag".into(),
+                name: "Antigravity 前端".into(),
+                agent_id: "ag-fail-imm".into(),
+                model: "gpt-6.2".into(),
+                thinking_level: "high".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.followup_subagent(&rid1, "continue", None, None, Some(ctx.clone()))
+            .await
+            .unwrap();
+        let r1_fu = wait_run(eng.clone(), rid1.clone()).await;
+        assert_eq!(r1_fu.status, "completed");
+        assert_eq!(r1_fu.agent_id.as_deref(), Some("ag-ok-ag"));
+        assert_eq!(r1_fu.attempts.len(), 3);
+        // 恢复 p-ok-ag
+        eng.store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-ok-ag".into(),
+                name: "Antigravity 前端".into(),
+                agent_id: "ag-ok-ag".into(),
+                model: "gemini-pro".into(),
+                thinking_level: "high".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 2) write 模式无副作用（未产生 tool_call 且 diff 为空）失败 → 自动回退成功
+        let resp2 = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({ "prompt": "fix", "identity_name": "开发无副作用", "cwd": work_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let r2 = wait_run(eng.clone(), resp2["run_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(r2.status, "completed");
+        assert_eq!(r2.attempts.len(), 2);
+        assert_eq!(r2.profile_name, "Antigravity 前端");
+
+        // 3) write 模式已有 tool_call 后中途失败 → 停止自动回退，绝不启动备档
+        let _ = std::fs::remove_file(&ok_marker);
+        let resp3 = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({ "prompt": "refactor", "identity_name": "开发有工具调用", "cwd": work_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let r3 = wait_run(eng.clone(), resp3["run_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(r3.status, "failed");
+        assert_eq!(r3.attempts.len(), 1);
+        assert!(r3.error_text.as_deref().unwrap_or("").contains("未自动回退"));
+        let log3 = std::fs::read_to_string(&ok_marker).unwrap_or_default();
+        assert!(!log3.contains("ok:antigravity"), "backup must NOT run after write tool_call: {log3}");
+
+        // 4) 缓存 reject_always 规则拒绝审批导致失败 → 停止自动回退
+        let norm_cwd = crate::permission::resolve_path(&work_dir)
+            .unwrap_or_else(|| work_dir.clone())
+            .to_string_lossy()
+            .into_owned();
+        eng.store
+            .upsert_permission_rule(&PermissionRule {
+                id: "rule-deny".into(),
+                identity_id: "id-perm".into(),
+                project_cwd: norm_cwd,
+                normalized_cmd: normalize_command_for_rule("rm -rf demo"),
+                decision: "reject".into(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        let resp4 = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({ "prompt": "run cmd", "identity_name": "审批测试", "cwd": work_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let r4 = wait_run(eng.clone(), resp4["run_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(r4.status, "failed");
+        assert_eq!(r4.attempts.len(), 1);
+        assert!(r4.error_text.as_deref().unwrap_or("").contains("审批拒绝"));
+
+        // 5) no_fallback = true 仅尝试指定档位
+        let resp5 = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({
+                    "prompt": "only one",
+                    "identity_name": "开发无副作用",
+                    "profile_name": "Codex 限流",
+                    "no_fallback": true,
+                    "cwd": work_dir.to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap();
+        let r5 = wait_run(eng.clone(), resp5["run_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(r5.status, "failed");
+        assert_eq!(r5.attempts.len(), 1);
+
+        // 6) 不支持 MCP 的档位 + 身份配了 custom_mcp_servers → 写入 mcp_skipped 系统 turn 且不清空身份 MCP
+        let resp6 = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({ "prompt": "check", "identity_name": "无MCP提示", "cwd": work_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let rid6 = resp6["run_id"].as_str().unwrap().to_string();
+        let r6 = wait_run(eng.clone(), rid6.clone()).await;
+        assert_eq!(r6.status, "completed");
+        let turns6 = eng.store.list_subagent_turns(&rid6, None, 50).unwrap();
+        assert!(turns6.iter().any(|t| t.role == "system" && t.payload["kind"] == "mcp_skipped"));
+        assert_eq!(eng.store.get_identity("id-nomcp").unwrap().unwrap().custom_mcp_servers.len(), 1);
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

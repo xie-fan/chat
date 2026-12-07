@@ -10,9 +10,11 @@ import type {
   BrainRunView,
   DirectSessionView,
   HostPairStatus,
+  IdentityProfileBinding,
   LocalAgent,
   LocalProject,
   LocalScheduleView,
+  ModelProfile,
   PendingReplyView,
   PermissionRuleView,
   ProjectCandidate,
@@ -186,13 +188,22 @@ export const hostBridge = {
   findProjects: (query: string, allowScanRoots = true) =>
     invoke<ProjectCandidate[]>("host_find_projects", { query, allowScanRoots }),
 
+  listModelProfiles: () => invoke<ModelProfile[]>("host_list_model_profiles"),
+  upsertModelProfile: (profile: {
+    id?: string;
+    name: string;
+    description?: string;
+    agent_id: string;
+    model: string;
+    thinking_level: string;
+  }) => invoke<ModelProfile>("host_upsert_model_profile", { profile }),
+  deleteModelProfile: (id: string) => invoke<void>("host_delete_model_profile", { id }),
+
   listIdentities: () => invoke<SubagentIdentity[]>("host_list_identities"),
   upsertIdentity: (
     identity: Partial<SubagentIdentity> & {
       name: string;
-      agent_id: string | null;
-      model: string;
-      thinking_level: string;
+      profiles: IdentityProfileBinding[];
       permission_policy: AcpPermissionPolicy;
       mode: "read" | "write";
     },

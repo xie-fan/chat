@@ -105,6 +105,79 @@ pub fn is_agent_config_trusted(
         .is_some()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateError {
+    /// 与具体工作目录相关的前置错误（跨档位不可恢复，应立即终止回退）
+    InvalidCwd(String),
+    /// 单个 Agent 的环境变量不安全（该档位不可用，可回退到其他已信任档位）
+    UnsafeEnv(String),
+    /// 单个 Agent 启动命令尚未经过本地安全确认（该档位不可用，可回退到其他已信任档位）
+    UntrustedAgent(String),
+}
+
+impl GateError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidCwd(s) | Self::UnsafeEnv(s) | Self::UntrustedAgent(s) => s,
+        }
+    }
+    pub fn is_fatal_for_fallback(&self) -> bool {
+        matches!(self, Self::InvalidCwd(_))
+    }
+}
+
+impl std::fmt::Display for GateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+pub fn verify_cwd_runtime_gate(cwd: &Path, options: &ExecGateOptions) -> Result<(), GateError> {
+    let norm = permission::resolve_path(cwd)
+        .ok_or_else(|| GateError::InvalidCwd(format!("工作区路径无效：{}", cwd.display())))?;
+    if dirs::is_sensitive_path(&norm) {
+        return Err(GateError::InvalidCwd(
+            "拒绝在敏感系统目录启动 Agent".into(),
+        ));
+    }
+    if !options.allow_cwds.is_empty()
+        && !options
+            .allow_cwds
+            .iter()
+            .any(|root| permission::path_inside_root(&norm.to_string_lossy(), root))
+    {
+        return Err(GateError::InvalidCwd(format!(
+            "工作区目录 {} 未在 --allow-cwd 允许范围内",
+            norm.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn verify_agent_runtime_gate_typed(
+    store: &crate::store::HostStore,
+    preset: &str,
+    command: &str,
+    env: &HashMap<String, String>,
+    cwd: Option<&Path>,
+    options: &ExecGateOptions,
+) -> Result<(), GateError> {
+    if let Some(dir) = cwd {
+        verify_cwd_runtime_gate(dir, options)?;
+    }
+    if has_unsafe_probe_env(env) {
+        return Err(GateError::UnsafeEnv(
+            "Agent 环境变量包含不安全键（PATH/LD_*/NODE_OPTIONS 等），已拒绝启动".into(),
+        ));
+    }
+    if options.trust_agents || is_agent_config_trusted(store, preset, command, env) {
+        return Ok(());
+    }
+    Err(GateError::UntrustedAgent(
+        "Agent 启动命令或环境变量尚未经过本地安全确认；请在桌面端重新保存确认，或以 --trust-agents 启动无头宿主".into(),
+    ))
+}
+
 pub fn verify_agent_runtime_gate(
     store: &crate::store::HostStore,
     preset: &str,
@@ -113,28 +186,8 @@ pub fn verify_agent_runtime_gate(
     cwd: Option<&Path>,
     options: &ExecGateOptions,
 ) -> Result<(), String> {
-    if has_unsafe_probe_env(env) {
-        return Err("Agent 环境变量包含不安全键（PATH/LD_*/NODE_OPTIONS 等），已拒绝启动".into());
-    }
-    if let Some(dir) = cwd {
-        let norm = permission::resolve_path(dir)
-            .ok_or_else(|| format!("工作区路径无效：{}", dir.display()))?;
-        if dirs::is_sensitive_path(&norm) {
-            return Err("拒绝在敏感系统目录启动 Agent".into());
-        }
-        if !options.allow_cwds.is_empty()
-            && !options
-                .allow_cwds
-                .iter()
-                .any(|root| permission::path_inside_root(&norm.to_string_lossy(), root))
-        {
-            return Err(format!("工作区目录 {} 未在 --allow-cwd 允许范围内", norm.display()));
-        }
-    }
-    if options.trust_agents || is_agent_config_trusted(store, preset, command, env) {
-        return Ok(());
-    }
-    Err("Agent 启动命令或环境变量尚未经过本地安全确认；请在桌面端重新保存确认，或以 --trust-agents 启动无头宿主".into())
+    verify_agent_runtime_gate_typed(store, preset, command, env, cwd, options)
+        .map_err(|e| e.to_string())
 }
 
 fn normalize_policy(policy: &str, allow_all_local: bool) -> String {

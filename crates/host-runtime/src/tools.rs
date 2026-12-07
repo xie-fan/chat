@@ -1,5 +1,8 @@
 use crate::cron::CronExpr;
-use crate::store::{ApprovalRequest, HostStore, PendingReply, Schedule};
+use crate::store::{
+    agent_effective_supports_mcp, ApprovalRequest, HostStore, LocalAgent, ModelProfile,
+    PendingReply, Schedule, SubagentIdentity,
+};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -75,6 +78,19 @@ pub trait SubagentRuntimeHooks: Send + Sync {
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>>;
+    fn followup_subagent_with_profile(
+        &self,
+        ctx: ToolCallContext,
+        run_id: String,
+        prompt: String,
+        profile_id: Option<String>,
+        profile_name: Option<String>,
+        model: Option<String>,
+        thinking_level: Option<String>,
+    ) -> BoxFuture<'static, Result<Value, String>> {
+        let _ = (profile_id, profile_name);
+        self.followup_subagent(ctx, run_id, prompt, model, thinking_level)
+    }
     fn cancel_subagent(
         &self,
         ctx: ToolCallContext,
@@ -290,6 +306,7 @@ impl LocalToolExecutor {
 
         match slug {
             "list-capabilities" => self.read_only.list_capabilities(ctx),
+            "list-identities" => self.read_only.list_identities(ctx, &body),
             "find-projects" => self.read_only.find_projects(ctx, &body),
             "get-subagent" => self.read_only.get_subagent(ctx, &body),
             "read-subagent-output" => self.read_only.read_subagent_output(ctx, &body),
@@ -310,6 +327,7 @@ impl LocalToolExecutor {
 fn step_meta_for_tool(slug: &str, body: &Value) -> Option<(&'static str, String, Option<String>)> {
     match slug {
         "list-capabilities" => Some(("tool", "读取主机能力".into(), None)),
+        "list-identities" => Some(("tool", "查询子代理身份与档位".into(), None)),
         "find-projects" => {
             let q = body
                 .get("query")
@@ -404,10 +422,146 @@ fn extract_run_id(body: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// 统一的只读身份与模型档位视图序列化（`list_identities`、`list_capabilities` 共享，绝不暴露 `cmd`/`env`/`system_prompt`/MCP 凭据）。
+pub fn serialize_identity_view(
+    store: &HostStore,
+    ident: &SubagentIdentity,
+    profiles_by_id: &HashMap<String, ModelProfile>,
+    agents_by_id: &HashMap<String, LocalAgent>,
+) -> Value {
+    let resolved = store.resolve_identity_profiles(ident, profiles_by_id, agents_by_id);
+    let primary = resolved.first();
+    let profile_items: Vec<Value> = resolved
+        .iter()
+        .map(|p| {
+            json!({
+                "order": p.order,
+                "profile_id": p.profile_id,
+                "profile_name": p.profile_name,
+                "agent_id": p.agent_id,
+                "agent_name": p.agent_name,
+                "agent_preset": p.agent_preset,
+                "supports_mcp": p.supports_mcp,
+                "model": p.model,
+                "thinking_level": p.thinking_level,
+                "preference": p.preference,
+                "missing_profile": p.missing_profile,
+                "missing_agent": p.missing_agent,
+            })
+        })
+        .collect();
+    json!({
+        "id": ident.id,
+        "name": ident.name,
+        "description": ident.description,
+        "permission_policy": ident.permission_policy,
+        "mode": ident.mode,
+        "use_worktree": ident.use_worktree,
+        "custom_mcp_count": ident.custom_mcp_servers.len(),
+        "profiles": profile_items,
+        // 兼容字段（镜像主档摘要）
+        "agent_id": primary.map(|p| p.agent_id.clone()).filter(|s| !s.is_empty()).or_else(|| ident.agent_id.clone()),
+        "agent_name": primary.and_then(|p| p.agent_name.clone()),
+        "agent_preset": primary.and_then(|p| p.agent_preset.clone()),
+        "model": primary.map(|p| p.model.clone()).unwrap_or_else(|| ident.model.clone()),
+        "thinking_level": primary.map(|p| p.thinking_level.clone()).unwrap_or_else(|| ident.thinking_level.clone()),
+    })
+}
+
+pub fn serialize_model_profile_view(
+    prof: &ModelProfile,
+    agents_by_id: &HashMap<String, LocalAgent>,
+) -> Value {
+    let ag = agents_by_id.get(&prof.agent_id);
+    json!({
+        "id": prof.id,
+        "name": prof.name,
+        "description": prof.description,
+        "agent_id": prof.agent_id,
+        "agent_name": ag.map(|a| a.name.clone()),
+        "agent_preset": ag.map(|a| a.preset.clone()),
+        "supports_mcp": ag.is_some_and(agent_effective_supports_mcp),
+        "model": if prof.model.trim().is_empty() {
+            ag.and_then(|a| a.default_model.clone()).unwrap_or_default()
+        } else {
+            prof.model.clone()
+        },
+        "thinking_level": prof.thinking_level,
+        "missing_agent": ag.is_none(),
+    })
+}
+
 impl ReadOnlyCapability {
+    /// 实时查询本机子代理身份及其按主备优先级绑定的模型档位与偏好描述。
+    /// 非 `viewer`/`operator`/`owner` 直接返回 403，避免泄露主机模型与策略配置。
+    pub fn list_identities(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
+        if !ctx.can_view_paths() {
+            return (
+                403,
+                json!({ "error": "当前用户缺少主机查看权限（需 viewer/operator/owner）" }),
+            );
+        }
+        let ver = self.store.config_version();
+        let agents = match self.store.list_agents() {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e })),
+        };
+        let profiles = match self.store.list_model_profiles() {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e })),
+        };
+        let mut identities = match self.store.list_identities() {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e })),
+        };
+        if let Some(iid) = body
+            .get("identity_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            identities.retain(|x| x.id == iid);
+        }
+        if let Some(iname) = body
+            .get("identity_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            identities.retain(|x| x.name.trim().eq_ignore_ascii_case(iname));
+        }
+        let agents_by_id: HashMap<String, LocalAgent> =
+            agents.into_iter().map(|a| (a.id.clone(), a)).collect();
+        let profiles_by_id: HashMap<String, ModelProfile> =
+            profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
+        let safe_identities: Vec<Value> = identities
+            .iter()
+            .map(|i| serialize_identity_view(&self.store, i, &profiles_by_id, &agents_by_id))
+            .collect();
+        let safe_profiles: Vec<Value> = profiles
+            .iter()
+            .map(|p| serialize_model_profile_view(p, &agents_by_id))
+            .collect();
+        self.store.record_identities_seen(&ctx.conversation_id, ver);
+        (
+            200,
+            json!({
+                "config_version": ver,
+                "identities": safe_identities,
+                "profiles": safe_profiles,
+                "routing_note": "每个身份仅允许使用其自身 `profiles` 列表内绑定的档位；未传 profile_id/profile_name 时按 order 从上到下自动主备回退；指定某档位失败时默认按剩余档位顺序回退（除非 no_fallback=true）。",
+            }),
+        )
+    }
+
     pub fn list_capabilities(&self, ctx: &ToolCallContext) -> (u16, Value) {
         let can_view = ctx.can_view_paths();
+        let ver = self.store.config_version();
         let agents = match self.store.list_agents() {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e })),
+        };
+        let profiles = match self.store.list_model_profiles() {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e })),
         };
@@ -429,39 +583,40 @@ impl ReadOnlyCapability {
             .unwrap_or_default();
         let cfg = self.store.config().unwrap_or_default();
 
-        // 安全边界：绝不暴露 agent.cmd / agent.env 或宿主进程环境变量。
-        let safe_agents: Vec<Value> = agents
-            .into_iter()
-            .map(|a| {
-                json!({
-                    "id": a.id,
-                    "preset": a.preset,
-                    "name": a.name,
-                    "default_model": a.default_model,
-                    "model_options": a.model_options,
-                    "supports_mcp": a.supports_mcp,
-                    "supports_supervisor": a.supports_supervisor,
+        // 安全边界：绝不暴露 agent.cmd / agent.env 或宿主进程环境变量；非 viewer 统一脱敏。
+        let (safe_agents, safe_profiles, safe_identities) = if can_view {
+            let agents_by_id: HashMap<String, LocalAgent> =
+                agents.iter().map(|a| (a.id.clone(), a.clone())).collect();
+            let profiles_by_id: HashMap<String, ModelProfile> =
+                profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
+            let sa: Vec<Value> = agents
+                .into_iter()
+                .map(|a| {
+                    let eff_mcp = agent_effective_supports_mcp(&a);
+                    json!({
+                        "id": a.id,
+                        "preset": a.preset,
+                        "name": a.name,
+                        "default_model": a.default_model,
+                        "model_options": a.model_options,
+                        "supports_mcp": eff_mcp,
+                        "supports_supervisor": a.supports_supervisor,
+                    })
                 })
-            })
-            .collect();
-
-        let safe_identities: Vec<Value> = identities
-            .into_iter()
-            .map(|i| {
-                json!({
-                    "id": i.id,
-                    "name": i.name,
-                    "description": i.description,
-                    "agent_id": i.agent_id,
-                    "model": i.model,
-                    "thinking_level": i.thinking_level,
-                    "permission_policy": i.permission_policy,
-                    "mode": i.mode,
-                    "use_worktree": i.use_worktree,
-                    "custom_mcp_count": i.custom_mcp_servers.len(),
-                })
-            })
-            .collect();
+                .collect();
+            let sp: Vec<Value> = profiles
+                .iter()
+                .map(|p| serialize_model_profile_view(p, &agents_by_id))
+                .collect();
+            let si: Vec<Value> = identities
+                .iter()
+                .map(|i| serialize_identity_view(&self.store, i, &profiles_by_id, &agents_by_id))
+                .collect();
+            self.store.record_identities_seen(&ctx.conversation_id, ver);
+            (sa, sp, si)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         let safe_projects: Vec<Value> = projects
             .into_iter()
@@ -493,12 +648,13 @@ impl ReadOnlyCapability {
                 json!({
                     "run_id": r.id,
                     "identity_name": r.identity_name,
-                    "project_name": r.project_name,
+                    "profile_name": if can_view { r.profile_name } else { String::new() },
+                    "project_name": if can_view { r.project_name } else { "[redacted]".into() },
                     "title": r.title,
                     "status": r.status,
                     "mode": r.mode,
-                    "model": r.model,
-                    "thinking_actual": r.thinking_actual,
+                    "model": if can_view { r.model } else { String::new() },
+                    "thinking_actual": if can_view { r.thinking_actual } else { String::new() },
                     "started_at": r.started_at,
                 })
             })
@@ -507,7 +663,9 @@ impl ReadOnlyCapability {
         (
             200,
             json!({
+                "config_version": ver,
                 "agents": safe_agents,
+                "profiles": safe_profiles,
                 "identities": safe_identities,
                 "projects": safe_projects,
                 "scan_roots": safe_roots,
@@ -717,6 +875,18 @@ impl ExecutionCapability {
         if prompt.is_empty() {
             return (400, json!({ "error": "followup_subagent 缺少 prompt" }));
         }
+        let profile_id = body
+            .get("profile_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let profile_name = body
+            .get("profile_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -737,7 +907,15 @@ impl ExecutionCapability {
 
         match self
             .hooks
-            .followup_subagent(ctx.clone(), run_id.clone(), prompt, model, thinking)
+            .followup_subagent_with_profile(
+                ctx.clone(),
+                run_id.clone(),
+                prompt,
+                profile_id,
+                profile_name,
+                model,
+                thinking,
+            )
             .await
         {
             Ok(resp) => {
@@ -1578,6 +1756,119 @@ mod tests {
             )
             .await;
         assert_eq!(c_bad, 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_identities_and_capabilities_enforce_viewer_redaction_and_version() {
+        use crate::store::{CustomMcpServer, IdentityProfileBinding};
+
+        let (dir, store) = temp_store("list-ident");
+        let mut secret_env = HashMap::new();
+        secret_env.insert("API_KEY".into(), "top-secret-env".into());
+        store
+            .upsert_agent(&LocalAgent {
+                id: "ag-cx".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp --secret-arg".into(),
+                env: secret_env,
+                default_model: Some("gpt-6.2".into()),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-cx".into(),
+                name: "Codex 深度".into(),
+                agent_id: "ag-cx".into(),
+                model: "gpt-6.2".into(),
+                thinking_level: "max".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-dev".into(),
+                name: "开发".into(),
+                description: "全栈开发".into(),
+                mode: "write".into(),
+                permission_policy: "auto_read".into(),
+                system_prompt: "TOP_SECRET_SYSTEM_PROMPT".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-cx".into(),
+                    preference: "负责后端开发".into(),
+                }],
+                custom_mcp_servers: vec![CustomMcpServer {
+                    name: "db".into(),
+                    transport: "stdio".into(),
+                    command: Some("secret-mcp-bin".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+        // 非 viewer：list_identities 返回 403，list_capabilities 脱敏返回空列表
+        let (c_deny, _) = exec
+            .handle_http(
+                &sample_ctx(None, Some("sm-1")),
+                "POST",
+                "/v1/supervisor-tools/list-identities",
+                json!({}),
+            )
+            .await;
+        assert_eq!(c_deny, 403);
+        let (c_cap_anon, b_cap_anon) = exec
+            .handle_http(
+                &sample_ctx(None, Some("sm-1")),
+                "POST",
+                "/v1/supervisor-tools/list-capabilities",
+                json!({}),
+            )
+            .await;
+        assert_eq!(c_cap_anon, 200);
+        assert_eq!(b_cap_anon["identities"].as_array().unwrap().len(), 0);
+        assert_eq!(b_cap_anon["profiles"].as_array().unwrap().len(), 0);
+        assert_eq!(b_cap_anon["agents"].as_array().unwrap().len(), 0);
+
+        // viewer：返回有序 profiles 与 preference，但绝不泄露 cmd/env/system_prompt/MCP command
+        let (c_ok, b_ok) = exec
+            .handle_http(
+                &sample_ctx(Some("viewer"), Some("sm-1")),
+                "POST",
+                "/v1/supervisor-tools/list-identities",
+                json!({}),
+            )
+            .await;
+        assert_eq!(c_ok, 200);
+        let dump = b_ok.to_string();
+        assert!(!dump.contains("top-secret-env"));
+        assert!(!dump.contains("secret-arg"));
+        assert!(!dump.contains("TOP_SECRET_SYSTEM_PROMPT"));
+        assert!(!dump.contains("secret-mcp-bin"));
+        assert_eq!(b_ok["identities"][0]["name"], "开发");
+        assert_eq!(b_ok["identities"][0]["profiles"][0]["profile_name"], "Codex 深度");
+        assert_eq!(b_ok["identities"][0]["profiles"][0]["preference"], "负责后端开发");
+        assert!(!store.identities_stale_for("conv-1"));
+
+        // 配置变更后标记陈旧，重新调用 list_identities 后清除
+        store.bump_config_version();
+        assert!(store.identities_stale_for("conv-1"));
+        let (c_ok2, _) = exec
+            .handle_http(
+                &sample_ctx(Some("viewer"), Some("sm-2")),
+                "POST",
+                "/v1/supervisor-tools/list-identities",
+                json!({ "identity_name": "开发" }),
+            )
+            .await;
+        assert_eq!(c_ok2, 200);
+        assert!(!store.identities_stale_for("conv-1"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

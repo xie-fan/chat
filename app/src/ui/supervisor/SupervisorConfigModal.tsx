@@ -7,9 +7,11 @@ import type {
   AcpHost,
   AcpPermissionPolicy,
   CustomMcpServer,
+  IdentityProfileBinding,
   LocalAgent,
   LocalProject,
   LocalScheduleView,
+  ModelProfile,
   PermissionRuleView,
   ProjectCandidate,
   ScanRoot,
@@ -25,6 +27,8 @@ import { openConversation } from "../../ws";
 import { CpuIcon, FolderIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "../icons";
 import { confirmDialog } from "../Modal";
 import DirPickerModal from "./DirPickerModal";
+import IdentityProfileBinder from "./IdentityProfileBinder";
+import ModelProfileManager, { type ModelProfileDraft } from "./ModelProfileManager";
 import {
   driverKindLabel,
   isPiPreset,
@@ -32,7 +36,7 @@ import {
 } from "./supervisorMeta";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
 
-type TabKey = "general" | "identities" | "projects" | "schedules" | "rules";
+type TabKey = "general" | "profiles" | "identities" | "projects" | "schedules" | "rules";
 
 export interface SupervisorConfigModalProps {
   host: AcpHost;
@@ -59,9 +63,7 @@ interface IdentityDraft {
   id?: string;
   name: string;
   description: string;
-  agent_id: string;
-  model: string;
-  thinking_level: string;
+  profiles: IdentityProfileBinding[];
   permission_policy: AcpPermissionPolicy;
   mode: "read" | "write";
   use_worktree: boolean;
@@ -70,13 +72,11 @@ interface IdentityDraft {
   custom_mcp_servers: CustomMcpServer[];
 }
 
-function emptyIdentityDraft(defaultAgentId = ""): IdentityDraft {
+function emptyIdentityDraft(defaultProfileId = ""): IdentityDraft {
   return {
     name: "",
     description: "",
-    agent_id: defaultAgentId,
-    model: "",
-    thinking_level: "high",
+    profiles: defaultProfileId ? [{ profile_id: defaultProfileId, preference: "" }] : [],
     permission_policy: "auto_read",
     mode: "read",
     use_worktree: false,
@@ -114,8 +114,6 @@ export default function SupervisorConfigModal({
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [supModelCustom, setSupModelCustom] = useState(false);
   const [supThinkCustom, setSupThinkCustom] = useState(false);
-  const [identModelCustom, setIdentModelCustom] = useState(false);
-  const [identThinkCustom, setIdentThinkCustom] = useState(false);
 
   // ---- Server-side routing / identity fields ----
   const [username, setUsername] = useState(
@@ -146,6 +144,7 @@ export default function SupervisorConfigModal({
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
   const [mcpPrefixInput, setMcpPrefixInput] = useState("");
   const [agents, setAgents] = useState<LocalAgent[]>([]);
+  const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [identities, setIdentities] = useState<SubagentIdentity[]>([]);
   const [editingIdent, setEditingIdent] = useState<IdentityDraft | null>(null);
   const [mcpDraftName, setMcpDraftName] = useState("");
@@ -191,7 +190,8 @@ export default function SupervisorConfigModal({
     const labels = [
       "主管运行配置",
       "本机 Agent",
-      "子代理身份",
+      "模型档位",
+      "子代理",
       "扫描根目录",
       "常用项目",
       "定时巡检",
@@ -200,6 +200,7 @@ export default function SupervisorConfigModal({
     const results = await Promise.allSettled([
       hostBridge.getSupervisorConfig(),
       hostBridge.listAgents(),
+      hostBridge.listModelProfiles(),
       hostBridge.listIdentities(),
       hostBridge.listScanRoots(),
       hostBridge.listProjects(),
@@ -216,27 +217,30 @@ export default function SupervisorConfigModal({
     };
     const cfg = pick<SupervisorLocalConfig>(0, DEFAULT_LOCAL_CFG);
     const ags = pick<LocalAgent[]>(1, []);
-    const idents = pick<SubagentIdentity[]>(2, []);
-    const roots = pick<ScanRoot[]>(3, []);
-    const projs = pick<LocalProject[]>(4, []);
-    const scheds = pick<LocalScheduleView[]>(5, []);
-    const perms = pick<PermissionRuleView[]>(6, []);
+    const profs = pick<ModelProfile[]>(2, []);
+    const idents = pick<SubagentIdentity[]>(3, []);
+    const roots = pick<ScanRoot[]>(4, []);
+    const projs = pick<LocalProject[]>(5, []);
+    const scheds = pick<LocalScheduleView[]>(6, []);
+    const perms = pick<PermissionRuleView[]>(7, []);
 
     if (results[0].status === "fulfilled") {
       setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
       setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
     }
     if (results[1].status === "fulfilled") setAgents(ags);
-    if (results[2].status === "fulfilled") setIdentities(idents);
-    if (results[3].status === "fulfilled") setScanRoots(roots);
-    if (results[4].status === "fulfilled") setProjects(projs);
-    if (results[5].status === "fulfilled") setSchedules(scheds);
-    if (results[6].status === "fulfilled") setRules(perms);
+    if (results[2].status === "fulfilled") setProfiles(profs);
+    if (results[3].status === "fulfilled") setIdentities(idents);
+    if (results[4].status === "fulfilled") setScanRoots(roots);
+    if (results[5].status === "fulfilled") setProjects(projs);
+    if (results[6].status === "fulfilled") setSchedules(scheds);
+    if (results[7].status === "fulfilled") setRules(perms);
     setState({
       ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
-      ...(results[2].status === "fulfilled" ? { subagentIdentities: idents } : {}),
-      ...(results[4].status === "fulfilled" ? { localProjects: projs } : {}),
-      ...(results[3].status === "fulfilled" ? { scanRoots: roots } : {}),
+      ...(results[2].status === "fulfilled" ? { modelProfiles: profs } : {}),
+      ...(results[3].status === "fulfilled" ? { subagentIdentities: idents } : {}),
+      ...(results[5].status === "fulfilled" ? { localProjects: projs } : {}),
+      ...(results[4].status === "fulfilled" ? { scanRoots: roots } : {}),
     });
     if (failed.length > 0) {
       setLoadWarn(`部分本机配置读取失败：${failed.join("；")}`);
@@ -399,37 +403,108 @@ export default function SupervisorConfigModal({
     }
   };
 
-  const handleSaveIdentity = async () => {
-    if (!editingIdent) return;
-    if (!editingIdent.name.trim()) {
-      setErr("请填写身份名称（如：代码审查官）");
-      return;
-    }
-    const chosenAgent = agents.find((a) => a.id === editingIdent.agent_id) ?? null;
-    const piBlocked = chosenAgent ? isPiPreset(chosenAgent.preset, chosenAgent.cmd) : false;
+  const handleSaveProfile = async (draft: ModelProfileDraft, saveAsNew: boolean) => {
     setBusy(true);
     setErr("");
     setNotice("");
     try {
+      await hostBridge.upsertModelProfile({
+        id: saveAsNew ? undefined : draft.id,
+        name: draft.name.trim(),
+        description: draft.description.trim(),
+        agent_id: draft.agent_id,
+        model: draft.model.trim(),
+        thinking_level: draft.thinking_level.trim(),
+      });
+      await loadLocalData();
+      setNotice(saveAsNew ? "已另存为新模型档位" : "模型档位已保存");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "保存模型档位失败";
+      setErr(msg);
+      throw new Error(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateInlineProfile = async (draft: ModelProfileDraft): Promise<ModelProfile> => {
+    setErr("");
+    setNotice("");
+    const saved = await hostBridge.upsertModelProfile({
+      name: draft.name.trim(),
+      description: draft.description.trim(),
+      agent_id: draft.agent_id,
+      model: draft.model.trim(),
+      thinking_level: draft.thinking_level.trim(),
+    });
+    const nextProfiles = [...profiles.filter((p) => p.id !== saved.id), saved];
+    setProfiles(nextProfiles);
+    setState({ modelProfiles: nextProfiles });
+    setNotice(`已新建并绑定模型档位「${saved.name}」`);
+    return saved;
+  };
+
+  const handleDeleteProfile = async (prof: ModelProfile, refNames: string[]) => {
+    if (refNames.length > 0) {
+      setErr(`模型档位「${prof.name}」仍被以下子代理引用，无法删除：${refNames.join("、")}`);
+      return;
+    }
+    if (
+      !(await confirmDialog(`确定删除模型档位「${prof.name}」？`, {
+        danger: true,
+        okText: "删除",
+      }))
+    ) {
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await hostBridge.deleteModelProfile(prof.id);
+      await loadLocalData();
+      setNotice(`已删除模型档位「${prof.name}」`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "删除模型档位失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveIdentity = async () => {
+    if (!editingIdent) return;
+    if (!editingIdent.name.trim()) {
+      setErr("请填写子代理名称（如：开发 / 代码审查官）");
+      return;
+    }
+    if (editingIdent.profiles.length === 0) {
+      setErr("请至少为子代理绑定 1 个模型档位");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    setNotice("");
+    try {
+      // 不再因绑定 Pi 档位而清空 builtin_tools / custom_mcp_servers；MCP 归属身份，运行时按 attempt 跳过。
       await hostBridge.upsertIdentity({
         id: editingIdent.id,
         name: editingIdent.name.trim(),
         description: editingIdent.description.trim(),
-        agent_id: editingIdent.agent_id || null,
-        model: editingIdent.model.trim(),
-        thinking_level: editingIdent.thinking_level.trim() || "high",
+        profiles: editingIdent.profiles.map((b) => ({
+          profile_id: b.profile_id,
+          preference: b.preference.trim(),
+        })),
         permission_policy: editingIdent.permission_policy,
         mode: editingIdent.mode,
         use_worktree: editingIdent.mode === "write" ? editingIdent.use_worktree : false,
         system_prompt: editingIdent.system_prompt,
-        builtin_tools: piBlocked ? [] : editingIdent.builtin_tools,
-        custom_mcp_servers: piBlocked ? [] : editingIdent.custom_mcp_servers,
+        builtin_tools: editingIdent.builtin_tools,
+        custom_mcp_servers: editingIdent.custom_mcp_servers,
       });
       setEditingIdent(null);
       await loadLocalData();
-      setNotice("子代理身份已保存");
+      setNotice("子代理已保存");
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "保存子代理身份失败");
+      setErr(e instanceof Error ? e.message : "保存子代理失败");
     } finally {
       setBusy(false);
     }
@@ -569,20 +644,18 @@ export default function SupervisorConfigModal({
     }
   };
 
-  const editingAgent = editingIdent
-    ? agents.find((a) => a.id === editingIdent.agent_id) ?? null
-    : null;
-  const editingIsPi = editingAgent
-    ? isPiPreset(editingAgent.preset, editingAgent.cmd)
-    : false;
   const supervisorAgents = agents.filter(
     (a) => a.supports_supervisor && !isPiPreset(a.preset, a.cmd),
   );
   const selectedSupAgent = agents.find((a) => a.id === localCfg.agent_id) ?? null;
   const supModelOpts = selectedSupAgent?.model_options ?? [];
-  const editingModelOpts = editingAgent?.model_options ?? [];
   const thinkValues = useMemo(() => new Set(THINKING_LEVEL_OPTIONS.map((o) => o.value)), []);
   const remoteOnline = !isLocal && Boolean(remoteSummary?.host_online);
+  const profCount = isLocal
+    ? profiles.length
+    : remoteOnline && remoteSummary?.model_profiles
+      ? remoteSummary.model_profiles.length
+      : null;
   const identCount = isLocal ? identities.length : remoteOnline ? remoteSummary!.identities.length : null;
   const projCount = isLocal ? projects.length : remoteOnline ? remoteSummary!.projects.length : null;
   const schedCount = isLocal ? schedules.length : remoteOnline ? remoteSummary!.schedules.length : null;
@@ -647,7 +720,8 @@ export default function SupervisorConfigModal({
           {(
             [
               ["general", "基础与路由"],
-              ["identities", identCount === null ? "子代理身份" : `子代理身份 (${identCount})`],
+              ["profiles", profCount === null ? "模型档位" : `模型档位 (${profCount})`],
+              ["identities", identCount === null ? "子代理" : `子代理 (${identCount})`],
               ["projects", projCount === null ? "常用项目" : `常用项目 (${projCount})`],
               ["schedules", schedCount === null ? "定时巡检" : `定时巡检 (${schedCount})`],
               ["rules", ruleCount === null ? "审批规则" : `审批规则 (${ruleCount})`],
@@ -1126,12 +1200,24 @@ export default function SupervisorConfigModal({
             </div>
           )}
 
-          {/* ===== Tab 2: 子代理身份（Subagent Identity） ===== */}
+          {/* ===== Tab 1.5: 模型档位（ModelProfile） ===== */}
+          {tab === "profiles" && isLocal && (
+            <ModelProfileManager
+              agents={agents}
+              profiles={profiles}
+              identities={identities}
+              busy={busy}
+              onSaveProfile={handleSaveProfile}
+              onDeleteProfile={handleDeleteProfile}
+            />
+          )}
+
+          {/* ===== Tab 2: 子代理 / 身份（Subagent Identity） ===== */}
           {tab === "identities" && isLocal && (
             <div className="sup-form-stack">
               <div className="row between">
                 <span className="muted" style={{ fontSize: 12.5 }}>
-                  按身份预设 Agent + 模型 + 思考强度 + 提示词 + 注入 MCP 工具，主管会按用途自动选用。
+                  身份即子代理本身：权限、读写模式、提示词与 MCP 固定归属子代理，可按主备顺序挂载多个模型档位并填写偏好，主管通过 <code>list_identities</code> 实时查询选路。
                 </span>
                 {!editingIdent && (
                   <button
@@ -1139,28 +1225,26 @@ export default function SupervisorConfigModal({
                     className="btn-primary sup-mini-btn"
                     data-testid="new-identity-btn"
                     onClick={() => {
-                      setIdentModelCustom(false);
-                      setIdentThinkCustom(false);
-                      setEditingIdent(emptyIdentityDraft(agents[0]?.id ?? ""));
+                      setEditingIdent(emptyIdentityDraft(profiles[0]?.id ?? ""));
                     }}
                   >
-                    <PlusIcon size={13} /> 新建身份
+                    <PlusIcon size={13} /> 新建子代理
                   </button>
                 )}
               </div>
 
               {editingIdent ? (
-                <div className="sup-fieldset">
+                <div className="sup-fieldset sup-identity-form">
                   <div className="sup-form-grid">
                     <div className="sup-field">
-                      <label htmlFor={`${idPrefix}-iname`}>身份名称 *</label>
+                      <label htmlFor={`${idPrefix}-iname`}>子代理名称 *</label>
                       <input
                         id={`${idPrefix}-iname`}
                         value={editingIdent.name}
                         onChange={(e) =>
                           setEditingIdent({ ...editingIdent, name: e.target.value })
                         }
-                        placeholder="如：代码审查官"
+                        placeholder="如：开发 / 代码审查官"
                       />
                     </div>
                     <div className="sup-field">
@@ -1171,139 +1255,8 @@ export default function SupervisorConfigModal({
                         onChange={(e) =>
                           setEditingIdent({ ...editingIdent, description: e.target.value })
                         }
-                        placeholder="如：深度 Code Review、安全与回归检查"
+                        placeholder="如：功能开发与单元测试"
                       />
-                    </div>
-                    <div className="sup-field">
-                      <label htmlFor={`${idPrefix}-iagent`}>底层 Agent</label>
-                      <select
-                        id={`${idPrefix}-iagent`}
-                        value={editingIdent.agent_id}
-                        onChange={(e) => {
-                          const ag = agents.find((x) => x.id === e.target.value);
-                          setIdentModelCustom(false);
-                          setEditingIdent({
-                            ...editingIdent,
-                            agent_id: e.target.value,
-                            model: editingIdent.model || ag?.default_model || "",
-                          });
-                        }}
-                      >
-                        <option value="">（请选择本机 Agent）</option>
-                        {agents.map((a) => (
-                          <option key={a.id} value={a.id}>
-                            {a.name} ({a.preset})
-                            {isPiPreset(a.preset, a.cmd) ? " · 不支持 MCP" : ""}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="sup-field">
-                      <label htmlFor={`${idPrefix}-imodel`}>模型</label>
-                      {editingModelOpts.length > 0 ? (
-                        <>
-                          <select
-                            id={`${idPrefix}-imodel`}
-                            value={
-                              identModelCustom ||
-                              (editingIdent.model &&
-                                !editingModelOpts.includes(editingIdent.model))
-                                ? "__custom__"
-                                : editingIdent.model
-                            }
-                            onChange={(e) => {
-                              if (e.target.value === "__custom__") {
-                                setIdentModelCustom(true);
-                              } else {
-                                setIdentModelCustom(false);
-                                setEditingIdent({ ...editingIdent, model: e.target.value });
-                              }
-                            }}
-                          >
-                            <option value="">
-                              （跟随 Agent 默认
-                              {editingAgent?.default_model
-                                ? `：${editingAgent.default_model}`
-                                : ""}
-                              ）
-                            </option>
-                            {editingModelOpts.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
-                              </option>
-                            ))}
-                            <option value="__custom__">自定义模型…</option>
-                          </select>
-                          {(identModelCustom ||
-                            (editingIdent.model &&
-                              !editingModelOpts.includes(editingIdent.model))) && (
-                            <input
-                              aria-label="自定义身份模型"
-                              value={editingIdent.model}
-                              onChange={(e) =>
-                                setEditingIdent({ ...editingIdent, model: e.target.value })
-                              }
-                              placeholder="输入模型 ID…"
-                            />
-                          )}
-                        </>
-                      ) : (
-                        <input
-                          id={`${idPrefix}-imodel`}
-                          value={editingIdent.model}
-                          onChange={(e) =>
-                            setEditingIdent({ ...editingIdent, model: e.target.value })
-                          }
-                          placeholder={editingAgent?.default_model || "输入模型名或先探测模型"}
-                        />
-                      )}
-                    </div>
-                    <div className="sup-field">
-                      <label htmlFor={`${idPrefix}-ithink`}>思考强度</label>
-                      <select
-                        id={`${idPrefix}-ithink`}
-                        value={
-                          identThinkCustom ||
-                          (editingIdent.thinking_level &&
-                            !thinkValues.has(editingIdent.thinking_level))
-                            ? "__custom__"
-                            : editingIdent.thinking_level
-                        }
-                        onChange={(e) => {
-                          if (e.target.value === "__custom__") {
-                            setIdentThinkCustom(true);
-                          } else {
-                            setIdentThinkCustom(false);
-                            setEditingIdent({
-                              ...editingIdent,
-                              thinking_level: e.target.value,
-                            });
-                          }
-                        }}
-                      >
-                        <option value="">（跟随默认）</option>
-                        {THINKING_LEVEL_OPTIONS.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                        <option value="__custom__">自定义…</option>
-                      </select>
-                      {(identThinkCustom ||
-                        (editingIdent.thinking_level &&
-                          !thinkValues.has(editingIdent.thinking_level))) && (
-                        <input
-                          aria-label="自定义身份思考强度"
-                          value={editingIdent.thinking_level}
-                          onChange={(e) =>
-                            setEditingIdent({
-                              ...editingIdent,
-                              thinking_level: e.target.value,
-                            })
-                          }
-                          placeholder="输入自定义思考档位…"
-                        />
-                      )}
                     </div>
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-imode`}>读写模式</label>
@@ -1317,8 +1270,8 @@ export default function SupervisorConfigModal({
                           })
                         }
                       >
-                        <option value="read">只读（同目录可自由并发）</option>
-                        <option value="write">读写（默认同目录写锁 + 基线快照）</option>
+                        <option value="read">只读（同目录可自由并发，失败一律自动回退）</option>
+                        <option value="write">读写（默认同目录写锁，无副作用前自动回退）</option>
                       </select>
                     </div>
                     <div className="sup-field">
@@ -1356,7 +1309,18 @@ export default function SupervisorConfigModal({
                     </label>
                   )}
 
-                  <div className="sup-field">
+                  <IdentityProfileBinder
+                    agents={agents}
+                    profiles={profiles}
+                    otherIdentities={identities.filter((it) => it.id !== editingIdent.id)}
+                    bindings={editingIdent.profiles}
+                    hasCustomMcp={editingIdent.custom_mcp_servers.length > 0}
+                    busy={busy}
+                    onChange={(next) => setEditingIdent({ ...editingIdent, profiles: next })}
+                    onCreateInlineProfile={handleCreateInlineProfile}
+                  />
+
+                  <div className="sup-field sup-form-section">
                     <label htmlFor={`${idPrefix}-isys`}>角色提示词模板</label>
                     <textarea
                       id={`${idPrefix}-isys`}
@@ -1369,134 +1333,127 @@ export default function SupervisorConfigModal({
                     />
                   </div>
 
-                  <div className="sup-field">
-                    <span className="sup-label-txt">ACP 工具 / MCP 注入</span>
-                    {editingIsPi ? (
-                      <div className="sup-offline-banner" data-testid="pi-mcp-disabled-hint">
-                        当前所选 Agent 为 <strong>Pi (RPC)</strong>，协议不支持 MCP 工具注入，已自动禁用。
-                      </div>
-                    ) : (
-                      <>
-                        <label className="sup-check-row" htmlFor={`${idPrefix}-tool-prog`}>
-                          <input
-                            id={`${idPrefix}-tool-prog`}
-                            type="checkbox"
-                            checked={editingIdent.builtin_tools.includes("report_progress")}
-                            onChange={(e) =>
-                              setEditingIdent({
-                                ...editingIdent,
-                                builtin_tools: e.target.checked
-                                  ? Array.from(
-                                      new Set([...editingIdent.builtin_tools, "report_progress"]),
-                                    )
-                                  : editingIdent.builtin_tools.filter(
-                                      (x) => x !== "report_progress",
-                                    ),
-                              })
-                            }
-                          />
-                          <span>
-                            注入内置协作工具 <code>report_progress</code>（里程碑 / 提问 / 阻塞实时汇报）
-                          </span>
-                        </label>
+                  <div className="sup-field sup-form-section">
+                    <span className="sup-label-txt">ACP 工具 / MCP 注入（归属子代理，跨模型共用）</span>
+                    <label className="sup-check-row" htmlFor={`${idPrefix}-tool-prog`}>
+                      <input
+                        id={`${idPrefix}-tool-prog`}
+                        type="checkbox"
+                        checked={editingIdent.builtin_tools.includes("report_progress")}
+                        onChange={(e) =>
+                          setEditingIdent({
+                            ...editingIdent,
+                            builtin_tools: e.target.checked
+                              ? Array.from(
+                                  new Set([...editingIdent.builtin_tools, "report_progress"]),
+                                )
+                              : editingIdent.builtin_tools.filter(
+                                  (x) => x !== "report_progress",
+                                ),
+                          })
+                        }
+                      />
+                      <span>
+                        注入内置协作工具 <code>report_progress</code>（里程碑 / 提问 / 阻塞实时汇报）
+                      </span>
+                    </label>
 
-                        {editingIdent.custom_mcp_servers.length > 0 && (
-                          <ul className="sup-mini-list" role="list">
-                            {editingIdent.custom_mcp_servers.map((m, idx) => (
-                              <li key={`${m.name}-${idx}`} className="row between">
-                                <span>
-                                  <strong>{m.name}</strong> ({m.transport}) ·{" "}
-                                  <code>
-                                    {m.transport === "stdio"
-                                      ? `${m.command ?? ""} ${m.args.join(" ")}`.trim()
-                                      : m.url ?? ""}
-                                  </code>
-                                </span>
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  aria-label={`移除 MCP ${m.name}`}
-                                  onClick={() =>
-                                    setEditingIdent({
-                                      ...editingIdent,
-                                      custom_mcp_servers: editingIdent.custom_mcp_servers.filter(
-                                        (_, i) => i !== idx,
-                                      ),
-                                    })
-                                  }
-                                >
-                                  <TrashIcon size={13} />
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-
-                        <div className="sup-inline-add">
-                          <input
-                            aria-label="自定义 MCP 名称"
-                            value={mcpDraftName}
-                            onChange={(e) => setMcpDraftName(e.target.value)}
-                            placeholder="MCP 名称"
-                            style={{ width: 110 }}
-                          />
-                          <select
-                            aria-label="MCP 传输类型"
-                            value={mcpDraftTransport}
-                            onChange={(e) =>
-                              setMcpDraftTransport(e.target.value as "stdio" | "http")
-                            }
-                            style={{ width: 84 }}
-                          >
-                            <option value="stdio">stdio</option>
-                            <option value="http">http</option>
-                          </select>
-                          {mcpDraftTransport === "stdio" ? (
-                            <>
-                              <input
-                                aria-label="MCP 命令"
-                                value={mcpDraftCmd}
-                                onChange={(e) => setMcpDraftCmd(e.target.value)}
-                                placeholder="命令（如 npx）"
-                              />
-                              <input
-                                aria-label="MCP 参数"
-                                value={mcpDraftArgs}
-                                onChange={(e) => setMcpDraftArgs(e.target.value)}
-                                placeholder="参数（空格分隔）"
-                              />
-                            </>
-                          ) : (
-                            <input
-                              aria-label="MCP URL"
-                              value={mcpDraftUrl}
-                              onChange={(e) => setMcpDraftUrl(e.target.value)}
-                              placeholder="https://..."
-                            />
-                          )}
-                          <button
-                            type="button"
-                            className="btn-ghost sup-mini-btn"
-                            onClick={addCustomMcpToDraft}
-                          >
-                            添加 MCP
-                          </button>
-                        </div>
-                        <span className="muted" style={{ fontSize: 11.5 }}>
-                          修改自定义 MCP 可执行命令时将触发本机安全确认弹窗。
-                        </span>
-                      </>
+                    {editingIdent.custom_mcp_servers.length > 0 && (
+                      <ul className="sup-mini-list" role="list">
+                        {editingIdent.custom_mcp_servers.map((m, idx) => (
+                          <li key={`${m.name}-${idx}`} className="row between">
+                            <span>
+                              <strong>{m.name}</strong> ({m.transport}) ·{" "}
+                              <code>
+                                {m.transport === "stdio"
+                                  ? `${m.command ?? ""} ${m.args.join(" ")}`.trim()
+                                  : m.url ?? ""}
+                              </code>
+                            </span>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`移除 MCP ${m.name}`}
+                              onClick={() =>
+                                setEditingIdent({
+                                  ...editingIdent,
+                                  custom_mcp_servers: editingIdent.custom_mcp_servers.filter(
+                                    (_, i) => i !== idx,
+                                  ),
+                                })
+                              }
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
                     )}
+
+                    <div className="sup-inline-add">
+                      <input
+                        aria-label="自定义 MCP 名称"
+                        value={mcpDraftName}
+                        onChange={(e) => setMcpDraftName(e.target.value)}
+                        placeholder="MCP 名称"
+                        style={{ width: 110 }}
+                      />
+                      <select
+                        aria-label="MCP 传输类型"
+                        value={mcpDraftTransport}
+                        onChange={(e) =>
+                          setMcpDraftTransport(e.target.value as "stdio" | "http")
+                        }
+                        style={{ width: 84 }}
+                      >
+                        <option value="stdio">stdio</option>
+                        <option value="http">http</option>
+                      </select>
+                      {mcpDraftTransport === "stdio" ? (
+                        <>
+                          <input
+                            aria-label="MCP 命令"
+                            value={mcpDraftCmd}
+                            onChange={(e) => setMcpDraftCmd(e.target.value)}
+                            placeholder="命令（如 npx）"
+                          />
+                          <input
+                            aria-label="MCP 参数"
+                            value={mcpDraftArgs}
+                            onChange={(e) => setMcpDraftArgs(e.target.value)}
+                            placeholder="参数（空格分隔）"
+                          />
+                        </>
+                      ) : (
+                        <input
+                          aria-label="MCP URL"
+                          value={mcpDraftUrl}
+                          onChange={(e) => setMcpDraftUrl(e.target.value)}
+                          placeholder="https://..."
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost sup-mini-btn"
+                        onClick={addCustomMcpToDraft}
+                      >
+                        添加 MCP
+                      </button>
+                    </div>
+                    <span className="muted" style={{ fontSize: 11.5 }}>
+                      修改自定义 MCP 可执行命令时将触发本机安全确认弹窗。
+                    </span>
                   </div>
                 </div>
               ) : identities.length === 0 ? (
                 <div className="muted sup-empty-pad">
-                  还没有子代理身份。点击「新建身份」创建例如「代码审查官（Codex + gpt-6.2-astra + max）」。
+                  还没有子代理。点击「新建子代理」创建例如「开发」并按主备顺序挂载 Codex / Antigravity 档位。
                 </div>
               ) : (
                 <ul className="sup-task-list" role="list">
                   {identities.map((ident) => {
-                    const ag = agents.find((a) => a.id === ident.agent_id);
+                    const bound = ident.profiles ?? [];
+                    const legacyAg = agents.find((a) => a.id === ident.agent_id);
                     return (
                       <li key={ident.id} className="sup-brain-item">
                         <div className="row between" style={{ gap: 8 }}>
@@ -1508,20 +1465,19 @@ export default function SupervisorConfigModal({
                               </span>
                             )}
                           </div>
-                          <div className="row" style={{ gap: 4 }}>
+                          <div className="sup-card-actions">
                             <button
                               type="button"
                               className="btn-ghost sup-mini-btn"
                               onClick={() => {
-                                setIdentModelCustom(false);
-                                setIdentThinkCustom(false);
                                 setEditingIdent({
                                   id: ident.id,
                                   name: ident.name,
                                   description: ident.description,
-                                  agent_id: ident.agent_id ?? "",
-                                  model: ident.model,
-                                  thinking_level: ident.thinking_level,
+                                  profiles: (ident.profiles ?? []).map((b) => ({
+                                    profile_id: b.profile_id,
+                                    preference: b.preference ?? "",
+                                  })),
                                   permission_policy: ident.permission_policy,
                                   mode: ident.mode,
                                   use_worktree: ident.use_worktree,
@@ -1544,9 +1500,6 @@ export default function SupervisorConfigModal({
                           </div>
                         </div>
                         <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                          <span className="acp-chip">{ag?.name ?? "未绑定 Agent"}</span>
-                          {ident.model && <span className="acp-chip">{ident.model}</span>}
-                          <span className="acp-chip">思考: {ident.thinking_level || "默认"}</span>
                           <span className="acp-chip">
                             {ident.mode === "write"
                               ? ident.use_worktree
@@ -1554,12 +1507,59 @@ export default function SupervisorConfigModal({
                                 : "读写 · 写锁"
                               : "只读"}
                           </span>
+                          <span className="acp-chip">权限: {ident.permission_policy}</span>
                           {ident.custom_mcp_servers.length > 0 && (
                             <span className="acp-chip">
                               MCP +{ident.custom_mcp_servers.length}
                             </span>
                           )}
+                          {bound.length === 0 && legacyAg && (
+                            <span className="acp-chip is-warn">
+                              旧配置: {legacyAg.name}
+                              {ident.model ? ` · ${ident.model}` : ""}
+                            </span>
+                          )}
                         </div>
+                        {bound.length > 0 && (
+                          <div className="sup-profile-chain">
+                            {bound.map((b, idx) => {
+                              const p = profiles.find((x) => x.id === b.profile_id);
+                              const ag = p ? agents.find((a) => a.id === p.agent_id) : undefined;
+                              const titleParts = p
+                                ? [
+                                    ag?.name ?? "Agent 缺失",
+                                    p.model || ag?.default_model || "默认模型",
+                                    `思考:${p.thinking_level || "默认"}`,
+                                  ].join(" · ")
+                                : "档位缺失";
+                              return (
+                                <span key={`${b.profile_id}-${idx}`} className="sup-chain-step">
+                                  {idx > 0 && (
+                                    <span className="sup-chain-arrow" aria-hidden="true">
+                                      →
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`sup-chain-chip${!p || !ag ? " is-warn" : ""}`}
+                                    title={titleParts}
+                                  >
+                                    <span
+                                      className={`sup-rank-mini${idx === 0 ? " is-primary" : ""}`}
+                                    >
+                                      {idx === 0 ? "主" : `备${idx}`}
+                                    </span>
+                                    <span className="sup-chain-name">
+                                      {p?.name ?? b.profile_id.slice(0, 8)}
+                                    </span>
+                                    {b.preference && (
+                                      <span className="sup-chain-pref">· {b.preference}</span>
+                                    )}
+                                  </span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
                       </li>
                     );
                   })}
@@ -1889,9 +1889,42 @@ export default function SupervisorConfigModal({
                 <div className="muted sup-empty-pad">
                   宿主机当前离线，暂无可预览的配置摘要。
                 </div>
+              ) : tab === "profiles" ? (
+                !remoteSummary!.model_profiles || remoteSummary!.model_profiles.length === 0 ? (
+                  <div className="muted sup-empty-pad">宿主机暂未配置模型档位（或宿主为旧版本）</div>
+                ) : (
+                  <ul className="sup-task-list" role="list">
+                    {remoteSummary!.model_profiles.map((p) => (
+                      <li key={p.id} className="sup-brain-item">
+                        <div>
+                          <strong>{p.name}</strong>
+                          {p.description && (
+                            <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                              {p.description}
+                            </span>
+                          )}
+                        </div>
+                        <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          {(p.agent_name || p.agent_preset) && (
+                            <span className="acp-chip">
+                              Agent: {p.agent_name || p.agent_preset}
+                            </span>
+                          )}
+                          <span className="acp-chip">
+                            模型: {p.model?.trim() ? p.model : "默认"}
+                          </span>
+                          <span className="acp-chip">思考: {p.thinking_level || "默认"}</span>
+                          {p.supports_mcp === false && (
+                            <span className="acp-chip is-warn">不支持 MCP</span>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )
               ) : tab === "identities" ? (
                 remoteSummary!.identities.length === 0 ? (
-                  <div className="muted sup-empty-pad">宿主机暂未配置子代理身份</div>
+                  <div className="muted sup-empty-pad">宿主机暂未配置子代理</div>
                 ) : (
                   <ul className="sup-task-list" role="list">
                     {remoteSummary!.identities.map((it) => (
@@ -1905,15 +1938,6 @@ export default function SupervisorConfigModal({
                           )}
                         </div>
                         <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                          {(it.agent_name || it.agent_preset) && (
-                            <span className="acp-chip">
-                              Agent: {it.agent_name || it.agent_preset}
-                            </span>
-                          )}
-                          <span className="acp-chip">
-                            模型: {it.model?.trim() ? it.model : "默认"}
-                          </span>
-                          <span className="acp-chip">思考: {it.thinking_level || "默认"}</span>
                           <span className="acp-chip">
                             {it.mode === "write"
                               ? it.use_worktree
@@ -1924,7 +1948,50 @@ export default function SupervisorConfigModal({
                           {it.mcp_count > 0 && (
                             <span className="acp-chip">MCP +{it.mcp_count}</span>
                           )}
+                          {(!it.profiles || it.profiles.length === 0) && (
+                            <>
+                              {(it.agent_name || it.agent_preset) && (
+                                <span className="acp-chip">
+                                  Agent: {it.agent_name || it.agent_preset}
+                                </span>
+                              )}
+                              <span className="acp-chip">
+                                模型: {it.model?.trim() ? it.model : "默认"}
+                              </span>
+                              <span className="acp-chip">思考: {it.thinking_level || "默认"}</span>
+                            </>
+                          )}
                         </div>
+                        {it.profiles && it.profiles.length > 0 && (
+                          <div className="sup-profile-chain">
+                            {it.profiles.map((p, idx) => (
+                              <span
+                                key={`${p.profile_id || p.profile_name}-${idx}`}
+                                className="sup-chain-step"
+                              >
+                                {idx > 0 && (
+                                  <span className="sup-chain-arrow" aria-hidden="true">
+                                    →
+                                  </span>
+                                )}
+                                <span
+                                  className="sup-chain-chip"
+                                  title={`${p.agent_name || p.agent_preset || "Agent"} · ${p.model || "默认"} · 思考:${p.thinking_level || "默认"}`}
+                                >
+                                  <span
+                                    className={`sup-rank-mini${idx === 0 ? " is-primary" : ""}`}
+                                  >
+                                    {idx === 0 ? "主" : `备${idx}`}
+                                  </span>
+                                  <span className="sup-chain-name">{p.profile_name}</span>
+                                  {p.preference && (
+                                    <span className="sup-chain-pref">· {p.preference}</span>
+                                  )}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -2036,7 +2103,7 @@ export default function SupervisorConfigModal({
         {tab === "identities" && isLocal && editingIdent && (
           <footer className="sup-modal-footer">
             <span className="muted" style={{ fontSize: 12 }}>
-              {editingIdent.id ? `正在编辑「${editingIdent.name || "未命名"}」` : "正在新建子代理身份"}
+              {editingIdent.id ? `正在编辑「${editingIdent.name || "未命名"}」` : "正在新建子代理"}
             </span>
             <div className="row" style={{ gap: 8 }}>
               <button
@@ -2053,7 +2120,7 @@ export default function SupervisorConfigModal({
                 data-testid="save-identity-btn"
                 onClick={() => void handleSaveIdentity()}
               >
-                {busy ? "保存中…" : "保存身份"}
+                {busy ? "保存中…" : "保存子代理"}
               </button>
             </div>
           </footer>

@@ -15,9 +15,9 @@ use host_runtime::daemon::{probe_agent_full, HostRuntime, HostRuntimeOptions, Pa
 use host_runtime::dirs;
 use host_runtime::security::{self, ProjectCandidate};
 use host_runtime::store::{
-    CustomMcpServer, DirectSession, DirectTurn, LocalAgent, LocalPolicy, PendingReply,
-    PermissionRule, Project, ScanRoot, Schedule, SubagentIdentity, SubagentRun,
-    SupervisorLocalConfig,
+    CustomMcpServer, DirectSession, DirectTurn, IdentityProfileBinding, LocalAgent, LocalPolicy,
+    ModelProfile, PendingReply, PermissionRule, Project, ScanRoot, Schedule, SubagentIdentity,
+    SubagentRun, SupervisorLocalConfig,
 };
 use host_runtime::supervisor_engine::approval_to_view;
 use host_runtime::worktree;
@@ -546,6 +546,66 @@ pub async fn host_find_projects(
 }
 
 #[tauri::command]
+pub async fn host_list_model_profiles(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+) -> Result<Vec<ModelProfile>, String> {
+    state.bind_app(&app).store.list_model_profiles()
+}
+
+#[derive(Deserialize)]
+pub struct UpsertModelProfileInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub thinking_level: String,
+}
+
+#[tauri::command]
+pub async fn host_upsert_model_profile(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    profile: UpsertModelProfileInput,
+) -> Result<ModelProfile, String> {
+    let rt = state.bind_app(&app);
+    let id = profile
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("prof-{}", Uuid::new_v4()));
+    let existing = rt.store.get_model_profile(&id)?;
+    let now = Utc::now().to_rfc3339();
+    let rec = ModelProfile {
+        id: id.clone(),
+        name: profile.name.trim().to_string(),
+        description: profile.description.trim().to_string(),
+        agent_id: profile.agent_id.trim().to_string(),
+        model: profile.model.trim().to_string(),
+        thinking_level: profile.thinking_level.trim().to_string(),
+        created_at: existing
+            .map(|e| e.created_at)
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    rt.store.upsert_model_profile(&rec)?;
+    Ok(rt.store.get_model_profile(&id)?.unwrap_or(rec))
+}
+
+#[tauri::command]
+pub async fn host_delete_model_profile(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    id: String,
+) -> Result<(), String> {
+    state.bind_app(&app).store.delete_model_profile(&id)
+}
+
+#[tauri::command]
 pub async fn host_list_identities(
     app: AppHandle,
     state: State<'_, AcpHostState>,
@@ -560,11 +620,14 @@ pub struct UpsertIdentityInput {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub agent_id: Option<String>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub thinking_level: String,
+    #[serde(default)]
+    pub profiles: Vec<IdentityProfileBinding>,
     #[serde(default)]
     pub permission_policy: String,
     #[serde(default)]
@@ -631,6 +694,7 @@ pub async fn host_upsert_identity(
         .await?;
     }
     let now = Utc::now().to_rfc3339();
+    let id_clone = id.clone();
     let rec = SubagentIdentity {
         id,
         name,
@@ -638,6 +702,7 @@ pub async fn host_upsert_identity(
         agent_id: identity.agent_id.filter(|s| !s.trim().is_empty()),
         model: identity.model.trim().to_string(),
         thinking_level: identity.thinking_level.trim().to_string(),
+        profiles: identity.profiles,
         permission_policy: if matches!(
             identity.permission_policy.as_str(),
             "ask" | "auto_read" | "allow_all"
@@ -661,7 +726,7 @@ pub async fn host_upsert_identity(
         updated_at: now,
     };
     rt.store.upsert_identity(&rec)?;
-    Ok(rec)
+    Ok(rt.store.get_identity(&id_clone)?.unwrap_or(rec))
 }
 
 #[tauri::command]

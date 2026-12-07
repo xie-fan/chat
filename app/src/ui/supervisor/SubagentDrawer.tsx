@@ -983,8 +983,28 @@ export default function SubagentDrawer({
                       );
                     })()}
                     <span className="acp-chip">{selectedRun.identity_name}</span>
+                    {selectedRun.profile_name &&
+                      selectedRun.profile_name !== selectedRun.agent_name && (
+                        <span className="acp-chip" title="当前/最终生效模型档位">
+                          档位: {selectedRun.profile_name}
+                        </span>
+                      )}
                     {selectedRun.agent_name && (
                       <span className="acp-chip">{selectedRun.agent_name}</span>
+                    )}
+                    {selectedRun.attempts && selectedRun.attempts.length > 1 && (
+                      <span
+                        className="acp-chip is-warn"
+                        data-testid="subagent-fallback-badge"
+                        title={selectedRun.attempts
+                          .map(
+                            (a) =>
+                              `#${a.attempt_index} ${a.profile_name} [${a.status}]${a.error_text ? `: ${a.error_text}` : ""}`,
+                          )
+                          .join("\n")}
+                      >
+                        已回退 ({selectedRun.attempts.length} 次尝试)
+                      </span>
                     )}
                     {selectedRun.model && (
                       <span className="acp-chip">{selectedRun.model}</span>
@@ -1017,6 +1037,35 @@ export default function SubagentDrawer({
                       </span>
                     )}
                   </div>
+                  {selectedRun.attempts && selectedRun.attempts.length > 1 && (
+                    <div className="sup-attempt-trail" data-testid="subagent-attempt-trail">
+                      <span className="muted">回退轨迹：</span>
+                      {selectedRun.attempts.map((a, idx) => (
+                        <span key={`${a.attempt_index}-${a.profile_name}`} className="sup-attempt-step">
+                          {idx > 0 && <span className="muted">→</span>}
+                          <span
+                            className={`acp-chip${
+                              a.status === "failed"
+                                ? " is-err"
+                                : a.status === "completed"
+                                  ? " is-ok"
+                                  : ""
+                            }`}
+                            title={a.error_text || a.status}
+                          >
+                            {a.profile_name}
+                            {a.status === "completed"
+                              ? "\u00a0✓"
+                              : a.status === "failed"
+                                ? "\u00a0✕"
+                                : a.status === "running"
+                                  ? "\u00a0…"
+                                  : ""}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <div className="row between" style={{ gap: 8, marginTop: 6 }}>
                     <span
                       className="muted sup-cwd-text"

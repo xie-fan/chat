@@ -23,6 +23,8 @@ import type {
 import { convPreview, stripMarkdownPreview } from "../chat/convPreview";
 import { canForward, copyTextFor, isPending } from "../chat/msgMenu";
 import ApprovalInlineBar from "./ApprovalInlineBar";
+import IdentityProfileBinder, { reorderBindings } from "./IdentityProfileBinder";
+import ModelProfileManager from "./ModelProfileManager";
 import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
 import SubagentRefPills from "./SubagentRefPills";
 import SupervisorConfigModal from "./SupervisorConfigModal";
@@ -238,6 +240,72 @@ describe("SupervisorStepBar", () => {
     const errBar = errEl.querySelector('[data-testid="supervisor-step-bar"]')!;
     expect(errBar.getAttribute("role")).toBe("alert");
     expect(errBar.getAttribute("aria-live")).toBe("assertive");
+  });
+
+  it("opens brain drawer by clicking the bar trigger without rendering a separate reasoning button", async () => {
+    const onOpenBrain = vi.fn();
+    const onCancel = vi.fn();
+    const el = await mount(
+      <SupervisorStepBar
+        supervisorName="14X 主管"
+        activity={{
+          conversation_id: "conv-1",
+          run_id: "br-3",
+          phase: "thinking",
+          label: "正在思考...",
+          thinking_requested: "low",
+          thinking_actual: "low",
+          ts: Date.now(),
+        }}
+        onCancel={onCancel}
+        onOpenBrain={onOpenBrain}
+      />,
+    );
+    const bar = el.querySelector('[data-testid="supervisor-step-bar"]')!;
+    expect(bar.classList.contains("is-clickable")).toBe(true);
+    expect(bar.textContent).not.toContain("推理");
+    const trigger = el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!;
+    expect(trigger).toBeTruthy();
+    await act(async () => {
+      trigger.click();
+    });
+    expect(onOpenBrain).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+
+    const cancelBtn = el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-cancel"]')!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onOpenBrain).toHaveBeenCalledTimes(1);
+
+    const onDismiss = vi.fn();
+    const errEl = await mount(
+      <SupervisorStepBar
+        supervisorName="14X 主管"
+        activity={{
+          conversation_id: "conv-1",
+          run_id: "br-4",
+          phase: "error",
+          label: "执行失败",
+          is_error: true,
+          ts: Date.now(),
+        }}
+        onOpenBrain={onOpenBrain}
+        onDismissError={onDismiss}
+      />,
+    );
+    expect(errEl.textContent).not.toContain("查看原因");
+    await act(async () => {
+      errEl.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!.click();
+    });
+    expect(onOpenBrain).toHaveBeenCalledTimes(2);
+    expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => {
+      errEl.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click();
+    });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onOpenBrain).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -487,12 +555,282 @@ describe("SupervisorConfigModal", () => {
     });
 
     const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
-    expect(el.textContent).toContain("子代理身份");
+    expect(el.textContent).toContain("模型档位");
+    expect(el.textContent).toContain("子代理 (0)");
     expect(el.textContent).toContain("常用项目");
     expect(el.textContent).toContain("定时巡检");
     expect(el.textContent).toContain("审批规则");
     expect(el.textContent).not.toContain("custom_http");
     expect(el.textContent).not.toContain("记忆提议");
+  });
+
+  it("reorders bound profiles, supports copy/inline create, and preserves MCP on Pi warning", async () => {
+    const moved = reorderBindings(
+      [
+        { profile_id: "p1", preference: "后端" },
+        { profile_id: "p2", preference: "前端" },
+        { profile_id: "p3", preference: "兜底" },
+      ],
+      2,
+      0,
+    );
+    expect(moved.map((x) => x.profile_id)).toEqual(["p3", "p1", "p2"]);
+
+    const agents = [
+      {
+        id: "ag-codex",
+        preset: "codex",
+        name: "Codex CLI",
+        cmd: "codex-acp",
+        env: {},
+        default_model: "gpt-6.2",
+        model_options: ["gpt-6.2"],
+        supports_mcp: true,
+        supports_supervisor: true,
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+      {
+        id: "ag-pi",
+        preset: "pi",
+        name: "Pi RPC",
+        cmd: "pi --mode rpc",
+        env: {},
+        default_model: "pi-fast",
+        model_options: [],
+        supports_mcp: false,
+        supports_supervisor: false,
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    ];
+    const profiles = [
+      {
+        id: "p-codex",
+        name: "Codex 深度",
+        description: "",
+        agent_id: "ag-codex",
+        model: "gpt-6.2",
+        thinking_level: "max",
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+      {
+        id: "p-pi",
+        name: "Pi 备用",
+        description: "",
+        agent_id: "ag-pi",
+        model: "pi-fast",
+        thinking_level: "low",
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    ];
+    const otherIdent = {
+      id: "id-other",
+      name: "参考身份",
+      description: "",
+      agent_id: "ag-pi",
+      model: "pi-fast",
+      thinking_level: "low",
+      profiles: [
+        { profile_id: "p-pi", preference: "兜底" },
+        { profile_id: "p-codex", preference: "深度" },
+      ],
+      permission_policy: "auto_read" as const,
+      mode: "read" as const,
+      use_worktree: false,
+      system_prompt: "",
+      builtin_tools: ["report_progress"],
+      custom_mcp_servers: [],
+      created_at: "2026-12-07T00:00:00Z",
+      updated_at: "2026-12-07T00:00:00Z",
+    };
+
+    const onChange = vi.fn();
+    const onCreateInline = vi.fn().mockResolvedValue({
+      id: "p-new",
+      name: "新档位",
+      description: "",
+      agent_id: "ag-codex",
+      model: "gpt-6.2",
+      thinking_level: "high",
+      created_at: "2026-12-07T00:00:00Z",
+      updated_at: "2026-12-07T00:00:00Z",
+    });
+
+    const el = await mount(
+      <IdentityProfileBinder
+        agents={agents}
+        profiles={profiles}
+        otherIdentities={[otherIdent]}
+        bindings={[
+          { profile_id: "p-codex", preference: "负责后端开发" },
+          { profile_id: "p-pi", preference: "负责前端开发" },
+        ]}
+        hasCustomMcp
+        onChange={onChange}
+        onCreateInlineProfile={onCreateInline}
+      />,
+    );
+    expect(el.querySelector('[data-testid="bound-rank-0"]')?.textContent).toBe("主");
+    expect(el.querySelector('[data-testid="bound-rank-1"]')?.textContent).toBe("备1");
+    expect(el.querySelector('[data-testid="pi-mcp-disabled-hint"]')?.textContent).toContain(
+      "自定义 MCP 会完整保留",
+    );
+
+    // Move second item up via ↑ button
+    const upBtn = el.querySelector('button[aria-label="上移档位 Pi 备用"]') as HTMLButtonElement;
+    await act(async () => {
+      upBtn.click();
+    });
+    expect(onChange).toHaveBeenCalledWith([
+      { profile_id: "p-pi", preference: "负责前端开发" },
+      { profile_id: "p-codex", preference: "负责后端开发" },
+    ]);
+
+    // Copy from another identity
+    onChange.mockClear();
+    const copySel = el.querySelector(
+      'select[aria-label="从已有子代理复制档位列表"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(copySel, "id-other");
+      copySel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const applyBtn = el.querySelector(
+      '[data-testid="copy-identity-profiles-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      applyBtn.click();
+    });
+    expect(onChange).toHaveBeenCalledWith([
+      { profile_id: "p-pi", preference: "兜底" },
+      { profile_id: "p-codex", preference: "深度" },
+    ]);
+
+    // ModelProfileManager shows shared ref count and save-as-new when editing
+    const onDelete = vi.fn().mockResolvedValue(undefined);
+    const mgrEl = await mount(
+      <ModelProfileManager
+        agents={agents}
+        profiles={profiles}
+        identities={[otherIdent]}
+        busy={false}
+        onSaveProfile={vi.fn().mockResolvedValue(undefined)}
+        onDeleteProfile={onDelete}
+      />,
+    );
+    expect(mgrEl.textContent).toContain("被 1 个子代理共用");
+    const delBtn = mgrEl.querySelector(
+      'button[aria-label="删除档位 Codex 深度"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      delBtn.click();
+    });
+    expect(onDelete).toHaveBeenCalledWith(profiles[0], ["参考身份"]);
+    const editBtn = Array.from(mgrEl.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "编辑",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      editBtn.click();
+    });
+    expect(mgrEl.querySelector('[data-testid="save-as-new-profile-btn"]')).toBeTruthy();
+    expect(mgrEl.textContent).toContain("此档位正被 1 个子代理共用");
+  });
+
+  it("renders SubagentDrawer fallback attempt trail and system switch turn", async () => {
+    setState({
+      subagentRuns: [
+        {
+          id: "run-fb-1",
+          conversation_id: "conv-1",
+          identity_id: "id-dev",
+          identity_name: "开发",
+          profile_id: "p-ag",
+          profile_name: "Antigravity",
+          agent_id: "ag-2",
+          agent_name: "Antigravity CLI",
+          preset: "antigravity",
+          project_name: "chat",
+          cwd: "/repo",
+          mode: "read",
+          use_worktree: false,
+          title: "查前端样式",
+          prompt: "检查样式",
+          model: "gemini-pro",
+          thinking_requested: "high",
+          thinking_actual: "high",
+          status: "completed",
+          attempts: [
+            {
+              attempt_index: 1,
+              profile_id: "p-cx",
+              profile_name: "Codex 深度",
+              agent_name: "Codex",
+              model: "gpt-6.2",
+              status: "failed",
+              error_text: "quota exceeded",
+              started_at: "2026-12-07T00:00:00Z",
+              finished_at: "2026-12-07T00:00:02Z",
+            },
+            {
+              attempt_index: 2,
+              profile_id: "p-ag",
+              profile_name: "Antigravity",
+              agent_name: "Antigravity CLI",
+              model: "gemini-pro",
+              status: "completed",
+              error_text: null,
+              started_at: "2026-12-07T00:00:02Z",
+              finished_at: "2026-12-07T00:00:05Z",
+            },
+          ],
+          started_at: "2026-12-07T00:00:00Z",
+          finished_at: "2026-12-07T00:00:05Z",
+          updated_at: "2026-12-07T00:00:05Z",
+        },
+      ],
+      subagentTurns: {
+        "run-fb-1": [
+          {
+            id: "t-sys-1",
+            session_id: "run-fb-1",
+            seq: 2,
+            role: "system",
+            status: "done",
+            payload: {
+              kind: "fallback_switch",
+              text: "档位「Codex 深度」执行失败（quota exceeded），已自动回退至「Antigravity」。",
+            },
+            created_at: "2026-12-07T00:00:02Z",
+            updated_at: "2026-12-07T00:00:02Z",
+          },
+        ],
+      },
+    });
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={baseSup}
+        conversationId="conv-1"
+        hostId={baseHost.id}
+        initialRunId="run-fb-1"
+        onClose={() => {}}
+      />,
+    );
+    expect(el.querySelector('[data-testid="subagent-fallback-badge"]')?.textContent).toContain(
+      "2 次尝试",
+    );
+    expect(el.querySelector('[data-testid="subagent-attempt-trail"]')?.textContent).toMatch(
+      /Codex 深度\s+✕/,
+    );
+    expect(el.querySelector('[data-testid="subagent-attempt-trail"]')?.textContent).toMatch(
+      /Antigravity\s+✓/,
+    );
+    expect(el.querySelector('[data-testid="system-turn-fallback_switch"]')?.textContent).toContain(
+      "已自动回退至「Antigravity」",
+    );
   });
 });
 

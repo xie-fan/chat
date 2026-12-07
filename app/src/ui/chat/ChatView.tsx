@@ -491,22 +491,49 @@ export default function ChatView() {
     let cancelled = false;
     const localHost = isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
     if (localHost) {
-      void Promise.all([hostBridge.listIdentities(), hostBridge.listProjects()])
-        .then(([ids, projs]) => {
+      void Promise.all([
+        hostBridge.listIdentities(),
+        hostBridge.listProjects(),
+        hostBridge.listModelProfiles().catch(() => []),
+      ])
+        .then(([ids, projs, profs]) => {
           if (cancelled) return;
+          const profMap = new Map(profs.map((p) => [p.id, p]));
+          const agMap = new Map(s.localAgents.map((a) => [a.id, a]));
           setStarterSummary({
             host_online: true,
-            identities: ids.map((it) => ({
-              id: it.id,
-              name: it.name,
-              description: it.description,
-              model: it.model,
-              thinking_level: it.thinking_level,
-              mode: it.mode,
-              permission_policy: it.permission_policy,
-              use_worktree: it.use_worktree,
-              mcp_count: it.custom_mcp_servers?.length ?? 0,
-            })),
+            identities: ids.map((it) => {
+              const bound = (it.profiles ?? []).map((b, idx) => {
+                const p = profMap.get(b.profile_id);
+                const ag = p ? agMap.get(p.agent_id) : undefined;
+                return {
+                  order: idx + 1,
+                  profile_id: b.profile_id,
+                  profile_name: p?.name ?? b.profile_id,
+                  agent_name: ag?.name ?? null,
+                  agent_preset: ag?.preset ?? null,
+                  supports_mcp: ag?.supports_mcp,
+                  model: p?.model || ag?.default_model || "",
+                  thinking_level: p?.thinking_level || "",
+                  preference: b.preference,
+                };
+              });
+              const primary = bound[0];
+              return {
+                id: it.id,
+                name: it.name,
+                description: it.description,
+                agent_name: primary?.agent_name ?? null,
+                agent_preset: primary?.agent_preset ?? null,
+                model: primary?.model ?? it.model,
+                thinking_level: primary?.thinking_level ?? it.thinking_level,
+                profiles: bound,
+                mode: it.mode,
+                permission_policy: it.permission_policy,
+                use_worktree: it.use_worktree,
+                mcp_count: it.custom_mcp_servers?.length ?? 0,
+              };
+            }),
             projects: projs.map((p) => ({
               id: p.id,
               name: p.name,

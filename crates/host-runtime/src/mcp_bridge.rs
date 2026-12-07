@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Write};
 
 pub const SUPERVISOR_TOOL_NAMES: &[&str] = &[
     "list_capabilities",
+    "list_identities",
     "find_projects",
     "dispatch_subagent",
     "followup_subagent",
@@ -117,8 +118,13 @@ fn tool_definitions(mode: &str) -> Vec<Value> {
 fn tool_schema(name: &str) -> Value {
     let (description, properties, required) = match name {
         "list_capabilities" => (
-            "列出本地 agent、subagent、项目和扫描根目录。",
+            "列出本地 agent、模型档位、子代理身份、项目和扫描根目录。",
             json!({}),
+            json!([]),
+        ),
+        "list_identities" => (
+            "实时查询本机可用的子代理身份、各身份按主备优先级绑定的模型档位及偏好描述（派发前请先调用）。",
+            json!({"identity_id":{"type":"string"},"identity_name":{"type":"string"}}),
             json!([]),
         ),
         "find_projects" => (
@@ -127,13 +133,13 @@ fn tool_schema(name: &str) -> Value {
             json!(["query"]),
         ),
         "dispatch_subagent" => (
-            "派发 subagent。",
-            json!({"prompt":{"type":"string"},"title":{"type":"string"},"identity_id":{"type":"string"},"identity_name":{"type":"string"},"agent_id":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"},"project_id":{"type":"string"},"cwd":{"type":"string"},"mode":{"type":"string","enum":["read","write"]},"use_worktree":{"type":"boolean"},"base_branch":{"type":"string"},"permission_policy":{"type":"string","enum":["ask","auto_read","allow_all"]},"confirm_write_new_dir":{"type":"boolean"}}),
+            "派发子代理。传入 identity_name/identity_id 选用身份；可选传 profile_name/profile_id 优先选用该身份已绑定的某个模型档位（按用户点名或偏好描述匹配），不传时按列表从上到下自动主备回退；no_fallback=true 时仅尝试指定档位不回退。传入身份时禁止再传裸 agent_id/model/thinking_level 覆写。",
+            json!({"prompt":{"type":"string"},"title":{"type":"string"},"identity_id":{"type":"string"},"identity_name":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"no_fallback":{"type":"boolean"},"agent_id":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"},"project_id":{"type":"string"},"cwd":{"type":"string"},"mode":{"type":"string","enum":["read","write"]},"use_worktree":{"type":"boolean"},"base_branch":{"type":"string"},"permission_policy":{"type":"string","enum":["ask","auto_read","allow_all"]},"confirm_write_new_dir":{"type":"boolean"}}),
             json!(["prompt"]),
         ),
         "followup_subagent" => (
-            "追加 subagent 指令。",
-            json!({"run_id":{"type":"string"},"task_id":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"}}),
+            "追加 subagent 指令。已有会话沿用原接管档位续聊（不自动跨 Harness 回退）；若前次任务无会话且全部失败，可传 profile_id/profile_name 选档重试。",
+            json!({"run_id":{"type":"string"},"task_id":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"}}),
             json!(["prompt"]),
         ),
         "get_subagent" => (
@@ -234,6 +240,7 @@ async fn call_tool(params: &Value, proxy: &str, mode: &str, nonce: &str) -> Resu
 fn canonical_name(name: &str) -> &str {
     match name {
         "get_capabilities" => "list_capabilities",
+        "get_identities" => "list_identities",
         "dispatch_worker" => "dispatch_subagent",
         "followup_worker" => "followup_subagent",
         "get_task" => "get_subagent",
@@ -246,6 +253,7 @@ fn canonical_name(name: &str) -> &str {
 fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), String> {
     let path = match canonical_name(name) {
         "list_capabilities" => "list-capabilities",
+        "list_identities" => "list-identities",
         "find_projects" => "find-projects",
         "dispatch_subagent" => "dispatch-subagent",
         "followup_subagent" => "followup-subagent",
@@ -311,6 +319,15 @@ mod tests {
         ]
         .contains(n)));
         assert_eq!(canonical_name("dispatch_worker"), "dispatch_subagent");
+        assert_eq!(canonical_name("get_identities"), "list_identities");
+        assert!(SUPERVISOR_TOOL_NAMES.contains(&"list_identities"));
+        assert!(tool_definitions("supervisor")
+            .iter()
+            .any(|t| t["name"] == "list_identities"));
+        assert_eq!(
+            route("list_identities", &json!({})).unwrap().1,
+            "/v1/supervisor-tools/list-identities"
+        );
         assert_eq!(
             route("get_task", &json!({})).unwrap().1,
             "/v1/supervisor-tools/get-subagent"

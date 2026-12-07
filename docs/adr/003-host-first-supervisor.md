@@ -107,7 +107,8 @@
   - `local_agents(id TEXT PRIMARY KEY, preset TEXT, name TEXT, cmd TEXT, env_json TEXT, default_model TEXT, model_options_json TEXT, supports_mcp INTEGER, supports_supervisor INTEGER, created_at TEXT, updated_at TEXT)`
   - `scan_roots(id TEXT PRIMARY KEY, path TEXT UNIQUE, label TEXT, created_at TEXT)`
   - `projects(id TEXT PRIMARY KEY, name TEXT, path TEXT UNIQUE, description TEXT, is_favorite INTEGER, created_at TEXT, updated_at TEXT)`
-  - `subagent_identities(id TEXT PRIMARY KEY, name TEXT, description TEXT, agent_id TEXT, model TEXT, thinking_level TEXT, permission_policy TEXT, mode TEXT, use_worktree INTEGER, system_prompt TEXT, builtin_tools_json TEXT, custom_mcp_json TEXT, created_at TEXT, updated_at TEXT)`
+  - `model_profiles`（存于 `entity_json(kind='model_profile')`：`id, name, description, agent_id, model, thinking_level, created_at, updated_at`；可被多个子代理共享复用，删除前事务校验无引用）
+  - `subagent_identities(id TEXT PRIMARY KEY, name TEXT, description TEXT, agent_id TEXT, model TEXT, thinking_level TEXT, permission_policy TEXT, mode TEXT, use_worktree INTEGER, system_prompt TEXT, builtin_tools_json TEXT, custom_mcp_json TEXT, created_at TEXT, updated_at TEXT)`（权威数据存于 `entity_json(kind='identity')`，schema v2 扩展有序绑定 `profiles: [{ profile_id, preference }]` 并将主档镜像到旧单值列以兼容旧读端）
   - `brain_runs(id TEXT PRIMARY KEY, conversation_id TEXT, trigger_kind TEXT, source_client_msg_id TEXT, source_server_msg_id TEXT, status TEXT, resumed INTEGER, model TEXT, thinking_requested TEXT, thinking_actual TEXT, final_text TEXT, error_text TEXT, started_at TEXT, finished_at TEXT)`
   - `brain_events(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, conversation_id TEXT, seq INTEGER, kind TEXT, payload_json TEXT, created_at TEXT)`
   - `subagent_runs(id TEXT PRIMARY KEY, conversation_id TEXT, brain_run_id TEXT, source_client_msg_id TEXT, source_server_msg_id TEXT, identity_id TEXT, identity_name TEXT, agent_id TEXT, agent_name TEXT, preset TEXT, project_name TEXT, cwd TEXT, mode TEXT, use_worktree INTEGER, worktree_path TEXT, worktree_branch TEXT, baseline_commit TEXT, baseline_dirty_files_json TEXT, title TEXT, prompt TEXT, model TEXT, thinking_requested TEXT, thinking_actual TEXT, status TEXT, acp_session_key TEXT, summary TEXT, error_text TEXT, diff_json TEXT, elapsed_ms INTEGER, started_at TEXT, finished_at TEXT, updated_at TEXT)`
@@ -153,8 +154,8 @@
   - 定时/后台回合未调用 → 静默完成。
   - 异常/超时/连续策略拦截中止 → 一律发出可见错误行。
 - **`LocalToolExecutor` 三能力切片**：
-  - `ReadOnlyCapability`：`list_capabilities`（兼容 `get_capabilities`）、`find_projects`（仅检索预建索引 + 扫描根，规范化路径校验、跳点目录与 `.chat-worktrees`、阻断敏感目录；群聊无主机授权者按脱敏裁剪）、`get_subagent`、`read_subagent_output`（兼容 `get_task_turns`；运行中返回 `"still_running: 请结束本轮等待完成唤醒"` 并限频防原地轮询）、`read_subagent_diff`（兼容 `get_task_diff`）。
-  - `ExecutionCapability`：`dispatch_subagent`（兼容 `dispatch_worker`；支持 `identity_id / agent_id / model / thinking_level / project_id / cwd / mode / use_worktree / title / prompt`；**立即异步返回**；扫描根新发现目录首次用于 `write` 身份需审批确认）、`followup_subagent`（兼容 `followup_worker`）、`cancel_subagent`（兼容 `cancel_task`）、`schedule_wakeup`、`delegate_supervisor`。
+  - `ReadOnlyCapability`：`list_capabilities`（兼容 `get_capabilities`；非 `viewer` 对 `agents`/`profiles`/`identities` 脱敏）、`list_identities`（兼容 `get_identities`；实时返回子代理身份、有序 `ModelProfile` 列表与 `preference`，非 `viewer` 返回 403）、`find_projects`（仅检索预建索引 + 扫描根，规范化路径校验、跳点目录与 `.chat-worktrees`、阻断敏感目录；群聊无主机授权者按脱敏裁剪）、`get_subagent`、`read_subagent_output`（兼容 `get_task_turns`；运行中返回 `"still_running: 请结束本轮等待完成唤醒"` 并限频防原地轮询）、`read_subagent_diff`（兼容 `get_task_diff`）。
+  - `ExecutionCapability`：`dispatch_subagent`（兼容 `dispatch_worker`；支持 `identity_id / identity_name / profile_id / profile_name / no_fallback / project_id / cwd / mode / use_worktree / title / prompt`，传入身份时禁止裸 `agent_id / model / thinking_level` 覆写，查不到身份返回 400；**立即异步返回**；单 `run_id` 内多 attempt 自动回退且 `write` 模式仅无副作用前回退；扫描根新发现目录首次用于 `write` 身份需审批确认）、`followup_subagent`（兼容 `followup_worker`；已有 `acp_session_key` 按 `run.agent_id` 快照续聊，不跨 Harness 回退）、`cancel_subagent`（兼容 `cancel_task`）、`schedule_wakeup`、`delegate_supervisor`。
   - `MessagingCapability`：`post_message`、`request_approval`（**非阻塞**，立即返回 `{ approval_id, status: "pending" }`）。
 - **工具幂等账本**：热池崩溃降级冷启重试 1 次时，按 `(brain_run_id, tool_name, canonical_args_hash)` 直接回放已执行副作用（`dispatch_subagent` / `post_message` / `delegate_supervisor`），不重复派活或刷屏。
 - **分级策略与隔离**：
@@ -163,7 +164,7 @@
   - 第三方 MCP 按 `allowed_global_mcp_prefixes` 放行，未放行返回 `reject_once`（ACP 权限应答无文本通道，引导语写入 prompt）并在步骤条显式提示「已拦截工具 XXX」，连续拦截达 `max_blocked_tool_calls`（默认 5）才中止并输出可见错误。
 - **B：ACP 常驻热进程池（`Connection / Session / Turn` 三层）**：
   - 按 `conversation_id` 隔离进程（私聊独立、每个群独立）；
-  - 空闲 TTL 默认 15 分钟回收、每 20 轮滚动重建；冷启拼包器包含「L0 `profile_md` + 常用项目/身份摘要 + 最近 16 条来源会话消息 + 活跃/最近子代理账本 + 本轮触发事件」；
+  - 空闲 TTL 默认 15 分钟回收、每 20 轮滚动重建；冷启拼包器包含「L0 `profile_md` + 常用项目摘要 + 最近 16 条来源会话消息 + 活跃/最近子代理账本 + 本轮触发事件」，子代理身份与档位偏好改由主管调用 `list_identities` 实时查询（配置变更后通过内存 `config_version` 在热会话提示刷新）；
   - Windows 使用 **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** 托管全部常驻与子代理进程树 + `host-pids.json` 启动清扫，杜绝托盘退出或自动更新遗留孤儿进程；
   - 极简 `SupervisorDriver` trait（`execute_turn` / `invalidate_session`），本期实现 `AcpWarmDriver`（B），后续直接挂 `DirectApiDriver`（A）。
 - **写隔离**：`read` 身份同目录自由并发；`write` 身份默认**同目录串行写锁 + 运行前 Git/文件基线快照**（Diff 仅展示本轮新增变更，不混入用户未提交改动）；`use_worktree = true` 作为显式选项（带进程内锁、跳扫描、支持清理与合回）。

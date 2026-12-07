@@ -115,6 +115,7 @@ function state(patch: Partial<AppState> = {}): AppState {
     supervisors: [],
     hostGrants: {},
     localAgents: [],
+    modelProfiles: [],
     subagentIdentities: [],
     localProjects: [],
     scanRoots: [],

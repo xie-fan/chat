@@ -16,7 +16,8 @@ export interface SupervisorStepBarProps {
 /**
  * 主管聊天内实时步骤条：
  * - 运行中：紧凑单行展示当前动作、实际生效思考档位与实时耗时，完成后由最终回复自动收起；
- * - 异常态：保留红色显式报错行，使用 role="alert" 通知并提供「查看原因」入口。
+ * - 异常态：保留红色显式报错行，使用 role="alert" 通知；
+ * - 传入 onOpenBrain 时，点击步骤条本身（除「停止」/关闭按钮外）即可在侧边栏查看详细情况。
  */
 export const SupervisorStepBar = memo(function SupervisorStepBar({
   supervisorName,
@@ -29,6 +30,11 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
 }: SupervisorStepBarProps) {
   const isError = Boolean(activity.is_error || activity.phase === "error");
   const isCancelling = cancelling || activity.phase === "cancelling";
+  const hasOpen = Boolean(onOpenBrain);
+  const hasCancel = !isError && Boolean(onCancel);
+  const hasDismiss = isError && Boolean(onDismissError);
+  const hasActions = hasCancel || hasDismiss;
+  const triggerHint = isError ? "查看错误原因" : "查看主管推理详情";
   const thinking = formatThinkingBadge(
     activity.thinking_requested,
     activity.thinking_actual,
@@ -52,7 +58,7 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
 
   return (
     <div
-      className={`sup-step-bar${isError ? " is-error" : ""}${compactError && isError ? " is-compact" : ""}`}
+      className={`sup-step-bar${isError ? " is-error" : ""}${compactError && isError ? " is-compact" : ""}${hasOpen ? " is-clickable" : ""}`}
       data-testid="supervisor-step-bar"
       role={isError ? "alert" : "status"}
       aria-live={isError ? "assertive" : "off"}
@@ -61,8 +67,24 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
         className={`sup-step-dot${isError ? " is-error" : " is-pulse"}`}
         aria-hidden="true"
       />
-      <span className="sup-step-who">{supervisorName}</span>
-      <span className="sup-step-label">{activity.label}</span>
+      {hasOpen ? (
+        <button
+          type="button"
+          className="sup-step-trigger"
+          data-testid="supervisor-step-trigger"
+          onClick={onOpenBrain}
+          title={triggerHint}
+          aria-label={`${supervisorName} ${activity.label}，${triggerHint}`}
+        >
+          <span className="sup-step-who">{supervisorName}</span>
+          <span className="sup-step-label">{activity.label}</span>
+        </button>
+      ) : (
+        <>
+          <span className="sup-step-who">{supervisorName}</span>
+          <span className="sup-step-label">{activity.label}</span>
+        </>
+      )}
       {thinking && (
         <span
           className={`sup-step-chip${thinking.includes("→") ? " is-warn" : ""}`}
@@ -85,39 +107,32 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
           {activity.detail}
         </span>
       )}
-      <span className="sup-step-actions">
-        {!isError && onCancel && (
-          <button
-            type="button"
-            className="sup-step-link is-danger"
-            data-testid="supervisor-step-cancel"
-            disabled={isCancelling}
-            onClick={onCancel}
-            title="停止当前主管执行轮次"
-          >
-            {isCancelling ? "停止中…" : "停止"}
-          </button>
-        )}
-        {onOpenBrain && (
-          <button
-            type="button"
-            className="sup-step-link"
-            onClick={onOpenBrain}
-          >
-            {isError ? "查看原因" : "推理"}
-          </button>
-        )}
-        {isError && onDismissError && (
-          <button
-            type="button"
-            className="sup-step-link"
-            aria-label="关闭错误提示"
-            onClick={onDismissError}
-          >
-            ✕
-          </button>
-        )}
-      </span>
+      {hasActions && (
+        <span className="sup-step-actions">
+          {hasCancel && (
+            <button
+              type="button"
+              className="sup-step-link is-danger"
+              data-testid="supervisor-step-cancel"
+              disabled={isCancelling}
+              onClick={onCancel}
+              title="停止当前主管执行轮次"
+            >
+              {isCancelling ? "停止中…" : "停止"}
+            </button>
+          )}
+          {hasDismiss && (
+            <button
+              type="button"
+              className="sup-step-link"
+              aria-label="关闭错误提示"
+              onClick={onDismissError}
+            >
+              ✕
+            </button>
+          )}
+        </span>
+      )}
     </div>
   );
 });

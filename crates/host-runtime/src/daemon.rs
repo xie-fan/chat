@@ -8,10 +8,12 @@ use crate::dirs;
 use crate::job_object::{PidRegistry, ProcessJobGuard};
 use crate::security::{self, ExecGateOptions};
 use crate::store::{
-    ApprovalRequest, CachedMessage, GrantEntry, HostStore, LocalAgent, LocalPolicy, PendingReply,
-    ProcessedMessage, Project, ScanRoot, SubagentIdentity, SubagentRun, SupervisorLocalConfig,
+    ApprovalRequest, CachedMessage, GrantEntry, HostStore, IdentityProfileBinding, LocalAgent,
+    LocalPolicy, ModelProfile, PendingReply, ProcessedMessage, Project, ScanRoot, SubagentIdentity,
+    SubagentRun, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
+use crate::tools::serialize_model_profile_view;
 use crate::{host_data_dir, http_client};
 use chrono::Utc;
 use futures_util::future::BoxFuture;
@@ -1494,42 +1496,68 @@ impl HostRuntime {
             "supervisor_summary" => {
                 // 仅返回脱敏后的只读摘要：绝不暴露 cmd / env / MCP 凭证或宿主机绝对路径。
                 let all_agents = self.store.list_agents()?;
-                let agent_meta: HashMap<String, (String, String)> = all_agents
+                let agents_by_id: HashMap<String, LocalAgent> = all_agents
                     .iter()
-                    .map(|a| (a.id.clone(), (a.name.clone(), a.preset.clone())))
+                    .map(|a| (a.id.clone(), a.clone()))
+                    .collect();
+                let all_profiles = self.store.list_model_profiles()?;
+                let profiles_by_id: HashMap<String, ModelProfile> = all_profiles
+                    .iter()
+                    .map(|p| (p.id.clone(), p.clone()))
                     .collect();
                 let sup_cfg = self.store.config().unwrap_or_default();
                 let (sup_agent_name, sup_agent_preset) = sup_cfg
                     .agent_id
                     .as_deref()
-                    .and_then(|id| agent_meta.get(id))
-                    .map(|(n, p)| (Some(n.clone()), Some(p.clone())))
+                    .and_then(|id| agents_by_id.get(id))
+                    .map(|a| (Some(a.name.clone()), Some(a.preset.clone())))
                     .unwrap_or((None, None));
                 let identities: Vec<Value> = self
                     .store
                     .list_identities()?
                     .into_iter()
                     .map(|it| {
-                        let (ag_name, ag_preset) = it
-                            .agent_id
-                            .as_deref()
-                            .and_then(|id| agent_meta.get(id))
-                            .map(|(n, p)| (Some(n.clone()), Some(p.clone())))
-                            .unwrap_or((None, None));
+                        let resolved = self.store.resolve_identity_profiles(
+                            &it,
+                            &profiles_by_id,
+                            &agents_by_id,
+                        );
+                        let primary = resolved.first();
+                        let profile_items: Vec<Value> = resolved
+                            .iter()
+                            .map(|p| {
+                                json!({
+                                    "order": p.order,
+                                    "profile_id": p.profile_id,
+                                    "profile_name": p.profile_name,
+                                    "agent_name": p.agent_name,
+                                    "agent_preset": p.agent_preset,
+                                    "supports_mcp": p.supports_mcp,
+                                    "model": p.model,
+                                    "thinking_level": p.thinking_level,
+                                    "preference": p.preference,
+                                })
+                            })
+                            .collect();
                         json!({
                             "id": it.id,
                             "name": it.name,
                             "description": it.description,
-                            "agent_name": ag_name,
-                            "agent_preset": ag_preset,
-                            "model": it.model,
-                            "thinking_level": it.thinking_level,
+                            "agent_name": primary.and_then(|p| p.agent_name.clone()),
+                            "agent_preset": primary.and_then(|p| p.agent_preset.clone()),
+                            "model": primary.map(|p| p.model.clone()).unwrap_or_else(|| it.model.clone()),
+                            "thinking_level": primary.map(|p| p.thinking_level.clone()).unwrap_or_else(|| it.thinking_level.clone()),
+                            "profiles": profile_items,
                             "mode": it.mode,
                             "permission_policy": it.permission_policy,
                             "use_worktree": it.use_worktree,
                             "mcp_count": it.custom_mcp_servers.len(),
                         })
                     })
+                    .collect();
+                let model_profiles_summary: Vec<Value> = all_profiles
+                    .iter()
+                    .map(|p| serialize_model_profile_view(p, &agents_by_id))
                     .collect();
                 let projects: Vec<Value> = self
                     .store
@@ -1589,6 +1617,7 @@ impl HostRuntime {
                     .collect();
                 Ok(json!({
                     "identities": identities,
+                    "model_profiles": model_profiles_summary,
                     "projects": projects,
                     "scan_roots_count": scan_roots_count,
                     "schedules": schedules,
@@ -1814,11 +1843,14 @@ const CLI_USAGE: &str = "\
   chat-host agent list
   chat-host agent add --preset <codex|antigravity|claude|pi|custom> --name <NAME> --cmd <CMD> [--id <ID>] [--model <MODEL>]
   chat-host agent remove <ID>
+  chat-host model-profile list
+  chat-host model-profile add --name <NAME> --agent <AGENT_ID> [--id <ID>] [--model <MODEL>] [--thinking <LEVEL>] [--desc <DESC>]
+  chat-host model-profile remove <ID>
   chat-host project list
   chat-host project add --path <PATH> [--name <NAME>] [--desc <DESC>] [--favorite]
   chat-host project remove <ID>
   chat-host identity list
-  chat-host identity add --name <NAME> --agent <AGENT_ID> [--mode <read|write>] [--policy <ask|auto_read|allow_all>] [--thinking <LEVEL>] [--model <MODEL>] [--desc <DESC>] [--prompt <TEXT>] [--worktree]
+  chat-host identity add --name <NAME> (--profile <ID_OR_NAME[=PREF]>... | --agent <AGENT_ID> [--model <MODEL>] [--thinking <LEVEL>]) [--mode <read|write>] [--policy <ask|auto_read|allow_all>] [--desc <DESC>] [--prompt <TEXT>] [--worktree]
   chat-host identity remove <ID>
   chat-host supervisor show
   chat-host supervisor set [--agent <AGENT_ID>] [--model <MODEL>] [--thinking <LEVEL>] [--profile <TEXT>]";
@@ -1853,6 +1885,16 @@ enum CliAction {
         model: Option<String>,
     },
     AgentRemove(String),
+    ModelProfileList,
+    ModelProfileAdd {
+        id: Option<String>,
+        name: String,
+        agent_id: String,
+        model: String,
+        thinking: String,
+        desc: String,
+    },
+    ModelProfileRemove(String),
     ProjectList,
     ProjectAdd {
         path: String,
@@ -1864,7 +1906,8 @@ enum CliAction {
     IdentityList,
     IdentityAdd {
         name: String,
-        agent_id: String,
+        profiles: Vec<(String, String)>,
+        agent_id: Option<String>,
         mode: String,
         policy: String,
         thinking: String,
@@ -2040,11 +2083,43 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
             }
             _ => Err("project 子命令仅支持 list | add | remove <ID>".into()),
         },
+        "model-profile" => match rest.first().map(String::as_str) {
+            Some("list") if rest.len() == 1 => Ok(CliAction::ModelProfileList),
+            Some("remove") if rest.len() == 2 => Ok(CliAction::ModelProfileRemove(rest[1].clone())),
+            Some("add") => {
+                let (mut id, mut name, mut agent_id) = (None, None, None);
+                let (mut model, mut thinking, mut desc) =
+                    (String::new(), "high".to_string(), String::new());
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--id" => id = Some(next_flag_val(rest, &mut i, "--id")?),
+                        "--name" => name = Some(next_flag_val(rest, &mut i, "--name")?),
+                        "--agent" => agent_id = Some(next_flag_val(rest, &mut i, "--agent")?),
+                        "--model" => model = next_flag_val(rest, &mut i, "--model")?,
+                        "--thinking" => thinking = next_flag_val(rest, &mut i, "--thinking")?,
+                        "--desc" => desc = next_flag_val(rest, &mut i, "--desc")?,
+                        other => return Err(format!("model-profile add 未知参数：{other}")),
+                    }
+                    i += 1;
+                }
+                Ok(CliAction::ModelProfileAdd {
+                    id,
+                    name: name.ok_or("model-profile add 缺少 --name")?,
+                    agent_id: agent_id.ok_or("model-profile add 缺少 --agent <AGENT_ID>")?,
+                    model,
+                    thinking,
+                    desc,
+                })
+            }
+            _ => Err("model-profile 子命令仅支持 list | add | remove <ID>".into()),
+        },
         "identity" => match rest.first().map(String::as_str) {
             Some("list") if rest.len() == 1 => Ok(CliAction::IdentityList),
             Some("remove") if rest.len() == 2 => Ok(CliAction::IdentityRemove(rest[1].clone())),
             Some("add") => {
                 let (mut name, mut agent_id) = (None, None);
+                let mut profiles: Vec<(String, String)> = Vec::new();
                 let (mut mode, mut policy, mut thinking) =
                     ("read".to_string(), "auto_read".to_string(), "high".to_string());
                 let (mut model, mut desc, mut prompt, mut worktree) =
@@ -2053,6 +2128,17 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
                 while i < rest.len() {
                     match rest[i].as_str() {
                         "--name" => name = Some(next_flag_val(rest, &mut i, "--name")?),
+                        "--profile" => {
+                            let raw = next_flag_val(rest, &mut i, "--profile")?;
+                            let (key, pref) = raw
+                                .split_once('=')
+                                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                                .unwrap_or_else(|| (raw.trim().to_string(), String::new()));
+                            if key.is_empty() {
+                                return Err("--profile 不能为空".into());
+                            }
+                            profiles.push((key, pref));
+                        }
                         "--agent" => agent_id = Some(next_flag_val(rest, &mut i, "--agent")?),
                         "--mode" => mode = next_flag_val(rest, &mut i, "--mode")?,
                         "--policy" => policy = next_flag_val(rest, &mut i, "--policy")?,
@@ -2073,9 +2159,16 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
                         "--policy 仅支持 ask / auto_read / allow_all，收到：{policy}"
                     ));
                 }
+                if profiles.is_empty() && agent_id.is_none() {
+                    return Err(
+                        "identity add 必须指定至少一个 --profile <ID_OR_NAME[=PREF]>（或兼容参数 --agent <AGENT_ID>）"
+                            .into(),
+                    );
+                }
                 Ok(CliAction::IdentityAdd {
                     name: name.ok_or("identity add 缺少 --name")?,
-                    agent_id: agent_id.ok_or("identity add 缺少 --agent <AGENT_ID>")?,
+                    profiles,
+                    agent_id,
                     mode,
                     policy,
                     thinking,
@@ -2250,6 +2343,48 @@ fn run_cli_init(
 
     if with_defaults {
         if let Some(default_aid) = first_sup_agent.or_else(|| agents.first().map(|a| a.id.clone())) {
+            let default_agent_name = agents
+                .iter()
+                .find(|a| a.id == default_aid)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| default_aid.clone());
+            // 先创建或复用 1 个共享默认模型档位，供 Coder 与 Reviewer 共同引用。
+            let existing_profiles = store.list_model_profiles()?;
+            let shared_profile_id = if let Some(found) = existing_profiles.iter().find(|p| {
+                p.agent_id == default_aid
+                    && p.model.trim().is_empty()
+                    && p.thinking_level.eq_ignore_ascii_case("high")
+            }) {
+                found.id.clone()
+            } else {
+                let base_name = format!("{default_agent_name} · high");
+                let mut candidate = base_name.clone();
+                let mut suffix = 2usize;
+                while existing_profiles
+                    .iter()
+                    .any(|p| p.name.trim().eq_ignore_ascii_case(&candidate))
+                {
+                    candidate = format!("{base_name} #{suffix}");
+                    suffix += 1;
+                }
+                let pid = if existing_profiles.iter().any(|p| p.id == "prof-default") {
+                    format!("prof-{}", Uuid::new_v4())
+                } else {
+                    "prof-default".to_string()
+                };
+                store.upsert_model_profile(&ModelProfile {
+                    id: pid.clone(),
+                    name: candidate.clone(),
+                    description: "默认共享模型档位".into(),
+                    agent_id: default_aid.clone(),
+                    model: String::new(),
+                    thinking_level: "high".into(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                })?;
+                println!("[chat-host] 已创建默认模型档位：{candidate} ({pid})");
+                pid
+            };
             let existing = store.list_identities()?;
             for (id, name, desc, mode, prompt) in [
                 (
@@ -2277,6 +2412,10 @@ fn run_cli_init(
                     agent_id: Some(default_aid.clone()),
                     model: String::new(),
                     thinking_level: "high".into(),
+                    profiles: vec![IdentityProfileBinding {
+                        profile_id: shared_profile_id.clone(),
+                        preference: String::new(),
+                    }],
                     permission_policy: "auto_read".into(),
                     mode: mode.into(),
                     use_worktree: false,
@@ -2286,10 +2425,12 @@ fn run_cli_init(
                     created_at: now_iso.clone(),
                     updated_at: now_iso.clone(),
                 })?;
-                println!("[chat-host] 已创建默认子代理身份：{name} ({mode}, auto_read)");
+                println!(
+                    "[chat-host] 已创建默认子代理：{name} ({mode}, auto_read, profile={shared_profile_id})"
+                );
             }
         } else {
-            eprintln!("[chat-host] 警告：未探测到可用本机 Agent，跳过默认子代理身份创建。");
+            eprintln!("[chat-host] 警告：未探测到可用本机 Agent，跳过默认子代理创建。");
         }
     }
 
@@ -2332,6 +2473,7 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 if cfg.thinking_level.is_empty() { "(default)" } else { &cfg.thinking_level }
             );
             println!("agents: {}", store.list_agents()?.len());
+            println!("model_profiles: {}", store.list_model_profiles()?.len());
             println!("identities: {}", store.list_identities()?.len());
             println!("projects: {}", store.list_projects()?.len());
             println!("scan_roots: {}", store.list_scan_roots()?.len());
@@ -2422,22 +2564,104 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             println!("已删除项目：{id}");
             Ok(())
         }
-        CliAction::IdentityList => {
-            for x in store.list_identities()? {
+        CliAction::ModelProfileList => {
+            let agents_by_id: HashMap<String, LocalAgent> = store
+                .list_agents()?
+                .into_iter()
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            let idents = store.list_identities()?;
+            for p in store.list_model_profiles()? {
+                let ag_label = agents_by_id
+                    .get(&p.agent_id)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or("(missing)");
+                let refs = idents
+                    .iter()
+                    .filter(|i| i.profiles.iter().any(|b| b.profile_id == p.id))
+                    .count();
                 println!(
-                    "{}\t{}\tmode={}\tpolicy={}\tagent={}\tthinking={}",
-                    x.id,
-                    x.name,
-                    x.mode,
-                    x.permission_policy,
-                    x.agent_id.as_deref().unwrap_or("-"),
-                    x.thinking_level
+                    "{}\t{}\tagent={}({})\tmodel={}\tthinking={}\trefs={}",
+                    p.id,
+                    p.name,
+                    ag_label,
+                    p.agent_id,
+                    if p.model.is_empty() { "(default)" } else { &p.model },
+                    if p.thinking_level.is_empty() { "(default)" } else { &p.thinking_level },
+                    refs
+                );
+            }
+            Ok(())
+        }
+        CliAction::ModelProfileAdd {
+            id,
+            name,
+            agent_id,
+            model,
+            thinking,
+            desc,
+        } => {
+            let pid = id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("prof-{}", Uuid::new_v4()));
+            let existing = store.get_model_profile(&pid)?;
+            store.upsert_model_profile(&ModelProfile {
+                id: pid.clone(),
+                name: name.clone(),
+                description: desc,
+                agent_id,
+                model,
+                thinking_level: thinking,
+                created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now_iso.clone()),
+                updated_at: now_iso,
+            })?;
+            println!("已保存模型档位：{name} ({pid})");
+            Ok(())
+        }
+        CliAction::ModelProfileRemove(id) => {
+            store.delete_model_profile(&id)?;
+            println!("已删除模型档位：{id}");
+            Ok(())
+        }
+        CliAction::IdentityList => {
+            let profiles_by_id: HashMap<String, ModelProfile> = store
+                .list_model_profiles()?
+                .into_iter()
+                .map(|p| (p.id.clone(), p))
+                .collect();
+            let agents_by_id: HashMap<String, LocalAgent> = store
+                .list_agents()?
+                .into_iter()
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            for x in store.list_identities()? {
+                let resolved = store.resolve_identity_profiles(&x, &profiles_by_id, &agents_by_id);
+                let chain = if resolved.is_empty() {
+                    "-".to_string()
+                } else {
+                    resolved
+                        .iter()
+                        .map(|p| {
+                            if p.preference.is_empty() {
+                                format!("{}:{}", p.order, p.profile_name)
+                            } else {
+                                format!("{}:{}({})", p.order, p.profile_name, p.preference)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                };
+                println!(
+                    "{}\t{}\tmode={}\tpolicy={}\tprofiles=[{}]",
+                    x.id, x.name, x.mode, x.permission_policy, chain
                 );
             }
             Ok(())
         }
         CliAction::IdentityAdd {
             name,
+            profiles,
             agent_id,
             mode,
             policy,
@@ -2447,17 +2671,84 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             prompt,
             worktree,
         } => {
-            if store.get_agent(&agent_id)?.is_none() {
-                return Err(format!("指定的 Agent 不存在：{agent_id}（请先执行 chat-host agent list）"));
-            }
+            let all_profiles = store.list_model_profiles()?;
+            let bindings: Vec<IdentityProfileBinding> = if !profiles.is_empty() {
+                let mut out = Vec::with_capacity(profiles.len());
+                for (key, pref) in profiles {
+                    let found = all_profiles
+                        .iter()
+                        .find(|p| p.id == key || p.name.trim().eq_ignore_ascii_case(&key))
+                        .ok_or_else(|| {
+                            format!(
+                                "指定的模型档位不存在：{key}（请先执行 chat-host model-profile list）"
+                            )
+                        })?;
+                    out.push(IdentityProfileBinding {
+                        profile_id: found.id.clone(),
+                        preference: pref,
+                    });
+                }
+                out
+            } else {
+                let aid = agent_id.ok_or("identity add 缺少 --profile 或 --agent")?;
+                let Some(ag) = store.get_agent(&aid)? else {
+                    return Err(format!(
+                        "指定的 Agent 不存在：{aid}（请先执行 chat-host agent list）"
+                    ));
+                };
+                let existing_match = all_profiles.iter().find(|p| {
+                    p.agent_id == aid
+                        && p.model.trim() == model.trim()
+                        && p.thinking_level.trim().eq_ignore_ascii_case(thinking.trim())
+                });
+                let pid = if let Some(found) = existing_match {
+                    found.id.clone()
+                } else {
+                    let mut parts = vec![ag.name.clone()];
+                    if !model.trim().is_empty() {
+                        parts.push(model.trim().to_string());
+                    }
+                    if !thinking.trim().is_empty() {
+                        parts.push(thinking.trim().to_string());
+                    }
+                    let base = parts.join(" · ");
+                    let mut pname = base.clone();
+                    let mut n = 2usize;
+                    while all_profiles
+                        .iter()
+                        .any(|p| p.name.trim().eq_ignore_ascii_case(&pname))
+                    {
+                        pname = format!("{base} #{n}");
+                        n += 1;
+                    }
+                    let pid = format!("prof-{}", Uuid::new_v4());
+                    store.upsert_model_profile(&ModelProfile {
+                        id: pid.clone(),
+                        name: pname.clone(),
+                        description: String::new(),
+                        agent_id: aid.clone(),
+                        model: model.clone(),
+                        thinking_level: thinking.clone(),
+                        created_at: now_iso.clone(),
+                        updated_at: now_iso.clone(),
+                    })?;
+                    println!("已自动创建模型档位：{pname} ({pid})");
+                    pid
+                };
+                vec![IdentityProfileBinding {
+                    profile_id: pid,
+                    preference: String::new(),
+                }]
+            };
             let iid = format!("ident-{}", Uuid::new_v4());
             store.upsert_identity(&SubagentIdentity {
                 id: iid.clone(),
                 name: name.clone(),
                 description: desc,
-                agent_id: Some(agent_id),
-                model,
-                thinking_level: thinking,
+                agent_id: None,
+                model: String::new(),
+                thinking_level: String::new(),
+                profiles: bindings,
                 permission_policy: policy,
                 mode,
                 use_worktree: worktree,
@@ -2467,7 +2758,7 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 created_at: now_iso.clone(),
                 updated_at: now_iso,
             })?;
-            println!("已保存子代理身份：{name} ({iid})");
+            println!("已保存子代理：{name} ({iid})");
             Ok(())
         }
         CliAction::IdentityRemove(id) => {

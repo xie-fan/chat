@@ -51,6 +51,7 @@ function baseState(): AppState {
     supervisors: [],
     hostGrants: {},
     localAgents: [],
+    modelProfiles: [],
     subagentIdentities: [],
     localProjects: [],
     scanRoots: [],

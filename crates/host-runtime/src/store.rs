@@ -4,11 +4,15 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
+use uuid::Uuid;
 
 fn now() -> String {
     Utc::now().to_rfc3339()
@@ -25,6 +29,9 @@ pub struct HostStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
     lock: Arc<File>,
     pub data_dir: PathBuf,
+    config_version: Arc<AtomicU64>,
+    identities_seen_ver: Arc<Mutex<HashMap<String, u64>>>,
+    turn_seq_reserved: Arc<Mutex<HashMap<String, i64>>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupervisorLocalConfig {
@@ -169,13 +176,65 @@ pub struct CustomMcpServer {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct ModelProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub agent_id: String,
+    pub model: String,
+    pub thinking_level: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IdentityProfileBinding {
+    pub profile_id: String,
+    pub preference: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ResolvedIdentityProfile {
+    pub order: usize,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub description: String,
+    pub agent_id: String,
+    pub agent_name: Option<String>,
+    pub agent_preset: Option<String>,
+    pub supports_mcp: bool,
+    pub model: String,
+    pub thinking_level: String,
+    pub preference: String,
+    pub missing_profile: bool,
+    pub missing_agent: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SubagentAttempt {
+    pub attempt_index: u32,
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub agent_id: Option<String>,
+    pub agent_name: String,
+    pub model: String,
+    pub status: String,
+    pub error_text: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SubagentIdentity {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// 旧版单值字段（保留以兼容旧库读取与降级镜像；新逻辑以 `profiles` 为准）
     pub agent_id: Option<String>,
     pub model: String,
     pub thinking_level: String,
+    /// 按主备优先级排序的模型档位绑定列表（index 0 为主档）
+    pub profiles: Vec<IdentityProfileBinding>,
     pub permission_policy: String,
     pub mode: String,
     pub use_worktree: bool,
@@ -224,6 +283,8 @@ pub struct SubagentRun {
     pub source_server_msg_id: Option<String>,
     pub identity_id: Option<String>,
     pub identity_name: String,
+    pub profile_id: Option<String>,
+    pub profile_name: String,
     pub agent_id: Option<String>,
     pub agent_name: String,
     pub preset: String,
@@ -246,6 +307,7 @@ pub struct SubagentRun {
     pub error_text: Option<String>,
     pub diff: Value,
     pub elapsed_ms: Option<i64>,
+    pub attempts: Vec<SubagentAttempt>,
     pub started_at: String,
     pub finished_at: Option<String>,
     pub updated_at: String,
@@ -461,11 +523,53 @@ impl HostStore {
             [now()],
         )
         .map_err(|e| e.to_string())?;
+        let has_v2 = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = 2",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .is_some();
+        if !has_v2 {
+            if let Err(e) = migrate_v2_model_profiles(&conn) {
+                eprintln!("[host-runtime] 警告：schema v2 模型档位迁移跳过（不阻塞启动）：{e}");
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             lock: Arc::new(lock),
             data_dir: data_dir.to_path_buf(),
+            config_version: Arc::new(AtomicU64::new(1)),
+            identities_seen_ver: Arc::new(Mutex::new(HashMap::new())),
+            turn_seq_reserved: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+    pub fn config_version(&self) -> u64 {
+        self.config_version.load(Ordering::Acquire)
+    }
+    pub fn bump_config_version(&self) -> u64 {
+        self.config_version.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// 记录指定会话最近一次通过 `list_identities` / `list_capabilities` 观察到的配置版本。
+    pub fn record_identities_seen(&self, conversation_id: &str, version: u64) {
+        if conversation_id.trim().is_empty() {
+            return;
+        }
+        self.identities_seen_ver
+            .lock()
+            .unwrap()
+            .insert(conversation_id.to_string(), version);
+    }
+    /// 若该会话曾查询过身份配置，且之后本机 Agent/档位/身份发生过变更，返回 `true`。
+    pub fn identities_stale_for(&self, conversation_id: &str) -> bool {
+        let cur = self.config_version();
+        self.identities_seen_ver
+            .lock()
+            .unwrap()
+            .get(conversation_id)
+            .is_some_and(|seen| *seen < cur)
     }
     pub fn open_default() -> Result<Self, String> {
         Self::open(&crate::host_data_dir())
@@ -719,10 +823,118 @@ impl HostStore {
         self.get_entity("agent", id)
     }
     pub fn upsert_agent(&self, a: &LocalAgent) -> Result<(), String> {
-        self.put_entity("agent", &a.id, a)
+        self.put_entity("agent", &a.id, a)?;
+        self.bump_config_version();
+        Ok(())
     }
     pub fn delete_agent(&self, id: &str) -> Result<(), String> {
-        self.delete_entity("agent", id)
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let profiles: Vec<ModelProfile> = list_entities_conn(&tx, "model_profile")?;
+        let profile_refs: Vec<String> = profiles
+            .into_iter()
+            .filter(|p| p.agent_id == id)
+            .map(|p| p.name)
+            .collect();
+        if !profile_refs.is_empty() {
+            return Err(format!(
+                "本机 Agent 仍被以下模型档位引用，无法删除：{}",
+                profile_refs.join("、")
+            ));
+        }
+        let identities: Vec<SubagentIdentity> = list_entities_conn(&tx, "identity")?;
+        let legacy_refs: Vec<String> = identities
+            .into_iter()
+            .filter(|i| i.profiles.is_empty() && i.agent_id.as_deref() == Some(id))
+            .map(|i| i.name)
+            .collect();
+        if !legacy_refs.is_empty() {
+            return Err(format!(
+                "本机 Agent 仍被以下子代理引用，无法删除：{}",
+                legacy_refs.join("、")
+            ));
+        }
+        delete_entity_conn(&tx, "agent", id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(db);
+        self.bump_config_version();
+        Ok(())
+    }
+
+    pub fn list_model_profiles(&self) -> Result<Vec<ModelProfile>, String> {
+        self.list_entities("model_profile", None)
+    }
+    pub fn get_model_profile(&self, id: &str) -> Result<Option<ModelProfile>, String> {
+        self.get_entity("model_profile", id)
+    }
+    pub fn find_model_profile_by_name(&self, name: &str) -> Result<Option<ModelProfile>, String> {
+        let needle = name.trim();
+        Ok(self
+            .list_model_profiles()?
+            .into_iter()
+            .find(|x| x.name.trim().eq_ignore_ascii_case(needle)))
+    }
+    pub fn upsert_model_profile(&self, p: &ModelProfile) -> Result<(), String> {
+        let name = p.name.trim();
+        if name.is_empty() {
+            return Err("模型档位名称不能为空".into());
+        }
+        let agent_id = p.agent_id.trim();
+        if agent_id.is_empty() {
+            return Err("模型档位必须绑定一个本机 Agent".into());
+        }
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if get_entity_conn::<LocalAgent>(&tx, "agent", agent_id)?.is_none() {
+            return Err(format!("指定的本机 Agent 不存在：{agent_id}"));
+        }
+        let existing: Vec<ModelProfile> = list_entities_conn(&tx, "model_profile")?;
+        if existing
+            .iter()
+            .any(|x| x.id != p.id && x.name.trim().eq_ignore_ascii_case(name))
+        {
+            return Err(format!("已存在同名模型档位：{name}"));
+        }
+        let mut normalized = p.clone();
+        normalized.name = name.to_string();
+        normalized.description = p.description.trim().to_string();
+        normalized.agent_id = agent_id.to_string();
+        normalized.model = p.model.trim().to_string();
+        normalized.thinking_level = p.thinking_level.trim().to_string();
+        put_entity_conn(&tx, "model_profile", &normalized.id, &normalized)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(db);
+        self.bump_config_version();
+        Ok(())
+    }
+    pub fn delete_model_profile(&self, id: &str) -> Result<(), String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let identities: Vec<SubagentIdentity> = list_entities_conn(&tx, "identity")?;
+        let refs: Vec<String> = identities
+            .into_iter()
+            .filter(|i| i.profiles.iter().any(|b| b.profile_id == id))
+            .map(|i| i.name)
+            .collect();
+        if !refs.is_empty() {
+            return Err(format!(
+                "模型档位仍被以下子代理引用，无法删除：{}",
+                refs.join("、")
+            ));
+        }
+        delete_entity_conn(&tx, "model_profile", id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(db);
+        self.bump_config_version();
+        Ok(())
+    }
+    pub fn resolve_identity_profiles(
+        &self,
+        ident: &SubagentIdentity,
+        profiles_by_id: &HashMap<String, ModelProfile>,
+        agents_by_id: &HashMap<String, LocalAgent>,
+    ) -> Vec<ResolvedIdentityProfile> {
+        resolve_identity_profiles_pure(ident, profiles_by_id, agents_by_id)
     }
     pub fn upsert_scan_root(&self, r: &ScanRoot) -> Result<(), String> {
         self.db()
@@ -800,10 +1012,69 @@ impl HostStore {
             .find(|x| x.name.trim().eq_ignore_ascii_case(name.trim())))
     }
     pub fn upsert_identity(&self, x: &SubagentIdentity) -> Result<(), String> {
-        self.put_entity("identity", &x.id, x)
+        let name = x.name.trim();
+        if name.is_empty() {
+            return Err("子代理名称不能为空".into());
+        }
+        if x.profiles.is_empty() {
+            return Err("请至少为子代理绑定 1 个模型档位".into());
+        }
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let existing: Vec<SubagentIdentity> = list_entities_conn(&tx, "identity")?;
+        if existing
+            .iter()
+            .any(|it| it.id != x.id && it.name.trim().eq_ignore_ascii_case(name))
+        {
+            return Err(format!("已存在同名子代理：{name}"));
+        }
+        let all_profiles: HashMap<String, ModelProfile> =
+            list_entities_conn::<ModelProfile>(&tx, "model_profile")?
+                .into_iter()
+                .map(|p| (p.id.clone(), p))
+                .collect();
+        let mut seen = HashSet::new();
+        let mut cleaned_bindings = Vec::with_capacity(x.profiles.len());
+        for b in &x.profiles {
+            let pid = b.profile_id.trim();
+            if pid.is_empty() {
+                return Err("模型档位绑定缺少 profile_id".into());
+            }
+            if !seen.insert(pid.to_string()) {
+                return Err(format!("同一子代理不能重复绑定模型档位：{pid}"));
+            }
+            if !all_profiles.contains_key(pid) {
+                return Err(format!("绑定的模型档位不存在：{pid}"));
+            }
+            cleaned_bindings.push(IdentityProfileBinding {
+                profile_id: pid.to_string(),
+                preference: b.preference.trim().to_string(),
+            });
+        }
+        let mut normalized = x.clone();
+        normalized.name = name.to_string();
+        normalized.description = x.description.trim().to_string();
+        normalized.profiles = cleaned_bindings;
+        // 镜像主档字段到旧版单值列，保持向后读兼容。
+        if let Some(primary) = normalized
+            .profiles
+            .first()
+            .and_then(|b| all_profiles.get(&b.profile_id))
+        {
+            normalized.agent_id = Some(primary.agent_id.clone());
+            normalized.model = primary.model.clone();
+            normalized.thinking_level = primary.thinking_level.clone();
+        }
+        put_entity_conn(&tx, "identity", &normalized.id, &normalized)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(db);
+        self.bump_config_version();
+        Ok(())
     }
     pub fn delete_identity(&self, id: &str) -> Result<(), String> {
-        self.delete_entity("identity", id)
+        self.delete_entity("identity", id)?;
+        self.bump_config_version();
+        Ok(())
     }
     pub fn get_brain_run(&self, id: &str) -> Result<Option<BrainRun>, String> {
         self.get_entity("brain_run", id)
@@ -916,6 +1187,20 @@ impl HostStore {
             if run.finished_at.is_none() {
                 run.finished_at = Some(now.to_string());
             }
+            for attempt in &mut run.attempts {
+                if matches!(
+                    attempt.status.as_str(),
+                    "pending" | "queued" | "running" | "waiting_approval"
+                ) {
+                    attempt.status = "failed".into();
+                    if attempt.error_text.as_deref().unwrap_or("").is_empty() {
+                        attempt.error_text = Some("宿主重启，任务已中断".into());
+                    }
+                    if attempt.finished_at.is_none() {
+                        attempt.finished_at = Some(now.to_string());
+                    }
+                }
+            }
             run.updated_at = now.to_string();
             self.upsert_subagent_run(&run)?;
             // 同步收口该 run 下残留的未终态子轮次，避免 UI 在已失败任务中继续显示转圈与打字光标。
@@ -952,7 +1237,14 @@ impl HostStore {
         Ok((sub_count, brain_count))
     }
     pub fn upsert_subagent_turn(&self, x: &SubagentTurn) -> Result<(), String> {
-        self.put_entity("subagent_turn", &x.id, x)
+        let db = self.db();
+        put_entity_conn(&db, "subagent_turn", &x.id, x)?;
+        let mut cache = self.turn_seq_reserved.lock().unwrap();
+        let entry = cache.entry(x.session_id.clone()).or_insert(0);
+        if x.seq > *entry {
+            *entry = x.seq;
+        }
+        Ok(())
     }
     pub fn list_subagent_turns(
         &self,
@@ -966,14 +1258,41 @@ impl HostStore {
         v.truncate(limit);
         Ok(v)
     }
+    /// 在 SQLite 连接互斥锁内原子分配递增的 `subagent_turn` 序号，避免并发写入撞号。
     pub fn next_subagent_turn_seq(&self, run_id: &str) -> Result<i64, String> {
-        Ok(self
-            .list_subagent_turns(run_id, None, usize::MAX)?
-            .iter()
+        let db = self.db();
+        let db_max = list_entities_conn::<SubagentTurn>(&db, "subagent_turn")?
+            .into_iter()
+            .filter(|x| x.session_id == run_id)
             .map(|x| x.seq)
             .max()
-            .unwrap_or(0)
-            + 1)
+            .unwrap_or(0);
+        let mut cache = self.turn_seq_reserved.lock().unwrap();
+        let prev = cache.get(run_id).copied().unwrap_or(0).max(db_max);
+        let next = prev + 1;
+        cache.insert(run_id.to_string(), next);
+        Ok(next)
+    }
+    /// 将指定 `subagent_run` 下所有尚未决断的审批置为 `cancelled`，返回被取消的审批列表。
+    pub fn cancel_pending_approvals_for_run(
+        &self,
+        run_id: &str,
+        decided_at: &str,
+    ) -> Result<Vec<ApprovalRequest>, String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut cancelled = Vec::new();
+        for mut appr in list_entities_conn::<ApprovalRequest>(&tx, "approval")? {
+            if appr.subagent_run_id.as_deref() == Some(run_id) && appr.status == "pending" {
+                appr.status = "cancelled".into();
+                appr.decided_by = Some("system".into());
+                appr.decided_at = Some(decided_at.to_string());
+                put_entity_conn(&tx, "approval", &appr.id, &appr)?;
+                cancelled.push(appr);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(cancelled)
     }
     pub fn upsert_approval(&self, x: &ApprovalRequest) -> Result<(), String> {
         self.put_entity("approval", &x.id, x)
@@ -1381,6 +1700,312 @@ impl HostStore {
     }
 }
 
+fn put_entity_conn<T: Serialize>(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+    value: &T,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)
+         ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at",
+        params![kind, id, encode(value), now()],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn get_entity_conn<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+) -> Result<Option<T>, String> {
+    conn.query_row(
+        "SELECT payload FROM entity_json WHERE kind=?1 AND id=?2",
+        params![kind, id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+    .and_then(|v| v.map(|s| decode(&s)).transpose())
+}
+
+fn list_entities_conn<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<Vec<T>, String> {
+    let mut st = conn
+        .prepare("SELECT payload FROM entity_json WHERE kind=?1 ORDER BY updated_at DESC")
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([kind], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(decode(&row.map_err(|e| e.to_string())?)?);
+    }
+    Ok(out)
+}
+
+fn list_entities_conn_tolerant<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+) -> Result<Vec<T>, String> {
+    let mut st = conn
+        .prepare("SELECT id, payload FROM entity_json WHERE kind=?1 ORDER BY updated_at DESC")
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, raw) = row.map_err(|e| e.to_string())?;
+        match decode::<T>(&raw) {
+            Ok(v) => out.push(v),
+            Err(e) => eprintln!(
+                "[host-runtime] 警告：跳过损坏的 entity_json 行 (kind={kind}, id={id})：{e}"
+            ),
+        }
+    }
+    Ok(out)
+}
+
+fn delete_entity_conn(conn: &Connection, kind: &str, id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM entity_json WHERE kind=?1 AND id=?2",
+        params![kind, id],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub fn agent_effective_supports_mcp(agent: &LocalAgent) -> bool {
+    let is_pi = agent.preset.eq_ignore_ascii_case("pi")
+        || agent.cmd.to_ascii_lowercase().contains("--mode rpc");
+    agent.supports_mcp && !is_pi
+}
+
+pub fn resolve_identity_profiles_pure(
+    ident: &SubagentIdentity,
+    profiles_by_id: &HashMap<String, ModelProfile>,
+    agents_by_id: &HashMap<String, LocalAgent>,
+) -> Vec<ResolvedIdentityProfile> {
+    if !ident.profiles.is_empty() {
+        return ident
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(idx, binding)| match profiles_by_id.get(&binding.profile_id) {
+                Some(prof) => match agents_by_id.get(&prof.agent_id) {
+                    Some(ag) => ResolvedIdentityProfile {
+                        order: idx + 1,
+                        profile_id: prof.id.clone(),
+                        profile_name: prof.name.clone(),
+                        description: prof.description.clone(),
+                        agent_id: prof.agent_id.clone(),
+                        agent_name: Some(ag.name.clone()),
+                        agent_preset: Some(ag.preset.clone()),
+                        supports_mcp: agent_effective_supports_mcp(ag),
+                        model: if prof.model.trim().is_empty() {
+                            ag.default_model.clone().unwrap_or_default()
+                        } else {
+                            prof.model.clone()
+                        },
+                        thinking_level: prof.thinking_level.clone(),
+                        preference: binding.preference.clone(),
+                        missing_profile: false,
+                        missing_agent: false,
+                    },
+                    None => ResolvedIdentityProfile {
+                        order: idx + 1,
+                        profile_id: prof.id.clone(),
+                        profile_name: prof.name.clone(),
+                        description: prof.description.clone(),
+                        agent_id: prof.agent_id.clone(),
+                        agent_name: None,
+                        agent_preset: None,
+                        supports_mcp: false,
+                        model: prof.model.clone(),
+                        thinking_level: prof.thinking_level.clone(),
+                        preference: binding.preference.clone(),
+                        missing_profile: false,
+                        missing_agent: true,
+                    },
+                },
+                None => ResolvedIdentityProfile {
+                    order: idx + 1,
+                    profile_id: binding.profile_id.clone(),
+                    profile_name: format!("（已删除档位 {}）", binding.profile_id),
+                    description: String::new(),
+                    agent_id: String::new(),
+                    agent_name: None,
+                    agent_preset: None,
+                    supports_mcp: false,
+                    model: String::new(),
+                    thinking_level: String::new(),
+                    preference: binding.preference.clone(),
+                    missing_profile: true,
+                    missing_agent: true,
+                },
+            })
+            .collect();
+    }
+    // 兼容未迁移的旧版单值身份（例如迁移时宿主尚无任何 LocalAgent）
+    if let Some(ref aid) = ident.agent_id.as_ref().filter(|s| !s.trim().is_empty()) {
+        let ag = agents_by_id.get(aid.as_str());
+        return vec![ResolvedIdentityProfile {
+            order: 1,
+            profile_id: String::new(),
+            profile_name: ag
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "默认配置".into()),
+            description: String::new(),
+            agent_id: (*aid).clone(),
+            agent_name: ag.map(|a| a.name.clone()),
+            agent_preset: ag.map(|a| a.preset.clone()),
+            supports_mcp: ag.is_some_and(agent_effective_supports_mcp),
+            model: if ident.model.trim().is_empty() {
+                ag.and_then(|a| a.default_model.clone()).unwrap_or_default()
+            } else {
+                ident.model.clone()
+            },
+            thinking_level: ident.thinking_level.clone(),
+            preference: String::new(),
+            missing_profile: true,
+            missing_agent: ag.is_none(),
+        }];
+    }
+    Vec::new()
+}
+
+fn unique_profile_name(base: &str, used_lower: &mut HashSet<String>) -> String {
+    let trimmed = base.trim();
+    let candidate = if trimmed.is_empty() {
+        "默认档位".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if used_lower.insert(candidate.to_ascii_lowercase()) {
+        return candidate;
+    }
+    for n in 2..=10000 {
+        let next = format!("{candidate} #{n}");
+        if used_lower.insert(next.to_ascii_lowercase()) {
+            return next;
+        }
+    }
+    let fallback = format!("{candidate}-{}", Uuid::new_v4());
+    used_lower.insert(fallback.to_ascii_lowercase());
+    fallback
+}
+
+/// 单事务幂等迁移（schema v2）：将旧版 `SubagentIdentity` 的单值 `(agent_id, model, thinking_level)`
+/// 按三元组去重抽取为可复用 `ModelProfile` 并回填 `profiles`。
+fn migrate_v2_model_profiles(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let agents: Vec<LocalAgent> = list_entities_conn_tolerant(&tx, "agent")?;
+    let agents_by_id: HashMap<String, LocalAgent> =
+        agents.iter().map(|a| (a.id.clone(), a.clone())).collect();
+    let fallback_agent_id = agents.first().map(|a| a.id.clone());
+
+    let existing_profiles: Vec<ModelProfile> = list_entities_conn_tolerant(&tx, "model_profile")?;
+    let mut used_names: HashSet<String> = existing_profiles
+        .iter()
+        .map(|p| p.name.trim().to_ascii_lowercase())
+        .collect();
+    let mut dedup: HashMap<(String, String, String), String> = existing_profiles
+        .iter()
+        .map(|p| {
+            (
+                (
+                    p.agent_id.trim().to_string(),
+                    p.model.trim().to_string(),
+                    p.thinking_level.trim().to_ascii_lowercase(),
+                ),
+                p.id.clone(),
+            )
+        })
+        .collect();
+
+    let identities: Vec<SubagentIdentity> = list_entities_conn_tolerant(&tx, "identity")?;
+    let ts = now();
+    let mut created_profiles = 0usize;
+    let mut migrated_identities = 0usize;
+
+    for mut ident in identities {
+        if !ident.profiles.is_empty() {
+            continue;
+        }
+        let Some(aid) = ident
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| fallback_agent_id.clone())
+        else {
+            // 既没有旧 agent_id，宿主也尚无任何 LocalAgent：跳过不强行造空档位。
+            continue;
+        };
+        let model = ident.model.trim().to_string();
+        let thinking = ident.thinking_level.trim().to_string();
+        let key = (aid.clone(), model.clone(), thinking.to_ascii_lowercase());
+        let profile_id = if let Some(existing_id) = dedup.get(&key) {
+            existing_id.clone()
+        } else {
+            let agent_label = agents_by_id
+                .get(&aid)
+                .map(|a| a.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("已删除 Agent ({})", &aid.chars().take(8).collect::<String>()));
+            let mut parts = vec![agent_label];
+            if !model.is_empty() {
+                parts.push(model.clone());
+            }
+            if !thinking.is_empty() {
+                parts.push(thinking.clone());
+            }
+            let base_name = parts.join(" · ");
+            let name = unique_profile_name(&base_name, &mut used_names);
+            let pid = format!("prof-{}", Uuid::new_v4());
+            let prof = ModelProfile {
+                id: pid.clone(),
+                name,
+                description: String::new(),
+                agent_id: aid.clone(),
+                model: model.clone(),
+                thinking_level: thinking.clone(),
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+            };
+            put_entity_conn(&tx, "model_profile", &prof.id, &prof)?;
+            dedup.insert(key, pid.clone());
+            created_profiles += 1;
+            pid
+        };
+        ident.agent_id = Some(aid);
+        ident.model = model;
+        ident.thinking_level = thinking;
+        ident.profiles = vec![IdentityProfileBinding {
+            profile_id,
+            preference: String::new(),
+        }];
+        ident.updated_at = ts.clone();
+        put_entity_conn(&tx, "identity", &ident.id, &ident)?;
+        migrated_identities += 1;
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
+        [ts],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if created_profiles > 0 || migrated_identities > 0 {
+        eprintln!(
+            "[host-runtime] schema v2 迁移完成：抽取模型档位 {created_profiles} 个，更新子代理 {migrated_identities} 个。"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1513,6 +2138,8 @@ mod tests {
                 source_server_msg_id: None,
                 identity_id: None,
                 identity_name: "Rev".into(),
+                profile_id: None,
+                profile_name: String::new(),
                 agent_id: None,
                 agent_name: "Codex".into(),
                 preset: "codex".into(),
@@ -1539,6 +2166,7 @@ mod tests {
                 error_text: None,
                 diff: Value::Null,
                 elapsed_ms: None,
+                attempts: vec![],
                 started_at: format!("2026-12-05T10:00:0{i}Z"),
                 finished_at: None,
                 updated_at: ts.clone(),
@@ -1623,6 +2251,248 @@ mod tests {
         assert_eq!(direct.id, "ds-legacy");
         assert!(direct.diff.is_null());
         assert!(!direct.running);
+    }
+
+    #[test]
+    fn v2_migration_deduplicates_handles_none_dangling_corrupt_and_is_idempotent() {
+        let dir = temp_dir("mig-v2");
+        {
+            let conn = Connection::open(dir.join("host-runtime.db")).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (1, '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            let ag = LocalAgent {
+                id: "ag-1".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            };
+            put_entity_conn(&conn, "agent", &ag.id, &ag).unwrap();
+            for (id, name, aid, model, think) in [
+                ("id-1", "Coder", Some("ag-1"), "gpt-6.2", "high"),
+                ("id-2", "Reviewer", Some("ag-1"), "gpt-6.2", "high"),
+                ("id-3", "NoAgent", None, "", "medium"),
+                ("id-4", "Dangling", Some("ag-deleted"), "claude-4", "max"),
+            ] {
+                let row = json!({
+                    "id": id,
+                    "name": name,
+                    "description": "",
+                    "agent_id": aid,
+                    "model": model,
+                    "thinking_level": think,
+                    "permission_policy": "auto_read",
+                    "mode": "read",
+                    "use_worktree": false,
+                    "system_prompt": "",
+                    "builtin_tools": ["report_progress"],
+                    "custom_mcp_servers": [],
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "updated_at": "2026-12-01T00:00:00Z"
+                });
+                conn.execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('identity',?1,?2,'2026-12-01','2026-12-01')",
+                    params![id, row.to_string()],
+                )
+                .unwrap();
+            }
+            // 插入一条损坏 JSON 行：迁移必须跳过而不是让 open 失败
+            conn.execute(
+                "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('identity','id-bad','{broken','2026-12-01','2026-12-01')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = HostStore::open(&dir).expect("open must succeed despite corrupt row");
+        // 清理损坏行后核验实体
+        store.delete_entity("identity", "id-bad").unwrap();
+        let profiles = store.list_model_profiles().unwrap();
+        // (ag-1, gpt-6.2, high) 被 id-1 和 id-2 去重共用；(ag-1, "", medium) 给 id-3；(ag-deleted, claude-4, max) 给 id-4
+        assert_eq!(profiles.len(), 3);
+        let id1 = store.get_identity("id-1").unwrap().unwrap();
+        let id2 = store.get_identity("id-2").unwrap().unwrap();
+        let id3 = store.get_identity("id-3").unwrap().unwrap();
+        let id4 = store.get_identity("id-4").unwrap().unwrap();
+        assert_eq!(id1.profiles.len(), 1);
+        assert_eq!(id1.profiles[0].profile_id, id2.profiles[0].profile_id);
+        assert_eq!(id3.profiles.len(), 1);
+        assert_eq!(id3.agent_id.as_deref(), Some("ag-1"));
+        assert_eq!(id4.profiles.len(), 1);
+        drop(store);
+
+        // 重开必须幂等，档位数量不变
+        let store2 = HostStore::open(&dir).unwrap();
+        assert_eq!(store2.list_model_profiles().unwrap().len(), 3);
+        drop(store2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_profile_identity_integrity_version_and_atomic_seq() {
+        let dir = temp_dir("integrity");
+        let store = HostStore::open(&dir).unwrap();
+        let v0 = store.config_version();
+        store
+            .upsert_agent(&LocalAgent {
+                id: "ag-1".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.config_version() > v0);
+
+        // 缺少或不存在的 agent 拒绝
+        assert!(store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-bad".into(),
+                name: "Bad".into(),
+                agent_id: "ag-missing".into(),
+                ..Default::default()
+            })
+            .is_err());
+
+        store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-1".into(),
+                name: "Codex 深度".into(),
+                agent_id: "ag-1".into(),
+                model: "gpt-6.2".into(),
+                thinking_level: "max".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // 大小写不敏感重名拒绝
+        assert!(store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-dup".into(),
+                name: "codex 深度".into(),
+                agent_id: "ag-1".into(),
+                ..Default::default()
+            })
+            .is_err());
+
+        // 删除被档位引用的 Agent 被阻断
+        let err_ag = store.delete_agent("ag-1").unwrap_err();
+        assert!(err_ag.contains("Codex 深度"));
+
+        // 空绑定与重复绑定拒绝
+        assert!(store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-empty".into(),
+                name: "Empty".into(),
+                profiles: vec![],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-dup".into(),
+                name: "Dup".into(),
+                profiles: vec![
+                    IdentityProfileBinding { profile_id: "p-1".into(), preference: "".into() },
+                    IdentityProfileBinding { profile_id: "p-1".into(), preference: "again".into() },
+                ],
+                ..Default::default()
+            })
+            .is_err());
+
+        store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-dev".into(),
+                name: "开发".into(),
+                mode: "write".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-1".into(),
+                    preference: "负责后端开发".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        // 镜像主档到旧单值列
+        let saved = store.get_identity("id-dev").unwrap().unwrap();
+        assert_eq!(saved.agent_id.as_deref(), Some("ag-1"));
+        assert_eq!(saved.model, "gpt-6.2");
+        assert_eq!(saved.thinking_level, "max");
+
+        // 同名身份拒绝
+        assert!(store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-dev-2".into(),
+                name: "开发".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-1".into(),
+                    preference: "".into(),
+                }],
+                ..Default::default()
+            })
+            .is_err());
+
+        // 删除被身份引用的档位被阻断
+        let err_prof = store.delete_model_profile("p-1").unwrap_err();
+        assert!(err_prof.contains("开发"));
+
+        // config_version 过期追踪
+        let seen = store.config_version();
+        store.record_identities_seen("conv-1", seen);
+        assert!(!store.identities_stale_for("conv-1"));
+        store.bump_config_version();
+        assert!(store.identities_stale_for("conv-1"));
+        assert!(!store.identities_stale_for("conv-never-seen"));
+
+        // 原子递增 subagent_turn_seq
+        let s1 = store.next_subagent_turn_seq("run-seq").unwrap();
+        let s2 = store.next_subagent_turn_seq("run-seq").unwrap();
+        assert_eq!((s1, s2), (1, 2));
+
+        // 清理 run 残留审批 + recover_stale_runs 收口进行中 attempt
+        store
+            .upsert_approval(&ApprovalRequest {
+                id: "ap-1".into(),
+                conversation_id: "conv-1".into(),
+                subagent_run_id: Some("run-stale".into()),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let cancelled = store
+            .cancel_pending_approvals_for_run("run-stale", "2026-12-07T00:00:00Z")
+            .unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(store.get_approval("ap-1").unwrap().unwrap().status, "cancelled");
+
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-stale".into(),
+                conversation_id: "conv-1".into(),
+                status: "running".into(),
+                attempts: vec![SubagentAttempt {
+                    attempt_index: 1,
+                    profile_name: "Codex 深度".into(),
+                    status: "running".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        store.recover_stale_runs("2026-12-07T00:01:00Z").unwrap();
+        let recovered = store.get_subagent_run("run-stale").unwrap().unwrap();
+        assert_eq!(recovered.attempts[0].status, "failed");
+        assert!(recovered.attempts[0].finished_at.is_some());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 impl Drop for HostStore {

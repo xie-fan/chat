@@ -28,6 +28,7 @@ function isStandaloneTurn(t: AcpTurn): boolean {
   return (
     t.role === "user" ||
     t.role === "agent_text" ||
+    t.role === "system" ||
     (t.role === "permission" && t.status === "pending")
   );
 }
@@ -794,6 +795,23 @@ export const AcpTurnItem = memo(function AcpTurnItem({
       return <PermissionTurnCard turn={turn} onReply={onReplyPermission} />;
     case "terminal_out":
       return <TerminalOutTurnCard turn={turn} />;
+    case "system": {
+      const kind = typeof turn.payload?.kind === "string" ? turn.payload.kind : "info";
+      const text =
+        typeof turn.payload?.text === "string" && turn.payload.text.trim()
+          ? turn.payload.text
+          : "系统事件";
+      return (
+        <div
+          className={`acp-system-note${kind === "fallback_switch" ? " is-fallback" : kind === "mcp_skipped" ? " is-warn" : ""}`}
+          data-testid={`system-turn-${kind}`}
+          role="status"
+        >
+          <AlertCircleIcon size={13} />
+          <span>{text}</span>
+        </div>
+      );
+    }
     case "agent_text":
     default:
       return <AgentTextTurn turn={turn} onPreviewFilePath={onPreviewFilePath} />;
