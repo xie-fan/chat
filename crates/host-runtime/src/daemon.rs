@@ -2124,6 +2124,7 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
                     ("read".to_string(), "auto_read".to_string(), "high".to_string());
                 let (mut model, mut desc, mut prompt, mut worktree) =
                     (String::new(), String::new(), String::new(), false);
+                let (mut model_set, mut thinking_set) = (false, false);
                 let mut i = 1;
                 while i < rest.len() {
                     match rest[i].as_str() {
@@ -2142,8 +2143,14 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
                         "--agent" => agent_id = Some(next_flag_val(rest, &mut i, "--agent")?),
                         "--mode" => mode = next_flag_val(rest, &mut i, "--mode")?,
                         "--policy" => policy = next_flag_val(rest, &mut i, "--policy")?,
-                        "--thinking" => thinking = next_flag_val(rest, &mut i, "--thinking")?,
-                        "--model" => model = next_flag_val(rest, &mut i, "--model")?,
+                        "--thinking" => {
+                            thinking = next_flag_val(rest, &mut i, "--thinking")?;
+                            thinking_set = true;
+                        }
+                        "--model" => {
+                            model = next_flag_val(rest, &mut i, "--model")?;
+                            model_set = true;
+                        }
                         "--desc" => desc = next_flag_val(rest, &mut i, "--desc")?,
                         "--prompt" => prompt = next_flag_val(rest, &mut i, "--prompt")?,
                         "--worktree" => worktree = true,
@@ -2158,6 +2165,12 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
                     return Err(format!(
                         "--policy 仅支持 ask / auto_read / allow_all，收到：{policy}"
                     ));
+                }
+                if !profiles.is_empty() && (agent_id.is_some() || model_set || thinking_set) {
+                    return Err(
+                        "identity add 中 --profile 与兼容参数 --agent / --model / --thinking 互斥，请仅使用其中一组"
+                            .into(),
+                    );
                 }
                 if profiles.is_empty() && agent_id.is_none() {
                     return Err(
@@ -2672,12 +2685,19 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             worktree,
         } => {
             let all_profiles = store.list_model_profiles()?;
+            let mut auto_profile: Option<ModelProfile> = None;
             let bindings: Vec<IdentityProfileBinding> = if !profiles.is_empty() {
                 let mut out = Vec::with_capacity(profiles.len());
                 for (key, pref) in profiles {
+                    // 优先按精确 ID 匹配，未命中再按忽略大小写的名称匹配，避免同名覆盖精确 ID。
                     let found = all_profiles
                         .iter()
-                        .find(|p| p.id == key || p.name.trim().eq_ignore_ascii_case(&key))
+                        .find(|p| p.id == key)
+                        .or_else(|| {
+                            all_profiles
+                                .iter()
+                                .find(|p| p.name.trim().eq_ignore_ascii_case(&key))
+                        })
                         .ok_or_else(|| {
                             format!(
                                 "指定的模型档位不存在：{key}（请先执行 chat-host model-profile list）"
@@ -2722,17 +2742,16 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                         n += 1;
                     }
                     let pid = format!("prof-{}", Uuid::new_v4());
-                    store.upsert_model_profile(&ModelProfile {
+                    auto_profile = Some(ModelProfile {
                         id: pid.clone(),
-                        name: pname.clone(),
+                        name: pname,
                         description: String::new(),
                         agent_id: aid.clone(),
                         model: model.clone(),
                         thinking_level: thinking.clone(),
                         created_at: now_iso.clone(),
                         updated_at: now_iso.clone(),
-                    })?;
-                    println!("已自动创建模型档位：{pname} ({pid})");
+                    });
                     pid
                 };
                 vec![IdentityProfileBinding {
@@ -2741,7 +2760,7 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 }]
             };
             let iid = format!("ident-{}", Uuid::new_v4());
-            store.upsert_identity(&SubagentIdentity {
+            let ident = SubagentIdentity {
                 id: iid.clone(),
                 name: name.clone(),
                 description: desc,
@@ -2757,7 +2776,11 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 custom_mcp_servers: Vec::new(),
                 created_at: now_iso.clone(),
                 updated_at: now_iso,
-            })?;
+            };
+            store.upsert_identity_with_profile(auto_profile.as_ref(), &ident)?;
+            if let Some(ap) = auto_profile {
+                println!("已自动创建模型档位：{} ({})", ap.name, ap.id);
+            }
             println!("已保存子代理：{name} ({iid})");
             Ok(())
         }
@@ -3274,8 +3297,83 @@ mod tests {
             .collect();
         assert!(parse_cli_args(&missing_code).is_err());
 
+        // identity add 禁止混传 --profile 与兼容参数 --agent / --model / --thinking
+        let mix_agent: Vec<String> = [
+            "chat-host", "identity", "add", "--name", "dev", "--profile", "p1", "--agent", "a1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(parse_cli_args(&mix_agent).is_err());
+
+        let mix_model: Vec<String> = [
+            "chat-host", "identity", "add", "--name", "dev", "--profile", "p1", "--model", "m1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(parse_cli_args(&mix_model).is_err());
+
+        let mix_thinking: Vec<String> = [
+            "chat-host", "identity", "add", "--name", "dev", "--profile", "p1", "--thinking", "low",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(parse_cli_args(&mix_thinking).is_err());
+
         assert!(is_fatal_ws_close_code(4003));
         assert!(!is_fatal_ws_close_code(1013));
+    }
+
+    #[test]
+    fn identity_add_profile_prefers_exact_id_over_colliding_name() {
+        let dir = std::env::temp_dir().join(format!("chat-cli-id-{}", Uuid::new_v4()));
+        let store = HostStore::open(&dir).unwrap();
+        store
+            .upsert_agent(&LocalAgent {
+                id: "ag-1".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // 档位 A 的 name 恰好等于档位 B 的 id
+        store
+            .upsert_model_profile(&ModelProfile {
+                id: "prof-a".into(),
+                name: "prof-b".into(),
+                agent_id: "ag-1".into(),
+                model: "model-a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_model_profile(&ModelProfile {
+                id: "prof-b".into(),
+                name: "真正的 B".into(),
+                agent_id: "ag-1".into(),
+                model: "model-b".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+
+        let args: Vec<String> = [
+            "chat-host",
+            "identity", "add", "--name", "精确ID测试", "--profile", "prof-b=后端",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let action = parse_cli_args(&args).unwrap();
+        execute_cli_store_action(action, &dir).unwrap();
+        let store = HostStore::open(&dir).unwrap();
+        let ident = store.find_identity_by_name("精确ID测试").unwrap().unwrap();
+        assert_eq!(ident.profiles[0].profile_id, "prof-b");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

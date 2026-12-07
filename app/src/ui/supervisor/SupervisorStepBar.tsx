@@ -62,6 +62,16 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
       data-testid="supervisor-step-bar"
       role={isError ? "alert" : "status"}
       aria-live={isError ? "assertive" : "off"}
+      onClick={
+        hasOpen
+          ? (e) => {
+              const target = e.target as HTMLElement | null;
+              if (target?.closest("button, a, input, select, textarea")) return;
+              if (window.getSelection()?.toString()) return;
+              onOpenBrain?.();
+            }
+          : undefined
+      }
     >
       <span
         className={`sup-step-dot${isError ? " is-error" : " is-pulse"}`}

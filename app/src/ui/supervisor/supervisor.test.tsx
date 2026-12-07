@@ -1106,4 +1106,109 @@ describe("echo-driven store reducers & preview helpers", () => {
       [null, 12],
     ]);
   });
+
+  it("IdentityProfileBinder async inline create preserves concurrent binding edits", async () => {
+    const agents = [
+      {
+        id: "ag-codex",
+        preset: "codex",
+        name: "Codex CLI",
+        cmd: "codex-acp",
+        env: {},
+        default_model: "gpt-6.2",
+        model_options: ["gpt-6.2"],
+        supports_mcp: true,
+        supports_supervisor: true,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    ];
+    const profiles = [
+      {
+        id: "p-1",
+        name: "档位一",
+        description: "",
+        agent_id: "ag-codex",
+        model: "gpt-6.2",
+        thinking_level: "high",
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    ];
+    let resolveCreate!: (p: (typeof profiles)[number]) => void;
+    const onCreateInline = vi.fn(
+      () =>
+        new Promise<(typeof profiles)[number]>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    const changes: Array<Array<{ profile_id: string; preference: string }>> = [];
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const r = createRoot(hostEl);
+    const renderWith = async (bindings: Array<{ profile_id: string; preference: string }>) => {
+      await act(async () => {
+        r.render(
+          <IdentityProfileBinder
+            agents={agents}
+            profiles={profiles}
+            otherIdentities={[]}
+            bindings={bindings}
+            hasCustomMcp={false}
+            onChange={(next) => {
+              changes.push(next);
+            }}
+            onCreateInlineProfile={onCreateInline}
+          />,
+        );
+      });
+    };
+    try {
+      await renderWith([{ profile_id: "p-1", preference: "旧偏好" }]);
+      const openBtn = Array.from(hostEl.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("新建档位"),
+      ) as HTMLButtonElement;
+      await act(async () => openBtn.click());
+      const nameInput = hostEl.querySelector('input[placeholder*="Codex"]') as HTMLInputElement;
+      const setNative = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value",
+      )!.set!;
+      await act(async () => {
+        setNative.call(nameInput, "档位二");
+        nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const saveBtn = Array.from(hostEl.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("创建并绑定"),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        saveBtn.click();
+      });
+      expect(onCreateInline).toHaveBeenCalledTimes(1);
+
+      // 模拟异步创建等待期间，父层 bindings 已被用户修改为「新偏好」
+      await renderWith([{ profile_id: "p-1", preference: "新偏好" }]);
+
+      await act(async () => {
+        resolveCreate({
+          id: "p-2",
+          name: "档位二",
+          description: "",
+          agent_id: "ag-codex",
+          model: "gpt-6.2",
+          thinking_level: "high",
+          created_at: "2026-12-07T00:00:00Z",
+          updated_at: "2026-12-07T00:00:00Z",
+        });
+      });
+
+      expect(changes[changes.length - 1]).toEqual([
+        { profile_id: "p-1", preference: "新偏好" },
+        { profile_id: "p-2", preference: "" },
+      ]);
+    } finally {
+      await act(async () => r.unmount());
+      hostEl.remove();
+    }
+  });
 });

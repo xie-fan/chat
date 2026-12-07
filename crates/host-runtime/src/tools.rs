@@ -78,6 +78,7 @@ pub trait SubagentRuntimeHooks: Send + Sync {
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>>;
+    #[allow(clippy::too_many_arguments)]
     fn followup_subagent_with_profile(
         &self,
         ctx: ToolCallContext,
@@ -85,10 +86,11 @@ pub trait SubagentRuntimeHooks: Send + Sync {
         prompt: String,
         profile_id: Option<String>,
         profile_name: Option<String>,
+        no_fallback: bool,
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>> {
-        let _ = (profile_id, profile_name);
+        let _ = (profile_id, profile_name, no_fallback);
         self.followup_subagent(ctx, run_id, prompt, model, thinking_level)
     }
     fn cancel_subagent(
@@ -514,22 +516,23 @@ impl ReadOnlyCapability {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e })),
         };
-        if let Some(iid) = body
+        let req_iid = body
             .get("identity_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(iid) = req_iid {
             identities.retain(|x| x.id == iid);
         }
-        if let Some(iname) = body
+        let req_iname = body
             .get("identity_name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(iname) = req_iname {
             identities.retain(|x| x.name.trim().eq_ignore_ascii_case(iname));
         }
+        let is_filtered = req_iid.is_some() || req_iname.is_some();
         let agents_by_id: HashMap<String, LocalAgent> =
             agents.into_iter().map(|a| (a.id.clone(), a)).collect();
         let profiles_by_id: HashMap<String, ModelProfile> =
@@ -542,7 +545,10 @@ impl ReadOnlyCapability {
             .iter()
             .map(|p| serialize_model_profile_view(p, &agents_by_id))
             .collect();
-        self.store.record_identities_seen(&ctx.conversation_id, ver);
+        // 仅在返回完整身份列表时推进整个会话的已读配置版本，避免按单身份过滤（甚至未命中）掩盖其他身份的过期提示。
+        if !is_filtered {
+            self.store.record_identities_seen(&ctx.conversation_id, ver);
+        }
         (
             200,
             json!({
@@ -647,7 +653,7 @@ impl ReadOnlyCapability {
             .map(|r| {
                 json!({
                     "run_id": r.id,
-                    "identity_name": r.identity_name,
+                    "identity_name": if can_view { r.identity_name } else { String::new() },
                     "profile_name": if can_view { r.profile_name } else { String::new() },
                     "project_name": if can_view { r.project_name } else { "[redacted]".into() },
                     "title": r.title,
@@ -887,6 +893,10 @@ impl ExecutionCapability {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let no_fallback = body
+            .get("no_fallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -913,6 +923,7 @@ impl ExecutionCapability {
                 prompt,
                 profile_id,
                 profile_name,
+                no_fallback,
                 model,
                 thinking,
             )
@@ -1811,8 +1822,23 @@ mod tests {
             })
             .unwrap();
 
+        // 插入一条活跃子代理运行记录，确认非 viewer 在 list_capabilities 中也无法读到 identity_name
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-active-secret".into(),
+                conversation_id: "conv-1".into(),
+                identity_id: Some("id-dev".into()),
+                identity_name: "开发".into(),
+                profile_name: "Codex 深度".into(),
+                project_name: "secret-proj".into(),
+                status: "running".into(),
+                model: "gpt-6.2".into(),
+                thinking_actual: "max".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        // 非 viewer：list_identities 返回 403，list_capabilities 脱敏返回空列表
+        // 非 viewer：list_identities 返回 403，list_capabilities 脱敏返回空列表且隐藏活跃 run 的 identity_name
         let (c_deny, _) = exec
             .handle_http(
                 &sample_ctx(None, Some("sm-1")),
@@ -1834,6 +1860,8 @@ mod tests {
         assert_eq!(b_cap_anon["identities"].as_array().unwrap().len(), 0);
         assert_eq!(b_cap_anon["profiles"].as_array().unwrap().len(), 0);
         assert_eq!(b_cap_anon["agents"].as_array().unwrap().len(), 0);
+        assert_eq!(b_cap_anon["active_subagents"][0]["identity_name"], "");
+        assert_eq!(b_cap_anon["active_subagents"][0]["profile_name"], "");
 
         // viewer：返回有序 profiles 与 preference，但绝不泄露 cmd/env/system_prompt/MCP command
         let (c_ok, b_ok) = exec
@@ -1855,10 +1883,10 @@ mod tests {
         assert_eq!(b_ok["identities"][0]["profiles"][0]["preference"], "负责后端开发");
         assert!(!store.identities_stale_for("conv-1"));
 
-        // 配置变更后标记陈旧，重新调用 list_identities 后清除
+        // 配置变更后标记陈旧：按单身份过滤查询不应推进整个会话版本，仅全量查询才清除过期标记
         store.bump_config_version();
         assert!(store.identities_stale_for("conv-1"));
-        let (c_ok2, _) = exec
+        let (c_filtered, _) = exec
             .handle_http(
                 &sample_ctx(Some("viewer"), Some("sm-2")),
                 "POST",
@@ -1866,7 +1894,20 @@ mod tests {
                 json!({ "identity_name": "开发" }),
             )
             .await;
-        assert_eq!(c_ok2, 200);
+        assert_eq!(c_filtered, 200);
+        assert!(
+            store.identities_stale_for("conv-1"),
+            "filtered list_identities must not clear whole-conversation staleness"
+        );
+        let (c_full, _) = exec
+            .handle_http(
+                &sample_ctx(Some("viewer"), Some("sm-3")),
+                "POST",
+                "/v1/supervisor-tools/list-identities",
+                json!({}),
+            )
+            .await;
+        assert_eq!(c_full, 200);
         assert!(!store.identities_stale_for("conv-1"));
 
         let _ = std::fs::remove_dir_all(&dir);

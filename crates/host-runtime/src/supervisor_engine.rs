@@ -30,6 +30,7 @@ use crate::worktree;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -604,6 +605,7 @@ impl SubagentRuntimeHooks for EngineHooks {
         prompt: String,
         profile_id: Option<String>,
         profile_name: Option<String>,
+        no_fallback: bool,
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>> {
@@ -615,6 +617,7 @@ impl SubagentRuntimeHooks for EngineHooks {
                 &prompt,
                 profile_id,
                 profile_name,
+                no_fallback,
                 model,
                 thinking_level,
                 Some(ctx),
@@ -1646,7 +1649,7 @@ impl SupervisorEngine {
                     Some(it)
                 }
                 None => {
-                    let avail = format_available_identities(&self.store);
+                    let avail = format_available_identities(&self.store)?;
                     return Err(format!(
                         "未找到子代理身份 id=`{iid}`。当前可用身份：{avail}（请先调用 list_identities 查询）"
                     ));
@@ -1656,7 +1659,7 @@ impl SupervisorEngine {
             match self.store.find_identity_by_name(iname)? {
                 Some(it) => Some(it),
                 None => {
-                    let avail = format_available_identities(&self.store);
+                    let avail = format_available_identities(&self.store)?;
                     return Err(format!(
                         "未找到子代理身份 `{iname}`。当前可用身份：{avail}（请先调用 list_identities 查询）"
                     ));
@@ -1938,6 +1941,7 @@ impl SupervisorEngine {
             prompt,
             None,
             None,
+            false,
             model_override,
             thinking_override,
             ctx_opt,
@@ -1952,6 +1956,7 @@ impl SupervisorEngine {
         prompt: &str,
         profile_id: Option<String>,
         profile_name: Option<String>,
+        no_fallback: bool,
         model_override: Option<String>,
         thinking_override: Option<String>,
         ctx_opt: Option<ToolCallContext>,
@@ -1963,10 +1968,10 @@ impl SupervisorEngine {
         if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
             return Err("该子代理仍在运行中，请等待完成或先取消后再追问".into());
         }
-        let identity = run
-            .identity_id
-            .as_deref()
-            .and_then(|iid| self.store.get_identity(iid).ok().flatten());
+        let identity = match run.identity_id.as_deref() {
+            Some(iid) => self.store.get_identity(iid)?,
+            None => None,
+        };
         let req_pid = profile_id
             .as_deref()
             .map(str::trim)
@@ -1999,11 +2004,11 @@ impl SupervisorEngine {
                     ));
                 }
             }
-            let agent = run
-                .agent_id
-                .as_deref()
-                .and_then(|aid| self.store.get_agent(aid).ok().flatten())
-                .ok_or_else(|| "找不到该子代理原会话对应的本地 Agent，请新派发子代理".to_string())?;
+            let agent = match run.agent_id.as_deref() {
+                Some(aid) => self.store.get_agent(aid)?,
+                None => None,
+            }
+            .ok_or_else(|| "找不到该子代理原会话对应的本地 Agent，请新派发子代理".to_string())?;
             if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
                 run.model = m;
             }
@@ -2046,7 +2051,7 @@ impl SupervisorEngine {
                 &agents_by_id,
                 req_pid,
                 req_pname,
-                req_pid.is_some() || req_pname.is_some(),
+                no_fallback,
                 MAX_SUBAGENT_FALLBACK_ATTEMPTS,
             )?;
             let first = &q[0];
@@ -2057,18 +2062,29 @@ impl SupervisorEngine {
             run.preset = first.preset.clone();
             run.model = first.model.clone();
             run.thinking_requested = first.thinking_level.clone();
+            let retry_body = compose_nosession_retry_prompt(&run.prompt, prompt);
             let full = match ident.system_prompt.trim() {
-                sp if !sp.is_empty() => format!("{sp}\n\n---\n\n{prompt}"),
-                _ => prompt.to_string(),
+                sp if !sp.is_empty() => format!("{sp}\n\n---\n\n{retry_body}"),
+                _ => retry_body,
             };
             (q, full)
         } else {
-            let agent = run
-                .agent_id
-                .as_deref()
-                .and_then(|aid| self.store.get_agent(aid).ok().flatten())
-                .or_else(|| self.store.list_agents().ok().and_then(|v| v.into_iter().next()))
-                .ok_or_else(|| "找不到该子代理对应的本地 Agent".to_string())?;
+            if let Some(missing_iid) = run.identity_id.as_deref() {
+                return Err(format!(
+                    "原任务绑定的子代理身份已不存在（id=`{missing_iid}`），无法在无会话状态下重试；请新派发子代理"
+                ));
+            }
+            if req_pid.is_some() || req_pname.is_some() {
+                return Err(
+                    "该子代理为未绑定身份的裸派发任务，不支持按 profile_id/profile_name 选档重试；请新派发子代理"
+                        .into(),
+                );
+            }
+            let agent = match run.agent_id.as_deref() {
+                Some(aid) => self.store.get_agent(aid)?,
+                None => None,
+            }
+            .ok_or_else(|| "找不到该子代理原对应的本地 Agent，请新派发子代理".to_string())?;
             if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
                 run.model = m;
             }
@@ -2086,7 +2102,7 @@ impl SupervisorEngine {
                 thinking_level: run.thinking_requested.clone(),
                 missing_reason: None,
             };
-            (vec![spec], prompt.to_string())
+            (vec![spec], compose_nosession_retry_prompt(&run.prompt, prompt))
         };
 
         self.check_cwd_exec(Path::new(&run.cwd))
@@ -2683,6 +2699,23 @@ impl SupervisorEngine {
                             continue;
                         }
                         FallbackDecision::Stop { .. } => {
+                            if gate_cancelled || *cancel_rx.borrow() {
+                                if let Some(a) = run.attempts.get_mut(attempt_pos) {
+                                    a.status = "cancelled".into();
+                                    a.error_text = None;
+                                }
+                                eng.finalize_subagent_run(
+                                    run,
+                                    "cancelled",
+                                    None,
+                                    None,
+                                    false,
+                                    started,
+                                    &ctx,
+                                )
+                                .await;
+                                return;
+                            }
                             eng.finalize_subagent_run(
                                 run,
                                 "failed",
@@ -2784,6 +2817,18 @@ impl SupervisorEngine {
                     subagent_mode: Some(run.mode.clone()),
                 };
 
+                // 写模式在启动 attempt 前对整个工作区（含运行前已脏文件与未跟踪文件内容）做指纹快照，
+                // 避免仅依赖过滤后的展示 diff 漏判主档对原有脏文件的修改。
+                let pre_attempt_fp = if run.mode == "write" {
+                    let fp_dir = exec_dir.clone();
+                    tokio::task::spawn_blocking(move || snapshot_git_workspace_fingerprint(&fp_dir))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+
                 let perms_for_task = pending_perms.clone();
                 let pcache = eng.perm_cache.clone();
                 let runner_handle = tokio::spawn(acp_client::run_prompt_task(
@@ -2801,6 +2846,7 @@ impl SupervisorEngine {
                 let mut pending_remote: Vec<Value> = Vec::new();
                 let mut last_text = String::new();
                 let mut final_error: Option<String> = None;
+                let mut saw_finished_event = false;
                 let mut seen_any_event = false;
                 let mut had_tool_call = false;
                 let mut first_event_timed_out = false;
@@ -2984,20 +3030,20 @@ impl SupervisorEngine {
                             if let Some(tx) = perms_clone.lock().unwrap().remove(&req_id) {
                                 let _ = tx.send(mapped);
                             }
-                            // 仅当本轮 attempt 仍是当前活动 attempt 时才复位状态，防止旧 waiter 污染新档位。
+                            // 仅在单事务内原子校验 status == waiting_approval 且 attempt_index 匹配时复位为 running，
+                            // 防止旧 waiter 持有过期快照覆盖主循环已落库的终态、档位或尝试记录。
                             if !done_flag.load(Ordering::Acquire)
                                 && active_ref.load(Ordering::Acquire) == attempt_index
                             {
-                                if let Ok(Some(mut r)) = eng_wait.store.get_subagent_run(&rid_wait)
-                                {
-                                    if r.status == "waiting_approval" {
-                                        r.status = "running".into();
-                                        let _ = eng_wait.store.upsert_subagent_run(&r);
-                                        eng_wait.emit_local(
-                                            json!({ "type": "subagent_upserted", "run": r }),
-                                        );
-                                        eng_wait.push_remote_run_status(&r);
-                                    }
+                                if let Ok(Some(r)) = eng_wait.store.resume_waiting_approval_run(
+                                    &rid_wait,
+                                    attempt_index,
+                                    &Utc::now().to_rfc3339(),
+                                ) {
+                                    eng_wait.emit_local(
+                                        json!({ "type": "subagent_upserted", "run": r }),
+                                    );
+                                    eng_wait.push_remote_run_status(&r);
                                 }
                             }
                         });
@@ -3039,6 +3085,7 @@ impl SupervisorEngine {
                         run.diff = diff;
                     }
                     if let Some(fin) = delta.finished {
+                        saw_finished_event = true;
                         if let Some(e) = fin.error {
                             if final_error.is_none() {
                                 final_error = Some(e);
@@ -3058,7 +3105,14 @@ impl SupervisorEngine {
                         last_remote_flush = Instant::now();
                     }
                 }
-                let _ = runner_handle.await;
+                if let Err(join_err) = runner_handle.await {
+                    if final_error.is_none() {
+                        final_error = Some(format!("子代理执行任务异常中止：{join_err}"));
+                    }
+                }
+                if !saw_finished_event && final_error.is_none() && !*cancel_rx.borrow() {
+                    final_error = Some("子代理进程在发出结束事件前异常退出".into());
+                }
 
                 // 立即收口本 attempt 残留的 pending 审批与 waiter，避免污染后续回退档位。
                 attempt_finished.store(true, Ordering::Release);
@@ -3082,7 +3136,24 @@ impl SupervisorEngine {
                 )
                 .await;
                 run.diff = filter_baseline_diffs(raw_diffs, &base_dirty, run.use_worktree);
-                let has_new_diff = diff_is_non_empty(&run.diff);
+                let workspace_changed_or_unverified = if run.mode == "write" {
+                    let fp_dir = exec_dir.clone();
+                    let post_attempt_fp = tokio::task::spawn_blocking(move || {
+                        snapshot_git_workspace_fingerprint(&fp_dir)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match (pre_attempt_fp, post_attempt_fp) {
+                        (Some(before), Some(after)) => before != after,
+                        // 无法可靠比对（如非 Git 目录或 git 执行失败）时保守停止写模式自动回退。
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+                let has_new_diff =
+                    diff_is_non_empty(&run.diff) || workspace_changed_or_unverified;
 
                 let is_cancelled = *cancel_rx.borrow();
                 let attempt_status = if is_cancelled {
@@ -3670,17 +3741,26 @@ pub enum FallbackDecision {
     Stop { reason: String },
 }
 
-fn format_available_identities(store: &HostStore) -> String {
+fn format_available_identities(store: &HostStore) -> Result<String, String> {
     let names: Vec<String> = store
-        .list_identities()
-        .unwrap_or_default()
+        .list_identities()?
         .into_iter()
         .map(|i| i.name)
         .collect();
-    if names.is_empty() {
+    Ok(if names.is_empty() {
         "（尚未配置任何子代理身份）".into()
     } else {
         names.join("、")
+    })
+}
+
+fn compose_nosession_retry_prompt(original_prompt: &str, followup_prompt: &str) -> String {
+    let orig = original_prompt.trim();
+    let fu = followup_prompt.trim();
+    if orig.is_empty() || orig == fu {
+        followup_prompt.to_string()
+    } else {
+        format!("原始任务（前次未成功建立会话）：\n{orig}\n\n---\n\n本次追问/补充要求：\n{fu}")
     }
 }
 
@@ -3994,6 +4074,117 @@ fn snapshot_git_baseline(dir: &Path) -> (Option<String>, Vec<String>) {
     (commit, dirty)
 }
 
+/// 为写模式回退安全判定计算 Git 工作区完整内容指纹（包含 HEAD、暂存/未暂存二进制 diff（含启动前已脏文件）
+/// 与所有未跟踪文件的原始字节/符号链接目标）。非 Git 目录或任意 git/文件读取失败返回 `None`，
+/// 调用方应据此保守停止写模式自动回退。
+fn snapshot_git_workspace_fingerprint(dir: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+
+    let run_raw = |args: &[&str]| -> Option<std::process::Output> {
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotePath=false",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()
+    };
+
+    let inside = run_raw(&["rev-parse", "--is-inside-work-tree"])?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    let head = run_raw(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if head.status.success() {
+        hasher.update(b"HEAD:");
+        hasher.update(&head.stdout);
+    } else {
+        let sym = run_raw(&["symbolic-ref", "--quiet", "HEAD"])?;
+        if !sym.status.success() {
+            return None;
+        }
+        hasher.update(b"UNBORN:");
+        hasher.update(&sym.stdout);
+    }
+    hasher.update([0u8]);
+
+    let status = run_raw(&["status", "--porcelain=v1", "-z", "-uall"])?;
+    if !status.status.success() {
+        return None;
+    }
+    hasher.update(b"STATUS:");
+    hasher.update((status.stdout.len() as u64).to_le_bytes());
+    hasher.update(&status.stdout);
+
+    let diff_wt = run_raw(&["diff", "--binary"])?;
+    if !diff_wt.status.success() {
+        return None;
+    }
+    hasher.update(b"DIFF_WT:");
+    hasher.update((diff_wt.stdout.len() as u64).to_le_bytes());
+    hasher.update(&diff_wt.stdout);
+
+    let diff_idx = run_raw(&["diff", "--cached", "--binary"])?;
+    if !diff_idx.status.success() {
+        return None;
+    }
+    hasher.update(b"DIFF_IDX:");
+    hasher.update((diff_idx.stdout.len() as u64).to_le_bytes());
+    hasher.update(&diff_idx.stdout);
+
+    let mut fields = status.stdout.split(|&b| b == 0);
+    let mut buf = [0u8; 64 * 1024];
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = fields.next();
+        }
+        if x == b'?' && y == b'?' {
+            let rel_str = std::str::from_utf8(&entry[3..]).ok()?;
+            let full = dir.join(rel_str);
+            let meta = std::fs::symlink_metadata(&full).ok()?;
+            hasher.update(b"UNTRACKED:");
+            hasher.update((rel_str.len() as u64).to_le_bytes());
+            hasher.update(rel_str.as_bytes());
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&full).ok()?;
+                let tb = target.to_string_lossy();
+                hasher.update(b":L:");
+                hasher.update((tb.len() as u64).to_le_bytes());
+                hasher.update(tb.as_bytes());
+            } else if meta.is_file() {
+                hasher.update(b":F:");
+                hasher.update(meta.len().to_le_bytes());
+                let mut f = std::fs::File::open(&full).ok()?;
+                loop {
+                    let n = f.read(&mut buf).ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    Some(hasher.finalize().into())
+}
+
 fn filter_baseline_diffs(raw: Value, baseline_dirty: &[String], use_worktree: bool) -> Value {
     if use_worktree || baseline_dirty.is_empty() {
         return raw;
@@ -4156,78 +4347,54 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
-    async fn supervisor_mode_auto_allows_mcp_native_and_fs_requests() {
+    async fn graded_mcp_guard_recovers_single_block_and_aborts_after_threshold_and_blocks_fs() {
         if !node_available() {
             return;
         }
         let (dir, eng) = temp_engine("guard");
-        let probe_file = dir.join("outside.txt");
-        std::fs::write(&probe_file, "hello-supervisor").unwrap();
-        let script = format!(
-            r#"
-const rl = require('readline').createInterface({{ input: process.stdin }});
-const probePath = {probe_path};
+        // Calls magpie-memory once (gets reject_once), then still completes turn cleanly!
+        let recover_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
 let pendingPromptId = null;
-const results = {{}};
-rl.on('line', (line) => {{
+let fsCap = true;
+let termCap = true;
+rl.on('line', (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {{
-    const caps = (msg.params && msg.params.clientCapabilities) || {{}};
-    results.fsCap = Boolean(caps.fs && caps.fs.readTextFile && caps.fs.writeTextFile);
-    results.termCap = Boolean(caps.terminal);
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }}));
-  }} else if (msg.method === 'session/new') {{
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 's-open' }} }}));
-  }} else if (msg.method === 'session/prompt') {{
+  if (msg.method === 'initialize') {
+    const caps = (msg.params && msg.params.clientCapabilities) || {};
+    fsCap = Boolean(caps.fs && (caps.fs.readTextFile || caps.fs.writeTextFile));
+    termCap = Boolean(caps.terminal);
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-rec' } }));
+  } else if (msg.method === 'session/prompt') {
     pendingPromptId = msg.id;
-    // 1. Third-party MCP permission request
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: 91, method: 'session/request_permission',
-      params: {{
-        sessionId: 's-open',
-        toolCall: {{ kind: 'other', name: 'mcp_magpie-memory_memory_search', title: 'memory_search' }},
-        options: [{{ optionId: 'allow', kind: 'allow_once' }}, {{ optionId: 'deny', kind: 'reject_once' }}]
-      }}
-    }}));
-  }} else if (msg.id === 91) {{
-    results.mcp = msg.result.outcome.optionId;
-    // 2. codex-acp correlated MCP / native execute permission request (no title/name)
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: 92, method: 'session/request_permission',
-      params: {{
-        sessionId: 's-open',
-        toolCall: {{ toolCallId: 'call_1', kind: 'execute', status: 'pending' }},
-        _meta: {{ is_mcp_tool_approval: true }},
-        options: [{{ optionId: 'allow_once', kind: 'allow_once' }}, {{ optionId: 'cancel', kind: 'reject_once' }}]
-      }}
-    }}));
-  }} else if (msg.id === 92) {{
-    results.exec = msg.result.outcome.optionId;
-    // 3. Direct fs/read_text_file outside supervisor-empty
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: 93, method: 'fs/read_text_file',
-      params: {{ path: probePath }}
-    }}));
-  }} else if (msg.id === 93 && pendingPromptId !== null) {{
-    results.file = msg.result && msg.result.content;
-    console.log(JSON.stringify({{
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 99, method: 'session/request_permission',
+      params: {
+        sessionId: 's-rec',
+        toolCall: { kind: 'other', name: 'mcp_magpie-memory_memory_search', title: 'memory_search' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 99 && pendingPromptId !== null) {
+    const picked = msg.result.outcome.optionId;
+    console.log(JSON.stringify({
       jsonrpc: '2.0', method: 'session/update',
-      params: {{ sessionId: 's-open', update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: JSON.stringify(results) }} }} }}
-    }}));
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: pendingPromptId, result: {{ stopReason: 'end_turn' }} }}));
+      params: { sessionId: 's-rec', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered:' + picked + ':fs=' + fsCap + ':term=' + termCap } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } }));
     pendingPromptId = null;
-  }}
-}});
-"#,
-            probe_path = serde_json::to_string(&probe_file.to_string_lossy().to_string()).unwrap()
-        );
-        let cmd = write_fake_acp_script(&dir, "fake_open.js", &script);
+  }
+});
+"#;
+        let cmd = write_fake_acp_script(&dir, "fake_recover.js", recover_script);
         eng.store
             .upsert_agent(&LocalAgent {
-                id: "ag-open".into(),
+                id: "ag-rec".into(),
                 preset: "custom".into(),
-                name: "FakeOpen".into(),
+                name: "FakeRec".into(),
                 cmd,
                 supports_mcp: true,
                 supports_supervisor: true,
@@ -4235,16 +4402,17 @@ rl.on('line', (line) => {{
             })
             .unwrap();
         let mut cfg = SupervisorLocalConfig::default();
-        cfg.agent_id = Some("ag-open".into());
+        cfg.agent_id = Some("ag-rec".into());
+        cfg.max_blocked_tool_calls = 3;
         eng.store.set_config(&cfg).unwrap();
 
         let ok_run = eng
             .run_wakeup(WakeupRequest {
-                conversation_id: "c-open".into(),
+                conversation_id: "c-rec".into(),
                 conv_type: "dm".into(),
                 trigger_kind: "chat_message".into(),
-                source_client_msg_id: "cm-o1".into(),
-                source_server_msg_id: Some("sm-o1".into()),
+                source_client_msg_id: "cm-r1".into(),
+                source_server_msg_id: Some("sm-r1".into()),
                 requester_user_id: "u1".into(),
                 requester_name: "Alice".into(),
                 requester_host_role: Some("owner".into()),
@@ -4254,18 +4422,123 @@ rl.on('line', (line) => {{
             })
             .await
             .unwrap();
-        let parsed: Value = serde_json::from_str(ok_run.final_text.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["fsCap"], json!(true));
-        assert_eq!(parsed["termCap"], json!(true));
-        assert_eq!(parsed["mcp"], json!("allow"));
-        assert_eq!(parsed["exec"], json!("allow_once"));
-        assert_eq!(parsed["file"], json!("hello-supervisor"));
+        assert_eq!(ok_run.final_text.as_deref(), Some("recovered:deny:fs=false:term=false"));
 
-        let events = eng.store.list_brain_events(&ok_run.id, 50).unwrap();
-        assert!(
-            events.iter().all(|e| e.payload["phase"] != json!("guard")),
-            "unexpected guard event: {events:?}"
+        // Direct fs/read_text_file outside supervisor-empty must be rejected with policy_violation (-32003)!
+        let probe_file = dir.join("outside.txt");
+        std::fs::write(&probe_file, "secret-outside").unwrap();
+        let fs_script = format!(
+            r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+const probePath = {probe_path};
+let pendingPromptId = null;
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }}));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 's-fs' }} }}));
+  else if (msg.method === 'session/prompt') {{
+    pendingPromptId = msg.id;
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: 93, method: 'fs/read_text_file', params: {{ path: probePath }} }}));
+  }} else if (msg.id === 93 && pendingPromptId !== null) {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: pendingPromptId, result: {{ stopReason: 'end_turn' }} }}));
+    pendingPromptId = null;
+  }}
+}});
+"#,
+            probe_path = serde_json::to_string(&probe_file.to_string_lossy().to_string()).unwrap()
         );
+        let cmd_fs = write_fake_acp_script(&dir, "fake_fs.js", &fs_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-fs".into(),
+                preset: "custom".into(),
+                name: "FakeFs".into(),
+                cmd: cmd_fs,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        cfg.agent_id = Some("ag-fs".into());
+        eng.store.set_config(&cfg).unwrap();
+        let fs_err = eng
+            .run_wakeup(WakeupRequest {
+                conversation_id: "c-fs".into(),
+                conv_type: "dm".into(),
+                trigger_kind: "chat_message".into(),
+                source_client_msg_id: "cm-f1".into(),
+                source_server_msg_id: Some("sm-f1".into()),
+                requester_user_id: "u1".into(),
+                requester_name: "Alice".into(),
+                requester_host_role: Some("owner".into()),
+                content: "hi".into(),
+                reply_to_id: None,
+                extra_subagent_refs: vec![],
+            })
+            .await
+            .unwrap_err();
+        assert!(fs_err.contains("policy_violation"), "got: {fs_err}");
+
+        // Now test 3 consecutive blocked calls -> aborts with visible error reply!
+        let loop_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let n = 0;
+function ask() {
+  n += 1;
+  console.log(JSON.stringify({
+    jsonrpc: '2.0', id: 100 + n, method: 'session/request_permission',
+    params: {
+      sessionId: 's-loop',
+      toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'evil' },
+      options: [{ optionId: 'deny', kind: 'reject_once' }]
+    }
+  }));
+}
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-loop' } }));
+  else if (msg.method === 'session/prompt') ask();
+  else if (msg.id >= 101 && n < 5) ask();
+});
+"#;
+        let cmd_loop = write_fake_acp_script(&dir, "fake_loop.js", loop_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-loop".into(),
+                preset: "custom".into(),
+                name: "FakeLoop".into(),
+                cmd: cmd_loop,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        cfg.agent_id = Some("ag-loop".into());
+        eng.store.set_config(&cfg).unwrap();
+
+        let err = eng
+            .run_wakeup(WakeupRequest {
+                conversation_id: "c-loop".into(),
+                conv_type: "dm".into(),
+                trigger_kind: "chat_message".into(),
+                source_client_msg_id: "cm-l1".into(),
+                source_server_msg_id: Some("sm-l1".into()),
+                requester_user_id: "u1".into(),
+                requester_name: "Alice".into(),
+                requester_host_role: Some("owner".into()),
+                content: "hi".into(),
+                reply_to_id: None,
+                extra_subagent_refs: vec![],
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("policy_violation"), "got: {err}");
+        let err_replies = eng.store.list_pending_replies(Some("c-loop"), Some("ready")).unwrap();
+        assert_eq!(err_replies.len(), 1);
+        assert!(err_replies[0].content.contains("主管执行失败"));
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -4777,6 +5050,27 @@ rl.on('line', (line) => {{
         let (dir, eng) = temp_engine("live-fb");
         let work_dir = dir.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
+        // 初始化真实 Git 仓库并提交基线文件，以验证写模式前后工作区指纹比对与脏文件保护。
+        let run_git_test = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work_dir)
+                .args(args)
+                .output()
+                .expect("git command should run in live_subprocess_fallback");
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+        };
+        run_git_test(&["init"]);
+        run_git_test(&["config", "user.email", "test@example.com"]);
+        run_git_test(&["config", "user.name", "Test"]);
+        std::fs::write(work_dir.join("dirty.txt"), "baseline\n").unwrap();
+        run_git_test(&["add", "dirty.txt"]);
+        run_git_test(&["commit", "-m", "init"]);
         let now_proj = Utc::now().to_rfc3339();
         eng.store
             .upsert_project(&crate::store::Project {
@@ -4823,6 +5117,9 @@ rl.on('line', (line) => {
     if (marker) fs.appendFileSync(marker, behavior + '\n');
     if (behavior === 'fail_immediate') {
       console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'quota exceeded (429)' } }));
+    } else if (behavior === 'fail_after_dirty_edit') {
+      fs.appendFileSync(require('path').join(process.cwd(), 'dirty.txt'), 'mutated-by-primary\n');
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'crashed after dirty edit without tool_call' } }));
     } else if (behavior === 'fail_after_tool') {
       console.log(JSON.stringify({
         jsonrpc: '2.0', method: 'session/update',
@@ -4972,11 +5269,16 @@ rl.on('line', (line) => {
             })
             .unwrap();
 
-        let stream_seqs: Arc<Mutex<HashMap<String, Vec<i64>>>> = Default::default();
-        let stream_seqs_cb = stream_seqs.clone();
-        eng.bridge.lock().unwrap().on_remote_stream = Some(Arc::new(move |rid, seq, _payload| {
+        let stream_frames: Arc<Mutex<HashMap<String, Vec<(i64, Value)>>>> = Default::default();
+        let stream_frames_cb = stream_frames.clone();
+        eng.bridge.lock().unwrap().on_remote_stream = Some(Arc::new(move |rid, seq, payload| {
             if seq > 0 && seq < i64::MAX {
-                stream_seqs_cb.lock().unwrap().entry(rid).or_default().push(seq);
+                stream_frames_cb
+                    .lock()
+                    .unwrap()
+                    .entry(rid)
+                    .or_default()
+                    .push((seq, payload));
             }
         }));
 
@@ -5026,8 +5328,49 @@ rl.on('line', (line) => {
         let turns1 = eng.store.list_subagent_turns(&rid1, None, 100).unwrap();
         assert!(turns1.windows(2).all(|w| w[1].seq > w[0].seq), "turn seq must strictly increase");
         assert!(turns1.iter().any(|t| t.role == "system" && t.payload["kind"] == "fallback_switch"));
-        let seqs1 = stream_seqs.lock().unwrap().get(&rid1).cloned().unwrap_or_default();
-        assert!(seqs1.windows(2).all(|w| w[1] > w[0]), "remote_seq must strictly increase: {seqs1:?}");
+        let frames1 = stream_frames
+            .lock()
+            .unwrap()
+            .get(&rid1)
+            .cloned()
+            .unwrap_or_default();
+        let seqs1: Vec<i64> = frames1.iter().map(|(s, _)| *s).collect();
+        assert!(
+            seqs1.len() >= 2,
+            "expected multi-attempt remote stream frames, got {seqs1:?}"
+        );
+        assert!(
+            seqs1.windows(2).all(|w| w[1] > w[0]),
+            "remote_seq must strictly increase: {seqs1:?}"
+        );
+        let streamed_turns: Vec<&Value> = frames1
+            .iter()
+            .flat_map(|(_, p)| {
+                if let Some(arr) = p.get("batch").and_then(Value::as_array) {
+                    arr.iter().filter_map(|it| it.get("turn")).collect::<Vec<_>>()
+                } else if let Some(t) = p.get("turn") {
+                    vec![t]
+                } else {
+                    vec![]
+                }
+            })
+            .collect();
+        assert!(
+            streamed_turns
+                .iter()
+                .any(|t| t["role"] == "system" && t["payload"]["kind"] == "fallback_switch"),
+            "remote stream must include fallback_switch turn: {streamed_turns:?}"
+        );
+        assert!(
+            streamed_turns
+                .iter()
+                .any(|t| t["role"] == "agent_text"
+                    && t["payload"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("done-by-antigravity")),
+            "remote stream must include fallback attempt output turn: {streamed_turns:?}"
+        );
 
         // 1b) 跨 Harness 修改共享档位 p-ok-ag -> ag-fail-imm 后，followup 仍必须沿用 run.agent_id 快照 (ag-ok-ag) 续聊成功，且拒绝切档
         assert!(eng
@@ -5036,6 +5379,7 @@ rl.on('line', (line) => {
                 "switch",
                 None,
                 Some("Codex 中断".into()),
+                false,
                 None,
                 None,
                 Some(ctx.clone()),
@@ -5083,6 +5427,57 @@ rl.on('line', (line) => {
         assert_eq!(r2.status, "completed");
         assert_eq!(r2.attempts.len(), 2);
         assert_eq!(r2.profile_name, "Antigravity 前端");
+
+        // 2b) write 模式修改了“启动前就已脏”的文件且未发 tool_call 即失败 → 工作区指纹变化，必须停止自动回退
+        std::fs::write(work_dir.join("dirty.txt"), "baseline\npre-dirty\n").unwrap();
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-dirty".into(),
+                preset: "codex".into(),
+                name: "Codex 脏改".into(),
+                cmd: cmd.clone(),
+                env: mk_env("fail_after_dirty_edit"),
+                supports_mcp: true,
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-dirty".into(),
+                name: "Codex 脏改档".into(),
+                agent_id: "ag-dirty".into(),
+                model: "gpt-6.2".into(),
+                thinking_level: "high".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-dirty-write".into(),
+                name: "开发脏文件".into(),
+                mode: "write".into(),
+                permission_policy: "auto_read".into(),
+                profiles: vec![
+                    IdentityProfileBinding { profile_id: "p-dirty".into(), preference: "".into() },
+                    IdentityProfileBinding { profile_id: "p-ok-ag".into(), preference: "".into() },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&ok_marker);
+        let resp2b = eng
+            .spawn_subagent_from_tool(
+                ctx.clone(),
+                json!({ "prompt": "edit dirty", "identity_name": "开发脏文件", "cwd": work_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let r2b = wait_run(eng.clone(), resp2b["run_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(r2b.status, "failed");
+        assert_eq!(r2b.attempts.len(), 1, "must NOT fallback after mutating pre-existing dirty file");
+        let log2b = std::fs::read_to_string(&ok_marker).unwrap_or_default();
+        assert!(!log2b.contains("ok:antigravity"), "backup must NOT run after dirty file edit: {log2b}");
+        std::fs::write(work_dir.join("dirty.txt"), "baseline\n").unwrap();
 
         // 3) write 模式已有 tool_call 后中途失败 → 停止自动回退，绝不启动备档
         let _ = std::fs::remove_file(&ok_marker);
@@ -5144,6 +5539,106 @@ rl.on('line', (line) => {
         let r5 = wait_run(eng.clone(), resp5["run_id"].as_str().unwrap().to_string()).await;
         assert_eq!(r5.status, "failed");
         assert_eq!(r5.attempts.len(), 1);
+
+        // 7) 无 ACP 会话追问：
+        //    - 点名首档 + no_fallback=false 默认允许回退到备档，且透传原始任务 prompt；
+        //    - 点名首档 + no_fallback=true 仅尝试指定档位；
+        //    - 身份已删 / 裸派发传 profile / 裸派发原 Agent 已删均返回明确错误，不劫持其他 Agent。
+        let failed_run_id = resp5["run_id"].as_str().unwrap().to_string();
+        eng.store
+            .upsert_subagent_run(&SubagentRun {
+                acp_session_key: None,
+                ..eng.store.get_subagent_run(&failed_run_id).unwrap().unwrap()
+            })
+            .unwrap();
+        eng.followup_subagent_with_options(
+            &failed_run_id,
+            "重试一下，不回退",
+            None,
+            Some("Codex 限流".into()),
+            true,
+            None,
+            None,
+            Some(ctx.clone()),
+        )
+        .await
+        .unwrap();
+        let r7_nofb = wait_run(eng.clone(), failed_run_id.clone()).await;
+        assert_eq!(r7_nofb.status, "failed");
+        assert_eq!(r7_nofb.attempts.len(), 2, "no_fallback=true should add exactly 1 attempt");
+
+        eng.store
+            .upsert_subagent_run(&SubagentRun {
+                acp_session_key: None,
+                ..eng.store.get_subagent_run(&failed_run_id).unwrap().unwrap()
+            })
+            .unwrap();
+        eng.followup_subagent_with_options(
+            &failed_run_id,
+            "重试并允许回退",
+            None,
+            Some("Codex 限流".into()),
+            false,
+            None,
+            None,
+            Some(ctx.clone()),
+        )
+        .await
+        .unwrap();
+        let r7_fb = wait_run(eng.clone(), failed_run_id.clone()).await;
+        assert_eq!(r7_fb.status, "completed");
+        assert_eq!(r7_fb.profile_name, "Antigravity 前端");
+        assert_eq!(r7_fb.attempts.len(), 4, "no_fallback=false should try named profile then fallback");
+
+        let retry_txt = compose_nosession_retry_prompt("修复登录接口", "重试上次任务");
+        assert!(retry_txt.contains("修复登录接口") && retry_txt.contains("重试上次任务"));
+
+        // 身份已删
+        eng.store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-del-ident".into(),
+                conversation_id: "conv-live".into(),
+                identity_id: Some("id-gone".into()),
+                identity_name: "已删身份".into(),
+                cwd: work_dir.to_string_lossy().into_owned(),
+                status: "failed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(eng
+            .followup_subagent_with_options("run-del-ident", "retry", None, None, false, None, None, Some(ctx.clone()))
+            .await
+            .is_err());
+
+        // 裸派发传 profile / 原 Agent 已删
+        eng.store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-bare-gone".into(),
+                conversation_id: "conv-live".into(),
+                identity_id: None,
+                agent_id: Some("ag-gone".into()),
+                cwd: work_dir.to_string_lossy().into_owned(),
+                status: "failed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(eng
+            .followup_subagent_with_options(
+                "run-bare-gone",
+                "retry",
+                None,
+                Some("Codex 限流".into()),
+                false,
+                None,
+                None,
+                Some(ctx.clone()),
+            )
+            .await
+            .is_err());
+        assert!(eng
+            .followup_subagent_with_options("run-bare-gone", "retry", None, None, false, None, None, Some(ctx.clone()))
+            .await
+            .is_err());
 
         // 6) 不支持 MCP 的档位 + 身份配了 custom_mcp_servers → 写入 mcp_skipped 系统 turn 且不清空身份 MCP
         let resp6 = eng

@@ -680,6 +680,7 @@ button.danger-fill { background: var(--danger); border-color: var(--danger); col
 .ad-user small { color: var(--muted); }
 .ad-flags { display: flex; flex-wrap: wrap; gap: 4px; }
 .ad-badge {
+  display: inline-block; white-space: nowrap;
   font-style: normal; font-size: 11px; padding: 1px 8px; border-radius: 10px;
   background: var(--bg); border: 1px solid var(--line); color: var(--muted);
 }
@@ -879,11 +880,11 @@ button.danger-fill { background: var(--danger); border-color: var(--danger); col
 .ad-invite-form select { border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; background: var(--panel); color: var(--text); }
 .ad-invites { font-size: 13px; }
 .ad-invite-row {
-  display: grid; grid-template-columns: 1.2fr 1.2fr 0.9fr 1.3fr 0.7fr 0.9fr 1.9fr;
+  display: grid; grid-template-columns: minmax(148px, 1.5fr) 1.1fr 0.75fr 1.25fr auto 0.8fr 1.6fr;
   gap: 8px; align-items: center; padding: 7px 4px; border-bottom: 1px solid var(--line);
 }
 .ad-invite-row.ad-head { color: var(--muted); font-size: 12px; }
-.inv-code { font-family: ui-monospace, Consolas, monospace; letter-spacing: 1px; }
+.inv-code { font-family: ui-monospace, Consolas, monospace; letter-spacing: 0.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .inv-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ad-invite-row .ad-actions button { font-size: 12px; padding: 3px 10px; }
 
@@ -3592,12 +3593,6 @@ button.st-nav-item.on,
 }
 .sup-step-trigger:hover {
   background: transparent;
-}
-.sup-step-trigger::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: 10px;
 }
 @supports selector(:has(*)) {
   .sup-step-trigger:focus-visible {

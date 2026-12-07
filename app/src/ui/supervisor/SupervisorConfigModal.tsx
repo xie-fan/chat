@@ -1316,7 +1316,9 @@ export default function SupervisorConfigModal({
                     bindings={editingIdent.profiles}
                     hasCustomMcp={editingIdent.custom_mcp_servers.length > 0}
                     busy={busy}
-                    onChange={(next) => setEditingIdent({ ...editingIdent, profiles: next })}
+                    onChange={(next) =>
+                      setEditingIdent((prev) => (prev ? { ...prev, profiles: next } : prev))
+                    }
                     onCreateInlineProfile={handleCreateInlineProfile}
                   />
 
@@ -1470,14 +1472,38 @@ export default function SupervisorConfigModal({
                               type="button"
                               className="btn-ghost sup-mini-btn"
                               onClick={() => {
+                                const rawBindings = (ident.profiles ?? []).map((b) => ({
+                                  profile_id: b.profile_id,
+                                  preference: b.preference ?? "",
+                                }));
+                                let initialBindings = rawBindings;
+                                if (rawBindings.length === 0 && ident.agent_id) {
+                                  const matched = profiles.find(
+                                    (p) =>
+                                      p.agent_id === ident.agent_id &&
+                                      p.model.trim() === (ident.model ?? "").trim() &&
+                                      p.thinking_level.trim().toLowerCase() ===
+                                        (ident.thinking_level ?? "").trim().toLowerCase(),
+                                  );
+                                  if (matched) {
+                                    initialBindings = [{ profile_id: matched.id, preference: "" }];
+                                    setNotice(
+                                      `已为旧子代理「${ident.name}」自动预填匹配档位「${matched.name}」，保存后生效。`,
+                                    );
+                                    setErr("");
+                                  } else {
+                                    setErr(
+                                      `旧子代理「${ident.name}」尚未迁移到模型档位，请先选择或点击「+ 新建档位」绑定至少 1 个档位后保存。`,
+                                    );
+                                  }
+                                } else {
+                                  setErr("");
+                                }
                                 setEditingIdent({
                                   id: ident.id,
                                   name: ident.name,
                                   description: ident.description,
-                                  profiles: (ident.profiles ?? []).map((b) => ({
-                                    profile_id: b.profile_id,
-                                    preference: b.preference ?? "",
-                                  })),
+                                  profiles: initialBindings,
                                   permission_policy: ident.permission_policy,
                                   mode: ident.mode,
                                   use_worktree: ident.use_worktree,

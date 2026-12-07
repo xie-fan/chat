@@ -138,8 +138,8 @@ fn tool_schema(name: &str) -> Value {
             json!(["prompt"]),
         ),
         "followup_subagent" => (
-            "追加 subagent 指令。已有会话沿用原接管档位续聊（不自动跨 Harness 回退）；若前次任务无会话且全部失败，可传 profile_id/profile_name 选档重试。",
-            json!({"run_id":{"type":"string"},"task_id":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"}}),
+            "追加 subagent 指令。已有会话沿用原接管档位续聊（不自动跨 Harness 回退）；若前次任务无会话且全部失败，可传 profile_id/profile_name 指定首选档位重试，默认失败后按剩余档位回退，no_fallback=true 时仅尝试指定档位。",
+            json!({"run_id":{"type":"string"},"task_id":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"no_fallback":{"type":"boolean"},"model":{"type":"string"},"thinking_level":{"type":"string"}}),
             json!(["prompt"]),
         ),
         "get_subagent" => (

@@ -494,11 +494,14 @@ export default function ChatView() {
       void Promise.all([
         hostBridge.listIdentities(),
         hostBridge.listProjects(),
-        hostBridge.listModelProfiles().catch(() => []),
+        hostBridge.listModelProfiles().then(
+          (list) => ({ ok: true as const, list }),
+          () => ({ ok: false as const, list: null }),
+        ),
       ])
-        .then(([ids, projs, profs]) => {
+        .then(([ids, projs, profRes]) => {
           if (cancelled) return;
-          const profMap = new Map(profs.map((p) => [p.id, p]));
+          const profMap = new Map((profRes.list ?? []).map((p) => [p.id, p]));
           const agMap = new Map(s.localAgents.map((a) => [a.id, a]));
           setStarterSummary({
             host_online: true,
@@ -513,20 +516,22 @@ export default function ChatView() {
                   agent_name: ag?.name ?? null,
                   agent_preset: ag?.preset ?? null,
                   supports_mcp: ag?.supports_mcp,
-                  model: p?.model || ag?.default_model || "",
+                  model: p ? p.model || ag?.default_model || "" : "",
                   thinking_level: p?.thinking_level || "",
                   preference: b.preference,
                 };
               });
               const primary = bound[0];
+              const primaryResolved = Boolean(primary && profRes.ok && profMap.has(primary.profile_id));
+              const legacyAg = !primaryResolved && it.agent_id ? agMap.get(it.agent_id) : undefined;
               return {
                 id: it.id,
                 name: it.name,
                 description: it.description,
-                agent_name: primary?.agent_name ?? null,
-                agent_preset: primary?.agent_preset ?? null,
-                model: primary?.model ?? it.model,
-                thinking_level: primary?.thinking_level ?? it.thinking_level,
+                agent_name: primaryResolved ? primary.agent_name : (legacyAg?.name ?? primary?.agent_name ?? null),
+                agent_preset: primaryResolved ? primary.agent_preset : (legacyAg?.preset ?? primary?.agent_preset ?? null),
+                model: (primaryResolved ? primary.model : "") || it.model || legacyAg?.default_model || "",
+                thinking_level: (primaryResolved ? primary.thinking_level : "") || it.thinking_level,
                 profiles: bound,
                 mode: it.mode,
                 permission_policy: it.permission_policy,
@@ -566,7 +571,9 @@ export default function ChatView() {
     activeSupervisor?.host_online,
     activeSupervisorHost?.id,
     activeConvMsgCount,
-    s.localAgents.length,
+    s.localAgents,
+    s.modelProfiles,
+    s.subagentIdentities,
   ]);
 
   const handleCancelBrainRun = async (convId: string, runId?: string) => {

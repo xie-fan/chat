@@ -537,20 +537,40 @@ impl HostStore {
                 eprintln!("[host-runtime] 警告：schema v2 模型档位迁移跳过（不阻塞启动）：{e}");
             }
         }
+        conn.execute(
+            "INSERT OR IGNORE INTO kv_meta(key, value) VALUES (?1, '1')",
+            [CONFIG_VERSION_KV_KEY],
+        )
+        .map_err(|e| e.to_string())?;
+        let initial_ver = read_config_version_conn(&conn).unwrap_or(1);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             lock: Arc::new(lock),
             data_dir: data_dir.to_path_buf(),
-            config_version: Arc::new(AtomicU64::new(1)),
+            config_version: Arc::new(AtomicU64::new(initial_ver)),
             identities_seen_ver: Arc::new(Mutex::new(HashMap::new())),
             turn_seq_reserved: Arc::new(Mutex::new(HashMap::new())),
         })
     }
     pub fn config_version(&self) -> u64 {
-        self.config_version.load(Ordering::Acquire)
+        let db = self.db();
+        match read_config_version_conn(&db) {
+            Ok(v) => {
+                self.config_version.store(v, Ordering::Release);
+                v
+            }
+            Err(_) => self.config_version.load(Ordering::Acquire),
+        }
     }
     pub fn bump_config_version(&self) -> u64 {
-        self.config_version.fetch_add(1, Ordering::AcqRel) + 1
+        let db = self.db();
+        match bump_config_version_conn(&db) {
+            Ok(v) => {
+                self.config_version.store(v, Ordering::Release);
+                v
+            }
+            Err(_) => self.config_version.fetch_add(1, Ordering::AcqRel) + 1,
+        }
     }
     /// 记录指定会话最近一次通过 `list_identities` / `list_capabilities` 观察到的配置版本。
     pub fn record_identities_seen(&self, conversation_id: &str, version: u64) {
@@ -823,8 +843,12 @@ impl HostStore {
         self.get_entity("agent", id)
     }
     pub fn upsert_agent(&self, a: &LocalAgent) -> Result<(), String> {
-        self.put_entity("agent", &a.id, a)?;
-        self.bump_config_version();
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        put_entity_conn(&tx, "agent", &a.id, a)?;
+        let ver = bump_config_version_conn(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.config_version.store(ver, Ordering::Release);
         Ok(())
     }
     pub fn delete_agent(&self, id: &str) -> Result<(), String> {
@@ -855,9 +879,9 @@ impl HostStore {
             ));
         }
         delete_entity_conn(&tx, "agent", id)?;
+        let ver = bump_config_version_conn(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
-        drop(db);
-        self.bump_config_version();
+        self.config_version.store(ver, Ordering::Release);
         Ok(())
     }
 
@@ -875,36 +899,12 @@ impl HostStore {
             .find(|x| x.name.trim().eq_ignore_ascii_case(needle)))
     }
     pub fn upsert_model_profile(&self, p: &ModelProfile) -> Result<(), String> {
-        let name = p.name.trim();
-        if name.is_empty() {
-            return Err("模型档位名称不能为空".into());
-        }
-        let agent_id = p.agent_id.trim();
-        if agent_id.is_empty() {
-            return Err("模型档位必须绑定一个本机 Agent".into());
-        }
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        if get_entity_conn::<LocalAgent>(&tx, "agent", agent_id)?.is_none() {
-            return Err(format!("指定的本机 Agent 不存在：{agent_id}"));
-        }
-        let existing: Vec<ModelProfile> = list_entities_conn(&tx, "model_profile")?;
-        if existing
-            .iter()
-            .any(|x| x.id != p.id && x.name.trim().eq_ignore_ascii_case(name))
-        {
-            return Err(format!("已存在同名模型档位：{name}"));
-        }
-        let mut normalized = p.clone();
-        normalized.name = name.to_string();
-        normalized.description = p.description.trim().to_string();
-        normalized.agent_id = agent_id.to_string();
-        normalized.model = p.model.trim().to_string();
-        normalized.thinking_level = p.thinking_level.trim().to_string();
-        put_entity_conn(&tx, "model_profile", &normalized.id, &normalized)?;
+        upsert_model_profile_conn(&tx, p)?;
+        let ver = bump_config_version_conn(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
-        drop(db);
-        self.bump_config_version();
+        self.config_version.store(ver, Ordering::Release);
         Ok(())
     }
     pub fn delete_model_profile(&self, id: &str) -> Result<(), String> {
@@ -923,9 +923,9 @@ impl HostStore {
             ));
         }
         delete_entity_conn(&tx, "model_profile", id)?;
+        let ver = bump_config_version_conn(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
-        drop(db);
-        self.bump_config_version();
+        self.config_version.store(ver, Ordering::Release);
         Ok(())
     }
     pub fn resolve_identity_profiles(
@@ -1012,6 +1012,14 @@ impl HostStore {
             .find(|x| x.name.trim().eq_ignore_ascii_case(name.trim())))
     }
     pub fn upsert_identity(&self, x: &SubagentIdentity) -> Result<(), String> {
+        self.upsert_identity_with_profile(None, x)
+    }
+    /// 在同一 SQLite 事务内可选新建模型档位并保存子代理身份，防止身份校验失败时残留孤立档位。
+    pub fn upsert_identity_with_profile(
+        &self,
+        new_profile: Option<&ModelProfile>,
+        x: &SubagentIdentity,
+    ) -> Result<(), String> {
         let name = x.name.trim();
         if name.is_empty() {
             return Err("子代理名称不能为空".into());
@@ -1021,6 +1029,9 @@ impl HostStore {
         }
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(p) = new_profile {
+            upsert_model_profile_conn(&tx, p)?;
+        }
         let existing: Vec<SubagentIdentity> = list_entities_conn(&tx, "identity")?;
         if existing
             .iter()
@@ -1066,14 +1077,18 @@ impl HostStore {
             normalized.thinking_level = primary.thinking_level.clone();
         }
         put_entity_conn(&tx, "identity", &normalized.id, &normalized)?;
+        let ver = bump_config_version_conn(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
-        drop(db);
-        self.bump_config_version();
+        self.config_version.store(ver, Ordering::Release);
         Ok(())
     }
     pub fn delete_identity(&self, id: &str) -> Result<(), String> {
-        self.delete_entity("identity", id)?;
-        self.bump_config_version();
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        delete_entity_conn(&tx, "identity", id)?;
+        let ver = bump_config_version_conn(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.config_version.store(ver, Ordering::Release);
         Ok(())
     }
     pub fn get_brain_run(&self, id: &str) -> Result<Option<BrainRun>, String> {
@@ -1176,10 +1191,18 @@ impl HostStore {
             })
             .collect())
     }
-    /// 宿主异常退出后重启时，将残留的未终态 `subagent_run` / `brain_run` 收敛为 `failed`。
+    /// 宿主异常退出后重启时，将残留的未终态 `subagent_run` / `brain_run` 及关联 `pending_approval` 收敛为终态。
     pub fn recover_stale_runs(&self, now: &str) -> Result<(usize, usize), String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         let mut sub_count = 0usize;
-        for mut run in self.list_active_subagent_runs(None)? {
+        let all_runs: Vec<SubagentRun> = list_entities_conn(&tx, "subagent_run")?;
+        for mut run in all_runs.into_iter().filter(|x| {
+            matches!(
+                x.status.as_str(),
+                "pending" | "queued" | "running" | "waiting_approval"
+            )
+        }) {
             run.status = "failed".into();
             if run.error_text.as_deref().unwrap_or("").is_empty() {
                 run.error_text = Some("宿主重启，任务已中断".into());
@@ -1202,26 +1225,29 @@ impl HostStore {
                 }
             }
             run.updated_at = now.to_string();
-            self.upsert_subagent_run(&run)?;
-            // 同步收口该 run 下残留的未终态子轮次，避免 UI 在已失败任务中继续显示转圈与打字光标。
-            for mut turn in self.list_subagent_turns(&run.id, None, usize::MAX)? {
-                if matches!(
-                    turn.status.as_str(),
-                    "streaming" | "running" | "pending" | "in_progress"
-                ) {
+            put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
+            // 同步收口该 run 下残留的未终态子轮次与 pending 审批，避免 UI 悬挂。
+            for mut turn in list_entities_conn::<SubagentTurn>(&tx, "subagent_turn")? {
+                if turn.session_id == run.id
+                    && matches!(
+                        turn.status.as_str(),
+                        "streaming" | "running" | "pending" | "in_progress"
+                    )
+                {
                     turn.status = if turn.role == "permission" {
                         "cancelled".into()
                     } else {
                         "failed".into()
                     };
                     turn.updated_at = now.to_string();
-                    self.upsert_subagent_turn(&turn)?;
+                    put_entity_conn(&tx, "subagent_turn", &turn.id, &turn)?;
                 }
             }
+            cancel_pending_approvals_for_run_conn(&tx, &run.id, now)?;
             sub_count += 1;
         }
         let mut brain_count = 0usize;
-        for mut br in self.list_brain_runs(None, usize::MAX)? {
+        for mut br in list_entities_conn::<BrainRun>(&tx, "brain_run")? {
             if matches!(br.status.as_str(), "pending" | "queued" | "running") {
                 br.status = "failed".into();
                 if br.error_text.as_deref().unwrap_or("").is_empty() {
@@ -1230,11 +1256,38 @@ impl HostStore {
                 if br.finished_at.is_none() {
                     br.finished_at = Some(now.to_string());
                 }
-                self.upsert_brain_run(&br)?;
+                put_entity_conn(&tx, "brain_run", &br.id, &br)?;
                 brain_count += 1;
             }
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok((sub_count, brain_count))
+    }
+    /// 仅当 `subagent_run` 仍处于 `waiting_approval` 且最新活动 attempt 编号匹配时，原子恢复 `status = "running"`。
+    /// 防止旧审批 waiter 持有陈旧快照覆盖主循环已写入的终态、档位或新 attempt。
+    pub fn resume_waiting_approval_run(
+        &self,
+        run_id: &str,
+        expected_attempt_index: u32,
+        updated_at: &str,
+    ) -> Result<Option<SubagentRun>, String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let Some(mut run) = get_entity_conn::<SubagentRun>(&tx, "subagent_run", run_id)? else {
+            return Ok(None);
+        };
+        let attempt_matches = run
+            .attempts
+            .last()
+            .is_some_and(|a| a.attempt_index == expected_attempt_index && a.status == "running");
+        if run.status != "waiting_approval" || !attempt_matches {
+            return Ok(None);
+        }
+        run.status = "running".into();
+        run.updated_at = updated_at.to_string();
+        put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(run))
     }
     pub fn upsert_subagent_turn(&self, x: &SubagentTurn) -> Result<(), String> {
         let db = self.db();
@@ -1281,16 +1334,7 @@ impl HostStore {
     ) -> Result<Vec<ApprovalRequest>, String> {
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut cancelled = Vec::new();
-        for mut appr in list_entities_conn::<ApprovalRequest>(&tx, "approval")? {
-            if appr.subagent_run_id.as_deref() == Some(run_id) && appr.status == "pending" {
-                appr.status = "cancelled".into();
-                appr.decided_by = Some("system".into());
-                appr.decided_at = Some(decided_at.to_string());
-                put_entity_conn(&tx, "approval", &appr.id, &appr)?;
-                cancelled.push(appr);
-            }
-        }
+        let cancelled = cancel_pending_approvals_for_run_conn(&tx, run_id, decided_at)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(cancelled)
     }
@@ -1774,6 +1818,81 @@ fn delete_entity_conn(conn: &Connection, kind: &str, id: &str) -> Result<(), Str
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+const CONFIG_VERSION_KV_KEY: &str = "config_version";
+
+fn read_config_version_conn(conn: &Connection) -> Result<u64, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv_meta WHERE key=?1",
+            [CONFIG_VERSION_KV_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(raw
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1))
+}
+
+fn bump_config_version_conn(conn: &Connection) -> Result<u64, String> {
+    let next = read_config_version_conn(conn)?.saturating_add(1);
+    conn.execute(
+        "INSERT INTO kv_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![CONFIG_VERSION_KV_KEY, next.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+fn upsert_model_profile_conn(conn: &Connection, p: &ModelProfile) -> Result<(), String> {
+    let name = p.name.trim();
+    if name.is_empty() {
+        return Err("模型档位名称不能为空".into());
+    }
+    let agent_id = p.agent_id.trim();
+    if agent_id.is_empty() {
+        return Err("模型档位必须绑定一个本机 Agent".into());
+    }
+    if get_entity_conn::<LocalAgent>(conn, "agent", agent_id)?.is_none() {
+        return Err(format!("指定的本机 Agent 不存在：{agent_id}"));
+    }
+    let existing: Vec<ModelProfile> = list_entities_conn(conn, "model_profile")?;
+    if existing
+        .iter()
+        .any(|x| x.id != p.id && x.name.trim().eq_ignore_ascii_case(name))
+    {
+        return Err(format!("已存在同名模型档位：{name}"));
+    }
+    let mut normalized = p.clone();
+    normalized.name = name.to_string();
+    normalized.description = p.description.trim().to_string();
+    normalized.agent_id = agent_id.to_string();
+    normalized.model = p.model.trim().to_string();
+    normalized.thinking_level = p.thinking_level.trim().to_string();
+    put_entity_conn(conn, "model_profile", &normalized.id, &normalized)
+}
+
+fn cancel_pending_approvals_for_run_conn(
+    conn: &Connection,
+    run_id: &str,
+    decided_at: &str,
+) -> Result<Vec<ApprovalRequest>, String> {
+    let mut cancelled = Vec::new();
+    for mut appr in list_entities_conn::<ApprovalRequest>(conn, "approval")? {
+        if appr.subagent_run_id.as_deref() == Some(run_id) && appr.status == "pending" {
+            appr.status = "cancelled".into();
+            appr.decided_by = Some("system".into());
+            appr.decided_at = Some(decided_at.to_string());
+            put_entity_conn(conn, "approval", &appr.id, &appr)?;
+            cancelled.push(appr);
+        }
+    }
+    Ok(cancelled)
 }
 
 pub fn agent_effective_supports_mcp(agent: &LocalAgent) -> bool {
@@ -2486,12 +2605,97 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        // 未手动取消的 pending 审批必须由 recover_stale_runs 在同事务内自动收口
+        store
+            .upsert_approval(&ApprovalRequest {
+                id: "ap-stale-auto".into(),
+                conversation_id: "conv-1".into(),
+                subagent_run_id: Some("run-stale".into()),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .unwrap();
         store.recover_stale_runs("2026-12-07T00:01:00Z").unwrap();
         let recovered = store.get_subagent_run("run-stale").unwrap().unwrap();
         assert_eq!(recovered.attempts[0].status, "failed");
         assert!(recovered.attempts[0].finished_at.is_some());
+        assert_eq!(
+            store.get_approval("ap-stale-auto").unwrap().unwrap().status,
+            "cancelled"
+        );
+
+        // resume_waiting_approval_run 原子条件恢复：仅匹配 waiting_approval 且 attempt_index 一致时生效
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-wait".into(),
+                conversation_id: "conv-1".into(),
+                status: "waiting_approval".into(),
+                attempts: vec![SubagentAttempt {
+                    attempt_index: 2,
+                    profile_name: "备档".into(),
+                    status: "running".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store
+            .resume_waiting_approval_run("run-wait", 1, "2026-12-07T00:02:00Z")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_subagent_run("run-wait").unwrap().unwrap().status,
+            "waiting_approval"
+        );
+        let resumed = store
+            .resume_waiting_approval_run("run-wait", 2, "2026-12-07T00:02:01Z")
+            .unwrap()
+            .expect("matching attempt should resume");
+        assert_eq!(resumed.status, "running");
+        assert!(store
+            .resume_waiting_approval_run("run-wait", 2, "2026-12-07T00:02:02Z")
+            .unwrap()
+            .is_none());
+
+        // upsert_identity_with_profile 身份名冲突时回滚自动新建的档位，不留孤立记录
+        let before_profs = store.list_model_profiles().unwrap().len();
+        let dup_res = store.upsert_identity_with_profile(
+            Some(&ModelProfile {
+                id: "prof-orphan-check".into(),
+                name: "不应残留".into(),
+                agent_id: "ag-1".into(),
+                model: "m-orphan".into(),
+                thinking_level: "low".into(),
+                ..Default::default()
+            }),
+            &SubagentIdentity {
+                id: "id-dup-check".into(),
+                name: "开发".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "prof-orphan-check".into(),
+                    preference: String::new(),
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(dup_res.is_err());
+        assert_eq!(store.list_model_profiles().unwrap().len(), before_profs);
+        assert!(store.get_model_profile("prof-orphan-check").unwrap().is_none());
+
+        // config_version 持久化在 kv_meta，跨连接/外部进程写入后立即反映为 stale
+        let cur_ver = store.config_version();
+        store.record_identities_seen("conv-cross", cur_ver);
+        assert!(!store.identities_stale_for("conv-cross"));
+        store
+            .put_kv("config_version", &(cur_ver + 3).to_string())
+            .unwrap();
+        assert_eq!(store.config_version(), cur_ver + 3);
+        assert!(store.identities_stale_for("conv-cross"));
 
         drop(store);
+        let reopened = HostStore::open(&dir).unwrap();
+        assert_eq!(reopened.config_version(), cur_ver + 3);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -189,7 +189,11 @@ export default function AdminPanel() {
           <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
             上一页
           </button>
-          <span className="muted">{offset + 1} - {offset + users.length}</span>
+          <span className="muted">
+            {users.length > 0
+              ? `${offset + 1} - ${offset + users.length}`
+              : `${offset} - ${offset}`}
+          </span>
           <button disabled={users.length < PAGE} onClick={() => setOffset(offset + PAGE)}>
             下一页
           </button>

@@ -64,6 +64,8 @@ export default function IdentityProfileBinder({
   const [overIdx, setOverIdx] = useState<number | null>(null);
   const rowRefs = useRef<Array<HTMLLIElement | null>>([]);
   const activePointerIdRef = useRef<number | null>(null);
+  const bindingsRef = useRef(bindings);
+  bindingsRef.current = bindings;
 
   const profileMap = useMemo(
     () => new Map(profiles.map((p) => [p.id, p])),
@@ -126,8 +128,12 @@ export default function IdentityProfileBinder({
     setInlineBusy(true);
     try {
       const created = await onCreateInlineProfile(draft);
-      if (!bindings.some((b) => b.profile_id === created.id)) {
-        onChange([...bindings, { profile_id: created.id, preference: "" }]);
+      // 异步创建返回后从 ref 读取最新绑定列表，避免覆盖等待期间用户的增删/改序/偏好编辑。
+      const latest = bindingsRef.current;
+      if (!latest.some((b) => b.profile_id === created.id)) {
+        const next = [...latest, { profile_id: created.id, preference: "" }];
+        bindingsRef.current = next;
+        onChange(next);
       }
       setShowInlineCreate(false);
     } finally {
