@@ -7697,6 +7697,7 @@ mod tests {
                 args,
                 String::from_utf8_lossy(&out.stderr)
             );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
         run_git(&repo, &["init", "-b", "main"]);
         run_git(&repo, &["config", "user.email", "test@example.com"]);
@@ -7706,6 +7707,8 @@ mod tests {
         run_git(&repo, &["commit", "-m", "init"]);
         run_git(&repo, &["checkout", "-b", "release"]);
         run_git(&repo, &["checkout", "main"]);
+
+        let original_main = run_git(&repo, &["rev-parse", "refs/heads/main"]);
 
         let wt = crate::worktree::ensure_worktree(&repo, "task-merge-1", Some("main")).unwrap();
         std::fs::write(wt.path.join("feature.txt"), "hello\n").unwrap();
@@ -7748,7 +7751,8 @@ mod tests {
         assert_eq!(res["merged"], true);
         assert_eq!(res["cleaned"], true);
 
-        // Verify repo checked out `release`, contains `feature.txt`, and worktree was removed
+        // Verify merge landed on `release`, main worktree was restored back to `main`,
+        // and the worktree was cleaned up.
         let cur_branch = String::from_utf8_lossy(
             &std::process::Command::new("git")
                 .arg("-C")
@@ -7760,11 +7764,73 @@ mod tests {
         )
         .trim()
         .to_string();
-        assert_eq!(cur_branch, "release");
-        assert!(repo.join("feature.txt").exists());
+        assert_eq!(cur_branch, "main");
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), original_main);
+        assert!(run_git(&repo, &["status", "--porcelain"]).is_empty());
+        assert!(!repo.join("feature.txt").exists());
+        let release_file = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show", "release:feature.txt"])
+            .output()
+            .unwrap();
+        assert!(release_file.status.success());
+        assert_eq!(String::from_utf8_lossy(&release_file.stdout), "hello\n");
         assert!(!wt.path.exists());
         let updated_run = rt.store.get_subagent_run("run-wt-1").unwrap().unwrap();
         assert!(updated_run.worktree_path.is_none());
+
+        // Verify merge conflict on `release` aborts cleanly AND restores `main`
+        run_git(&repo, &["checkout", "release"]);
+        std::fs::write(repo.join("README.md"), "release-edit\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "release edit"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let wt2 = crate::worktree::ensure_worktree(&repo, "task-merge-conflict", Some("main")).unwrap();
+        std::fs::write(wt2.path.join("README.md"), "wt-conflict-edit\n").unwrap();
+        run_git(&wt2.path, &["add", "."]);
+        run_git(&wt2.path, &["commit", "-m", "wt conflict"]);
+        rt.store
+            .upsert_subagent_run(&crate::store::SubagentRun {
+                id: "run-wt-2".into(),
+                conversation_id: "conv-1".into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                use_worktree: true,
+                worktree_path: Some(wt2.path.to_string_lossy().into_owned()),
+                worktree_branch: Some(wt2.branch.clone()),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let conflict_res = rt
+            .handle_rpc(
+                "subagent_merge_worktree",
+                json!({
+                    "run_id": "run-wt-2",
+                    "target_branch": "release",
+                    "cleanup": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_res["ok"], false);
+        assert_eq!(conflict_res["merged"], false);
+        let after_conflict_branch = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(after_conflict_branch, "main");
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), original_main);
+        assert!(run_git(&repo, &["status", "--porcelain"]).is_empty());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -10981,10 +11047,30 @@ mod tests {
             .await
             .unwrap();
         let cfg_obj = cfg_res.as_object().unwrap();
-        assert!(cfg_obj.contains_key("driver_kind"));
-        assert!(cfg_obj.contains_key("config_version"));
+        let expected_fields = std::collections::BTreeSet::from([
+            "agent_id",
+            "allowed_global_mcp_prefixes",
+            "api_base_url",
+            "api_max_steps",
+            "api_timeout_secs",
+            "approval_timeout_secs",
+            "config_version",
+            "driver_kind",
+            "has_api_key",
+            "isolate_default_customizations",
+            "max_blocked_tool_calls",
+            "max_parallel_subagents",
+            "model",
+            "profile_md",
+            "thinking_level",
+            "warm_max_turns",
+            "warm_ttl_secs",
+        ]);
+        let actual_fields: std::collections::BTreeSet<_> =
+            cfg_obj.keys().map(String::as_str).collect();
+        assert_eq!(actual_fields, expected_fields);
         assert!(!cfg_obj.contains_key("api_key"));
-        assert_eq!(cfg_obj.len(), 13);
+        assert_eq!(cfg_res["has_api_key"], false);
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
