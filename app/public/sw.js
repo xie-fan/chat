@@ -1,7 +1,24 @@
 // Chat 最小 app-shell Service Worker（T1）：
-// network-first；安装时预缓存外壳（index + /assets/*），运行中同源 GET 继续补缓存。
+// network-first；安装时预缓存外壳（index + 核心路由 /assets/* + /startup.js），运行中仅补缓存非外壳的同源静态资源。
+// 离线 HTML 外壳由 install 预缓存提交独占写入，避免新版预缓存失败后被运行期在线导航覆写。
 // 服务端停止/不可达时回缓存打开离线界面。/v1 API 一律不缓存（数据由 localStorage 快照兜底）。
 const CACHE = "chat-shell-v1";
+const PRECACHE_OWNED_PATHS = new Set([
+  "/",
+  "/index.html",
+  "/startup.js",
+  "/sw-precache.json",
+  "/sw.js",
+]);
+
+function isPrecacheOwnedRequest(request, url) {
+  return request.mode === "navigate" || PRECACHE_OWNED_PATHS.has(url.pathname);
+}
+
+function isHtmlResponse(res) {
+  const ct = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "";
+  return typeof ct === "string" && ct.toLowerCase().includes("text/html");
+}
 
 // 安装时抓一次 index.html 与 /sw-precache.json，校验所有核心资源均已成功拉取后
 // 才写入新版本壳并清理旧版过期缓存；任一核心资源拉取失败时保留可用的旧缓存不动。
@@ -37,14 +54,13 @@ self.addEventListener("install", (e) => {
                   return { url: u, res: assetRes };
                 }),
               );
-              // 1. 先落盘所有新版本核心资源
-              await Promise.all(
-                staged
-                  .filter((entry) => entry.res !== null)
-                  .map((entry) => cache.put(entry.url, entry.res)),
-              );
-              // 2. 核心资源全部齐备后，再切换外壳 index.html 与 /
+              const hashedWrites = staged.filter((entry) => entry.res !== null && entry.url.startsWith("/assets/"));
+              const shellExtraWrites = staged.filter((entry) => entry.res !== null && !entry.url.startsWith("/assets/"));
+              // 1. 先落盘所有新版本带哈希核心资源
+              await Promise.all(hashedWrites.map((entry) => cache.put(entry.url, entry.res)));
+              // 2. 核心资源全部齐备后，再整体切换外壳（/startup.js、/index.html、/）
               await Promise.all([
+                ...shellExtraWrites.map((entry) => cache.put(entry.url, entry.res)),
                 cache.put("/index.html", indexClone.clone()),
                 cache.put("/", indexClone),
               ]);
@@ -74,38 +90,37 @@ self.addEventListener("activate", (e) => {
   );
 });
 
-async function cachedShell(request) {
-  return (
-    (await caches.match(request)) ??
-    (await caches.match("/index.html")) ??
-    (await caches.match("/")) ??
-    null
-  );
+async function cachedShell() {
+  return (await caches.match("/index.html")) ?? (await caches.match("/")) ?? null;
 }
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.origin !== location.origin) return;
   if (url.pathname.startsWith("/v1/")) return;
+  const precacheOwned = isPrecacheOwnedRequest(e.request, url);
   e.respondWith(
     fetch(e.request)
       .then(async (res) => {
         if (res.ok) {
-          const copy = res.clone();
-          caches
-            .open(CACHE)
-            .then((c) => c.put(e.request, copy))
-            .catch(() => {});
+          // 离线 HTML 与外壳关键文件由 install 预缓存独占提交，运行期导航不覆写离线壳
+          if (!precacheOwned && !isHtmlResponse(res)) {
+            const copy = res.clone();
+            caches
+              .open(CACHE)
+              .then((c) => c.put(e.request, copy))
+              .catch(() => {});
+          }
           return res;
         }
         // 服务端 5xx 时导航请求也回退到缓存外壳，仍能进入离线界面
-        if (e.request.mode === "navigate") return (await cachedShell(e.request)) ?? res;
+        if (e.request.mode === "navigate") return (await cachedShell()) ?? res;
         return res;
       })
       .catch(async () => {
+        if (e.request.mode === "navigate") return (await cachedShell()) ?? Response.error();
         const hit = await caches.match(e.request);
         if (hit) return hit;
-        if (e.request.mode === "navigate") return (await cachedShell(e.request)) ?? Response.error();
         return Response.error();
       }),
   );
