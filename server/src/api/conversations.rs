@@ -54,6 +54,14 @@ pub(super) async fn list_conversations(
     headers: HeaderMap,
 ) -> AppResult<Json<Vec<ConversationView>>> {
     let uid = uid_of(&headers, &st).await?;
+    // 同一 REPEATABLE READ READ ONLY 事务固定单个 MVCC 快照：
+    // 会话头（last_seq / unread_count / has_mention / last_message_id）与批量拉取的
+    // message_views 严格同口径，并发编辑、撤回或群解散不会混用两个时点。
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+
     let rows = sqlx::query_as::<_, ConvRow>(
         "WITH my_convs AS (
              SELECT m.conversation_id, m.last_read_seq,
@@ -143,7 +151,7 @@ pub(super) async fn list_conversations(
                    COALESCE(lm.created_at, c.created_at) DESC, c.conversation_id",
     )
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     let last_msg_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.last_message_id).collect();
@@ -155,12 +163,14 @@ pub(super) async fn list_conversations(
                 "SELECT * FROM message_views WHERE id = ANY($1)",
             )
             .bind(&last_msg_ids)
-            .fetch_all(&st.pool)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .map(|m| (m.id, m.into_view(uid)))
             .collect()
         };
+
+    tx.commit().await?;
 
     let mut out: Vec<ConversationView> = rows
         .into_iter()

@@ -1705,3 +1705,206 @@ async fn list_conversations_has_mention_snapshot_consistency() {
         poller.await.unwrap();
     }
 }
+
+/// 回归：list_conversations 的会话头（has_mention / last_seq / unread_count）与
+/// last_message 必须来自同一个只读一致性快照。
+/// 并发编辑（移除/恢复 @mention）或撤回最后一条未读消息时，绝不能出现
+/// has_mention=true 同时 last_message.recalled=true 或 mentions=[] 等跨快照撕裂状态。
+#[tokio::test]
+async fn list_conversations_last_message_edit_and_recall_snapshot_consistency() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let base = spawn().await;
+    let a = register(&base, &format!("sre_a_{}", uniq())).await;
+    let b = register(&base, &format!("sre_b_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let c = http();
+
+    let grp: Value = c
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&a.access))
+        .json(&json!({"name": "SnapEditRecallGrp", "member_ids": [b.id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["id"].as_str().unwrap().to_string();
+    let mut cur_seq = grp["last_seq"].as_i64().unwrap();
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+
+    for round in 0..12 {
+        if round > 0 {
+            sa.send(WsMsg::Text(
+                json!({"type": "read", "conversation_id": grp_id, "seq": cur_seq})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            next_of(&mut sa, "read_sync").await;
+        }
+
+        // 1. b 发送本轮唯一一条未读 @a 消息
+        let msg = ws_send(
+            &mut sb,
+            &grp_id,
+            json!({
+                "client_msg_id": format!("snap-er-{round}"),
+                "content": format!("hello @{} round {round}", a.username),
+                "mentions": [a.id],
+            }),
+        )
+        .await;
+        let msg_id = msg["id"].as_str().unwrap().to_string();
+        let msg_seq = msg["seq"].as_i64().unwrap();
+        cur_seq = msg_seq;
+
+        // 2. 并发高频轮询 GET /v1/conversations，同时 b 依次编辑（去 @、加回 @）再撤回该消息
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = done.clone();
+        let base_reader = base.clone();
+        let tok_reader = a.access.clone();
+        let grp_reader = grp_id.clone();
+        let a_id_reader = a.id.clone();
+        let msg_id_reader = msg_id.clone();
+
+        let poller = tokio::spawn(async move {
+            let client = http();
+            let mut polls = 0usize;
+            while !done_reader.load(Ordering::Acquire) || polls < 3 {
+                let list: Value = client
+                    .get(format!("{base_reader}/v1/conversations"))
+                    .header("authorization", authz(&tok_reader))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let item = list
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["id"] == grp_reader.as_str())
+                    .unwrap();
+                let last_seq = item["last_seq"].as_i64().unwrap();
+                let unread_count = item["unread_count"].as_i64().unwrap();
+                let has_mention = item["has_mention"].as_bool().unwrap();
+                let lm = item["last_message"]
+                    .as_object()
+                    .expect("last_message must be present");
+
+                assert_eq!(last_seq, msg_seq);
+                assert_eq!(unread_count, 1);
+                assert_eq!(lm["id"].as_str().unwrap(), msg_id_reader.as_str());
+                assert_eq!(lm["seq"].as_i64().unwrap(), msg_seq);
+
+                let recalled = lm["recalled"].as_bool().unwrap();
+                let edit_version = lm["edit_version"].as_i64().unwrap();
+                let mentions: Vec<&str> = lm["mentions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                let mentions_a = mentions.contains(&a_id_reader.as_str());
+
+                // 本轮仅此一条未读消息，因此 has_mention 必须与 last_message 的状态严格同快照一致
+                if recalled {
+                    assert!(
+                        !has_mention,
+                        "round {round}: torn snapshot: recalled=true with has_mention=true"
+                    );
+                    assert!(
+                        mentions.is_empty(),
+                        "round {round}: recalled last_message must have empty mentions"
+                    );
+                    assert_eq!(lm["content"].as_str().unwrap(), "消息已撤回");
+                } else {
+                    assert_eq!(
+                        has_mention, mentions_a,
+                        "round {round}: torn snapshot at edit_version={edit_version}: has_mention={has_mention}, mentions_a={mentions_a}"
+                    );
+                    match edit_version {
+                        0 => assert!(has_mention, "round {round}: v0 must have mention"),
+                        1 => assert!(!has_mention, "round {round}: v1 edited without mention"),
+                        2 => assert!(has_mention, "round {round}: v2 edited back with mention"),
+                        v => panic!("round {round}: unexpected edit_version {v}"),
+                    }
+                }
+                polls += 1;
+            }
+        });
+
+        // 编辑 v0 -> v1：去掉 @a
+        let edit1 = c
+            .patch(format!("{base}/v1/messages/{msg_id}"))
+            .header("authorization", authz(&b.access))
+            .json(&json!({
+                "content": format!("plain edited round {round}"),
+                "expected_version": 0,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit1.status(), 200);
+
+        // 编辑 v1 -> v2：重新加上 @a
+        let edit2 = c
+            .patch(format!("{base}/v1/messages/{msg_id}"))
+            .header("authorization", authz(&b.access))
+            .json(&json!({
+                "content": format!("re-ping @{} round {round}", a.username),
+                "expected_version": 1,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit2.status(), 200);
+
+        // 撤回该消息
+        let recall = c
+            .post(format!("{base}/v1/messages/{msg_id}/recall"))
+            .header("authorization", authz(&b.access))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recall.status(), 200);
+
+        done.store(true, Ordering::Release);
+        poller.await.unwrap();
+
+        // 最终态验证：撤回后 has_mention=false 且 last_message.recalled=true
+        let final_list: Value = c
+            .get(format!("{base}/v1/conversations"))
+            .header("authorization", authz(&a.access))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let final_item = final_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == grp_id.as_str())
+            .unwrap();
+        assert_eq!(final_item["has_mention"], false);
+        assert_eq!(final_item["last_message"]["recalled"], true);
+        assert_eq!(final_item["last_message"]["mentions"], json!([]));
+    }
+}
