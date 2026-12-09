@@ -203,6 +203,7 @@ import {
   resolveSlashReplacementRange,
   shouldClearReplyAfterSend,
   shouldClearSavedAiReplyForTarget,
+  stripConflictingMentions,
   THINKING_OPTIONS,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
@@ -1937,6 +1938,28 @@ export default function ChatView() {
     });
   };
 
+  const getConflictingSupervisorUsernames = (targetUsername?: string | null): string[] => {
+    if (conv.kind !== "group") return [];
+    const target = targetUsername?.trim() || "";
+    const seen = new Set<string>();
+    const add = (u?: string | null) => {
+      const trimmed = u?.trim() || "";
+      if (!trimmed || trimmed === target || seen.has(trimmed)) return;
+      seen.add(trimmed);
+    };
+    const supIds = new Set(s.supervisors.map((x) => x.bot_user_id));
+    for (const mem of members) {
+      if (isSupervisorUser(mem.user) || supIds.has(mem.user.id)) {
+        add(mem.user.username);
+      }
+    }
+    if (activeSupervisorTarget) add(activeSupervisorTarget.username);
+    const savedReplyUser = getState().drafts[conv.id]?.ai?.reply_to?.sender_username;
+    if (savedReplyUser) add(savedReplyUser);
+    if (pendingAiAction?.mention_username) add(pendingAiAction.mention_username);
+    return Array.from(seen);
+  };
+
   const clearConflictingSavedAiReply = (
     newTarget: SupervisorReplyTargetRef | null | undefined,
   ): boolean => {
@@ -1965,7 +1988,13 @@ export default function ChatView() {
     const wasEditing = Boolean(getState().editingMessage);
     const base = wasEditing ? draftBeforeEdit.current : text;
     const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
-    const planned = planAskSupervisorDraft(base, groupMentionUsername);
+    const conflictingSupervisors = getConflictingSupervisorUsernames(groupMentionUsername);
+    const planned = planAskSupervisorDraft(
+      base,
+      groupMentionUsername,
+      MAX_CHAT_MESSAGE_CHARS,
+      conflictingSupervisors,
+    );
     if (
       conv.kind === "group" &&
       !supIsAuthor &&
@@ -2044,7 +2073,14 @@ export default function ChatView() {
     const base = wasEditing ? draftBeforeEdit.current : text;
     const groupMentionUsername =
       conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
-    const planned = planSummarizeSelectedDraft(base, items.length, groupMentionUsername);
+    const conflictingSupervisors = getConflictingSupervisorUsernames(groupMentionUsername);
+    const planned = planSummarizeSelectedDraft(
+      base,
+      items.length,
+      groupMentionUsername,
+      MAX_CHAT_MESSAGE_CHARS,
+      conflictingSupervisors,
+    );
     setMs(null);
     if (wasEditing) {
       draftRevision.current++;
@@ -2081,7 +2117,9 @@ export default function ChatView() {
       pendingAction: null,
       ...(clearSavedReply ? { replyTo: null } : {}),
     });
-    const preservedDraft = Boolean(base.trim());
+    const preservedDraft = Boolean(
+      stripConflictingMentions(base, conflictingSupervisors).trim(),
+    );
     setText(planned.text);
     setDraft(conv.id, planned.text);
     if (preservedDraft) {
@@ -2117,7 +2155,15 @@ export default function ChatView() {
       items.length === pendingAiAction.items.length
         ? pendingAiAction
         : { ...pendingAiAction, items };
-    const planned = planPendingAiAction(effectivePending, text);
+    const conflictingSupervisors = getConflictingSupervisorUsernames(
+      effectivePending.mention_username,
+    );
+    const planned = planPendingAiAction(
+      effectivePending,
+      text,
+      MAX_CHAT_MESSAGE_CHARS,
+      conflictingSupervisors,
+    );
     if (conv.kind === "group" && planned.mentionOmittedForLimit) {
       if (effectivePending !== pendingAiAction) {
         setPendingAiAction(effectivePending);
@@ -2129,7 +2175,9 @@ export default function ChatView() {
       window.requestAnimationFrame(() => taRef.current?.focus());
       return;
     }
-    const preservedDraft = Boolean(text.trim());
+    const preservedDraft = Boolean(
+      stripConflictingMentions(text, conflictingSupervisors).trim(),
+    );
     const targetUser = effectivePending.mention_username;
     const targetBotId =
       activeSupervisorTarget?.username.toLowerCase() === targetUser.toLowerCase()
@@ -3967,7 +4015,12 @@ export default function ChatView() {
               </div>
             )}
             {activeConvHasSupervisor && pendingAiAction && !s.editingMessage && (() => {
-              const pendingPlan = planPendingAiAction(pendingAiAction, text);
+              const pendingPlan = planPendingAiAction(
+                pendingAiAction,
+                text,
+                MAX_CHAT_MESSAGE_CHARS,
+                getConflictingSupervisorUsernames(pendingAiAction.mention_username),
+              );
               const isBatch = pendingAiAction.kind === "summarize_selected";
               return (
                 <div className="ai-pending-bar" data-testid="ai-pending-bar">
