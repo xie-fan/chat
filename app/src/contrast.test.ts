@@ -16,6 +16,7 @@ type ThemeMode = "light" | "dark";
 type AccentMode = "indigo" | "emerald" | "ocean";
 
 const WCAG_AA_NORMAL = 4.5;
+const WCAG_AA_NON_TEXT = 3.0;
 
 function stripComments(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -337,6 +338,78 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
         `${theme}/${accent}: #FFFFFF on --ok-bg`,
       ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
     });
+
+    it("meets >= 4.5:1 for muted unread badge (--badge-muted-fg on --badge-muted-bg)", () => {
+      expect(
+        contrastRatio(color("--badge-muted-fg"), color("--badge-muted-bg")),
+        `${theme}/${accent}: --badge-muted-fg on --badge-muted-bg`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    });
+
+    it("meets >= 3:1 (WCAG 2.2 SC 1.4.11) for --focus-outline against --bg-panel and --bg-elevated", () => {
+      const outline = color("--focus-outline");
+      for (const surface of ["--bg-panel", "--bg-elevated"] as const) {
+        expect(
+          contrastRatio(outline, color(surface)),
+          `${theme}/${accent}: --focus-outline on ${surface}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      }
+    });
+
+    it("meets >= 4.5:1 for outgoing bubble secondary text (--bubble-out-muted composited on --bubble-out)", () => {
+      const bubbleOut = color("--bubble-out");
+      expect(
+        contrastRatio(color("--bubble-out-muted"), bubbleOut),
+        `${theme}/${accent}: --bubble-out-muted on --bubble-out`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    });
+
+    it("meets >= 4.5:1 for outgoing mention pill (--mention-mine-fg on --mention-mine-bg over --bubble-out)", () => {
+      const bubbleOut = color("--bubble-out");
+      const pillBg = compositeOver(color("--mention-mine-bg"), bubbleOut);
+      expect(
+        contrastRatio(color("--mention-mine-fg"), pillBg),
+        `${theme}/${accent}: --mention-mine-fg on --mention-mine-bg over --bubble-out`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    });
+  });
+
+  it("binds .unread.muted, focus-visible outlines, outgoing bubble metadata, and outgoing mentions to dedicated tokens", () => {
+    const findRule = (selector: string) =>
+      RULES.find(
+        (r) =>
+          r.media === null &&
+          r.selector
+            .split(",")
+            .map(normalizeSelector)
+            .includes(normalizeSelector(selector)),
+      );
+
+    const mutedBadge = findRule(".unread.muted");
+    expect(mutedBadge?.declarations["background"]).toBe("var(--badge-muted-bg)");
+    expect(mutedBadge?.declarations["color"]).toBe("var(--badge-muted-fg)");
+
+    for (const sel of [
+      "input.switch:focus-visible",
+      ".seg-opt:has(input:focus-visible)",
+      ".record-card:focus-visible",
+    ]) {
+      const rule = findRule(sel);
+      expect(rule?.declarations["outline"], `Expected ${sel} to use --focus-outline`).toContain(
+        "var(--focus-outline)",
+      );
+    }
+
+    for (const sel of [".msg-row.mine .edited-mark", ".msg-row.mine .fwd-from"]) {
+      const rule = findRule(sel);
+      expect(rule?.declarations["color"], `Expected ${sel} to use --bubble-out-muted`).toBe(
+        "var(--bubble-out-muted)",
+      );
+    }
+
+    const mineMention = findRule(".msg-row.mine .mt");
+    expect(mineMention?.declarations["color"]).toBe("var(--mention-mine-fg)");
+    expect(mineMention?.declarations["background"]).toBe("var(--mention-mine-bg)");
   });
 
   it("meets >= 4.5:1 for .rail-btn .badge.amber", () => {

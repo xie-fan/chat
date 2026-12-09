@@ -35,7 +35,14 @@ html {
 
   --bubble-out: var(--accent-bg);
   --bubble-out-text: var(--on-accent);
+  --bubble-out-muted: rgba(255, 255, 255, 0.90);
   --bubble-in: #FFFFFF;
+
+  --badge-muted-bg: #59677B;
+  --badge-muted-fg: #FFFFFF;
+  --focus-outline: var(--accent-fg);
+  --mention-mine-fg: var(--on-accent);
+  --mention-mine-bg: rgba(0, 0, 0, 0.18);
 
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
@@ -116,7 +123,11 @@ html {
 
     --bubble-out: var(--accent-bg);
     --bubble-out-text: var(--on-accent);
+    --bubble-out-muted: rgba(255, 255, 255, 0.90);
     --bubble-in: #182132;
+
+    --badge-muted-bg: #475569;
+    --badge-muted-fg: #FFFFFF;
 
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30);
     --shadow-md: 0 8px 24px -4px rgba(0, 0, 0, 0.45);
@@ -170,7 +181,11 @@ html {
 
   --bubble-out: var(--accent-bg);
   --bubble-out-text: var(--on-accent);
+  --bubble-out-muted: rgba(255, 255, 255, 0.90);
   --bubble-in: #182132;
+
+  --badge-muted-bg: #475569;
+  --badge-muted-fg: #FFFFFF;
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30);
   --shadow-md: 0 8px 24px -4px rgba(0, 0, 0, 0.45);
@@ -401,7 +416,7 @@ input:focus, textarea:focus { border-color: var(--green); }
   border-radius: 8px; padding: 1px 6px; min-width: 16px; text-align: center;
 }
 /* 静音会话未读数仍照常更新，仅弱化为灰底（@我 标记不受影响） */
-.unread.muted { background: var(--muted); }
+.unread.muted { background: var(--badge-muted-bg); color: var(--badge-muted-fg); }
 
 /* ---------- 会话偏好（置顶/静音/归档） ---------- */
 .conv-tabs { display: flex; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
@@ -595,7 +610,13 @@ button.ctx-item:hover { background: var(--bg); }
 
 /* ---------- @提及 / 搜索 ---------- */
 .mt { color: var(--link); font-weight: 500; }
-.msg-row.mine .mt { color: var(--link-mine); }
+.msg-row.mine .mt {
+  color: var(--mention-mine-fg);
+  background: var(--mention-mine-bg);
+  padding: 0 4px;
+  border-radius: 4px;
+  font-weight: 600;
+}
 .bubble.mentioned { background: var(--mention-bg); border: 1px solid var(--mention-border); }
 .bubble.flash { animation: flashbg 2.2s ease; }
 @keyframes flashbg {
@@ -773,6 +794,17 @@ button.danger-fill { background: var(--danger-bg); border-color: var(--danger-bg
   box-shadow: none;
 }
 .edited-mark { color: var(--muted); font-size: 11px; margin-left: 6px; }
+.msg-row.mine .edited-mark,
+.msg-row.mine .fwd-from,
+.msg-row.mine .msg-file .file-meta i,
+.msg-row.mine .voice-dur,
+.msg-row.mine .poll-meta,
+.msg-row.mine .poll-foot,
+.msg-row.mine .rc-line,
+.msg-row.mine .rc-tag,
+.msg-row.mine .record-more {
+  color: var(--bubble-out-muted);
+}
 
 /* 回复引用块（气泡内顶部，点击跳转原消息） */
 .reply-quote {
@@ -1270,14 +1302,14 @@ input.switch::after {
 input.switch:checked { background: var(--accent-bg); }
 input.switch:checked::after { transform: translateX(16px); }
 input.switch:disabled { opacity: 0.5; cursor: default; }
-input.switch:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+input.switch:focus-visible { outline: 2px solid var(--focus-outline); outline-offset: 2px; }
 
 /* 分段选择（外观） */
 .seg { display: inline-flex; flex-shrink: 0; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 .seg-opt { padding: 4px 12px; border-radius: 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
 .seg-opt.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow-soft); }
 .seg-opt input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
-.seg-opt:has(input:focus-visible) { outline: 2px solid var(--green); }
+.seg-opt:has(input:focus-visible) { outline: 2px solid var(--focus-outline); }
 
 /* ===== T2：菜单视口夹紧 / 会话列表让位 / 窄屏消息工具栏 ===== */
 /* 右键菜单比视口高时改为内部滚动，保证底部项可点（定位夹紧见 ui/chat/menuPos.ts） */
@@ -1414,7 +1446,7 @@ input.switch:focus-visible { outline: 2px solid var(--green); outline-offset: 2p
   width: 240px; max-width: 100%; cursor: pointer; user-select: none;
   display: flex; flex-direction: column; gap: 4px;
 }
-.record-card:focus-visible { outline: 2px solid var(--green); }
+.record-card:focus-visible { outline: 2px solid var(--focus-outline); }
 .rc-title {
   font-weight: 600; font-size: 14px; line-height: 1.4;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
