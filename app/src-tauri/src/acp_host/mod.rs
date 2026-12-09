@@ -6,11 +6,10 @@
 //! - 暴露 `hostBridge.ts` 声明的全部 Tauri IPC 命令（运行触发命令禁止接收裸 `cmd`/`env`）
 //! - 修改 Agent `cmd`/`env` 或子代理 `custom_mcp_servers` 时强制调用 `security::confirm_config_change`
 
-use host_runtime::chrono::{self, Utc};
+use host_runtime::chrono::Utc;
 use futures_util::future::BoxFuture;
 use host_runtime::auth::{ExecConfirmRequest, HostCallbacks};
 use host_runtime::command;
-use host_runtime::cron::CronExpr;
 use host_runtime::daemon::{probe_agent_full, HostRuntime, HostRuntimeOptions, PairStatus};
 use host_runtime::dirs;
 use host_runtime::security::{self, ProjectCandidate};
@@ -800,27 +799,14 @@ pub async fn host_upsert_schedule(
 ) -> Result<Schedule, String> {
     let rt = state.bind_app(&app);
     let now = Utc::now();
-    let next_run_at = match schedule.schedule_kind.as_str() {
-        "cron" => {
-            let expr = schedule
-                .cron_expr
-                .as_deref()
-                .ok_or("cron 模式需要 cron_expr")?;
-            CronExpr::parse(expr)?
-                .next_after(now)
-                .ok_or("无法计算下次触发时间")?
-                .to_rfc3339()
-        }
-        "interval" => {
-            let secs = schedule.interval_secs.unwrap_or(300).max(30);
-            (now + chrono::Duration::seconds(secs)).to_rfc3339()
-        }
-        "once" => schedule
-            .next_run_at
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| (now + chrono::Duration::minutes(5)).to_rfc3339()),
-        _ => return Err("schedule_kind 仅支持 once / interval / cron".into()),
-    };
+    let (interval_secs, cron_expr, next_run_at) =
+        host_runtime::guardrails::normalize_desktop_schedule(
+            schedule.schedule_kind.as_str(),
+            schedule.interval_secs,
+            schedule.cron_expr.as_deref(),
+            schedule.next_run_at.as_deref(),
+            now,
+        )?;
     let now_iso = now.to_rfc3339();
     let rec = Schedule {
         id: schedule
@@ -830,8 +816,8 @@ pub async fn host_upsert_schedule(
         conversation_id: schedule.conversation_id,
         name: schedule.name.trim().to_string(),
         schedule_kind: schedule.schedule_kind,
-        interval_secs: schedule.interval_secs,
-        cron_expr: schedule.cron_expr,
+        interval_secs,
+        cron_expr,
         prompt: schedule.prompt.trim().to_string(),
         enabled: schedule.enabled.unwrap_or(true),
         max_runs: schedule.max_runs,

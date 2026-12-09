@@ -272,6 +272,50 @@ pub fn validate_schedule_interval_secs(secs: i64) -> Result<i64, (u16, Value)> {
     Ok(secs)
 }
 
+/// Validate and normalize schedule fields for desktop/local `upsert_schedule` entrypoints.
+/// Returns `(normalized_interval_secs, normalized_cron_expr, next_run_at_rfc3339)`.
+pub fn normalize_desktop_schedule(
+    schedule_kind: &str,
+    interval_secs: Option<i64>,
+    cron_expr: Option<&str>,
+    next_run_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(Option<i64>, Option<String>, String), String> {
+    match schedule_kind {
+        "cron" => {
+            let expr = cron_expr
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "cron 模式需要 cron_expr".to_string())?;
+            let next = crate::cron::CronExpr::parse(expr)?
+                .next_after(now)
+                .ok_or_else(|| "无法计算下次触发时间".to_string())?
+                .to_rfc3339();
+            Ok((None, Some(expr.to_string()), next))
+        }
+        "interval" => {
+            let raw_secs = interval_secs.unwrap_or(300);
+            let secs = validate_schedule_interval_secs(raw_secs).map_err(|(_, v)| {
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("interval_secs 无效")
+                    .to_string()
+            })?;
+            let next = (now + Duration::seconds(secs)).to_rfc3339();
+            Ok((Some(secs), None, next))
+        }
+        "once" => {
+            let next = next_run_at
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| (now + Duration::minutes(5)).to_rfc3339());
+            Ok((None, None, next))
+        }
+        _ => Err("schedule_kind 仅支持 once / interval / cron".to_string()),
+    }
+}
+
 /// Compute a bounded, non-null `expires_at` RFC3339 timestamp for a new schedule.
 pub fn resolve_schedule_expires_at(
     body: &Value,
@@ -522,5 +566,40 @@ mod tests {
         // Dropping g3 without enqueueing releases all 2 slots
         drop(g3);
         assert_eq!(states.lock().unwrap().get("br-1").unwrap().count, 3);
+    }
+
+    #[test]
+    fn normalize_desktop_schedule_enforces_min_60s_and_bounds() {
+        let now = Utc::now();
+
+        // 30-59s interval schedules must be rejected (no silent 30s acceptance)
+        for bad in [0, 29, 30, 45, 59, MAX_SCHEDULE_INTERVAL_SECS + 1] {
+            let err = normalize_desktop_schedule("interval", Some(bad), None, None, now)
+                .expect_err("out-of-range interval_secs should be rejected");
+            assert!(err.contains("60"), "error should mention min 60s: {err}");
+        }
+
+        // Valid 60s and default None (300s) succeed and persist normalized interval_secs
+        let (secs60, cron60, next60) =
+            normalize_desktop_schedule("interval", Some(60), None, None, now).unwrap();
+        assert_eq!(secs60, Some(60));
+        assert!(cron60.is_none());
+        let dt60 = DateTime::parse_from_rfc3339(&next60).unwrap().with_timezone(&Utc);
+        assert!((dt60 - now).num_seconds() >= 59);
+
+        let (secs_def, _, _) =
+            normalize_desktop_schedule("interval", None, None, None, now).unwrap();
+        assert_eq!(secs_def, Some(300));
+
+        // Non-interval schedules clear interval_secs
+        let (secs_cron, expr, _) =
+            normalize_desktop_schedule("cron", Some(45), Some("*/5 * * * *"), None, now).unwrap();
+        assert!(secs_cron.is_none());
+        assert_eq!(expr.as_deref(), Some("*/5 * * * *"));
+
+        let (secs_once, expr_once, _) =
+            normalize_desktop_schedule("once", Some(45), None, None, now).unwrap();
+        assert!(secs_once.is_none());
+        assert!(expr_once.is_none());
     }
 }

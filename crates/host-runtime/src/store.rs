@@ -537,6 +537,20 @@ impl HostStore {
                 eprintln!("[host-runtime] 警告：schema v2 模型档位迁移跳过（不阻塞启动）：{e}");
             }
         }
+        let has_v3 = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .is_some();
+        if !has_v3 {
+            if let Err(e) = migrate_v3_schedule_min_interval(&conn) {
+                eprintln!("[host-runtime] 警告：schema v3 定时任务最小间隔迁移跳过（不阻塞启动）：{e}");
+            }
+        }
         conn.execute(
             "INSERT OR IGNORE INTO kv_meta(key, value) VALUES (?1, '1')",
             [CONFIG_VERSION_KV_KEY],
@@ -2162,6 +2176,40 @@ fn migrate_v2_model_profiles(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// 单事务幂等迁移（schema v3）：将历史低于最低间隔（60s）的 `interval` 定时任务
+/// 升级为 `MIN_SCHEDULE_INTERVAL_SECS`（60s），使持久化周期、界面展示与实际执行保持一致。
+fn migrate_v3_schedule_min_interval(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let schedules: Vec<Schedule> = list_entities_conn_tolerant(&tx, "schedule")?;
+    let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
+    let ts = now();
+    let mut migrated = 0usize;
+
+    for mut sched in schedules {
+        if sched.schedule_kind == "interval"
+            && sched.interval_secs.is_none_or(|secs| secs < min_secs)
+        {
+            sched.interval_secs = Some(min_secs);
+            sched.updated_at = ts.clone();
+            put_entity_conn(&tx, "schedule", &sched.id, &sched)?;
+            migrated += 1;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+        [ts],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if migrated > 0 {
+        eprintln!(
+            "[host-runtime] schema v3 迁移完成：已将 {migrated} 个低于 {min_secs}s 的定时任务周期提升至 {min_secs}s。"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2733,6 +2781,55 @@ mod tests {
         let reopened = HostStore::open(&dir).unwrap();
         assert_eq!(reopened.config_version(), cur_ver + 3);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v3_upgrades_legacy_sub_60s_interval_schedules() {
+        let dir = temp_dir("migrate-v3-schedules");
+        let store = HostStore::open(&dir).unwrap();
+        let ts = now();
+
+        // Simulate legacy pre-v3 schedules (30s, 59s, valid 120s, and cron)
+        let mk = |id: &str, kind: &str, interval: Option<i64>, cron: Option<&str>| Schedule {
+            id: id.into(),
+            conversation_id: "conv-1".into(),
+            name: id.into(),
+            schedule_kind: kind.into(),
+            interval_secs: interval,
+            cron_expr: cron.map(str::to_owned),
+            prompt: "check".into(),
+            enabled: true,
+            max_runs: None,
+            run_count: 0,
+            next_run_at: ts.clone(),
+            last_run_at: None,
+            expires_at: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        };
+        store.upsert_schedule(&mk("s-30", "interval", Some(30), None)).unwrap();
+        store.upsert_schedule(&mk("s-59", "interval", Some(59), None)).unwrap();
+        store.upsert_schedule(&mk("s-120", "interval", Some(120), None)).unwrap();
+        store
+            .upsert_schedule(&mk("s-cron", "cron", None, Some("*/5 * * * *")))
+            .unwrap();
+
+        // Remove schema_migrations version 3 so reopening triggers v3 migration
+        store
+            .db()
+            .execute("DELETE FROM schema_migrations WHERE version = 3", [])
+            .unwrap();
+        drop(store);
+
+        let migrated = HostStore::open(&dir).unwrap();
+        let list = migrated.list_schedules(Some("conv-1")).unwrap();
+        let by_id = |id: &str| list.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(by_id("s-30").interval_secs, Some(60));
+        assert_eq!(by_id("s-59").interval_secs, Some(60));
+        assert_eq!(by_id("s-120").interval_secs, Some(120));
+        assert_eq!(by_id("s-cron").interval_secs, None);
+        drop(migrated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -564,6 +564,132 @@ describe("SupervisorConfigModal", () => {
     expect(el.textContent).not.toContain("记忆提议");
   });
 
+  it("rejects 30-59s interval schedules on create and displays effective 60s period for legacy schedules", async () => {
+    enableDesktop(true);
+    (globalThis as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__ = {
+      invoke: (...args: unknown[]) => invokeMock(...args),
+    };
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const upserted: unknown[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: null,
+          model: "",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+        };
+      }
+      if (cmd === "host_list_schedules") {
+        return [
+          {
+            id: "legacy-45",
+            conversation_id: "conv-dm-1",
+            name: "旧任务",
+            schedule_kind: "interval",
+            interval_secs: 45,
+            cron_expr: null,
+            prompt: "巡检",
+            enabled: true,
+            max_runs: null,
+            run_count: 2,
+            next_run_at: "2026-12-09T05:00:00Z",
+            last_run_at: null,
+            expires_at: null,
+            created_at: "2026-12-09T04:00:00Z",
+            updated_at: "2026-12-09T04:00:00Z",
+          },
+        ];
+      }
+      if (cmd === "host_upsert_schedule") {
+        upserted.push(args);
+        return args?.schedule;
+      }
+      return [];
+    });
+    setState({
+      activeConv: "conv-dm-1",
+      acpHosts: [baseHost],
+      supervisors: [{ ...baseSup, dm_conversation_id: "conv-dm-1" }],
+    });
+    vi.spyOn(acp, "bootstrap").mockResolvedValue({
+      settings: { default_permission: "auto_read" },
+      hosts: [baseHost],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const schedTab = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("定时巡检"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      schedTab.click();
+    });
+
+    // Legacy 45s schedule explicitly shows effective 60s period
+    expect(el.textContent).toContain("每 60s（原 45s 已按最低 60s 执行）");
+
+    // Fill name, select interval kind, fill prompt, and enter 45s
+    const setInput = (input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, val: string) => {
+      const proto =
+        input instanceof HTMLTextAreaElement
+          ? window.HTMLTextAreaElement.prototype
+          : input instanceof HTMLSelectElement
+            ? window.HTMLSelectElement.prototype
+            : window.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(input, val);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+
+    const nameInput = el.querySelector('input[id$="-sname"]') as HTMLInputElement;
+    const kindSelect = el.querySelector('select[id$="-skind"]') as HTMLSelectElement;
+    const promptInput = el.querySelector('textarea[id$="-sprompt"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setInput(nameInput, "高频巡检");
+      setInput(kindSelect, "interval");
+      setInput(promptInput, "检查状态");
+    });
+
+    const intervalInput = el.querySelector('input[id$="-sint"]') as HTMLInputElement;
+    const addBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("添加定时巡检"),
+    ) as HTMLButtonElement;
+
+    // 45s must be rejected without calling host_upsert_schedule
+    await act(async () => {
+      setInput(intervalInput, "45");
+    });
+    await act(async () => {
+      addBtn.click();
+    });
+    expect(upserted).toHaveLength(0);
+    expect(el.textContent).toContain("间隔秒数必须在 60");
+
+    // 60s succeeds and invokes host_upsert_schedule with interval_secs: 60
+    await act(async () => {
+      setInput(intervalInput, "60");
+    });
+    await act(async () => {
+      addBtn.click();
+    });
+    expect(upserted).toHaveLength(1);
+    expect((upserted[0] as { schedule: { interval_secs: number } }).schedule.interval_secs).toBe(60);
+  });
+
   it("reorders bound profiles, supports copy/inline create, and preserves MCP on Pi warning", async () => {
     const moved = reorderBindings(
       [

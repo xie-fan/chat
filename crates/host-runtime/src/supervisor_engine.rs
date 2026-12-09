@@ -3686,6 +3686,7 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
         "interval" => {
             let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
             let secs = s.interval_secs.unwrap_or(min_secs).max(min_secs);
+            s.interval_secs = Some(secs);
             s.next_run_at = (now + ChronoDuration::seconds(secs)).to_rfc3339();
         }
         "cron" => {
@@ -5768,6 +5769,7 @@ rl.on('line', (line) => {
         let clamped_row = all.iter().find(|s| s.id == "sched-clamped").unwrap();
         assert!(clamped_row.enabled);
         assert_eq!(clamped_row.run_count, 1);
+        assert_eq!(clamped_row.interval_secs, Some(60));
         let next_dt = chrono::DateTime::parse_from_rfc3339(&clamped_row.next_run_at)
             .unwrap()
             .with_timezone(&Utc);

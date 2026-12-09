@@ -36,6 +36,17 @@ import {
 } from "./supervisorMeta";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
 
+const MIN_SCHEDULE_INTERVAL_SECS = 60;
+const MAX_SCHEDULE_INTERVAL_SECS = 30 * 86_400;
+
+function formatScheduleInterval(intervalSecs?: number | null): string {
+  const raw = intervalSecs ?? MIN_SCHEDULE_INTERVAL_SECS;
+  const effective = Math.max(MIN_SCHEDULE_INTERVAL_SECS, raw);
+  return raw < MIN_SCHEDULE_INTERVAL_SECS
+    ? `每 ${effective}s（原 ${raw}s 已按最低 ${MIN_SCHEDULE_INTERVAL_SECS}s 执行）`
+    : `每 ${effective}s`;
+}
+
 type TabKey = "general" | "profiles" | "identities" | "projects" | "schedules" | "rules";
 
 export interface SupervisorConfigModalProps {
@@ -621,6 +632,18 @@ export default function SupervisorConfigModal({
       setErr("请先打开与主管的私聊会话后再创建定时任务");
       return;
     }
+    if (schedKind === "interval") {
+      if (
+        !Number.isFinite(schedInterval) ||
+        schedInterval < MIN_SCHEDULE_INTERVAL_SECS ||
+        schedInterval > MAX_SCHEDULE_INTERVAL_SECS
+      ) {
+        setErr(
+          `间隔秒数必须在 ${MIN_SCHEDULE_INTERVAL_SECS}～${MAX_SCHEDULE_INTERVAL_SECS} 之间`,
+        );
+        return;
+      }
+    }
     setBusy(true);
     setErr("");
     try {
@@ -629,7 +652,7 @@ export default function SupervisorConfigModal({
         name: schedName.trim(),
         schedule_kind: schedKind,
         cron_expr: schedKind === "cron" ? schedExpr.trim() : null,
-        interval_secs: schedKind === "interval" ? Math.max(60, schedInterval) : null,
+        interval_secs: schedKind === "interval" ? Math.trunc(schedInterval) : null,
         prompt: schedPrompt.trim(),
         enabled: true,
       });
@@ -1802,7 +1825,8 @@ export default function SupervisorConfigModal({
                       <input
                         id={`${idPrefix}-sint`}
                         type="number"
-                        min={60}
+                        min={MIN_SCHEDULE_INTERVAL_SECS}
+                        max={MAX_SCHEDULE_INTERVAL_SECS}
                         value={schedInterval}
                         onChange={(e) => setSchedInterval(Number(e.target.value) || 3600)}
                       />
@@ -1843,7 +1867,7 @@ export default function SupervisorConfigModal({
                           {sc.schedule_kind === "cron"
                             ? sc.cron_expr
                             : sc.schedule_kind === "interval"
-                              ? `每 ${sc.interval_secs}s`
+                              ? formatScheduleInterval(sc.interval_secs)
                               : "单次"}
                         </span>{" "}
                         <span className="muted" style={{ fontSize: 11.5 }}>
@@ -2066,7 +2090,7 @@ export default function SupervisorConfigModal({
                             {sc.schedule_kind === "cron"
                               ? sc.cron_expr
                               : sc.schedule_kind === "interval"
-                                ? `每 ${sc.interval_secs}s`
+                                ? formatScheduleInterval(sc.interval_secs)
                                 : "单次"}
                           </span>{" "}
                           <span className="acp-chip">{sc.enabled ? "启用" : "暂停"}</span>{" "}
