@@ -1,4 +1,8 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { bindStyles } from "../styles/cx";
+import styles from "./Modal.module.css";
+
+const cx = bindStyles(styles);
 
 /**
  * 应用内 Modal（GLOSSARY: In-app Modal）——替代 window.confirm/alert。
@@ -96,28 +100,28 @@ export function DialogHost() {
 
   if (!d) return null;
   return (
-    <div className="dlg-mask" data-testid="modal-mask" onClick={() => resolveDialog(false)}>
+    <div className={cx("dlg-mask")} data-testid="modal-mask" onClick={() => resolveDialog(false)}>
       <div
-        className="dlg"
+        className={cx("dlg")}
         role="dialog"
         aria-modal="true"
         data-testid="modal"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="dlg-title" data-testid="modal-title">
+        <div className={cx("dlg-title")} data-testid="modal-title">
           {d.opts.title ?? (d.kind === "confirm" ? "请确认" : "提示")}
         </div>
-        <div className="dlg-msg" data-testid="modal-message">
+        <div className={cx("dlg-msg")} data-testid="modal-message">
           {d.message}
         </div>
-        <div className="dlg-actions">
+        <div className={cx("dlg-actions")}>
           {d.kind === "confirm" && (
             <button data-testid="modal-cancel" onClick={() => resolveDialog(false)}>
               {d.opts.cancelText ?? "取消"}
             </button>
           )}
           <button
-            className={d.opts.danger ? "danger-fill" : "primary"}
+            className={cx(d.opts.danger ? "danger-fill" : "primary")}
             data-testid="modal-ok"
             autoFocus
             onClick={() => resolveDialog(true)}

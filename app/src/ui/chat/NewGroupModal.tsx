@@ -2,6 +2,10 @@ import { useState } from "react";
 import { convs } from "../../api";
 import { setState, useApp } from "../../store";
 import Avatar from "../Avatar";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 export default function NewGroupModal({ onClose }: { onClose: () => void }) {
   const s = useApp();
@@ -36,18 +40,18 @@ export default function NewGroupModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div className={cx("modal-mask")} onClick={onClose}>
+      <div className={cx("modal")} onClick={(e) => e.stopPropagation()}>
         <h3>发起群聊</h3>
         <input
           placeholder="群名称（可留空）"
           value={name}
           onChange={(e) => setName(e.target.value)}
         />
-        <div className="pick-list">
-          {s.friends.length === 0 && <div className="muted">还没有好友，先去联系人页添加</div>}
+        <div className={cx("pick-list")}>
+          {s.friends.length === 0 && <div className={cx("muted")}>还没有好友，先去联系人页添加</div>}
           {s.friends.map((f) => (
-            <label className="row pick" key={f.user.id}>
+            <label className={cx("row pick")} key={f.user.id}>
               <input
                 type="checkbox"
                 checked={picked.has(f.user.id)}
@@ -58,10 +62,10 @@ export default function NewGroupModal({ onClose }: { onClose: () => void }) {
             </label>
           ))}
         </div>
-        {err && <div className="auth-err">{err}</div>}
-        <div className="row end">
+        {err && <div className={cx("auth-err")}>{err}</div>}
+        <div className={cx("row end")}>
           <button onClick={onClose}>取消</button>
-          <button className="primary" onClick={create} disabled={busy}>
+          <button className={cx("primary")} onClick={create} disabled={busy}>
             {busy ? "创建中…" : `创建（${picked.size}）`}
           </button>
         </div>

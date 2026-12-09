@@ -10,6 +10,10 @@ import { SkeletonLines } from "./Skeleton";
 import { AZ_INDEX, groupFriendsByLetter } from "./contactsAz";
 import { SearchIcon } from "./icons";
 import { isSupervisorUser } from "./supervisor/supervisorMeta";
+import { bindStyles } from "../styles/cx";
+import styles from "./ContactsPanel.module.css";
+
+const cx = bindStyles(styles);
 
 /** 搜索结果行：已是好友的给「发消息」，非好友走加好友流程 */
 export function FoundUserRow({
@@ -33,21 +37,21 @@ export function FoundUserRow({
 }) {
   const isFriend = friendList.some((f) => f.user.id === u.id);
   return (
-    <div className="row found contact-row-card">
+    <div className={cx("row found contact-row-card")}>
       <Avatar
         userId={u.id}
         name={u.display_name}
         avatarVersion={u.avatar_version}
         hasAvatar={u.has_avatar}
       />
-      <div className="grow">
+      <div className={cx("grow")}>
         <div>{u.display_name}</div>
-        <div className="muted">@{u.username}</div>
+        <div className={cx("muted")}>@{u.username}</div>
       </div>
       {isFriend ? (
         <>
-          <span className="muted">已是好友</span>
-          <button className="primary" onClick={onDm}>
+          <span className={cx("muted")}>已是好友</span>
+          <button className={cx("primary")} onClick={onDm}>
             发消息
           </button>
         </>
@@ -59,12 +63,12 @@ export function FoundUserRow({
             onChange={(e) => onMsg(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && onSend()}
           />
-          <button className="primary" onClick={onSend}>
+          <button className={cx("primary")} onClick={onSend}>
             发送
           </button>
         </>
       ) : (
-        <button className="primary" onClick={onPick}>
+        <button className={cx("primary")} onClick={onPick}>
           加好友
         </button>
       )}
@@ -149,33 +153,33 @@ export default function ContactsPanel() {
   };
 
   return (
-    <main className="contacts">
-      <div className="contacts-layout contacts-inner">
-        <div className="contacts-main" style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+    <main className={cx("contacts")}>
+      <div className={cx("contacts-layout contacts-inner")}>
+        <div className={cx("contacts-main")} style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <h2 style={{ margin: 0 }}>联系人与团队成员</h2>
-            <span className="status-pill">共 {s.friends.length} 位好友</span>
+            <span className={cx("status-pill")}>共 {s.friends.length} 位好友</span>
           </div>
 
-          <div className="bento-grid">
-            <section className="bento-card">
+          <div className={cx("bento-grid")}>
+            <section className={cx("bento-card")}>
               <h3>
                 <span>添加好友</span>
               </h3>
-              <div className="row" style={{ gap: 8 }}>
-                <div className="conv-search-bar" style={{ flex: 1 }}>
-                  <span className="conv-search-icon">
+              <div className={cx("row")} style={{ gap: 8 }}>
+                <div className={cx("conv-search-bar")} style={{ flex: 1 }}>
+                  <span className={cx("conv-search-icon")}>
                     <SearchIcon size={14} />
                   </span>
                   <input
-                    className="search"
+                    className={cx("search")}
                     placeholder="搜索用户名或昵称"
                     value={q}
                     onChange={(e) => setQ(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && search()}
                   />
                 </div>
-                <button className="btn-accent" onClick={search}>
+                <button className={cx("btn-accent")} onClick={search}>
                   搜索
                 </button>
               </div>
@@ -200,10 +204,10 @@ export default function ContactsPanel() {
                   onDm={() => openDm(u)}
                 />
               ))}
-              {hint && <div className="muted">{hint}</div>}
+              {hint && <div className={cx("muted")}>{hint}</div>}
             </section>
 
-            <section className="bento-card">
+            <section className={cx("bento-card")}>
               <h3>
                 <span>
                   新的朋友{" "}
@@ -218,19 +222,19 @@ export default function ContactsPanel() {
                 />
               )}
               {s.requests.incoming.map((r) => (
-                <div className="row contact-row-card" key={r.id}>
+                <div className={cx("row contact-row-card")} key={r.id}>
                   <Avatar
                     userId={r.user.id}
                     name={r.user.display_name}
                     avatarVersion={r.user.avatar_version}
                     hasAvatar={r.user.has_avatar}
                   />
-                  <div className="grow">
+                  <div className={cx("grow")}>
                     <div>{r.user.display_name}</div>
-                    <div className="muted">{r.message || "请求加你为好友"}</div>
+                    <div className={cx("muted")}>{r.message || "请求加你为好友"}</div>
                   </div>
                   <button
-                    className="primary"
+                    className={cx("primary")}
                     onClick={() => friends.accept(r.id).then(reloadContacts)}
                   >
                     接受
@@ -239,23 +243,23 @@ export default function ContactsPanel() {
                 </div>
               ))}
               {s.requests.outgoing.map((r) => (
-                <div className="row contact-row-card" key={r.id}>
+                <div className={cx("row contact-row-card")} key={r.id}>
                   <Avatar
                     userId={r.user.id}
                     name={r.user.display_name}
                     avatarVersion={r.user.avatar_version}
                     hasAvatar={r.user.has_avatar}
                   />
-                  <div className="grow">
+                  <div className={cx("grow")}>
                     <div>{r.user.display_name}</div>
-                    <div className="muted">等待对方通过</div>
+                    <div className={cx("muted")}>等待对方通过</div>
                   </div>
                 </div>
               ))}
             </section>
           </div>
 
-          <section className="bento-card" data-testid="contacts-book">
+          <section className={cx("bento-card")} data-testid="contacts-book">
             <h3>我的好友（{s.friends.length}）</h3>
             {s.friends.length === 0 ? (
               <EmptyState
@@ -266,24 +270,24 @@ export default function ContactsPanel() {
             ) : (
               groups.map((g) => (
                 <div key={g.letter}>
-                  <div className="contact-letter" id={`contact-letter-${g.letter}`}>
+                  <div className={cx("contact-letter")} id={`contact-letter-${g.letter}`}>
                     {g.letter}
                   </div>
                   {g.friends.map((f) => {
                     const u = f.user;
                     return (
-                      <div className="row contact-row-card" key={u.id}>
+                      <div className={cx("row contact-row-card")} key={u.id}>
                         <Avatar
                           userId={u.id}
                           name={u.display_name}
                           avatarVersion={u.avatar_version}
                           hasAvatar={u.has_avatar}
                         >
-                          {s.online[u.id] && <i className="online-dot" />}
+                          {s.online[u.id] && <i className={cx("online-dot")} />}
                         </Avatar>
-                        <div className="grow">
+                        <div className={cx("grow")}>
                           <div>{u.display_name}</div>
-                          <div className="muted">
+                          <div className={cx("muted")}>
                             @{u.username} ·{" "}
                             {isSupervisorUser(u)
                               ? s.online[u.id]
@@ -296,10 +300,10 @@ export default function ContactsPanel() {
                                   : "离线"}
                           </div>
                         </div>
-                        <button className="primary" onClick={() => openDm(u)}>
+                        <button className={cx("primary")} onClick={() => openDm(u)}>
                           发消息
                         </button>
-                        <button className="danger" onClick={() => removeFriend(u)}>
+                        <button className={cx("danger")} onClick={() => removeFriend(u)}>
                           删除
                         </button>
                       </div>
@@ -312,12 +316,12 @@ export default function ContactsPanel() {
         </div>
 
         {s.friends.length > 0 && (
-          <nav className="az-index" aria-label="通讯录字母索引" data-testid="contacts-az">
+          <nav className={cx("az-index")} aria-label="通讯录字母索引" data-testid="contacts-az">
             {AZ_INDEX.map((L) => (
               <button
                 key={L}
                 type="button"
-                className={activeLetter === L ? "on" : ""}
+                className={cx(activeLetter === L ? "on" : "")}
                 disabled={!present.has(L)}
                 onClick={() => present.has(L) && jump(L)}
                 title={L}

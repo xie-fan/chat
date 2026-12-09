@@ -1,0 +1,17 @@
+
+.dlg-mask {
+  position: fixed; inset: 0; z-index: 500;
+  background: var(--overlay); backdrop-filter: blur(4px);
+  display: flex; align-items: center; justify-content: center;
+  overscroll-behavior: contain;
+}
+.dlg {
+  background: var(--panel); border: 1px solid var(--border-color);
+  border-radius: 16px; box-shadow: var(--shadow-lg);
+  min-width: 300px; max-width: 420px; padding: 20px 22px 16px;
+  overscroll-behavior: contain;
+}
+.dlg-title { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+.dlg-msg { font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+button.danger-fill { background: var(--danger); border-color: var(--danger); color: var(--on-accent); }

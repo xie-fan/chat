@@ -1,6 +1,10 @@
 import { memo, useEffect, useState } from "react";
 import type { SupervisorActivityState } from "../../types";
 import { fmtElapsedMs, formatThinkingBadge } from "./supervisorMeta";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 export interface SupervisorStepBarProps {
   supervisorName: string;
@@ -58,7 +62,7 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
 
   return (
     <div
-      className={`sup-step-bar${isError ? " is-error" : ""}${compactError && isError ? " is-compact" : ""}${hasOpen ? " is-clickable" : ""}`}
+      className={cx(`sup-step-bar${isError ? " is-error" : ""}${compactError && isError ? " is-compact" : ""}${hasOpen ? " is-clickable" : ""}`)}
       data-testid="supervisor-step-bar"
       role={isError ? "alert" : "status"}
       aria-live={isError ? "assertive" : "off"}
@@ -74,30 +78,30 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
       }
     >
       <span
-        className={`sup-step-dot${isError ? " is-error" : " is-pulse"}`}
+        className={cx(`sup-step-dot${isError ? " is-error" : " is-pulse"}`)}
         aria-hidden="true"
       />
       {hasOpen ? (
         <button
           type="button"
-          className="sup-step-trigger"
+          className={cx("sup-step-trigger")}
           data-testid="supervisor-step-trigger"
           onClick={onOpenBrain}
           title={triggerHint}
           aria-label={`${supervisorName} ${activity.label}，${triggerHint}`}
         >
-          <span className="sup-step-who">{supervisorName}</span>
-          <span className="sup-step-label">{activity.label}</span>
+          <span className={cx("sup-step-who")}>{supervisorName}</span>
+          <span className={cx("sup-step-label")}>{activity.label}</span>
         </button>
       ) : (
         <>
-          <span className="sup-step-who">{supervisorName}</span>
-          <span className="sup-step-label">{activity.label}</span>
+          <span className={cx("sup-step-who")}>{supervisorName}</span>
+          <span className={cx("sup-step-label")}>{activity.label}</span>
         </>
       )}
       {thinking && (
         <span
-          className={`sup-step-chip${thinking.includes("→") ? " is-warn" : ""}`}
+          className={cx(`sup-step-chip${thinking.includes("→") ? " is-warn" : ""}`)}
           title={
             thinking.includes("→")
               ? `请求档位与实际生效档位不同：${thinking}`
@@ -108,21 +112,21 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
         </span>
       )}
       {elapsedLabel && (
-        <span className="sup-step-elapsed" aria-label={`已耗时 ${elapsedLabel}`}>
+        <span className={cx("sup-step-elapsed")} aria-label={`已耗时 ${elapsedLabel}`}>
           {elapsedLabel}
         </span>
       )}
       {activity.detail && !(isError && compactError) && (
-        <span className="sup-step-detail" title={activity.detail}>
+        <span className={cx("sup-step-detail")} title={activity.detail}>
           {activity.detail}
         </span>
       )}
       {hasActions && (
-        <span className="sup-step-actions">
+        <span className={cx("sup-step-actions")}>
           {hasCancel && (
             <button
               type="button"
-              className="sup-step-link is-danger"
+              className={cx("sup-step-link is-danger")}
               data-testid="supervisor-step-cancel"
               disabled={isCancelling}
               onClick={onCancel}
@@ -134,7 +138,7 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
           {hasDismiss && (
             <button
               type="button"
-              className="sup-step-link"
+              className={cx("sup-step-link")}
               aria-label="关闭错误提示"
               onClick={onDismissError}
             >

@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import type { MessageView, PinEntry } from "../../types";
 import { RECORD_TITLE_MAX, recordLabel } from "./chatRecord";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 /** 置顶条摘要：有正文用第一行，否则用类型占位。 */
 export function pinExcerpt(m: MessageView): string {
@@ -52,17 +56,17 @@ export default function PinnedBar({
   };
 
   return (
-    <div className="pin-bar">
-      <button type="button" className="pin-toggle" onClick={() => setOpen(!open)}>
+    <div className={cx("pin-bar")}>
+      <button type="button" className={cx("pin-toggle")} onClick={() => setOpen(!open)}>
         <span>📌 {pins.length} 条置顶</span>
-        <span className="pin-excerpt">{pinExcerpt(latest.message)}</span>
+        <span className={cx("pin-excerpt")}>{pinExcerpt(latest.message)}</span>
       </button>
       {open && (
-        <div className="pin-panel">
-          {err && <div className="mut-err">{err}</div>}
+        <div className={cx("pin-panel")}>
+          {err && <div className={cx("mut-err")}>{err}</div>}
           {pins.map((p) => (
-            <div className="pin-row" key={p.message.id}>
-              <span className="pin-excerpt">{pinExcerpt(p.message)}</span>
+            <div className={cx("pin-row")} key={p.message.id}>
+              <span className={cx("pin-excerpt")}>{pinExcerpt(p.message)}</span>
               <button type="button" onClick={() => onJump(p.message.id, p.message.seq)}>
                 跳转
               </button>

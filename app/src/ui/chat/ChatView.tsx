@@ -1,5 +1,5 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
   applyApprovalUpdated,
@@ -68,7 +68,7 @@ import NewPollModal from "./NewPollModal";
 import PollCard from "./PollCard";
 import ChatRecordView, { ChatRecordCard, type RecordViewState } from "./ChatRecordView";
 import { imageBubbleSize } from "../mediaFormat";
-import FilePreview, { type FilePreviewTarget } from "../FilePreview";
+import type { FilePreviewTarget } from "../FilePreview";
 import EmptyState from "../EmptyState";
 import Skeleton from "../Skeleton";
 import Avatar from "../Avatar";
@@ -160,16 +160,22 @@ import {
   SmileIcon,
   VideoIcon,
 } from "../icons";
-import ApprovalInlineBar from "../supervisor/ApprovalInlineBar";
-import SubagentDrawer from "../supervisor/SubagentDrawer";
-import SubagentRefPills from "../supervisor/SubagentRefPills";
-import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
-import SupervisorStepBar from "../supervisor/SupervisorStepBar";
 import {
   hostRoleRank,
   isSubagentActive,
   isSupervisorUser,
 } from "../supervisor/supervisorMeta";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const FilePreview = lazy(() => import("../FilePreview"));
+const ApprovalInlineBar = lazy(() => import("../supervisor/ApprovalInlineBar"));
+const SubagentDrawer = lazy(() => import("../supervisor/SubagentDrawer"));
+const SubagentRefPills = lazy(() => import("../supervisor/SubagentRefPills"));
+const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
+const SupervisorStepBar = lazy(() => import("../supervisor/SupervisorStepBar"));
+
+const cx = bindStyles(styles);
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -1101,7 +1107,7 @@ export default function ChatView() {
 
   if (!conv) {
     return (
-      <main className="chat-view empty">
+      <main className={cx("chat-view empty")}>
         <EmptyState title="选择一个会话开始聊天" detail="从左侧列表打开会话，或去联系人发起聊天" testId="chat-empty" />
       </main>
     );
@@ -2011,7 +2017,7 @@ export default function ChatView() {
   return (
     <main
       ref={chatView}
-      className="chat-view"
+      className={cx("chat-view")}
       onDragOverCapture={(e) => {
         if (!isManagedFileDrag(e)) return;
         e.preventDefault();
@@ -2028,8 +2034,8 @@ export default function ChatView() {
         lastPointer.current = { type: e.pointerType ?? "", ts: Date.now() };
       }}
     >
-      <header className="chat-head">
-        <button className="chat-back" aria-label="返回" onClick={() => setState({ activeConv: null })}>
+      <header className={cx("chat-head")}>
+        <button className={cx("chat-back")} aria-label="返回" onClick={() => setState({ activeConv: null })}>
           ‹
         </button>
         {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
@@ -2040,34 +2046,34 @@ export default function ChatView() {
             avatarVersion={conv.peer.avatar_version}
             hasAvatar={conv.peer.has_avatar}
           >
-            {peerOnline && <i className="online-dot" />}
+            {peerOnline && <i className={cx("online-dot")} />}
           </Avatar>
         ) : conv.kind === "self" ? (
-          <div className="avatar sm self-avatar">
+          <div className={cx("avatar sm self-avatar")}>
             <FolderSyncIcon size={16} />
           </div>
         ) : conv.kind === "dm" && isSupervisorUser(conv.peer) ? (
-          <div className="avatar sm sup-avatar">
+          <div className={cx("avatar sm sup-avatar")}>
             <CpuIcon size={16} />
-            {peerOnline && <i className="online-dot" />}
+            {peerOnline && <i className={cx("online-dot")} />}
           </div>
         ) : conv.kind === "dm" && conv.peer?.is_bot ? (
-          <div className="avatar sm bot-avatar">
+          <div className={cx("avatar sm bot-avatar")}>
             <BotIcon />
           </div>
         ) : (
-          <div className="avatar sm">{convAvatarText(conv)}</div>
+          <div className={cx("avatar sm")}>{convAvatarText(conv)}</div>
         )}
-        <div className="chat-head-main">
-          <div className="chat-title">
+        <div className={cx("chat-head-main")}>
+          <div className={cx("chat-title")}>
             {title}
             {conv.kind === "dm" && isSupervisorUser(conv.peer) && (
-              <span className="sup-inline-badge" style={{ marginLeft: 6 }}>
+              <span className={cx("sup-inline-badge")} style={{ marginLeft: 6 }}>
                 主管
               </span>
             )}
           </div>
-          <div className="chat-status">
+          <div className={cx("chat-status")}>
             {conv.kind === "self"
               ? "在你的设备间同步消息与文件"
               : conv.kind === "dm"
@@ -2097,7 +2103,7 @@ export default function ChatView() {
             <>
               <button
                 type="button"
-                className="icon-btn chat-head-btn sup-head-btn"
+                className={cx("icon-btn chat-head-btn sup-head-btn")}
                 title="查看子代理与主管推理"
                 data-testid="chat-subagents-btn"
                 onClick={() =>
@@ -2110,12 +2116,12 @@ export default function ChatView() {
               >
                 <CpuIcon size={15} />
                 <span>子代理</span>
-                {activeCnt > 0 && <span className="sup-head-badge">{activeCnt}</span>}
+                {activeCnt > 0 && <span className={cx("sup-head-badge")}>{activeCnt}</span>}
               </button>
               {activeSupervisorHost && conv.kind === "dm" && (
                 <button
                   type="button"
-                  className="icon-btn chat-head-btn"
+                  className={cx("icon-btn chat-head-btn")}
                   title="主管与子代理身份配置"
                   aria-label="主管与子代理身份配置"
                   data-testid="chat-supervisor-config-btn"
@@ -2139,7 +2145,7 @@ export default function ChatView() {
           ) && (
             <button
               type="button"
-              className="icon-btn chat-head-btn chat-head-label-btn"
+              className={cx("icon-btn chat-head-btn chat-head-label-btn")}
               title="发起会议"
               aria-label="发起会议"
               onClick={startMeeting}
@@ -2149,7 +2155,7 @@ export default function ChatView() {
             </button>
           )}
         <button
-          className="icon-btn chat-head-btn"
+          className={cx("icon-btn chat-head-btn")}
           title="搜索聊天记录"
           aria-label="搜索聊天记录"
           onClick={() => {
@@ -2161,7 +2167,7 @@ export default function ChatView() {
           <SearchIcon size={16} />
         </button>
         <button
-          className="icon-btn chat-head-btn"
+          className={cx("icon-btn chat-head-btn")}
           title={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
           aria-label={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
           onClick={() => setShowInfo(!showInfo)}
@@ -2187,20 +2193,20 @@ export default function ChatView() {
       />
 
       {showSearch && (
-        <div className="search-panel">
+        <div className={cx("search-panel")}>
           <input
             autoFocus
             placeholder="搜索聊天记录"
             value={searchQ}
             onChange={(e) => doSearch(e.target.value)}
           />
-          <div className="search-res">
-            {searchRes?.length === 0 && <div className="msg-sys">无结果</div>}
+          <div className={cx("search-res")}>
+            {searchRes?.length === 0 && <div className={cx("msg-sys")}>无结果</div>}
             {searchRes?.map((m) => (
-              <div key={m.id} className="sr-item" onClick={() => jump(m)}>
-                <span className="sr-sender">{m.sender_name}</span>
-                <span className="sr-content">{m.content}</span>
-                <span className="sr-time">
+              <div key={m.id} className={cx("sr-item")} onClick={() => jump(m)}>
+                <span className={cx("sr-sender")}>{m.sender_name}</span>
+                <span className={cx("sr-content")}>{m.content}</span>
+                <span className={cx("sr-time")}>
                   {new Date(m.created_at).toLocaleDateString()}
                 </span>
               </div>
@@ -2209,9 +2215,9 @@ export default function ChatView() {
         </div>
       )}
 
-      <div className="msg-scroll chat-dot-bg" ref={scrollRef} onScroll={onScroll}>
-        {loadingMore && (<><div className="msg-sys">加载历史…</div><Skeleton rows={2} /></>)}
-        {!hasMore && msgs.length > 0 && <div className="msg-sys">— 没有更多了 —</div>}
+      <div className={cx("msg-scroll chat-dot-bg")} ref={scrollRef} onScroll={onScroll}>
+        {loadingMore && (<><div className={cx("msg-sys")}>加载历史…</div><Skeleton rows={2} /></>)}
+        {!hasMore && msgs.length > 0 && <div className={cx("msg-sys")}>— 没有更多了 —</div>}
         {(() => {
           const pendingReplies = s.localPendingReplies[conv.id] ?? [];
           const syntheticReplies: MessageView[] = pendingReplies
@@ -2278,37 +2284,37 @@ export default function ChatView() {
               window.requestAnimationFrame(() => taRef.current?.focus());
             };
             return (
-              <div className="sup-empty-starter" data-testid="supervisor-empty-starter">
-                <div className="sup-empty-starter-head">
-                  <div className="avatar sm sup-avatar">
+              <div className={cx("sup-empty-starter")} data-testid="supervisor-empty-starter">
+                <div className={cx("sup-empty-starter-head")}>
+                  <div className={cx("avatar sm sup-avatar")}>
                     <CpuIcon size={16} />
                   </div>
                   <div>
-                    <div className="sup-empty-starter-title">{activeSupervisor.display_name}</div>
-                    <div className="sup-empty-starter-sub">
+                    <div className={cx("sup-empty-starter-title")}>{activeSupervisor.display_name}</div>
+                    <div className={cx("sup-empty-starter-sub")}>
                       @{activeSupervisor.username} · 宿主 @{activeSupervisor.host_name}
                       {activeSupervisor.host_online ? " · 在线" : " · 离线"}
                     </div>
                   </div>
                 </div>
                 {(starterProjects.length > 0 || starterIdentities.length > 0) && (
-                  <div className="sup-empty-starter-chips">
+                  <div className={cx("sup-empty-starter-chips")}>
                     {starterProjects.slice(0, 6).map((p) => (
-                      <span key={p.id} className="acp-chip" title={p.description || undefined}>
+                      <span key={p.id} className={cx("acp-chip")} title={p.description || undefined}>
                         项目: {p.name}
                       </span>
                     ))}
                     {starterIdentities.slice(0, 6).map((it) => (
-                      <span key={it.id} className="acp-chip" title={it.description || undefined}>
+                      <span key={it.id} className={cx("acp-chip")} title={it.description || undefined}>
                         {it.name}（{it.mode === "write" ? "读写" : "只读"}）
                       </span>
                     ))}
                   </div>
                 )}
-                <div className="sup-empty-starter-prompts">
+                <div className={cx("sup-empty-starter-prompts")}>
                   <button
                     type="button"
-                    className="sup-starter-btn"
+                    className={cx("sup-starter-btn")}
                     onClick={() =>
                       fillStarter(
                         `请在 ${primaryProj} 项目中让 ${coderName} 实现一个小功能并补充单元测试，完成后让 ${reviewerName} 做只读 code review 并给出总结。`,
@@ -2320,7 +2326,7 @@ export default function ChatView() {
                   </button>
                   <button
                     type="button"
-                    className="sup-starter-btn"
+                    className={cx("sup-starter-btn")}
                     onClick={() =>
                       fillStarter(
                         `请让 ${reviewerName} 对 ${primaryProj} 当前未提交改动做只读 code review，重点检查边界条件、回归风险与测试覆盖。`,
@@ -2332,7 +2338,7 @@ export default function ChatView() {
                   </button>
                   <button
                     type="button"
-                    className="sup-starter-btn"
+                    className={cx("sup-starter-btn")}
                     onClick={() =>
                       fillStarter(
                         `请帮我梳理 ${primaryProj} 的目录结构、核心入口和本地启动/测试命令。`,
@@ -2383,10 +2389,10 @@ export default function ChatView() {
             return (
               <div key={m.id}>
                 {showTime && (
-                  <div className="msg-sys">{new Date(m.created_at).toLocaleString()}</div>
+                  <div className={cx("msg-sys")}>{new Date(m.created_at).toLocaleString()}</div>
                 )}
                 <div
-                  className="system-bar"
+                  className={cx("system-bar")}
                   data-testid="system-bar"
                   data-code={code ?? ""}
                 >
@@ -2398,12 +2404,12 @@ export default function ChatView() {
           return (
             <div key={m.id}>
               {showTime && (
-                <div className="msg-sys">{new Date(m.created_at).toLocaleString()}</div>
+                <div className={cx("msg-sys")}>{new Date(m.created_at).toLocaleString()}</div>
               )}
               {/* MF2 多选：整行任意位置点击切换勾选——捕获阶段拦掉内层所有动作
                   （卡片/⋯/链接/附件预览/语音播放），只剩勾选切换。日期分隔条在行外不带勾选 */}
               <div
-                className={`ms-wrap${msMode ? " on" : ""}${msSelected ? " sel" : ""}`}
+                className={cx(`ms-wrap${msMode ? " on" : ""}${msSelected ? " sel" : ""}`)}
                 onClickCapture={
                   msMode
                     ? (e) => {
@@ -2415,10 +2421,10 @@ export default function ChatView() {
                 }
               >
                 {msMode && (
-                  <span className="ms-col">
+                  <span className={cx("ms-col")}>
                     <input
                       type="checkbox"
-                      className="ms-checkbox"
+                      className={cx("ms-checkbox")}
                       data-testid="ms-checkbox"
                       checked={msSelected}
                       disabled={!selectable(m)}
@@ -2429,19 +2435,19 @@ export default function ChatView() {
                   </span>
                 )}
                 <div
-                  className={`msg-row ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${msSelected ? "ms-sel" : ""}`}
+                  className={cx(`msg-row ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${msSelected ? "ms-sel" : ""}`)}
                   data-mid={m.id}
                   data-grouped={grouped ? "1" : "0"}
                 >
                 {!mine && (
                   grouped ? (
-                    <div className="msg-avatar-spacer" aria-hidden />
+                    <div className={cx("msg-avatar-spacer")} aria-hidden />
                   ) : (conv.kind === "dm" && isSupervisorUser(conv.peer)) ||
                     s.supervisors.some((x) => x.bot_user_id === m.sender_id) ||
                     members.some(
                       (mm) => mm.user.id === m.sender_id && isSupervisorUser(mm.user),
                     ) ? (
-                    <div className="avatar sm sup-avatar" title={m.sender_name}>
+                    <div className={cx("avatar sm sup-avatar")} title={m.sender_name}>
                       <CpuIcon size={15} />
                     </div>
                   ) : (
@@ -2455,21 +2461,21 @@ export default function ChatView() {
                   )
                 )}
                 <div
-                  className="msg-body"
+                  className={cx("msg-body")}
                   onPointerDown={onBubblePointerDown}
                   onPointerUp={onBubblePointerUp}
                   onClick={onBubbleClick(m)}
                   onContextMenu={onMsgContextMenu(m)}
                 >
                   {!mine && conv.kind === "group" && !grouped && (
-                    <div className="msg-sender">{m.sender_name}</div>
+                    <div className={cx("msg-sender")}>{m.sender_name}</div>
                   )}
-                  <div className="bubble-wrap">
+                  <div className={cx("bubble-wrap")}>
                     {/* UI6：悬停显示时间 + 回复/复制/转发/更多（审批条内置复制与详情入口，不叠加浮动栏以免遮挡「审批」角标） */}
                     {!FEATURE_HOVER_TOOLBAR &&
                       !isTombstone(m) &&
                       m.kind !== "supervisor_approval" && (
-                      <div className="msg-actions" data-testid="msg-hover-actions">
+                      <div className={cx("msg-actions")} data-testid="msg-hover-actions">
                         <button type="button" title="回复" aria-label="回复" onClick={() => startReply(m)}>↩</button>
                         <button type="button" title="复制" aria-label="复制" onClick={() => void doCopy(m)}>复制</button>
                         {canForwardMsg(m) && (
@@ -2485,18 +2491,18 @@ export default function ChatView() {
                         </button>
                       </div>
                     )}
-                    <div className="msg-time" data-testid="msg-hover-time">
+                    <div className={cx("msg-time")} data-testid="msg-hover-time">
                       {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                     </div>
                     {/* MM2：悬停工具栏已下线（FEATURE_HOVER_TOOLBAR），代码保留 */}
                     {FEATURE_HOVER_TOOLBAR && (canActMsg(m) || canForwardMsg(m) || canPinMsg(m)) && (
-                      <div className={`msg-actions ${emojiPick === m.id ? "open" : ""}`}>
+                      <div className={cx(`msg-actions ${emojiPick === m.id ? "open" : ""}`)}>
                         {emojiPick === m.id && canActMsg(m) ? (
                           <>
                             {QUICK_EMOJI.map((e) => (
                               <button
                                 key={e}
-                                className="rx-pick"
+                                className={cx("rx-pick")}
                                 disabled={!!s.reactionPending[`${m.id}:${e}`]}
                                 onClick={() => {
                                   setEmojiPick(null);
@@ -2507,7 +2513,7 @@ export default function ChatView() {
                               </button>
                             ))}
                             <button
-                              className="rx-pick"
+                              className={cx("rx-pick")}
                               title="收起"
                               onClick={() => setEmojiPick(null)}
                             >
@@ -2581,7 +2587,7 @@ export default function ChatView() {
                     )}
                     {isTombstone(m) ? (
                       <div
-                        className={`bubble deleted ${flashId === m.id ? "flash" : ""}`}
+                        className={cx(`bubble deleted ${flashId === m.id ? "flash" : ""}`)}
                         data-testid="msg-tombstone"
                       >
                         {tombstoneText(m, { meId: s.me?.id, convType: conv.kind })}
@@ -2593,7 +2599,7 @@ export default function ChatView() {
                           return entry ? (
                             <button
                               type="button"
-                              className="reedit-link"
+                              className={cx("reedit-link")}
                               data-testid="msg-reedit"
                               onClick={() => void reeditMsg(entry)}
                             >
@@ -2604,7 +2610,7 @@ export default function ChatView() {
                       </div>
                     ) : (
                       <div
-                        className={`bubble ${pending ? "pending" : ""} ${
+                        className={cx(`bubble ${pending ? "pending" : ""} ${
                           m.kind === "supervisor_approval" && m.supervisor_approval
                             ? "is-approval"
                             : ""
@@ -2614,21 +2620,21 @@ export default function ChatView() {
                             : ""
                         } ${
                           m.mentions.includes(s.me?.id ?? "") ? "mentioned" : ""
-                        } ${flashId === m.id ? "flash" : ""}`}
+                        } ${flashId === m.id ? "flash" : ""}`)}
                       >
                         {m.forwarded_from && (
-                          <div className="fwd-from">转发自 {m.forwarded_from}</div>
+                          <div className={cx("fwd-from")}>转发自 {m.forwarded_from}</div>
                         )}
                         {(m.reply_to_preview || m.reply_to_id) && (
                           <button
                             type="button"
-                            className="reply-quote"
+                            className={cx("reply-quote")}
                             onClick={() => m.reply_to_preview && jumpPreview(m.reply_to_preview)}
                           >
-                            <span className="rq-name">
+                            <span className={cx("rq-name")}>
                               {m.reply_to_preview?.sender_name || "回复"}
                             </span>
-                            <span className="rq-text">
+                            <span className={cx("rq-text")}>
                               {quoteBodyText(m.reply_to_preview, {
                                 forwarded: !!m.forwarded_from,
                                 kindFallback: m.reply_to_preview
@@ -2646,13 +2652,13 @@ export default function ChatView() {
                             const style = imgDim(att);
                             return (
                               <AttachmentImage
-                                className="msg-img"
+                                className={cx("msg-img")}
                                 attachment={att}
                                 recalledUrl={reuseUrls[att.id]}
                                 style={style}
                                 data-own-action
                                 onClick={() => openPreview(att, m)}
-                                fallback={<div className="msg-img-ph" style={style} aria-label={att.file_name}>🖼</div>}
+                                fallback={<div className={cx("msg-img-ph")} style={style} aria-label={att.file_name}>🖼</div>}
                               />
                             );
                           })()}
@@ -2661,7 +2667,7 @@ export default function ChatView() {
                         )}
                         {m.attachment && m.kind === "file" && (
                           <div
-                            className="msg-file"
+                            className={cx("msg-file")}
                             data-own-action
                             // 复用在途的撤回件继续通过原草稿的预览入口查看
                             onClick={
@@ -2670,8 +2676,8 @@ export default function ChatView() {
                                 : () => openPreview(m.attachment!, m)
                             }
                           >
-                            <span className="file-ic">📄</span>
-                            <span className="file-meta">
+                            <span className={cx("file-ic")}>📄</span>
+                            <span className={cx("file-meta")}>
                               <b>{m.attachment.file_name}</b>
                               <i>{fmtSize(m.attachment.size)}</i>
                             </span>
@@ -2685,15 +2691,15 @@ export default function ChatView() {
                             onMore={() => openSheet(m)}
                           />
                         ) : m.kind === "meeting" ? (
-                          <div className="meeting-card" data-testid="meeting-card">
-                            <div className="meeting-card-title">视频会议</div>
-                            <div className="meeting-card-link" title={m.content}>
+                          <div className={cx("meeting-card")} data-testid="meeting-card">
+                            <div className={cx("meeting-card-title")}>视频会议</div>
+                            <div className={cx("meeting-card-link")} title={m.content}>
                               {parseMeetingUrl(m.content) ?? m.content}
                             </div>
-                            <div className="meeting-card-actions">
+                            <div className={cx("meeting-card-actions")}>
                               <button
                                 type="button"
-                                className="primary"
+                                className={cx("primary")}
                                 data-testid="meeting-join"
                                 onClick={() => {
                                   const u = parseMeetingUrl(m.content);
@@ -2712,30 +2718,32 @@ export default function ChatView() {
                             </div>
                           </div>
                         ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
-                          <ApprovalInlineBar
-                            approval={m.supervisor_approval}
-                            canOperate={
-                              isLocalAcpHost(
-                                m.supervisor_approval.host_id ??
-                                  activeSupervisor?.host_id ??
-                                  activeSupervisorHost?.id,
-                              ) || hostRoleRank(activeSupervisor?.my_role) >= 2
-                            }
-                            onResolve={handleResolveApproval}
-                            onOpenSubagent={(runId, approval) =>
-                              setSupDrawer({
-                                open: true,
-                                tab: "subagents",
-                                runId,
-                                hostId:
-                                  approval.host_id ??
-                                  activeSupervisor?.host_id ??
-                                  activeSupervisorHost?.id ??
-                                  null,
-                                fallbackApproval: approval,
-                              })
-                            }
-                          />
+                          <Suspense fallback={null}>
+                            <ApprovalInlineBar
+                              approval={m.supervisor_approval}
+                              canOperate={
+                                isLocalAcpHost(
+                                  m.supervisor_approval.host_id ??
+                                    activeSupervisor?.host_id ??
+                                    activeSupervisorHost?.id,
+                                ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                              }
+                              onResolve={handleResolveApproval}
+                              onOpenSubagent={(runId, approval) =>
+                                setSupDrawer({
+                                  open: true,
+                                  tab: "subagents",
+                                  runId,
+                                  hostId:
+                                    approval.host_id ??
+                                    activeSupervisor?.host_id ??
+                                    activeSupervisorHost?.id ??
+                                    null,
+                                  fallbackApproval: approval,
+                                })
+                              }
+                            />
+                          </Suspense>
                         ) : m.kind === "poll" && m.poll ? (
                           <PollCard
                             m={m}
@@ -2760,10 +2768,10 @@ export default function ChatView() {
                               />
                             ))
                         )}
-                        {m.edited_at && <span className="edited-mark">（已编辑）</span>}
+                        {m.edited_at && <span className={cx("edited-mark")}>（已编辑）</span>}
                         {m.local_sync_status && m.local_sync_status !== "synced" && (
                           <span
-                            className={`sup-local-tag is-${m.local_sync_status}`}
+                            className={cx(`sup-local-tag is-${m.local_sync_status}`)}
                             title={
                               m.local_sync_status === "local_only"
                                 ? m.local_only_reason || "原消息已丢弃或同步被拒绝，仅保存在本机"
@@ -2776,38 +2784,40 @@ export default function ChatView() {
                       </div>
                     )}
                     {visibleSubagentRefs.length > 0 && (
-                      <SubagentRefPills
-                        refs={visibleSubagentRefs}
-                        liveRuns={s.subagentRuns}
-                        onOpenSubagent={(ref) =>
-                          setSupDrawer({
-                            open: true,
-                            tab: "subagents",
-                            runId: ref.run_id,
-                            hostId: ref.host_id,
-                            fallbackRef: ref,
-                          })
-                        }
-                      />
+                      <Suspense fallback={null}>
+                        <SubagentRefPills
+                          refs={visibleSubagentRefs}
+                          liveRuns={s.subagentRuns}
+                          onOpenSubagent={(ref) =>
+                            setSupDrawer({
+                              open: true,
+                              tab: "subagents",
+                              runId: ref.run_id,
+                              hostId: ref.host_id,
+                              fallbackRef: ref,
+                            })
+                          }
+                        />
+                      </Suspense>
                     )}
                     {(m.reactions?.length ?? 0) > 0 && (
-                      <div className="reactions">
+                      <div className={cx("reactions")}>
                         {m.reactions!.map((r) => (
                           <button
                             key={r.emoji}
-                            className={`rx-chip ${r.reacted_by_me ? "me" : ""}`}
+                            className={cx(`rx-chip ${r.reacted_by_me ? "me" : ""}`)}
                             disabled={!!s.reactionPending[`${m.id}:${r.emoji}`]}
                             title={r.reacted_by_me ? "取消表态" : "表态"}
                             onClick={() => void toggleReaction(m, r.emoji)}
                           >
                             {r.emoji}
-                            <span className="rx-count">{r.count}</span>
+                            <span className={cx("rx-count")}>{r.count}</span>
                           </button>
                         ))}
                       </div>
                     )}
                     {pending && m.send_error && (
-                      <div className="send-fail">
+                      <div className={cx("send-fail")}>
                         <span>发送失败：{m.send_error}</span>
                         <button type="button" onClick={() => retrySend(m.id.slice("client:".length))}>
                           重试
@@ -2826,29 +2836,31 @@ export default function ChatView() {
           });
         })()}
         {(s.localApprovals[conv.id] ?? []).map((appr) => (
-          <div key={`local-appr-${appr.id}`} className="sup-local-appr-wrap">
-            <ApprovalInlineBar
-              approval={appr}
-              canOperate={
-                isLocalAcpHost(
-                  appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-                ) || hostRoleRank(activeSupervisor?.my_role) >= 2
-              }
-              onResolve={handleResolveApproval}
-              onOpenSubagent={(runId, approval) =>
-                setSupDrawer({
-                  open: true,
-                  tab: "subagents",
-                  runId,
-                  hostId:
-                    approval.host_id ??
-                    activeSupervisor?.host_id ??
-                    activeSupervisorHost?.id ??
-                    null,
-                  fallbackApproval: approval,
-                })
-              }
-            />
+          <div key={`local-appr-${appr.id}`} className={cx("sup-local-appr-wrap")}>
+            <Suspense fallback={null}>
+              <ApprovalInlineBar
+                approval={appr}
+                canOperate={
+                  isLocalAcpHost(
+                    appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
+                  ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                }
+                onResolve={handleResolveApproval}
+                onOpenSubagent={(runId, approval) =>
+                  setSupDrawer({
+                    open: true,
+                    tab: "subagents",
+                    runId,
+                    hostId:
+                      approval.host_id ??
+                      activeSupervisor?.host_id ??
+                      activeSupervisorHost?.id ??
+                      null,
+                    fallbackApproval: approval,
+                  })
+                }
+              />
+            </Suspense>
           </div>
         ))}
         {s.supervisorActivity[conv.id] && (() => {
@@ -2867,31 +2879,33 @@ export default function ChatView() {
                 (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
           );
           return (
-            <SupervisorStepBar
-              supervisorName={
-                activeSupervisor?.display_name ??
-                (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
-                "机器主管"
-              }
-              activity={act}
-              compactError={dupInBubble}
-              cancelling={cancellingBrain}
-              onCancel={
-                canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
-              }
-              onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
-              onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
-            />
+            <Suspense fallback={null}>
+              <SupervisorStepBar
+                supervisorName={
+                  activeSupervisor?.display_name ??
+                  (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
+                  "机器主管"
+                }
+                activity={act}
+                compactError={dupInBubble}
+                cancelling={cancellingBrain}
+                onCancel={
+                  canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
+                }
+                onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
+                onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+              />
+            </Suspense>
           );
         })()}
-        {typingFresh && <div className="msg-sys">{typing.user.display_name} 正在输入…</div>}
+        {typingFresh && <div className={cx("msg-sys")}>{typing.user.display_name} 正在输入…</div>}
       </div>
 
       {msMode ? (
         // MF2 多选底栏：已选数 + 逐条/合并转发 + 取消（替代 composer；转发 0 条时禁用）
-        <footer className="ms-bar" data-testid="ms-bar">
-          <span className="ms-count">已选 {ms!.ids.size} 条</span>
-          <span className="ms-actions">
+        <footer className={cx("ms-bar")} data-testid="ms-bar">
+          <span className={cx("ms-count")}>已选 {ms!.ids.size} 条</span>
+          <span className={cx("ms-actions")}>
             <button
               type="button"
               data-testid="ms-forward-separate"
@@ -2914,16 +2928,16 @@ export default function ChatView() {
           </span>
         </footer>
       ) : (
-      <footer className="composer">
+      <footer className={cx("composer")}>
         {readonly ? (
-          <div className="readonly-hint">对方已不是你的好友，会话只读</div>
+          <div className={cx("readonly-hint")}>对方已不是你的好友，会话只读</div>
         ) : (
           <>
             <input ref={fileInput} type="file" hidden multiple onChange={onFile} />
             <input ref={imgInput} type="file" accept="image/*" hidden multiple onChange={onFile} />
             {showEmoji && (
-              <div className="composer-popover" onClick={(e) => e.stopPropagation()}>
-                <div className="emoji-grid">
+              <div className={cx("composer-popover")} onClick={(e) => e.stopPropagation()}>
+                <div className={cx("emoji-grid")}>
                   {[
                     "😀", "😄", "😂", "🥰", "😎", "🤔", "😮", "😭",
                     "👍", "👏", "🙏", "🎉", "🔥", "❤️", "✨", "🚀",
@@ -2932,7 +2946,7 @@ export default function ChatView() {
                     <button
                       key={em}
                       type="button"
-                      className="emoji-btn"
+                      className={cx("emoji-btn")}
                       onClick={() => {
                         onInput(text + em);
                         setShowEmoji(false);
@@ -2946,8 +2960,8 @@ export default function ChatView() {
               </div>
             )}
             {showCode && (
-              <div className="composer-popover code-popover" onClick={(e) => e.stopPropagation()}>
-                <div className="row between" style={{ alignItems: "center" }}>
+              <div className={cx("composer-popover code-popover")} onClick={(e) => e.stopPropagation()}>
+                <div className={cx("row between")} style={{ alignItems: "center" }}>
                   <b style={{ fontSize: 13 }}>插入代码片段</b>
                   <select value={codeLang} onChange={(e) => setCodeLang(e.target.value)} style={{ width: "auto" }}>
                     <option value="ts">TypeScript</option>
@@ -2965,13 +2979,13 @@ export default function ChatView() {
                   value={codeBody}
                   onChange={(e) => setCodeBody(e.target.value)}
                 />
-                <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-                  <button type="button" className="btn-ghost" onClick={() => setShowCode(false)}>
+                <div className={cx("row")} style={{ justifyContent: "flex-end", gap: 8 }}>
+                  <button type="button" className={cx("btn-ghost")} onClick={() => setShowCode(false)}>
                     取消
                   </button>
                   <button
                     type="button"
-                    className="btn-accent"
+                    className={cx("btn-accent")}
                     disabled={!codeBody.trim()}
                     onClick={() => {
                       const block = `\`\`\`${codeLang}\n${codeBody.trimEnd()}\n\`\`\``;
@@ -2987,9 +3001,9 @@ export default function ChatView() {
               </div>
             )}
             {s.replyingTo && (
-              <div className="composer-banner">
-                <span className="cb-label">回复 {s.replyingTo.sender_name}</span>
-                <span className="cb-text">
+              <div className={cx("composer-banner")}>
+                <span className={cx("cb-label")}>回复 {s.replyingTo.sender_name}</span>
+                <span className={cx("cb-text")}>
                   {s.replyingTo.deleted_at
                     ? msgDeletedText(s.replyingTo)
                     : s.replyingTo.kind === "chat_record"
@@ -3003,7 +3017,7 @@ export default function ChatView() {
                           : s.replyingTo.content.slice(0, 60)}
                 </span>
                 <button
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="取消回复"
                   aria-label="取消回复"
                   onClick={() => setState({ replyingTo: null })}
@@ -3013,11 +3027,11 @@ export default function ChatView() {
               </div>
             )}
             {s.editingMessage && (
-              <div className="composer-banner editing">
-                <span className="cb-label">正在编辑消息</span>
-                <span className="cb-text">{s.editingMessage.content.slice(0, 60)}</span>
+              <div className={cx("composer-banner editing")}>
+                <span className={cx("cb-label")}>正在编辑消息</span>
+                <span className={cx("cb-text")}>{s.editingMessage.content.slice(0, 60)}</span>
                 <button
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="取消编辑"
                   aria-label="取消编辑"
                   onClick={cancelEdit}
@@ -3026,26 +3040,26 @@ export default function ChatView() {
                 </button>
               </div>
             )}
-            {mutErr && <div className="mut-err">{mutErr}</div>}
+            {mutErr && <div className={cx("mut-err")}>{mutErr}</div>}
             {/* MM2：撤回重编辑挂上的「复用附件」chip；✕ 或成功发送才摘（清文字不摘） */}
             {reuse && (
               <div
-                className={`reuse-chip ${reuse.expired ? "expired" : "clickable"}`}
+                className={cx(`reuse-chip ${reuse.expired ? "expired" : "clickable"}`)}
                 data-testid="reuse-chip"
                 onClick={reuse.expired ? undefined : () => openReusePreview(reuse)}
               >
                 {reuse.expired ? (
                   <>
-                    <span className="rc-ic">📎</span>
-                    <span className="rc-name" title={reuse.file_name}>
+                    <span className={cx("rc-ic")}>📎</span>
+                    <span className={cx("rc-name")} title={reuse.file_name}>
                       {reuse.file_name}
                     </span>
-                    <span className="rc-expired">附件已过期</span>
+                    <span className={cx("rc-expired")}>附件已过期</span>
                   </>
                 ) : (
                   <button
                     type="button"
-                    className="reuse-chip-main"
+                    className={cx("reuse-chip-main")}
                     title={`点击预览：${reuse.file_name}`}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -3054,21 +3068,21 @@ export default function ChatView() {
                   >
                     {reuse.kind === "image" && reuseUrls[reuse.attachment_id] ? (
                       <img
-                        className="rc-thumb"
+                        className={cx("rc-thumb")}
                         src={reuseUrls[reuse.attachment_id]}
                         alt=""
                       />
                     ) : (
-                      <span className="rc-ic">📎</span>
+                      <span className={cx("rc-ic")}>📎</span>
                     )}
-                    <span className="rc-name" title={reuse.file_name}>
+                    <span className={cx("rc-name")} title={reuse.file_name}>
                       {reuse.file_name}
                     </span>
                   </button>
                 )}
                 <button
                   type="button"
-                  className="rc-x"
+                  className={cx("rc-x")}
                   aria-label="移除附件"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -3085,34 +3099,34 @@ export default function ChatView() {
               </div>
             )}
             {acItems.length > 0 && (
-              <div className="ac-list">
+              <div className={cx("ac-list")}>
                 {acItems.map((item) => (
                   <div
                     key={item.user.id}
-                    className="ac-item"
+                    className={cx("ac-item")}
                     onMouseDown={(e) => {
                       e.preventDefault();
                       pickAc(item);
                     }}
                   >
-                    <span className="ac-name">@{item.user.username}</span>
-                    <span className="ac-disp">{item.user.display_name}</span>
+                    <span className={cx("ac-name")}>@{item.user.username}</span>
+                    <span className={cx("ac-disp")}>{item.user.display_name}</span>
                   </div>
                 ))}
               </div>
             )}
             {pendingFiles.length > 0 && (
-              <div className="pending-files">
+              <div className={cx("pending-files")}>
                 {pendingFiles.map((f, i) => (
                   <span
                     key={i}
-                    className="pf-chip clickable"
+                    className={cx("pf-chip clickable")}
                     data-testid="pending-file-chip"
                     onClick={() => openPendingFilePreview(f, i)}
                   >
                     <button
                       type="button"
-                      className="pf-chip-main"
+                      className={cx("pf-chip-main")}
                       title={`点击预览：${f.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -3120,12 +3134,12 @@ export default function ChatView() {
                       }}
                     >
                       <span>{f.type.startsWith("image/") ? "🖼" : "📄"}</span>
-                      <span className="pf-name">{f.name}</span>
+                      <span className={cx("pf-name")}>{f.name}</span>
                       <i>{fmtSize(f.size)}</i>
                     </button>
                     <button
                       type="button"
-                      className="pf-chip-x"
+                      className={cx("pf-chip-x")}
                       aria-label={`移除待发文件 ${f.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -3145,8 +3159,8 @@ export default function ChatView() {
                 ))}
               </div>
             )}
-            {sendErr && <div className="pf-err">{sendErr}</div>}
-            <div className="composer-box">
+            {sendErr && <div className={cx("pf-err")}>{sendErr}</div>}
+            <div className={cx("composer-box")}>
               <textarea
                 ref={taRef}
                 value={text}
@@ -3171,10 +3185,10 @@ export default function ChatView() {
                 }}
                 rows={3}
               />
-              <div className="composer-tools">
+              <div className={cx("composer-tools")}>
                 <button
                   type="button"
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="表情"
                   aria-label="表情"
                   onClick={() => {
@@ -3186,7 +3200,7 @@ export default function ChatView() {
                 </button>
                 <button
                   type="button"
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="发送图片"
                   aria-label="发送图片"
                   onClick={() => imgInput.current?.click()}
@@ -3195,7 +3209,7 @@ export default function ChatView() {
                 </button>
                 <button
                   type="button"
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="发送文件（也可直接粘贴）"
                   aria-label="发送文件"
                   onClick={() => fileInput.current?.click()}
@@ -3204,7 +3218,7 @@ export default function ChatView() {
                 </button>
                 <button
                   type="button"
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="插入代码片段"
                   aria-label="插入代码片段"
                   onClick={() => {
@@ -3221,7 +3235,7 @@ export default function ChatView() {
                 />
                 {conv.kind === "group" && (
                   <button
-                    className="icon-btn"
+                    className={cx("icon-btn")}
                     title="发起投票"
                     aria-label="发起投票"
                     onClick={() => setShowPoll(true)}
@@ -3230,7 +3244,7 @@ export default function ChatView() {
                   </button>
                 )}
                 <button
-                  className="primary send-btn"
+                  className={cx("primary send-btn")}
                   onClick={send}
                   disabled={
                     sending ||
@@ -3250,7 +3264,7 @@ export default function ChatView() {
         <>
           <button
             type="button"
-            className="slide-mask"
+            className={cx("slide-mask")}
             aria-label="关闭面板"
             data-testid="slide-mask"
             onClick={() => setShowInfo(false)}
@@ -3304,70 +3318,19 @@ export default function ChatView() {
 
       {/* 附件预览 / 大图查看器（桌面端居中弹窗，移动端右侧可收起/展开覆盖层；支持已发/已收与待发文件） */}
       {activePreviewTarget && (
-        <FilePreview
-          variant="chat"
-          target={activePreviewTarget}
-          openSeq={previewSeq}
-          onClose={closeAllPreview}
-          shouldIgnoreClick={() => isGhostClick(previewAt.current)}
-          onMobileCollapsedChange={setPreviewCollapsed}
-          toolbarActions={
-            preview ? (
-              preview.rec ? (
-                /* MF2-C8 记录上下文：恰为 下载 → 转发（关闭在右侧 pv-head 固定位置） */
-                <>
-                  <button
-                    type="button"
-                    className="pv-act"
-                    data-testid="viewer-download"
-                    onClick={() => {
-                      if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
-                    }}
-                  >
-                    <DownloadIcon />
-                    <span>下载</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="pv-act"
-                    data-testid="viewer-forward"
-                    onClick={() => {
-                      if (isGhostClick(previewAt.current)) return;
-                      setFwdRecord({
-                        outerId: preview.rec!.outerId,
-                        attachmentId: preview.rec!.attachmentId,
-                        fileName: preview.att.file_name,
-                      });
-                    }}
-                  >
-                    <ForwardIcon />
-                    <span>转发</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  {preview.m &&
-                    itemsFor(preview.m)
-                      .filter((it) => ["reply", "forward", "recall"].includes(it.action))
-                      .map((it) => (
-                        <button
-                          key={it.action}
-                          type="button"
-                          className={`pv-act ${it.danger ? "danger" : ""}`}
-                          data-testid={`viewer-${it.action}`}
-                          title={it.label}
-                          onClick={() => {
-                            if (isGhostClick(previewAt.current)) return;
-                            const m = preview.m!;
-                            closeAllPreview();
-                            runMenuAction(m, it.action);
-                          }}
-                        >
-                          {menuIcon(it.action)}
-                          <span>{it.label}</span>
-                        </button>
-                      ))}
-                  {!preview.att.recalled && (
+        <Suspense fallback={null}>
+          <FilePreview
+            variant="chat"
+            target={activePreviewTarget}
+            openSeq={previewSeq}
+            onClose={closeAllPreview}
+            shouldIgnoreClick={() => isGhostClick(previewAt.current)}
+            onMobileCollapsedChange={setPreviewCollapsed}
+            toolbarActions={
+              preview ? (
+                preview.rec ? (
+                  /* MF2-C8 记录上下文：恰为 下载 → 转发（关闭在右侧 pv-head 固定位置） */
+                  <>
                     <button
                       type="button"
                       className="pv-act"
@@ -3379,12 +3342,65 @@ export default function ChatView() {
                       <DownloadIcon />
                       <span>下载</span>
                     </button>
-                  )}
-                </>
-              )
-            ) : undefined
-          }
-        />
+                    <button
+                      type="button"
+                      className="pv-act"
+                      data-testid="viewer-forward"
+                      onClick={() => {
+                        if (isGhostClick(previewAt.current)) return;
+                        setFwdRecord({
+                          outerId: preview.rec!.outerId,
+                          attachmentId: preview.rec!.attachmentId,
+                          fileName: preview.att.file_name,
+                        });
+                      }}
+                    >
+                      <ForwardIcon />
+                      <span>转发</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {preview.m &&
+                      itemsFor(preview.m)
+                        .filter((it) => ["reply", "forward", "recall"].includes(it.action))
+                        .map((it) => (
+                          <button
+                            key={it.action}
+                            type="button"
+                            className={`pv-act${it.danger ? " danger" : ""}`}
+                            data-testid={`viewer-${it.action}`}
+                            title={it.label}
+                            onClick={() => {
+                              if (isGhostClick(previewAt.current)) return;
+                              const m = preview.m!;
+                              closeAllPreview();
+                              runMenuAction(m, it.action);
+                            }}
+                          >
+                            {menuIcon(it.action)}
+                            <span>{it.label}</span>
+                          </button>
+                        ))}
+                    {!preview.att.recalled && (
+                      <button
+                        type="button"
+                        className="pv-act"
+                        data-testid="viewer-download"
+                        onClick={() => {
+                          if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
+                        }}
+                      >
+                        <DownloadIcon />
+                        <span>下载</span>
+                      </button>
+                    )}
+                  </>
+                )
+              ) : undefined
+            }
+          />
+        </Suspense>
       )}
 
       {/* MM2：统一消息菜单（图标+文字）；附件不再有单独的右键菜单 */}
@@ -3399,7 +3415,7 @@ export default function ChatView() {
           {itemsFor(msgMenu.m).map((it) => (
             <div
               key={it.action}
-              className={`ctx-item ${it.danger ? "danger" : ""}`}
+              className={cx(`ctx-item ${it.danger ? "danger" : ""}`)}
               data-testid={`msg-menu-${it.action}`}
               onClick={() => {
                 if (!isGhostClick(menuAt.current)) runMenuAction(msgMenu.m, it.action);
@@ -3417,18 +3433,18 @@ export default function ChatView() {
           会落到刚打开的面板项/遮罩上）；面板仅由触屏点按打开 */}
       {sheet && (
         <div
-          className="sheet-mask"
+          className={cx("sheet-mask")}
           data-testid="action-sheet"
           onClick={() => {
             if (!isGhostClick(sheetAt.current)) setSheet(null);
           }}
         >
-          <div className="action-sheet" onClick={(e) => e.stopPropagation()}>
+          <div className={cx("action-sheet")} onClick={(e) => e.stopPropagation()}>
             {itemsFor(sheet.m).map((it) => (
               <button
                 key={it.action}
                 type="button"
-                className={`sheet-item ${it.danger ? "danger" : ""}`}
+                className={cx(`sheet-item ${it.danger ? "danger" : ""}`)}
                 data-testid={`msg-menu-${it.action}`}
                 onClick={() => {
                   if (!isGhostClick(sheetAt.current)) runMenuAction(sheet.m, it.action);
@@ -3440,7 +3456,7 @@ export default function ChatView() {
             ))}
             <button
               type="button"
-              className="sheet-item sheet-cancel"
+              className={cx("sheet-item sheet-cancel")}
               onClick={() => {
                 if (!isGhostClick(sheetAt.current)) setSheet(null);
               }}
@@ -3452,40 +3468,44 @@ export default function ChatView() {
       )}
 
       {supDrawer.open && (
-        <SubagentDrawer
-          supervisor={activeSupervisor}
-          conversationId={conv.id}
-          hostId={
-            supDrawer.hostId ??
-            activeSupervisor?.host_id ??
-            activeSupervisorHost?.id ??
-            null
-          }
-          initialTab={supDrawer.tab}
-          initialRunId={supDrawer.runId}
-          initialFallbackRef={supDrawer.fallbackRef ?? null}
-          initialFallbackApproval={supDrawer.fallbackApproval ?? null}
-          onOpenConfig={
-            activeSupervisorHost
-              ? () => {
-                  setSupDrawer({ open: false, tab: "subagents", runId: null });
-                  setShowSupConfig(true);
-                }
-              : undefined
-          }
-          onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
-        />
+        <Suspense fallback={null}>
+          <SubagentDrawer
+            supervisor={activeSupervisor}
+            conversationId={conv.id}
+            hostId={
+              supDrawer.hostId ??
+              activeSupervisor?.host_id ??
+              activeSupervisorHost?.id ??
+              null
+            }
+            initialTab={supDrawer.tab}
+            initialRunId={supDrawer.runId}
+            initialFallbackRef={supDrawer.fallbackRef ?? null}
+            initialFallbackApproval={supDrawer.fallbackApproval ?? null}
+            onOpenConfig={
+              activeSupervisorHost
+                ? () => {
+                    setSupDrawer({ open: false, tab: "subagents", runId: null });
+                    setShowSupConfig(true);
+                  }
+                : undefined
+            }
+            onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
+          />
+        </Suspense>
       )}
 
       {showSupConfig && activeSupervisorHost && (
-        <SupervisorConfigModal
-          host={activeSupervisorHost}
-          onClose={() => setShowSupConfig(false)}
-        />
+        <Suspense fallback={null}>
+          <SupervisorConfigModal
+            host={activeSupervisorHost}
+            onClose={() => setShowSupConfig(false)}
+          />
+        </Suspense>
       )}
 
       {/* 轻量操作反馈 */}
-      {hint && <div className="op-hint">{hint}</div>}
+      {hint && <div className={cx("op-hint")}>{hint}</div>}
     </main>
   );
 }

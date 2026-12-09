@@ -3,6 +3,10 @@ import { hostBridge } from "../../hostBridge";
 import type { AcpDirListing, LocalProject } from "../../types";
 import { ChevronLeftIcon, FolderIcon, RefreshIcon, XIcon } from "../icons";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 export interface DirPickerModalProps {
   title?: string;
@@ -74,22 +78,22 @@ export default function DirPickerModal({
     <dialog
       ref={dialogRef}
       {...LIGHT_DISMISS_PROPS}
-      className="sup-modal-dialog sup-dir-dialog"
+      className={cx("sup-modal-dialog sup-dir-dialog")}
       aria-labelledby={titleId}
       data-testid="dir-picker-modal"
     >
-      <div className="sup-modal-panel">
-        <header className="sup-drawer-head">
-          <div className="row" style={{ gap: 8, minWidth: 0 }}>
+      <div className={cx("sup-modal-panel")}>
+        <header className={cx("sup-drawer-head")}>
+          <div className={cx("row")} style={{ gap: 8, minWidth: 0 }}>
             <FolderIcon size={16} />
-            <h2 id={titleId} className="sup-drawer-title">
+            <h2 id={titleId} className={cx("sup-drawer-title")}>
               {title}
             </h2>
           </div>
-          <div className="row" style={{ gap: 4 }}>
+          <div className={cx("row")} style={{ gap: 4 }}>
             <button
               type="button"
-              className="icon-btn"
+              className={cx("icon-btn")}
               title="刷新目录"
               aria-label="刷新目录"
               disabled={loading}
@@ -99,7 +103,7 @@ export default function DirPickerModal({
             </button>
             <button
               type="button"
-              className="icon-btn"
+              className={cx("icon-btn")}
               title="关闭"
               aria-label="关闭"
               onClick={closeDialog}
@@ -109,10 +113,10 @@ export default function DirPickerModal({
           </div>
         </header>
 
-        <div className="sup-dir-toolbar">
+        <div className={cx("sup-dir-toolbar")}>
           <button
             type="button"
-            className="btn-ghost sup-mini-btn"
+            className={cx("btn-ghost sup-mini-btn")}
             disabled={loading || listing?.parent == null}
             title="返回上级目录"
             onClick={() => listing?.parent != null && void load(listing.parent)}
@@ -120,7 +124,7 @@ export default function DirPickerModal({
             <ChevronLeftIcon size={13} /> 上级
           </button>
           <form
-            className="row grow"
+            className={cx("row grow")}
             style={{ gap: 6, minWidth: 0 }}
             onSubmit={(e) => {
               e.preventDefault();
@@ -129,25 +133,25 @@ export default function DirPickerModal({
           >
             <input
               aria-label="当前目录路径"
-              className="sup-mono"
+              className={cx("sup-mono")}
               style={{ flex: 1, minWidth: 0 }}
               value={pathInput}
               onChange={(e) => setPathInput(e.target.value)}
               placeholder="输入绝对路径回车跳转…"
             />
-            <button type="submit" className="btn-ghost sup-mini-btn" disabled={loading}>
+            <button type="submit" className={cx("btn-ghost sup-mini-btn")} disabled={loading}>
               跳转
             </button>
           </form>
         </div>
 
         {((listing?.roots?.length ?? 0) > 0 || favorites.length > 0) && (
-          <div className="sup-dir-chips">
+          <div className={cx("sup-dir-chips")}>
             {listing?.roots?.map((r) => (
               <button
                 key={`root-${r}`}
                 type="button"
-                className={`sup-pill-filter${currentPath === r ? " on" : ""}`}
+                className={cx(`sup-pill-filter${currentPath === r ? " on" : ""}`)}
                 onClick={() => void load(r)}
               >
                 {r}
@@ -157,7 +161,7 @@ export default function DirPickerModal({
               <button
                 key={`fav-${p.id}`}
                 type="button"
-                className={`sup-pill-filter${currentPath === p.path ? " on" : ""}`}
+                className={cx(`sup-pill-filter${currentPath === p.path ? " on" : ""}`)}
                 title={p.path}
                 onClick={() => void load(p.path)}
               >
@@ -169,11 +173,11 @@ export default function DirPickerModal({
 
         {err && (
           <div style={{ padding: "8px 16px 0" }}>
-            <div className="sup-notice-err row between" role="alert" style={{ gap: 8 }}>
+            <div className={cx("sup-notice-err row between")} role="alert" style={{ gap: 8 }}>
               <span>{err}</span>
               <button
                 type="button"
-                className="btn-ghost sup-mini-btn"
+                className={cx("btn-ghost sup-mini-btn")}
                 onClick={() => void load(currentPath)}
               >
                 重试
@@ -182,28 +186,28 @@ export default function DirPickerModal({
           </div>
         )}
 
-        <div className="sup-modal-body sup-dir-body">
+        <div className={cx("sup-modal-body sup-dir-body")}>
           {loading && !listing ? (
-            <div className="muted sup-empty-pad">正在读取本机目录…</div>
+            <div className={cx("muted sup-empty-pad")}>正在读取本机目录…</div>
           ) : !listing || listing.entries.length === 0 ? (
-            <div className="muted sup-empty-pad">此目录下没有子文件夹</div>
+            <div className={cx("muted sup-empty-pad")}>此目录下没有子文件夹</div>
           ) : (
-            <ul className="sup-dir-list" role="list">
+            <ul className={cx("sup-dir-list")} role="list">
               {listing.entries.map((entry) => (
-                <li key={entry.path} className="sup-dir-row">
+                <li key={entry.path} className={cx("sup-dir-row")}>
                   <button
                     type="button"
-                    className="sup-dir-item"
+                    className={cx("sup-dir-item")}
                     onClick={() => void load(entry.path)}
                     onDoubleClick={() => confirmPath(entry.path)}
                     title={entry.path}
                   >
                     <FolderIcon size={14} />
-                    <span className="sup-dir-name">{entry.name}</span>
+                    <span className={cx("sup-dir-name")}>{entry.name}</span>
                   </button>
                   <button
                     type="button"
-                    className="btn-ghost sup-mini-btn"
+                    className={cx("btn-ghost sup-mini-btn")}
                     onClick={() => confirmPath(entry.path)}
                   >
                     选择
@@ -214,17 +218,17 @@ export default function DirPickerModal({
           )}
         </div>
 
-        <footer className="sup-modal-footer">
-          <span className="muted sup-mono sup-cwd-text" title={currentPath || "未选择"}>
+        <footer className={cx("sup-modal-footer")}>
+          <span className={cx("muted sup-mono sup-cwd-text")} title={currentPath || "未选择"}>
             {currentPath || "请选择目录"}
           </span>
-          <div className="row" style={{ gap: 8, flexShrink: 0 }}>
-            <button type="button" className="btn-ghost" onClick={closeDialog}>
+          <div className={cx("row")} style={{ gap: 8, flexShrink: 0 }}>
+            <button type="button" className={cx("btn-ghost")} onClick={closeDialog}>
               取消
             </button>
             <button
               type="button"
-              className="btn-primary"
+              className={cx("btn-primary")}
               disabled={!currentPath}
               data-testid="dir-picker-confirm"
               onClick={() => confirmPath(currentPath)}

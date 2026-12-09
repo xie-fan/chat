@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useId, useState } from "react";
 import { acp, isDesktopShell, supervisors } from "../../api";
 
 declare const __CHAT_DEV_API_TARGET__: string | undefined;
@@ -34,8 +34,6 @@ import {
   XIcon,
 } from "../icons";
 import { confirmDialog } from "../Modal";
-import HostGrantsModal from "../supervisor/HostGrantsModal";
-import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
 import {
   hostRoleLabel,
   hostRoleRank,
@@ -43,6 +41,13 @@ import {
   LOCAL_PRESET_DEFAULTS,
   presetMeta,
 } from "../supervisor/supervisorMeta";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const HostGrantsModal = lazy(() => import("../supervisor/HostGrantsModal"));
+const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
+
+const cx = bindStyles(styles);
 
 const GLOBAL_POLICIES: {
   v: AcpPermissionPolicy;
@@ -513,15 +518,15 @@ export default function AgentSettingsSection() {
   };
 
   return (
-    <div className="st-container">
-      {err && <div className="auth-err" role="alert">{err}</div>}
-      {infoMsg && <div className="sup-notice-ok">{infoMsg}</div>}
+    <div className={cx("st-container")}>
+      {err && <div className={cx("auth-err")} role="alert">{err}</div>}
+      {infoMsg && <div className={cx("sup-notice-ok")}>{infoMsg}</div>}
 
-      <section className="st-card">
-        <div className="st-card-head">
+      <section className={cx("st-card")}>
+        <div className={cx("st-card-head")}>
           <div>
             <h3>{desktop ? "全局权限策略与本机宿主" : "全局权限策略"}</h3>
-            <div className="st-card-sub">
+            <div className={cx("st-card-sub")}>
               {desktop
                 ? "Host-First 架构：Agent、子代理身份、常用项目与完整输出均保存在本机 SQLite"
                 : "Agent、子代理身份与完整输出保存在各自宿主机本地 SQLite；此处设置你的默认审批策略"}
@@ -529,7 +534,7 @@ export default function AgentSettingsSection() {
           </div>
         </div>
 
-        <div className="agent-policy-grid">
+        <div className={cx("agent-policy-grid")}>
           {GLOBAL_POLICIES.map((p) => {
             const isActive = s.acpSettings.default_permission === p.v;
             const degraded = desktop && p.v === "allow_all" && !localAllowAll;
@@ -537,13 +542,13 @@ export default function AgentSettingsSection() {
               <button
                 key={p.v}
                 type="button"
-                className={`agent-policy-card${isActive ? " on" : ""}`}
+                className={cx(`agent-policy-card${isActive ? " on" : ""}`)}
                 onClick={() => void setPolicy(p.v)}
               >
-                <div className="row between" style={{ gap: 6, width: "100%" }}>
+                <div className={cx("row between")} style={{ gap: 6, width: "100%" }}>
                   <strong>{p.title}</strong>
                   {desktop && p.v === "allow_all" && (
-                    <span className={`acp-chip${degraded ? " is-warn" : ""}`}>
+                    <span className={cx(`acp-chip${degraded ? " is-warn" : ""}`)}>
                       {localAllowAll ? "本机已放行" : "需本机放行"}
                     </span>
                   )}
@@ -560,7 +565,7 @@ export default function AgentSettingsSection() {
         {desktop && (
           <>
             <div
-              className="row between"
+              className={cx("row between")}
               style={{
                 marginTop: 12,
                 paddingTop: 12,
@@ -572,7 +577,7 @@ export default function AgentSettingsSection() {
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                   本机允许被云端中继控制
                 </div>
-                <div className="muted" style={{ fontSize: 12 }}>
+                <div className={cx("muted")} style={{ fontSize: 12 }}>
                   开启时手机与网页端可向本机主管发消息并在线查看子代理实时流；关闭后立即断开内嵌 WS，本机数据永驻本地 SQLite（无需搬迁快照，私聊仍可离线使用）。
                 </div>
               </label>
@@ -596,7 +601,7 @@ export default function AgentSettingsSection() {
             </div>
 
             <div
-              className="row between"
+              className={cx("row between")}
               style={{
                 marginTop: 12,
                 paddingTop: 12,
@@ -608,7 +613,7 @@ export default function AgentSettingsSection() {
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                   本机允许完全自动执行 (allow_all)
                 </div>
-                <div className="muted" style={{ fontSize: 12 }}>
+                <div className={cx("muted")} style={{ fontSize: 12 }}>
                   与上方「完全自动执行」联动：关闭时会自动将全局默认策略降回 Auto Safe，并对子代理的 allow_all 生效降级保护。
                 </div>
               </label>
@@ -638,7 +643,7 @@ export default function AgentSettingsSection() {
             </div>
 
             <div
-              className="row between"
+              className={cx("row between")}
               style={{
                 marginTop: 12,
                 paddingTop: 12,
@@ -650,21 +655,21 @@ export default function AgentSettingsSection() {
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                   本机独立宿主配对（切换账号不断线）
                 </div>
-                <div className="muted" style={{ fontSize: 12 }}>
+                <div className={cx("muted")} style={{ fontSize: 12 }}>
                   {pairStatus?.paired
                     ? `已配对 @${pairStatus.host_name || "本机"}（${pairStatus.online ? "在线" : "离线"}）· 独立宿主凭据与聊天账号隔离`
                     : "未配对独立凭据；配对后可创建机器主管并支持远程按需查看。"}
                 </div>
                 {pairStatus?.paired && !pairStatus.online && pairStatus.last_error && (
-                  <div className="sup-notice-err" style={{ marginTop: 6, fontSize: 12 }} role="status">
+                  <div className={cx("sup-notice-err")} style={{ marginTop: 6, fontSize: 12 }} role="status">
                     最近连接异常：{pairStatus.last_error}
                   </div>
                 )}
               </div>
-              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+              <div className={cx("row")} style={{ gap: 6, flexShrink: 0 }}>
                 <button
                   type="button"
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="刷新连接状态"
                   aria-label="刷新连接状态"
                   onClick={() =>
@@ -678,7 +683,7 @@ export default function AgentSettingsSection() {
                 {pairStatus?.paired ? (
                   <button
                     type="button"
-                    className="btn-ghost"
+                    className={cx("btn-ghost")}
                     style={{ padding: "4px 10px", fontSize: 12 }}
                     disabled={pairBusy}
                     onClick={() => void handleUnpairLocal()}
@@ -688,7 +693,7 @@ export default function AgentSettingsSection() {
                 ) : (
                   <button
                     type="button"
-                    className="btn-accent"
+                    className={cx("btn-accent")}
                     style={{ padding: "4px 10px", fontSize: 12 }}
                     disabled={pairBusy || !cloudControl}
                     onClick={() => void handlePairLocal()}
@@ -703,17 +708,17 @@ export default function AgentSettingsSection() {
       </section>
 
       {desktop && (
-        <section className="st-card">
-          <div className="st-card-head">
+        <section className={cx("st-card")}>
+          <div className={cx("st-card-head")}>
             <div>
               <h3>本机 ACP / CLI Agent（SQLite）</h3>
-              <div className="st-card-sub">
+              <div className={cx("st-card-sub")}>
                 仅保存在本机，修改启动命令会触发原生执行确认；供机器主管、子代理身份与桌面直连页复用
               </div>
             </div>
             <button
               type="button"
-              className="btn-accent sup-nowrap-btn"
+              className={cx("btn-accent sup-nowrap-btn")}
               onClick={openAddAgentForm}
             >
               <PlusIcon size={14} /> {showAddAgent && !editingAgentId ? "收起" : "添加本机 Agent"}
@@ -721,23 +726,23 @@ export default function AgentSettingsSection() {
           </div>
 
           {showAddAgent && (
-            <div className="sup-fieldset" style={{ marginBottom: 12 }} data-testid="local-agent-form">
-              <div className="row between" style={{ marginBottom: 8 }}>
+            <div className={cx("sup-fieldset")} style={{ marginBottom: 12 }} data-testid="local-agent-form">
+              <div className={cx("row between")} style={{ marginBottom: 8 }}>
                 <strong style={{ fontSize: 13 }}>
                   {editingAgentId ? `编辑本机 Agent：${newName || "未命名"}` : "添加本机 Agent"}
                 </strong>
                 {editingAgentId && (
-                  <span className="muted" style={{ fontSize: 11.5 }}>
+                  <span className={cx("muted")} style={{ fontSize: 11.5 }}>
                     修改启动命令或环境变量时将触发本机安全确认
                   </span>
                 )}
               </div>
-              <div className="sup-form-grid">
-                <div className="sup-field">
+              <div className={cx("sup-form-grid")}>
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-preset`}>预设协议</label>
                   <select
                     id={`${idPrefix}-preset`}
-                    className="acp-select"
+                    className={cx("acp-select")}
                     value={newPreset}
                     onChange={(e) => handlePresetChange(e.target.value)}
                   >
@@ -750,7 +755,7 @@ export default function AgentSettingsSection() {
                     <option value="custom">自定义 ACP 命令</option>
                   </select>
                 </div>
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-name`}>显示名称</label>
                   <input
                     id={`${idPrefix}-name`}
@@ -759,17 +764,17 @@ export default function AgentSettingsSection() {
                     placeholder="如 Codex CLI"
                   />
                 </div>
-                <div className="sup-field" style={{ gridColumn: "1 / -1" }}>
+                <div className={cx("sup-field")} style={{ gridColumn: "1 / -1" }}>
                   <label htmlFor={`${idPrefix}-cmd`}>启动命令</label>
                   <input
                     id={`${idPrefix}-cmd`}
-                    className="sup-mono"
+                    className={cx("sup-mono")}
                     value={newCmd}
                     onChange={(e) => setNewCmd(e.target.value)}
                     placeholder="如 codex-acp 或 agy acp"
                   />
                 </div>
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-model`}>默认模型（可选，保存后可探测）</label>
                   <input
                     id={`${idPrefix}-model`}
@@ -778,13 +783,13 @@ export default function AgentSettingsSection() {
                     placeholder="如 xy-openai/gpt-6.2-astra"
                   />
                 </div>
-                <div className="sup-field" style={{ gridColumn: "1 / -1" }}>
+                <div className={cx("sup-field")} style={{ gridColumn: "1 / -1" }}>
                   <label htmlFor={`${idPrefix}-env`}>
-                    环境变量（可选，每行一条 <code className="sup-mono">KEY=VALUE</code>）
+                    环境变量（可选，每行一条 <code className={cx("sup-mono")}>KEY=VALUE</code>）
                   </label>
                   <textarea
                     id={`${idPrefix}-env`}
-                    className="sup-mono"
+                    className={cx("sup-mono")}
                     rows={2}
                     value={newEnvText}
                     onChange={(e) => setNewEnvText(e.target.value)}
@@ -793,14 +798,14 @@ export default function AgentSettingsSection() {
                 </div>
               </div>
               {isPiPreset(newPreset, newCmd) && (
-                <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                  注意：Pi (<code className="sup-mono">pi --mode rpc</code>) 协议不支持 MCP 注入与主管模式，仅可用于直连会话或无 MCP 子代理。
+                <div className={cx("muted")} style={{ fontSize: 12, marginTop: 6 }}>
+                  注意：Pi (<code className={cx("sup-mono")}>pi --mode rpc</code>) 协议不支持 MCP 注入与主管模式，仅可用于直连会话或无 MCP 子代理。
                 </div>
               )}
-              <div className="row" style={{ gap: 8, marginTop: 10 }}>
+              <div className={cx("row")} style={{ gap: 8, marginTop: 10 }}>
                 <button
                   type="button"
-                  className="btn-primary"
+                  className={cx("btn-primary")}
                   disabled={addingAgent}
                   data-testid="save-local-agent-btn"
                   onClick={() => void handleSaveLocalAgent()}
@@ -809,7 +814,7 @@ export default function AgentSettingsSection() {
                 </button>
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className={cx("btn-ghost")}
                   onClick={() => {
                     setShowAddAgent(false);
                     setEditingAgentId(null);
@@ -822,10 +827,10 @@ export default function AgentSettingsSection() {
           )}
 
           {s.localAgents.length === 0 ? (
-            <div className="empty-state" style={{ padding: "20px 16px" }}>
+            <div className={cx("empty-state")} style={{ padding: "20px 16px" }}>
               <CpuIcon size={26} />
-              <div className="empty-title">尚未配置本机 Agent</div>
-              <div className="empty-hint-sm">
+              <div className={cx("empty-title")}>尚未配置本机 Agent</div>
+              <div className={cx("empty-hint-sm")}>
                 点击右上角添加 Antigravity (`agy acp`) 或 Codex CLI (`codex-acp`) 后，即可在主管配置中绑定与创建子代理身份。
               </div>
             </div>
@@ -835,27 +840,27 @@ export default function AgentSettingsSection() {
                 const pm = presetMeta(ag.preset);
                 const pi = !ag.supports_mcp || isPiPreset(ag.preset);
                 return (
-                  <div key={ag.id} className="agent-item-card">
-                    <div className="row between">
+                  <div key={ag.id} className={cx("agent-item-card")}>
+                    <div className={cx("row between")}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span className="acp-chip" style={{ background: pm.badgeBg, color: "#fff" }}>
+                        <span className={cx("acp-chip")} style={{ background: pm.badgeBg, color: "#fff" }}>
                           {pm.shortTag}
                         </span>
                         <b>{ag.name}</b>
-                        {pi && <span className="acp-chip">仅直连（无 MCP）</span>}
-                        <code className="muted sup-mono" style={{ fontSize: 12 }}>
+                        {pi && <span className={cx("acp-chip")}>仅直连（无 MCP）</span>}
+                        <code className={cx("muted sup-mono")} style={{ fontSize: 12 }}>
                           {ag.cmd}
                         </code>
                         {Object.keys(ag.env ?? {}).length > 0 && (
-                          <span className="acp-chip">
+                          <span className={cx("acp-chip")}>
                             env {Object.keys(ag.env).length}
                           </span>
                         )}
                       </div>
-                      <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                      <div className={cx("row")} style={{ gap: 4, flexShrink: 0 }}>
                         <button
                           type="button"
-                          className="btn-ghost sup-mini-btn"
+                          className={cx("btn-ghost sup-mini-btn")}
                           title="编辑本机 Agent"
                           aria-label={`编辑本机 Agent ${ag.name}`}
                           onClick={() => openEditAgentForm(ag)}
@@ -864,7 +869,7 @@ export default function AgentSettingsSection() {
                         </button>
                         <button
                           type="button"
-                          className="icon-btn"
+                          className={cx("icon-btn")}
                           title="移除本机 Agent"
                           aria-label={`移除本机 Agent ${ag.name}`}
                           onClick={() => void removeLocalAgent(ag)}
@@ -874,13 +879,13 @@ export default function AgentSettingsSection() {
                       </div>
                     </div>
 
-                    <div className="row" style={{ flexWrap: "wrap", gap: 10, marginTop: 8 }}>
-                      <label htmlFor={`${idPrefix}-dm-${ag.id}`} className="muted" style={{ fontSize: 12.5 }}>
+                    <div className={cx("row")} style={{ flexWrap: "wrap", gap: 10, marginTop: 8 }}>
+                      <label htmlFor={`${idPrefix}-dm-${ag.id}`} className={cx("muted")} style={{ fontSize: 12.5 }}>
                         默认模型
                       </label>
                       <select
                         id={`${idPrefix}-dm-${ag.id}`}
-                        className="acp-select"
+                        className={cx("acp-select")}
                         value={ag.default_model ?? ""}
                         onChange={(e) =>
                           void updateLocalAgentModels(ag, ag.model_options, e.target.value || null)
@@ -895,7 +900,7 @@ export default function AgentSettingsSection() {
                       </select>
                       <button
                         type="button"
-                        className="btn-ghost"
+                        className={cx("btn-ghost")}
                         style={{ padding: "4px 8px", fontSize: 12 }}
                         disabled={Boolean(probingAgents[ag.id])}
                         onClick={() => void handleProbeLocalAgent(ag)}
@@ -905,9 +910,9 @@ export default function AgentSettingsSection() {
                       </button>
                     </div>
 
-                    <div className="acp-composer-pills" style={{ marginTop: 8 }}>
+                    <div className={cx("acp-composer-pills")} style={{ marginTop: 8 }}>
                       {ag.model_options.map((m) => (
-                        <span key={m} className="acp-chip">
+                        <span key={m} className={cx("acp-chip")}>
                           <span>{m}</span>
                           <button
                             type="button"
@@ -920,8 +925,8 @@ export default function AgentSettingsSection() {
                           </button>
                         </span>
                       ))}
-                      <div className="row" style={{ gap: 6 }}>
-                        <label htmlFor={`${idPrefix}-addm-${ag.id}`} className="visually-hidden">
+                      <div className={cx("row")} style={{ gap: 6 }}>
+                        <label htmlFor={`${idPrefix}-addm-${ag.id}`} className={cx("visually-hidden")}>
                           自定义模型名
                         </label>
                         <input
@@ -936,7 +941,7 @@ export default function AgentSettingsSection() {
                         />
                         <button
                           type="button"
-                          className="btn-ghost"
+                          className={cx("btn-ghost")}
                           style={{ padding: "4px 8px", fontSize: 12 }}
                           onClick={() => addModelOption(ag)}
                         >
@@ -952,18 +957,18 @@ export default function AgentSettingsSection() {
         </section>
       )}
 
-      <section className="st-card">
-        <div className="st-card-head">
+      <section className={cx("st-card")}>
+        <div className={cx("st-card-head")}>
           <div>
             <h3>已接入宿主节点 (@Host) 与机器主管</h3>
-            <div className="st-card-sub">
+            <div className={cx("st-card-sub")}>
               管理宿主配对、团队授权、凭据轮换与机器主管（子代理身份与常用项目可在宿主机桌面端或{" "}
-              <code className="sup-mono">chat-host</code> CLI 中修改）
+              <code className={cx("sup-mono")}>chat-host</code> CLI 中修改）
             </div>
           </div>
           <button
             type="button"
-            className="btn-ghost sup-nowrap-btn"
+            className={cx("btn-ghost sup-nowrap-btn")}
             disabled={pairCodeBusy}
             data-testid="generate-pair-code-btn"
             onClick={() => void handleCreatePairCode()}
@@ -976,17 +981,17 @@ export default function AgentSettingsSection() {
           if (pairCode.pairedHostName) {
             return (
               <div
-                className="sup-notice-ok"
+                className={cx("sup-notice-ok")}
                 style={{ marginBottom: 12 }}
                 data-testid="pair-code-consumed"
               >
-                <div className="row between" style={{ gap: 8 }}>
+                <div className={cx("row between")} style={{ gap: 8 }}>
                   <span>
                     <strong>配对完成：</strong>@{pairCode.pairedHostName} 已接入上线，一次性配对码已失效。
                   </span>
                   <button
                     type="button"
-                    className="icon-btn"
+                    className={cx("icon-btn")}
                     aria-label="关闭提示"
                     onClick={() => setPairCode(null)}
                   >
@@ -1003,21 +1008,21 @@ export default function AgentSettingsSection() {
           const srv = pairStatus?.server_url || devBackend || origin;
           const cli = `chat-host pair --server ${srv} --code ${pairCode.code}`;
           return (
-            <div className="sup-notice-ok" style={{ marginBottom: 12 }} data-testid="pair-code-box">
-              <div className="row between" style={{ gap: 8, flexWrap: "wrap" }}>
+            <div className={cx("sup-notice-ok")} style={{ marginBottom: 12 }} data-testid="pair-code-box">
+              <div className={cx("row between")} style={{ gap: 8, flexWrap: "wrap" }}>
                 <div>
                   <strong>一次性配对码：</strong>
-                  <code className="sup-mono" style={{ fontSize: 14, fontWeight: 700 }}>
+                  <code className={cx("sup-mono")} style={{ fontSize: 14, fontWeight: 700 }}>
                     {pairCode.code}
                   </code>{" "}
-                  <span className="muted" style={{ fontSize: 12 }}>
+                  <span className={cx("muted")} style={{ fontSize: 12 }}>
                     （{Math.max(1, Math.round(pairCode.expiresIn / 60))} 分钟内有效，配对成功后自动失效）
                   </span>
                 </div>
-                <div className="row" style={{ gap: 6 }}>
+                <div className={cx("row")} style={{ gap: 6 }}>
                   <button
                     type="button"
-                    className="btn-ghost sup-mini-btn"
+                    className={cx("btn-ghost sup-mini-btn")}
                     onClick={() => {
                       try {
                         void navigator.clipboard?.writeText(cli);
@@ -1030,7 +1035,7 @@ export default function AgentSettingsSection() {
                   </button>
                   <button
                     type="button"
-                    className="icon-btn"
+                    className={cx("icon-btn")}
                     aria-label="关闭配对码"
                     onClick={() => setPairCode(null)}
                   >
@@ -1039,21 +1044,21 @@ export default function AgentSettingsSection() {
                 </div>
               </div>
               <pre
-                className="sup-pre sup-mono"
+                className={cx("sup-pre sup-mono")}
                 style={{ marginTop: 6, whiteSpace: "pre", overflowX: "auto" }}
               >
                 {cli}
               </pre>
               {usedDevBackend && (
-                <div className="muted" style={{ marginTop: 4, fontSize: 11.5 }}>
-                  开发模式提示：<code className="sup-mono">--server</code> 已自动指向后端地址{" "}
-                  <code className="sup-mono">{srv}</code>（而非 Vite 代理{" "}
-                  <code className="sup-mono">{origin}</code>），避免前端重启导致宿主断连。
+                <div className={cx("muted")} style={{ marginTop: 4, fontSize: 11.5 }}>
+                  开发模式提示：<code className={cx("sup-mono")}>--server</code> 已自动指向后端地址{" "}
+                  <code className={cx("sup-mono")}>{srv}</code>（而非 Vite 代理{" "}
+                  <code className={cx("sup-mono")}>{origin}</code>），避免前端重启导致宿主断连。
                 </div>
               )}
-              <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+              <div className={cx("muted")} style={{ marginTop: 6, fontSize: 12 }}>
                 无头服务器首次接入前（或另开终端），可运行{" "}
-                <code className="sup-mono">
+                <code className={cx("sup-mono")}>
                   chat-host init --with-defaults --allow-cwd &lt;项目目录&gt;
                 </code>{" "}
                 自动探测本机 Agent 并初始化默认子代理身份。
@@ -1063,10 +1068,10 @@ export default function AgentSettingsSection() {
         })()}
 
         {s.acpHosts.length === 0 ? (
-          <div className="empty-state" style={{ padding: "24px 16px" }}>
+          <div className={cx("empty-state")} style={{ padding: "24px 16px" }}>
             <CpuIcon size={28} />
-            <div className="empty-title">还没有已接入的机器节点</div>
-            <div className="empty-hint-sm">
+            <div className={cx("empty-title")}>还没有已接入的机器节点</div>
+            <div className={cx("empty-hint-sm")}>
               {desktop
                 ? "点击上方「配对本机」接入本机，或点右上角「生成配对码」通过 chat-host CLI 接入无头服务器。"
                 : "点击右上角「生成配对码」通过 chat-host CLI 接入无头服务器，或在桌面端配对宿主并开启机器主管。"}
@@ -1079,21 +1084,21 @@ export default function AgentSettingsSection() {
               const isOwner = hostRoleRank(h.my_role) >= 3;
               const isLocal = isLocalAcpHost(h.id);
               return (
-                <div key={h.id} className="host-group-card">
+                <div key={h.id} className={cx("host-group-card")}>
                   <div
-                    className="host-group-head"
+                    className={cx("host-group-head")}
                     aria-expanded={open}
                     onClick={() => toggleHost(h.id)}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       {open ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
                       <span
-                        className="dot"
+                        className={cx("dot")}
                         style={{ background: h.online ? "var(--ok)" : "var(--text-muted)" }}
                       />
                       {renamingHostId === h.id ? (
-                        <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
-                          <label htmlFor={`${idPrefix}-rn-${h.id}`} className="visually-hidden">
+                        <div className={cx("row")} style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                          <label htmlFor={`${idPrefix}-rn-${h.id}`} className={cx("visually-hidden")}>
                             新主机名
                           </label>
                           <input
@@ -1103,7 +1108,7 @@ export default function AgentSettingsSection() {
                           />
                           <button
                             type="button"
-                            className="btn-accent"
+                            className={cx("btn-accent")}
                             onClick={() => {
                               setErr("");
                               void renameHostLocalFirst(h.id, hostNameDraft.trim())
@@ -1119,20 +1124,20 @@ export default function AgentSettingsSection() {
                       ) : (
                         <span>@{h.name}</span>
                       )}
-                      {isLocal && <span className="acp-chip">本机</span>}
-                      <span className="acp-chip">{h.os}</span>
-                      <span className="acp-chip">
+                      {isLocal && <span className={cx("acp-chip")}>本机</span>}
+                      <span className={cx("acp-chip")}>{h.os}</span>
+                      <span className={cx("acp-chip")}>
                         {h.online ? `${h.latency_ms}ms` : "离线"}
                       </span>
                       {h.my_role && (
-                        <span className={`acp-chip sup-role-${h.my_role}`}>
+                        <span className={cx(`acp-chip sup-role-${h.my_role}`)}>
                           {hostRoleLabel(h.my_role)}
                         </span>
                       )}
-                      {h.is_team && <span className="acp-chip">团队</span>}
+                      {h.is_team && <span className={cx("acp-chip")}>团队</span>}
                       {h.supervisor && (
                         <span
-                          className="acp-chip sup-brief-chip"
+                          className={cx("acp-chip sup-brief-chip")}
                           title={`机器主管 @${h.supervisor.username}`}
                         >
                           <CpuIcon size={11} /> {h.supervisor.display_name}
@@ -1142,13 +1147,13 @@ export default function AgentSettingsSection() {
                     </div>
 
                     <div
-                      className="row host-group-actions"
+                      className={cx("row host-group-actions")}
                       onClick={(e) => e.stopPropagation()}
                     >
                       {h.supervisor && (
                         <button
                           type="button"
-                          className="btn-ghost"
+                          className={cx("btn-ghost")}
                           style={{ padding: "4px 8px", fontSize: 12 }}
                           onClick={() => void handleOpenSupervisorDm(h.supervisor!.bot_user_id)}
                         >
@@ -1158,7 +1163,7 @@ export default function AgentSettingsSection() {
                       {(isOwner || h.supervisor) && (
                         <button
                           type="button"
-                          className="btn-ghost"
+                          className={cx("btn-ghost")}
                           style={{ padding: "4px 8px", fontSize: 12 }}
                           onClick={() => setSupHost(h)}
                         >
@@ -1167,7 +1172,7 @@ export default function AgentSettingsSection() {
                       )}
                       <button
                         type="button"
-                        className="btn-ghost sup-inline-btn"
+                        className={cx("btn-ghost sup-inline-btn")}
                         style={{ padding: "4px 8px", fontSize: 12 }}
                         onClick={() => setGrantsHost(h)}
                       >
@@ -1177,7 +1182,7 @@ export default function AgentSettingsSection() {
                         <>
                           <button
                             type="button"
-                            className="btn-ghost"
+                            className={cx("btn-ghost")}
                             style={{ padding: "4px 8px", fontSize: 12 }}
                             onClick={() => {
                               setHostNameDraft(h.name);
@@ -1188,7 +1193,7 @@ export default function AgentSettingsSection() {
                           </button>
                           <button
                             type="button"
-                            className="icon-btn"
+                            className={cx("icon-btn")}
                             title="轮换宿主凭据"
                             aria-label="轮换宿主凭据"
                             onClick={() => void handleRotateHostToken(h)}
@@ -1197,7 +1202,7 @@ export default function AgentSettingsSection() {
                           </button>
                           <button
                             type="button"
-                            className="icon-btn"
+                            className={cx("icon-btn")}
                             title="解绑节点"
                             aria-label="解绑节点"
                             onClick={() => void removeHost(h.id, h.name)}
@@ -1210,8 +1215,8 @@ export default function AgentSettingsSection() {
                   </div>
 
                   {open && (
-                    <div className="host-group-body">
-                      <div className="muted" style={{ paddingTop: 8, fontSize: 12.5 }}>
+                    <div className={cx("host-group-body")}>
+                      <div className={cx("muted")} style={{ paddingTop: 8, fontSize: 12.5 }}>
                         {isLocal
                           ? `本机 SQLite 已登记 ${s.localAgents.length} 个 Agent、${s.subagentIdentities.length} 个子代理身份、${s.localProjects.length} 个项目。点击「${h.supervisor ? "主管配置" : "开启主管"}」管理身份、常用项目、定时巡检与审批规则。`
                           : "远端宿主节点的 Agent 命令、子代理身份与输出仅存储在该宿主的本地 SQLite 中；请直接与其机器主管对话或在对应桌面端配置。"}
@@ -1226,16 +1231,20 @@ export default function AgentSettingsSection() {
       </section>
 
       {grantsHost && (
-        <HostGrantsModal
-          host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
-          onClose={() => setGrantsHost(null)}
-        />
+        <Suspense fallback={null}>
+          <HostGrantsModal
+            host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
+            onClose={() => setGrantsHost(null)}
+          />
+        </Suspense>
       )}
       {supHost && (
-        <SupervisorConfigModal
-          host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
-          onClose={() => setSupHost(null)}
-        />
+        <Suspense fallback={null}>
+          <SupervisorConfigModal
+            host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
+            onClose={() => setSupHost(null)}
+          />
+        </Suspense>
       )}
     </div>
   );

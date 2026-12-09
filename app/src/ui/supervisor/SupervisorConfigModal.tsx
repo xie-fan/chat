@@ -35,6 +35,10 @@ import {
   THINKING_LEVEL_OPTIONS,
 } from "./supervisorMeta";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 type TabKey = "general" | "profiles" | "identities" | "projects" | "schedules" | "rules";
 
@@ -669,24 +673,24 @@ export default function SupervisorConfigModal({
     <dialog
       ref={dialogRef}
       {...LIGHT_DISMISS_PROPS}
-      className="sup-modal-dialog"
+      className={cx("sup-modal-dialog")}
       aria-labelledby={titleId}
       data-testid="supervisor-config-modal"
     >
-      <div className="sup-modal-panel">
-        <header className="sup-drawer-head">
-          <div className="row" style={{ gap: 8 }}>
+      <div className={cx("sup-modal-panel")}>
+        <header className={cx("sup-drawer-head")}>
+          <div className={cx("row")} style={{ gap: 8 }}>
             <CpuIcon size={16} />
-            <h2 id={titleId} className="sup-drawer-title">
+            <h2 id={titleId} className={cx("sup-drawer-title")}>
               {existing ? `主管设置 · ${existing.display_name}` : `为 @${host.name} 启用主管`}
             </h2>
-            {isLocal && <span className="sup-local-tag">本机 SQLite</span>}
+            {isLocal && <span className={cx("sup-local-tag")}>本机 SQLite</span>}
           </div>
-          <div className="row" style={{ gap: 6 }}>
+          <div className={cx("row")} style={{ gap: 6 }}>
             {existing && (
               <button
                 type="button"
-                className="btn-ghost sup-mini-btn"
+                className={cx("btn-ghost sup-mini-btn")}
                 onClick={() => void handleOpenDm()}
               >
                 去对话
@@ -695,7 +699,7 @@ export default function SupervisorConfigModal({
             {(isLocal || existing) && (
               <button
                 type="button"
-                className="icon-btn"
+                className={cx("icon-btn")}
                 aria-label={isLocal ? "刷新本机配置" : "刷新只读摘要"}
                 title={isLocal ? "刷新本机配置" : "刷新只读摘要"}
                 disabled={summaryLoading}
@@ -706,7 +710,7 @@ export default function SupervisorConfigModal({
             )}
             <button
               type="button"
-              className="icon-btn"
+              className={cx("icon-btn")}
               aria-label="关闭"
               title="关闭"
               onClick={closeDialog}
@@ -716,7 +720,7 @@ export default function SupervisorConfigModal({
           </div>
         </header>
 
-        <div className="sup-top-tabs" role="tablist" aria-label="主管配置分区">
+        <div className={cx("sup-top-tabs")} role="tablist" aria-label="主管配置分区">
           {(
             [
               ["general", "基础与路由"],
@@ -732,7 +736,7 @@ export default function SupervisorConfigModal({
               type="button"
               role="tab"
               aria-selected={tab === k}
-              className={`sup-tab-btn${tab === k ? " on" : ""}`}
+              className={cx(`sup-tab-btn${tab === k ? " on" : ""}`)}
               data-testid={`sup-cfg-tab-${k}`}
               onClick={() => {
                 setTab(k);
@@ -746,12 +750,12 @@ export default function SupervisorConfigModal({
         </div>
 
         {!isLocal && tab !== "general" && (
-          <div className="sup-offline-banner" role="status">
+          <div className={cx("sup-offline-banner")} role="status">
             {!existing ? (
               host.online ? (
                 <>
                   宿主机 <strong>@{host.name}</strong> 当前在线；请先在「基础与路由」中创建主管，随后可在此查看脱敏只读摘要。修改本地配置请前往宿主机桌面端或使用{" "}
-                  <code className="sup-mono">chat-host</code> CLI。
+                  <code className={cx("sup-mono")}>chat-host</code> CLI。
                 </>
               ) : (
                 <>
@@ -761,12 +765,12 @@ export default function SupervisorConfigModal({
             ) : remoteOnline ? (
               <>
                 <strong>只读预览</strong> · 已通过安全 RPC 拉取 <strong>@{host.name}</strong> 的脱敏摘要（隐藏命令、环境变量与本机路径），修改请前往宿主机桌面客户端或使用{" "}
-                <code className="sup-mono">chat-host</code> CLI。
+                <code className={cx("sup-mono")}>chat-host</code> CLI。
               </>
             ) : (
               <>
                 宿主机 <strong>@{host.name}</strong> 当前离线或未连线；连线后可在此查看脱敏只读摘要，修改子代理身份、常用项目、定时与审批规则请前往宿主机桌面客户端或使用{" "}
-                <code className="sup-mono">chat-host</code> CLI。
+                <code className={cx("sup-mono")}>chat-host</code> CLI。
               </>
             )}
           </div>
@@ -774,11 +778,11 @@ export default function SupervisorConfigModal({
 
         {loadWarn && (
           <div style={{ padding: "8px 16px 0" }}>
-            <div className="sup-notice-err row between" role="alert" style={{ gap: 8 }}>
+            <div className={cx("sup-notice-err row between")} role="alert" style={{ gap: 8 }}>
               <span style={{ wordBreak: "break-word" }}>{loadWarn}</span>
               <button
                 type="button"
-                className="btn-ghost sup-mini-btn"
+                className={cx("btn-ghost sup-mini-btn")}
                 onClick={() => void loadLocalData()}
               >
                 重试
@@ -789,31 +793,31 @@ export default function SupervisorConfigModal({
 
         {err && (
           <div style={{ padding: "8px 16px 0" }}>
-            <div className="auth-err" role="alert">
+            <div className={cx("auth-err")} role="alert">
               {err}
             </div>
           </div>
         )}
         {notice && (
           <div style={{ padding: "8px 16px 0" }}>
-            <div className="sup-notice-ok" role="status">
+            <div className={cx("sup-notice-ok")} role="status">
               {notice}
             </div>
           </div>
         )}
 
-        <div className="sup-modal-body">
+        <div className={cx("sup-modal-body")}>
           {/* ===== Tab 1: 基础与路由 ===== */}
           {tab === "general" && (
-            <div className="sup-form-stack">
+            <div className={cx("sup-form-stack")}>
               {!isOwner && (
-                <div className="sup-offline-banner">
+                <div className={cx("sup-offline-banner")}>
                   你当前角色为 <strong>{host.my_role}</strong>，仅主机 Owner 可修改服务端路由策略；敏感命令与环境变量已脱敏。
                 </div>
               )}
 
-              <div className="sup-form-grid">
-                <div className="sup-field">
+              <div className={cx("sup-form-grid")}>
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-uname`}>主管用户名（@）</label>
                   <input
                     id={`${idPrefix}-uname`}
@@ -823,7 +827,7 @@ export default function SupervisorConfigModal({
                     placeholder="如 sup_14x"
                   />
                 </div>
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-dname`}>展示名称</label>
                   <input
                     id={`${idPrefix}-dname`}
@@ -833,7 +837,7 @@ export default function SupervisorConfigModal({
                     placeholder="如 14X 主管"
                   />
                 </div>
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-driver`}>主管驱动</label>
                   <select
                     id={`${idPrefix}-driver`}
@@ -845,7 +849,7 @@ export default function SupervisorConfigModal({
                     <option value="builtin_api">{driverKindLabel("builtin_api")}</option>
                   </select>
                 </div>
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-policy`}>群聊 @ 触发策略</label>
                   <select
                     id={`${idPrefix}-policy`}
@@ -861,7 +865,7 @@ export default function SupervisorConfigModal({
               </div>
 
               {!existing ? (
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-billing`}>配额归属</label>
                   <select
                     id={`${idPrefix}-billing`}
@@ -873,11 +877,11 @@ export default function SupervisorConfigModal({
                   </select>
                 </div>
               ) : (
-                <div className="sup-field-row">
-                  <div className="sup-field">
-                    <span className="sup-label-txt">配额归属</span>
-                    <div className="row" style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
-                      <span className="acp-chip" data-testid="supervisor-billing-readonly">
+                <div className={cx("sup-field-row")}>
+                  <div className={cx("sup-field")}>
+                    <span className={cx("sup-label-txt")}>配额归属</span>
+                    <div className={cx("row")} style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+                      <span className={cx("acp-chip")} data-testid="supervisor-billing-readonly">
                         {existing.billing_user_id
                           ? "个人主机（计入归属人配额）"
                           : "团队主机（无单人归属）"}
@@ -885,15 +889,15 @@ export default function SupervisorConfigModal({
                     </div>
                   </div>
                   {!isLocal && remoteSummary?.host_online && remoteSummary.supervisor_agent_name && (
-                    <div className="sup-field">
-                      <span className="sup-label-txt">宿主机主管 Agent（只读摘要）</span>
-                      <div className="row" style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
-                        <span className="acp-chip">{remoteSummary.supervisor_agent_name}</span>
-                        <span className="acp-chip">
+                    <div className={cx("sup-field")}>
+                      <span className={cx("sup-label-txt")}>宿主机主管 Agent（只读摘要）</span>
+                      <div className={cx("row")} style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+                        <span className={cx("acp-chip")}>{remoteSummary.supervisor_agent_name}</span>
+                        <span className={cx("acp-chip")}>
                           {remoteSummary.supervisor_model?.trim() || "默认模型"}
                         </span>
                         {remoteSummary.supervisor_thinking_level && (
-                          <span className="acp-chip">
+                          <span className={cx("acp-chip")}>
                             思考: {remoteSummary.supervisor_thinking_level}
                           </span>
                         )}
@@ -904,14 +908,14 @@ export default function SupervisorConfigModal({
               )}
 
               {triggerPolicy === "allowlist" && isOwner && (
-                <div className="sup-field">
-                  <span className="sup-label-txt">允许在群聊 @ 触发的成员</span>
+                <div className={cx("sup-field")}>
+                  <span className={cx("sup-label-txt")}>允许在群聊 @ 触发的成员</span>
                   {allowlistCandidates.length > 0 ? (
-                    <div className="sup-member-pick-grid" data-testid="allowlist-picker">
+                    <div className={cx("sup-member-pick-grid")} data-testid="allowlist-picker">
                       {allowlistCandidates.map((u) => {
                         const checked = allowedSenders.includes(u.id);
                         return (
-                          <label key={u.id} className={`sup-member-chip${checked ? " on" : ""}`}>
+                          <label key={u.id} className={cx(`sup-member-chip${checked ? " on" : ""}`)}>
                             <input
                               type="checkbox"
                               checked={checked}
@@ -924,27 +928,27 @@ export default function SupervisorConfigModal({
                               }
                             />
                             <span>{u.display_name}</span>
-                            <span className="muted">@{u.username}</span>
+                            <span className={cx("muted")}>@{u.username}</span>
                           </label>
                         );
                       })}
                     </div>
                   ) : (
-                    <div className="muted" style={{ fontSize: 12 }}>
+                    <div className={cx("muted")} style={{ fontSize: 12 }}>
                       暂无可选好友或主机授权成员，可先添加好友或在下方手动填入用户 ID。
                     </div>
                   )}
-                  <details className="sup-details" style={{ marginTop: 6 }}>
-                    <summary className="sup-sec-summary" style={{ fontSize: 12 }}>
+                  <details className={cx("sup-details")} style={{ marginTop: 6 }}>
+                    <summary className={cx("sup-sec-summary")} style={{ fontSize: 12 }}>
                       手动输入用户 ID（高级 · 已选 {allowedSenders.length} 人）
                     </summary>
                     <div style={{ padding: "8px 10px" }}>
-                      <label htmlFor={`${idPrefix}-allow`} className="visually-hidden">
+                      <label htmlFor={`${idPrefix}-allow`} className={cx("visually-hidden")}>
                         白名单用户 ID（逗号分隔）
                       </label>
                       <input
                         id={`${idPrefix}-allow`}
-                        className="sup-mono"
+                        className={cx("sup-mono")}
                         value={allowedSenders.join(", ")}
                         onChange={(e) =>
                           setAllowedSenders(
@@ -962,10 +966,10 @@ export default function SupervisorConfigModal({
               )}
 
               {isLocal && (
-                <fieldset className="sup-fieldset">
+                <fieldset className={cx("sup-fieldset")}>
                   <legend>本机运行时设置</legend>
-                  <div className="sup-form-grid">
-                    <div className="sup-field">
+                  <div className={cx("sup-form-grid")}>
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-agent`}>主管 Agent（Pi 不可用）</label>
                       <select
                         id={`${idPrefix}-agent`}
@@ -988,7 +992,7 @@ export default function SupervisorConfigModal({
                         ))}
                       </select>
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-model`}>主管模型</label>
                       {supModelOpts.length > 0 ? (
                         <>
@@ -1046,7 +1050,7 @@ export default function SupervisorConfigModal({
                         />
                       )}
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-think`}>思考强度</label>
                       <select
                         id={`${idPrefix}-think`}
@@ -1086,7 +1090,7 @@ export default function SupervisorConfigModal({
                         />
                       )}
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-mcp-allow`}>允许放行的全局 MCP 前缀</label>
                       <input
                         id={`${idPrefix}-mcp-allow`}
@@ -1097,7 +1101,7 @@ export default function SupervisorConfigModal({
                     </div>
                   </div>
 
-                  <label className="sup-check-row" htmlFor={`${idPrefix}-iso`}>
+                  <label className={cx("sup-check-row")} htmlFor={`${idPrefix}-iso`}>
                     <input
                       id={`${idPrefix}-iso`}
                       type="checkbox"
@@ -1111,12 +1115,12 @@ export default function SupervisorConfigModal({
                     />
                     <span>
                       主管模式自动隔离全局默认插件（对 Antigravity 追加{" "}
-                      <code className="sup-mono">--include-default-customizations=false</code>，保留登录态且防第三方 MCP 误触发）
+                      <code className={cx("sup-mono")}>--include-default-customizations=false</code>，保留登录态且防第三方 MCP 误触发）
                     </span>
                   </label>
 
-                  <div className="sup-form-grid sup-grid-4">
-                    <div className="sup-field">
+                  <div className={cx("sup-form-grid sup-grid-4")}>
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-ttl`}>热会话 TTL (秒)</label>
                       <input
                         id={`${idPrefix}-ttl`}
@@ -1129,7 +1133,7 @@ export default function SupervisorConfigModal({
                         }
                       />
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-turns`}>滚动轮次上限</label>
                       <input
                         id={`${idPrefix}-turns`}
@@ -1142,7 +1146,7 @@ export default function SupervisorConfigModal({
                         }
                       />
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-par`}>最大并行子代理</label>
                       <input
                         id={`${idPrefix}-par`}
@@ -1158,7 +1162,7 @@ export default function SupervisorConfigModal({
                         }
                       />
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-hop`}>跨机最大跳数</label>
                       <input
                         id={`${idPrefix}-hop`}
@@ -1174,7 +1178,7 @@ export default function SupervisorConfigModal({
                 </fieldset>
               )}
 
-              <div className="sup-field">
+              <div className={cx("sup-field")}>
                 <label htmlFor={`${idPrefix}-profile`}>机器档案（HOST.md / 主管偏好）</label>
                 <textarea
                   id={`${idPrefix}-profile`}
@@ -1187,7 +1191,7 @@ export default function SupervisorConfigModal({
               </div>
 
               {existing && isOwner && (
-                <label className="sup-check-row" htmlFor={`${idPrefix}-dis`}>
+                <label className={cx("sup-check-row")} htmlFor={`${idPrefix}-dis`}>
                   <input
                     id={`${idPrefix}-dis`}
                     type="checkbox"
@@ -1214,15 +1218,15 @@ export default function SupervisorConfigModal({
 
           {/* ===== Tab 2: 子代理 / 身份（Subagent Identity） ===== */}
           {tab === "identities" && isLocal && (
-            <div className="sup-form-stack">
-              <div className="row between">
-                <span className="muted" style={{ fontSize: 12.5 }}>
+            <div className={cx("sup-form-stack")}>
+              <div className={cx("row between")}>
+                <span className={cx("muted")} style={{ fontSize: 12.5 }}>
                   身份即子代理本身：权限、读写模式、提示词与 MCP 固定归属子代理，可按主备顺序挂载多个模型档位并填写偏好，主管通过 <code>list_identities</code> 实时查询选路。
                 </span>
                 {!editingIdent && (
                   <button
                     type="button"
-                    className="btn-primary sup-mini-btn"
+                    className={cx("btn-primary sup-mini-btn")}
                     data-testid="new-identity-btn"
                     onClick={() => {
                       setEditingIdent(emptyIdentityDraft(profiles[0]?.id ?? ""));
@@ -1234,9 +1238,9 @@ export default function SupervisorConfigModal({
               </div>
 
               {editingIdent ? (
-                <div className="sup-fieldset sup-identity-form">
-                  <div className="sup-form-grid">
-                    <div className="sup-field">
+                <div className={cx("sup-fieldset sup-identity-form")}>
+                  <div className={cx("sup-form-grid")}>
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-iname`}>子代理名称 *</label>
                       <input
                         id={`${idPrefix}-iname`}
@@ -1247,7 +1251,7 @@ export default function SupervisorConfigModal({
                         placeholder="如：开发 / 代码审查官"
                       />
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-idesc`}>适用场景说明</label>
                       <input
                         id={`${idPrefix}-idesc`}
@@ -1258,7 +1262,7 @@ export default function SupervisorConfigModal({
                         placeholder="如：功能开发与单元测试"
                       />
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-imode`}>读写模式</label>
                       <select
                         id={`${idPrefix}-imode`}
@@ -1274,7 +1278,7 @@ export default function SupervisorConfigModal({
                         <option value="write">读写（默认同目录写锁，无副作用前自动回退）</option>
                       </select>
                     </div>
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-iperm`}>默认权限策略</label>
                       <select
                         id={`${idPrefix}-iperm`}
@@ -1294,7 +1298,7 @@ export default function SupervisorConfigModal({
                   </div>
 
                   {editingIdent.mode === "write" && (
-                    <label className="sup-check-row" htmlFor={`${idPrefix}-iwt`}>
+                    <label className={cx("sup-check-row")} htmlFor={`${idPrefix}-iwt`}>
                       <input
                         id={`${idPrefix}-iwt`}
                         type="checkbox"
@@ -1322,7 +1326,7 @@ export default function SupervisorConfigModal({
                     onCreateInlineProfile={handleCreateInlineProfile}
                   />
 
-                  <div className="sup-field sup-form-section">
+                  <div className={cx("sup-field sup-form-section")}>
                     <label htmlFor={`${idPrefix}-isys`}>角色提示词模板</label>
                     <textarea
                       id={`${idPrefix}-isys`}
@@ -1335,9 +1339,9 @@ export default function SupervisorConfigModal({
                     />
                   </div>
 
-                  <div className="sup-field sup-form-section">
-                    <span className="sup-label-txt">ACP 工具 / MCP 注入（归属子代理，跨模型共用）</span>
-                    <label className="sup-check-row" htmlFor={`${idPrefix}-tool-prog`}>
+                  <div className={cx("sup-field sup-form-section")}>
+                    <span className={cx("sup-label-txt")}>ACP 工具 / MCP 注入（归属子代理，跨模型共用）</span>
+                    <label className={cx("sup-check-row")} htmlFor={`${idPrefix}-tool-prog`}>
                       <input
                         id={`${idPrefix}-tool-prog`}
                         type="checkbox"
@@ -1361,9 +1365,9 @@ export default function SupervisorConfigModal({
                     </label>
 
                     {editingIdent.custom_mcp_servers.length > 0 && (
-                      <ul className="sup-mini-list" role="list">
+                      <ul className={cx("sup-mini-list")} role="list">
                         {editingIdent.custom_mcp_servers.map((m, idx) => (
-                          <li key={`${m.name}-${idx}`} className="row between">
+                          <li key={`${m.name}-${idx}`} className={cx("row between")}>
                             <span>
                               <strong>{m.name}</strong> ({m.transport}) ·{" "}
                               <code>
@@ -1374,7 +1378,7 @@ export default function SupervisorConfigModal({
                             </span>
                             <button
                               type="button"
-                              className="icon-btn"
+                              className={cx("icon-btn")}
                               aria-label={`移除 MCP ${m.name}`}
                               onClick={() =>
                                 setEditingIdent({
@@ -1392,7 +1396,7 @@ export default function SupervisorConfigModal({
                       </ul>
                     )}
 
-                    <div className="sup-inline-add">
+                    <div className={cx("sup-inline-add")}>
                       <input
                         aria-label="自定义 MCP 名称"
                         value={mcpDraftName}
@@ -1436,41 +1440,41 @@ export default function SupervisorConfigModal({
                       )}
                       <button
                         type="button"
-                        className="btn-ghost sup-mini-btn"
+                        className={cx("btn-ghost sup-mini-btn")}
                         onClick={addCustomMcpToDraft}
                       >
                         添加 MCP
                       </button>
                     </div>
-                    <span className="muted" style={{ fontSize: 11.5 }}>
+                    <span className={cx("muted")} style={{ fontSize: 11.5 }}>
                       修改自定义 MCP 可执行命令时将触发本机安全确认弹窗。
                     </span>
                   </div>
                 </div>
               ) : identities.length === 0 ? (
-                <div className="muted sup-empty-pad">
+                <div className={cx("muted sup-empty-pad")}>
                   还没有子代理。点击「新建子代理」创建例如「开发」并按主备顺序挂载 Codex / Antigravity 档位。
                 </div>
               ) : (
-                <ul className="sup-task-list" role="list">
+                <ul className={cx("sup-task-list")} role="list">
                   {identities.map((ident) => {
                     const bound = ident.profiles ?? [];
                     const legacyAg = agents.find((a) => a.id === ident.agent_id);
                     return (
-                      <li key={ident.id} className="sup-brain-item">
-                        <div className="row between" style={{ gap: 8 }}>
+                      <li key={ident.id} className={cx("sup-brain-item")}>
+                        <div className={cx("row between")} style={{ gap: 8 }}>
                           <div>
                             <strong>{ident.name}</strong>
                             {ident.description && (
-                              <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                              <span className={cx("muted")} style={{ marginLeft: 8, fontSize: 12 }}>
                                 {ident.description}
                               </span>
                             )}
                           </div>
-                          <div className="sup-card-actions">
+                          <div className={cx("sup-card-actions")}>
                             <button
                               type="button"
-                              className="btn-ghost sup-mini-btn"
+                              className={cx("btn-ghost sup-mini-btn")}
                               onClick={() => {
                                 const rawBindings = (ident.profiles ?? []).map((b) => ({
                                   profile_id: b.profile_id,
@@ -1517,7 +1521,7 @@ export default function SupervisorConfigModal({
                             </button>
                             <button
                               type="button"
-                              className="icon-btn"
+                              className={cx("icon-btn")}
                               aria-label={`删除身份 ${ident.name}`}
                               onClick={() => void handleDeleteIdentity(ident)}
                             >
@@ -1525,29 +1529,29 @@ export default function SupervisorConfigModal({
                             </button>
                           </div>
                         </div>
-                        <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                          <span className="acp-chip">
+                        <div className={cx("row")} style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          <span className={cx("acp-chip")}>
                             {ident.mode === "write"
                               ? ident.use_worktree
                                 ? "读写 · worktree"
                                 : "读写 · 写锁"
                               : "只读"}
                           </span>
-                          <span className="acp-chip">权限: {ident.permission_policy}</span>
+                          <span className={cx("acp-chip")}>权限: {ident.permission_policy}</span>
                           {ident.custom_mcp_servers.length > 0 && (
-                            <span className="acp-chip">
+                            <span className={cx("acp-chip")}>
                               MCP +{ident.custom_mcp_servers.length}
                             </span>
                           )}
                           {bound.length === 0 && legacyAg && (
-                            <span className="acp-chip is-warn">
+                            <span className={cx("acp-chip is-warn")}>
                               旧配置: {legacyAg.name}
                               {ident.model ? ` · ${ident.model}` : ""}
                             </span>
                           )}
                         </div>
                         {bound.length > 0 && (
-                          <div className="sup-profile-chain">
+                          <div className={cx("sup-profile-chain")}>
                             {bound.map((b, idx) => {
                               const p = profiles.find((x) => x.id === b.profile_id);
                               const ag = p ? agents.find((a) => a.id === p.agent_id) : undefined;
@@ -1559,26 +1563,26 @@ export default function SupervisorConfigModal({
                                   ].join(" · ")
                                 : "档位缺失";
                               return (
-                                <span key={`${b.profile_id}-${idx}`} className="sup-chain-step">
+                                <span key={`${b.profile_id}-${idx}`} className={cx("sup-chain-step")}>
                                   {idx > 0 && (
-                                    <span className="sup-chain-arrow" aria-hidden="true">
+                                    <span className={cx("sup-chain-arrow")} aria-hidden="true">
                                       →
                                     </span>
                                   )}
                                   <span
-                                    className={`sup-chain-chip${!p || !ag ? " is-warn" : ""}`}
+                                    className={cx(`sup-chain-chip${!p || !ag ? " is-warn" : ""}`)}
                                     title={titleParts}
                                   >
                                     <span
-                                      className={`sup-rank-mini${idx === 0 ? " is-primary" : ""}`}
+                                      className={cx(`sup-rank-mini${idx === 0 ? " is-primary" : ""}`)}
                                     >
                                       {idx === 0 ? "主" : `备${idx}`}
                                     </span>
-                                    <span className="sup-chain-name">
+                                    <span className={cx("sup-chain-name")}>
                                       {p?.name ?? b.profile_id.slice(0, 8)}
                                     </span>
                                     {b.preference && (
-                                      <span className="sup-chain-pref">· {b.preference}</span>
+                                      <span className={cx("sup-chain-pref")}>· {b.preference}</span>
                                     )}
                                   </span>
                                 </span>
@@ -1596,20 +1600,20 @@ export default function SupervisorConfigModal({
 
           {/* ===== Tab 3: 常用项目与扫描根目录 ===== */}
           {tab === "projects" && isLocal && (
-            <div className="sup-form-stack">
-              <fieldset className="sup-fieldset">
+            <div className={cx("sup-form-stack")}>
+              <fieldset className={cx("sup-fieldset")}>
                 <legend>扫描根目录（主管可自动查找其下项目，跳过点目录与 .chat-worktrees）</legend>
-                <div className="sup-inline-add">
+                <div className={cx("sup-inline-add")}>
                   <input
                     aria-label="扫描根目录路径"
-                    className="sup-mono"
+                    className={cx("sup-mono")}
                     value={newRootPath}
                     onChange={(e) => setNewRootPath(e.target.value)}
                     placeholder="如 D:\projects 或 /path/to/projects"
                   />
                   <button
                     type="button"
-                    className="btn-ghost sup-mini-btn"
+                    className={cx("btn-ghost sup-mini-btn")}
                     onClick={() => setDirPickerTarget("scan_root")}
                   >
                     <FolderIcon size={12} /> 浏览…
@@ -1623,7 +1627,7 @@ export default function SupervisorConfigModal({
                   />
                   <button
                     type="button"
-                    className="btn-primary sup-mini-btn"
+                    className={cx("btn-primary sup-mini-btn")}
                     disabled={busy || !newRootPath.trim()}
                     onClick={() => void handleAddScanRoot()}
                   >
@@ -1631,16 +1635,16 @@ export default function SupervisorConfigModal({
                   </button>
                 </div>
                 {scanRoots.length > 0 && (
-                  <ul className="sup-mini-list" role="list">
+                  <ul className={cx("sup-mini-list")} role="list">
                     {scanRoots.map((r) => (
-                      <li key={r.id} className="row between">
+                      <li key={r.id} className={cx("row between")}>
                         <span>
                           <strong>{r.label || "根目录"}</strong> ·{" "}
-                          <code className="sup-mono">{r.path}</code>
+                          <code className={cx("sup-mono")}>{r.path}</code>
                         </span>
                         <button
                           type="button"
-                          className="icon-btn"
+                          className={cx("icon-btn")}
                           aria-label={`删除根目录 ${r.path}`}
                           onClick={() =>
                             void hostBridge.deleteScanRoot(r.id).then(loadLocalData)
@@ -1654,9 +1658,9 @@ export default function SupervisorConfigModal({
                 )}
               </fieldset>
 
-              <fieldset className="sup-fieldset">
+              <fieldset className={cx("sup-fieldset")}>
                 <legend>常用收藏项目（唯一命中直接开跑，写入无需首次目录确认）</legend>
-                <div className="sup-inline-add">
+                <div className={cx("sup-inline-add")}>
                   <input
                     aria-label="项目名称"
                     value={newProjName}
@@ -1666,14 +1670,14 @@ export default function SupervisorConfigModal({
                   />
                   <input
                     aria-label="项目路径"
-                    className="sup-mono"
+                    className={cx("sup-mono")}
                     value={newProjPath}
                     onChange={(e) => setNewProjPath(e.target.value)}
                     placeholder="绝对路径（如 D:\projects\my-app）"
                   />
                   <button
                     type="button"
-                    className="btn-ghost sup-mini-btn"
+                    className={cx("btn-ghost sup-mini-btn")}
                     onClick={() => setDirPickerTarget("project")}
                   >
                     <FolderIcon size={12} /> 浏览…
@@ -1687,7 +1691,7 @@ export default function SupervisorConfigModal({
                   />
                   <button
                     type="button"
-                    className="btn-primary sup-mini-btn"
+                    className={cx("btn-primary sup-mini-btn")}
                     disabled={busy || !newProjName.trim() || !newProjPath.trim()}
                     onClick={() => void handleAddProject()}
                   >
@@ -1695,20 +1699,20 @@ export default function SupervisorConfigModal({
                   </button>
                 </div>
                 {projects.length > 0 && (
-                  <ul className="sup-mini-list" role="list">
+                  <ul className={cx("sup-mini-list")} role="list">
                     {projects.map((p) => (
-                      <li key={p.id} className="row between">
+                      <li key={p.id} className={cx("row between")}>
                         <span>
-                          <strong>{p.name}</strong> · <code className="sup-mono">{p.path}</code>
+                          <strong>{p.name}</strong> · <code className={cx("sup-mono")}>{p.path}</code>
                           {p.description && (
-                            <span className="muted" style={{ marginLeft: 6 }}>
+                            <span className={cx("muted")} style={{ marginLeft: 6 }}>
                               {p.description}
                             </span>
                           )}
                         </span>
                         <button
                           type="button"
-                          className="icon-btn"
+                          className={cx("icon-btn")}
                           aria-label={`删除项目 ${p.name}`}
                           onClick={() =>
                             void hostBridge.deleteProject(p.id).then(loadLocalData)
@@ -1722,7 +1726,7 @@ export default function SupervisorConfigModal({
                 )}
               </fieldset>
 
-              <div className="sup-inline-add">
+              <div className={cx("sup-inline-add")}>
                 <input
                   aria-label="测试查找项目关键词"
                   value={probeQuery}
@@ -1731,21 +1735,21 @@ export default function SupervisorConfigModal({
                 />
                 <button
                   type="button"
-                  className="btn-ghost sup-mini-btn"
+                  className={cx("btn-ghost sup-mini-btn")}
                   onClick={() => void handleProbeProjects()}
                 >
                   测试查找
                 </button>
               </div>
               {probeHits && (
-                <ul className="sup-mini-list" role="list">
+                <ul className={cx("sup-mini-list")} role="list">
                   {probeHits.length === 0 ? (
-                    <li className="muted">未命中任何项目</li>
+                    <li className={cx("muted")}>未命中任何项目</li>
                   ) : (
                     probeHits.slice(0, 10).map((h) => (
                       <li key={h.path}>
                         <strong>{h.name}</strong>{" "}
-                        <span className="acp-chip">
+                        <span className={cx("acp-chip")}>
                           {h.is_registered ? "已登记" : "扫描发现"} · {h.match_score}
                         </span>{" "}
                         <code>{h.path}</code>
@@ -1759,10 +1763,10 @@ export default function SupervisorConfigModal({
 
           {/* ===== Tab 4: 本地定时巡检 ===== */}
           {tab === "schedules" && isLocal && (
-            <div className="sup-form-stack">
-              <div className="sup-fieldset">
-                <div className="sup-form-grid">
-                  <div className="sup-field">
+            <div className={cx("sup-form-stack")}>
+              <div className={cx("sup-fieldset")}>
+                <div className={cx("sup-form-grid")}>
+                  <div className={cx("sup-field")}>
                     <label htmlFor={`${idPrefix}-sname`}>任务名</label>
                     <input
                       id={`${idPrefix}-sname`}
@@ -1771,7 +1775,7 @@ export default function SupervisorConfigModal({
                       placeholder="如：每日仓库健康巡检"
                     />
                   </div>
-                  <div className="sup-field">
+                  <div className={cx("sup-field")}>
                     <label htmlFor={`${idPrefix}-skind`}>触发方式</label>
                     <select
                       id={`${idPrefix}-skind`}
@@ -1786,7 +1790,7 @@ export default function SupervisorConfigModal({
                     </select>
                   </div>
                   {schedKind === "cron" && (
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-sexpr`}>Cron 表达式</label>
                       <input
                         id={`${idPrefix}-sexpr`}
@@ -1797,7 +1801,7 @@ export default function SupervisorConfigModal({
                     </div>
                   )}
                   {schedKind === "interval" && (
-                    <div className="sup-field">
+                    <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-sint`}>间隔秒数（≥ 60）</label>
                       <input
                         id={`${idPrefix}-sint`}
@@ -1809,7 +1813,7 @@ export default function SupervisorConfigModal({
                     </div>
                   )}
                 </div>
-                <div className="sup-field">
+                <div className={cx("sup-field")}>
                   <label htmlFor={`${idPrefix}-sprompt`}>巡检提示词（无异常时静默完成）</label>
                   <textarea
                     id={`${idPrefix}-sprompt`}
@@ -1819,10 +1823,10 @@ export default function SupervisorConfigModal({
                     placeholder="检查 chat 仓库测试是否通过，有异常再通过 post_message 通知我。"
                   />
                 </div>
-                <div className="row" style={{ justifyContent: "flex-end" }}>
+                <div className={cx("row")} style={{ justifyContent: "flex-end" }}>
                   <button
                     type="button"
-                    className="btn-primary sup-mini-btn"
+                    className={cx("btn-primary sup-mini-btn")}
                     disabled={busy || !schedName.trim() || !schedPrompt.trim()}
                     onClick={() => void handleAddSchedule()}
                   >
@@ -1832,27 +1836,27 @@ export default function SupervisorConfigModal({
               </div>
 
               {schedules.length === 0 ? (
-                <div className="muted sup-empty-pad">暂无本地定时巡检任务</div>
+                <div className={cx("muted sup-empty-pad")}>暂无本地定时巡检任务</div>
               ) : (
-                <ul className="sup-mini-list" role="list">
+                <ul className={cx("sup-mini-list")} role="list">
                   {schedules.map((sc) => (
-                    <li key={sc.id} className="row between">
+                    <li key={sc.id} className={cx("row between")}>
                       <div>
                         <strong>{sc.name}</strong>{" "}
-                        <span className="acp-chip">
+                        <span className={cx("acp-chip")}>
                           {sc.schedule_kind === "cron"
                             ? sc.cron_expr
                             : sc.schedule_kind === "interval"
                               ? `每 ${sc.interval_secs}s`
                               : "单次"}
                         </span>{" "}
-                        <span className="muted" style={{ fontSize: 11.5 }}>
+                        <span className={cx("muted")} style={{ fontSize: 11.5 }}>
                           已跑 {sc.run_count} 次 · 下次 {sc.next_run_at.slice(0, 16)}
                         </span>
                       </div>
                       <button
                         type="button"
-                        className="icon-btn"
+                        className={cx("icon-btn")}
                         aria-label={`删除定时任务 ${sc.name}`}
                         onClick={() =>
                           void hostBridge.deleteSchedule(sc.id).then(loadLocalData)
@@ -1869,26 +1873,26 @@ export default function SupervisorConfigModal({
 
           {/* ===== Tab 5: 持久化审批规则 ===== */}
           {tab === "rules" && isLocal && (
-            <div className="sup-form-stack">
-              <span className="muted" style={{ fontSize: 12.5 }}>
+            <div className={cx("sup-form-stack")}>
+              <span className={cx("muted")} style={{ fontSize: 12.5 }}>
                 点击「始终允许」后按（身份 × 项目 × 归一化命令）持久化在本机，可随时撤销。
               </span>
               {rules.length === 0 ? (
-                <div className="muted sup-empty-pad">暂无已保存的「始终允许」规则</div>
+                <div className={cx("muted sup-empty-pad")}>暂无已保存的「始终允许」规则</div>
               ) : (
-                <ul className="sup-mini-list" role="list">
+                <ul className={cx("sup-mini-list")} role="list">
                   {rules.map((r) => (
-                    <li key={r.id} className="row between">
+                    <li key={r.id} className={cx("row between")}>
                       <div>
-                        <span className="acp-chip">{r.decision}</span>{" "}
-                        <code className="sup-mono">{r.normalized_cmd}</code>{" "}
-                        <span className="muted sup-mono" style={{ fontSize: 11.5 }}>
+                        <span className={cx("acp-chip")}>{r.decision}</span>{" "}
+                        <code className={cx("sup-mono")}>{r.normalized_cmd}</code>{" "}
+                        <span className={cx("muted sup-mono")} style={{ fontSize: 11.5 }}>
                           · {r.project_cwd}
                         </span>
                       </div>
                       <button
                         type="button"
-                        className="btn-ghost sup-mini-btn"
+                        className={cx("btn-ghost sup-mini-btn")}
                         onClick={() =>
                           void hostBridge.deletePermissionRule(r.id).then(loadLocalData)
                         }
@@ -1904,44 +1908,44 @@ export default function SupervisorConfigModal({
 
           {/* ===== Web / 远端在线只读脱敏摘要 ===== */}
           {!isLocal && tab !== "general" && (
-            <div className="sup-form-stack" data-testid={`sup-remote-summary-${tab}`}>
+            <div className={cx("sup-form-stack")} data-testid={`sup-remote-summary-${tab}`}>
               {summaryLoading && !remoteSummary ? (
-                <div className="muted sup-empty-pad">正在从宿主机拉取只读摘要…</div>
+                <div className={cx("muted sup-empty-pad")}>正在从宿主机拉取只读摘要…</div>
               ) : !existing ? (
-                <div className="muted sup-empty-pad">
+                <div className={cx("muted sup-empty-pad")}>
                   尚未启用主管，请先在「基础与路由」标签页点击「创建主管」。
                 </div>
               ) : !remoteOnline ? (
-                <div className="muted sup-empty-pad">
+                <div className={cx("muted sup-empty-pad")}>
                   宿主机当前离线，暂无可预览的配置摘要。
                 </div>
               ) : tab === "profiles" ? (
                 !remoteSummary!.model_profiles || remoteSummary!.model_profiles.length === 0 ? (
-                  <div className="muted sup-empty-pad">宿主机暂未配置模型档位（或宿主为旧版本）</div>
+                  <div className={cx("muted sup-empty-pad")}>宿主机暂未配置模型档位（或宿主为旧版本）</div>
                 ) : (
-                  <ul className="sup-task-list" role="list">
+                  <ul className={cx("sup-task-list")} role="list">
                     {remoteSummary!.model_profiles.map((p) => (
-                      <li key={p.id} className="sup-brain-item">
+                      <li key={p.id} className={cx("sup-brain-item")}>
                         <div>
                           <strong>{p.name}</strong>
                           {p.description && (
-                            <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                            <span className={cx("muted")} style={{ marginLeft: 8, fontSize: 12 }}>
                               {p.description}
                             </span>
                           )}
                         </div>
-                        <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                        <div className={cx("row")} style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                           {(p.agent_name || p.agent_preset) && (
-                            <span className="acp-chip">
+                            <span className={cx("acp-chip")}>
                               Agent: {p.agent_name || p.agent_preset}
                             </span>
                           )}
-                          <span className="acp-chip">
+                          <span className={cx("acp-chip")}>
                             模型: {p.model?.trim() ? p.model : "默认"}
                           </span>
-                          <span className="acp-chip">思考: {p.thinking_level || "默认"}</span>
+                          <span className={cx("acp-chip")}>思考: {p.thinking_level || "默认"}</span>
                           {p.supports_mcp === false && (
-                            <span className="acp-chip is-warn">不支持 MCP</span>
+                            <span className={cx("acp-chip is-warn")}>不支持 MCP</span>
                           )}
                         </div>
                       </li>
@@ -1950,21 +1954,21 @@ export default function SupervisorConfigModal({
                 )
               ) : tab === "identities" ? (
                 remoteSummary!.identities.length === 0 ? (
-                  <div className="muted sup-empty-pad">宿主机暂未配置子代理</div>
+                  <div className={cx("muted sup-empty-pad")}>宿主机暂未配置子代理</div>
                 ) : (
-                  <ul className="sup-task-list" role="list">
+                  <ul className={cx("sup-task-list")} role="list">
                     {remoteSummary!.identities.map((it) => (
-                      <li key={it.id} className="sup-brain-item">
+                      <li key={it.id} className={cx("sup-brain-item")}>
                         <div>
                           <strong>{it.name}</strong>
                           {it.description && (
-                            <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                            <span className={cx("muted")} style={{ marginLeft: 8, fontSize: 12 }}>
                               {it.description}
                             </span>
                           )}
                         </div>
-                        <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                          <span className="acp-chip">
+                        <div className={cx("row")} style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          <span className={cx("acp-chip")}>
                             {it.mode === "write"
                               ? it.use_worktree
                                 ? "读写 · worktree"
@@ -1972,46 +1976,46 @@ export default function SupervisorConfigModal({
                               : "只读"}
                           </span>
                           {it.mcp_count > 0 && (
-                            <span className="acp-chip">MCP +{it.mcp_count}</span>
+                            <span className={cx("acp-chip")}>MCP +{it.mcp_count}</span>
                           )}
                           {(!it.profiles || it.profiles.length === 0) && (
                             <>
                               {(it.agent_name || it.agent_preset) && (
-                                <span className="acp-chip">
+                                <span className={cx("acp-chip")}>
                                   Agent: {it.agent_name || it.agent_preset}
                                 </span>
                               )}
-                              <span className="acp-chip">
+                              <span className={cx("acp-chip")}>
                                 模型: {it.model?.trim() ? it.model : "默认"}
                               </span>
-                              <span className="acp-chip">思考: {it.thinking_level || "默认"}</span>
+                              <span className={cx("acp-chip")}>思考: {it.thinking_level || "默认"}</span>
                             </>
                           )}
                         </div>
                         {it.profiles && it.profiles.length > 0 && (
-                          <div className="sup-profile-chain">
+                          <div className={cx("sup-profile-chain")}>
                             {it.profiles.map((p, idx) => (
                               <span
                                 key={`${p.profile_id || p.profile_name}-${idx}`}
-                                className="sup-chain-step"
+                                className={cx("sup-chain-step")}
                               >
                                 {idx > 0 && (
-                                  <span className="sup-chain-arrow" aria-hidden="true">
+                                  <span className={cx("sup-chain-arrow")} aria-hidden="true">
                                     →
                                   </span>
                                 )}
                                 <span
-                                  className="sup-chain-chip"
+                                  className={cx("sup-chain-chip")}
                                   title={`${p.agent_name || p.agent_preset || "Agent"} · ${p.model || "默认"} · 思考:${p.thinking_level || "默认"}`}
                                 >
                                   <span
-                                    className={`sup-rank-mini${idx === 0 ? " is-primary" : ""}`}
+                                    className={cx(`sup-rank-mini${idx === 0 ? " is-primary" : ""}`)}
                                   >
                                     {idx === 0 ? "主" : `备${idx}`}
                                   </span>
-                                  <span className="sup-chain-name">{p.profile_name}</span>
+                                  <span className={cx("sup-chain-name")}>{p.profile_name}</span>
                                   {p.preference && (
-                                    <span className="sup-chain-pref">· {p.preference}</span>
+                                    <span className={cx("sup-chain-pref")}>· {p.preference}</span>
                                   )}
                                 </span>
                               </span>
@@ -2024,7 +2028,7 @@ export default function SupervisorConfigModal({
                 )
               ) : tab === "projects" ? (
                 <>
-                  <div className="muted" style={{ fontSize: 12.5 }}>
+                  <div className={cx("muted")} style={{ fontSize: 12.5 }}>
                     已登记本机 Agent：{remoteSummary!.agent_count} 个
                     {remoteSummary!.agents && remoteSummary!.agents.length > 0
                       ? `（${remoteSummary!.agents.map((a) => a.name).join("、")}）`
@@ -2032,19 +2036,19 @@ export default function SupervisorConfigModal({
                     · 扫描根目录：{remoteSummary!.scan_roots_count} 个（绝对路径已脱敏）
                   </div>
                   {remoteSummary!.projects.length === 0 ? (
-                    <div className="muted sup-empty-pad">宿主机暂未收藏常用项目</div>
+                    <div className={cx("muted sup-empty-pad")}>宿主机暂未收藏常用项目</div>
                   ) : (
-                    <ul className="sup-mini-list" role="list">
+                    <ul className={cx("sup-mini-list")} role="list">
                       {remoteSummary!.projects.map((p) => (
                         <li key={p.id}>
                           <strong>{p.name}</strong>
                           {p.is_favorite && (
-                            <span className="acp-chip" style={{ marginLeft: 6 }}>
+                            <span className={cx("acp-chip")} style={{ marginLeft: 6 }}>
                               收藏
                             </span>
                           )}
                           {p.description && (
-                            <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                            <span className={cx("muted")} style={{ marginLeft: 8, fontSize: 12 }}>
                               {p.description}
                             </span>
                           )}
@@ -2055,22 +2059,22 @@ export default function SupervisorConfigModal({
                 </>
               ) : tab === "schedules" ? (
                 remoteSummary!.schedules.length === 0 ? (
-                  <div className="muted sup-empty-pad">宿主机暂无定时巡检任务</div>
+                  <div className={cx("muted sup-empty-pad")}>宿主机暂无定时巡检任务</div>
                 ) : (
-                  <ul className="sup-mini-list" role="list">
+                  <ul className={cx("sup-mini-list")} role="list">
                     {remoteSummary!.schedules.map((sc) => (
-                      <li key={sc.id} className="row between">
+                      <li key={sc.id} className={cx("row between")}>
                         <div>
                           <strong>{sc.name}</strong>{" "}
-                          <span className="acp-chip">
+                          <span className={cx("acp-chip")}>
                             {sc.schedule_kind === "cron"
                               ? sc.cron_expr
                               : sc.schedule_kind === "interval"
                                 ? `每 ${sc.interval_secs}s`
                                 : "单次"}
                           </span>{" "}
-                          <span className="acp-chip">{sc.enabled ? "启用" : "暂停"}</span>{" "}
-                          <span className="muted" style={{ fontSize: 11.5 }}>
+                          <span className={cx("acp-chip")}>{sc.enabled ? "启用" : "暂停"}</span>{" "}
+                          <span className={cx("muted")} style={{ fontSize: 11.5 }}>
                             已跑 {sc.run_count} 次 · 下次 {sc.next_run_at.slice(0, 16)}
                           </span>
                         </div>
@@ -2079,13 +2083,13 @@ export default function SupervisorConfigModal({
                   </ul>
                 )
               ) : remoteSummary!.permission_rules.length === 0 ? (
-                <div className="muted sup-empty-pad">宿主机暂无已保存的审批规则</div>
+                <div className={cx("muted sup-empty-pad")}>宿主机暂无已保存的审批规则</div>
               ) : (
-                <ul className="sup-mini-list" role="list">
+                <ul className={cx("sup-mini-list")} role="list">
                   {remoteSummary!.permission_rules.map((r) => (
                     <li key={r.id}>
-                      <span className="acp-chip">{r.decision}</span>{" "}
-                      <code className="sup-mono">{r.normalized_cmd}</code>
+                      <span className={cx("acp-chip")}>{r.decision}</span>{" "}
+                      <code className={cx("sup-mono")}>{r.normalized_cmd}</code>
                     </li>
                   ))}
                 </ul>
@@ -2096,11 +2100,11 @@ export default function SupervisorConfigModal({
 
         {/* Sticky 底部操作栏：避免长表单滚动到底才找到保存按钮 */}
         {tab === "general" && (isOwner || isLocal) && (
-          <footer className="sup-modal-footer">
+          <footer className={cx("sup-modal-footer")}>
             {existing && isOwner ? (
               <button
                 type="button"
-                className="danger sup-mini-btn"
+                className={cx("danger sup-mini-btn")}
                 disabled={busy}
                 onClick={() => void handleDeleteSupervisor()}
               >
@@ -2109,13 +2113,13 @@ export default function SupervisorConfigModal({
             ) : (
               <span />
             )}
-            <div className="row" style={{ gap: 8 }}>
-              <button type="button" className="btn-ghost" onClick={closeDialog}>
+            <div className={cx("row")} style={{ gap: 8 }}>
+              <button type="button" className={cx("btn-ghost")} onClick={closeDialog}>
                 关闭
               </button>
               <button
                 type="button"
-                className="btn-primary"
+                className={cx("btn-primary")}
                 disabled={busy}
                 data-testid="sup-cfg-save"
                 onClick={() => void handleSaveGeneral()}
@@ -2127,21 +2131,21 @@ export default function SupervisorConfigModal({
         )}
 
         {tab === "identities" && isLocal && editingIdent && (
-          <footer className="sup-modal-footer">
-            <span className="muted" style={{ fontSize: 12 }}>
+          <footer className={cx("sup-modal-footer")}>
+            <span className={cx("muted")} style={{ fontSize: 12 }}>
               {editingIdent.id ? `正在编辑「${editingIdent.name || "未命名"}」` : "正在新建子代理"}
             </span>
-            <div className="row" style={{ gap: 8 }}>
+            <div className={cx("row")} style={{ gap: 8 }}>
               <button
                 type="button"
-                className="btn-ghost"
+                className={cx("btn-ghost")}
                 onClick={() => setEditingIdent(null)}
               >
                 取消
               </button>
               <button
                 type="button"
-                className="btn-primary"
+                className={cx("btn-primary")}
                 disabled={busy}
                 data-testid="save-identity-btn"
                 onClick={() => void handleSaveIdentity()}

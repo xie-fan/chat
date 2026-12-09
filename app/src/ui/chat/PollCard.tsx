@@ -3,6 +3,10 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, msgs, polls, session } from "../../api";
 import { applyRefreshed, applyUpdatedMessage, getState, setState, useApp } from "../../store";
 import type { ConversationView, MemberView, MessageView } from "../../types";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 export function schedulePollDeadline(expiresAt: string, onExpire: () => void): () => void {
   let timer: ReturnType<typeof setTimeout>;
@@ -128,12 +132,12 @@ export default function PollCard({
   };
 
   return (
-    <div className="poll-card">
-      <div className="poll-q">
-        <span className="poll-ic">🗳</span>
+    <div className={cx("poll-card")}>
+      <div className={cx("poll-q")}>
+        <span className={cx("poll-ic")}>🗳</span>
         {p.question}
       </div>
-      <div className="poll-meta">
+      <div className={cx("poll-meta")}>
         {p.allow_multiple ? "多选" : "单选"}
         {p.anonymous && " · 匿名"}
         {p.expires_at && ` · 截止 ${new Date(p.expires_at).toLocaleString()}`}
@@ -145,7 +149,7 @@ export default function PollCard({
         return (
           <button
             key={o.id}
-            className={`poll-opt ${mine ? "mine" : ""}`}
+            className={cx(`poll-opt ${mine ? "mine" : ""}`)}
             disabled={busy || closed}
             title={
               !p.anonymous && o.voters.length > 0
@@ -154,27 +158,27 @@ export default function PollCard({
             }
             onClick={() => toggle(o.id)}
           >
-            <span className="poll-fill" style={{ width: `${pct}%` }} />
-            <span className="poll-label">
+            <span className={cx("poll-fill")} style={{ width: `${pct}%` }} />
+            <span className={cx("poll-label")}>
               {p.allow_multiple ? (mine ? "☑" : "☐") : mine ? "●" : "○"} {o.label}
             </span>
-            <span className="poll-count">
+            <span className={cx("poll-count")}>
               {o.count} 票{p.total_voters > 0 ? ` ${pct}%` : ""}
             </span>
           </button>
         );
       })}
-      <div className="poll-foot">
+      <div className={cx("poll-foot")}>
         <span>{p.total_voters} 人已投</span>
         {p.closed_at ? (
-          <span className="muted">已关闭</span>
+          <span className={cx("muted")}>已关闭</span>
         ) : expired ? (
-          <span className="muted">已截止</span>
+          <span className={cx("muted")}>已截止</span>
         ) : (
           <>
             {mySet.size > 0 && (
               <button
-                className="poll-act"
+                className={cx("poll-act")}
                 disabled={busy}
                 onClick={() => void submit([])}
               >
@@ -183,7 +187,7 @@ export default function PollCard({
             )}
             {canClose && (
               <button
-                className="poll-act"
+                className={cx("poll-act")}
                 disabled={busy}
                 onClick={() => void close()}
               >

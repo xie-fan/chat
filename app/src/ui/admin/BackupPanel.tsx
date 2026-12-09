@@ -10,6 +10,10 @@ import { stopWs } from "../../ws";
 import { fmtBytes } from "../mediaFormat";
 import type { BackupItem } from "../../types";
 import { confirmDialog } from "../Modal";
+import { bindStyles } from "../../styles/cx";
+import styles from "./AdminPanel.module.css";
+
+const cx = bindStyles(styles);
 
 /** 恢复确认词：必须与服务端 confirm 语义一致 —— 精确 RESTORE，不 trim */
 export function restoreConfirmed(input: string): boolean {
@@ -154,36 +158,36 @@ export default function BackupPanel() {
   };
 
   return (
-    <div className="card bk-panel">
-      {err && <div className="auth-err">{err}</div>}
+    <div className={cx("card bk-panel")}>
+      {err && <div className={cx("auth-err")}>{err}</div>}
 
-      <div className="row bk-toolbar">
+      <div className={cx("row bk-toolbar")}>
         <button
-          className="primary"
+          className={cx("primary")}
           disabled={busy !== null || inProgress}
           onClick={() => void doBackup()}
         >
           立即备份
         </button>
         {(inProgress || busy === "backup") && (
-          <span className="muted">正在生成备份…</span>
+          <span className={cx("muted")}>正在生成备份…</span>
         )}
       </div>
 
-      <div className="bk-list">
+      <div className={cx("bk-list")}>
         {items.map((b) => (
-          <div key={b.name} className="bk-row">
-            <span className="bk-name" title={b.name}>
+          <div key={b.name} className={cx("bk-row")}>
+            <span className={cx("bk-name")} title={b.name}>
               {b.name}
             </span>
-            <span className="muted">{fmtBytes(b.size)}</span>
-            <span className="muted">{fmtTime(b.created_at)}</span>
+            <span className={cx("muted")}>{fmtBytes(b.size)}</span>
+            <span className={cx("muted")}>{fmtTime(b.created_at)}</span>
             {!!b.missing_files && (
-              <span className="mut-err" title="备份期间这些文件被删除，清单见包内 manifest.json">
+              <span className={cx("mut-err")} title="备份期间这些文件被删除，清单见包内 manifest.json">
                 缺 {b.missing_files} 个文件
               </span>
             )}
-            <span className="bk-actions">
+            <span className={cx("bk-actions")}>
               <button
                 disabled={busy !== null}
                 onClick={() => void doDownload(b.name)}
@@ -191,7 +195,7 @@ export default function BackupPanel() {
                 下载
               </button>
               <button
-                className="danger"
+                className={cx("danger")}
                 disabled={busy !== null}
                 onClick={() => void doDelete(b.name)}
               >
@@ -200,15 +204,15 @@ export default function BackupPanel() {
             </span>
           </div>
         ))}
-        {items.length === 0 && <div className="muted">还没有备份</div>}
+        {items.length === 0 && <div className={cx("muted")}>还没有备份</div>}
       </div>
 
-      <div className="bk-restore">
+      <div className={cx("bk-restore")}>
         <h4>从备份恢复</h4>
-        <p className="bk-warn">
+        <p className={cx("bk-warn")}>
           恢复会用备份覆盖全部数据和文件，所有用户（包括你）都会被登出
         </p>
-        <div className="row">
+        <div className={cx("row")}>
           <input
             ref={fileRef}
             type="file"
@@ -219,9 +223,9 @@ export default function BackupPanel() {
               setFile(e.target.files?.[0] ?? null);
             }}
           />
-          {file && "id" in file && <span className="muted">{file.name}</span>}
+          {file && "id" in file && <span className={cx("muted")}>{file.name}</span>}
         </div>
-        <div className="row bk-confirm">
+        <div className={cx("row bk-confirm")}>
           <input
             placeholder="输入 RESTORE 确认"
             value={confirmText}
@@ -229,7 +233,7 @@ export default function BackupPanel() {
             onChange={(e) => setConfirmText(e.target.value)}
           />
           <button
-            className="danger"
+            className={cx("danger")}
             disabled={!file || !restoreConfirmed(confirmText) || busy !== null}
             onClick={() => void doRestore()}
           >
@@ -239,8 +243,8 @@ export default function BackupPanel() {
           </button>
         </div>
         {busy === "restore" && pct !== null && (
-          <div className="bk-progress">
-            <div className="bk-progress-bar" style={{ width: `${pct}%` }} />
+          <div className={cx("bk-progress")}>
+            <div className={cx("bk-progress-bar")} style={{ width: `${pct}%` }} />
           </div>
         )}
       </div>

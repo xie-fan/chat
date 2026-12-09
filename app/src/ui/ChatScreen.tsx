@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
@@ -15,9 +15,6 @@ import {
 } from "../theme";
 import { openConversation, refreshCatalogs } from "../ws";
 import Avatar from "./Avatar";
-import ContactsPanel from "./ContactsPanel";
-import AcpWorkspaceView from "./acp/AcpWorkspaceView";
-import AdminPanel from "./admin/AdminPanel";
 import ChatView from "./chat/ChatView";
 import ConvList from "./chat/ConvList";
 import { consumeBack } from "./chat/backStack";
@@ -32,7 +29,15 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "./icons";
-import MePanel from "./me/MePanel";
+import { bindStyles } from "../styles/cx";
+import styles from "./ChatScreen.module.css";
+
+const AcpWorkspaceView = lazy(() => import("./acp/AcpWorkspaceView"));
+const AdminPanel = lazy(() => import("./admin/AdminPanel"));
+const ContactsPanel = lazy(() => import("./ContactsPanel"));
+const MePanel = lazy(() => import("./me/MePanel"));
+
+const cx = bindStyles(styles);
 
 export default function ChatScreen() {
   const s = useApp();
@@ -74,17 +79,17 @@ export default function ChatScreen() {
   const pendingApprovals = desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0;
 
   return (
-    <div className="shell">
-      <nav className="rail" aria-label="主导航">
+    <div className={cx("shell")} data-critical="shell">
+      <nav className={cx("rail")} data-critical="rail" aria-label="主导航">
         <button
           type="button"
-          className="rail-avatar-btn"
+          className={cx("rail-avatar-btn")}
           onClick={() => setState({ tab: "me" })}
           title={s.me?.display_name || "个人设置"}
           style={{ border: "none", background: "transparent", padding: 0, cursor: "pointer" }}
         >
           <Avatar
-            className="rail-avatar"
+            className={cx("rail-avatar")}
             userId={s.me?.id}
             name={s.me?.display_name ?? ""}
             avatarVersion={s.me?.avatar_version}
@@ -93,30 +98,30 @@ export default function ChatScreen() {
         </button>
 
         <button
-          className={`rail-btn${s.tab === "chats" ? " on" : ""}`}
+          className={cx(`rail-btn${s.tab === "chats" ? " on" : ""}`)}
           onClick={() => setState({ tab: "chats" })}
           data-testid="rail-chats"
         >
           <ChatBubbleIcon />
           <span>会话</span>
           {totalUnread > 0 && (
-            <em className="badge">{totalUnread > 99 ? "99+" : totalUnread}</em>
+            <em className={cx("badge")}>{totalUnread > 99 ? "99+" : totalUnread}</em>
           )}
         </button>
 
         <button
-          className={`rail-btn${s.tab === "contacts" ? " on" : ""}`}
+          className={cx(`rail-btn${s.tab === "contacts" ? " on" : ""}`)}
           onClick={() => setState({ tab: "contacts" })}
           data-testid="rail-contacts"
         >
           <ContactsIcon />
           <span>联系人</span>
-          {pendingReq > 0 && <em className="badge">{pendingReq}</em>}
+          {pendingReq > 0 && <em className={cx("badge")}>{pendingReq}</em>}
         </button>
 
         {desktop && (
           <button
-            className={`rail-btn${s.tab === "agents" ? " on" : ""}`}
+            className={cx(`rail-btn${s.tab === "agents" ? " on" : ""}`)}
             onClick={() => setState({ tab: "agents" })}
             data-testid="rail-agents"
             title="本机直连 Agent（仅桌面端）"
@@ -124,13 +129,13 @@ export default function ChatScreen() {
             <CpuIcon size={20} />
             <span>Agent</span>
             {pendingApprovals > 0 && (
-              <em className="badge amber">{pendingApprovals}</em>
+              <em className={cx("badge amber")}>{pendingApprovals}</em>
             )}
           </button>
         )}
 
         <button
-          className={`rail-btn${s.tab === "me" ? " on" : ""}`}
+          className={cx(`rail-btn${s.tab === "me" ? " on" : ""}`)}
           onClick={() => setState({ tab: "me" })}
           data-testid="rail-me"
         >
@@ -140,7 +145,7 @@ export default function ChatScreen() {
 
         {s.me?.role === "admin" && (
           <button
-            className={`rail-btn${s.tab === "admin" ? " on" : ""}`}
+            className={cx(`rail-btn${s.tab === "admin" ? " on" : ""}`)}
             onClick={() => setState({ tab: "admin" })}
             data-testid="rail-admin"
           >
@@ -149,7 +154,7 @@ export default function ChatScreen() {
           </button>
         )}
 
-        <div className="rail-foot">
+        <div className={cx("rail-foot")}>
           <div
             title={s.wsReady ? "实时连接正常" : "正在重连服务器…"}
             style={{ color: s.wsReady ? "var(--ok)" : "var(--text-muted)" }}
@@ -158,7 +163,7 @@ export default function ChatScreen() {
           </div>
           <button
             type="button"
-            className="rail-icon-btn"
+            className={cx("rail-icon-btn")}
             onClick={() => setIsDark(toggleQuickTheme() === "dark")}
             title={isDark ? "切换浅色模式" : "切换深色模式"}
             aria-label="切换浅色/深色主题"
@@ -174,16 +179,32 @@ export default function ChatScreen() {
           <ChatView />
         </>
       )}
-      {s.tab === "contacts" && <ContactsPanel />}
-      {s.tab === "agents" && desktop && <AcpWorkspaceView />}
-      {s.tab === "me" && <MePanel />}
-      {s.tab === "admin" && s.me?.role === "admin" && <AdminPanel />}
+      {s.tab === "contacts" && (
+        <Suspense fallback={null}>
+          <ContactsPanel />
+        </Suspense>
+      )}
+      {s.tab === "agents" && desktop && (
+        <Suspense fallback={null}>
+          <AcpWorkspaceView />
+        </Suspense>
+      )}
+      {s.tab === "me" && (
+        <Suspense fallback={null}>
+          <MePanel />
+        </Suspense>
+      )}
+      {s.tab === "admin" && s.me?.role === "admin" && (
+        <Suspense fallback={null}>
+          <AdminPanel />
+        </Suspense>
+      )}
 
-      <div className="toasts" aria-live="polite">
+      <div className={cx("toasts")} aria-live="polite">
         {s.toasts.map((t) => (
           <div
             key={t.id}
-            className="toast"
+            className={cx("toast")}
             onClick={() => {
               dismissToast(t.id);
               if (t.filePath) void revealDownloaded(t.filePath);
@@ -191,11 +212,11 @@ export default function ChatScreen() {
             }}
           >
             <b>{t.title}</b>
-            {t.text && <div className="toast-body">{t.text}</div>}
+            {t.text && <div className={cx("toast-body")}>{t.text}</div>}
             {t.action && (
               <button
                 type="button"
-                className="toast-act"
+                className={cx("toast-act")}
                 onClick={(e) => {
                   e.stopPropagation();
                   dismissToast(t.id);

@@ -14,6 +14,10 @@ import {
   ImageIcon,
   XIcon,
 } from "./icons";
+import { bindStyles } from "../styles/cx";
+import styles from "./FilePreview.module.css";
+
+const cx = bindStyles(styles);
 
 export type FilePreviewTarget =
   | {
@@ -1037,10 +1041,10 @@ export default function FilePreview({
   const sizeText = fmtPreviewSize(data.size);
 
   const renderHeader = () => (
-    <div className="pv-head">
-      <div className="pv-title-group">
-        <div className="pv-title-line">
-          <span className="pv-file-icon" aria-hidden="true">
+    <div className={cx("pv-head")}>
+      <div className={cx("pv-title-group")}>
+        <div className={cx("pv-title-line")}>
+          <span className={cx("pv-file-icon")} aria-hidden="true">
             {data.viewKind === "image" ? (
               <ImageIcon size={15} />
             ) : data.viewKind === "code" ? (
@@ -1049,26 +1053,26 @@ export default function FilePreview({
               <FileTextIcon size={15} />
             )}
           </span>
-          <span className="pv-name" title={data.fileName}>
+          <span className={cx("pv-name")} title={data.fileName}>
             {data.fileName}
           </span>
-          {badge && <span className="pv-badge">{badge}</span>}
+          {badge && <span className={cx("pv-badge")}>{badge}</span>}
           {lineStart && (
-            <span className="pv-line-badge mono-code">
+            <span className={cx("pv-line-badge mono-code")}>
               L{lineStart}
               {lineEnd && lineEnd > lineStart ? `-${lineEnd}` : ""}
             </span>
           )}
-          {sizeText && <span className="muted pv-size">{sizeText}</span>}
+          {sizeText && <span className={cx("muted pv-size")}>{sizeText}</span>}
         </div>
         {data.resolvedPath && (
-          <div className="pv-subpath-row">
-            <span className="pv-subpath mono-code" title={data.resolvedPath}>
+          <div className={cx("pv-subpath-row")}>
+            <span className={cx("pv-subpath mono-code")} title={data.resolvedPath}>
               {data.resolvedPath}
             </span>
             <button
               type="button"
-              className="pv-mini-btn"
+              className={cx("pv-mini-btn")}
               title="复制文件路径"
               onClick={() => void copyPath()}
             >
@@ -1078,11 +1082,11 @@ export default function FilePreview({
         )}
       </div>
 
-      <span className="pv-toolbar">
+      <span className={cx("pv-toolbar")}>
         {hasToggleablePreview && (
           <button
             type="button"
-            className="pv-act"
+            className={cx("pv-act")}
             data-testid="pv-toggle-raw"
             onClick={() => setRawMode((v) => !v)}
           >
@@ -1092,10 +1096,10 @@ export default function FilePreview({
         )}
 
         {data.status === "ready" && data.viewKind === "image" && !rawMode && (
-          <span className="pv-zoom-group" role="group" aria-label="图片缩放">
+          <span className={cx("pv-zoom-group")} role="group" aria-label="图片缩放">
             <button
               type="button"
-              className="pv-zoom-btn"
+              className={cx("pv-zoom-btn")}
               aria-label="缩小"
               onClick={() => setImgZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
             >
@@ -1103,7 +1107,7 @@ export default function FilePreview({
             </button>
             <button
               type="button"
-              className="pv-zoom-btn pv-zoom-reset"
+              className={cx("pv-zoom-btn pv-zoom-reset")}
               title="重置缩放"
               onClick={() => setImgZoom(1)}
             >
@@ -1111,7 +1115,7 @@ export default function FilePreview({
             </button>
             <button
               type="button"
-              className="pv-zoom-btn"
+              className={cx("pv-zoom-btn")}
               aria-label="放大"
               onClick={() => setImgZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
             >
@@ -1123,7 +1127,7 @@ export default function FilePreview({
         {data.status === "ready" && data.textContent !== undefined && (
           <button
             type="button"
-            className="pv-act"
+            className={cx("pv-act")}
             data-testid="pv-copy-content"
             onClick={() => void copyContent()}
           >
@@ -1137,7 +1141,7 @@ export default function FilePreview({
         {defaultDownload && (
           <button
             type="button"
-            className="pv-act"
+            className={cx("pv-act")}
             data-testid="viewer-download"
             onClick={() => {
               if (!shouldIgnoreClick?.()) defaultDownload();
@@ -1149,11 +1153,11 @@ export default function FilePreview({
         )}
       </span>
 
-      <div className="pv-win-btns">
+      <div className={cx("pv-win-btns")}>
         {layoutMode === "mobile-drawer" && (
           <button
             type="button"
-            className="icon-btn pv-collapse-btn"
+            className={cx("icon-btn pv-collapse-btn")}
             data-testid="pv-mobile-collapse"
             title="右滑收起"
             aria-label="收起预览"
@@ -1166,7 +1170,7 @@ export default function FilePreview({
         )}
         <button
           type="button"
-          className="icon-btn"
+          className={cx("icon-btn")}
           data-testid="viewer-close"
           aria-label="关闭预览"
           title="关闭"
@@ -1180,16 +1184,16 @@ export default function FilePreview({
 
   const renderBody = () => {
     if (data.status === "loading") {
-      return <div className="pv-status-box muted">加载文件内容中…</div>;
+      return <div className={cx("pv-status-box muted")}>加载文件内容中…</div>;
     }
 
     if (data.status === "error") {
       return (
-        <div className="pv-status-box">
-          <div className="pv-err-text">{data.errorMsg || "加载文件失败"}</div>
+        <div className={cx("pv-status-box")}>
+          <div className={cx("pv-err-text")}>{data.errorMsg || "加载文件失败"}</div>
           <button
             type="button"
-            className="btn-ghost"
+            className={cx("btn-ghost")}
             onClick={() => setReloadNonce((n) => n + 1)}
           >
             重试
@@ -1201,13 +1205,13 @@ export default function FilePreview({
     return (
       <>
         {data.truncated && data.viewKind !== "unsupported" && (
-          <div className="pv-trunc-banner">
+          <div className={cx("pv-trunc-banner")}>
             文件较大，当前仅展示前 512 KB 内容预览
           </div>
         )}
 
         {data.viewKind === "image" && !rawMode && (
-          <div className="pv-media-stage">
+          <div className={cx("pv-media-stage")}>
             {data.mediaUrl ? (
               <img
                 src={data.mediaUrl}
@@ -1222,26 +1226,26 @@ export default function FilePreview({
                 }
               />
             ) : (
-              <div className="pv-unsupported">附件加载中…</div>
+              <div className={cx("pv-unsupported")}>附件加载中…</div>
             )}
           </div>
         )}
 
         {data.viewKind === "markdown" && !rawMode && data.textContent !== undefined && (
-          <div className="pv-md-stage">
+          <div className={cx("pv-md-stage")}>
             <AcpMarkdown text={data.textContent} />
           </div>
         )}
 
         {data.viewKind === "csv" && !rawMode && csvRows && (
-          <div className="pv-table-stage">
+          <div className={cx("pv-table-stage")}>
             {csvRows.length === 0 ? (
-              <div className="pv-unsupported">空表格文件</div>
+              <div className={cx("pv-unsupported")}>空表格文件</div>
             ) : (
-              <table className="pv-csv-table">
+              <table className={cx("pv-csv-table")}>
                 <thead>
                   <tr>
-                    <th className="pv-csv-idx">#</th>
+                    <th className={cx("pv-csv-idx")}>#</th>
                     {csvRows[0].map((h, ci) => (
                       <th key={ci}>{h}</th>
                     ))}
@@ -1250,7 +1254,7 @@ export default function FilePreview({
                 <tbody>
                   {csvRows.slice(1).map((row, ri) => (
                     <tr key={ri}>
-                      <td className="pv-csv-idx">{ri + 1}</td>
+                      <td className={cx("pv-csv-idx")}>{ri + 1}</td>
                       {csvRows[0].map((_, ci) => (
                         <td key={ci}>{row[ci] ?? ""}</td>
                       ))}
@@ -1268,9 +1272,9 @@ export default function FilePreview({
               data.viewKind === "csv" ||
               data.viewKind === "image"))) &&
           data.textContent !== undefined && (
-            <div className="pv-code-stage" ref={codeBodyRef}>
+            <div className={cx("pv-code-stage")} ref={codeBodyRef}>
               {codeLines ? (
-                <div className="pv-code-lines mono-code">
+                <div className={cx("pv-code-lines mono-code")}>
                   {codeLines.map((ln, idx) => {
                     const num = idx + 1;
                     const hl =
@@ -1281,55 +1285,55 @@ export default function FilePreview({
                       <div
                         key={num}
                         data-line={num}
-                        className={`pv-code-row${hl ? " is-hl" : ""}`}
+                        className={cx(`pv-code-row${hl ? " is-hl" : ""}`)}
                       >
-                        <span className="pv-code-num" aria-hidden="true">
+                        <span className={cx("pv-code-num")} aria-hidden="true">
                           {num}
                         </span>
-                        <span className="pv-code-text">{ln || " "}</span>
+                        <span className={cx("pv-code-text")}>{ln || " "}</span>
                       </div>
                     );
                   })}
                 </div>
               ) : (
-                <pre className="pv-raw-pre mono-code">{data.textContent}</pre>
+                <pre className={cx("pv-raw-pre mono-code")}>{data.textContent}</pre>
               )}
             </div>
           )}
 
         {data.viewKind === "pdf" && (
-          <div className="pv-pdf-stage">
+          <div className={cx("pv-pdf-stage")}>
             {data.mediaUrl ? (
               <iframe src={data.mediaUrl} title={data.fileName} referrerPolicy="no-referrer" />
             ) : (
-              <div className="pv-unsupported">PDF 加载中…</div>
+              <div className={cx("pv-unsupported")}>PDF 加载中…</div>
             )}
           </div>
         )}
 
         {data.viewKind === "audio" && (
-          <div className="pv-media-stage">
+          <div className={cx("pv-media-stage")}>
             {data.mediaUrl ? (
               <audio controls src={data.mediaUrl} />
             ) : (
-              <div className="pv-unsupported">音频加载中…</div>
+              <div className={cx("pv-unsupported")}>音频加载中…</div>
             )}
           </div>
         )}
 
         {data.viewKind === "video" && (
-          <div className="pv-media-stage">
+          <div className={cx("pv-media-stage")}>
             {data.mediaUrl ? (
               <video controls playsInline src={data.mediaUrl} />
             ) : (
-              <div className="pv-unsupported">视频加载中…</div>
+              <div className={cx("pv-unsupported")}>视频加载中…</div>
             )}
           </div>
         )}
 
         {data.viewKind === "unsupported" && (
-          <div className="pv-status-box">
-            <div className="pv-unsupported">
+          <div className={cx("pv-status-box")}>
+            <div className={cx("pv-unsupported")}>
               {data.unsupportedReason || "暂不支持预览此格式，请下载后查看"}
             </div>
           </div>
@@ -1342,20 +1346,20 @@ export default function FilePreview({
   if (layoutMode === "desktop-sidebar") {
     return (
       <aside
-        className="pv-agent-sidebar"
+        className={cx("pv-agent-sidebar")}
         data-testid="acp-preview-sidebar"
         aria-label={`文件预览: ${data.fileName}`}
         style={{ width: sidebarWidth }}
       >
         <div
-          className="pv-sidebar-resizer"
+          className={cx("pv-sidebar-resizer")}
           role="separator"
           aria-orientation="vertical"
           aria-label="调整预览侧栏宽度"
           onPointerDown={startSidebarResize}
         />
         {renderHeader()}
-        <div className="pv-body is-sidebar">{renderBody()}</div>
+        <div className={cx("pv-body is-sidebar")}>{renderBody()}</div>
       </aside>
     );
   }
@@ -1377,13 +1381,13 @@ export default function FilePreview({
     return (
       <>
         <div
-          className={`pv-mobile-layer${collapsed && !isDragging ? " is-collapsed" : ""}`}
+          className={cx(`pv-mobile-layer${collapsed && !isDragging ? " is-collapsed" : ""}`)}
           data-testid="pv-mobile-drawer"
           data-collapsed={collapsed ? "1" : "0"}
           style={{ zIndex: Z.modal }}
         >
           <div
-            className="pv-mobile-mask"
+            className={cx("pv-mobile-mask")}
             data-testid="pv-mobile-mask"
             style={{ opacity: openRatio }}
             onClick={() => {
@@ -1394,7 +1398,7 @@ export default function FilePreview({
           />
           <div
             ref={sheetRef}
-            className={`pv-mobile-sheet${isDragging ? " is-dragging" : ""}`}
+            className={cx(`pv-mobile-sheet${isDragging ? " is-dragging" : ""}`)}
             role="dialog"
             aria-modal={!collapsed}
             aria-hidden={collapsed && !isDragging}
@@ -1429,15 +1433,15 @@ export default function FilePreview({
             }}
             onPointerCancel={() => finishGesture("pointer", undefined, true)}
           >
-            <div className="pv-mobile-grabber" aria-hidden="true" />
+            <div className={cx("pv-mobile-grabber")} aria-hidden="true" />
             {renderHeader()}
-            <div className="pv-body is-drawer">{renderBody()}</div>
+            <div className={cx("pv-body is-drawer")}>{renderBody()}</div>
           </div>
         </div>
 
         {collapsed && (
           <div
-            className="pv-edge-zone"
+            className={cx("pv-edge-zone")}
             data-testid="pv-edge-expander"
             style={{ zIndex: Z.modal }}
             onTouchStart={(e) => {
@@ -1481,14 +1485,14 @@ export default function FilePreview({
           >
             <button
               type="button"
-              className="pv-edge-pill"
+              className={cx("pv-edge-pill")}
               data-testid="pv-edge-pill"
               aria-label={`展开文件预览：${data.fileName}`}
               title={`左滑或点击展开：${data.fileName}`}
               onClick={() => setCollapsed(false)}
             >
               <ChevronLeftIcon size={15} />
-              <span className="pv-edge-pill-text">{data.fileName}</span>
+              <span className={cx("pv-edge-pill-text")}>{data.fileName}</span>
             </button>
           </div>
         )}
@@ -1499,7 +1503,7 @@ export default function FilePreview({
   // ==================== 模式 3：桌面端 & 桌面 Web 聊天中央弹窗 ====================
   return (
     <div
-      className="modal-mask pv-modal-mask"
+      className={cx("modal-mask pv-modal-mask")}
       data-testid="file-preview-modal"
       style={{ zIndex: Z.modal }}
       onPointerDown={(e) => {
@@ -1516,14 +1520,14 @@ export default function FilePreview({
       }}
     >
       <div
-        className="pv-modal"
+        className={cx("pv-modal")}
         role="dialog"
         aria-modal="true"
         aria-label={data.fileName}
         onClick={(e) => e.stopPropagation()}
       >
         {renderHeader()}
-        <div className="pv-body">{renderBody()}</div>
+        <div className={cx("pv-body")}>{renderBody()}</div>
       </div>
     </div>
   );

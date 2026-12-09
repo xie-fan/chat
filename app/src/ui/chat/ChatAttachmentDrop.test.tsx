@@ -8,6 +8,7 @@ import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { resetSessionState, setState } from "../../store";
 import type { ConversationView } from "../../types";
 import ChatView from "./ChatView";
+import chatStyles from "./ChatView.module.css";
 
 const escapedLink = "https://example.org/?q=one%26two%23three#section";
 const wryLink = "https://example.org/?q=one&two#three#section";
@@ -108,7 +109,10 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
       root.render(<ChatView />);
     });
     const names = ["header.txt", "composer.txt"];
-    const targets = [".chat-head .chat-head-main", ".composer textarea"];
+    const targets = [
+      `.${chatStyles["chat-head"]} .${chatStyles["chat-head-main"]}`,
+      `.${chatStyles.composer} textarea`,
+    ];
     if (platform === "html") act(() => {
       for (const [i, selector] of targets.entries()) {
         const target = host.querySelector(selector)!;
@@ -143,7 +147,12 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
       expect(invoke).toHaveBeenLastCalledWith("take_dropped_link", { path: wryLink });
       expect(invoke).toHaveBeenCalledTimes(4);
     }
-    expect(Array.from(host.querySelectorAll(".pending-files .pf-name"), (el) => el.textContent))
+    expect(
+      Array.from(
+        host.querySelectorAll(`.${chatStyles["pending-files"]} .${chatStyles["pf-name"]}`),
+        (el) => el.textContent,
+      ),
+    )
       .toEqual(names);
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/v1/files"))).toBe(false);
   } finally {

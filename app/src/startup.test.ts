@@ -1,9 +1,13 @@
 // @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import html from "../index.html?raw";
 import startupScript from "../public/startup.js?raw";
 import config from "../src-tauri/tauri.conf.json";
 import macConfig from "../src-tauri/tauri.macos.conf.json";
+
+const criticalCss = readFileSync(resolve(process.cwd(), "src/styles/critical.css"), "utf8");
 
 it("reveals the desktop window from the loading HTML without the React entry point", () => {
   const page = new DOMParser().parseFromString(html, "text/html");
@@ -34,4 +38,31 @@ it("uses the macOS window background before the loading HTML paints", () => {
     visible: false,
     backgroundColor: "#f8fafc",
   });
+});
+
+it("keeps inline critical CSS well under the 14 KB budget and covers theme & shell primitives", () => {
+  expect(new TextEncoder().encode(criticalCss).byteLength).toBeLessThan(14 * 1024);
+  expect(criticalCss).toContain(":root");
+  expect(criticalCss).toContain(':root[data-theme="dark"]');
+  expect(criticalCss).toContain("#startup");
+  expect(criticalCss).toContain(".boot");
+  expect(criticalCss).toContain('[data-critical="shell"]');
+});
+
+it("activates non-blocking async stylesheets via startup.js without inline event handlers", () => {
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "/assets/index-test.css";
+  link.media = "print";
+  link.setAttribute("data-async-css", "");
+  document.head.appendChild(link);
+  try {
+    const run = new Function("window", "navigator", "document", startupScript);
+    run({}, { userAgent: "Linux" }, document);
+    expect(link.media).toBe("print");
+    link.dispatchEvent(new Event("load"));
+    expect(link.media).toBe("all");
+  } finally {
+    link.remove();
+  }
 });

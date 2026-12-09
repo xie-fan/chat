@@ -41,6 +41,10 @@ import {
   subagentStateMeta,
 } from "./supervisorMeta";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 type TopTab = "subagents" | "brain" | "delegations";
 type FilterTab = "all" | "active" | "done";
@@ -719,14 +723,14 @@ export default function SubagentDrawer({
     <dialog
       ref={dialogRef}
       {...(isWide ? {} : LIGHT_DISMISS_PROPS)}
-      className={`sup-drawer-dialog${isWide ? " is-docked" : ""}${resizing ? " is-resizing" : ""}`}
+      className={cx(`sup-drawer-dialog${isWide ? " is-docked" : ""}${resizing ? " is-resizing" : ""}`)}
       style={isWide ? ({ width: effectiveDrawerCssWidth } as React.CSSProperties) : undefined}
       aria-labelledby={titleId}
       data-testid="subagent-drawer"
     >
       {isWide && (
         <div
-          className="sup-drawer-resizer"
+          className={cx("sup-drawer-resizer")}
           role="separator"
           aria-orientation="vertical"
           aria-label="拖拽调整侧栏宽度"
@@ -735,13 +739,13 @@ export default function SubagentDrawer({
           onPointerDown={startResize}
         />
       )}
-      <div className="sup-drawer-panel">
-        <header className="sup-drawer-head">
-          <div className="row" style={{ gap: 8, minWidth: 0 }}>
+      <div className={cx("sup-drawer-panel")}>
+        <header className={cx("sup-drawer-head")}>
+          <div className={cx("row")} style={{ gap: 8, minWidth: 0 }}>
             {selectedRunId && topTab === "subagents" ? (
               <button
                 type="button"
-                className="icon-btn"
+                className={cx("icon-btn")}
                 title="返回子代理列表"
                 aria-label="返回子代理列表"
                 onClick={() => {
@@ -755,7 +759,7 @@ export default function SubagentDrawer({
             ) : (
               <CpuIcon size={16} />
             )}
-            <h2 id={titleId} className="sup-drawer-title">
+            <h2 id={titleId} className={cx("sup-drawer-title")}>
               {selectedRun && topTab === "subagents"
                 ? selectedRun.title || selectedRun.identity_name
                 : activeFallback && topTab === "subagents"
@@ -766,13 +770,13 @@ export default function SubagentDrawer({
                       ? `${resolvedSup.display_name} · 子代理`
                       : "子代理"}
             </h2>
-            {isLocal && <span className="sup-local-tag">本机直连</span>}
+            {isLocal && <span className={cx("sup-local-tag")}>本机直连</span>}
           </div>
-          <div className="row" style={{ gap: 4 }}>
+          <div className={cx("row")} style={{ gap: 4 }}>
             {isWide && (
               <button
                 type="button"
-                className="btn-ghost sup-mini-btn"
+                className={cx("btn-ghost sup-mini-btn")}
                 data-testid="drawer-wide-toggle"
                 title={wideDiffMode ? "恢复默认侧栏宽度" : "加宽侧栏以便阅读输出与 Diff"}
                 onClick={() => setWideDiffMode((v) => !v)}
@@ -783,7 +787,7 @@ export default function SubagentDrawer({
             {onOpenConfig && (
               <button
                 type="button"
-                className="btn-ghost sup-mini-btn"
+                className={cx("btn-ghost sup-mini-btn")}
                 onClick={onOpenConfig}
               >
                 配置
@@ -791,7 +795,7 @@ export default function SubagentDrawer({
             )}
             <button
               type="button"
-              className="icon-btn"
+              className={cx("icon-btn")}
               title="刷新"
               aria-label="刷新"
               disabled={loading}
@@ -806,7 +810,7 @@ export default function SubagentDrawer({
             </button>
             <button
               type="button"
-              className="icon-btn"
+              className={cx("icon-btn")}
               title="关闭"
               aria-label="关闭"
               onClick={closeDialog}
@@ -817,12 +821,12 @@ export default function SubagentDrawer({
         </header>
 
         {/* 顶层导航：即使 0 个子代理也可随时直达「主管推理」 */}
-        <div className="sup-top-tabs" role="tablist" aria-label="侧栏视图">
+        <div className={cx("sup-top-tabs")} role="tablist" aria-label="侧栏视图">
           <button
             type="button"
             role="tab"
             aria-selected={topTab === "subagents"}
-            className={`sup-tab-btn${topTab === "subagents" ? " on" : ""}`}
+            className={cx(`sup-tab-btn${topTab === "subagents" ? " on" : ""}`)}
             data-testid="drawer-tab-subagents"
             onClick={() => setTopTab("subagents")}
           >
@@ -833,7 +837,7 @@ export default function SubagentDrawer({
             type="button"
             role="tab"
             aria-selected={topTab === "brain"}
-            className={`sup-tab-btn${topTab === "brain" ? " on" : ""}`}
+            className={cx(`sup-tab-btn${topTab === "brain" ? " on" : ""}`)}
             data-testid="drawer-tab-brain"
             onClick={() => setTopTab("brain")}
           >
@@ -844,7 +848,7 @@ export default function SubagentDrawer({
               type="button"
               role="tab"
               aria-selected={topTab === "delegations"}
-              className={`sup-tab-btn${topTab === "delegations" ? " on" : ""}`}
+              className={cx(`sup-tab-btn${topTab === "delegations" ? " on" : ""}`)}
               data-testid="drawer-tab-delegations"
               onClick={() => setTopTab("delegations")}
             >
@@ -854,7 +858,7 @@ export default function SubagentDrawer({
         </div>
 
         {remoteOffline && (
-          <div className="sup-offline-banner" role="status">
+          <div className={cx("sup-offline-banner")} role="status">
             {topTab === "subagents" && selectedRunId && selectedTurns.length > 0
               ? "宿主机当前离线，以下为离线前已加载的缓存记录；连线后可刷新最新状态。"
               : "宿主机当前离线，仅展示消息内缓存的精简摘要；连线后可按需拉取完整实时输出。"}
@@ -863,7 +867,7 @@ export default function SubagentDrawer({
 
         {err && (
           <div style={{ padding: "8px 16px 0" }}>
-            <div className="auth-err" role="alert">
+            <div className={cx("auth-err")} role="alert">
               {err}
             </div>
           </div>
@@ -871,7 +875,7 @@ export default function SubagentDrawer({
 
         {worktreeMsg && (
           <div style={{ padding: "8px 16px 0" }}>
-            <div className="sup-notice-ok" role="status">
+            <div className={cx("sup-notice-ok")} role="status">
               {worktreeMsg}
             </div>
           </div>
@@ -880,7 +884,7 @@ export default function SubagentDrawer({
         {/* ===== Tab 1: 子代理列表 / 详情 ===== */}
         {topTab === "subagents" && !selectedRunId && (
           <>
-            <div className="sup-filter-bar" role="tablist" aria-label="子代理状态筛选">
+            <div className={cx("sup-filter-bar")} role="tablist" aria-label="子代理状态筛选">
               {(
                 [
                   ["all", `全部 (${scopedRuns.length})`],
@@ -893,24 +897,24 @@ export default function SubagentDrawer({
                   type="button"
                   role="tab"
                   aria-selected={filter === k}
-                  className={`sup-pill-filter${filter === k ? " on" : ""}`}
+                  className={cx(`sup-pill-filter${filter === k ? " on" : ""}`)}
                   onClick={() => setFilter(k)}
                 >
                   {label}
                 </button>
               ))}
             </div>
-            <div className="sup-drawer-body">
+            <div className={cx("sup-drawer-body")}>
               {loading && scopedRuns.length === 0 ? (
-                <div className="muted sup-empty-pad">正在加载子代理…</div>
+                <div className={cx("muted sup-empty-pad")}>正在加载子代理…</div>
               ) : filteredRuns.length === 0 ? (
-                <div className="muted sup-empty-pad">
+                <div className={cx("muted sup-empty-pad")}>
                   {remoteOffline
                     ? "宿主机离线，暂无可拉取的子代理明细"
                     : "当前暂无子代理运行记录，可直接切换「主管推理」查看主管状态"}
                 </div>
               ) : (
-                <ul className="sup-task-list" role="list">
+                <ul className={cx("sup-task-list")} role="list">
                   {filteredRuns.map((run) => {
                     const meta = subagentStateMeta(run.status);
                     const active = isSubagentActive(run.status);
@@ -923,31 +927,31 @@ export default function SubagentDrawer({
                       <li key={run.id}>
                         <button
                           type="button"
-                          className="sup-task-row"
+                          className={cx("sup-task-row")}
                           data-testid={`subagent-row-${run.id}`}
                           onClick={() => {
                             setSelectedRunId(run.id);
                             setDetailTab("output");
                           }}
                         >
-                          <div className="row between" style={{ gap: 8 }}>
-                            <span className="sup-task-row-title">
+                          <div className={cx("row between")} style={{ gap: 8 }}>
+                            <span className={cx("sup-task-row-title")}>
                               {run.identity_name || "子代理"}
                               {run.project_name ? ` · ${run.project_name}` : ""}
                             </span>
-                            <span className={`sup-state-pill tone-${meta.tone}`}>
-                              {active && <i className="sup-state-dot" aria-hidden="true" />}
+                            <span className={cx(`sup-state-pill tone-${meta.tone}`)}>
+                              {active && <i className={cx("sup-state-dot")} aria-hidden="true" />}
                               {meta.label}
                             </span>
                           </div>
                           {run.title && run.title !== run.identity_name && (
-                            <div className="sup-task-row-prog">{run.title}</div>
+                            <div className={cx("sup-task-row-prog")}>{run.title}</div>
                           )}
-                          <div className="sup-task-row-sub">
+                          <div className={cx("sup-task-row-sub")}>
                             {run.agent_name && <span>{run.agent_name}</span>}
                             {run.model && <span>· {run.model}</span>}
                             {thinking && (
-                              <span className={thinking.includes("→") ? "sup-warn-text" : ""}>
+                              <span className={cx(thinking.includes("→") ? "sup-warn-text" : "")}>
                                 · {thinking}
                               </span>
                             )}
@@ -969,32 +973,32 @@ export default function SubagentDrawer({
           <>
             {selectedRun ? (
               <>
-                <div className="sup-detail-meta">
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <div className={cx("sup-detail-meta")}>
+                  <div className={cx("row")} style={{ gap: 6, flexWrap: "wrap" }}>
                     {(() => {
                       const meta = subagentStateMeta(selectedRun.status);
                       return (
-                        <span className={`sup-state-pill tone-${meta.tone}`}>
+                        <span className={cx(`sup-state-pill tone-${meta.tone}`)}>
                           {isSubagentActive(selectedRun.status) && (
-                            <i className="sup-state-dot" aria-hidden="true" />
+                            <i className={cx("sup-state-dot")} aria-hidden="true" />
                           )}
                           {meta.label}
                         </span>
                       );
                     })()}
-                    <span className="acp-chip">{selectedRun.identity_name}</span>
+                    <span className={cx("acp-chip")}>{selectedRun.identity_name}</span>
                     {selectedRun.profile_name &&
                       selectedRun.profile_name !== selectedRun.agent_name && (
-                        <span className="acp-chip" title="当前/最终生效模型档位">
+                        <span className={cx("acp-chip")} title="当前/最终生效模型档位">
                           档位: {selectedRun.profile_name}
                         </span>
                       )}
                     {selectedRun.agent_name && (
-                      <span className="acp-chip">{selectedRun.agent_name}</span>
+                      <span className={cx("acp-chip")}>{selectedRun.agent_name}</span>
                     )}
                     {selectedRun.attempts && selectedRun.attempts.length > 1 && (
                       <span
-                        className="acp-chip is-warn"
+                        className={cx("acp-chip is-warn")}
                         data-testid="subagent-fallback-badge"
                         title={selectedRun.attempts
                           .map(
@@ -1007,7 +1011,7 @@ export default function SubagentDrawer({
                       </span>
                     )}
                     {selectedRun.model && (
-                      <span className="acp-chip">{selectedRun.model}</span>
+                      <span className={cx("acp-chip")}>{selectedRun.model}</span>
                     )}
                     {(() => {
                       const th = formatThinkingBadge(
@@ -1017,7 +1021,7 @@ export default function SubagentDrawer({
                       if (!th) return null;
                       return (
                         <span
-                          className={`acp-chip${th.includes("→") ? " is-warn" : ""}`}
+                          className={cx(`acp-chip${th.includes("→") ? " is-warn" : ""}`)}
                           title={
                             th.includes("→")
                               ? `请求 ${selectedRun.thinking_requested}，实际生效 ${selectedRun.thinking_actual}`
@@ -1028,29 +1032,29 @@ export default function SubagentDrawer({
                         </span>
                       );
                     })()}
-                    <span className="acp-chip">
+                    <span className={cx("acp-chip")}>
                       {selectedRun.mode === "write" ? "读写" : "只读"}
                     </span>
                     {selectedRun.worktree_branch && (
-                      <span className="acp-chip">
+                      <span className={cx("acp-chip")}>
                         <GitBranchIcon size={11} /> {selectedRun.worktree_branch}
                       </span>
                     )}
                   </div>
                   {selectedRun.attempts && selectedRun.attempts.length > 1 && (
-                    <div className="sup-attempt-trail" data-testid="subagent-attempt-trail">
-                      <span className="muted">回退轨迹：</span>
+                    <div className={cx("sup-attempt-trail")} data-testid="subagent-attempt-trail">
+                      <span className={cx("muted")}>回退轨迹：</span>
                       {selectedRun.attempts.map((a, idx) => (
-                        <span key={`${a.attempt_index}-${a.profile_name}`} className="sup-attempt-step">
-                          {idx > 0 && <span className="muted">→</span>}
+                        <span key={`${a.attempt_index}-${a.profile_name}`} className={cx("sup-attempt-step")}>
+                          {idx > 0 && <span className={cx("muted")}>→</span>}
                           <span
-                            className={`acp-chip${
+                            className={cx(`acp-chip${
                               a.status === "failed"
                                 ? " is-err"
                                 : a.status === "completed"
                                   ? " is-ok"
                                   : ""
-                            }`}
+                            }`)}
                             title={a.error_text || a.status}
                           >
                             {a.profile_name}
@@ -1066,25 +1070,25 @@ export default function SubagentDrawer({
                       ))}
                     </div>
                   )}
-                  <div className="row between" style={{ gap: 8, marginTop: 6 }}>
+                  <div className={cx("row between")} style={{ gap: 8, marginTop: 6 }}>
                     <span
-                      className="muted sup-cwd-text"
+                      className={cx("muted sup-cwd-text")}
                       title={selectedRun.cwd || selectedRun.project_name}
                     >
                       {selectedRun.cwd
                         ? `${selectedRun.project_name} · ${selectedRun.cwd}`
                         : selectedRun.project_name}
                     </span>
-                    <div className="row" style={{ gap: 6 }}>
+                    <div className={cx("row")} style={{ gap: 6 }}>
                       {selectedRun.elapsed_ms != null && (
-                        <span className="muted" style={{ fontSize: 11.5 }}>
+                        <span className={cx("muted")} style={{ fontSize: 11.5 }}>
                           {fmtElapsedMs(selectedRun.elapsed_ms)}
                         </span>
                       )}
                       {isSubagentActive(selectedRun.status) && canOperate && (
                         <button
                           type="button"
-                          className="danger sup-mini-btn"
+                          className={cx("danger sup-mini-btn")}
                           disabled={acting}
                           onClick={() => void handleCancel(selectedRun)}
                         >
@@ -1097,10 +1101,10 @@ export default function SubagentDrawer({
                     selectedRun.use_worktree &&
                     selectedRun.worktree_path &&
                     !isSubagentActive(selectedRun.status) && (
-                      <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                      <div className={cx("row")} style={{ gap: 6, marginTop: 6 }}>
                         <button
                           type="button"
-                          className="btn-ghost sup-mini-btn"
+                          className={cx("btn-ghost sup-mini-btn")}
                           disabled={acting}
                           onClick={() => void handleMergeWorktree(selectedRun)}
                         >
@@ -1108,7 +1112,7 @@ export default function SubagentDrawer({
                         </button>
                         <button
                           type="button"
-                          className="btn-ghost sup-mini-btn"
+                          className={cx("btn-ghost sup-mini-btn")}
                           disabled={acting}
                           onClick={() => void handleCleanupWorktree(selectedRun)}
                         >
@@ -1120,23 +1124,23 @@ export default function SubagentDrawer({
                     selectedRun.use_worktree &&
                     selectedRun.worktree_branch &&
                     !isSubagentActive(selectedRun.status) && (
-                      <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+                      <div className={cx("muted")} style={{ fontSize: 11.5, marginTop: 6 }}>
                         worktree 分支需在宿主机桌面客户端中合回或清理
                       </div>
                     )}
                   {selectedRun.error_text && (
-                    <div className="sup-notice-err" style={{ marginTop: 8 }} role="alert">
+                    <div className={cx("sup-notice-err")} style={{ marginTop: 8 }} role="alert">
                       {selectedRun.error_text}
                     </div>
                   )}
                 </div>
 
-                <div className="sup-filter-bar" role="tablist" aria-label="子代理详情视图">
+                <div className={cx("sup-filter-bar")} role="tablist" aria-label="子代理详情视图">
                   <button
                     type="button"
                     role="tab"
                     aria-selected={detailTab === "output"}
-                    className={`sup-pill-filter${detailTab === "output" ? " on" : ""}`}
+                    className={cx(`sup-pill-filter${detailTab === "output" ? " on" : ""}`)}
                     onClick={() => setDetailTab("output")}
                   >
                     实时输出 ({selectedTurns.length})
@@ -1145,7 +1149,7 @@ export default function SubagentDrawer({
                     type="button"
                     role="tab"
                     aria-selected={detailTab === "prompt"}
-                    className={`sup-pill-filter${detailTab === "prompt" ? " on" : ""}`}
+                    className={cx(`sup-pill-filter${detailTab === "prompt" ? " on" : ""}`)}
                     onClick={() => setDetailTab("prompt")}
                   >
                     任务提示词
@@ -1154,18 +1158,18 @@ export default function SubagentDrawer({
                     type="button"
                     role="tab"
                     aria-selected={detailTab === "diff"}
-                    className={`sup-pill-filter${detailTab === "diff" ? " on" : ""}`}
+                    className={cx(`sup-pill-filter${detailTab === "diff" ? " on" : ""}`)}
                     onClick={() => setDetailTab("diff")}
                   >
                     变更 Diff ({diffItems.length})
                   </button>
                 </div>
 
-                <div className="sup-drawer-body">
+                <div className={cx("sup-drawer-body")}>
                   {detailTab === "output" && (
-                    <div className="sup-turns-list">
+                    <div className={cx("sup-turns-list")}>
                       {groupedTurns.length === 0 ? (
-                        <div className="muted sup-empty-pad">
+                        <div className={cx("muted sup-empty-pad")}>
                           {isSubagentActive(selectedRun.status)
                             ? "等待子代理首个输出…"
                             : "暂无过程输出"}
@@ -1195,26 +1199,26 @@ export default function SubagentDrawer({
                   )}
 
                   {detailTab === "prompt" && (
-                    <div className="sup-section">
-                      <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                    <div className={cx("sup-section")}>
+                      <div className={cx("muted")} style={{ fontSize: 12, marginBottom: 6 }}>
                         主管编写并下发给「{selectedRun.identity_name}」的完整提示词
                       </div>
-                      <pre className="sup-pre">{selectedRun.prompt || "(空)"}</pre>
+                      <pre className={cx("sup-pre")}>{selectedRun.prompt || "(空)"}</pre>
                       {selectedRun.summary && (
                         <>
-                          <div className="muted" style={{ fontSize: 12, margin: "12px 0 6px" }}>
+                          <div className={cx("muted")} style={{ fontSize: 12, margin: "12px 0 6px" }}>
                             回传摘要
                           </div>
-                          <pre className="sup-pre">{selectedRun.summary}</pre>
+                          <pre className={cx("sup-pre")}>{selectedRun.summary}</pre>
                         </>
                       )}
                     </div>
                   )}
 
                   {detailTab === "diff" && (
-                    <div className="sup-section">
+                    <div className={cx("sup-section")}>
                       {diffItems.length === 0 ? (
-                        <div className="muted sup-empty-pad">
+                        <div className={cx("muted sup-empty-pad")}>
                           {isSubagentActive(selectedRun.status)
                             ? "任务运行中，完成后将生成相对基线的变更 Diff"
                             : "本轮运行相对基线无新增文件变更"}
@@ -1231,24 +1235,24 @@ export default function SubagentDrawer({
                           return (
                             <details
                               key={diffKey}
-                              className="sup-details"
+                              className={cx("sup-details")}
                               open={idx < 2 || isJumpFile}
                             >
-                              <summary className="sup-sec-summary">
-                                <ChevronRightIcon size={13} className="sup-chev" />
-                                <code className="sup-mono">{d.file}</code>
+                              <summary className={cx("sup-sec-summary")}>
+                                <ChevronRightIcon size={13} className={cx("sup-chev")} />
+                                <code className={cx("sup-mono")}>{d.file}</code>
                                 {stLabel && (
-                                  <span className={`sup-diff-badge is-${d.status}`}>{stLabel}</span>
+                                  <span className={cx(`sup-diff-badge is-${d.status}`)}>{stLabel}</span>
                                 )}
-                                <span className="sup-diff-stat" style={{ marginLeft: "auto" }}>
-                                  <span className="is-add">+{d.added}</span>
+                                <span className={cx("sup-diff-stat")} style={{ marginLeft: "auto" }}>
+                                  <span className={cx("is-add")}>+{d.added}</span>
                                   {" / "}
-                                  <span className="is-del">-{d.removed}</span>
+                                  <span className={cx("is-del")}>-{d.removed}</span>
                                 </span>
                                 {d.diff_lines && d.diff_lines.length > 0 && (
                                   <button
                                     type="button"
-                                    className="btn-ghost sup-diff-copy"
+                                    className={cx("btn-ghost sup-diff-copy")}
                                     onClick={(e) => {
                                       e.preventDefault();
                                       e.stopPropagation();
@@ -1271,7 +1275,7 @@ export default function SubagentDrawer({
                                   </button>
                                 )}
                               </summary>
-                              <div className="sup-pre sup-diff-pre" role="region" aria-label={`${d.file} 变更预览`}>
+                              <div className={cx("sup-pre sup-diff-pre")} role="region" aria-label={`${d.file} 变更预览`}>
                                 {numbered.length > 0 ? (
                                   numbered.map((row, i) => {
                                     const targetLine = row.newNo ?? row.oldNo;
@@ -1289,15 +1293,15 @@ export default function SubagentDrawer({
                                             ? diffRowDomId(d.file, targetLine)
                                             : undefined
                                         }
-                                        className={`${row.cls} sup-diff-row${isHighlighted ? " is-highlight" : ""}`}
+                                        className={cx(`${row.cls} sup-diff-row${isHighlighted ? " is-highlight" : ""}`)}
                                       >
-                                        <span className="sup-diff-ln is-old" aria-hidden="true">
+                                        <span className={cx("sup-diff-ln is-old")} aria-hidden="true">
                                           {row.oldNo ?? ""}
                                         </span>
                                         {allowQuote && targetLine !== null ? (
                                           <button
                                             type="button"
-                                            className="sup-diff-ln is-new is-quoteable"
+                                            className={cx("sup-diff-ln is-new is-quoteable")}
                                             title={`点击引用 ${d.file}:${targetLine} 到追问框`}
                                             aria-label={`引用 ${d.file} 第 ${targetLine} 行`}
                                             onClick={() => insertDiffLineRef(d.file, targetLine)}
@@ -1305,16 +1309,16 @@ export default function SubagentDrawer({
                                             {row.newNo ?? ""}
                                           </button>
                                         ) : (
-                                          <span className="sup-diff-ln is-new" aria-hidden="true">
+                                          <span className={cx("sup-diff-ln is-new")} aria-hidden="true">
                                             {row.newNo ?? ""}
                                           </span>
                                         )}
-                                        <span className="sup-diff-code">{row.raw}</span>
+                                        <span className={cx("sup-diff-code")}>{row.raw}</span>
                                       </div>
                                     );
                                   })
                                 ) : (
-                                  <div className="muted" style={{ padding: "4px 10px" }}>
+                                  <div className={cx("muted")} style={{ padding: "4px 10px" }}>
                                     (无 diff 预览)
                                   </div>
                                 )}
@@ -1329,13 +1333,13 @@ export default function SubagentDrawer({
 
                 {canOperate && hostOnline && (
                   <form
-                    className="sup-followup-bar"
+                    className={cx("sup-followup-bar")}
                     onSubmit={(e) => {
                       e.preventDefault();
                       void handleFollowup(selectedRun);
                     }}
                   >
-                    <label htmlFor={followupInputId} className="visually-hidden">
+                    <label htmlFor={followupInputId} className={cx("visually-hidden")}>
                       向该子代理追问
                     </label>
                     <input
@@ -1355,7 +1359,7 @@ export default function SubagentDrawer({
                     />
                     <button
                       type="submit"
-                      className="btn-primary sup-mini-btn"
+                      className={cx("btn-primary sup-mini-btn")}
                       disabled={acting || !followupText.trim()}
                     >
                       {selectedRun.status === "failed" ||
@@ -1368,17 +1372,17 @@ export default function SubagentDrawer({
                 )}
               </>
             ) : activeFallback ? (
-              <div className="sup-drawer-body">
-                <div className="sup-section">
-                  <div className="row between" style={{ gap: 8, marginBottom: 8 }}>
+              <div className={cx("sup-drawer-body")}>
+                <div className={cx("sup-section")}>
+                  <div className={cx("row between")} style={{ gap: 8, marginBottom: 8 }}>
                     <strong>{activeFallback.identity_name}</strong>
                     <span
-                      className={`sup-state-pill tone-${subagentStateMeta(activeFallback.status).tone}`}
+                      className={cx(`sup-state-pill tone-${subagentStateMeta(activeFallback.status).tone}`)}
                     >
                       {subagentStateMeta(activeFallback.status).label}
                     </span>
                   </div>
-                  <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                  <div className={cx("muted")} style={{ fontSize: 12.5, lineHeight: 1.6 }}>
                     <div>标题：{activeFallback.title || "—"}</div>
                     {activeFallback.agent_name && <div>Agent：{activeFallback.agent_name}</div>}
                     {activeFallback.project_name && <div>项目：{activeFallback.project_name}</div>}
@@ -1387,7 +1391,7 @@ export default function SubagentDrawer({
                       <div>耗时：{fmtElapsedMs(activeFallback.elapsed_ms)}</div>
                     )}
                     {activeFallback.summary && (
-                      <pre className="sup-pre" style={{ marginTop: 8 }}>
+                      <pre className={cx("sup-pre")} style={{ marginTop: 8 }}>
                         {activeFallback.summary}
                       </pre>
                     )}
@@ -1395,8 +1399,8 @@ export default function SubagentDrawer({
                 </div>
               </div>
             ) : activeFallbackApproval ? (
-              <div className="sup-drawer-body">
-                <div className="sup-section sup-appr-fallback-card" data-testid="approval-fallback-card">
+              <div className={cx("sup-drawer-body")}>
+                <div className={cx("sup-section sup-appr-fallback-card")} data-testid="approval-fallback-card">
                   {(() => {
                     const am = approvalStatusMeta(activeFallbackApproval.status);
                     const fullCmd =
@@ -1406,13 +1410,13 @@ export default function SubagentDrawer({
                       "";
                     return (
                       <>
-                        <div className="row between" style={{ gap: 8, marginBottom: 10 }}>
+                        <div className={cx("row between")} style={{ gap: 8, marginBottom: 10 }}>
                           <strong>{activeFallbackApproval.identity_name || "子代理"} · 审批详情</strong>
-                          <span className={`sup-state-pill tone-${am.tone}`}>
+                          <span className={cx(`sup-state-pill tone-${am.tone}`)}>
                             {am.symbol} {am.label}
                           </span>
                         </div>
-                        <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
+                        <div className={cx("muted")} style={{ fontSize: 12.5, lineHeight: 1.7 }}>
                           {activeFallbackApproval.project_name && (
                             <div>项目：{activeFallbackApproval.project_name}</div>
                           )}
@@ -1424,17 +1428,17 @@ export default function SubagentDrawer({
                           )}
                           {activeFallbackApproval.subagent_run_id && (
                             <div>
-                              关联运行：<code className="sup-mono">{activeFallbackApproval.subagent_run_id}</code>
+                              关联运行：<code className={cx("sup-mono")}>{activeFallbackApproval.subagent_run_id}</code>
                             </div>
                           )}
                         </div>
                         {fullCmd && (
                           <div style={{ marginTop: 10 }}>
-                            <div className="row between" style={{ marginBottom: 4 }}>
-                              <span className="muted" style={{ fontSize: 12 }}>完整命令</span>
+                            <div className={cx("row between")} style={{ marginBottom: 4 }}>
+                              <span className={cx("muted")} style={{ fontSize: 12 }}>完整命令</span>
                               <button
                                 type="button"
-                                className="sup-step-link"
+                                className={cx("sup-step-link")}
                                 onClick={() => {
                                   try {
                                     void navigator.clipboard?.writeText(fullCmd);
@@ -1446,10 +1450,10 @@ export default function SubagentDrawer({
                                 {copiedFallbackCmd ? "已复制" : "复制命令"}
                               </button>
                             </div>
-                            <pre className="sup-pre sup-mono">{fullCmd}</pre>
+                            <pre className={cx("sup-pre sup-mono")}>{fullCmd}</pre>
                           </div>
                         )}
-                        <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+                        <div className={cx("muted")} style={{ fontSize: 12, marginTop: 10 }}>
                           {remoteOffline
                             ? "宿主机当前离线，连线后点击右上角刷新可拉取关联子代理完整输出。"
                             : "宿主机暂未保留该关联子代理的运行明细（可能已清理或尚未落盘），当前展示消息内缓存的审批信息。"}
@@ -1460,7 +1464,7 @@ export default function SubagentDrawer({
                 </div>
               </div>
             ) : (
-              <div className="muted sup-empty-pad">
+              <div className={cx("muted sup-empty-pad")}>
                 {loading ? "正在拉取子代理详情…" : "未找到该子代理记录"}
               </div>
             )}
@@ -1469,20 +1473,20 @@ export default function SubagentDrawer({
 
         {/* ===== Tab 2: 主管推理（0 子代理时也能直接看） ===== */}
         {topTab === "brain" && (
-          <div className="sup-drawer-body">
+          <div className={cx("sup-drawer-body")}>
             {currentStep && (
-              <div className={`sup-brain-live${currentStep.is_error ? " is-error" : ""}`}>
+              <div className={cx(`sup-brain-live${currentStep.is_error ? " is-error" : ""}`)}>
                 <strong>{currentStep.is_error ? "最近异常" : "当前步骤"}：</strong>
                 <span>{currentStep.label}</span>
-                {currentStep.detail && <div className="muted">{currentStep.detail}</div>}
+                {currentStep.detail && <div className={cx("muted")}>{currentStep.detail}</div>}
               </div>
             )}
             {loading && mergedBrainRuns.length === 0 ? (
-              <div className="muted sup-empty-pad">正在加载主管推理记录…</div>
+              <div className={cx("muted sup-empty-pad")}>正在加载主管推理记录…</div>
             ) : mergedBrainRuns.length === 0 ? (
-              <div className="muted sup-empty-pad">暂无主管唤醒记录</div>
+              <div className={cx("muted sup-empty-pad")}>暂无主管唤醒记录</div>
             ) : (
-              <ul className="sup-brain-list" role="list">
+              <ul className={cx("sup-brain-list")} role="list">
                 {mergedBrainRuns.map((run) => {
                   const th = formatThinkingBadge(
                     run.thinking_requested,
@@ -1497,17 +1501,17 @@ export default function SubagentDrawer({
                     return evText !== trimmedFinal;
                   });
                   return (
-                    <li key={run.id} className={`sup-brain-item${isErr ? " is-error" : ""}`}>
-                      <div className="row between" style={{ gap: 6 }}>
-                        <span className="sup-brain-head">
+                    <li key={run.id} className={cx(`sup-brain-item${isErr ? " is-error" : ""}`)}>
+                      <div className={cx("row between")} style={{ gap: 6 }}>
+                        <span className={cx("sup-brain-head")}>
                           {brainTriggerLabel(run.trigger_kind)}
                           {run.resumed ? " · 热复用" : " · 冷启动"}
                         </span>
-                        <span className={`sup-state-pill tone-${isErr ? "err" : stMeta.tone}`}>
+                        <span className={cx(`sup-state-pill tone-${isErr ? "err" : stMeta.tone}`)}>
                           {stMeta.label}
                         </span>
                       </div>
-                      <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
+                      <div className={cx("sup-task-row-sub")} style={{ marginTop: 4 }}>
                         {run.model && <span>{run.model}</span>}
                         {th && <span>{run.model ? `· ${th}` : th}</span>}
                         {run.started_at && run.finished_at && (() => {
@@ -1520,13 +1524,13 @@ export default function SubagentDrawer({
                         <span style={{ marginLeft: "auto" }}>{fmtShortTime(run.started_at)}</span>
                       </div>
                       {run.error_text && (
-                        <div className="sup-notice-err" style={{ marginTop: 6 }}>
+                        <div className={cx("sup-notice-err")} style={{ marginTop: 6 }}>
                           {run.error_text}
                         </div>
                       )}
                       {visibleEvents.length > 0 && (
                         <details
-                          className="sup-details"
+                          className={cx("sup-details")}
                           style={{ marginTop: 6 }}
                           open={Boolean(expandedBrainIds[run.id])}
                           onToggle={(e) => {
@@ -1538,11 +1542,11 @@ export default function SubagentDrawer({
                             );
                           }}
                         >
-                          <summary className="sup-sec-summary">
-                            <ChevronRightIcon size={12} className="sup-chev" />
+                          <summary className={cx("sup-sec-summary")}>
+                            <ChevronRightIcon size={12} className={cx("sup-chev")} />
                             <span>执行步骤 ({visibleEvents.length})</span>
                           </summary>
-                          <ul className="sup-brain-steps" role="list">
+                          <ul className={cx("sup-brain-steps")} role="list">
                             {visibleEvents.map((ev, evIdx) => {
                               const curTs = eventTsMs(ev);
                               const prevTs = evIdx > 0 ? eventTsMs(visibleEvents[evIdx - 1]) : null;
@@ -1565,18 +1569,18 @@ export default function SubagentDrawer({
                                   ? ev.payload.detail.trim().slice(0, 240)
                                   : "";
                               return (
-                                <li key={`${run.id}-${ev.seq}`} className="sup-brain-step-row">
-                                  <span className="sup-brain-ev-kind">
+                                <li key={`${run.id}-${ev.seq}`} className={cx("sup-brain-step-row")}>
+                                  <span className={cx("sup-brain-ev-kind")}>
                                     {brainEventKindLabel(ev.kind)}
                                   </span>
-                                  <span className="sup-brain-ev-text">
+                                  <span className={cx("sup-brain-ev-text")}>
                                     <span>{evMain}</span>
                                     {evDetail && (
-                                      <span className="sup-brain-ev-detail">{evDetail}</span>
+                                      <span className={cx("sup-brain-ev-detail")}>{evDetail}</span>
                                     )}
                                   </span>
                                   {(clock || deltaLabel) && (
-                                    <span className="sup-brain-ev-time">
+                                    <span className={cx("sup-brain-ev-time")}>
                                       {deltaLabel ? `${deltaLabel} · ${clock}` : clock}
                                     </span>
                                   )}
@@ -1587,7 +1591,7 @@ export default function SubagentDrawer({
                         </details>
                       )}
                       {run.final_text && (
-                        <pre className="sup-pre" style={{ marginTop: 6 }}>
+                        <pre className={cx("sup-pre")} style={{ marginTop: 6 }}>
                           {run.final_text}
                         </pre>
                       )}
@@ -1601,35 +1605,35 @@ export default function SubagentDrawer({
 
         {/* ===== Tab 3: 跨机委派 ===== */}
         {topTab === "delegations" && (
-          <div className="sup-drawer-body">
+          <div className={cx("sup-drawer-body")}>
             {loading && delegations.length === 0 ? (
-              <div className="muted sup-empty-pad">正在加载跨机委派…</div>
+              <div className={cx("muted sup-empty-pad")}>正在加载跨机委派…</div>
             ) : delegations.length === 0 ? (
-              <div className="muted sup-empty-pad">暂无跨机委派记录</div>
+              <div className={cx("muted sup-empty-pad")}>暂无跨机委派记录</div>
             ) : (
-              <ul className="sup-task-list" role="list">
+              <ul className={cx("sup-task-list")} role="list">
                 {delegations.map((d) => (
-                  <li key={d.id} className="sup-brain-item">
-                    <div className="row between" style={{ gap: 8 }}>
+                  <li key={d.id} className={cx("sup-brain-item")}>
+                    <div className={cx("row between")} style={{ gap: 8 }}>
                       <strong>{d.title || d.goal.slice(0, 40)}</strong>
                       <span
-                        className={`sup-state-pill tone-${subagentStateMeta(d.state).tone}`}
+                        className={cx(`sup-state-pill tone-${subagentStateMeta(d.state).tone}`)}
                       >
                         {subagentStateMeta(d.state).label}
                       </span>
                     </div>
-                    <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
+                    <div className={cx("sup-task-row-sub")} style={{ marginTop: 4 }}>
                       <span>跳数 L{d.hop_depth}</span>
                       <span style={{ marginLeft: "auto" }}>{fmtShortTime(d.updated_at)}</span>
                     </div>
-                    <div className="sup-task-row-prog">{d.goal}</div>
+                    <div className={cx("sup-task-row-prog")}>{d.goal}</div>
                     {d.result_summary && (
-                      <pre className="sup-pre" style={{ marginTop: 6 }}>
+                      <pre className={cx("sup-pre")} style={{ marginTop: 6 }}>
                         {d.result_summary}
                       </pre>
                     )}
                     {d.error_text && (
-                      <div className="sup-notice-err" style={{ marginTop: 6 }}>
+                      <div className={cx("sup-notice-err")} style={{ marginTop: 6 }}>
                         {d.error_text}
                       </div>
                     )}

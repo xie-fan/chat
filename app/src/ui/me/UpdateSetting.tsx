@@ -21,6 +21,10 @@ import {
   type ClientLatest,
 } from "../../update";
 import SetRow from "./SetRow";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const cx = bindStyles(styles);
 
 /** 「我」页：Tauri 壳里是应用更新；浏览器里是下载客户端（浏览器端刷新就是新版，不需要更新）。 */
 export default function UpdateSetting() {
@@ -46,7 +50,7 @@ function DownloadClient() {
         <>
           最新版本 {latest.version}
           {!mine && ` · 暂时没有 ${os} 版`}
-          <details className="set-more">
+          <details className={cx("set-more")}>
             <summary>其他平台</summary>
             {all.map((n) => (
               <div key={n}>
@@ -61,7 +65,7 @@ function DownloadClient() {
       }
     >
       {mine && (
-        <a className="btn primary" href={downloadUrl(mine)} download>
+        <a className={cx("btn primary")} href={downloadUrl(mine)} download>
           下载 {assetLabel(mine)} 版
         </a>
       )}
@@ -232,8 +236,8 @@ function ShellUpdate() {
           {android && flow.phase === "downloading" && (
             <div>
               {pct !== null && (
-                <div className="bk-progress">
-                  <div className="bk-progress-bar" style={{ width: `${pct}%` }} />
+                <div className={cx("bk-progress")}>
+                  <div className={cx("bk-progress-bar")} style={{ width: `${pct}%` }} />
                 </div>
               )}
               {apkProgressText(flow.received, flow.total)}
@@ -287,7 +291,7 @@ function ShellUpdate() {
         </button>
       )}
       {hasNew && macPackage && (
-        <button className="primary" onClick={() => {
+        <button className={cx("primary")} onClick={() => {
           void import("@tauri-apps/plugin-opener")
             .then(({ openUrl }) => openUrl(downloadUrl(macPackage)))
             .catch((e) => setHint(errText(e)));
@@ -299,24 +303,24 @@ function ShellUpdate() {
         !macPackage &&
         (android ? (
           flow.phase === "downloading" ? (
-            <button className="primary" disabled>
+            <button className={cx("primary")} disabled>
               下载中{pct === null ? "…" : ` ${pct}%`}
             </button>
           ) : flow.phase === "ready" ? (
             <button
-              className="primary"
+              className={cx("primary")}
               disabled={busy}
               onClick={() => void launchInstall(flow.name)}
             >
               安装
             </button>
           ) : (
-            <button className="primary" disabled={busy} onClick={() => void startApkUpdate()}>
+            <button className={cx("primary")} disabled={busy} onClick={() => void startApkUpdate()}>
               下载安装
             </button>
           )
         ) : (
-          <button className="primary" disabled={busy} onClick={() => void installDesktop()}>
+          <button className={cx("primary")} disabled={busy} onClick={() => void installDesktop()}>
             更新并重启
           </button>
         ))}

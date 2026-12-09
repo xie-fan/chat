@@ -3,6 +3,10 @@ import { auth } from "../../api";
 import { cropAvatarFile } from "../../avatar";
 import { setState, useApp } from "../../store";
 import Avatar from "../Avatar";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const cx = bindStyles(styles);
 
 /** 「我」页头像：点击选图 → 预览 → 确认上传，或移除。 */
 export default function AvatarSetting() {
@@ -72,17 +76,17 @@ export default function AvatarSetting() {
   };
 
   return (
-    <div className="avatar-setting">
+    <div className={cx("avatar-setting")}>
       <button
         type="button"
-        className="avatar-pick"
+        className={cx("avatar-pick")}
         title="更换头像"
         aria-label="更换头像"
         disabled={busy}
         onClick={() => inputRef.current?.click()}
       >
         {preview ? (
-          <img className="avatar lg avatar-preview" src={preview} alt="" />
+          <img className={cx("avatar lg avatar-preview")} src={preview} alt="" />
         ) : (
           <Avatar
             userId={s.me?.id}
@@ -100,10 +104,10 @@ export default function AvatarSetting() {
         hidden
         onChange={(e) => void onPick(e.target.files?.[0])}
       />
-      <div className="avatar-actions">
+      <div className={cx("avatar-actions")}>
         {preview ? (
           <>
-            <button className="primary" disabled={busy} onClick={() => void useIt()}>
+            <button className={cx("primary")} disabled={busy} onClick={() => void useIt()}>
               {busy ? "上传中…" : "使用这张"}
             </button>
             <button disabled={busy} onClick={clearPreview}>
@@ -112,12 +116,12 @@ export default function AvatarSetting() {
           </>
         ) : (
           s.me?.has_avatar && (
-            <button className="danger" disabled={busy} onClick={() => void remove()}>
+            <button className={cx("danger")} disabled={busy} onClick={() => void remove()}>
               {busy ? "处理中…" : "移除头像"}
             </button>
           )
         )}
-        {err && <div className="auth-err">{err}</div>}
+        {err && <div className={cx("auth-err")}>{err}</div>}
       </div>
     </div>
   );

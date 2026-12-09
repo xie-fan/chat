@@ -5,7 +5,7 @@ import { watchIdentity } from "./api";
 import { installFileDropGuard } from "./fileDrop";
 import { flushDrafts } from "./store";
 import { applyAccent, applyTheme, readAccentChoice, readThemeChoice } from "./theme";
-import "./styles.css";
+import "./styles/global.css";
 
 installFileDropGuard(window);
 

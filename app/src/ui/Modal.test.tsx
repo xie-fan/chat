@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DialogHost, alertDialog, confirmDialog, dismissAllDialogs } from "./Modal";
+import modalStyles from "./Modal.module.css";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -95,7 +96,7 @@ describe("In-app Modal（替代 window.confirm/alert）", () => {
     });
     const ok = $('[data-testid="modal-ok"]')!;
     expect(ok.textContent).toBe("解散");
-    expect(ok.className).toContain("danger-fill");
+    expect(ok.classList.contains(modalStyles["danger-fill"])).toBe(true);
   });
 
   it("排队：前一个未关闭时后一个等待", async () => {

@@ -23,6 +23,7 @@ import type {
 import { convPreview, stripMarkdownPreview } from "../chat/convPreview";
 import { canForward, copyTextFor, isPending } from "../chat/msgMenu";
 import ApprovalInlineBar from "./ApprovalInlineBar";
+import supStyles from "./supervisor.module.css";
 import IdentityProfileBinder, { reorderBindings } from "./IdentityProfileBinder";
 import ModelProfileManager from "./ModelProfileManager";
 import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
@@ -262,7 +263,7 @@ describe("SupervisorStepBar", () => {
       />,
     );
     const bar = el.querySelector('[data-testid="supervisor-step-bar"]')!;
-    expect(bar.classList.contains("is-clickable")).toBe(true);
+    expect(bar.classList.contains(supStyles["is-clickable"])).toBe(true);
     expect(bar.textContent).not.toContain("推理");
     const trigger = el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!;
     expect(trigger).toBeTruthy();
@@ -361,7 +362,7 @@ describe("ApprovalInlineBar", () => {
     await act(async () => {
       expandBtn!.click();
     });
-    expect(el.querySelector(".sup-appr-cmd-full")?.textContent).toBe(longCmd);
+    expect(el.querySelector(`.${supStyles["sup-appr-cmd-full"]}`)?.textContent).toBe(longCmd);
     expect(el.textContent).toContain("收起");
     expect(el.textContent).toContain("复制");
   });
@@ -383,7 +384,7 @@ describe("ApprovalInlineBar", () => {
     ) as HTMLButtonElement | undefined;
     expect(alwaysBtn).toBeTruthy();
     expect(alwaysBtn!.disabled).toBe(true);
-    expect(el.querySelector(".sup-appr-cwd")?.textContent).toBe("C:\\repo\\demo-repo");
+    expect(el.querySelector(`.${supStyles["sup-appr-cwd"]}`)?.textContent).toBe("C:\\repo\\demo-repo");
   });
 });
 

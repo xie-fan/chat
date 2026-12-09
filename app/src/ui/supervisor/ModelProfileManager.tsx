@@ -2,6 +2,10 @@ import { useId, useMemo, useState } from "react";
 import type { LocalAgent, ModelProfile, SubagentIdentity } from "../../types";
 import { PlusIcon, TrashIcon } from "../icons";
 import { isPiPreset, THINKING_LEVEL_OPTIONS } from "./supervisorMeta";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 export interface ModelProfileDraft {
   id?: string;
@@ -94,22 +98,22 @@ export function ModelProfileForm({
 
   return (
     <div
-      className={compact ? "sup-inline-profile-form" : "sup-fieldset"}
+      className={cx(compact ? "sup-inline-profile-form" : "sup-fieldset")}
       data-testid={compact ? "inline-model-profile-form" : "model-profile-form"}
     >
       {sharedWarning && (
-        <div className="sup-offline-banner" role="status" style={{ marginBottom: 8 }}>
+        <div className={cx("sup-offline-banner")} role="status" style={{ marginBottom: 8 }}>
           此档位正被 <strong>{refIdentityNames.length}</strong> 个子代理共用（
           {refIdentityNames.join("、")}），直接保存会同步生效；如需单独调整，请点「另存为新档位」。
         </div>
       )}
       {localErr && (
-        <div className="auth-err" role="alert" style={{ marginBottom: 8 }}>
+        <div className={cx("auth-err")} role="alert" style={{ marginBottom: 8 }}>
           {localErr}
         </div>
       )}
-      <div className="sup-form-grid">
-        <div className="sup-field">
+      <div className={cx("sup-form-grid")}>
+        <div className={cx("sup-field")}>
           <label htmlFor={`${idPrefix}-pname`}>档位名称 *</label>
           <input
             id={`${idPrefix}-pname`}
@@ -118,7 +122,7 @@ export function ModelProfileForm({
             placeholder="如：Codex 深度 / Antigravity"
           />
         </div>
-        <div className="sup-field">
+        <div className={cx("sup-field")}>
           <label htmlFor={`${idPrefix}-pdesc`}>简介（可选）</label>
           <input
             id={`${idPrefix}-pdesc`}
@@ -128,8 +132,8 @@ export function ModelProfileForm({
           />
         </div>
       </div>
-      <div className="sup-profile-row-3">
-        <div className="sup-field">
+      <div className={cx("sup-profile-row-3")}>
+        <div className={cx("sup-field")}>
           <label htmlFor={`${idPrefix}-pagent`}>底层 Agent (Harness) *</label>
           <select
             id={`${idPrefix}-pagent`}
@@ -153,7 +157,7 @@ export function ModelProfileForm({
             ))}
           </select>
         </div>
-        <div className="sup-field">
+        <div className={cx("sup-field")}>
           <label htmlFor={`${idPrefix}-pmodel`}>模型</label>
           {modelOpts.length > 0 ? (
             <>
@@ -202,7 +206,7 @@ export function ModelProfileForm({
             />
           )}
         </div>
-        <div className="sup-field">
+        <div className={cx("sup-field")}>
           <label htmlFor={`${idPrefix}-pthink`}>思考强度</label>
           <select
             id={`${idPrefix}-pthink`}
@@ -239,16 +243,16 @@ export function ModelProfileForm({
         </div>
       </div>
       {chosenIsPi && (
-        <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+        <div className={cx("muted")} style={{ fontSize: 11.5, marginTop: 6 }}>
           提示：Pi (RPC) 协议不支持 MCP 注入；子代理绑定此档位时不会清空自定义 MCP，运行时命中此档位会自动跳过 MCP。
         </div>
       )}
-      <div className="row between" style={{ gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+      <div className={cx("row between")} style={{ gap: 8, marginTop: 10, flexWrap: "wrap" }}>
         <div>
           {isEditingExisting && !compact && (
             <button
               type="button"
-              className="btn-ghost sup-mini-btn"
+              className={cx("btn-ghost sup-mini-btn")}
               disabled={busy}
               data-testid="save-as-new-profile-btn"
               onClick={() => void triggerSave(true)}
@@ -257,10 +261,10 @@ export function ModelProfileForm({
             </button>
           )}
         </div>
-        <div className="row" style={{ gap: 6 }}>
+        <div className={cx("row")} style={{ gap: 6 }}>
           <button
             type="button"
-            className="btn-ghost sup-mini-btn"
+            className={cx("btn-ghost sup-mini-btn")}
             disabled={busy}
             onClick={onCancel}
           >
@@ -268,7 +272,7 @@ export function ModelProfileForm({
           </button>
           <button
             type="button"
-            className="btn-primary sup-mini-btn"
+            className={cx("btn-primary sup-mini-btn")}
             disabled={busy}
             data-testid={compact ? "inline-save-profile-btn" : "save-model-profile-btn"}
             onClick={() => void triggerSave(false)}
@@ -318,15 +322,15 @@ export default function ModelProfileManager({
   };
 
   return (
-    <div className="sup-form-stack">
-      <div className="row between" style={{ gap: 8 }}>
-        <span className="muted" style={{ fontSize: 12.5 }}>
+    <div className={cx("sup-form-stack")}>
+      <div className={cx("row between")} style={{ gap: 8 }}>
+        <span className={cx("muted")} style={{ fontSize: 12.5 }}>
           将 <strong>Agent (Harness) + 模型 + 思考强度</strong> 抽成可复用档位；多个子代理可共用同一档位，改一处全部生效。
         </span>
         {!editing && (
           <button
             type="button"
-            className="btn-primary sup-mini-btn"
+            className={cx("btn-primary sup-mini-btn")}
             data-testid="new-model-profile-btn"
             disabled={agents.length === 0}
             title={agents.length === 0 ? "请先在「我 → Agent 设置」添加本机 Agent" : undefined}
@@ -338,7 +342,7 @@ export default function ModelProfileManager({
       </div>
 
       {agents.length === 0 && (
-        <div className="sup-offline-banner" role="status">
+        <div className={cx("sup-offline-banner")} role="status">
           尚未配置任何本机 Agent。请先到「我 → Agent 设置」添加 Codex CLI / Antigravity / Claude Code 等执行器。
         </div>
       )}
@@ -354,31 +358,31 @@ export default function ModelProfileManager({
           onCancel={() => setEditing(null)}
         />
       ) : profiles.length === 0 ? (
-        <div className="muted sup-empty-pad">
+        <div className={cx("muted sup-empty-pad")}>
           还没有模型档位。点击「新建档位」创建例如「Codex 深度」「Antigravity 标准」，然后在「子代理」中按主备顺序挂载。
         </div>
       ) : (
-        <ul className="sup-task-list" role="list">
+        <ul className={cx("sup-task-list")} role="list">
           {profiles.map((prof) => {
             const ag = agents.find((a) => a.id === prof.agent_id);
             const refs = refsByProfile.get(prof.id) ?? [];
             const isPi = ag ? isPiPreset(ag.preset, ag.cmd) : false;
             const effectiveModel = prof.model.trim() || ag?.default_model || "";
             return (
-              <li key={prof.id} className="sup-brain-item" data-testid={`profile-item-${prof.id}`}>
-                <div className="row between" style={{ gap: 8 }}>
+              <li key={prof.id} className={cx("sup-brain-item")} data-testid={`profile-item-${prof.id}`}>
+                <div className={cx("row between")} style={{ gap: 8 }}>
                   <div>
                     <strong>{prof.name}</strong>
                     {prof.description && (
-                      <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                      <span className={cx("muted")} style={{ marginLeft: 8, fontSize: 12 }}>
                         {prof.description}
                       </span>
                     )}
                   </div>
-                  <div className="sup-card-actions">
+                  <div className={cx("sup-card-actions")}>
                     <button
                       type="button"
-                      className="btn-ghost sup-mini-btn"
+                      className={cx("btn-ghost sup-mini-btn")}
                       onClick={() =>
                         setEditing({
                           id: prof.id,
@@ -394,7 +398,7 @@ export default function ModelProfileManager({
                     </button>
                     <button
                       type="button"
-                      className="icon-btn"
+                      className={cx("icon-btn")}
                       aria-label={`删除档位 ${prof.name}`}
                       title={
                         refs.length > 0
@@ -408,17 +412,17 @@ export default function ModelProfileManager({
                     </button>
                   </div>
                 </div>
-                <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                  <span className={`acp-chip${!ag ? " is-warn" : ""}`}>
+                <div className={cx("row")} style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  <span className={cx(`acp-chip${!ag ? " is-warn" : ""}`)}>
                     {ag ? `${ag.name} (${ag.preset})` : `Agent 缺失 (${prof.agent_id.slice(0, 8)})`}
                   </span>
-                  <span className="acp-chip">
+                  <span className={cx("acp-chip")}>
                     {effectiveModel ? `模型: ${effectiveModel}` : "模型: 默认"}
                   </span>
-                  <span className="acp-chip">思考: {prof.thinking_level || "默认"}</span>
-                  {isPi && <span className="acp-chip is-warn">不支持 MCP</span>}
+                  <span className={cx("acp-chip")}>思考: {prof.thinking_level || "默认"}</span>
+                  {isPi && <span className={cx("acp-chip is-warn")}>不支持 MCP</span>}
                   <span
-                    className={`acp-chip${refs.length > 0 ? " is-accent" : " is-muted"}`}
+                    className={cx(`acp-chip${refs.length > 0 ? " is-accent" : " is-muted"}`)}
                     title={refs.length > 0 ? `引用子代理：${refs.join("、")}` : "暂未被子代理引用"}
                   >
                     {refs.length > 0 ? `被 ${refs.length} 个子代理共用` : "未引用"}

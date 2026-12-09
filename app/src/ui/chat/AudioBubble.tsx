@@ -3,6 +3,10 @@ import { files } from "../../api";
 import type { AttachmentView } from "../../types";
 import { useAttachmentAccess } from "./attachmentAccess";
 import { audioBubbleWidth, formatVoiceDuration } from "./voice";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 /** 同一时间只播放一条语音。 */
 let current: HTMLAudioElement | null = null;
@@ -80,20 +84,20 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
   };
 
   return (
-    <div className="voice-bubble" style={{ width: audioBubbleWidth(duration) }} data-voice="1">
+    <div className={cx("voice-bubble")} style={{ width: audioBubbleWidth(duration) }} data-voice="1">
       <button
         type="button"
-        className="voice-play"
+        className={cx("voice-play")}
         aria-label={playing ? "暂停语音" : "播放语音"}
         title={error ? "语音暂时无法播放，请重试" : undefined}
         onClick={() => void toggle()}
       >
         {playing ? "暂停" : "播放"}
       </button>
-      <span className="voice-track" aria-hidden>
+      <span className={cx("voice-track")} aria-hidden>
         <i style={{ width: `${Math.min(100, progress * 100)}%` }} />
       </span>
-      <span className="voice-dur">{formatVoiceDuration(duration, "bubble")}</span>
+      <span className={cx("voice-dur")}>{formatVoiceDuration(duration, "bubble")}</span>
       <audio key={att.id} ref={audioRef} preload="none" />
     </div>
   );

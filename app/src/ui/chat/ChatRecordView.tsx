@@ -11,6 +11,10 @@ import {
   recordTitle,
 } from "./chatRecord";
 import { Z } from "./layers";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 // ===== MF2 聊天记录卡片 + 查看页 =====
 // 快照（RecordItem/嵌套 record）只活在本组件 props/调用方 state 里：
@@ -35,7 +39,7 @@ export function ChatRecordCard({
   const lines = recordCardLines(m.record_preview);
   return (
     <div
-      className="record-card"
+      className={cx("record-card")}
       data-testid="record-card"
       role="button"
       tabIndex={0}
@@ -51,25 +55,25 @@ export function ChatRecordCard({
         }
       }}
     >
-      <div className="rc-title" title={title}>
+      <div className={cx("rc-title")} title={title}>
         {title}
       </div>
-      <div className="rc-lines">
+      <div className={cx("rc-lines")}>
         {lines.map((l, i) => (
-          <div key={i} className="rc-line">
-            <span className="rc-sender">{l.sender}</span>
-            <span className="rc-sep">：</span>
-            <span className="rc-text">{l.text}</span>
+          <div key={i} className={cx("rc-line")}>
+            <span className={cx("rc-sender")}>{l.sender}</span>
+            <span className={cx("rc-sep")}>：</span>
+            <span className={cx("rc-text")}>{l.text}</span>
           </div>
         ))}
       </div>
-      <div className="rc-divider" />
-      <div className="rc-foot">
-        <span className="rc-tag">聊天记录</span>
+      <div className={cx("rc-divider")} />
+      <div className={cx("rc-foot")}>
+        <span className={cx("rc-tag")}>聊天记录</span>
         {/* 移动端没有长按菜单（MM2 留给系统文本选择）：卡片自带 ⋯ 入口开动作面板 */}
         <button
           type="button"
-          className="record-more"
+          className={cx("record-more")}
           data-testid="record-more"
           aria-label="更多操作"
           onClick={(e) => {
@@ -115,7 +119,7 @@ function RecordRow({
 
   if (it.kind === "chat_record" && it.record) {
     body = (
-      <div className="rv-nested">
+      <div className={cx("rv-nested")}>
         <b>{it.record.title}</b>
         <i>聊天记录 · {it.record.count} 条</i>
       </div>
@@ -127,10 +131,10 @@ function RecordRow({
       att.width != null && att.height != null ? imageBubbleSize(att.width, att.height) : null;
     body = (
       <AttachmentImage
-        className="rv-img"
+        className={cx("rv-img")}
         attachment={att}
         style={dim && dim.width ? { width: dim.width, height: dim.height } : undefined}
-        fallback={<span className="rv-att-ph">🖼 {att.file_name}</span>}
+        fallback={<span className={cx("rv-att-ph")}>🖼 {att.file_name}</span>}
       />
     );
     clickable = true;
@@ -140,9 +144,9 @@ function RecordRow({
     body = <AudioBubble att={att} />;
   } else if (att && it.kind === "file") {
     body = (
-      <span className="rv-file">
-        <span className="file-ic">📄</span>
-        <span className="file-meta">
+      <span className={cx("rv-file")}>
+        <span className={cx("file-ic")}>📄</span>
+        <span className={cx("file-meta")}>
           <b>{att.file_name}</b>
           <i>{att.mime}</i>
         </span>
@@ -152,7 +156,7 @@ function RecordRow({
     onOpen = () => onPreview(att);
   } else if (att) {
     // 其它带附件 kind：展示文件名入口（按预览打开）
-    body = <span className="rv-file">📎 {att.file_name}</span>;
+    body = <span className={cx("rv-file")}>📎 {att.file_name}</span>;
     clickable = true;
     onOpen = () => onPreview(att);
   } else {
@@ -162,7 +166,7 @@ function RecordRow({
 
   return (
     <div
-      className={`rv-item ${clickable ? "clickable" : ""}`}
+      className={cx(`rv-item ${clickable ? "clickable" : ""}`)}
       onClick={onOpen}
       {...(clickable ? { "data-own-action": true } : {})}
     >
@@ -173,12 +177,12 @@ function RecordRow({
         hasAvatar={it.has_avatar}
         size="sm"
       />
-      <div className="rv-item-main">
-        <div className="rv-item-meta">
-          <span className="rv-sender">{it.sender_name}</span>
-          <span className="rv-time">{recordItemTime(it.created_at)}</span>
+      <div className={cx("rv-item-main")}>
+        <div className={cx("rv-item-meta")}>
+          <span className={cx("rv-sender")}>{it.sender_name}</span>
+          <span className={cx("rv-time")}>{recordItemTime(it.created_at)}</span>
         </div>
-        <div className="rv-item-body">{body}</div>
+        <div className={cx("rv-item-body")}>{body}</div>
       </div>
     </div>
   );
@@ -205,18 +209,18 @@ export default function ChatRecordView({
   const top = view.levels[view.levels.length - 1];
   return (
     // Z.recordView：查看页在一切弹窗之下（记录内预览/转发弹窗都要压过它）
-    <div className="rv-mask" style={{ zIndex: Z.recordView }} onClick={onClose}>
-      <div className="record-view" data-testid="record-view" onClick={(e) => e.stopPropagation()}>
-        <div className="rv-head">
+    <div className={cx("rv-mask")} style={{ zIndex: Z.recordView }} onClick={onClose}>
+      <div className={cx("record-view")} data-testid="record-view" onClick={(e) => e.stopPropagation()}>
+        <div className={cx("rv-head")}>
           {view.levels.length > 1 && (
-            <button type="button" className="icon-btn rv-back" data-testid="record-back" onClick={onPopLevel} aria-label="返回上一层">
+            <button type="button" className={cx("icon-btn rv-back")} data-testid="record-back" onClick={onPopLevel} aria-label="返回上一层">
               ‹
             </button>
           )}
-          <span className="rv-title">{view.error ? "聊天记录" : (top?.title ?? "聊天记录")}</span>
+          <span className={cx("rv-title")}>{view.error ? "聊天记录" : (top?.title ?? "聊天记录")}</span>
           <button
             type="button"
-            className="icon-btn"
+            className={cx("icon-btn")}
             data-testid="record-close"
             aria-label="关闭"
             onClick={onClose}
@@ -224,18 +228,18 @@ export default function ChatRecordView({
             ✕
           </button>
         </div>
-        <div className="rv-body">
+        <div className={cx("rv-body")}>
           {view.error ? (
-            <div className="rv-err" data-testid="record-unavailable">
+            <div className={cx("rv-err")} data-testid="record-unavailable">
               聊天记录不可用
             </div>
           ) : view.loading ? (
-            <div className="rv-err">加载中…</div>
+            <div className={cx("rv-err")}>加载中…</div>
           ) : (
             top &&
             recordSections(top.items).map((sec) => (
               <div key={sec.dayKey}>
-                {sec.dayLabel && <div className="rv-day">{sec.dayLabel}</div>}
+                {sec.dayLabel && <div className={cx("rv-day")}>{sec.dayLabel}</div>}
                 {sec.items.map((it, i) => (
                   <RecordRow
                     key={i}

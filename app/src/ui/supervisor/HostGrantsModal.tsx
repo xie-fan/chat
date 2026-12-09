@@ -5,6 +5,10 @@ import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import Avatar from "../Avatar";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
 import { hostRoleLabel, hostRoleRank } from "./supervisorMeta";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 function formatGrantError(e: unknown, fallback: string): string {
   if (e instanceof ApiError && e.status === 409 && e.code === "last_owner") {
@@ -138,38 +142,38 @@ export default function HostGrantsModal({
   };
 
   return (
-    <div className="acp-modal-mask" onClick={onClose}>
+    <div className={cx("acp-modal-mask")} onClick={onClose}>
       <div
-        className="acp-modal sup-modal"
+        className={cx("acp-modal sup-modal")}
         role="dialog"
         aria-modal="true"
         aria-label={`@${host.name} 团队授权`}
         data-testid="host-grants-modal"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="st-card-head">
+        <div className={cx("st-card-head")}>
           <div>
             <h3>团队授权 · @{host.name}</h3>
-            <div className="st-card-sub">
+            <div className={cx("st-card-sub")}>
               Owner 可管理授权/主管/凭据；Operator 可执行任务与审批；Viewer 仅可查看过程
             </div>
           </div>
-          <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
+          <button type="button" className={cx("icon-btn")} aria-label="关闭" onClick={onClose}>
             <XIcon size={16} />
           </button>
         </div>
 
-        {err && <div className="auth-err">{err}</div>}
+        {err && <div className={cx("auth-err")}>{err}</div>}
 
         {isOwner && (
-          <div className="sup-grant-add">
-            <div className="row" style={{ gap: 8 }}>
-              <div className="conv-search-bar" style={{ flex: 1 }}>
-                <span className="conv-search-icon">
+          <div className={cx("sup-grant-add")}>
+            <div className={cx("row")} style={{ gap: 8 }}>
+              <div className={cx("conv-search-bar")} style={{ flex: 1 }}>
+                <span className={cx("conv-search-icon")}>
                   <SearchIcon size={14} />
                 </span>
                 <input
-                  className="search"
+                  className={cx("search")}
                   placeholder="搜索用户名或昵称添加成员"
                   value={q}
                   onChange={(e) => setQ(e.target.value)}
@@ -177,7 +181,7 @@ export default function HostGrantsModal({
                 />
               </div>
               <select
-                className="acp-select"
+                className={cx("acp-select")}
                 aria-label="授予角色"
                 value={newRole}
                 onChange={(e) => setNewRole(e.target.value as HostRole)}
@@ -188,7 +192,7 @@ export default function HostGrantsModal({
               </select>
               <button
                 type="button"
-                className="btn-accent"
+                className={cx("btn-accent")}
                 disabled={searching || !q.trim()}
                 onClick={() => void runSearch()}
               >
@@ -197,14 +201,14 @@ export default function HostGrantsModal({
             </div>
 
             {candidates !== null && (
-              <div className="sup-grant-results">
+              <div className={cx("sup-grant-results")}>
                 {candidates.length === 0 ? (
-                  <div className="muted" style={{ fontSize: 12, padding: "6px 2px" }}>
+                  <div className={cx("muted")} style={{ fontSize: 12, padding: "6px 2px" }}>
                     没有可添加的匹配用户
                   </div>
                 ) : (
                   candidates.map((u) => (
-                    <div key={u.id} className="sup-grant-row">
+                    <div key={u.id} className={cx("sup-grant-row")}>
                       <Avatar
                         size="sm"
                         userId={u.id}
@@ -212,15 +216,15 @@ export default function HostGrantsModal({
                         avatarVersion={u.avatar_version}
                         hasAvatar={u.has_avatar}
                       />
-                      <div className="grow" style={{ minWidth: 0 }}>
-                        <div className="sup-grant-name">{u.display_name}</div>
-                        <div className="muted" style={{ fontSize: 12 }}>
+                      <div className={cx("grow")} style={{ minWidth: 0 }}>
+                        <div className={cx("sup-grant-name")}>{u.display_name}</div>
+                        <div className={cx("muted")} style={{ fontSize: 12 }}>
                           @{u.username}
                         </div>
                       </div>
                       <button
                         type="button"
-                        className="btn-accent sup-mini-btn"
+                        className={cx("btn-accent sup-mini-btn")}
                         disabled={busyId === u.id}
                         onClick={() => void addMember(u)}
                       >
@@ -234,17 +238,17 @@ export default function HostGrantsModal({
           </div>
         )}
 
-        <div className="sup-grant-list">
+        <div className={cx("sup-grant-list")}>
           {loading && grants.length === 0 ? (
-            <div className="muted sup-empty-pad">正在加载授权列表…</div>
+            <div className={cx("muted sup-empty-pad")}>正在加载授权列表…</div>
           ) : grants.length === 0 ? (
-            <div className="muted sup-empty-pad">暂无授权记录</div>
+            <div className={cx("muted sup-empty-pad")}>暂无授权记录</div>
           ) : (
             grants.map((g) => {
               const isMe = g.user.id === s.me?.id;
               const hideDelete = isMe || g.role === "owner";
               return (
-                <div key={g.user.id} className="sup-grant-row">
+                <div key={g.user.id} className={cx("sup-grant-row")}>
                   <Avatar
                     size="sm"
                     userId={g.user.id}
@@ -252,23 +256,23 @@ export default function HostGrantsModal({
                     avatarVersion={g.user.avatar_version}
                     hasAvatar={g.user.has_avatar}
                   />
-                  <div className="grow" style={{ minWidth: 0 }}>
-                    <div className="sup-grant-name">
+                  <div className={cx("grow")} style={{ minWidth: 0 }}>
+                    <div className={cx("sup-grant-name")}>
                       {g.user.display_name}
                       {isMe && (
-                        <span className="acp-chip" style={{ marginLeft: 6 }}>
+                        <span className={cx("acp-chip")} style={{ marginLeft: 6 }}>
                           我
                         </span>
                       )}
                     </div>
-                    <div className="muted" style={{ fontSize: 12 }}>
+                    <div className={cx("muted")} style={{ fontSize: 12 }}>
                       @{g.user.username}
                     </div>
                   </div>
                   {isOwner ? (
                     <>
                       <select
-                        className="acp-select"
+                        className={cx("acp-select")}
                         aria-label={`${g.user.username} 角色`}
                         value={g.role}
                         disabled={busyId === g.user.id}
@@ -283,7 +287,7 @@ export default function HostGrantsModal({
                       {!hideDelete ? (
                         <button
                           type="button"
-                          className="icon-btn"
+                          className={cx("icon-btn")}
                           title="移除授权"
                           aria-label={`移除 ${g.user.username}`}
                           disabled={busyId === g.user.id}
@@ -296,7 +300,7 @@ export default function HostGrantsModal({
                       )}
                     </>
                   ) : (
-                    <span className="acp-chip">{hostRoleLabel(g.role)}</span>
+                    <span className={cx("acp-chip")}>{hostRoleLabel(g.role)}</span>
                   )}
                 </div>
               );
