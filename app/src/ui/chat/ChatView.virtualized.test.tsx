@@ -3,13 +3,16 @@ import { act, Profiler } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
-import { convs } from "../../api";
+import { convs, files, polls } from "../../api";
 import { getDraft, getState, resetSessionState, setState } from "../../store";
-import type { ConversationView, MessageView } from "../../types";
+import type { AttachmentView, ConversationView, MessageView } from "../../types";
 import ChatScreen from "../ChatScreen";
+import AudioBubble, { stopActiveAudio } from "./AudioBubble";
 import ChatView from "./ChatView";
 import ConvList from "./ConvList";
 import MessageTimeline from "./MessageTimeline";
+import PollCard from "./PollCard";
+import { useTimelineScroll } from "./useTimelineScroll";
 
 function makeMessage(convId: string, seq: number, overrides: Partial<MessageView> = {}): MessageView {
   return {
@@ -95,6 +98,8 @@ describe("ChatView virtualized timeline & isolated typing", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    stopActiveAudio();
     setState(resetSessionState());
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -451,6 +456,368 @@ describe("ChatView virtualized timeline & isolated typing", () => {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       });
       expect(host.querySelector('[data-testid="ms-bar"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("applies TanStack scrollToFn adjustments when an item above viewport grows", async () => {
+    let exposedVirtualizer: ReturnType<typeof useTimelineScroll>["virtualizer"] | null = null;
+    const msgs = Array.from({ length: 100 }, (_, i) => makeMessage("c1", i + 1));
+
+    function Harness() {
+      const api = useTimelineScroll({
+        convId: "c1",
+        displayMsgs: msgs,
+        hasMore: false,
+        loadingMore: false,
+        onLoadMore: async () => 0,
+        fetchRangeForJump: async () => true,
+        bottomStickKey: "",
+      });
+      exposedVirtualizer = api.virtualizer;
+      return <div ref={api.scrollRef} className="msg-scroll" />;
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<Harness />);
+      });
+      const el = host.querySelector(".msg-scroll") as HTMLDivElement;
+      expect(exposedVirtualizer).not.toBeNull();
+
+      // Call scrollToFn directly with adjustments as TanStack does on above-viewport size growth
+      await act(async () => {
+        exposedVirtualizer!.options.scrollToFn(
+          4000,
+          { adjustments: 294, behavior: "auto" },
+          exposedVirtualizer!,
+        );
+      });
+      expect(el.scrollTop).toBe(4294);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("re-aligns by fixed message ID when older messages are prepended before secondary alignment fires", async () => {
+    vi.useFakeTimers();
+    let apiRef: ReturnType<typeof useTimelineScroll> | null = null;
+
+    function Harness({ list }: { list: MessageView[] }) {
+      const api = useTimelineScroll({
+        convId: "c1",
+        displayMsgs: list,
+        hasMore: true,
+        loadingMore: false,
+        onLoadMore: async () => 0,
+        fetchRangeForJump: async () => true,
+        bottomStickKey: "",
+      });
+      apiRef = api;
+      return <div ref={api.scrollRef} className="msg-scroll" />;
+    }
+
+    const initial = Array.from({ length: 50 }, (_, i) => makeMessage("c1", 51 + i));
+    const prepended = [
+      ...Array.from({ length: 20 }, (_, i) => makeMessage("c1", 31 + i)),
+      ...initial,
+    ];
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<Harness list={initial} />);
+      });
+
+      const scrollSpy = vi.spyOn(apiRef!.virtualizer, "scrollToIndex");
+
+      // Jump to m-60, which is initially at index 9
+      await act(async () => {
+        await apiRef!.jumpToMessage("m-60", 60);
+      });
+      expect(scrollSpy).toHaveBeenCalledWith(9, { align: "center" });
+
+      // Before the 60ms refinement fires, 20 older messages are prepended -> m-60 is now at index 29
+      await act(async () => {
+        root.render(<Harness list={prepended} />);
+      });
+
+      scrollSpy.mockClear();
+      await act(async () => {
+        vi.advanceTimersByTime(65);
+      });
+
+      // Refinement must re-locate m-60 at its new index (29), not stale index 9
+      expect(scrollSpy).toHaveBeenCalledWith(29, { align: "center" });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("clears pending jump state on failed fetch or missing target so subsequent loadMore preserves scroll anchor", async () => {
+    const conv = makeConv("c1", 100);
+    const initialMsgs = Array.from({ length: 50 }, (_, i) => makeMessage("c1", 51 + i));
+    const olderMsgs = Array.from({ length: 50 }, (_, i) => makeMessage("c1", 1 + i));
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const messagesSpy = vi.spyOn(convs, "messages").mockImplementation(async (_id, opts) => {
+      if (opts?.after_seq !== undefined) {
+        throw new Error("network error");
+      }
+      return { messages: olderMsgs, has_more: false };
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        setState({
+          me: { id: "u1", username: "alice", display_name: "Alice", role: "user", last_seen_at: null },
+          conversations: [conv],
+          activeConv: "c1",
+          messages: { c1: initialMsgs },
+          hasMore: { c1: true },
+          historyLoaded: { c1: true },
+        });
+        root.render(<ChatView />);
+      });
+
+      const scrollEl = host.querySelector(".msg-scroll") as HTMLDivElement;
+      Object.defineProperty(scrollEl, "clientHeight", { configurable: true, value: 600 });
+      Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, value: 4000 });
+
+      // Trigger jump to a message whose history fetch fails
+      await act(async () => {
+        setState({ pendingJump: { convId: "c1", messageId: "m-missing", seq: 10 } });
+      });
+      await vi.waitFor(() =>
+        expect(messagesSpy).toHaveBeenCalledWith("c1", expect.objectContaining({ after_seq: 0 })),
+      );
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Subsequent normal upward loadMore must still preserve scroll anchor offset
+      scrollEl.scrollTop = 10;
+      await act(async () => {
+        scrollEl.dispatchEvent(new Event("scroll"));
+      });
+
+      await vi.waitFor(() =>
+        expect(messagesSpy).toHaveBeenCalledWith("c1", { before_seq: 51, limit: 50 }),
+      );
+      await vi.waitFor(() => expect(getState().messages.c1?.length).toBe(100));
+      await vi.waitFor(() => expect(scrollEl.scrollTop).toBeGreaterThan(1000));
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("completes poll vote and clears busy state even when PollCard unmounts out of virtual range", async () => {
+    const conv = makeConv("c1", 1);
+    const pollMsg = makeMessage("c1", 1, {
+      id: "m-poll",
+      kind: "poll",
+      content: "Lunch?",
+      poll: {
+        question: "Lunch?",
+        allow_multiple: false,
+        anonymous: false,
+        closed_at: null,
+        expired: false,
+        expires_at: null,
+        version: 1,
+        total_voters: 0,
+        my_option_ids: [],
+        options: [{ id: "opt-1", index: 0, label: "Ramen", count: 0, voters: [] }],
+      },
+    });
+    const updatedPollMsg: MessageView = {
+      ...pollMsg,
+      edit_version: 1,
+      poll: {
+        ...pollMsg.poll!,
+        version: 2,
+        total_voters: 1,
+        my_option_ids: ["opt-1"],
+        options: [{ id: "opt-1", index: 0, label: "Ramen", count: 1, voters: ["u1"] }],
+      },
+    };
+
+    let resolveVote!: (m: MessageView) => void;
+    vi.spyOn(polls, "vote").mockImplementation(
+      () => new Promise<MessageView>((resolve) => { resolveVote = resolve; }),
+    );
+
+    setState({
+      me: { id: "u1", username: "alice", display_name: "Alice", role: "user", last_seen_at: null },
+      conversations: [conv],
+      activeConv: "c1",
+      messages: { c1: [pollMsg] },
+    });
+
+    let busy = false;
+    const setBusy = vi.fn((v: boolean) => { busy = v; });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <PollCard m={pollMsg} conv={conv} members={[]} busy={busy} setBusy={setBusy} onErr={() => {}} />,
+        );
+      });
+
+      // Click option -> vote request in flight, busy becomes true
+      const optBtn = host.querySelector(".poll-opt") as HTMLButtonElement;
+      await act(async () => {
+        optBtn.click();
+      });
+      expect(busy).toBe(true);
+
+      // Simulate virtualized row unmounting while vote request is still in flight
+      await act(async () => {
+        root.render(<div />);
+      });
+
+      // Vote resolves while row is unmounted
+      await act(async () => {
+        resolveVote(updatedPollMsg);
+      });
+
+      // Message state updated and busy cleared
+      expect(busy).toBe(false);
+      expect(getState().messages.c1?.[0]?.poll?.total_voters).toBe(1);
+      expect(getState().messages.c1?.[0]?.poll?.my_option_ids).toEqual(["opt-1"]);
+
+      // Remount when scrolled back -> button is enabled and reflects vote
+      await act(async () => {
+        root.render(
+          <PollCard
+            m={getState().messages.c1![0]}
+            conv={conv}
+            members={[]}
+            busy={busy}
+            setBusy={setBusy}
+            onErr={() => {}}
+          />,
+        );
+      });
+      const remountedBtn = host.querySelector(".poll-opt") as HTMLButtonElement;
+      expect(remountedBtn.disabled).toBe(false);
+      expect(remountedBtn.className).toContain("mine");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("keeps AudioBubble playing and preserves progress across virtualized unmount and remount", async () => {
+    const att: AttachmentView = {
+      id: "voice-1",
+      file_name: "voice.ogg",
+      mime: "audio/ogg",
+      size: 12000,
+      duration_ms: 10000,
+    };
+
+    vi.spyOn(files, "access").mockResolvedValue({
+      url: "https://example.test/voice-1.ogg",
+      expiresAt: Date.now() + 300_000,
+    });
+
+    // Stub Audio so we can observe pause/play/currentTime deterministically in happy-dom
+    class FakeAudio extends EventTarget {
+      src = "";
+      preload = "";
+      paused = true;
+      ended = false;
+      currentTime = 0;
+      duration = 10;
+      pauseCalls = 0;
+      play = vi.fn(async () => {
+        this.paused = false;
+        this.dispatchEvent(new Event("play"));
+      });
+      pause = vi.fn(() => {
+        this.pauseCalls++;
+        this.paused = true;
+        this.dispatchEvent(new Event("pause"));
+      });
+    }
+
+    const instances: FakeAudio[] = [];
+    vi.stubGlobal(
+      "Audio",
+      class extends FakeAudio {
+        constructor() {
+          super();
+          instances.push(this);
+        }
+      },
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<AudioBubble att={att} />);
+      });
+
+      const playBtn = host.querySelector(".voice-play") as HTMLButtonElement;
+      await act(async () => {
+        playBtn.click();
+      });
+
+      await vi.waitFor(() => expect(instances.length).toBe(1));
+      const audio = instances[0];
+      expect(audio.paused).toBe(false);
+      expect(playBtn.textContent).toBe("暂停");
+
+      // Advance playback to 4s (40%)
+      await act(async () => {
+        audio.currentTime = 4;
+        audio.dispatchEvent(new Event("timeupdate"));
+      });
+
+      // Unmount row (scrolled out of virtual range) -> audio must NOT pause
+      await act(async () => {
+        root.render(<div />);
+      });
+      expect(audio.paused).toBe(false);
+      expect(audio.pauseCalls).toBe(0);
+
+      // Progress advances while unmounted to 6s (60%)
+      audio.currentTime = 6;
+      audio.dispatchEvent(new Event("timeupdate"));
+
+      // Remount when scrolled back -> still playing at 60% without creating a second Audio
+      await act(async () => {
+        root.render(<AudioBubble att={att} />);
+      });
+      expect(instances.length).toBe(1);
+      const remountedBtn = host.querySelector(".voice-play") as HTMLButtonElement;
+      const trackBar = host.querySelector(".voice-track i") as HTMLElement;
+      expect(remountedBtn.textContent).toBe("暂停");
+      expect(trackBar.style.width).toBe("60%");
+
+      // Stopping active audio (conv switch / logout) pauses playback
+      await act(async () => {
+        stopActiveAudio();
+      });
+      expect(audio.paused).toBe(true);
+      expect(remountedBtn.textContent).toBe("播放");
     } finally {
       await act(async () => root.unmount());
       host.remove();

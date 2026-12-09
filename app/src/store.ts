@@ -618,10 +618,12 @@ export function commitDraft(convId?: string) {
   scheduleDraftPersist();
 }
 
-/** 草稿表更新统一入口：state 立即生效 + localStorage 防抖 300ms 落盘 */
+/** 草稿表更新统一入口：合并未广播的活跃输入缓冲 + state 立即生效 + localStorage 防抖 300ms 落盘 */
 export function updateDrafts(fn: (d: Record<string, DraftEntry>) => Record<string, DraftEntry>) {
   setState((s) => {
-    const next = fn(s.drafts);
+    const base = mergedDraftsSnapshot(s.drafts);
+    pendingDraftText.clear();
+    const next = fn(base);
     return next === s.drafts ? {} : { drafts: next };
   });
   scheduleDraftPersist();
@@ -640,11 +642,7 @@ export function setDraft(convId: string, text: string) {
 /** 挂上/摘掉某会话的「复用附件」chip；chip 独立存在（文字可为空） */
 export function setDraftReuse(convId: string, reuse: DraftReuse | null) {
   updateDrafts((d) => {
-    const base = pendingDraftText.has(convId)
-      ? applyDraftTextToMap(d, convId, pendingDraftText.get(convId)!)
-      : d;
-    pendingDraftText.delete(convId);
-    const next = { ...base };
+    const next = { ...d };
     const cur = next[convId] ?? { text: "" };
     if (reuse) next[convId] = { ...cur, reuse };
     else if (cur.text) next[convId] = { text: cur.text };

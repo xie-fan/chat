@@ -50,10 +50,15 @@ export default function PollCard({
     return () => { if (owner.current === token) owner.current = null; };
   }, [m.id, conv.id, gen]);
 
-  const current = (token: object | null) => token != null && owner.current === token && gen === session() && getState().activeConv === conv.id;
+  const isSameConvSession = () => gen === session() && getState().activeConv === conv.id;
+  const current = (token: object | null) => token != null && owner.current === token && isSameConvSession();
   const refresh = async (token: object | null) => {
     const page = await msgs.refresh(conv.id, [m.id]);
     if (current(token)) setState((st) => applyRefreshed(st, conv.id, page.messages));
+  };
+  const refreshForSession = async () => {
+    const page = await msgs.refresh(conv.id, [m.id]);
+    if (isSameConvSession()) setState((st) => applyRefreshed(st, conv.id, page.messages));
   };
   useEffect(() => {
     if (!p?.expires_at || p.expired || p.closed_at) return;
@@ -85,15 +90,16 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.vote(m.id, ids, newClientId());
-      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
+      if (isSameConvSession()) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
-      if (!current(token)) return;
+      if (!isSameConvSession()) return;
       if (e instanceof ApiError && e.status === 409) {
-        await refresh(token).catch(() => {});
+        await refreshForSession().catch(() => {});
       }
-      if (current(token)) onErr(e instanceof Error ? e.message : "投票失败");
+      if (isSameConvSession()) onErr(e instanceof Error ? e.message : "投票失败");
     } finally {
-      if (current(token)) { inflight.current = false; setBusy(false); }
+      if (owner.current === token) inflight.current = false;
+      if (isSameConvSession()) setBusy(false);
     }
   };
 
@@ -117,13 +123,14 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.close(m.id, newClientId());
-      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
+      if (isSameConvSession()) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
-      if (!current(token)) return;
-      if (e instanceof ApiError && e.status === 409) await refresh(token).catch(() => {});
-      if (current(token)) onErr(e instanceof Error ? e.message : "关闭失败");
+      if (!isSameConvSession()) return;
+      if (e instanceof ApiError && e.status === 409) await refreshForSession().catch(() => {});
+      if (isSameConvSession()) onErr(e instanceof Error ? e.message : "关闭失败");
     } finally {
-      if (current(token)) { inflight.current = false; setBusy(false); }
+      if (owner.current === token) inflight.current = false;
+      if (isSameConvSession()) setBusy(false);
     }
   };
 

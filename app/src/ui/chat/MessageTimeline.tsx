@@ -28,6 +28,7 @@ import ApprovalInlineBar from "../supervisor/ApprovalInlineBar";
 import SupervisorStepBar from "../supervisor/SupervisorStepBar";
 import { hostRoleRank, isSupervisorUser } from "../supervisor/supervisorMeta";
 import MessageRow from "./MessageRow";
+import { stopActiveAudio } from "./AudioBubble";
 import { inBubbleGroup } from "./bubbleGroup";
 import type { SupDrawerState, TimelineHandle } from "./chatTypes";
 import { isTombstone, type MenuCtx } from "./msgMenu";
@@ -141,6 +142,14 @@ const MessageTimeline = memo(
     const handleSetPollBusy = useCallback((msgId: string, busy: boolean) => {
       setPollBusy((b) => (b[msgId] === busy ? b : { ...b, [msgId]: busy }));
     }, []);
+
+    // 切换会话或离开聊天页时清空投票忙碌态并停止正在播放的语音
+    useEffect(() => {
+      setPollBusy({});
+      return () => {
+        stopActiveAudio();
+      };
+    }, [conv.id]);
 
     // 空会话主管欢迎卡片的摘要拉取
     const activeConvMsgCount = msgs.length;

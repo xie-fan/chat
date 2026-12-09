@@ -6,7 +6,7 @@ import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
 import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
-import { flushDrafts, getState, resetSessionState, setState, useAppSelector } from "./store";
+import { commitDraft, flushDrafts, getState, resetSessionState, setState, useAppSelector } from "./store";
 import { openConversationFromNotification, startWs, stopWs } from "./ws";
 import AuthScreen from "./ui/AuthScreen";
 import ChatScreen from "./ui/ChatScreen";
@@ -76,6 +76,7 @@ export default function App() {
     };
     const onLogout = () => {
       clearAndroidPush();
+      commitDraft();
       const { me, drafts } = getState();
       const scope = serverScope();
       const clean = Object.fromEntries(

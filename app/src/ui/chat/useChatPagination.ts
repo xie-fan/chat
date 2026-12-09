@@ -56,8 +56,8 @@ export function useChatPagination(convId: string, lastSeq: number) {
   }, [convId]);
 
   const fetchRangeForJump = useCallback(
-    async (id: string, seq: number, isStillCurrent: () => boolean): Promise<void> => {
-      if ((getState().messages[convId] ?? []).some((x) => x.id === id)) return;
+    async (id: string, seq: number, isStillCurrent: () => boolean): Promise<boolean> => {
+      if ((getState().messages[convId] ?? []).some((x) => x.id === id)) return true;
       try {
         // 补到缓存最早一条为止，不留断档；缓存为空时补到最新（随后的首屏历史与之重叠）
         const cached = (getState().messages[convId] ?? []).filter(
@@ -69,20 +69,24 @@ export function useChatPagination(convId: string, lastSeq: number) {
           Math.max(0, seq - 25),
           stop,
         );
-        if (!isStillCurrent()) return;
+        if (!isStillCurrent()) return false;
+        let found = false;
         // P1-11：按 id/seq 合并进现有窗口，不能整体替换（会丢弃实时/乐观消息）
         setState((st) => {
           const merged = got.reduce(
             (l, x) => upsertMessage(l, x),
             st.messages[convId] ?? [],
           );
+          found = merged.some((x) => x.id === id);
           return {
             messages: { ...st.messages, [convId]: merged },
             hasMore: { ...st.hasMore, [convId]: (merged[0]?.seq ?? 1) > 1 },
           };
         });
+        return found;
       } catch (e) {
         console.warn(e);
+        return false;
       }
     },
     [convId, lastSeq],

@@ -10,7 +10,7 @@ interface UseTimelineScrollOptions {
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => Promise<number>;
-  fetchRangeForJump: (id: string, seq: number, isStillCurrent: () => boolean) => Promise<void>;
+  fetchRangeForJump: (id: string, seq: number, isStillCurrent: () => boolean) => Promise<boolean>;
   bottomStickKey: string;
 }
 
@@ -52,12 +52,13 @@ export function useTimelineScroll({
       const h = el.getBoundingClientRect().height;
       return h > 0 ? h : ESTIMATED_ROW_HEIGHT;
     },
-    scrollToFn: (offset, _options, instance) => {
+    scrollToFn: (offset, options, instance) => {
       const el = instance.scrollElement;
       if (!el) return;
       programmaticScrollRef.current = true;
       try {
-        el.scrollTop = offset;
+        const adjustedOffset = Math.max(0, offset + (options.adjustments ?? 0));
+        el.scrollTop = adjustedOffset;
         el.dispatchEvent(new Event("scroll"));
       } finally {
         programmaticScrollRef.current = false;
@@ -162,17 +163,15 @@ export function useTimelineScroll({
     }
   }, [hasMore, loadingMore, onLoadMore, virtualizer]);
 
-  // 基于虚拟索引滚动到目标消息并在动态行高测量稳定后做二次对齐
-  const alignToIndex = useCallback(
-    (index: number, token: number) => {
+  // 基于虚拟索引滚动到目标消息并在动态行高测量稳定后按固定消息 ID 做二次对齐
+  const alignToMessage = useCallback(
+    (targetId: string, index: number, token: number) => {
       if (token !== jumpRequest.current || index < 0) return;
       virtualizer.scrollToIndex(index, { align: "center" });
       jumpingRef.current = false;
       const refine = () => {
         if (token !== jumpRequest.current) return;
-        const curIdx = displayMsgsRef.current.findIndex(
-          (m) => m.id === displayMsgsRef.current[index]?.id,
-        );
+        const curIdx = displayMsgsRef.current.findIndex((m) => m.id === targetId);
         if (curIdx >= 0) {
           virtualizer.scrollToIndex(curIdx, { align: "center" });
         }
@@ -194,31 +193,37 @@ export function useTimelineScroll({
     const idx = displayMsgs.findIndex((m) => m.id === id);
     if (idx < 0) return;
     setPendingJumpTarget(null);
-    alignToIndex(idx, token);
-  }, [displayMsgs, pendingJumpTarget, alignToIndex]);
+    alignToMessage(id, idx, token);
+  }, [displayMsgs, pendingJumpTarget, alignToMessage]);
 
   const jumpToMessage = useCallback(
     async (id: string, seq: number) => {
       const token = ++jumpRequest.current;
       stickBottom.current = false;
       jumpingRef.current = true;
+      setPendingJumpTarget(null);
       setFlashId(id);
 
-      await fetchRangeForJump(id, seq, () => token === jumpRequest.current);
+      const found = await fetchRangeForJump(id, seq, () => token === jumpRequest.current);
       if (token !== jumpRequest.current) return;
 
       const idx = displayMsgsRef.current.findIndex((m) => m.id === id);
       if (idx >= 0) {
-        alignToIndex(idx, token);
-      } else {
+        alignToMessage(id, idx, token);
+      } else if (found) {
         setPendingJumpTarget({ id, token });
+      } else {
+        jumpingRef.current = false;
+        setPendingJumpTarget(null);
+        setFlashId(null);
+        return;
       }
 
       setTimeout(() => {
         if (token === jumpRequest.current) setFlashId(null);
       }, 2600);
     },
-    [fetchRangeForJump, alignToIndex],
+    [fetchRangeForJump, alignToMessage],
   );
 
   return {
