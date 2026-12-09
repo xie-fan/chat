@@ -37,6 +37,7 @@ import {
   type ReeditEntry,
 } from "../../reedit";
 import type {
+  AiContext,
   ApprovalDecision,
   AttachmentView,
   ChatRecord,
@@ -170,6 +171,23 @@ import {
   isSubagentActive,
   isSupervisorUser,
 } from "../supervisor/supervisorMeta";
+import {
+  aiContextChips,
+  capReferencedMessages,
+  cleanAiContext,
+  deletePromptTemplate,
+  extractMentionPrefix,
+  extractSlashQuery,
+  filterSlashItems,
+  loadPromptTemplates,
+  MAX_AI_REFERENCED_MESSAGES,
+  PERMISSION_OPTIONS,
+  renderTemplateBody,
+  THINKING_OPTIONS,
+  upsertPromptTemplate,
+  type PromptTemplate,
+  type SlashCommandItem,
+} from "./aiComposer";
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -250,6 +268,8 @@ function menuIcon(action: MenuAction) {
       return <CopyIcon />;
     case "forward":
       return <ForwardIcon />;
+    case "ask_supervisor":
+      return <CpuIcon size={15} />;
     case "download":
       return <DownloadIcon />;
     case "multi":
@@ -477,14 +497,47 @@ export default function ChatView() {
 
   const [cancellingBrain, setCancellingBrain] = useState(false);
   const [starterSummary, setStarterSummary] = useState<SupervisorSummaryView | null>(null);
-  const activeConvMsgCount = activeConvObj ? (s.messages[activeConvObj.id]?.length ?? 0) : 0;
+  // 内联 AI 上下文条状态（按会话切换重置，仅主管会话可见与随消息发送）
+  const [aiProjectId, setAiProjectId] = useState("");
+  const [aiIdentityId, setAiIdentityId] = useState("");
+  const [aiModelOverride, setAiModelOverride] = useState("");
+  const [aiThinkingLevel, setAiThinkingLevel] = useState("");
+  const [aiPermissionPolicy, setAiPermissionPolicy] = useState<"" | "ask" | "auto_read" | "allow_all">("");
+  const [aiRefMsgs, setAiRefMsgs] = useState<MessageView[]>([]);
+  // `/` 斜杠指令与模板库面板状态
+  const [slash, setSlash] = useState<{ start: number; query: string } | null>(null);
+  const [slashTab, setSlashTab] = useState<"templates" | "commands">("templates");
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [templates, setTemplates] = useState<PromptTemplate[]>(() => loadPromptTemplates());
+  const [editingTpl, setEditingTpl] = useState<{
+    id?: string;
+    title: string;
+    command: string;
+    description: string;
+    body: string;
+  } | null>(null);
+  const aiProjectRef = useRef<HTMLSelectElement>(null);
+  const aiModelRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setAiProjectId("");
+    setAiIdentityId("");
+    setAiModelOverride("");
+    setAiThinkingLevel("");
+    setAiPermissionPolicy("");
+    setAiRefMsgs([]);
+    setSlash(null);
+    setShowTemplates(false);
+    setEditingTpl(null);
+  }, [s.activeConv]);
 
   useEffect(() => {
     setCancellingBrain(false);
   }, [activeConvObj?.id, activeConvObj ? s.supervisorActivity[activeConvObj.id]?.run_id : undefined]);
 
   useEffect(() => {
-    if (!activeConvObj || activeConvObj.kind !== "dm" || !activeSupervisor || activeConvMsgCount > 0) {
+    if (!activeConvObj || !activeSupervisor) {
       setStarterSummary(null);
       return;
     }
@@ -570,7 +623,6 @@ export default function ChatView() {
     activeSupervisor?.host_id,
     activeSupervisor?.host_online,
     activeSupervisorHost?.id,
-    activeConvMsgCount,
     s.localAgents,
     s.modelProfiles,
     s.subagentIdentities,
@@ -1145,6 +1197,7 @@ export default function ChatView() {
     now: Date.now(),
     readOnly: !!readonly,
     serverSupportsRecall: serverSupportsRecall(),
+    hasSupervisor: activeConvHasSupervisor,
   });
 
   const itemsFor = (m: MessageView): MenuItem[] =>
@@ -1341,6 +1394,9 @@ export default function ChatView() {
         break;
       case "forward":
         setFwdMsg(m);
+        break;
+      case "ask_supervisor":
+        askSupervisorAbout(m);
         break;
       case "download":
         if (m.attachment) void saveAttachment(m.attachment);
@@ -1725,6 +1781,154 @@ export default function ChatView() {
     }
   };
 
+  const aiProjects = starterSummary?.projects ?? [];
+  const aiIdentities = starterSummary?.identities ?? [];
+  const aiModelOptions = Array.from(
+    new Set([
+      ...aiIdentities.map((it) => it.model).filter(Boolean),
+      ...aiIdentities.flatMap((it) => (it.profiles ?? []).map((p) => p.model).filter(Boolean)),
+      ...s.modelProfiles.map((p) => p.model).filter(Boolean),
+      ...s.localAgents.map((a) => a.default_model ?? "").filter(Boolean),
+    ]),
+  );
+
+  const selectedAiProject = aiProjects.find((p) => p.id === aiProjectId) ?? null;
+  const selectedAiIdentity = aiIdentities.find((it) => it.id === aiIdentityId) ?? null;
+
+  const buildCurrentAiContext = (): AiContext | null => {
+    if (!activeConvHasSupervisor) return null;
+    return cleanAiContext({
+      project_id: selectedAiProject?.id ?? (aiProjectId || undefined),
+      project_name: selectedAiProject?.name ?? undefined,
+      identity_id: selectedAiIdentity?.id ?? (aiIdentityId || undefined),
+      identity_name: selectedAiIdentity?.name ?? undefined,
+      model_override: aiModelOverride || undefined,
+      thinking_level: aiThinkingLevel || undefined,
+      permission_policy: aiPermissionPolicy || undefined,
+      referenced_message_ids: aiRefMsgs.map((m) => m.id),
+    });
+  };
+
+  const askSupervisorAbout = (m: MessageView) => {
+    if (!activeConvHasSupervisor || readonly) return;
+    const { items } = capReferencedMessages([m]);
+    setAiRefMsgs(items);
+    const supIsAuthor = activeSupervisor?.bot_user_id === m.sender_id;
+    if (conv.kind === "group" && supIsAuthor) {
+      setState({ replyingTo: m, editingMessage: null });
+    }
+    const mentionPrefix =
+      conv.kind === "group" && !supIsAuthor && activeSupervisor?.username
+        ? `@${activeSupervisor.username} `
+        : "";
+    setText((cur) => {
+      const trimmed = cur.trim();
+      const next = trimmed
+        ? mentionPrefix && !trimmed.includes(mentionPrefix.trim())
+          ? `${mentionPrefix}${cur}`
+          : cur
+        : `${mentionPrefix}请结合这条消息帮我分析/说明：`;
+      if (!s.editingMessage) setDraft(conv.id, next);
+      return next;
+    });
+    setSlash(null);
+    setShowTemplates(false);
+    window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
+  const summarizeSelectedWithAi = () => {
+    if (!msMode || !ms || ms.ids.size === 0 || !activeConvHasSupervisor) return;
+    const ids = orderedSelectedIds(ms, msgs);
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+    const selectedMsgs = ids
+      .map((id) => byId.get(id))
+      .filter((x): x is MessageView => Boolean(x));
+    const { items, capped } = capReferencedMessages(selectedMsgs, MAX_AI_REFERENCED_MESSAGES);
+    if (items.length === 0) return;
+    if (capped) {
+      showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
+    }
+    setMs(null);
+    setAiRefMsgs(items);
+    const mentionPrefix =
+      conv.kind === "group" && activeSupervisor?.username
+        ? `@${activeSupervisor.username} `
+        : "";
+    const prompt = `${mentionPrefix}请总结以上 ${items.length} 条消息的核心结论、关键风险与后续待办。`;
+    setText(prompt);
+    if (!s.editingMessage) setDraft(conv.id, prompt);
+    setSlash(null);
+    setShowTemplates(false);
+    window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
+  const insertTemplatePrompt = (tpl: PromptTemplate, replaceSlashRange?: { start: number; end: number }) => {
+    const primaryProj = selectedAiProject?.name || aiProjects[0]?.name || "<项目名>";
+    const coderName =
+      selectedAiIdentity?.mode === "write"
+        ? selectedAiIdentity.name
+        : aiIdentities.find((x) => x.mode === "write")?.name || "Coder";
+    const reviewerName =
+      selectedAiIdentity?.mode === "read"
+        ? selectedAiIdentity.name
+        : aiIdentities.find((x) => x.mode === "read")?.name || "Reviewer";
+    const rendered = renderTemplateBody(tpl.body, {
+      project: primaryProj,
+      coder: coderName,
+      reviewer: reviewerName,
+    });
+    if (tpl.defaultPermission && !aiPermissionPolicy) {
+      setAiPermissionPolicy(tpl.defaultPermission);
+    }
+    if (tpl.preferReadIdentity && !aiIdentityId) {
+      const readId = aiIdentities.find((x) => x.mode === "read");
+      if (readId) setAiIdentityId(readId.id);
+    }
+    const next = replaceSlashRange
+      ? text.slice(0, replaceSlashRange.start) + rendered + text.slice(replaceSlashRange.end)
+      : text.trim()
+        ? `${text.trimEnd()}\n${rendered}`
+        : rendered;
+    setText(next);
+    if (!s.editingMessage) setDraft(conv.id, next);
+    setSlash(null);
+    setShowTemplates(false);
+    window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
+  const slashItems: SlashCommandItem[] =
+    activeConvHasSupervisor && slash
+      ? filterSlashItems(slashTab, slash.query, templates)
+      : [];
+
+  const applySlashItem = (item: SlashCommandItem) => {
+    const caret = taRef.current?.selectionStart ?? text.length;
+    const range = slash ? { start: slash.start, end: caret } : undefined;
+    if (item.action === "focus_project") {
+      if (range) {
+        const cleaned = (text.slice(0, range.start) + text.slice(range.end)).trimStart();
+        setText(cleaned);
+        if (!s.editingMessage) setDraft(conv.id, cleaned);
+      }
+      setSlash(null);
+      window.requestAnimationFrame(() => aiProjectRef.current?.focus());
+      return;
+    }
+    if (item.action === "focus_model") {
+      if (range) {
+        const cleaned = (text.slice(0, range.start) + text.slice(range.end)).trimStart();
+        setText(cleaned);
+        if (!s.editingMessage) setDraft(conv.id, cleaned);
+      }
+      setSlash(null);
+      window.requestAnimationFrame(() => aiModelRef.current?.focus());
+      return;
+    }
+    if (item.template) {
+      insertTemplatePrompt(item.template, range);
+    }
+  };
+
   const send = async () => {
     const t = text.trim();
     if (readonly || sending || mutBusy) return;
@@ -1746,6 +1950,7 @@ export default function ChatView() {
     const sentText = text;
     const sentFiles = pendingFiles;
     const rt0 = s.replyingTo;
+    const aiCtx = buildCurrentAiContext();
   const still = () => gen === session() && getState().activeConv === conv.id;
     try {
       if (chip) {
@@ -1759,11 +1964,13 @@ export default function ChatView() {
           width: null,
           height: null,
         };
-        sendChat(conv.id, t, attView, rt0 ?? undefined, true);
+        sendChat(conv.id, t, attView, rt0 ?? undefined, true, aiCtx);
         setDraft(conv.id, "");
         if (still()) {
           setText("");
           setAc(null);
+          setSlash(null);
+          setAiRefMsgs([]);
           setStagedPreview((cur) =>
             cur?.kind === "reuse" && cur.reuse.attachment_id === chip.attachment_id
               ? null
@@ -1794,6 +2001,8 @@ export default function ChatView() {
           i === atts.length - 1 ? t : "",
           att,
           i === atts.length - 1 ? rt : undefined,
+          false,
+          i === atts.length - 1 ? aiCtx : undefined,
         ),
       );
       // These files now belong to the message outbox. Keep only the key for uploads
@@ -1803,7 +2012,7 @@ export default function ChatView() {
         pendingUploaded.current.delete(file);
         pendingUploadKeys.current.delete(file);
       }
-      if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt);
+      if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, aiCtx);
       const draft = getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
       if (getState().replyingTo === rt0) setState({ replyingTo: null });
@@ -1814,6 +2023,8 @@ export default function ChatView() {
           cur?.kind === "pending" && sentFiles.includes(cur.file) ? null : cur,
         );
         setAc(null);
+        setSlash(null);
+        setAiRefMsgs([]);
         stickBottom.current = true;
       }
     } catch (err) {
@@ -1996,10 +2207,18 @@ export default function ChatView() {
     setText(v);
     // V2 P1-3：编辑态下输入框是被编辑消息内容，不能当草稿存
     if (!s.editingMessage) setDraft(conv.id, v);
-    // @补全：光标前最近的 @ 前缀，只在群里
+    // @补全：光标前最近的 @ 前缀（Unicode 感知，支持中文昵称），只在群里
     const caret = taRef.current?.selectionStart ?? v.length;
-    const mm = /(^|[\s\n])@([A-Za-z0-9_]*)$/.exec(v.slice(0, caret));
-    setAc(conv.kind === "group" && mm ? { start: caret - mm[2].length - 1, prefix: mm[2] } : null);
+    const mention = conv.kind === "group" ? extractMentionPrefix(v, caret) : null;
+    setAc(mention);
+    // `/` 斜杠指令与模板库：仅在含机器主管的会话中触发
+    if (activeConvHasSupervisor && !mention) {
+      const sq = extractSlashQuery(v, caret);
+      setSlash(sq);
+      setSlashIdx(0);
+    } else {
+      setSlash(null);
+    }
     const now = Date.now();
     // self 会话不广播 typing（服务端同样短路兜底）
     if (conv.kind !== "self" && now - lastTypingSent.current > 2500) {
@@ -2475,6 +2694,18 @@ export default function ChatView() {
                         {canForwardMsg(m) && (
                           <button type="button" title="转发" aria-label="转发" onClick={() => setFwdMsg(m)}>➦</button>
                         )}
+                        {activeConvHasSupervisor && canActMsg(m) && (
+                          <button
+                            type="button"
+                            className="ask-sup-btn"
+                            data-testid="hover-ask-supervisor"
+                            title="问主管"
+                            aria-label="问主管"
+                            onClick={() => askSupervisorAbout(m)}
+                          >
+                            问主管
+                          </button>
+                        )}
                         <button
                           type="button"
                           title="更多"
@@ -2761,6 +2992,19 @@ export default function ChatView() {
                             ))
                         )}
                         {m.edited_at && <span className="edited-mark">（已编辑）</span>}
+                        {(() => {
+                          const chips = aiContextChips(m.ai_context);
+                          if (chips.length === 0) return null;
+                          return (
+                            <div className="msg-ai-chips" data-testid="msg-ai-chips">
+                              {chips.map((c) => (
+                                <span key={c} className="msg-ai-chip">
+                                  {c}
+                                </span>
+                              ))}
+                            </div>
+                          );
+                        })()}
                         {m.local_sync_status && m.local_sync_status !== "synced" && (
                           <span
                             className={`sup-local-tag is-${m.local_sync_status}`}
@@ -2892,6 +3136,17 @@ export default function ChatView() {
         <footer className="ms-bar" data-testid="ms-bar">
           <span className="ms-count">已选 {ms!.ids.size} 条</span>
           <span className="ms-actions">
+            {activeConvHasSupervisor && (
+              <button
+                type="button"
+                className="primary"
+                data-testid="ms-summarize-ai"
+                disabled={ms!.ids.size === 0}
+                onClick={summarizeSelectedWithAi}
+              >
+                AI 总结
+              </button>
+            )}
             <button
               type="button"
               data-testid="ms-forward-separate"
@@ -3145,15 +3400,351 @@ export default function ChatView() {
                 ))}
               </div>
             )}
+            {activeConvHasSupervisor && slash && (
+              <div
+                className="composer-popover slash-palette"
+                data-testid="slash-palette"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="slash-palette-head">
+                  <div className="slash-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={slashTab === "templates"}
+                      className={`slash-tab ${slashTab === "templates" ? "active" : ""}`}
+                      onClick={() => {
+                        setSlashTab("templates");
+                        setSlashIdx(0);
+                      }}
+                    >
+                      模板库
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={slashTab === "commands"}
+                      className={`slash-tab ${slashTab === "commands" ? "active" : ""}`}
+                      onClick={() => {
+                        setSlashTab("commands");
+                        setSlashIdx(0);
+                      }}
+                    >
+                      快捷指令
+                    </button>
+                  </div>
+                  <span className="slash-hint">↑↓ 选择 · Enter 确认</span>
+                </div>
+                <div className="slash-list">
+                  {slashItems.length === 0 ? (
+                    <div className="slash-empty">无匹配指令或模板</div>
+                  ) : (
+                    slashItems.map((item, idx) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`slash-item ${idx === slashIdx ? "active" : ""}`}
+                        data-testid={`slash-item-${item.id}`}
+                        onMouseEnter={() => setSlashIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applySlashItem(item);
+                        }}
+                      >
+                        <span className="slash-item-main">
+                          <strong className="slash-cmd">{item.command}</strong>
+                          <span className="slash-sep">·</span>
+                          <span className="slash-title">{item.title}</span>
+                          {item.description && (
+                            <span className="slash-desc">({item.description})</span>
+                          )}
+                        </span>
+                        {idx === slashIdx && <span className="slash-enter">Enter</span>}
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+            {activeConvHasSupervisor && showTemplates && (
+              <div
+                className="composer-popover template-popover"
+                data-testid="template-popover"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="tpl-head">
+                  <strong>常用指令与模板库</strong>
+                  <div className="tpl-head-actions">
+                    {!editingTpl && (
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        data-testid="tpl-new-btn"
+                        onClick={() =>
+                          setEditingTpl({
+                            title: "",
+                            command: "",
+                            description: "",
+                            body: "",
+                          })
+                        }
+                      >
+                        + 新建模板
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label="关闭模板库"
+                      onClick={() => {
+                        setShowTemplates(false);
+                        setEditingTpl(null);
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+                {editingTpl ? (
+                  <div className="tpl-form" data-testid="tpl-editor-form">
+                    <input
+                      type="text"
+                      placeholder="模板名称（如：安全审计）"
+                      value={editingTpl.title}
+                      onChange={(e) =>
+                        setEditingTpl((cur) => (cur ? { ...cur, title: e.target.value } : cur))
+                      }
+                    />
+                    <input
+                      type="text"
+                      placeholder="斜杠别名（可选，如：audit）"
+                      value={editingTpl.command}
+                      onChange={(e) =>
+                        setEditingTpl((cur) => (cur ? { ...cur, command: e.target.value } : cur))
+                      }
+                    />
+                    <input
+                      type="text"
+                      placeholder="简短说明（可选）"
+                      value={editingTpl.description}
+                      onChange={(e) =>
+                        setEditingTpl((cur) =>
+                          cur ? { ...cur, description: e.target.value } : cur,
+                        )
+                      }
+                    />
+                    <textarea
+                      rows={3}
+                      placeholder="提示词内容（支持 {{project}}、{{coder}}、{{reviewer}} 变量）"
+                      value={editingTpl.body}
+                      onChange={(e) =>
+                        setEditingTpl((cur) => (cur ? { ...cur, body: e.target.value } : cur))
+                      }
+                    />
+                    <div className="tpl-form-actions">
+                      <button type="button" onClick={() => setEditingTpl(null)}>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={!editingTpl.title.trim() || !editingTpl.body.trim()}
+                        onClick={() => {
+                          setTemplates((cur) => upsertPromptTemplate(cur, editingTpl));
+                          setEditingTpl(null);
+                        }}
+                      >
+                        保存模板
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="tpl-list">
+                    {templates.map((tpl) => (
+                      <div key={tpl.id} className="tpl-row">
+                        <button
+                          type="button"
+                          className="tpl-pick"
+                          onClick={() => insertTemplatePrompt(tpl)}
+                        >
+                          <div className="tpl-pick-top">
+                            {tpl.command && <span className="tpl-cmd">/{tpl.command}</span>}
+                            <strong>{tpl.title}</strong>
+                          </div>
+                          <span className="tpl-desc">{tpl.description || tpl.body}</span>
+                        </button>
+                        <div className="tpl-row-ops">
+                          <button
+                            type="button"
+                            className="btn-xs"
+                            title="编辑模板"
+                            onClick={() =>
+                              setEditingTpl({
+                                id: tpl.id,
+                                title: tpl.title,
+                                command: tpl.command ?? "",
+                                description: tpl.description,
+                                body: tpl.body,
+                              })
+                            }
+                          >
+                            编辑
+                          </button>
+                          {!tpl.builtin && (
+                            <button
+                              type="button"
+                              className="btn-xs danger"
+                              title="删除模板"
+                              onClick={() =>
+                                setTemplates((cur) => deletePromptTemplate(cur, tpl.id))
+                              }
+                            >
+                              删
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {activeConvHasSupervisor && aiRefMsgs.length > 0 && (
+              <div className="ai-ref-bar" data-testid="ai-ref-bar">
+                <span className="ai-ref-text">
+                  已附加 {aiRefMsgs.length} 条引用消息
+                  {aiRefMsgs.length === 1
+                    ? `（${aiRefMsgs[0].sender_name}: ${aiRefMsgs[0].content.slice(0, 36)}）`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="清除引用消息"
+                  onClick={() => setAiRefMsgs([])}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
             {sendErr && <div className="pf-err">{sendErr}</div>}
             <div className="composer-box">
+              {activeConvHasSupervisor && (
+                <div className="ai-context-strip" data-testid="ai-context-strip">
+                  <label className="ai-ctx-pill">
+                    <span className="ai-ctx-label">项目:</span>
+                    <select
+                      ref={aiProjectRef}
+                      aria-label="项目"
+                      data-testid="ai-ctx-project"
+                      value={aiProjectId}
+                      onChange={(e) => setAiProjectId(e.target.value)}
+                    >
+                      <option value="">自动</option>
+                      {aiProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="ai-ctx-pill">
+                    <span className="ai-ctx-label">身份:</span>
+                    <select
+                      aria-label="身份"
+                      data-testid="ai-ctx-identity"
+                      value={aiIdentityId}
+                      onChange={(e) => setAiIdentityId(e.target.value)}
+                    >
+                      <option value="">主管自动派发</option>
+                      {aiIdentities.map((it) => (
+                        <option key={it.id} value={it.id}>
+                          {it.name} ({it.mode === "write" ? "读写" : "只读"})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="ai-ctx-pill">
+                    <span className="ai-ctx-label">模型:</span>
+                    <input
+                      ref={aiModelRef}
+                      aria-label="模型覆写"
+                      data-testid="ai-ctx-model"
+                      list={`ai-models-${conv.id}`}
+                      value={aiModelOverride}
+                      onChange={(e) => setAiModelOverride(e.target.value)}
+                      placeholder="默认"
+                    />
+                    <datalist id={`ai-models-${conv.id}`}>
+                      {aiModelOptions.map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                  </label>
+                  <label className="ai-ctx-pill">
+                    <span className="ai-ctx-label">思考:</span>
+                    <select
+                      aria-label="思考档位"
+                      data-testid="ai-ctx-thinking"
+                      value={aiThinkingLevel}
+                      onChange={(e) => setAiThinkingLevel(e.target.value)}
+                    >
+                      {THINKING_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="ai-ctx-pill">
+                    <span className="ai-ctx-label">权限:</span>
+                    <select
+                      aria-label="权限策略"
+                      data-testid="ai-ctx-permission"
+                      value={aiPermissionPolicy}
+                      onChange={(e) =>
+                        setAiPermissionPolicy(
+                          e.target.value as "" | "ask" | "auto_read" | "allow_all",
+                        )
+                      }
+                    >
+                      {PERMISSION_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
               <textarea
                 ref={taRef}
                 value={text}
-                placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+                placeholder={
+                  activeConvHasSupervisor
+                    ? "输入消息或 / 唤起快捷指令，Enter 发送，Shift+Enter 换行"
+                    : "输入消息，Enter 发送，Shift+Enter 换行"
+                }
                 onChange={(e) => onInput(e.target.value)}
                 onPaste={onPaste}
                 onKeyDown={(e) => {
+                  if (activeConvHasSupervisor && slash && slashItems.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i + 1) % slashItems.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
+                      return;
+                    }
+                    if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                      e.preventDefault();
+                      applySlashItem(slashItems[slashIdx] ?? slashItems[0]);
+                      return;
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     if (acItems.length > 0) {
@@ -3163,7 +3754,11 @@ export default function ChatView() {
                     }
                   }
                   if (e.key === "Escape") {
-                    if (ac) setAc(null);
+                    if (slash) setSlash(null);
+                    else if (showTemplates) {
+                      setShowTemplates(false);
+                      setEditingTpl(null);
+                    } else if (ac) setAc(null);
                     else if (emojiPick) setEmojiPick(null);
                     else if (s.editingMessage) cancelEdit();
                     else if (s.replyingTo) setState({ replyingTo: null });
@@ -3227,6 +3822,38 @@ export default function ChatView() {
                     onClick={() => setShowPoll(true)}
                   >
                     <PollIcon />
+                  </button>
+                )}
+                {activeConvHasSupervisor && (
+                  <button
+                    type="button"
+                    className={`icon-btn composer-tpl-btn ${showTemplates ? "active" : ""}`}
+                    data-testid="composer-template-btn"
+                    title="模板库"
+                    aria-label="模板库"
+                    onClick={() => {
+                      setShowTemplates((v) => !v);
+                      setShowEmoji(false);
+                      setShowCode(false);
+                      setSlash(null);
+                    }}
+                  >
+                    <svg
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                      <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                      <line x1="9" y1="7" x2="16" y2="7" />
+                      <line x1="9" y1="11" x2="15" y2="11" />
+                    </svg>
                   </button>
                 )}
                 <button

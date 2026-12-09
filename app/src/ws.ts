@@ -46,7 +46,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AttachmentView, ConversationView, MessageView, WsOut } from "./types";
+import type { AiContext, AttachmentView, ConversationView, MessageView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -110,6 +110,8 @@ type Outgoing = {
   /** MM2：true 时发 reuse_attachment_id（撤回重编辑的附件复用），而不是 attachment_id */
   reuse?: boolean;
   replyToId?: string;
+  /** 可选结构化 AI 执行上下文 */
+  aiContext?: AiContext | null;
   /** UI4：kind=meeting 时服务端落 Meeting Card */
   kind?: string;
   /** 乐观消息原样存：刷新/重启后照它放回列表 */
@@ -808,6 +810,7 @@ function flushOutbox() {
           ? { reuse_attachment_id: item.attachment?.id } // MM2：撤回件复用（服务端校验上传者/TTL）
           : { attachment_id: item.attachment?.id }),
         reply_to_id: item.replyToId,
+        ...(item.aiContext ? { ai_context: item.aiContext } : {}),
         ...(item.kind ? { kind: item.kind } : {}),
       }),
     );
@@ -900,6 +903,7 @@ export function sendChat(
   attachment?: AttachmentView,
   replyTo?: MessageView,
   reuse?: boolean,
+  aiContext?: AiContext | null,
 ): string | undefined {
   const clientMsgId = newClientId();
   const me = getState().me;
@@ -939,6 +943,7 @@ export function sendChat(
     edit_version: 0,
     deleted_at: null,
     reactions: [],
+    ai_context: aiContext ?? null,
     created_at: new Date().toISOString(),
   };
   outbox.push({
@@ -948,6 +953,7 @@ export function sendChat(
     attachment,
     reuse,
     replyToId: replyTo?.id,
+    aiContext: aiContext ?? null,
     optimistic,
   });
   saveOutbox();
@@ -972,6 +978,7 @@ export function sendChat(
         senderUserId: me.id,
         senderName: me.display_name,
         replyToId: serverReplyId,
+        aiContext: aiContext ?? null,
       })
       .catch((e) => {
         console.warn("local supervisor wake failed, relying on server relay", e);

@@ -148,6 +148,18 @@ export interface CreatePollReq {
   client_msg_id?: string;
 }
 
+/** 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主 */
+export interface AiContext {
+  project_id?: string | null;
+  project_name?: string | null;
+  identity_id?: string | null;
+  identity_name?: string | null;
+  model_override?: string | null;
+  thinking_level?: string | null;
+  permission_policy?: "ask" | "auto_read" | "allow_all" | null;
+  referenced_message_ids?: string[];
+}
+
 export interface MessageView {
   id: string;
   conversation_id: string;
@@ -189,6 +201,8 @@ export interface MessageView {
   subagent_refs?: SubagentRefView[] | null;
   /** kind='supervisor_approval' 时的紧凑权限审批条 */
   supervisor_approval?: SupervisorApprovalView | null;
+  /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息） */
+  ai_context?: AiContext | null;
   /** 仅客户端：本地发送/回声绑定用 client_msg_id */
   client_msg_id?: string | null;
   /** 仅客户端：离线主管回复同步状态 */

@@ -1,0 +1,170 @@
+import { describe, expect, it } from "vitest";
+import type { MessageView } from "../../types";
+import {
+  DEFAULT_PROMPT_TEMPLATES,
+  MAX_AI_REFERENCED_MESSAGES,
+  aiContextChips,
+  capReferencedMessages,
+  cleanAiContext,
+  deletePromptTemplate,
+  extractMentionPrefix,
+  extractSlashQuery,
+  filterSlashItems,
+  renderTemplateBody,
+  upsertPromptTemplate,
+} from "./aiComposer";
+
+function makeMsg(id: string, patch: Partial<MessageView> = {}): MessageView {
+  return {
+    id,
+    conversation_id: "c1",
+    seq: 1,
+    sender_id: "u1",
+    sender_username: "u1",
+    sender_name: "Alice",
+    content: `msg-${id}`,
+    kind: "text",
+    attachment: null,
+    mentions: [],
+    created_at: "2026-06-01T12:00:00Z",
+    ...patch,
+  };
+}
+
+describe("extractMentionPrefix (Unicode @ mention)", () => {
+  it("matches Chinese/CJK display names at start, after space, and after newline", () => {
+    expect(extractMentionPrefix("@主管", 3)).toEqual({ start: 0, prefix: "主管" });
+    expect(extractMentionPrefix("你好 @代码主管", 8)).toEqual({ start: 3, prefix: "代码主管" });
+    expect(extractMentionPrefix("第一行\n@林薇", 7)).toEqual({ start: 4, prefix: "林薇" });
+    expect(extractMentionPrefix("@", 1)).toEqual({ start: 0, prefix: "" });
+  });
+
+  it("matches ASCII/mixed names and ignores email-like mid-word @", () => {
+    expect(extractMentionPrefix("hi @alice_01", 12)).toEqual({ start: 3, prefix: "alice_01" });
+    expect(extractMentionPrefix("test@example", 12)).toBeNull();
+    expect(extractMentionPrefix("@主管 后面", 6)).toBeNull();
+  });
+});
+
+describe("extractSlashQuery & filterSlashItems", () => {
+  it("detects / triggers at start, after whitespace, or after newline", () => {
+    expect(extractSlashQuery("/", 1)).toEqual({ start: 0, query: "" });
+    expect(extractSlashQuery("/rev", 4)).toEqual({ start: 0, query: "rev" });
+    expect(extractSlashQuery("帮我 /fix", 7)).toEqual({ start: 3, query: "fix" });
+    expect(extractSlashQuery("https://example.com/a", 21)).toBeNull();
+  });
+
+  it("filters built-in commands and templates by command, title, or description", () => {
+    const cmds = filterSlashItems("commands", "rev", DEFAULT_PROMPT_TEMPLATES);
+    expect(cmds.map((c) => c.command)).toEqual(["/review", "/fix"]);
+
+    const explain = filterSlashItems("commands", "explain", DEFAULT_PROMPT_TEMPLATES);
+    expect(explain.map((c) => c.command)).toEqual(["/explain"]);
+
+    const proj = filterSlashItems("commands", "project", DEFAULT_PROMPT_TEMPLATES);
+    expect(proj.map((c) => c.action)).toEqual(["focus_project"]);
+
+    const tpls = filterSlashItems("templates", "总结", DEFAULT_PROMPT_TEMPLATES);
+    expect(tpls.length).toBe(1);
+    expect(tpls[0].command).toBe("/summarize");
+  });
+});
+
+describe("prompt templates CRUD & interpolation", () => {
+  it("creates, updates, and deletes prompt templates", () => {
+    const base = DEFAULT_PROMPT_TEMPLATES.map((t) => ({ ...t }));
+    const added = upsertPromptTemplate(base, {
+      title: "安全审计",
+      command: "/audit",
+      description: "检查权限与注入风险",
+      body: "请审查 {{project}} 的权限校验",
+    });
+    expect(added.length).toBe(base.length + 1);
+    const created = added[added.length - 1];
+    expect(created.command).toBe("audit");
+
+    const updated = upsertPromptTemplate(added, {
+      id: created.id,
+      title: "安全审计 v2",
+      command: "sec",
+      description: "更新说明",
+      body: "请审查 {{project}} 的认证与权限",
+    });
+    expect(updated.length).toBe(added.length);
+    expect(updated.find((t) => t.id === created.id)?.title).toBe("安全审计 v2");
+
+    const removed = deletePromptTemplate(updated, created.id);
+    expect(removed.length).toBe(base.length);
+  });
+
+  it("interpolates template variables with fallbacks", () => {
+    expect(
+      renderTemplateBody("{{reviewer}} 审查 {{project}}，{{coder}} 修复", {
+        project: "chat-app",
+        coder: "开发工程师",
+      }),
+    ).toBe("Reviewer 审查 chat-app，开发工程师 修复");
+  });
+});
+
+describe("cleanAiContext, capReferencedMessages & aiContextChips", () => {
+  it("returns null when empty and strips invalid permission policy / duplicate refs", () => {
+    expect(cleanAiContext({})).toBeNull();
+    expect(cleanAiContext({ project_id: "   ", referenced_message_ids: ["", " "] })).toBeNull();
+
+    const cleaned = cleanAiContext({
+      project_id: " p1 ",
+      project_name: " chat-app ",
+      model_override: " claude-3.7-sonnet ",
+      thinking_level: "high",
+      permission_policy: "invalid" as unknown as "ask",
+      referenced_message_ids: ["m1", "m2", "m1", "  "],
+    });
+    expect(cleaned).toEqual({
+      project_id: "p1",
+      project_name: "chat-app",
+      model_override: "claude-3.7-sonnet",
+      thinking_level: "high",
+      referenced_message_ids: ["m1", "m2"],
+    });
+  });
+
+  it("caps referenced messages at 20 and skips tombstones/optimistic IDs", () => {
+    const raw = [
+      makeMsg("client:temp"),
+      makeMsg("local:temp"),
+      makeMsg("deleted", { deleted_at: "2026-06-01T12:01:00Z" }),
+      ...Array.from({ length: 25 }, (_, i) => makeMsg(`m-${i + 1}`)),
+    ];
+    const { items, capped } = capReferencedMessages(raw);
+    expect(capped).toBe(true);
+    expect(items.length).toBe(MAX_AI_REFERENCED_MESSAGES);
+    expect(items[0].id).toBe("m-1");
+    expect(items[19].id).toBe("m-20");
+
+    const cleaned = cleanAiContext({
+      referenced_message_ids: Array.from({ length: 30 }, (_, i) => `m-${i}`),
+    });
+    expect(cleaned?.referenced_message_ids?.length).toBe(MAX_AI_REFERENCED_MESSAGES);
+  });
+
+  it("formats compact readable chips for message bubbles", () => {
+    expect(
+      aiContextChips({
+        project_name: "chat-app",
+        identity_name: "Reviewer",
+        model_override: "claude-3.7-sonnet",
+        thinking_level: "high",
+        permission_policy: "auto_read",
+        referenced_message_ids: ["m1", "m2"],
+      }),
+    ).toEqual([
+      "项目: chat-app",
+      "身份: Reviewer",
+      "模型: claude-3.7-sonnet",
+      "思考: 高",
+      "权限: 自动允许只读",
+      "引用 2 条消息",
+    ]);
+  });
+});

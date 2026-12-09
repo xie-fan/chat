@@ -1,0 +1,324 @@
+import type { AiContext, MessageView } from "../../types";
+
+export const MAX_AI_REFERENCED_MESSAGES = 20;
+
+export const THINKING_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "", label: "默认" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+];
+
+export const PERMISSION_OPTIONS: Array<{
+  value: "" | "ask" | "auto_read" | "allow_all";
+  label: string;
+}> = [
+  { value: "", label: "默认" },
+  { value: "ask", label: "每次询问" },
+  { value: "auto_read", label: "自动允许只读" },
+  { value: "allow_all", label: "完全自动" },
+];
+
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  /** 可选斜杠触发别名（不含前导 /，如 review / explain） */
+  command?: string;
+  description: string;
+  body: string;
+  builtin?: boolean;
+  defaultPermission?: "ask" | "auto_read" | "allow_all";
+  preferReadIdentity?: boolean;
+}
+
+export const DEFAULT_PROMPT_TEMPLATES: PromptTemplate[] = [
+  {
+    id: "tpl-review",
+    title: "只读 Code Review",
+    command: "review",
+    description: "检查 diff 与边界缺陷",
+    body: "请让 {{reviewer}} 对 {{project}} 当前未提交改动做只读 code review，重点检查边界条件、回归风险与测试覆盖。",
+    builtin: true,
+    defaultPermission: "auto_read",
+    preferReadIdentity: true,
+  },
+  {
+    id: "tpl-explain",
+    title: "熟悉项目结构",
+    command: "explain",
+    description: "快速定位入口文件与验证命令",
+    body: "请帮我梳理 {{project}} 的目录结构、核心入口和本地启动/测试命令。",
+    builtin: true,
+    defaultPermission: "auto_read",
+  },
+  {
+    id: "tpl-summarize",
+    title: "总结近期讨论",
+    command: "summarize",
+    description: "提炼关键结论与待办事项",
+    body: "请总结以上讨论的核心结论、未决风险以及下一步待办事项。",
+    builtin: true,
+    defaultPermission: "auto_read",
+  },
+  {
+    id: "tpl-dev-review",
+    title: "开发 + Review 闭环",
+    command: "fix",
+    description: "派发实现并由只读身份审查",
+    body: "请在 {{project}} 项目中让 {{coder}} 实现并补充单元测试，完成后让 {{reviewer}} 做只读 code review 并给出总结。",
+    builtin: true,
+  },
+];
+
+export interface SlashCommandItem {
+  id: string;
+  kind: "command" | "template";
+  command: string;
+  title: string;
+  description: string;
+  action: "insert_template" | "focus_project" | "focus_model";
+  template?: PromptTemplate;
+}
+
+export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    id: "cmd-review",
+    kind: "command",
+    command: "/review",
+    title: "只读 Code Review",
+    description: "检查 diff 与边界缺陷",
+    action: "insert_template",
+    template: DEFAULT_PROMPT_TEMPLATES[0],
+  },
+  {
+    id: "cmd-explain",
+    kind: "command",
+    command: "/explain",
+    title: "熟悉项目结构",
+    description: "梳理目录结构与核心入口",
+    action: "insert_template",
+    template: DEFAULT_PROMPT_TEMPLATES[1],
+  },
+  {
+    id: "cmd-summarize",
+    kind: "command",
+    command: "/summarize",
+    title: "总结近期讨论",
+    description: "提炼关键结论与待办事项",
+    action: "insert_template",
+    template: DEFAULT_PROMPT_TEMPLATES[2],
+  },
+  {
+    id: "cmd-fix",
+    kind: "command",
+    command: "/fix",
+    title: "开发 + Review 闭环",
+    description: "定位并修复问题，补充测试与审查",
+    action: "insert_template",
+    template: DEFAULT_PROMPT_TEMPLATES[3],
+  },
+  {
+    id: "cmd-project",
+    kind: "command",
+    command: "/project",
+    title: "切换目标项目",
+    description: "聚焦顶部项目选择器",
+    action: "focus_project",
+  },
+  {
+    id: "cmd-model",
+    kind: "command",
+    command: "/model",
+    title: "切换模型覆写",
+    description: "聚焦顶部模型选择器",
+    action: "focus_model",
+  },
+];
+
+const TEMPLATES_STORAGE_KEY = "chat_ai_prompt_templates_v1";
+
+export function loadPromptTemplates(): PromptTemplate[] {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(TEMPLATES_STORAGE_KEY) : null;
+    if (!raw) return DEFAULT_PROMPT_TEMPLATES.map((t) => ({ ...t }));
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return DEFAULT_PROMPT_TEMPLATES.map((t) => ({ ...t }));
+    }
+    const valid = parsed.filter(
+      (x): x is PromptTemplate =>
+        Boolean(x) &&
+        typeof x === "object" &&
+        typeof (x as PromptTemplate).id === "string" &&
+        typeof (x as PromptTemplate).title === "string" &&
+        typeof (x as PromptTemplate).body === "string",
+    );
+    return valid.length > 0 ? valid : DEFAULT_PROMPT_TEMPLATES.map((t) => ({ ...t }));
+  } catch {
+    return DEFAULT_PROMPT_TEMPLATES.map((t) => ({ ...t }));
+  }
+}
+
+export function savePromptTemplates(list: PromptTemplate[]): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(list));
+    }
+  } catch {}
+}
+
+export function upsertPromptTemplate(
+  list: PromptTemplate[],
+  draft: { id?: string; title: string; command?: string; description?: string; body: string },
+): PromptTemplate[] {
+  const title = draft.title.trim();
+  const body = draft.body.trim();
+  if (!title || !body) return list;
+  const command = draft.command?.trim().replace(/^\/+/, "") || undefined;
+  const description = draft.description?.trim() || "";
+  if (draft.id) {
+    const exists = list.some((t) => t.id === draft.id);
+    if (exists) {
+      const next = list.map((t) =>
+        t.id === draft.id ? { ...t, title, command, description, body } : t,
+      );
+      savePromptTemplates(next);
+      return next;
+    }
+  }
+  const id = draft.id || `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const next = [...list, { id, title, command, description, body }];
+  savePromptTemplates(next);
+  return next;
+}
+
+export function deletePromptTemplate(list: PromptTemplate[], id: string): PromptTemplate[] {
+  const next = list.filter((t) => t.id !== id);
+  savePromptTemplates(next);
+  return next;
+}
+
+/**
+ * Unicode-aware @ mention prefix extractor for group chats (supports Chinese/CJK, Latin, digits, _).
+ */
+export function extractMentionPrefix(
+  text: string,
+  caret: number,
+): { start: number; prefix: string } | null {
+  const slice = text.slice(0, caret);
+  const mm = /(^|[\s\n])@([\p{L}\p{N}_]*)$/u.exec(slice);
+  if (!mm) return null;
+  return { start: caret - mm[2].length - 1, prefix: mm[2] };
+}
+
+/**
+ * Detect `/` slash command trigger at the beginning of input or after whitespace/newline.
+ */
+export function extractSlashQuery(
+  text: string,
+  caret: number,
+): { start: number; query: string } | null {
+  const slice = text.slice(0, caret);
+  const mm = /(^|[\s\n])\/([\p{L}\p{N}_-]*)$/u.exec(slice);
+  if (!mm) return null;
+  return { start: caret - mm[2].length - 1, query: mm[2] };
+}
+
+export function renderTemplateBody(
+  body: string,
+  vars: { project?: string; coder?: string; reviewer?: string },
+): string {
+  return body
+    .replace(/\{\{project\}\}/g, vars.project?.trim() || "<项目名>")
+    .replace(/\{\{coder\}\}/g, vars.coder?.trim() || "Coder")
+    .replace(/\{\{reviewer\}\}/g, vars.reviewer?.trim() || "Reviewer");
+}
+
+export function filterSlashItems(
+  tab: "templates" | "commands",
+  query: string,
+  templates: PromptTemplate[],
+): SlashCommandItem[] {
+  const q = query.trim().toLowerCase();
+  const pool: SlashCommandItem[] =
+    tab === "commands"
+      ? BUILTIN_SLASH_COMMANDS
+      : templates.map((t) => ({
+          id: `tpl-item-${t.id}`,
+          kind: "template" as const,
+          command: t.command ? `/${t.command}` : `/${t.title}`,
+          title: t.title,
+          description: t.description || t.body.slice(0, 48),
+          action: "insert_template" as const,
+          template: t,
+        }));
+  if (!q) return pool;
+  return pool.filter(
+    (item) =>
+      item.command.toLowerCase().includes(q) ||
+      item.title.toLowerCase().includes(q) ||
+      item.description.toLowerCase().includes(q),
+  );
+}
+
+export function cleanAiContext(ctx: AiContext | null | undefined): AiContext | null {
+  if (!ctx) return null;
+  const project_id = ctx.project_id?.trim() || undefined;
+  const project_name = ctx.project_name?.trim() || undefined;
+  const identity_id = ctx.identity_id?.trim() || undefined;
+  const identity_name = ctx.identity_name?.trim() || undefined;
+  const model_override = ctx.model_override?.trim() || undefined;
+  const thinking_level = ctx.thinking_level?.trim() || undefined;
+  const permission_policy =
+    ctx.permission_policy === "ask" ||
+    ctx.permission_policy === "auto_read" ||
+    ctx.permission_policy === "allow_all"
+      ? ctx.permission_policy
+      : undefined;
+  const seen = new Set<string>();
+  const referenced_message_ids = (ctx.referenced_message_ids ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && !seen.has(id) && (seen.add(id), true))
+    .slice(0, MAX_AI_REFERENCED_MESSAGES);
+
+  const out: AiContext = {};
+  if (project_id) out.project_id = project_id;
+  if (project_name) out.project_name = project_name;
+  if (identity_id) out.identity_id = identity_id;
+  if (identity_name) out.identity_name = identity_name;
+  if (model_override) out.model_override = model_override;
+  if (thinking_level) out.thinking_level = thinking_level;
+  if (permission_policy) out.permission_policy = permission_policy;
+  if (referenced_message_ids.length > 0) out.referenced_message_ids = referenced_message_ids;
+
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function capReferencedMessages(
+  msgs: MessageView[],
+  max = MAX_AI_REFERENCED_MESSAGES,
+): { items: MessageView[]; capped: boolean } {
+  const valid = msgs.filter((m) => !m.deleted_at && !m.id.startsWith("client:") && !m.id.startsWith("local:"));
+  if (valid.length <= max) return { items: valid, capped: false };
+  return { items: valid.slice(0, max), capped: true };
+}
+
+export function aiContextChips(ctx: AiContext | null | undefined): string[] {
+  if (!ctx) return [];
+  const chips: string[] = [];
+  if (ctx.project_name || ctx.project_id) chips.push(`项目: ${ctx.project_name || ctx.project_id}`);
+  if (ctx.identity_name || ctx.identity_id) chips.push(`身份: ${ctx.identity_name || ctx.identity_id}`);
+  if (ctx.model_override) chips.push(`模型: ${ctx.model_override}`);
+  if (ctx.thinking_level) {
+    const label = THINKING_OPTIONS.find((o) => o.value === ctx.thinking_level)?.label ?? ctx.thinking_level;
+    chips.push(`思考: ${label}`);
+  }
+  if (ctx.permission_policy) {
+    const label = PERMISSION_OPTIONS.find((o) => o.value === ctx.permission_policy)?.label ?? ctx.permission_policy;
+    chips.push(`权限: ${label}`);
+  }
+  if (ctx.referenced_message_ids && ctx.referenced_message_ids.length > 0) {
+    chips.push(`引用 ${ctx.referenced_message_ids.length} 条消息`);
+  }
+  return chips;
+}

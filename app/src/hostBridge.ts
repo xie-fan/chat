@@ -239,6 +239,7 @@ export const hostBridge = {
     senderUserId: string;
     senderName: string;
     replyToId?: string | null;
+    aiContext?: import("./types").AiContext | null;
   }) => invoke<{ brain_run_id: string }>("host_supervisor_send_local", args),
 
   discardLocalSupervisorMessage: (clientMsgId: string) =>

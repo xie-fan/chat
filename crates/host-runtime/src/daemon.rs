@@ -525,6 +525,28 @@ impl HostRuntime {
         sender_name: &str,
         reply_to_id: Option<String>,
     ) -> Result<String, String> {
+        self.send_local_supervisor_message_with_context(
+            conversation_id,
+            client_msg_id,
+            content,
+            sender_user_id,
+            sender_name,
+            reply_to_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_local_supervisor_message_with_context(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        content: &str,
+        sender_user_id: &str,
+        sender_name: &str,
+        reply_to_id: Option<String>,
+        ai_context: Option<crate::tools::AiContext>,
+    ) -> Result<String, String> {
         self.ensure_background_loop();
         let trimmed = content.trim();
         if trimmed.is_empty() {
@@ -606,6 +628,7 @@ impl HostRuntime {
             content: trimmed.to_string(),
             reply_to_id,
             extra_subagent_refs: Vec::new(),
+            ai_context: ai_context.and_then(|c| c.sanitize()),
         });
         Ok(brain_run_id)
     }
@@ -777,6 +800,7 @@ impl HostRuntime {
                 .unwrap_or(now),
         });
 
+        let ai_context = crate::tools::AiContext::from_json_opt(v.get("ai_context"));
         self.engine.trigger_wakeup(WakeupRequest {
             conversation_id: conv_id.clone(),
             conv_type: v["conv_type"].as_str().unwrap_or("dm").to_string(),
@@ -789,6 +813,7 @@ impl HostRuntime {
             content,
             reply_to_id: v["reply_to_id"].as_str().map(str::to_owned),
             extra_subagent_refs: Vec::new(),
+            ai_context,
         });
         (Some((conv_id, seq)), false)
     }
@@ -1403,6 +1428,7 @@ impl HostRuntime {
                     content: format!("委派 ID: {del_id}\n标题: {title}\n目标: {goal}"),
                     reply_to_id: None,
                     extra_subagent_refs: Vec::new(),
+                    ai_context: None,
                 });
             }
             Some("delegation_cancel") => {
@@ -1439,6 +1465,7 @@ impl HostRuntime {
                         ),
                         reply_to_id: None,
                         extra_subagent_refs: Vec::new(),
+                        ai_context: None,
                     });
                 }
             }
@@ -3233,6 +3260,7 @@ mod tests {
             requester_host_role: None,
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
+            ai_context: None,
         };
         assert_eq!(tools.read_only.get_subagent(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
         assert_eq!(tools.read_only.read_subagent_output(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
@@ -3408,5 +3436,30 @@ mod tests {
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_context_deserialization_handles_valid_and_malformed_payloads() {
+        let valid = json!({
+            "project_id": "p1",
+            "project_name": "chat-app",
+            "identity_id": "id1",
+            "model_override": "claude-3.7-sonnet",
+            "thinking_level": "high",
+            "permission_policy": "auto_read",
+            "referenced_message_ids": ["m1", "m2"]
+        });
+        let parsed: Option<crate::tools::AiContext> =
+            serde_json::from_value(valid).ok();
+        let ctx = parsed.expect("valid ai_context should parse");
+        assert_eq!(ctx.project_id.as_deref(), Some("p1"));
+        assert_eq!(ctx.model_override.as_deref(), Some("claude-3.7-sonnet"));
+        assert_eq!(ctx.referenced_message_ids, vec!["m1", "m2"]);
+
+        // Malformed ai_context (e.g. unexpected scalar or wrong field type) safely falls back to None
+        let malformed = json!({ "referenced_message_ids": "not-an-array" });
+        let parsed_bad: Option<crate::tools::AiContext> =
+            serde_json::from_value(malformed).ok();
+        assert!(parsed_bad.is_none());
     }
 }

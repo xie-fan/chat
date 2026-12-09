@@ -884,15 +884,20 @@ pub async fn host_supervisor_send_local(
     sender_user_id: String,
     sender_name: String,
     reply_to_id: Option<String>,
+    ai_context: Option<Value>,
 ) -> Result<Value, String> {
-    let brain_run_id = state.bind_app(&app).send_local_supervisor_message(
-        &conversation_id,
-        &client_msg_id,
-        &content,
-        &sender_user_id,
-        &sender_name,
-        reply_to_id,
-    )?;
+    let parsed_ctx = host_runtime::tools::AiContext::from_json_opt(ai_context.as_ref());
+    let brain_run_id = state
+        .bind_app(&app)
+        .send_local_supervisor_message_with_context(
+            &conversation_id,
+            &client_msg_id,
+            &content,
+            &sender_user_id,
+            &sender_name,
+            reply_to_id,
+            parsed_ctx,
+        )?;
     Ok(json!({ "brain_run_id": brain_run_id }))
 }
 

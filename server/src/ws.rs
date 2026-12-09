@@ -514,6 +514,7 @@ async fn on_text(
             attachment_id,
             reuse_attachment_id,
             reply_to_id,
+            ai_context,
             ..
         }) => {
             let meeting = kind.as_deref() == Some("meeting");
@@ -528,6 +529,7 @@ async fn on_text(
                 reuse_attachment_id,
                 reply_to_id,
                 meeting,
+                ai_context.and_then(|c| c.sanitize()),
             )
             .await;
             (res, client_msg_id)
@@ -569,6 +571,7 @@ async fn send_message(
     reuse_attachment_id: Option<Uuid>,
     reply_to_id: Option<Uuid>,
     meeting: bool,
+    ai_context: Option<crate::model::AiContext>,
 ) -> WsResult {
     // 投票、转发字段保持 text() 的空值；meeting 仅当 WS kind=meeting 时打开
     let posted = post_and_broadcast(
@@ -580,6 +583,7 @@ async fn send_message(
             recall_attachment_ttl_secs: st.cfg.recall_attachment_ttl_secs,
             reply_to_id,
             meeting,
+            ai_context,
             ..domain::PostMessage::text(conv, uid, content)
         },
     )
