@@ -1,5 +1,6 @@
 import type { AiContext, MessageView } from "../../types";
-import type { DraftAiPendingAction, DraftAiReplyTarget } from "../../drafts";
+import type { DraftAiPendingAction, DraftAiRefMsg, DraftAiReplyTarget } from "../../drafts";
+import { selectable } from "./multiSelect";
 
 export const MAX_AI_REFERENCED_MESSAGES = 20;
 
@@ -480,9 +481,17 @@ export function buildSummarizeSelectedDraft(
   return planSummarizeSelectedDraft(base, count, mentionUsername, maxChars).text;
 }
 
+let replySelectionSeq = 0;
+
+export function newAiReplySelectionId(): string {
+  replySelectionSeq += 1;
+  return `rs-${Date.now().toString(36)}-${replySelectionSeq.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export function toDraftAiReplyTarget(m: MessageView): DraftAiReplyTarget {
   return {
     id: m.id,
+    selection_id: newAiReplySelectionId(),
     conversation_id: m.conversation_id,
     seq: m.seq,
     sender_id: m.sender_id,
@@ -491,6 +500,30 @@ export function toDraftAiReplyTarget(m: MessageView): DraftAiReplyTarget {
     content: m.content.slice(0, 400),
     kind: m.kind,
   };
+}
+
+/**
+ * 过滤待恢复 AI 动作中的引用消息条目：
+ * - 剔除空 ID 与 `client:` / `local:` 等非持久化临时 ID；
+ * - 若条目在当前已加载列表 `loadedMsgs` 中，则剔除已撤回（`deleted_at`）或（在多选模式下）不可选的消息；
+ * - 若条目不在当前已加载列表中（尚未分页拉取），予以保留，避免误清历史分页中的有效消息。
+ */
+export function filterPendingAiItems(
+  items: readonly DraftAiRefMsg[],
+  loadedMsgs: readonly MessageView[],
+  opts?: { forMultiSelect?: boolean },
+): DraftAiRefMsg[] {
+  const byId = new Map(loadedMsgs.map((m) => [m.id, m]));
+  const forMultiSelect = opts?.forMultiSelect ?? false;
+  return items.filter((item) => {
+    const id = item.id.trim();
+    if (!id || id.startsWith("client:") || id.startsWith("local:")) return false;
+    const loaded = byId.get(id);
+    if (!loaded) return true;
+    if (loaded.deleted_at) return false;
+    if (forMultiSelect && !selectable(loaded)) return false;
+    return true;
+  });
 }
 
 /**

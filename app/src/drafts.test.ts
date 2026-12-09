@@ -281,4 +281,57 @@ describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
     const cleared = mergeDraftAi(afterSend, "g1", { pending_action: undefined });
     expect(cleared).toEqual({});
   });
+
+  it("clearSentAiRefs：在途发送期间重新对同一条消息点「问主管」时不误清新的 selection_id", () => {
+    const st = memStorage();
+    const firstSelection = {
+      id: "sup-m1",
+      selection_id: "sel-1",
+      conversation_id: "g1",
+      seq: 42,
+      sender_id: "sup-u1",
+      sender_username: "supervisor_bot",
+      sender_name: "架构主管",
+      content: "上一轮分析结论",
+      kind: "text",
+    };
+
+    // 1. 发送开始：草稿保存第一次捕获的 reply_to（selection_id = sel-1）
+    let drafts = mergeDraftAi({}, "g1", {
+      reply_to: firstSelection,
+      referenced_messages: [{ id: "sup-m1", sender_name: "架构主管", content: "上一轮分析结论" }],
+    });
+    writeDrafts(st, A, "u1", drafts);
+    drafts = readDrafts(st, A, "u1");
+    expect(drafts.g1?.ai?.reply_to?.selection_id).toBe("sel-1");
+
+    // 正常发送完成（未重新选择）：精确匹配 id + selection_id -> 清理 reply_to
+    const normalAfterSend = clearSentAiRefs(drafts, "g1", ["sup-m1"], {
+      id: "sup-m1",
+      selection_id: "sel-1",
+    });
+    expect(normalAfterSend.g1?.ai?.reply_to).toBeUndefined();
+
+    // 2. 附件上传期间：用户草拟下一条 4000 字消息并再次对同一条 sup-m1 点「问主管」-> 产生新 selection_id = sel-2
+    const reselected = { ...firstSelection, selection_id: "sel-2" };
+    const duringUpload = mergeDraftAi(drafts, "g1", { reply_to: reselected });
+    writeDrafts(st, A, "u1", duringUpload);
+    const persistedDuringUpload = readDrafts(st, A, "u1");
+
+    // 3. 上一条在途发送完成（带着旧的 sel-1）：不得误清刚刚重新捕获的 sel-2
+    const afterOldSend = clearSentAiRefs(persistedDuringUpload, "g1", ["sup-m1"], {
+      id: "sup-m1",
+      selection_id: "sel-1",
+    });
+    expect(afterOldSend.g1?.ai?.reply_to).toEqual(reselected);
+
+    // 4. 切换会话再切回（持久化往返）：新捕获的 reply_to（sel-2）仍完好保留
+    writeDrafts(st, A, "u1", afterOldSend);
+    const afterSwitchBack = readDrafts(st, A, "u1");
+    expect(afterSwitchBack.g1?.ai?.reply_to).toEqual(reselected);
+
+    // 5. 旧版草稿（无 selection_id）在途发送期间若用户重新点「问主管」产生 sel-2，也不得被无令牌的旧发送误清
+    const legacySentCleared = clearSentAiRefs(afterSwitchBack, "g1", ["sup-m1"], { id: "sup-m1" });
+    expect(legacySentCleared.g1?.ai?.reply_to).toEqual(reselected);
+  });
 });

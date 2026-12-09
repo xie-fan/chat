@@ -9,6 +9,7 @@ import {
   type DraftAiPatch,
   type DraftEntry,
   type DraftReuse,
+  type SentAiReplyRef,
 } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
@@ -539,10 +540,10 @@ export function patchDraftAi(convId: string, patch: DraftAiPatch) {
 export function clearDraftAiSentRefs(
   convId: string,
   sentIds: readonly string[],
-  sentReplyId?: string,
+  sentReply?: SentAiReplyRef | string,
 ) {
-  if (sentIds.length === 0 && !sentReplyId) return;
-  updateDrafts((d) => clearSentAiRefs(d, convId, sentIds, sentReplyId));
+  if (sentIds.length === 0 && !sentReply) return;
+  updateDrafts((d) => clearSentAiRefs(d, convId, sentIds, sentReply));
 }
 
 /** 更新某会话草稿中的 AI 结构化选择（项目/身份/模型/思考/权限/引用消息） */

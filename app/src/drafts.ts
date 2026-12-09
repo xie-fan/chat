@@ -35,6 +35,8 @@ export interface DraftAiRefMsg {
 
 export interface DraftAiReplyTarget {
   id: string;
+  /** 每次「问主管」捕获回复目标时生成的唯一令牌，用于在途发送完成时区分对同一条消息的重新选择 */
+  selection_id?: string;
   conversation_id: string;
   seq: number;
   sender_id: string;
@@ -42,6 +44,11 @@ export interface DraftAiReplyTarget {
   sender_name: string;
   content: string;
   kind: string;
+}
+
+export interface SentAiReplyRef {
+  id: string;
+  selection_id?: string;
 }
 
 export interface DraftAiPendingAction {
@@ -139,8 +146,13 @@ function parseDraftAiReplyTarget(v: unknown): DraftAiReplyTarget | undefined {
   ) {
     return undefined;
   }
+  const selection_id =
+    typeof o.selection_id === "string" && o.selection_id.trim()
+      ? o.selection_id.trim()
+      : undefined;
   return {
     id: o.id.trim(),
+    ...(selection_id ? { selection_id } : {}),
     conversation_id: o.conversation_id.trim(),
     seq: typeof o.seq === "number" && Number.isFinite(o.seq) ? o.seq : 0,
     sender_id: o.sender_id.trim(),
@@ -404,7 +416,7 @@ export function clearSentAiRefs(
   drafts: Record<string, DraftEntry>,
   convId: string,
   sentIds: readonly string[],
-  sentReplyId?: string,
+  sentReply?: SentAiReplyRef | string,
 ): Record<string, DraftEntry> {
   const cur = drafts[convId];
   if (!cur?.ai) return drafts;
@@ -418,7 +430,20 @@ export function clearSentAiRefs(
       changed = true;
     }
   }
-  if (sentReplyId && cur.ai.reply_to?.id === sentReplyId) {
+  const normalizedReply: SentAiReplyRef | undefined =
+    typeof sentReply === "string"
+      ? sentReply
+        ? { id: sentReply }
+        : undefined
+      : sentReply && sentReply.id
+        ? sentReply
+        : undefined;
+  if (
+    normalizedReply &&
+    cur.ai.reply_to &&
+    cur.ai.reply_to.id === normalizedReply.id &&
+    cur.ai.reply_to.selection_id === normalizedReply.selection_id
+  ) {
     patch.reply_to = undefined;
     changed = true;
   }

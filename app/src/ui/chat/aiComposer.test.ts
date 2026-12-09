@@ -12,6 +12,7 @@ import {
   deletePromptTemplate,
   extractMentionPrefix,
   extractSlashQuery,
+  filterPendingAiItems,
   filterSlashItems,
   hasExactMention,
   loadPromptTemplates,
@@ -428,5 +429,53 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
     // 未提供新目标主管 -> 不误清
     expect(shouldClearSavedAiReplyForTarget(savedSupA, null)).toBe(false);
     expect(shouldClearSavedAiReplyForTarget(savedSupA, {})).toBe(false);
+  });
+
+  it("toDraftAiReplyTarget generates a unique selection_id for repeated selections of the same message", () => {
+    const supMsg = makeMsg("sup-m1", {
+      conversation_id: "g1",
+      seq: 18,
+      sender_id: "sup-1",
+      sender_username: "supervisor_bot",
+      sender_name: "架构主管",
+      content: "请核对并发锁",
+    });
+    const first = toDraftAiReplyTarget(supMsg);
+    const second = toDraftAiReplyTarget(supMsg);
+    expect(first.selection_id).toBeTruthy();
+    expect(second.selection_id).toBeTruthy();
+    expect(first.selection_id).not.toBe(second.selection_id);
+  });
+
+  it("filterPendingAiItems drops loaded recalled/unselectable messages while preserving unloaded history IDs", () => {
+    const loadedMsgs: MessageView[] = [
+      makeMsg("m-valid", { content: "正常消息" }),
+      makeMsg("m-recalled", { content: "", deleted_at: "2026-12-09T00:00:00Z" }),
+      makeMsg("m-poll", { kind: "poll", content: "投票" }),
+    ];
+    const items = [
+      { id: "m-valid", sender_name: "Alice", content: "正常消息" },
+      { id: "m-recalled", sender_name: "Bob", content: "已被撤回" },
+      { id: "m-poll", sender_name: "Carol", content: "投票" },
+      { id: "m-unloaded", sender_name: "Dave", content: "更早分页的历史消息" },
+      { id: "client:tmp-1", sender_name: "Eve", content: "乐观发送中" },
+      { id: "local:tmp-2", sender_name: "Eve", content: "本机临时消息" },
+    ];
+
+    // 返回多选：过滤掉已撤回、poll 与 client:/local:，保留已加载有效消息和尚未分页加载的历史 ID
+    const forMulti = filterPendingAiItems(items, loadedMsgs, { forMultiSelect: true });
+    expect(forMulti.map((x) => x.id)).toEqual(["m-valid", "m-unloaded"]);
+
+    // 直接应用（非多选）：同样过滤已撤回与 client:/local:，保留有效与未加载历史 ID
+    const forApply = filterPendingAiItems(items, loadedMsgs);
+    expect(forApply.map((x) => x.id)).toEqual(["m-valid", "m-poll", "m-unloaded"]);
+
+    // 全部已撤回 -> 返回空数组，便于调用方清理 pendingAiAction 并给出提示
+    const allRecalled = filterPendingAiItems(
+      [{ id: "m-recalled", sender_name: "Bob", content: "已被撤回" }],
+      loadedMsgs,
+      { forMultiSelect: true },
+    );
+    expect(allRecalled).toEqual([]);
   });
 });

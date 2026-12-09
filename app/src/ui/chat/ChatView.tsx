@@ -35,6 +35,7 @@ import {
   type DraftAiRefMsg,
   type DraftAiReplyTarget,
   type DraftReuse,
+  type SentAiReplyRef,
 } from "../../drafts";
 import { isLinuxDesktop, isManagedFileDrag, listenForNativeDrops, readNativeDropFile, takeNativeDropLink } from "../../fileDrop";
 import {
@@ -188,6 +189,7 @@ import {
   deletePromptTemplate,
   extractMentionPrefix,
   extractSlashQuery,
+  filterPendingAiItems,
   filterSlashItems,
   loadPromptTemplates,
   MAX_AI_REFERENCED_MESSAGES,
@@ -2003,7 +2005,8 @@ export default function ChatView() {
         replyTo: toDraftAiReplyTarget(m),
         pendingAction: null,
       });
-      setState({ replyingTo: m, editingMessage: null });
+      // 使用新对象引用，避免在途发送持有同一消息对象引用 rt0 时误清刚重新选中的回复目标
+      setState({ replyingTo: { ...m }, editingMessage: null });
     } else {
       const clearSavedReply =
         conv.kind === "group" && clearConflictingSavedAiReply(activeSupervisorTarget);
@@ -2097,17 +2100,37 @@ export default function ChatView() {
 
   const applyPendingAiAction = () => {
     if (!pendingAiAction || !activeConvHasSupervisor || readonly) return;
-    const planned = planPendingAiAction(pendingAiAction, text);
-    if (conv.kind === "group" && planned.mentionOmittedForLimit) {
+    const items = filterPendingAiItems(pendingAiAction.items, msgs, {
+      forMultiSelect: pendingAiAction.kind === "summarize_selected",
+    });
+    if (items.length === 0) {
+      setPendingAiAction(null);
+      syncAiDraft({ pendingAction: null });
       showHint(
-        `还需删减至少 ${planned.charsNeeded} 字才能添加 @${pendingAiAction.mention_username} 唤醒主管`,
+        pendingAiAction.kind === "summarize_selected"
+          ? "原选中的消息已撤回或不可用，已取消待处理的 AI 总结"
+          : "原目标消息已撤回或不可用，已取消待处理的「问主管」",
+      );
+      return;
+    }
+    const effectivePending: DraftAiPendingAction =
+      items.length === pendingAiAction.items.length
+        ? pendingAiAction
+        : { ...pendingAiAction, items };
+    const planned = planPendingAiAction(effectivePending, text);
+    if (conv.kind === "group" && planned.mentionOmittedForLimit) {
+      if (effectivePending !== pendingAiAction) {
+        setPendingAiAction(effectivePending);
+        syncAiDraft({ pendingAction: effectivePending });
+      }
+      showHint(
+        `还需删减至少 ${planned.charsNeeded} 字才能添加 @${effectivePending.mention_username} 唤醒主管`,
       );
       window.requestAnimationFrame(() => taRef.current?.focus());
       return;
     }
-    const items = pendingAiAction.items;
     const preservedDraft = Boolean(text.trim());
-    const targetUser = pendingAiAction.mention_username;
+    const targetUser = effectivePending.mention_username;
     const targetBotId =
       activeSupervisorTarget?.username.toLowerCase() === targetUser.toLowerCase()
         ? activeSupervisorTarget.bot_user_id
@@ -2124,14 +2147,14 @@ export default function ChatView() {
     });
     setText(planned.text);
     setDraft(conv.id, planned.text);
-    if (pendingAiAction.kind === "summarize_selected") {
+    if (effectivePending.kind === "summarize_selected") {
       if (preservedDraft) {
         showHint(
-          pendingAiAction.capped
+          effectivePending.capped
             ? `最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息，已附加引用并保留原草稿`
             : `已附加 ${items.length} 条引用消息并保留原草稿`,
         );
-      } else if (pendingAiAction.capped) {
+      } else if (effectivePending.capped) {
         showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
       }
     }
@@ -2142,9 +2165,21 @@ export default function ChatView() {
 
   const restorePendingSelection = () => {
     if (!pendingAiAction || pendingAiAction.kind !== "summarize_selected") return;
+    const validItems = filterPendingAiItems(pendingAiAction.items, msgs, { forMultiSelect: true });
+    if (validItems.length === 0) {
+      setPendingAiAction(null);
+      syncAiDraft({ pendingAction: null });
+      showHint("原选中的消息已撤回或不可选，已取消待处理的 AI 总结");
+      return;
+    }
+    if (validItems.length !== pendingAiAction.items.length) {
+      const updated: DraftAiPendingAction = { ...pendingAiAction, items: validItems };
+      setPendingAiAction(updated);
+      syncAiDraft({ pendingAction: updated });
+    }
     setMs({
       convId: conv.id,
-      ids: new Set(pendingAiAction.items.map((x) => x.id)),
+      ids: new Set(validItems.map((x) => x.id)),
     });
   };
 
@@ -2251,7 +2286,11 @@ export default function ChatView() {
     const sentFiles = pendingFiles;
     const sentRefIds = aiRefMsgs.map((m) => m.id);
     const rt0 = s.replyingTo;
-    const sentReplyId = rt0?.id;
+    const savedReplyAtSend = getState().drafts[conv.id]?.ai?.reply_to;
+    const sentReply: SentAiReplyRef | undefined =
+      rt0 && savedReplyAtSend && savedReplyAtSend.id === rt0.id
+        ? { id: savedReplyAtSend.id, selection_id: savedReplyAtSend.selection_id }
+        : undefined;
     const aiCtx = buildCurrentAiContext();
   const still = () => gen === session() && getState().activeConv === conv.id;
     try {
@@ -2268,7 +2307,7 @@ export default function ChatView() {
         };
         sendChat(conv.id, t, attView, rt0 ?? undefined, true, { aiContext: aiCtx });
         setDraft(conv.id, "");
-        clearDraftAiSentRefs(conv.id, sentRefIds, sentReplyId);
+        clearDraftAiSentRefs(conv.id, sentRefIds, sentReply);
         if (still()) {
           setText("");
           setAc(null);
@@ -2318,7 +2357,7 @@ export default function ChatView() {
       if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, { aiContext: aiCtx });
       const draft = getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
-      clearDraftAiSentRefs(conv.id, sentRefIds, sentReplyId);
+      clearDraftAiSentRefs(conv.id, sentRefIds, sentReply);
       if (getState().replyingTo === rt0) setState({ replyingTo: null });
       if (still()) {
         setText((cur) => unsentText(cur, sentText));
