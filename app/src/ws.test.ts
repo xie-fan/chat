@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, saveSession } from "./api";
+import { clearSession, resetBootstrapFallback, saveSession } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
 import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshCatalogs, retrySend, sendChat, startWs, stopWs } from "./ws";
@@ -40,6 +40,15 @@ beforeEach(() => {
   refreshStatus = 200;
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+    if (url.includes("/v1/bootstrap")) {
+      return Response.json({
+        me,
+        conversations: getState().conversations,
+        friends: getState().friends,
+        requests: { incoming: [], outgoing: [] },
+        supervisors: [],
+      });
+    }
     if (url.endsWith("/users/me")) return Response.json(me);
     if (url.endsWith("/messages/refresh")) return new Response(refreshStatus === 200 ? JSON.stringify({ messages: [], has_more: false }) : "", { status: refreshStatus });
     if (url.endsWith("/conversations/c")) return Response.json({ id: "c" });
@@ -47,10 +56,11 @@ beforeEach(() => {
     if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
     return Response.json([]);
   }));
+  resetBootstrapFallback();
   saveSession({ user: me, access_token: "a", refresh_token: "r", access_expires_in: 900 });
   setState({ me, conversations: [conversation()], messages: {}, historyLoaded: {}, hasMore: {}, activeConv: null, tab: "chats", toasts: [], typing: {} });
 });
-afterEach(() => { stopWs(); clearSession(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { stopWs(); clearSession(); resetBootstrapFallback(); delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__; vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 const open = async () => {
   await startWs();
   const socket = Socket.all[Socket.all.length - 1];
@@ -196,9 +206,18 @@ describe("WebSocket delivery", () => {
     const unread = { ...conversation(), last_seq: 7, unread_count: 1, has_mention: true };
     setState({ conversations: cached ? [{ ...unread, last_seq: 6 }] : [], friendsLoaded: false });
     const fetchBefore = fetch;
-    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
-      url.endsWith("/conversations") ? Response.json([unread]) : fetchBefore(url),
-    ));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/v1/bootstrap")) {
+        return Response.json({
+          me,
+          conversations: [unread],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        });
+      }
+      return url.endsWith("/conversations") ? Response.json([unread]) : fetchBefore(url);
+    }));
 
     openConversationFromNotification("c");
     expect(getState().activeConv).toBe("c");
@@ -357,5 +376,168 @@ describe("force_logout reason copy", () => {
     ["unknown_reason", "登录已失效，请重新登录"],
   ])("kickReasonText(%j) → %s", (reason, want) => {
     expect(kickReasonText(reason)).toBe(want);
+  });
+});
+
+describe("unified bootstrap in ws.afterOpen", () => {
+  it("fetches /v1/bootstrap once without include_acp on non-desktop and issues zero duplicate catalog/profile/supervisor calls", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+      if (url.endsWith("/v1/bootstrap")) {
+        return Response.json({
+          me: { ...me, display_name: "Updated Me" },
+          conversations: [conversation()],
+          friends: [{ user: { ...me, id: "f1", username: "f1" }, since: "2026-01-01" }],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    await open();
+
+    const nonTicket = urls.filter((u) => !u.endsWith("/ws/ticket"));
+    expect(nonTicket).toHaveLength(1);
+    expect(nonTicket[0]).toMatch(/\/v1\/bootstrap$/);
+    expect(nonTicket[0]).not.toContain("include_acp");
+    expect(getState().me?.display_name).toBe("Updated Me");
+    expect(getState().friendsLoaded).toBe(true);
+    expect(getState().friends).toHaveLength(1);
+    expect(getState().acpLoaded).toBe(false);
+  });
+
+  it("passes include_acp=1 on desktop shell and hydrates acp + supervisors in one request", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [
+            {
+              bot_user_id: "bot-1",
+              username: "sup_1",
+              display_name: "Sup 1",
+              host_id: "h1",
+              host_name: "Mac",
+              host_online: true,
+              my_role: "owner",
+              driver_kind: "acp_cli",
+              driver_config: {},
+              trigger_policy: "owner_only",
+              allowed_sender_ids: [],
+              notify_conv_ids: [],
+              profile_md: "",
+              profile_version: 1,
+              max_parallel_workers: 2,
+              max_hop_depth: 2,
+              disabled_at: null,
+              created_at: "2026-01-01",
+              updated_at: "2026-01-01",
+            },
+          ],
+          acp: {
+            settings: { default_permission: "ask" },
+            hosts: [],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    await open();
+
+    const nonTicket = urls.filter((u) => !u.endsWith("/ws/ticket"));
+    expect(nonTicket).toHaveLength(1);
+    expect(nonTicket[0]).toMatch(/\/v1\/bootstrap\?include_acp=1$/);
+    expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["bot-1"]);
+    expect(getState().acpLoaded).toBe(true);
+    expect(getState().acpSettings.default_permission).toBe("ask");
+  });
+
+  it("falls back to deduplicated legacy endpoints on 404 and skips /v1/bootstrap on reconnect", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+      if (url.includes("/v1/bootstrap")) {
+        return Response.json({ error: "unknown_api" }, { status: 404 });
+      }
+      if (url.endsWith("/users/me")) return Response.json({ ...me, display_name: "Legacy Me" });
+      if (url.endsWith("/conversations")) return Response.json([conversation()]);
+      if (url.endsWith("/friends")) return Response.json([]);
+      if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
+      if (url.endsWith("/supervisors")) return Response.json([]);
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    const first = await open();
+    expect(urls.filter((u) => u.includes("/v1/bootstrap"))).toHaveLength(1);
+    expect(urls.filter((u) => u.endsWith("/users/me"))).toHaveLength(1);
+    expect(urls.filter((u) => u.endsWith("/conversations"))).toHaveLength(1);
+    expect(urls.filter((u) => u.includes("/acp/bootstrap"))).toHaveLength(0);
+    expect(getState().me?.display_name).toBe("Legacy Me");
+
+    // Reconnect should go directly to legacy endpoints without hitting /v1/bootstrap again
+    urls.length = 0;
+    first.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(urls.filter((u) => u.includes("/v1/bootstrap"))).toHaveLength(0);
+    expect(urls.filter((u) => u.endsWith("/users/me"))).toHaveLength(1);
+  });
+
+  it("discards an in-flight bootstrap response when the session generation changes", async () => {
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.includes("/v1/bootstrap")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(Response.json([]));
+    }));
+
+    await startWs();
+    const sock = Socket.all[Socket.all.length - 1];
+    sock.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Switch session while bootstrap is in flight
+    saveSession({
+      user: { ...me, id: "other", username: "other", display_name: "Other" },
+      access_token: "b",
+      refresh_token: "rb",
+      access_expires_in: 900,
+    });
+    setState({ me: { ...me, id: "other", username: "other", display_name: "Other" } });
+
+    resolveBootstrap(Response.json({
+      me: { ...me, display_name: "Stale Me" },
+      conversations: [],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().me?.id).toBe("other");
+    expect(getState().me?.display_name).toBe("Other");
   });
 });

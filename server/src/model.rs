@@ -144,6 +144,12 @@ pub struct FriendRequestView {
 }
 
 #[derive(Debug, Serialize)]
+pub struct FriendRequestsView {
+    pub incoming: Vec<FriendRequestView>,
+    pub outgoing: Vec<FriendRequestView>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct FriendView {
     pub user: UserPublic,
     pub since: DateTime<Utc>,

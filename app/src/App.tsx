@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { auth, clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, serverScope } from "./api";
+import { clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, serverScope } from "./api";
 import { startAcpHost, stopAcpHost } from "./acpHost";
 import { clearAndroidPush, watchAndroidPush } from "./androidPush";
 import { draftsKey, readDrafts } from "./drafts";
@@ -12,14 +12,35 @@ import AuthScreen from "./ui/AuthScreen";
 import ChatScreen from "./ui/ChatScreen";
 import { DialogHost, dismissAllDialogs } from "./ui/Modal";
 
+function hydrateSavedSession(): boolean {
+  const cached = loadSession()?.user;
+  if (!cached) return false;
+  const scope = serverScope();
+  purgeReedits(localStorage, scope, cached.id);
+  const snap = readLocalCache(localStorage, cacheKey(scope, cached.id));
+  if (snap) seedRecent(snap.recent);
+  setState({
+    me: cached,
+    drafts: readDrafts(localStorage, scope, cached.id),
+    conversations: snap?.conversations ?? [],
+    messages: snap?.messages ?? {},
+    friends: snap?.friends ?? [],
+    friendsLoaded: false,
+  });
+  return true;
+}
+
 export default function App() {
+  const [bootFromSession] = useState(() => !hasSkipAutoLogin() && !getState().me && hydrateSavedSession());
   const s = useApp();
-  const [booting, setBooting] = useState(() => !hasSkipAutoLogin() && loadSession() !== null);
   const [bootSeq, setBootSeq] = useState(0);
 
   useEffect(() => {
     clearSkipAutoLogin();
-  }, []);
+    if (bootFromSession) {
+      void startWs();
+    }
+  }, [bootFromSession]);
 
   // 未读消息数同步窗口标题
   useEffect(() => {
@@ -70,7 +91,9 @@ export default function App() {
       stopWs();
       void stopAcpHost({ keepPaired: true });
       setState(resetSessionState());
-      setBooting(loadSession() !== null);
+      if (hydrateSavedSession()) {
+        void startWs();
+      }
       setBootSeq((n) => n + 1);
     };
     const onLogout = () => {
@@ -97,7 +120,6 @@ export default function App() {
       stopWs();
       void stopAcpHost();
       setState(resetSessionState());
-      setBooting(false);
     };
     window.addEventListener("chat:before-switch-account", onBeforeSwitch);
     window.addEventListener("chat:switch-account", onSwitch);
@@ -109,64 +131,9 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!booting) return;
-    let cancelled = false;
-    (async () => {
-      const cached = loadSession()?.user;
-      if (cached) {
-        const snap = readLocalCache(localStorage, cacheKey(serverScope(), cached.id));
-        if (snap) {
-          seedRecent(snap.recent);
-          setState({ conversations: snap.conversations, messages: snap.messages, friends: snap.friends ?? [], friendsLoaded: false });
-        }
-      }
-      try {
-        const me = await auth.me();
-        if (cancelled) return;
-        purgeReedits(localStorage, serverScope(), me.id);
-        setState({ me, drafts: readDrafts(localStorage, serverScope(), me.id) });
-        void startWs();
-      } catch {
-        if (cancelled) return;
-        const cached = loadSession()?.user;
-        if (cached) {
-          purgeReedits(localStorage, serverScope(), cached.id);
-          const snap = readLocalCache(localStorage, cacheKey(serverScope(), cached.id));
-          if (snap) seedRecent(snap.recent);
-          setState({
-            me: cached,
-            drafts: readDrafts(localStorage, serverScope(), cached.id),
-            conversations: snap?.conversations ?? [],
-            messages: snap?.messages ?? {},
-            friends: snap?.friends ?? [],
-            friendsLoaded: false,
-          });
-          void startWs();
-        }
-      } finally {
-        if (!cancelled) setBooting(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [booting, bootSeq]);
-
   return (
     <>
-      {booting ? (
-        <div className="boot">
-          <div className="boot-pill">
-            <span className="spinner-dot" />
-            <span>正在加载会话…</span>
-          </div>
-        </div>
-      ) : s.me ? (
-        <ChatScreen />
-      ) : (
-        <AuthScreen />
-      )}
+      {s.me ? <ChatScreen /> : <AuthScreen />}
       <DialogHost />
     </>
   );

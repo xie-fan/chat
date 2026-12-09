@@ -2,10 +2,12 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { auth, saveSession, serverScope } from "./api";
-import { cacheKey, writeLocalCache } from "./localCache";
+import { auth, saveSession, serverScope, skipAutoLoginOnce } from "./api";
+import { draftsKey } from "./drafts";
+import { cacheKey, getRecent, writeLocalCache } from "./localCache";
 import { getState, isReadonlyDm, resetSessionState, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
+import { startWs } from "./ws";
 import App from "./App";
 
 vi.mock("./acpHost", () => ({ startAcpHost: vi.fn(), stopAcpHost: vi.fn() }));
@@ -57,5 +59,73 @@ describe("cold-start cache hydration", () => {
     expect(getState().friends.map((f) => f.user.id)).toEqual([peer.id]);
     expect(isReadonlyDm(conv, getState())).toBe(false);
     expect(JSON.parse(localStorage.getItem(cacheKey(serverScope(), me.id))!).messages.c).toEqual([message]);
+  });
+
+  it("renders ChatScreen immediately on first frame without blocking on auth.me() and hydrates drafts + recent", async () => {
+    const authMeSpy = vi.spyOn(auth, "me");
+    localStorage.setItem(draftsKey(serverScope(), me.id), JSON.stringify({ c: { text: "unsent draft" } }));
+    const container = document.createElement("div");
+    const r = createRoot(container);
+    await act(async () => r.render(<App />));
+
+    expect(container.textContent).toBe("chat");
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(authMeSpy).not.toHaveBeenCalled();
+    expect(startWs).toHaveBeenCalledTimes(1);
+    expect(getState().me).toEqual(me);
+    expect(getState().drafts.c?.text).toBe("unsent draft");
+    expect(getState().conversations).toEqual([conv]);
+    expect(getState().messages.c).toEqual([message]);
+    expect(getState().friends.map((f) => f.user.id)).toEqual([peer.id]);
+    expect(getRecent()).toEqual(["c"]);
+
+    await act(async () => r.unmount());
+  });
+
+  it("renders AuthScreen without starting WS when skipAutoLoginOnce is set", async () => {
+    vi.mocked(startWs).mockClear();
+    skipAutoLoginOnce();
+    const container = document.createElement("div");
+    const r = createRoot(container);
+    await act(async () => r.render(<App />));
+
+    expect(container.textContent).toBe("auth");
+    expect(getState().me).toBeNull();
+    expect(startWs).not.toHaveBeenCalled();
+
+    await act(async () => r.unmount());
+  });
+
+  it("hydrates the switched account synchronously without a blocking loader", async () => {
+    vi.mocked(startWs).mockClear();
+    const container = document.createElement("div");
+    const r = createRoot(container);
+    await act(async () => r.render(<App />));
+    expect(container.textContent).toBe("chat");
+
+    const secondUser = { ...me, id: "user2", username: "user2", display_name: "User 2" };
+    saveSession({ user: secondUser, access_token: "a2", refresh_token: "r2", access_expires_in: 900 });
+    writeLocalCache(localStorage, cacheKey(serverScope(), secondUser.id), {
+      conversations: [],
+      recent: [],
+      messages: {},
+      friends: [],
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new Event("chat:switch-account"));
+    });
+
+    expect(container.textContent).toBe("chat");
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(getState().me?.id).toBe("user2");
+    expect(startWs).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("chat:logout"));
+    });
+    expect(container.textContent).toBe("auth");
+
+    await act(async () => r.unmount());
   });
 });

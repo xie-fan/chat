@@ -1284,3 +1284,13 @@ export interface SupervisorDelegationView {
   created_at: string;
   updated_at: string;
 }
+
+/** GET /v1/bootstrap 统一启动与重连响应（acp 仅桌面端带 include_acp=1 时返回） */
+export interface BootstrapResponse {
+  me: UserPublic;
+  conversations: ConversationView[];
+  friends: FriendView[];
+  requests: RequestsView;
+  supervisors: SupervisorView[];
+  acp?: AcpBootstrap;
+}

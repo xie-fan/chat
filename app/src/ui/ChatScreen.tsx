@@ -13,7 +13,7 @@ import {
   resolveRenderedDark,
   toggleQuickTheme,
 } from "../theme";
-import { openConversation, refreshCatalogs } from "../ws";
+import { openConversation } from "../ws";
 import Avatar from "./Avatar";
 import ContactsPanel from "./ContactsPanel";
 import AcpWorkspaceView from "./acp/AcpWorkspaceView";
@@ -48,9 +48,8 @@ export default function ChatScreen() {
     return () => mq?.removeEventListener("change", sync);
   }, []);
 
-  // 初始化拉会话与联系人目录 + Android 硬件返回键支持
+  // Android 硬件返回键支持
   useEffect(() => {
-    void refreshCatalogs().catch((e) => console.warn("initial load failed", e));
     history.pushState({ chat: 1 }, "");
     const onPop = () => {
       if (consumeBack()) history.pushState({ chat: 1 }, "");

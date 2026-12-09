@@ -55,6 +55,7 @@ import type {
   AdminUserView,
   AttachmentView,
   AuthResponse,
+  BootstrapResponse,
   BotView,
   BackupCreated,
   BackupList,
@@ -220,6 +221,7 @@ export function removeServer(url: string): string {
     }
     removeServerData(localStorage, scope);
     removeServerEntry(localStorage, norm);
+    bootstrapFallbackServers.delete(norm);
   } catch {}
   try {
     sessionStorage.removeItem(kickReasonKey(scope));
@@ -828,6 +830,59 @@ function syncAccountProfile(u: UserPublic) {
     }
   } catch {}
 }
+
+// ---------- bootstrap ----------
+// 按服务器记录是否缺少 GET /v1/bootstrap（404 降级后本会话不再重复请求）
+const bootstrapFallbackServers = new Set<string>();
+
+/** 测试用：清理按服务器记录的 /v1/bootstrap 404 降级缓存 */
+export function resetBootstrapFallback(srv?: string) {
+  if (srv) bootstrapFallbackServers.delete(normalizeServerUrl(srv) ?? srv);
+  else bootstrapFallbackServers.clear();
+}
+
+async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResponse> {
+  const [me, conversations, friendsList, requests, supervisorList, acpData] = await Promise.all([
+    auth.me(),
+    convs.list(),
+    friends.list(),
+    friends.requests(),
+    supervisors.list().catch(() => [] as SupervisorView[]),
+    includeAcp
+      ? acp.bootstrap({ includeTurns: false }).catch(() => undefined)
+      : Promise.resolve(undefined),
+  ]);
+  return {
+    me,
+    conversations,
+    friends: friendsList,
+    requests,
+    supervisors: supervisorList,
+    ...(acpData ? { acp: acpData } : {}),
+  };
+}
+
+export const bootstrap = {
+  fetch: async (opts?: { includeAcp?: boolean }): Promise<BootstrapResponse> => {
+    const includeAcp = opts?.includeAcp === true;
+    const srv = getServer();
+    if (bootstrapFallbackServers.has(srv)) {
+      return fetchLegacyBootstrap(includeAcp);
+    }
+    const path = includeAcp ? "/bootstrap?include_acp=1" : "/bootstrap";
+    try {
+      const data = await get<BootstrapResponse>(path);
+      syncAccountProfile(data.me);
+      return data;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        bootstrapFallbackServers.add(srv);
+        return fetchLegacyBootstrap(includeAcp);
+      }
+      throw e;
+    }
+  },
+};
 
 // ---------- auth ----------
 export const auth = {

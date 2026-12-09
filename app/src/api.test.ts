@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   auth,
+  bootstrap,
   browserDeviceLabel,
   clearSession,
   convs,
@@ -9,6 +10,7 @@ import {
   getServer,
   loadSession,
   removeServer,
+  resetBootstrapFallback,
   saveSession,
   savedAccounts,
   serverScope,
@@ -42,7 +44,7 @@ beforeEach(() => {
   sessionStorage.setItem("chat_cur_server", TEST_SRV); // 再 import 的模块也要钉在同一台
   saveSession(login("old"));
 });
-afterEach(() => { clearSession(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+afterEach(() => { clearSession(); resetBootstrapFallback(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe("server-info native FCM availability", () => {
   it.each([true, false, undefined, "true"])("parses %s strictly", async (available) => {
@@ -708,5 +710,89 @@ describe("multi-account switch, logout, and server removal", () => {
     expect(loggedOutTokens.sort()).toEqual(["alice-refresh", "bob-refresh"]);
     expect(savedAccounts().some((a) => a.serverUrl === SRV_A)).toBe(false);
     expect(localStorage.getItem(authKey(encServer(SRV_A)))).toBeNull();
+  });
+});
+
+describe("unified bootstrap and per-server 404 fallback", () => {
+  it("calls /v1/bootstrap with optional include_acp=1 and syncs profile", async () => {
+    const updatedUser = { ...login("old").user, display_name: "Fresh Name" };
+    const fetcher = vi.fn(async (url: string) =>
+      Response.json({
+        me: updatedUser,
+        conversations: [],
+        friends: [],
+        requests: { incoming: [], outgoing: [] },
+        supervisors: [],
+        ...(url.includes("include_acp=1")
+          ? { acp: { settings: { default_permission: "ask" }, hosts: [], agents: [], workspaces: [], sessions: [] } }
+          : {}),
+      }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+
+    const webRes = await bootstrap.fetch({ includeAcp: false });
+    expect(fetcher).toHaveBeenLastCalledWith(`${TEST_SRV}/v1/bootstrap`, expect.any(Object));
+    expect(webRes.acp).toBeUndefined();
+    expect(loadSession()?.user.display_name).toBe("Fresh Name");
+
+    const desktopRes = await bootstrap.fetch({ includeAcp: true });
+    expect(fetcher).toHaveBeenLastCalledWith(`${TEST_SRV}/v1/bootstrap?include_acp=1`, expect.any(Object));
+    expect(desktopRes.acp?.settings.default_permission).toBe("ask");
+  });
+
+  it("caches 404 fallback per server and still uses /v1/bootstrap on another server", async () => {
+    const urls: string[] = [];
+    const OTHER_SRV = "http://updated.local";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.startsWith(TEST_SRV)) {
+        if (url.includes("/v1/bootstrap")) return Response.json({ error: "unknown_api" }, { status: 404 });
+        if (url.endsWith("/users/me")) return Response.json(login("old").user);
+        if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
+        return Response.json([]);
+      }
+      if (url.startsWith(OTHER_SRV) && url.endsWith("/v1/bootstrap")) {
+        return Response.json({
+          me: login("other").user,
+          conversations: [],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    await bootstrap.fetch({ includeAcp: false });
+    expect(urls.filter((u) => u === `${TEST_SRV}/v1/bootstrap`)).toHaveLength(1);
+    expect(urls.filter((u) => u.includes("/acp/bootstrap"))).toHaveLength(0);
+
+    // Second call on same legacy server skips /v1/bootstrap
+    urls.length = 0;
+    await bootstrap.fetch({ includeAcp: false });
+    expect(urls.filter((u) => u.includes("/v1/bootstrap"))).toHaveLength(0);
+    expect(urls.filter((u) => u.endsWith("/users/me"))).toHaveLength(1);
+
+    // Switching to another server still uses /v1/bootstrap
+    urls.length = 0;
+    setServer(OTHER_SRV);
+    saveSession(login("other"));
+    await bootstrap.fetch({ includeAcp: false });
+    expect(urls).toEqual([`${OTHER_SRV}/v1/bootstrap`]);
+  });
+
+  it("preserves denySession logout handling when /v1/bootstrap returns revoked 401", async () => {
+    let loggedOut = false;
+    window.addEventListener("chat:logout", () => { loggedOut = true; });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/auth/refresh")) {
+        return Response.json({ error: "invalid refresh token" }, { status: 401 });
+      }
+      return Response.json({ error: "session expired, please login again" }, { status: 401 });
+    }));
+
+    await expect(bootstrap.fetch({ includeAcp: false })).rejects.toMatchObject({ status: 401 });
+    expect(loggedOut).toBe(true);
+    expect(curAuth()).toBeNull();
   });
 });

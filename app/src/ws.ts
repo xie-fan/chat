@@ -3,13 +3,14 @@ import {
   acp,
   ApiError,
   auth,
+  bootstrap,
   clearSession,
   convs,
   friends as friendsApi,
+  isDesktopShell,
   msgs,
   serverScope,
   session,
-  supervisors,
   wsBase,
 } from "./api";
 import { isLocalSupervisorDm } from "./acpHost";
@@ -18,6 +19,7 @@ import { messageLine, notifyIncoming } from "./notify";
 import { clearReuseOnAck, failReuseSend } from "./drafts";
 import { kickReasonKey } from "./servers";
 import {
+  type AppState,
   absorbAvatarUsers,
   applyAcpBootstrap,
   applyAcpEvent,
@@ -316,27 +318,49 @@ async function connect() {
 async function afterOpen(sock: WebSocket, gen: number) {
   const alive = () =>
     !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
-  // 重连恢复：刷新本人资料（离线期间可能被改）+ 拉全部目录 + 同步 ACP 工作区
-  const [me] = await Promise.all([
-    auth.me().catch((e: unknown) => {
-      console.warn("me refresh failed", e);
-      return null;
-    }),
-    refreshCatalogs().catch((e: unknown) => console.warn("refresh failed", e)),
-    acp
-      .bootstrap({ includeTurns: false })
-      .then((bs) => {
-        if (alive()) setState((cur) => applyAcpBootstrap(cur, bs));
-      })
-      .catch(() => {}),
-    supervisors
-      .list()
-      .then((list) => {
-        if (alive()) setState({ supervisors: list });
-      })
-      .catch(() => {}),
-  ]);
-  if (me && alive()) setState({ me });
+  // 启动/重连恢复：单次 /v1/bootstrap 拉取本人资料、目录、主管及（桌面端）ACP 工作区
+  const catGen = ++catalogGen;
+  try {
+    const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
+    if (alive()) {
+      const applyCatalog = catGen === catalogGen;
+      setState((s) => {
+        let next: AppState = {
+          ...s,
+          me: bs.me,
+          supervisors: bs.supervisors,
+          avatars: absorbAvatarUsers(s.avatars, [bs.me]),
+        };
+        if (applyCatalog) {
+          next = {
+            ...next,
+            conversations: mergeConversationLists(s.conversations, bs.conversations),
+            friends: bs.friends,
+            friendsLoaded: true,
+            requests: bs.requests,
+            avatars: absorbAvatarUsers(next.avatars, [
+              ...bs.conversations.map((c) => c.peer),
+              ...bs.friends.map((f) => f.user),
+              ...bs.requests.incoming.map((r) => r.user),
+              ...bs.requests.outgoing.map((r) => r.user),
+            ]),
+          };
+          for (const c of bs.conversations) {
+            if (c.last_message && s.messages[c.id]) {
+              next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
+            }
+          }
+        }
+        if (bs.acp) {
+          next = { ...next, ...applyAcpBootstrap(next, bs.acp) };
+        }
+        return next;
+      });
+      if (applyCatalog) flushNotificationRead();
+    }
+  } catch (e: unknown) {
+    console.warn("bootstrap failed", e);
+  }
   if (!alive()) return;
   const s = getState();
   syncInflight.clear(); // 旧 socket 上的未完成 sync 随连接作废

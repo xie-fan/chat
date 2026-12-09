@@ -1,4 +1,4 @@
-import { acp, getServer, isDesktopShell, serverScope, supervisors } from "./api";
+import { acp, getServer, isDesktopShell, serverScope } from "./api";
 import {
   hostBridge,
   listenHostEvents,
@@ -197,11 +197,6 @@ export async function startAcpHost(serverUrl = getServer()): Promise<void> {
       console.warn("startEmbedded host failed", e);
     }
   }
-  // 顺便拉取当前账号可见的主管目录（离线失败忽略）
-  void supervisors
-    .list()
-    .then((list) => setState({ supervisors: list }))
-    .catch(() => {});
 }
 
 export async function stopAcpHost(opts?: { keepPaired?: boolean }): Promise<void> {

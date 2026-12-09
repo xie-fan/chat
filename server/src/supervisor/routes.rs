@@ -282,11 +282,10 @@ async fn create_supervisor(
     ))
 }
 
-async fn list_supervisors(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Vec<SupervisorView>>> {
-    let uid = auth::require_user(&st, &headers).await?.id;
+pub(crate) async fn load_supervisors(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<Vec<SupervisorView>> {
     let rows = sqlx::query(
         "SELECT s.bot_user_id, u.username::text AS username, u.display_name,
                 (u.avatar_path IS NOT NULL) AS has_avatar, u.avatar_version,
@@ -310,13 +309,21 @@ async fn list_supervisors(
     let dms = batch_dm_convs(&st.pool, uid, &bot_ids).await;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
-        let sup = supervisor_row_from_pg(&st, r);
+        let sup = supervisor_row_from_pg(st, r);
         let role_s: String = r.get("my_role");
         let role = HostRole::from_str(&role_s).unwrap_or(HostRole::Viewer);
         let dm = dms.get(&sup.bot_user_id).copied();
         out.push(supervisor_view_for(&sup, role, dm));
     }
-    Ok(Json(out))
+    Ok(out)
+}
+
+async fn list_supervisors(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<SupervisorView>>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    Ok(Json(load_supervisors(&st, uid).await?))
 }
 
 async fn get_supervisor(

@@ -56,6 +56,7 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         .route("/auth/login", post(login))
         .route("/auth/refresh", post(refresh))
         .route("/auth/logout", post(logout))
+        .route("/bootstrap", get(get_bootstrap))
         .route("/users/me", get(get_me).patch(update_me))
         .route("/users/me/storage", get(my_storage))
         .route(
@@ -251,6 +252,54 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
 
 async fn uid_of(headers: &HeaderMap, st: &SharedState) -> AppResult<Uuid> {
     Ok(auth::require_user(st, headers).await?.id)
+}
+
+#[derive(Deserialize, Default)]
+struct BootstrapQuery {
+    include_acp: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct BootstrapView {
+    me: UserPublic,
+    conversations: Vec<ConversationView>,
+    friends: Vec<FriendView>,
+    requests: FriendRequestsView,
+    supervisors: Vec<crate::supervisor::SupervisorView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acp: Option<crate::acp::AcpBootstrapView>,
+}
+
+async fn get_bootstrap(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<BootstrapQuery>,
+) -> AppResult<Json<BootstrapView>> {
+    let uid = uid_of(&headers, &st).await?;
+    let include_acp = q.include_acp == Some(1);
+    let acp_fut = async {
+        if include_acp {
+            crate::acp::load_bootstrap(&st, uid, false).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let (me, conversations, friends, requests, supervisors, acp) = tokio::try_join!(
+        load_me(&st, uid),
+        load_conversations(&st, uid),
+        load_friends(&st, uid),
+        load_requests(&st, uid),
+        crate::supervisor::routes::load_supervisors(&st, uid),
+        acp_fut,
+    )?;
+    Ok(Json(BootstrapView {
+        me,
+        conversations,
+        friends,
+        requests,
+        supervisors,
+        acp,
+    }))
 }
 
 async fn self_public(_st: &SharedState, row: &UserRow) -> AppResult<UserPublic> {

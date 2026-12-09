@@ -80,11 +80,10 @@ pub(super) struct ConvRow {
     announcement_at: Option<DateTime<Utc>>,
 }
 
-pub(super) async fn list_conversations(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Vec<ConversationView>>> {
-    let uid = uid_of(&headers, &st).await?;
+pub(super) async fn load_conversations(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<Vec<ConversationView>> {
     let rows = sqlx::query_as::<_, ConvRow>(
         "SELECT c.id, c.type AS kind, c.name, c.owner_id, c.last_seq, c.created_at,
                 (c.last_seq - m.last_read_seq) AS unread_count,
@@ -272,7 +271,15 @@ pub(super) async fn list_conversations(
             out[idx].last_message = Some(hydrated);
         }
     }
-    Ok(Json(out))
+    Ok(out)
+}
+
+pub(super) async fn list_conversations(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<ConversationView>>> {
+    let uid = uid_of(&headers, &st).await?;
+    Ok(Json(load_conversations(&st, uid).await?))
 }
 
 // ---------- 会话偏好（仅本人可见、同步本人全部设备） ----------
