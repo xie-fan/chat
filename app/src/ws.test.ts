@@ -975,4 +975,147 @@ describe("offline staged attachment outbox", () => {
       }
     }
   });
+
+  it("tracks upload progress per HTTP request after 401 token refresh retry while keeping total budget", async () => {
+    const uploadInstances: Array<{
+      upload: { onprogress: ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) | null };
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+      onabort: (() => void) | null;
+      status: number;
+      responseText: string;
+      aborted: boolean;
+      open: () => void;
+      setRequestHeader: () => void;
+      send: () => void;
+      abort: () => void;
+    }> = [];
+
+    class FakeXHR {
+      upload = {
+        onprogress: null as ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) | null,
+      };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      status = 0;
+      responseText = "";
+      aborted = false;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        uploadInstances.push(this);
+      }
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+    }
+
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/auth/refresh")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "fresh-access",
+                refresh_token: "fresh-refresh",
+                access_expires_in: 900,
+                user: me,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const prevXhr = (globalThis as Record<string, unknown>).XMLHttpRequest;
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    try {
+      const first = await open();
+      first.close(); // offline
+
+      const payload = new Uint8Array(2 * 1024 * 1024); // 2 MiB
+      const file = new File([payload], "retry-after-401.bin", { type: "application/octet-stream" });
+      sendChat(
+        "c",
+        "",
+        {
+          id: "local:retry401",
+          file_name: "retry-after-401.bin",
+          mime: "application/octet-stream",
+          size: payload.byteLength,
+          width: null,
+          height: null,
+          duration_ms: null,
+        },
+        undefined,
+        false,
+        {
+          file,
+          staged: {
+            file_name: "retry-after-401.bin",
+            mime: "application/octet-stream",
+            size: payload.byteLength,
+            local_path: "/tmp/staged/retry-after-401.bin",
+          },
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(1000);
+      const second = Socket.all[Socket.all.length - 1];
+      second.onopen?.();
+
+      await vi.waitFor(() => expect(uploadInstances).toHaveLength(1));
+      const xhr1 = uploadInstances[0];
+      // First XHR reports high progress (1.5 MiB), then gets 401 triggering token refresh
+      xhr1.upload.onprogress?.({ loaded: 1_500_000, total: payload.byteLength, lengthComputable: true });
+      xhr1.status = 401;
+      xhr1.responseText = JSON.stringify({ error: "token expired" });
+      xhr1.onload?.();
+
+      await vi.waitFor(() => expect(uploadInstances).toHaveLength(2));
+      const xhr2 = uploadInstances[1];
+
+      // Second XHR starts from 0 and reports smaller loaded values (< 1.5 MiB) every 15s for 75s (> 60s stall window)
+      for (let step = 1; step <= 5; step++) {
+        await vi.advanceTimersByTimeAsync(15_000);
+        xhr2.upload.onprogress?.({
+          loaded: step * 200_000,
+          total: payload.byteLength,
+          lengthComputable: true,
+        });
+      }
+      expect(xhr2.aborted).toBe(false);
+      expect(uploadInstances).toHaveLength(2);
+
+      xhr2.status = 200;
+      xhr2.responseText = JSON.stringify({
+        id: "srv-retry401-ok",
+        file_name: "retry-after-401.bin",
+        mime: "application/octet-stream",
+        size: payload.byteLength,
+        width: null,
+        height: null,
+        duration_ms: null,
+      });
+      xhr2.onload?.();
+
+      await vi.waitFor(() => {
+        const sent = second.sent.filter((f) => f.type === "send_message");
+        expect(sent).toHaveLength(1);
+        expect(sent[0].attachment_id).toBe("srv-retry401-ok");
+      });
+    } finally {
+      if (prevXhr === undefined) {
+        delete (globalThis as Record<string, unknown>).XMLHttpRequest;
+      } else {
+        vi.stubGlobal("XMLHttpRequest", prevXhr);
+      }
+    }
+  });
 });

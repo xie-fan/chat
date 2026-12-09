@@ -530,6 +530,15 @@ pub struct ProcessedMessage {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct PendingWakeup {
+    pub id: String,
+    pub conversation_id: String,
+    pub seq: i64,
+    pub request_json: String,
+    pub created_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ToolIdempotency {
     pub key: String,
     pub brain_run_id: String,
@@ -623,6 +632,8 @@ CREATE TABLE IF NOT EXISTS entity_json(kind TEXT NOT NULL,id TEXT NOT NULL,paylo
 CREATE TABLE IF NOT EXISTS cached_messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL,sender_id TEXT NOT NULL,sender_name TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS staged_media_pins(local_path TEXT PRIMARY KEY,owner_id TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_staged_media_pins_owner ON staged_media_pins(owner_id);
+CREATE TABLE IF NOT EXISTS pending_wakeups(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL DEFAULT 0,request_json TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_pending_wakeups_conv_seq ON pending_wakeups(conversation_id,seq,created_at);
 CREATE TABLE IF NOT EXISTS supervisor_context_epochs(conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,system_prompt TEXT NOT NULL,system_prompt_hash TEXT NOT NULL,tools_hash TEXT NOT NULL,summary_prefix TEXT,status TEXT NOT NULL DEFAULT 'active',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(conversation_id,epoch));
 CREATE TABLE IF NOT EXISTS supervisor_context_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,turn_index INTEGER NOT NULL DEFAULT 0,role TEXT NOT NULL,content TEXT,reasoning_content TEXT,tool_calls_json TEXT,tool_call_id TEXT,tool_name TEXT,approx_tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,UNIQUE(conversation_id,epoch,seq));
 CREATE TABLE IF NOT EXISTS supervisor_compaction_drafts(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,source_epoch INTEGER NOT NULL,from_turn INTEGER NOT NULL,to_turn INTEGER NOT NULL,summary_text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'staged',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
@@ -1667,6 +1678,87 @@ impl HostStore {
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
+    /// Atomically persist inbox deduplication state, cached message, and the durable
+    /// `pending_wakeups` entry in a single SQLite transaction so an ACKed message can
+    /// never be lost across a host restart even if its wakeup was still queued in memory.
+    pub fn commit_inbox_message_with_wakeup(
+        &self,
+        processed: &ProcessedMessage,
+        cached: &CachedMessage,
+        wakeup: &PendingWakeup,
+    ) -> Result<bool, String> {
+        let att_json = cached.attachment.as_ref().map(encode);
+        let quote_json = cached.reply_to_preview.as_ref().map(encode);
+        let mut db = self.db();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO processed_messages VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    processed.dedupe_key,
+                    processed.conversation_id,
+                    processed.client_msg_id,
+                    processed.server_msg_id,
+                    processed.server_seq,
+                    processed.created_at
+                ],
+            )
+            .map_err(|e| e.to_string())?
+            > 0;
+        if inserted {
+            tx.execute(
+                "INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    cached.id,
+                    cached.conversation_id,
+                    cached.seq,
+                    cached.sender_id,
+                    cached.sender_name,
+                    cached.content,
+                    cached.created_at,
+                    att_json,
+                    quote_json
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_wakeups(id,conversation_id,seq,request_json,created_at) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    wakeup.id,
+                    wakeup.conversation_id,
+                    wakeup.seq,
+                    wakeup.request_json,
+                    wakeup.created_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+    pub fn list_pending_wakeups(&self) -> Result<Vec<PendingWakeup>, String> {
+        let db = self.db();
+        let mut st = db
+            .prepare("SELECT id,conversation_id,seq,request_json,created_at FROM pending_wakeups ORDER BY conversation_id ASC, seq ASC, created_at ASC, rowid ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(PendingWakeup {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    request_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+    pub fn delete_pending_wakeup(&self, id: &str) -> Result<usize, String> {
+        self.db()
+            .execute("DELETE FROM pending_wakeups WHERE id=?1", [id])
+            .map_err(|e| e.to_string())
+    }
     pub fn bind_processed_server_id(&self, c: &str, s: &str, seq: i64) -> Result<bool, String> {
         let db = self.db();
         let updated = db
@@ -1717,6 +1809,23 @@ impl HostStore {
                 for p in rows.flatten() {
                     if !p.trim().is_empty() {
                         out.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare("SELECT request_json FROM pending_wakeups") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(atts) = v.get("attachments").and_then(|a| a.as_array()) {
+                            for att in atts {
+                                if let Some(lp) = att.get("local_path").and_then(|s| s.as_str()) {
+                                    if !lp.trim().is_empty() {
+                                        out.insert(PathBuf::from(lp));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

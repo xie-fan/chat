@@ -68,7 +68,8 @@ pub struct EngineBridge {
     pub on_delegation_done: Option<DelegationDoneFn>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct WakeupRequest {
     pub conversation_id: String,
     pub conv_type: String,
@@ -529,6 +530,17 @@ pub fn custom_mcp_to_acp(servers: &[CustomMcpServer]) -> Vec<Value> {
     out
 }
 
+struct QueuedWakeup {
+    brain_run_id: String,
+    req: WakeupRequest,
+    pending_wakeup_id: Option<String>,
+}
+
+struct WakeupQueueEntry {
+    tx: tokio::sync::mpsc::UnboundedSender<QueuedWakeup>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 /// 宿主本地自治主管编排引擎（被 `daemon.rs` 与桌面 IPC 共同持有）。
 pub struct SupervisorEngine {
     pub store: Arc<HostStore>,
@@ -542,8 +554,10 @@ pub struct SupervisorEngine {
     warm_driver: Arc<Mutex<Option<Arc<AcpWarmDriver>>>>,
     direct_driver: Arc<Mutex<Option<Arc<DirectApiDriver>>>>,
     conv_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
-    wakeup_queues:
-        Arc<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<(String, WakeupRequest)>>>>,
+    wakeup_queues: Arc<Mutex<HashMap<String, WakeupQueueEntry>>>,
+    wakeup_shutdown_tx: watch::Sender<bool>,
+    shutting_down: Arc<AtomicBool>,
+    pending_wakeup_ids: Arc<Mutex<HashSet<String>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_brain_cancels: Arc<Mutex<HashMap<String, (String, watch::Sender<bool>)>>>,
     active_direct_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -727,6 +741,9 @@ impl SupervisorEngine {
                 direct_driver: Arc::new(Mutex::new(Some(direct))),
                 conv_locks: Arc::new(TokioMutex::new(HashMap::new())),
                 wakeup_queues: Default::default(),
+                wakeup_shutdown_tx: watch::channel(false).0,
+                shutting_down: Arc::new(AtomicBool::new(false)),
+                pending_wakeup_ids: Default::default(),
                 active_subagent_cancels: Default::default(),
                 active_brain_cancels: Default::default(),
                 active_direct_cancels: Default::default(),
@@ -1065,9 +1082,28 @@ impl SupervisorEngine {
         }
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     pub async fn shutdown(&self) {
-        self.wakeup_queues.lock().unwrap().clear();
-        // 先广播取消所有活跃子代理/直连/委派任务，再等待主管热池关闭，避免 3s 停机预算内漏杀子任务。
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.wakeup_shutdown_tx.send(true);
+        let worker_handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut queues = self.wakeup_queues.lock().unwrap();
+            queues.drain().map(|(_, entry)| entry.handle).collect()
+        };
+        // 先广播取消所有活跃主管/子代理/直连/委派任务，再等待 worker 与主管热池关闭，避免 3s 停机预算内漏杀子任务。
+        let brain_cancels: Vec<watch::Sender<bool>> = self
+            .active_brain_cancels
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, (_, tx))| tx)
+            .collect();
+        for tx in brain_cancels {
+            let _ = tx.send(true);
+        }
         let sub_cancels: Vec<watch::Sender<bool>> = self
             .active_subagent_cancels
             .lock()
@@ -1098,6 +1134,10 @@ impl SupervisorEngine {
         for tx in del_cancels {
             let _ = tx.send(true);
         }
+        for handle in worker_handles {
+            let _ = handle.await;
+        }
+        self.pending_wakeup_ids.lock().unwrap().clear();
         let custom = { self.custom_driver.lock().unwrap().clone() };
         if let Some(drv) = custom {
             drv.shutdown().await;
@@ -1116,24 +1156,130 @@ impl SupervisorEngine {
     /// 同一会话的唤醒通过每会话 FIFO 队列严格按提交顺序串行执行，避免 `tokio::spawn` 调度乱序。
     pub fn trigger_wakeup(self: &Arc<Self>, req: WakeupRequest) -> String {
         let brain_run_id = Uuid::new_v4().to_string();
+        self.enqueue_wakeup(brain_run_id, req, None)
+    }
+
+    /// 异步触发一条已持久化到 `pending_wakeups` 的主管唤醒。
+    /// 仅在本次执行实际完成后才会从 `pending_wakeups` 删除；若因停机未启动或被取消则保留待重启恢复。
+    pub fn trigger_persisted_wakeup(
+        self: &Arc<Self>,
+        brain_run_id: String,
+        req: WakeupRequest,
+    ) -> String {
+        let pending_id = brain_run_id.clone();
+        self.enqueue_wakeup(brain_run_id, req, Some(pending_id))
+    }
+
+    /// 宿主启动时按 `(conversation_id, seq, created_at)` 顺序恢复尚未执行的持久唤醒任务。
+    pub fn recover_pending_wakeups(self: &Arc<Self>) -> usize {
+        if self.is_shutting_down() {
+            return 0;
+        }
+        let items = match self.store.list_pending_wakeups() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[supervisor] failed to list pending wakeups: {e}");
+                return 0;
+            }
+        };
+        let mut recovered = 0usize;
+        for item in items {
+            match serde_json::from_str::<WakeupRequest>(&item.request_json) {
+                Ok(req) => {
+                    let already_in_flight = {
+                        self.pending_wakeup_ids.lock().unwrap().contains(&item.id)
+                    };
+                    if already_in_flight {
+                        continue;
+                    }
+                    let id = item.id.clone();
+                    self.enqueue_wakeup(id.clone(), req, Some(id));
+                    recovered += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[supervisor] dropping corrupt pending wakeup {}: {e}",
+                        item.id
+                    );
+                    let _ = self.store.delete_pending_wakeup(&item.id);
+                }
+            }
+        }
+        recovered
+    }
+
+    fn enqueue_wakeup(
+        self: &Arc<Self>,
+        brain_run_id: String,
+        req: WakeupRequest,
+        pending_wakeup_id: Option<String>,
+    ) -> String {
         let conv_id = req.conversation_id.clone();
         let mut queues = self.wakeup_queues.lock().unwrap();
+        if self.is_shutting_down() {
+            return brain_run_id;
+        }
+        if let Some(ref pid) = pending_wakeup_id {
+            if !self.pending_wakeup_ids.lock().unwrap().insert(pid.clone()) {
+                return brain_run_id;
+            }
+        }
         let needs_spawn = queues
             .get(&conv_id)
-            .map(|tx| tx.is_closed())
+            .map(|entry| entry.tx.is_closed())
             .unwrap_or(true);
         if needs_spawn {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, WakeupRequest)>();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QueuedWakeup>();
+            let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
             let eng = self.clone();
-            tokio::spawn(async move {
-                while let Some((rid, wreq)) = rx.recv().await {
-                    let _ = eng.run_wakeup_with_id(rid, wreq).await;
+            let handle = tokio::spawn(async move {
+                loop {
+                    if eng.is_shutting_down() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let item = tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        item = rx.recv() => item,
+                    };
+                    let Some(queued) = item else {
+                        break;
+                    };
+                    if eng.is_shutting_down() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let _ = eng
+                        .run_wakeup_with_id(queued.brain_run_id, queued.req)
+                        .await;
+                    if let Some(pid) = queued.pending_wakeup_id {
+                        eng.pending_wakeup_ids.lock().unwrap().remove(&pid);
+                        if !eng.is_shutting_down() {
+                            let _ = eng.store.delete_pending_wakeup(&pid);
+                        }
+                    }
                 }
             });
-            queues.insert(conv_id.clone(), tx);
+            queues.insert(conv_id.clone(), WakeupQueueEntry { tx, handle });
         }
-        if let Some(tx) = queues.get(&conv_id) {
-            let _ = tx.send((brain_run_id.clone(), req));
+        if let Some(entry) = queues.get(&conv_id) {
+            if entry
+                .tx
+                .send(QueuedWakeup {
+                    brain_run_id: brain_run_id.clone(),
+                    req,
+                    pending_wakeup_id: pending_wakeup_id.clone(),
+                })
+                .is_err()
+            {
+                if let Some(ref pid) = pending_wakeup_id {
+                    self.pending_wakeup_ids.lock().unwrap().remove(pid);
+                }
+            }
         }
         brain_run_id
     }
@@ -1149,6 +1295,9 @@ impl SupervisorEngine {
         brain_run_id: String,
         req: WakeupRequest,
     ) -> Result<BrainRun, String> {
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
         let conv_lock = {
             let mut map = self.conv_locks.lock().await;
             map.entry(req.conversation_id.clone())
@@ -1156,6 +1305,9 @@ impl SupervisorEngine {
                 .clone()
         };
         let _conv_guard = conv_lock.lock().await;
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
 
         let cfg = self.store.config().unwrap_or_default();
         let now = Utc::now().to_rfc3339();

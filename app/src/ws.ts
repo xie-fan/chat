@@ -960,7 +960,8 @@ async function uploadStagedOutboxItem(item: Outgoing) {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
     let stallTimer: ReturnType<typeof setTimeout> | undefined;
     let totalTimer: ReturnType<typeof setTimeout> | undefined;
-    let lastLoaded = -1;
+    let lastAttempt = -1;
+    let lastLoaded = 0;
     let rejectTimeout: ((err: Error) => void) | undefined;
 
     const triggerTimeout = (msg: string) => {
@@ -988,7 +989,12 @@ async function uploadStagedOutboxItem(item: Outgoing) {
         clientUploadId: item.clientUploadId,
         timeoutMs: 0,
         signal: controller?.signal,
-        onProgress: (loaded) => {
+        onProgress: (loaded, _total, attempt) => {
+          const curAttempt = attempt ?? 0;
+          if (curAttempt !== lastAttempt) {
+            lastAttempt = curAttempt;
+            lastLoaded = 0;
+          }
           if (loaded > lastLoaded) {
             lastLoaded = loaded;
             armStallTimer();

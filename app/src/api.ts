@@ -694,7 +694,11 @@ function xhrPostFormData(
   url: string,
   headers: Record<string, string>,
   body: FormData,
-  opts: { signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void },
+  opts: {
+    signal?: AbortSignal;
+    attempt?: number;
+    onProgress?: (loaded: number, total: number, attempt?: number) => void;
+  },
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
     if (opts.signal?.aborted) {
@@ -720,7 +724,7 @@ function xhrPostFormData(
     }
     if (opts.onProgress && xhr.upload) {
       xhr.upload.onprogress = (e) => {
-        opts.onProgress?.(e.loaded, e.lengthComputable ? e.total : 0);
+        opts.onProgress?.(e.loaded, e.lengthComputable ? e.total : 0, opts.attempt);
       };
     }
     xhr.onload = () => {
@@ -741,7 +745,8 @@ async function raw(
   path: string,
   init?: RequestInit,
   timeoutMs?: number,
-  onProgress?: (loaded: number, total: number) => void,
+  onProgress?: (loaded: number, total: number, attempt?: number) => void,
+  attempt?: number,
 ): Promise<Response> {
   requireIdentity();
   const headers: Record<string, string> = {
@@ -758,6 +763,7 @@ async function raw(
   ) {
     return xhrPostFormData(`${srv}/v1${path}`, headers, init.body, {
       signal: init.signal ?? undefined,
+      attempt,
       onProgress,
     });
   }
@@ -770,18 +776,18 @@ const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/register"]);
 async function call<T>(
   path: string,
   init?: RequestInit,
-  opts?: { timeoutMs?: number; onProgress?: (loaded: number, total: number) => void },
+  opts?: { timeoutMs?: number; onProgress?: (loaded: number, total: number, attempt?: number) => void },
 ): Promise<T> {
   const gen = session();
   const srv = getServer();
-  let res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress);
+  let res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 1);
   requireSession(gen);
   if (res.status === 401 && !NO_REFRESH_PATHS.has(path)) {
     const refreshed = await tryRefresh(gen, srv);
     requireSession(gen);
     if (refreshed.r === "transient") throw new ApiError(503, "暂时连不上服务器，请稍后再试");
     if (refreshed.r === "ok") {
-      res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress);
+      res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 2);
       requireSession(gen);
     }
     // 只有服务端明确拒绝 refresh 或新 access token 才登出；
@@ -1203,7 +1209,7 @@ export const files = {
       clientUploadId?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
-      onProgress?: (loaded: number, total: number) => void;
+      onProgress?: (loaded: number, total: number, attempt?: number) => void;
     },
   ): Promise<AttachmentView> => {
     const fd = new FormData();

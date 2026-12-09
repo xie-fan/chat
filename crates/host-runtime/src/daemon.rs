@@ -11,9 +11,9 @@ use crate::permission;
 use crate::security::{self, ExecGateOptions};
 use crate::store::{
     ApprovalRequest, CachedMessage, CustomMcpServer, GrantEntry, HostStore,
-    IdentityProfileBinding, LocalAgent, LocalPolicy, ModelProfile, PendingReply, ProcessedMessage,
-    Project, QuotedMessagePreview, ScanRoot, Schedule, StagedAttachment, SubagentIdentity,
-    SubagentRun, SupervisorLocalConfig,
+    IdentityProfileBinding, LocalAgent, LocalPolicy, ModelProfile, PendingReply, PendingWakeup,
+    ProcessedMessage, Project, QuotedMessagePreview, ScanRoot, Schedule, StagedAttachment,
+    SubagentIdentity, SubagentRun, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
 use crate::tools::serialize_model_profile_view;
@@ -444,6 +444,11 @@ impl HostRuntime {
         let (tx, rx) = watch::channel(false);
         *g = Some(tx);
         self.engine.spawn_background_loop(rx);
+        self.engine.recover_pending_wakeups();
+    }
+
+    pub fn recover_pending_wakeups(&self) -> usize {
+        self.engine.recover_pending_wakeups()
     }
 
     pub fn set_callbacks(&self, callbacks: Arc<dyn HostCallbacks>) {
@@ -766,37 +771,10 @@ impl HostRuntime {
             return Err("该消息已提交本机主管处理".into());
         }
         let now = Utc::now().to_rfc3339();
-        let inserted = self.store.record_processed_message(&ProcessedMessage {
-            dedupe_key: format!("client:{client_msg_id}"),
-            conversation_id: conversation_id.to_string(),
-            client_msg_id: Some(client_msg_id.to_string()),
-            server_msg_id: None,
-            server_seq: None,
-            created_at: now.clone(),
-        })?;
-        if !inserted {
-            return Err("该消息已提交本机主管处理".into());
-        }
-        let _ = self.store.record_cached_message(&CachedMessage {
-            id: client_msg_id.to_string(),
-            conversation_id: conversation_id.to_string(),
-            seq: Utc::now().timestamp_millis(),
-            sender_id: sender_user_id.to_string(),
-            sender_name: sender_name.to_string(),
-            content: trimmed.to_string(),
-            attachment: validated_att.clone(),
-            reply_to_preview: reply_to_preview.clone(),
-            created_at: now,
-        });
-        if let Some(ref att) = validated_att {
-            if att.attachment_id.is_none() {
-                if let Some(ref lp) = att.local_path {
-                    let _ = self.store.pin_staged_media(lp, client_msg_id);
-                }
-            }
-        }
-        let attachments = validated_att.into_iter().collect();
-        let brain_run_id = self.engine.trigger_wakeup(WakeupRequest {
+        let local_seq = Utc::now().timestamp_millis();
+        let brain_run_id = Uuid::new_v4().to_string();
+        let attachments = validated_att.clone().into_iter().collect();
+        let wakeup_req = WakeupRequest {
             conversation_id: conversation_id.to_string(),
             conv_type: "dm".into(),
             trigger_kind: "chat_message".into(),
@@ -807,10 +785,53 @@ impl HostRuntime {
             requester_host_role: Some(role),
             content: trimmed.to_string(),
             reply_to_id,
-            reply_to_preview,
+            reply_to_preview: reply_to_preview.clone(),
             attachments,
             extra_subagent_refs: Vec::new(),
-        });
+        };
+        let request_json = serde_json::to_string(&wakeup_req)
+            .map_err(|e| format!("序列化主管唤醒请求失败：{e}"))?;
+        let inserted = self.store.commit_inbox_message_with_wakeup(
+            &ProcessedMessage {
+                dedupe_key: format!("client:{client_msg_id}"),
+                conversation_id: conversation_id.to_string(),
+                client_msg_id: Some(client_msg_id.to_string()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: now.clone(),
+            },
+            &CachedMessage {
+                id: client_msg_id.to_string(),
+                conversation_id: conversation_id.to_string(),
+                seq: local_seq,
+                sender_id: sender_user_id.to_string(),
+                sender_name: sender_name.to_string(),
+                content: trimmed.to_string(),
+                attachment: validated_att.clone(),
+                reply_to_preview,
+                created_at: now.clone(),
+            },
+            &PendingWakeup {
+                id: brain_run_id.clone(),
+                conversation_id: conversation_id.to_string(),
+                seq: local_seq,
+                request_json,
+                created_at: now,
+            },
+        )?;
+        if !inserted {
+            return Err("该消息已提交本机主管处理".into());
+        }
+        if let Some(ref att) = validated_att {
+            if att.attachment_id.is_none() {
+                if let Some(ref lp) = att.local_path {
+                    let _ = self.store.pin_staged_media(lp, client_msg_id);
+                }
+            }
+        }
+        let brain_run_id = self
+            .engine
+            .trigger_persisted_wakeup(brain_run_id, wakeup_req);
         Ok(brain_run_id)
     }
 
@@ -1324,41 +1345,67 @@ impl HostRuntime {
                 }
 
                 let now = Utc::now().to_rfc3339();
-                let _ = self.store.record_processed_message(&ProcessedMessage {
-                    dedupe_key: format!("server:{}", msg.msg_id),
-                    conversation_id: conv_id.to_string(),
-                    client_msg_id: msg.client_msg_id.clone(),
-                    server_msg_id: Some(msg.msg_id.clone()),
-                    server_seq: Some(msg.seq),
-                    created_at: now,
-                });
-                let _ = self.store.record_cached_message(&CachedMessage {
-                    id: msg.msg_id.clone(),
-                    conversation_id: conv_id.to_string(),
-                    seq: msg.seq,
-                    sender_id: msg.sender_id.clone(),
-                    sender_name: msg.sender_name.clone(),
-                    content: msg.content.clone(),
-                    attachment: msg.staged_attachment.clone(),
-                    reply_to_preview: msg.reply_to_preview.clone(),
-                    created_at: msg.created_at,
-                });
-
-                self.engine.trigger_wakeup(WakeupRequest {
+                let brain_run_id = Uuid::new_v4().to_string();
+                let wakeup_req = WakeupRequest {
                     conversation_id: conv_id.to_string(),
                     conv_type: msg.conv_type,
                     trigger_kind: "chat_message".into(),
-                    source_client_msg_id: msg.client_msg_id.unwrap_or_default(),
-                    source_server_msg_id: Some(msg.msg_id),
-                    requester_user_id: msg.sender_id,
-                    requester_name: msg.sender_name,
+                    source_client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
+                    source_server_msg_id: Some(msg.msg_id.clone()),
+                    requester_user_id: msg.sender_id.clone(),
+                    requester_name: msg.sender_name.clone(),
                     requester_host_role: msg.sender_host_role,
-                    content: msg.content,
+                    content: msg.content.clone(),
                     reply_to_id: msg.reply_to_id,
-                    reply_to_preview: msg.reply_to_preview,
-                    attachments: msg.staged_attachment.into_iter().collect(),
+                    reply_to_preview: msg.reply_to_preview.clone(),
+                    attachments: msg.staged_attachment.clone().into_iter().collect(),
                     extra_subagent_refs: Vec::new(),
-                });
+                };
+                let request_json = match serde_json::to_string(&wakeup_req) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[host-runtime] failed to serialize inbox wakeup: {e}");
+                        return (None, false);
+                    }
+                };
+                let inserted = match self.store.commit_inbox_message_with_wakeup(
+                    &ProcessedMessage {
+                        dedupe_key: format!("server:{}", msg.msg_id),
+                        conversation_id: conv_id.to_string(),
+                        client_msg_id: msg.client_msg_id,
+                        server_msg_id: Some(msg.msg_id.clone()),
+                        server_seq: Some(msg.seq),
+                        created_at: now.clone(),
+                    },
+                    &CachedMessage {
+                        id: msg.msg_id,
+                        conversation_id: conv_id.to_string(),
+                        seq: msg.seq,
+                        sender_id: msg.sender_id,
+                        sender_name: msg.sender_name,
+                        content: msg.content,
+                        attachment: msg.staged_attachment,
+                        reply_to_preview: msg.reply_to_preview,
+                        created_at: msg.created_at,
+                    },
+                    &PendingWakeup {
+                        id: brain_run_id.clone(),
+                        conversation_id: conv_id.to_string(),
+                        seq: msg.seq,
+                        request_json,
+                        created_at: now,
+                    },
+                ) {
+                    Ok(inserted) => inserted,
+                    Err(e) => {
+                        eprintln!("[host-runtime] failed to persist inbox message + wakeup: {e}");
+                        return (None, false);
+                    }
+                };
+                if inserted {
+                    self.engine
+                        .trigger_persisted_wakeup(brain_run_id, wakeup_req);
+                }
                 (self.resolve_inbox_ack(conv_id, msg.seq), false)
             }
         }
@@ -6831,6 +6878,356 @@ mod tests {
         );
 
         rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_queued_unstarted_wakeups_rejects_new_tasks_and_waits_for_worker_exit() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+
+        struct BlockingCancelDriver {
+            started_turns: Arc<Mutex<Vec<String>>>,
+            first_started_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            first_exited: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl SupervisorDriver for BlockingCancelDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                mut cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let started_turns = self.started_turns.clone();
+                let first_started_tx = self.first_started_tx.clone();
+                let first_exited = self.first_exited.clone();
+                Box::pin(async move {
+                    let is_first = {
+                        let mut g = started_turns.lock().unwrap();
+                        g.push(input.warm_prompt.clone());
+                        g.len() == 1
+                    };
+                    if is_first {
+                        if let Some(tx) = first_started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = cancel.changed().await;
+                        first_exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(DriverTurnOutput {
+                            final_text: String::new(),
+                            resumed: false,
+                            model: "mock".into(),
+                            thinking_requested: String::new(),
+                            thinking_actual: String::new(),
+                            blocked_tools: Vec::new(),
+                            cancelled: true,
+                        });
+                    }
+                    Ok(DriverTurnOutput {
+                        final_text: "unexpected-second".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-shutdown-queue-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(dir.join("host-data"), HostRuntimeOptions::default())
+            .unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let started_turns = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
+        let first_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        rt.engine.set_custom_driver(Arc::new(BlockingCancelDriver {
+            started_turns: started_turns.clone(),
+            first_started_tx: Arc::new(Mutex::new(Some(first_started_tx))),
+            first_exited: first_exited.clone(),
+        }));
+
+        // Enqueue 1st (long) wakeup and 2nd (queued-unstarted) wakeup on the same conversation
+        rt.engine.trigger_wakeup(WakeupRequest {
+            conversation_id: "conv-shutdown".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            content: "first-long-task".into(),
+            ..Default::default()
+        });
+        rt.engine.trigger_wakeup(WakeupRequest {
+            conversation_id: "conv-shutdown".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            content: "queued-unstarted-task".into(),
+            ..Default::default()
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), first_started_rx)
+            .await
+            .expect("first turn must start before shutdown")
+            .unwrap();
+
+        // Shut down while second wakeup is still buffered in the worker queue
+        tokio::time::timeout(Duration::from_secs(3), rt.shutdown_all())
+            .await
+            .expect("shutdown_all must cancel active turn and wait for worker exit");
+        assert!(
+            first_exited.load(std::sync::atomic::Ordering::SeqCst),
+            "shutdown_all must wait for the in-flight worker to finish cancelling"
+        );
+
+        // New wakeups submitted after shutdown must be rejected
+        rt.engine.trigger_wakeup(WakeupRequest {
+            conversation_id: "conv-shutdown".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            content: "post-shutdown-task".into(),
+            ..Default::default()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let turns = started_turns.lock().unwrap().clone();
+        assert_eq!(
+            turns.len(),
+            1,
+            "neither queued-unstarted nor post-shutdown wakeups may start after shutdown: {turns:?}"
+        );
+        assert!(turns[0].contains("first-long-task"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn confirmed_inbox_wakeup_queued_behind_long_task_recovers_after_host_restart() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+
+        struct FirstRunDriver {
+            started_turns: Arc<Mutex<Vec<String>>>,
+            first_started_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        }
+
+        impl SupervisorDriver for FirstRunDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                mut cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let started_turns = self.started_turns.clone();
+                let first_started_tx = self.first_started_tx.clone();
+                Box::pin(async move {
+                    started_turns.lock().unwrap().push(input.warm_prompt.clone());
+                    if let Some(tx) = first_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = cancel.changed().await;
+                    Ok(DriverTurnOutput {
+                        final_text: String::new(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: true,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        struct RestartDriver {
+            recovered_turns: Arc<Mutex<Vec<String>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for RestartDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let recovered_turns = self.recovered_turns.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    recovered_turns.lock().unwrap().push(input.warm_prompt);
+                    notify.notify_waiters();
+                    Ok(DriverTurnOutput {
+                        final_text: "recovered-ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-restart-wakeup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("host-data");
+
+        // --- Run 1: seq=10 starts a long turn; seq=11 is committed + ACKed while queued behind seq=10 ---
+        let started_turns_run1 = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let rt1 = HostRuntime::with_data_dir(data_dir.clone(), HostRuntimeOptions::default())
+                .unwrap();
+            let mut cfg = rt1.store.config().unwrap();
+            cfg.driver_kind = "builtin_api".into();
+            rt1.store.set_config(&cfg).unwrap();
+
+            let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
+            rt1.engine.set_custom_driver(Arc::new(FirstRunDriver {
+                started_turns: started_turns_run1.clone(),
+                first_started_tx: Arc::new(Mutex::new(Some(first_started_tx))),
+            }));
+
+            let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+            rt1.dispatch_inbox_message(
+                json!({
+                    "type": "supervisor_inbox_msg",
+                    "conversation_id": "conv-restart",
+                    "conv_type": "dm",
+                    "message_id": "srv-msg-10",
+                    "seq": 10,
+                    "sender_id": "u1",
+                    "sender_name": "Alice",
+                    "content": "long-running-first-msg"
+                }),
+                out_tx.clone(),
+            );
+            tokio::time::timeout(Duration::from_secs(3), first_started_rx)
+                .await
+                .expect("seq=10 turn must start")
+                .unwrap();
+
+            // Deliver seq=11 while seq=10 is still occupying the conversation worker
+            rt1.dispatch_inbox_message(
+                json!({
+                    "type": "supervisor_inbox_msg",
+                    "conversation_id": "conv-restart",
+                    "conv_type": "dm",
+                    "message_id": "srv-msg-11",
+                    "seq": 11,
+                    "sender_id": "u1",
+                    "sender_name": "Alice",
+                    "content": "queued-second-msg-must-survive-restart"
+                }),
+                out_tx.clone(),
+            );
+
+            // Wait until server ACK reaches seq=11
+            let mut max_ack = 0i64;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while max_ack < 11 && tokio::time::Instant::now() < deadline {
+                if let Ok(Some(frame)) =
+                    tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+                {
+                    if frame["type"] == "supervisor_inbox_ack" {
+                        max_ack = max_ack.max(frame["seq"].as_i64().unwrap_or(0));
+                    }
+                }
+            }
+            assert_eq!(max_ack, 11, "seq=11 must be ACKed once persisted");
+
+            // Shut down host before seq=11 ever starts
+            rt1.shutdown_all().await;
+            let turns_before_restart = started_turns_run1.lock().unwrap().clone();
+            assert_eq!(
+                turns_before_restart.len(),
+                1,
+                "seq=11 must not have started before restart: {turns_before_restart:?}"
+            );
+            let pending = rt1.store.list_pending_wakeups().unwrap();
+            assert!(
+                pending
+                    .iter()
+                    .any(|p| p.request_json.contains("queued-second-msg-must-survive-restart")),
+                "unstarted seq=11 wakeup must remain persisted in pending_wakeups: {pending:?}"
+            );
+        }
+
+        // --- Run 2: Simulate host restart with the same data_dir and no server redelivery ---
+        let rt2 =
+            HostRuntime::with_data_dir(data_dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let recovered_turns = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        rt2.engine.set_custom_driver(Arc::new(RestartDriver {
+            recovered_turns: recovered_turns.clone(),
+            notify: notify.clone(),
+        }));
+
+        rt2.ensure_background_loop();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !recovered_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("queued-second-msg-must-survive-restart"))
+        {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for recovered seq=11 wakeup; got={:?}",
+                recovered_turns.lock().unwrap()
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
+        }
+
+        // Wait briefly for worker to delete completed pending_wakeups rows
+        let clean_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !rt2.store.list_pending_wakeups().unwrap().is_empty()
+            && tokio::time::Instant::now() < clean_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            rt2.store.list_pending_wakeups().unwrap().is_empty(),
+            "completed recovered wakeups must be removed from pending_wakeups"
+        );
+
+        rt2.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
