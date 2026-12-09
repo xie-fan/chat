@@ -4107,4 +4107,47 @@ mod tests {
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn supervisor_config_sync_frame_applies_timeout_secs_to_engine() {
+        let dir = std::env::temp_dir().join(format!("chat-timeout-sync-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        assert_eq!(rt.engine.resolved_turn_timeout(), Duration::from_secs(600));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:8080".into(),
+            host_id: Some("host-1".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("BoxTimeout".into()),
+        };
+        let sync_frame = json!({
+            "type": "supervisor_config_sync",
+            "host_id": "host-1",
+            "supervisor": {
+                "bot_user_id": "bot-1",
+                "username": "sup_test",
+                "display_name": "测试主管",
+                "driver_kind": "acp_cli",
+                "driver_config": {
+                    "model": "gpt-5",
+                    "timeout_secs": 900
+                },
+                "trigger_policy": "owner_only",
+                "allowed_sender_ids": [],
+                "notify_conv_ids": [],
+                "max_parallel_workers": 3,
+                "max_hop_depth": 3,
+                "disabled": false
+            }
+        });
+        rt.handle_frame(&sync_frame.to_string(), &auth, &tx).await;
+        assert_eq!(rt.engine.supervisor_bot_id().as_deref(), Some("bot-1"));
+        assert_eq!(rt.engine.resolved_turn_timeout(), Duration::from_secs(900));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -318,7 +318,7 @@ export default function AcpWorkspaceView() {
             className="btn-ghost sup-mini-btn"
             onClick={() => setShowSubagents(true)}
           >
-            <CpuIcon size={12} /> 子代理 / 主管推理
+            <CpuIcon size={12} /> 子代理
           </button>
           {localHost && (
             <button

@@ -6,7 +6,6 @@ import { setState, useApp } from "../../store";
 import type {
   AcpDiffItem,
   AcpTurn,
-  BrainRunDetailView,
   SubagentRefView,
   SubagentRunView,
   SupervisorApprovalView,
@@ -31,9 +30,6 @@ import {
 import { confirmDialog } from "../Modal";
 import {
   approvalStatusMeta,
-  brainEventKindLabel,
-  brainStatusMeta,
-  brainTriggerLabel,
   fmtElapsedMs,
   formatThinkingBadge,
   hostRoleRank,
@@ -42,7 +38,7 @@ import {
 } from "./supervisorMeta";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
 
-type TopTab = "subagents" | "brain" | "delegations";
+type TopTab = "subagents" | "delegations";
 type FilterTab = "all" | "active" | "done";
 type DetailTab = "output" | "prompt" | "diff";
 
@@ -96,23 +92,6 @@ export function parseDiffLinesWithNumbers(lines: string[]): NumberedDiffLine[] {
     if (newLine !== null) newLine += 1;
     return { raw, oldNo: o, newNo: n, cls: "sup-diff-line" };
   });
-}
-
-function fmtStepClock(tsMs: number | null): string {
-  if (tsMs === null || !Number.isFinite(tsMs)) return "";
-  const d = new Date(tsMs);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
-function eventTsMs(ev: { created_at?: string; payload?: Record<string, unknown> }): number | null {
-  const rawTs = ev.payload?.ts;
-  if (typeof rawTs === "number" && Number.isFinite(rawTs)) return rawTs;
-  if (ev.created_at) {
-    const parsed = Date.parse(ev.created_at);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
 }
 
 function diffStatusLabel(status?: string | null): string | null {
@@ -237,12 +216,10 @@ export default function SubagentDrawer({
   const [loading, setLoading] = useState(false);
   const [remoteOffline, setRemoteOffline] = useState(false);
   const [err, setErr] = useState("");
-  const [brainRuns, setBrainRuns] = useState<BrainRunDetailView[]>([]);
   const [delegations, setDelegations] = useState<SupervisorDelegationView[]>([]);
   const [followupText, setFollowupText] = useState("");
   const followupInputRef = useRef<HTMLInputElement | null>(null);
   const [copiedDiffKey, setCopiedDiffKey] = useState<string | null>(null);
-  const [expandedBrainIds, setExpandedBrainIds] = useState<Record<string, boolean>>({});
   const [acting, setActing] = useState(false);
   const [worktreeMsg, setWorktreeMsg] = useState("");
   const [drawerWidth, setDrawerWidth] = useState<number>(readSavedDrawerWidth);
@@ -316,29 +293,6 @@ export default function SubagentDrawer({
     }
   }, [isLocal, resolvedSup, conversationId, upsertRuns]);
 
-  const refreshBrain = useCallback(async () => {
-    setLoading(true);
-    setErr("");
-    try {
-      if (isLocal) {
-        setRemoteOffline(false);
-        const rows = await hostBridge.listBrainRuns(conversationId ?? null, 40);
-        setBrainRuns(rows);
-      } else if (resolvedSup) {
-        const res = await supervisorsApi.getBrainHistory(resolvedSup.bot_user_id, {
-          conversationId: conversationId ?? undefined,
-          limit: 40,
-        });
-        setRemoteOffline(!res.host_online);
-        setBrainRuns(res.runs ?? []);
-      }
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "加载主管推理记录失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [isLocal, resolvedSup, conversationId]);
-
   const refreshDelegations = useCallback(async () => {
     if (!resolvedSup) return;
     setLoading(true);
@@ -396,9 +350,8 @@ export default function SubagentDrawer({
 
   useEffect(() => {
     if (topTab === "subagents") void refreshSubagents();
-    else if (topTab === "brain") void refreshBrain();
     else if (topTab === "delegations") void refreshDelegations();
-  }, [topTab, refreshSubagents, refreshBrain, refreshDelegations]);
+  }, [topTab, refreshSubagents, refreshDelegations]);
 
   useEffect(() => {
     if (!selectedRunId) return;
@@ -412,24 +365,6 @@ export default function SubagentDrawer({
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRunId, isLocal, resolvedHostId, hostOnline]);
-
-  // 合并 store 中实时推送的本地 brainRuns
-  const mergedBrainRuns = useMemo(() => {
-    const map = new Map<string, BrainRunDetailView>();
-    for (const r of brainRuns) map.set(r.id, r);
-    for (const r of s.brainRuns) {
-      if (conversationId && r.conversation_id !== conversationId) continue;
-      const prev = map.get(r.id);
-      map.set(r.id, {
-        ...prev,
-        ...r,
-        events: s.brainEvents[r.id] ?? prev?.events ?? [],
-      });
-    }
-    return Array.from(map.values()).sort(
-      (a, b) => Date.parse(b.started_at) - Date.parse(a.started_at),
-    );
-  }, [brainRuns, s.brainRuns, s.brainEvents, conversationId]);
 
   const scopedRuns = useMemo(() => {
     return s.subagentRuns.filter((r) => {
@@ -798,7 +733,6 @@ export default function SubagentDrawer({
               onClick={() => {
                 if (selectedRunId && topTab === "subagents") void loadRunDetail(selectedRunId);
                 else if (topTab === "subagents") void refreshSubagents();
-                else if (topTab === "brain") void refreshBrain();
                 else void refreshDelegations();
               }}
             >
@@ -816,7 +750,6 @@ export default function SubagentDrawer({
           </div>
         </header>
 
-        {/* 顶层导航：即使 0 个子代理也可随时直达「主管推理」 */}
         <div className="sup-top-tabs" role="tablist" aria-label="侧栏视图">
           <button
             type="button"
@@ -828,16 +761,6 @@ export default function SubagentDrawer({
           >
             子代理 ({scopedRuns.length}
             {activeCount > 0 ? ` · ${activeCount} 活跃` : ""})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={topTab === "brain"}
-            className={`sup-tab-btn${topTab === "brain" ? " on" : ""}`}
-            data-testid="drawer-tab-brain"
-            onClick={() => setTopTab("brain")}
-          >
-            主管推理
           </button>
           {resolvedSup && (
             <button
@@ -907,7 +830,7 @@ export default function SubagentDrawer({
                 <div className="muted sup-empty-pad">
                   {remoteOffline
                     ? "宿主机离线，暂无可拉取的子代理明细"
-                    : "当前暂无子代理运行记录，可直接切换「主管推理」查看主管状态"}
+                    : "当前暂无子代理运行记录"}
                 </div>
               ) : (
                 <ul className="sup-task-list" role="list">
@@ -1467,139 +1390,7 @@ export default function SubagentDrawer({
           </>
         )}
 
-        {/* ===== Tab 2: 主管推理（0 子代理时也能直接看） ===== */}
-        {topTab === "brain" && (
-          <div className="sup-drawer-body">
-            {currentStep && (
-              <div className={`sup-brain-live${currentStep.is_error ? " is-error" : ""}`}>
-                <strong>{currentStep.is_error ? "最近异常" : "当前步骤"}：</strong>
-                <span>{currentStep.label}</span>
-                {currentStep.detail && <div className="muted">{currentStep.detail}</div>}
-              </div>
-            )}
-            {loading && mergedBrainRuns.length === 0 ? (
-              <div className="muted sup-empty-pad">正在加载主管推理记录…</div>
-            ) : mergedBrainRuns.length === 0 ? (
-              <div className="muted sup-empty-pad">暂无主管唤醒记录</div>
-            ) : (
-              <ul className="sup-brain-list" role="list">
-                {mergedBrainRuns.map((run) => {
-                  const th = formatThinkingBadge(
-                    run.thinking_requested,
-                    run.thinking_actual,
-                  );
-                  const stMeta = brainStatusMeta(run.status);
-                  const isErr = stMeta.tone === "err" || Boolean(run.error_text);
-                  const trimmedFinal = (run.final_text ?? "").trim();
-                  const visibleEvents = (run.events ?? []).filter((ev) => {
-                    if (ev.kind !== "final_text" || !trimmedFinal) return true;
-                    const evText = String(ev.payload?.text ?? "").trim();
-                    return evText !== trimmedFinal;
-                  });
-                  return (
-                    <li key={run.id} className={`sup-brain-item${isErr ? " is-error" : ""}`}>
-                      <div className="row between" style={{ gap: 6 }}>
-                        <span className="sup-brain-head">
-                          {brainTriggerLabel(run.trigger_kind)}
-                          {run.resumed ? " · 热复用" : " · 冷启动"}
-                        </span>
-                        <span className={`sup-state-pill tone-${isErr ? "err" : stMeta.tone}`}>
-                          {stMeta.label}
-                        </span>
-                      </div>
-                      <div className="sup-task-row-sub" style={{ marginTop: 4 }}>
-                        {run.model && <span>{run.model}</span>}
-                        {th && <span>{run.model ? `· ${th}` : th}</span>}
-                        {run.started_at && run.finished_at && (() => {
-                          const ms = Date.parse(run.finished_at) - Date.parse(run.started_at);
-                          const label = ms >= 0 ? fmtElapsedMs(ms) : "";
-                          return label ? (
-                            <span>{run.model || th ? `· ${label}` : label}</span>
-                          ) : null;
-                        })()}
-                        <span style={{ marginLeft: "auto" }}>{fmtShortTime(run.started_at)}</span>
-                      </div>
-                      {run.error_text && (
-                        <div className="sup-notice-err" style={{ marginTop: 6 }}>
-                          {run.error_text}
-                        </div>
-                      )}
-                      {visibleEvents.length > 0 && (
-                        <details
-                          className="sup-details"
-                          style={{ marginTop: 6 }}
-                          open={Boolean(expandedBrainIds[run.id])}
-                          onToggle={(e) => {
-                            const isOpen = e.currentTarget.open;
-                            setExpandedBrainIds((prev) =>
-                              Boolean(prev[run.id]) === isOpen
-                                ? prev
-                                : { ...prev, [run.id]: isOpen },
-                            );
-                          }}
-                        >
-                          <summary className="sup-sec-summary">
-                            <ChevronRightIcon size={12} className="sup-chev" />
-                            <span>执行步骤 ({visibleEvents.length})</span>
-                          </summary>
-                          <ul className="sup-brain-steps" role="list">
-                            {visibleEvents.map((ev, evIdx) => {
-                              const curTs = eventTsMs(ev);
-                              const prevTs = evIdx > 0 ? eventTsMs(visibleEvents[evIdx - 1]) : null;
-                              const deltaLabel =
-                                curTs !== null && prevTs !== null && curTs > prevTs
-                                  ? `+${fmtElapsedMs(curTs - prevTs)}`
-                                  : "";
-                              const clock = fmtStepClock(curTs);
-                              const evMain = String(
-                                ev.payload?.label ??
-                                  ev.payload?.tool ??
-                                  ev.payload?.error ??
-                                  ev.payload?.text ??
-                                  JSON.stringify(ev.payload),
-                              ).slice(0, 260);
-                              const evDetail =
-                                typeof ev.payload?.detail === "string" &&
-                                ev.payload.detail.trim() &&
-                                ev.payload.detail.trim() !== evMain
-                                  ? ev.payload.detail.trim().slice(0, 240)
-                                  : "";
-                              return (
-                                <li key={`${run.id}-${ev.seq}`} className="sup-brain-step-row">
-                                  <span className="sup-brain-ev-kind">
-                                    {brainEventKindLabel(ev.kind)}
-                                  </span>
-                                  <span className="sup-brain-ev-text">
-                                    <span>{evMain}</span>
-                                    {evDetail && (
-                                      <span className="sup-brain-ev-detail">{evDetail}</span>
-                                    )}
-                                  </span>
-                                  {(clock || deltaLabel) && (
-                                    <span className="sup-brain-ev-time">
-                                      {deltaLabel ? `${deltaLabel} · ${clock}` : clock}
-                                    </span>
-                                  )}
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        </details>
-                      )}
-                      {run.final_text && (
-                        <pre className="sup-pre" style={{ marginTop: 6 }}>
-                          {run.final_text}
-                        </pre>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        )}
-
-        {/* ===== Tab 3: 跨机委派 ===== */}
+        {/* ===== Tab 2: 跨机委派 ===== */}
         {topTab === "delegations" && (
           <div className="sup-drawer-body">
             {loading && delegations.length === 0 ? (

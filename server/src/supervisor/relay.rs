@@ -103,6 +103,7 @@ pub async fn push_supervisor_config_sync(st: &SharedState, host_id: Uuid) {
                 "username": s.username,
                 "display_name": s.display_name,
                 "driver_kind": s.driver_kind,
+                "driver_config": crate::supervisor::mask_driver_config(&s.driver_config, false),
                 "trigger_policy": s.trigger_policy,
                 "allowed_sender_ids": s.allowed_sender_ids,
                 "notify_conv_ids": s.notify_conv_ids,

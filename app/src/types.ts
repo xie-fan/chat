@@ -1182,6 +1182,7 @@ export interface SubagentDetailView {
 export interface BrainRunView {
   id: string;
   conversation_id: string;
+  supervisor_bot_id?: string | null;
   trigger_kind: string;
   source_client_msg_id?: string | null;
   source_server_msg_id?: string | null;

@@ -108,6 +108,8 @@ export interface AppState {
   brainRuns: BrainRunView[];
   brainEvents: Record<string, BrainEventView[]>;
   supervisorActivity: Record<string, SupervisorActivityState>;
+  /** 按 brain run_id 累积的实时步骤轨迹（远端/移动端也能即时展开查看与后端一致的步骤明细） */
+  supervisorStepTrails: Record<string, SupervisorActivityState[]>;
   localPendingReplies: Record<string, PendingReplyView[]>;
   localApprovals: Record<string, SupervisorApprovalView[]>;
   directSessions: DirectSessionView[];
@@ -165,6 +167,7 @@ const emptySessionData = () => ({
   brainRuns: [] as BrainRunView[],
   brainEvents: {} as Record<string, BrainEventView[]>,
   supervisorActivity: {} as Record<string, SupervisorActivityState>,
+  supervisorStepTrails: {} as Record<string, SupervisorActivityState[]>,
   localPendingReplies: {} as Record<string, PendingReplyView[]>,
   localApprovals: {} as Record<string, SupervisorApprovalView[]>,
   directSessions: [] as DirectSessionView[],
@@ -959,11 +962,46 @@ export function applySupervisorActivity(
     delete next[convId];
     return { supervisorActivity: next };
   }
+  const normalized: SupervisorActivityState = { ...act, ts: act.ts || Date.now() };
+  let nextTrails = s.supervisorStepTrails;
+  const runId = normalized.run_id?.trim();
+  const label = normalized.label?.trim();
+  if (runId && label) {
+    const curTrail = s.supervisorStepTrails[runId] ?? [];
+    const last = curTrail[curTrail.length - 1];
+    const sameExact =
+      last &&
+      last.phase === normalized.phase &&
+      last.label === normalized.label &&
+      (last.detail ?? "") === (normalized.detail ?? "") &&
+      Boolean(last.is_error) === Boolean(normalized.is_error);
+    if (!sameExact) {
+      const replaceThinkingPlaceholder =
+        last &&
+        last.phase === "thinking" &&
+        normalized.phase === "thinking" &&
+        last.label === normalized.label &&
+        !(last.detail ?? "").trim();
+      const updated = replaceThinkingPlaceholder
+        ? [...curTrail.slice(0, -1), normalized]
+        : [...curTrail, normalized].slice(-100);
+      nextTrails = { ...s.supervisorStepTrails, [runId]: updated };
+      const keys = Object.keys(nextTrails);
+      if (keys.length > 60) {
+        const trimmed = { ...nextTrails };
+        for (const oldKey of keys.slice(0, keys.length - 60)) {
+          if (oldKey !== runId) delete trimmed[oldKey];
+        }
+        nextTrails = trimmed;
+      }
+    }
+  }
   return {
     supervisorActivity: {
       ...s.supervisorActivity,
-      [convId]: { ...act, ts: act.ts || Date.now() },
+      [convId]: normalized,
     },
+    ...(nextTrails !== s.supervisorStepTrails ? { supervisorStepTrails: nextTrails } : {}),
   };
 }
 
