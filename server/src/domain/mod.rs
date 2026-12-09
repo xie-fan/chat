@@ -230,7 +230,7 @@ pub struct MsgViewRow {
     pub recalled_by_name: Option<String>,
     // 聊天记录（0040）：完整 jsonb 快照（墓碑为 NULL）；REST/WS 只暴露 into_view 派的 preview
     pub record: Option<sqlx::types::Json<serde_json::Value>>,
-    // 结构化 AI 执行上下文（0054）：墓碑为 NULL
+    // 结构化 AI 执行上下文（0056）：墓碑为 NULL
     pub ai_context: Option<sqlx::types::Json<AiContext>>,
 }
 

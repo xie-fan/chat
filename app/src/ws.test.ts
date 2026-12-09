@@ -343,6 +343,31 @@ describe("leaveGroup", () => {
     expect(getState().conversations).toHaveLength(1);
     expect(getState().activeConv).toBe("c");
   });
+  it("persists aiContext from sendChat across reload and sends ai_context on WS frames", async () => {
+    const aiContext = {
+      project_id: "proj-1",
+      identity_id: "ident-1",
+      model_override: "claude-3.7-sonnet",
+      thinking_level: "high",
+      permission_policy: "auto_read" as const,
+      referenced_message_ids: ["m1", "m2"],
+    };
+    const first = await open();
+    sendChat("c", "review this", undefined, undefined, false, { aiContext });
+    expect(getState().messages.c[0].ai_context).toEqual(aiContext);
+    const sent1 = first.sent.filter((f) => f.type === "send_message");
+    expect(sent1).toHaveLength(1);
+    expect(sent1[0].ai_context).toEqual(aiContext);
+
+    // 模拟刷新重启（未收到 ack）：outbox 持久化并重放 ai_context
+    stopWs();
+    setState({ messages: {} });
+    const second = await open();
+    expect(getState().messages.c[0].ai_context).toEqual(aiContext);
+    const sent2 = second.sent.filter((f) => f.type === "send_message");
+    expect(sent2).toHaveLength(1);
+    expect(sent2[0].ai_context).toEqual(aiContext);
+  });
 });
 
 // ===== V2 P1-5 =====

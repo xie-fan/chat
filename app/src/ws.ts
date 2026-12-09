@@ -897,14 +897,29 @@ export function unsubscribeAcpSession(sessionId: string) {
   }
 }
 
+export interface SendChatOptions {
+  aiContext?: AiContext | null;
+}
+
+function resolveSendChatAiContext(
+  options?: SendChatOptions | AiContext | null,
+): AiContext | null {
+  if (!options) return null;
+  if ("aiContext" in options) {
+    return options.aiContext ?? null;
+  }
+  return options as AiContext;
+}
+
 export function sendChat(
   convId: string,
   content: string,
   attachment?: AttachmentView,
   replyTo?: MessageView,
   reuse?: boolean,
-  aiContext?: AiContext | null,
+  options?: SendChatOptions | AiContext | null,
 ): string | undefined {
+  const aiContext = resolveSendChatAiContext(options);
   const clientMsgId = newClientId();
   const me = getState().me;
   if (!me) return undefined;

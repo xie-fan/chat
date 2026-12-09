@@ -176,6 +176,7 @@ import {
 import {
   aiContextChips,
   buildAskSupervisorDraft,
+  buildSummarizeSelectedDraft,
   capReferencedMessages,
   cleanAiContext,
   deletePromptTemplate,
@@ -1936,8 +1937,11 @@ export default function ChatView() {
     if (capped) {
       showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
     }
-    if (getState().editingMessage) {
+    const wasEditing = Boolean(getState().editingMessage);
+    let restoredBase: string | null = null;
+    if (wasEditing) {
       draftRevision.current++;
+      restoredBase = draftBeforeEdit.current;
       draftBeforeEdit.current = "";
       setState({ editingMessage: null });
     }
@@ -1949,13 +1953,19 @@ export default function ChatView() {
     }));
     setAiRefMsgs(refItems);
     syncAiDraft({ refMsgs: refItems });
-    const mentionPrefix =
-      conv.kind === "group" && activeSupervisorTarget?.username
-        ? `@${activeSupervisorTarget.username} `
-        : "";
-    const prompt = `${mentionPrefix}请总结以上 ${items.length} 条消息的核心结论、关键风险与后续待办。`;
-    setText(prompt);
-    setDraft(conv.id, prompt);
+    const groupMentionUsername =
+      conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
+    let preservedDraft = false;
+    setText((cur) => {
+      const base = restoredBase ?? cur;
+      preservedDraft = Boolean(base.trim());
+      const next = buildSummarizeSelectedDraft(base, items.length, groupMentionUsername);
+      setDraft(conv.id, next);
+      return next;
+    });
+    if (preservedDraft) {
+      showHint(`已附加 ${items.length} 条引用消息并保留原草稿`);
+    }
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
@@ -2073,7 +2083,7 @@ export default function ChatView() {
           width: null,
           height: null,
         };
-        sendChat(conv.id, t, attView, rt0 ?? undefined, true, aiCtx);
+        sendChat(conv.id, t, attView, rt0 ?? undefined, true, { aiContext: aiCtx });
         setDraft(conv.id, "");
         clearDraftAiSentRefs(conv.id, sentRefIds);
         if (still()) {
@@ -2112,7 +2122,7 @@ export default function ChatView() {
           att,
           i === atts.length - 1 ? rt : undefined,
           false,
-          i === atts.length - 1 ? aiCtx : undefined,
+          i === atts.length - 1 ? { aiContext: aiCtx } : undefined,
         ),
       );
       // These files now belong to the message outbox. Keep only the key for uploads
@@ -2122,7 +2132,7 @@ export default function ChatView() {
         pendingUploaded.current.delete(file);
         pendingUploadKeys.current.delete(file);
       }
-      if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, aiCtx);
+      if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, { aiContext: aiCtx });
       const draft = getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
       clearDraftAiSentRefs(conv.id, sentRefIds);

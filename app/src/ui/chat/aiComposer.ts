@@ -363,12 +363,24 @@ export function aiContextChips(ctx: AiContext | null | undefined): string[] {
   return chips;
 }
 
+export const MAX_CHAT_MESSAGE_CHARS = 4000;
+
+function charLength(text: string): number {
+  return Array.from(text).length;
+}
+
 /**
  * 构造「问主管」草稿文本：
- * 群聊中无论被点消息是否由主管发出，均将目标主管 `@username` 写入草稿，
- * 避免切换会话清空临时 `replyingTo` 后失去群聊唤醒条件。
+ * - 群聊中无论被点消息是否由主管发出，均尽量将目标主管 `@username` 写入草稿，
+ *   避免切换会话清空临时 `replyingTo` 后失去群聊唤醒条件；
+ * - 若已有草稿加上 `@username ` 后会超过服务端 4000 字符上限，则保留原草稿不自动加长，
+ *   避免把原本可发送的草稿改坏为超长消息。
  */
-export function buildAskSupervisorDraft(base: string, mentionUsername?: string): string {
+export function buildAskSupervisorDraft(
+  base: string,
+  mentionUsername?: string,
+  maxChars = MAX_CHAT_MESSAGE_CHARS,
+): string {
   const mention = mentionUsername?.trim() ? `@${mentionUsername.trim()}` : "";
   const mentionPrefix = mention ? `${mention} ` : "";
   const trimmed = base.trim();
@@ -376,7 +388,36 @@ export function buildAskSupervisorDraft(base: string, mentionUsername?: string):
     return `${mentionPrefix}请结合这条消息帮我分析/说明：`;
   }
   if (mention && !trimmed.includes(mention)) {
-    return `${mentionPrefix}${base}`;
+    const candidate = `${mentionPrefix}${base}`;
+    if (charLength(candidate) <= maxChars) {
+      return candidate;
+    }
+  }
+  return base;
+}
+
+/**
+ * 构造批量「AI 总结」草稿文本：
+ * - 若当前草稿为空，填充默认总结指令；
+ * - 若当前已有非空草稿，保留原草稿不直接覆盖（仅在群聊且未包含 `@主管`、且拼接后不超过 4000 字符上限时补全 `@主管 `）。
+ */
+export function buildSummarizeSelectedDraft(
+  base: string,
+  count: number,
+  mentionUsername?: string,
+  maxChars = MAX_CHAT_MESSAGE_CHARS,
+): string {
+  const mention = mentionUsername?.trim() ? `@${mentionUsername.trim()}` : "";
+  const mentionPrefix = mention ? `${mention} ` : "";
+  const trimmed = base.trim();
+  if (!trimmed) {
+    return `${mentionPrefix}请总结以上 ${count} 条消息的核心结论、关键风险与后续待办。`;
+  }
+  if (mention && !trimmed.includes(mention)) {
+    const candidate = `${mentionPrefix}${base}`;
+    if (charLength(candidate) <= maxChars) {
+      return candidate;
+    }
   }
   return base;
 }

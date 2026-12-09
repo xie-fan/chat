@@ -3,8 +3,10 @@ import type { MessageView } from "../../types";
 import {
   DEFAULT_PROMPT_TEMPLATES,
   MAX_AI_REFERENCED_MESSAGES,
+  MAX_CHAT_MESSAGE_CHARS,
   aiContextChips,
   buildAskSupervisorDraft,
+  buildSummarizeSelectedDraft,
   capReferencedMessages,
   cleanAiContext,
   deletePromptTemplate,
@@ -217,5 +219,36 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
     );
     // 私聊无需 @ 前缀
     expect(buildAskSupervisorDraft("", undefined)).toBe("请结合这条消息帮我分析/说明：");
+    // 已有 4000 字草稿或追加 @主管 后超过 4000 字：保留原草稿，不得改成超长消息
+    const draft4000 = "a".repeat(MAX_CHAT_MESSAGE_CHARS);
+    expect(buildAskSupervisorDraft(draft4000, "supervisor_bot")).toBe(draft4000);
+    const draft3990 = "b".repeat(MAX_CHAT_MESSAGE_CHARS - 10);
+    expect(buildAskSupervisorDraft(draft3990, "supervisor_bot")).toBe(draft3990);
+    // 刚好能放下 @supervisor_bot （16 字符）时正常补全
+    const draftExact = "c".repeat(MAX_CHAT_MESSAGE_CHARS - "@supervisor_bot ".length);
+    const exactResult = buildAskSupervisorDraft(draftExact, "supervisor_bot");
+    expect(exactResult).toBe(`@supervisor_bot ${draftExact}`);
+    expect(Array.from(exactResult).length).toBe(MAX_CHAT_MESSAGE_CHARS);
+  });
+
+  it("buildSummarizeSelectedDraft preserves existing draft and respects 4000-char limit", () => {
+    // 空草稿：填充默认总结提示（群聊带 @主管，私聊不带）
+    expect(buildSummarizeSelectedDraft("", 3, "supervisor_bot")).toBe(
+      "@supervisor_bot 请总结以上 3 条消息的核心结论、关键风险与后续待办。",
+    );
+    expect(buildSummarizeSelectedDraft("   ", 2, undefined)).toBe(
+      "请总结以上 2 条消息的核心结论、关键风险与后续待办。",
+    );
+    // 已有非空草稿：保留原文不覆盖，群聊未 @ 时补 @主管，已有 @ 时不重复
+    expect(buildSummarizeSelectedDraft("重点帮我看性能风险", 4, "supervisor_bot")).toBe(
+      "@supervisor_bot 重点帮我看性能风险",
+    );
+    expect(buildSummarizeSelectedDraft("@supervisor_bot 重点看风险", 4, "supervisor_bot")).toBe(
+      "@supervisor_bot 重点看风险",
+    );
+    expect(buildSummarizeSelectedDraft("已有私聊草稿", 4, undefined)).toBe("已有私聊草稿");
+    // 已有草稿接近/达到 4000 字符上限：保留原草稿不超长
+    const draft4000 = "x".repeat(MAX_CHAT_MESSAGE_CHARS);
+    expect(buildSummarizeSelectedDraft(draft4000, 5, "supervisor_bot")).toBe(draft4000);
   });
 });
