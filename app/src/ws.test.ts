@@ -4980,4 +4980,173 @@ describe("unified bootstrap in ws.afterOpen", () => {
     });
     expect(getState().acpHosts).toEqual([]);
   });
+
+  it("ignores pre-revocation /v1/supervisors response on legacy unversioned servers while allowing post-revocation refresh to confirm recovery", async () => {
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const legacySupH1 = {
+      bot_user_id: "bot-h1",
+      username: "sup_h1",
+      display_name: "Sup H1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "operator" as const,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "allowlist" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+    const legacySupH2 = {
+      ...legacySupH1,
+      bot_user_id: "bot-h2",
+      username: "sup_h2",
+      display_name: "Sup H2",
+      host_id: "h2",
+      host_name: "Host 2",
+    };
+
+    const resolvers: Array<(r: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [legacySupH1, legacySupH2],
+        }));
+      }
+      if (url.endsWith("/v1/supervisors")) {
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(getState().supervisors.map((s) => s.host_id)).toEqual(["h1", "h2"]);
+
+    // 1. Start /v1/supervisors BEFORE legacy unversioned host_deleted(h1)
+    const preRevokeRefresh = refreshSupervisors();
+    await Promise.resolve();
+    expect(resolvers).toHaveLength(1);
+
+    // 2. Legacy server sends host_deleted without grant_version
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1" },
+    });
+    expect(getState().supervisors.map((s) => s.host_id)).toEqual(["h2"]);
+
+    // 3. Delayed pre-revocation /v1/supervisors resolves with h1 + h2 (no grant_version)
+    resolvers[0](Response.json([legacySupH1, legacySupH2]));
+    expect(await preRevokeRefresh).toBe(true);
+    // h1 MUST NOT be resurrected by a response initiated before host_deleted; h2 remains
+    expect(getState().supervisors.map((s) => s.host_id)).toEqual(["h2"]);
+
+    // 4. A fresh /v1/supervisors started AFTER host_deleted confirms h1 was restored
+    const postRevokeRefresh = refreshSupervisors();
+    await Promise.resolve();
+    expect(resolvers).toHaveLength(2);
+    resolvers[1](Response.json([legacySupH1, legacySupH2]));
+    expect(await postRevokeRefresh).toBe(true);
+    expect(getState().supervisors.map((s) => s.host_id)).toEqual(["h1", "h2"]);
+  });
+
+  it("does not advance supervisorEventGenById when dropping stale supervisor_upserted so in-flight v6 /v1/supervisors still restores the supervisor", async () => {
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const makeSup = (ver: number) => ({
+      bot_user_id: "bot-h1",
+      username: "sup_h1",
+      display_name: "Sup H1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "operator" as const,
+      grant_version: ver,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "allowlist" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    });
+
+    let supReqCount = 0;
+    let resolveFirstSupReq!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [makeSup(4)],
+        }));
+      }
+      if (url.endsWith("/v1/supervisors")) {
+        supReqCount += 1;
+        if (supReqCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstSupReq = resolve;
+          });
+        }
+        // Secondary refresh triggered by dropped stale v4 supervisor_upserted fails with 500
+        return Promise.resolve(new Response("boom", { status: 500 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["bot-h1"]);
+
+    // 1. Revoked at v5
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1", grant_version: 5 },
+    });
+    expect(getState().supervisors).toEqual([]);
+
+    // 2. Re-granted at v6: start /v1/supervisors #1
+    const firstRefresh = refreshSupervisors();
+    await Promise.resolve();
+    expect(supReqCount).toBe(1);
+
+    // 3. Delayed stale v4 supervisor_upserted arrives while #1 is in flight -> dropped
+    //    (and triggers #2 which returns 500), must NOT advance supervisorEventGenById
+    sock.frame({
+      type: "acp_event",
+      event: "supervisor_upserted",
+      data: { supervisor: makeSup(4) },
+    });
+    await Promise.resolve();
+    expect(supReqCount).toBe(2);
+    expect(getState().supervisors).toEqual([]);
+
+    // 4. First /v1/supervisors resolves with v6 -> must be applied and restore bot-h1
+    resolveFirstSupReq(Response.json([makeSup(6)]));
+    expect(await firstRefresh).toBe(true);
+    expect(getState().supervisors).toHaveLength(1);
+    expect(getState().supervisors[0]?.bot_user_id).toBe("bot-h1");
+    expect(getState().supervisors[0]?.grant_version).toBe(6);
+  });
 });

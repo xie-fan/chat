@@ -228,16 +228,11 @@ export default function SubagentDrawer({
   );
   const isLocal = isLocalAcpHost(resolvedHostId);
   const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
-  const effectiveRole = resolveEffectiveHostRole(
-    s,
-    resolvedSup?.host_id ?? resolvedHostId,
-    resolvedSup,
-  );
-  const canOperate = isLocal || hostRoleRank(effectiveRole) >= 2;
 
   const [topTab, setTopTab] = useState<TopTab>(initialTab);
   const [filter, setFilter] = useState<FilterTab>("all");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
+  const [runHostById, setRunHostById] = useState<Record<string, string>>({});
   const [detailTab, setDetailTab] = useState<DetailTab>("output");
   const [loading, setLoading] = useState(false);
   const [remoteOffline, setRemoteOffline] = useState(false);
@@ -298,6 +293,94 @@ export default function SubagentDrawer({
     });
   }, []);
 
+  const runHostIdMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [id, hId] of Object.entries(runHostById)) {
+      if (hId) map.set(id, hId);
+    }
+    if (conversationId) {
+      for (const m of s.messages[conversationId] ?? []) {
+        if (m.subagent_refs) {
+          for (const r of m.subagent_refs) {
+            if (r.run_id && r.host_id) map.set(r.run_id, r.host_id);
+          }
+        }
+        if (m.supervisor_approval?.subagent_run_id && m.supervisor_approval.host_id) {
+          map.set(m.supervisor_approval.subagent_run_id, m.supervisor_approval.host_id);
+        }
+      }
+    }
+    const localApprs = conversationId
+      ? (s.localApprovals[conversationId] ?? [])
+      : Object.values(s.localApprovals).flat();
+    for (const appr of localApprs) {
+      if (appr.subagent_run_id && appr.host_id) {
+        map.set(appr.subagent_run_id, appr.host_id);
+      }
+    }
+    if (initialFallbackRef?.run_id && initialFallbackRef.host_id) {
+      map.set(initialFallbackRef.run_id, initialFallbackRef.host_id);
+    }
+    if (initialFallbackApproval?.subagent_run_id && initialFallbackApproval.host_id) {
+      map.set(initialFallbackApproval.subagent_run_id, initialFallbackApproval.host_id);
+    }
+    return map;
+  }, [
+    runHostById,
+    conversationId,
+    s.messages,
+    s.localApprovals,
+    initialFallbackRef,
+    initialFallbackApproval,
+  ]);
+
+  const recordRunHosts = useCallback((runs: SubagentRunView[], ownerHostId: string | null) => {
+    if (!ownerHostId || runs.length === 0) return;
+    setRunHostById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const r of runs) {
+        if (next[r.id] !== ownerHostId) {
+          next[r.id] = ownerHostId;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const resolveRunTarget = useCallback(
+    (runId: string | null) => {
+      const explicitHostId = runId
+        ? (runHostIdMap.get(runId) ?? (runId === initialRunId ? hostId ?? null : null))
+        : null;
+      const targetHostId = explicitHostId ?? resolvedSup?.host_id ?? resolvedHostId;
+      const targetSup = targetHostId
+        ? supervisor?.host_id === targetHostId
+          ? supervisor
+          : s.supervisors.find((x) => x.host_id === targetHostId) ?? null
+        : resolvedSup;
+      const targetIsLocal = isLocalAcpHost(targetHostId);
+      const targetHostOnline = targetIsLocal || Boolean(targetSup?.host_online);
+      const targetEffectiveRole = resolveEffectiveHostRole(s, targetHostId, targetSup);
+      const targetCanOperate =
+        targetIsLocal || (Boolean(targetSup) && hostRoleRank(targetEffectiveRole) >= 2);
+      return {
+        hostId: targetHostId,
+        sup: targetSup,
+        isLocal: targetIsLocal,
+        hostOnline: targetHostOnline,
+        canOperate: targetCanOperate,
+      };
+    },
+    [runHostIdMap, initialRunId, hostId, resolvedSup, resolvedHostId, supervisor, s],
+  );
+
+  const selectedTarget = useMemo(
+    () => resolveRunTarget(selectedRunId),
+    [resolveRunTarget, selectedRunId],
+  );
+
   const refreshSubagents = useCallback(async () => {
     setLoading(true);
     setErr("");
@@ -305,6 +388,7 @@ export default function SubagentDrawer({
       if (isLocal) {
         setRemoteOffline(false);
         const rows = await hostBridge.listSubagents(conversationId ?? null, 80);
+        recordRunHosts(rows, resolvedHostId);
         upsertRuns(rows);
       } else if (resolvedSup) {
         const res = await supervisorsApi.listSubagents(resolvedSup.bot_user_id, {
@@ -312,14 +396,16 @@ export default function SubagentDrawer({
           limit: 80,
         });
         setRemoteOffline(!res.host_online);
-        upsertRuns(res.runs ?? []);
+        const rows = res.runs ?? [];
+        recordRunHosts(rows, resolvedSup.host_id);
+        upsertRuns(rows);
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "加载子代理列表失败");
     } finally {
       setLoading(false);
     }
-  }, [isLocal, resolvedSup, conversationId, upsertRuns]);
+  }, [isLocal, resolvedHostId, resolvedSup, conversationId, recordRunHosts, upsertRuns]);
 
   const refreshBrain = useCallback(async () => {
     setLoading(true);
@@ -360,26 +446,29 @@ export default function SubagentDrawer({
 
   const loadRunDetail = useCallback(
     async (runId: string) => {
+      const target = resolveRunTarget(runId);
       setLoading(true);
       setErr("");
       try {
-        if (isLocal) {
+        if (target.isLocal) {
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
+          if (detail.run.id === runId) recordRunHosts([detail.run], target.hostId);
           upsertRuns([detail.run]);
           setState((cur) => ({
             subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
           }));
-        } else if (resolvedSup) {
-          if (!resolvedSup.host_online) {
+        } else if (target.sup) {
+          if (!target.sup.host_online) {
             setRemoteOffline(true);
             return;
           }
           const detail = await supervisorsApi.getSubagentDetail(
-            resolvedSup.bot_user_id,
+            target.sup.bot_user_id,
             runId,
           );
           setRemoteOffline(false);
+          if (detail.run.id === runId) recordRunHosts([detail.run], target.sup.host_id);
           upsertRuns([detail.run]);
           setState((cur) => ({
             subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
@@ -396,7 +485,7 @@ export default function SubagentDrawer({
         setLoading(false);
       }
     },
-    [isLocal, resolvedSup, upsertRuns],
+    [resolveRunTarget, recordRunHosts, upsertRuns],
   );
 
   useEffect(() => {
@@ -408,15 +497,15 @@ export default function SubagentDrawer({
   useEffect(() => {
     if (!selectedRunId) return;
     void loadRunDetail(selectedRunId);
-    if (!isLocal && resolvedHostId && hostOnline) {
+    if (!selectedTarget.isLocal && selectedTarget.hostId && selectedTarget.hostOnline) {
       const existing = s.subagentTurns[selectedRunId] ?? [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
-      subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
-      return () => unsubscribeSubagentRun(resolvedHostId, selectedRunId);
+      subscribeSubagentRun(selectedTarget.hostId, selectedRunId, afterSeq);
+      return () => unsubscribeSubagentRun(selectedTarget.hostId!, selectedRunId);
     }
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRunId, isLocal, resolvedHostId, hostOnline]);
+  }, [selectedRunId, selectedTarget.isLocal, selectedTarget.hostId, selectedTarget.hostOnline]);
 
   // 合并 store 中实时推送的本地 brainRuns
   const mergedBrainRuns = useMemo(() => {
@@ -626,13 +715,14 @@ export default function SubagentDrawer({
     if (!(await confirmDialog(`确定取消子代理「${run.title || run.identity_name}」？`, { danger: true, okText: "取消执行" }))) {
       return;
     }
+    const target = resolveRunTarget(run.id);
     setActing(true);
     setErr("");
     try {
-      if (isLocal) {
+      if (target.isLocal) {
         await hostBridge.cancelSubagent(run.id, "用户手动取消");
-      } else if (resolvedSup) {
-        await supervisorsApi.cancelSubagent(resolvedSup.bot_user_id, run.id, "用户手动取消");
+      } else if (target.sup) {
+        await supervisorsApi.cancelSubagent(target.sup.bot_user_id, run.id, "用户手动取消");
       }
       await loadRunDetail(run.id);
     } catch (e) {
@@ -645,13 +735,14 @@ export default function SubagentDrawer({
   const handleFollowup = async (run: SubagentRunView) => {
     const text = followupText.trim();
     if (!text) return;
+    const target = resolveRunTarget(run.id);
     setActing(true);
     setErr("");
     try {
-      if (isLocal) {
+      if (target.isLocal) {
         await hostBridge.followupSubagent(run.id, text);
-      } else if (resolvedSup) {
-        await supervisorsApi.followupSubagent(resolvedSup.bot_user_id, run.id, text);
+      } else if (target.sup) {
+        await supervisorsApi.followupSubagent(target.sup.bot_user_id, run.id, text);
       }
       setFollowupText("");
       await loadRunDetail(run.id);
@@ -1086,7 +1177,7 @@ export default function SubagentDrawer({
                           {fmtElapsedMs(selectedRun.elapsed_ms)}
                         </span>
                       )}
-                      {isSubagentActive(selectedRun.status) && canOperate && (
+                      {isSubagentActive(selectedRun.status) && selectedTarget.canOperate && (
                         <button
                           type="button"
                           className="danger sup-mini-btn"
@@ -1098,7 +1189,7 @@ export default function SubagentDrawer({
                       )}
                     </div>
                   </div>
-                  {isLocal &&
+                  {selectedTarget.isLocal &&
                     selectedRun.use_worktree &&
                     selectedRun.worktree_path &&
                     !isSubagentActive(selectedRun.status) && (
@@ -1121,7 +1212,7 @@ export default function SubagentDrawer({
                         </button>
                       </div>
                     )}
-                  {!isLocal &&
+                  {!selectedTarget.isLocal &&
                     selectedRun.use_worktree &&
                     selectedRun.worktree_branch &&
                     !isSubagentActive(selectedRun.status) && (
@@ -1231,7 +1322,8 @@ export default function SubagentDrawer({
                           const numbered = d.diff_lines?.length
                             ? parseDiffLinesWithNumbers(d.diff_lines)
                             : [];
-                          const allowQuote = canOperate && hostOnline;
+                          const allowQuote =
+                            selectedTarget.canOperate && selectedTarget.hostOnline;
                           const isJumpFile = diffJumpTarget?.file === d.file;
                           return (
                             <details
@@ -1332,7 +1424,7 @@ export default function SubagentDrawer({
                   )}
                 </div>
 
-                {canOperate && hostOnline && (
+                {selectedTarget.canOperate && selectedTarget.hostOnline && (
                   <form
                     className="sup-followup-bar"
                     onSubmit={(e) => {

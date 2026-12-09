@@ -28,6 +28,7 @@ import ApprovalInlineBar from "./ApprovalInlineBar";
 import IdentityProfileBinder, { reorderBindings } from "./IdentityProfileBinder";
 import ModelProfileManager from "./ModelProfileManager";
 import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
+import { DialogHost } from "../Modal";
 import SubagentRefPills from "./SubagentRefPills";
 import SupervisorConfigModal from "./SupervisorConfigModal";
 import SupervisorStepBar from "./SupervisorStepBar";
@@ -640,6 +641,246 @@ describe("SubagentDrawer", () => {
       (b) => b.textContent?.trim() === "取消",
     );
     expect(cancelBtn).toBeUndefined();
+  });
+
+  it("hides cancel/followup and loads detail from Host B when activeSupervisor is Host A (Operator) and Host B is Viewer", async () => {
+    const hostA: AcpHost = {
+      ...baseHost,
+      id: "host-a",
+      name: "Host A",
+      my_role: "operator",
+      grant_version: 2,
+    };
+    const hostB: AcpHost = {
+      ...baseHost,
+      id: "host-b",
+      name: "Host B",
+      my_role: "viewer",
+      grant_version: 2,
+    };
+    const supA: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-a",
+      username: "sup_a",
+      display_name: "主管 A",
+      host_id: "host-a",
+      host_name: "Host A",
+      host_online: true,
+      my_role: "operator",
+      grant_version: 2,
+    };
+    const supB: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-b",
+      username: "sup_b",
+      display_name: "主管 B",
+      host_id: "host-b",
+      host_name: "Host B",
+      host_online: true,
+      my_role: "viewer",
+      grant_version: 2,
+    };
+    const runningRunB: SubagentRunView = {
+      id: "run-b-running",
+      conversation_id: "conv-group",
+      identity_id: "id-b",
+      identity_name: "部署助手",
+      project_name: "chat",
+      cwd: "/repo/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "宿主 B 运行中任务",
+      prompt: "deploy",
+      status: "running",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+
+    vi.spyOn(supervisors, "listSubagents").mockResolvedValue({
+      host_online: true,
+      runs: [],
+    });
+    const detailSpy = vi.spyOn(supervisors, "getSubagentDetail").mockResolvedValue({
+      run: runningRunB,
+      turns: [],
+    });
+    const cancelSpy = vi.spyOn(supervisors, "cancelSubagent").mockResolvedValue({
+      ok: true,
+      run_id: runningRunB.id,
+    } as never);
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({
+      host_online: true,
+      runs: [],
+    });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+
+    setState({
+      acpHosts: [hostA, hostB],
+      supervisors: [supA, supB],
+      subagentRuns: [runningRunB],
+    });
+
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={supA}
+        hostId="host-b"
+        conversationId="conv-group"
+        initialRunId="run-b-running"
+        initialFallbackRef={{
+          ...baseRef,
+          run_id: "run-b-running",
+          host_id: "host-b",
+          conversation_id: "conv-group",
+          title: "宿主 B 运行中任务",
+        }}
+        onClose={() => {}}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      expect(detailSpy).toHaveBeenCalledWith("bot-b", "run-b-running");
+    });
+    expect(el.textContent).toContain("宿主 B 运行中任务");
+
+    const cancelBtn = Array.from(el.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "取消",
+    );
+    expect(cancelBtn).toBeUndefined();
+    expect(el.querySelector(".sup-followup-bar")).toBeNull();
+    expect(cancelSpy).not.toHaveBeenCalled();
+  });
+
+  it("targets Host B supervisor when cancelling Host B run even if activeSupervisor is Host A (Viewer)", async () => {
+    const hostA: AcpHost = {
+      ...baseHost,
+      id: "host-a",
+      name: "Host A",
+      my_role: "viewer",
+      grant_version: 2,
+    };
+    const hostB: AcpHost = {
+      ...baseHost,
+      id: "host-b",
+      name: "Host B",
+      my_role: "operator",
+      grant_version: 2,
+    };
+    const supA: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-a",
+      username: "sup_a",
+      display_name: "主管 A",
+      host_id: "host-a",
+      host_name: "Host A",
+      host_online: true,
+      my_role: "viewer",
+      grant_version: 2,
+    };
+    const supB: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-b",
+      username: "sup_b",
+      display_name: "主管 B",
+      host_id: "host-b",
+      host_name: "Host B",
+      host_online: true,
+      my_role: "operator",
+      grant_version: 2,
+    };
+    const runningRunB: SubagentRunView = {
+      id: "run-b-running",
+      conversation_id: "conv-group",
+      identity_id: "id-b",
+      identity_name: "部署助手",
+      project_name: "chat",
+      cwd: "/repo/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "宿主 B 运行中任务",
+      prompt: "deploy",
+      status: "running",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+
+    vi.spyOn(supervisors, "listSubagents").mockResolvedValue({
+      host_online: true,
+      runs: [],
+    });
+    vi.spyOn(supervisors, "getSubagentDetail").mockResolvedValue({
+      run: runningRunB,
+      turns: [],
+    });
+    const cancelSpy = vi.spyOn(supervisors, "cancelSubagent").mockResolvedValue({
+      ok: true,
+      run_id: runningRunB.id,
+    } as never);
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({
+      host_online: true,
+      runs: [],
+    });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+
+    setState({
+      acpHosts: [hostA, hostB],
+      supervisors: [supA, supB],
+      subagentRuns: [runningRunB],
+    });
+
+    const el = await mount(
+      <>
+        <DialogHost />
+        <SubagentDrawer
+          supervisor={supA}
+          hostId="host-b"
+          conversationId="conv-group"
+          initialRunId="run-b-running"
+          initialFallbackRef={{
+            ...baseRef,
+            run_id: "run-b-running",
+            host_id: "host-b",
+            conversation_id: "conv-group",
+            title: "宿主 B 运行中任务",
+          }}
+          onClose={() => {}}
+        />
+      </>,
+    );
+
+    const cancelBtn = Array.from(el.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "取消",
+    );
+    expect(cancelBtn).toBeTruthy();
+
+    await act(async () => {
+      cancelBtn!.click();
+    });
+
+    // Confirm modal dialog button ("取消执行")
+    const confirmBtn = await vi.waitFor(() => {
+      const btn = Array.from(document.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "取消执行",
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await act(async () => {
+      confirmBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith("bot-b", "run-b-running", "用户手动取消");
+    });
   });
 });
 

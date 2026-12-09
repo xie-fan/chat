@@ -570,6 +570,7 @@ function mergeSupervisorsSnapshot(
   current: AppState,
   incoming: SupervisorView[],
   supEvGen: number,
+  hostEvGen: number,
   hostGrantEvGen: number,
 ): SupervisorView[] {
   const incomingById = new Map(incoming.map((x) => [x.bot_user_id, x]));
@@ -577,7 +578,10 @@ function mergeSupervisorsSnapshot(
     const merged = current.supervisors.map((cur) =>
       applySupervisorGrantOverlay(current, cur, incomingById.get(cur.bot_user_id), hostGrantEvGen),
     );
-    for (const sup of merged) recordHostGrantSummaryVersion(sup.host_id, sup.grant_version, sup.my_role);
+    for (const sup of merged) {
+      acpHostDeletedVersionById.delete(sup.host_id);
+      recordHostGrantSummaryVersion(sup.host_id, sup.grant_version, sup.my_role);
+    }
     return merged;
   }
   const currentById = new Map(current.supervisors.map((x) => [x.bot_user_id, x]));
@@ -592,13 +596,17 @@ function mergeSupervisorsSnapshot(
     } else {
       const deletedVer = acpHostDeletedVersionById.get(sup.host_id);
       const incomingVer = validGrantVersion(sup.grant_version);
-      if (
-        deletedVer !== undefined &&
-        deletedVer !== null &&
-        incomingVer !== null &&
-        incomingVer <= deletedVer
-      ) {
-        continue;
+      if (deletedVer !== undefined) {
+        if (deletedVer !== null && incomingVer !== null) {
+          if (incomingVer <= deletedVer) {
+            continue;
+          }
+        } else if (
+          (acpHostEventGenById.get(sup.host_id) ?? 0) > hostEvGen ||
+          acpHostGlobalEventGen > hostEvGen
+        ) {
+          continue;
+        }
       }
       result.push(applySupervisorGrantOverlay(current, sup, currentById.get(id), hostGrantEvGen));
     }
@@ -609,7 +617,10 @@ function mergeSupervisorsSnapshot(
       result.push(applySupervisorGrantOverlay(current, cur, undefined, hostGrantEvGen));
     }
   }
-  for (const sup of result) recordHostGrantSummaryVersion(sup.host_id, sup.grant_version, sup.my_role);
+  for (const sup of result) {
+    acpHostDeletedVersionById.delete(sup.host_id);
+    recordHostGrantSummaryVersion(sup.host_id, sup.grant_version, sup.my_role);
+  }
   return result;
 }
 
@@ -801,7 +812,13 @@ function applyBootstrapResult(
     if (applySupervisors && bs.supervisors !== undefined) {
       next = {
         ...next,
-        supervisors: mergeSupervisorsSnapshot(next, bs.supervisors, supEvGen, hostGrantEvGen),
+        supervisors: mergeSupervisorsSnapshot(
+          next,
+          bs.supervisors,
+          supEvGen,
+          hostEvGen,
+          hostGrantEvGen,
+        ),
       };
     }
     if (applyConvs && bs.conversations !== undefined) {
@@ -855,6 +872,7 @@ export async function refreshSupervisors(opts?: {
   const sess = session();
   const gen = ++domainGen;
   const supEvGen = supervisorEventGen;
+  const hostEvGen = acpHostEventGen;
   const hostGrantEvGen = acpHostGrantEventGen;
   const list = await supervisors.list();
   if (sess !== session() || gen < appliedGen.supervisors || opts?.isStale?.()) {
@@ -862,7 +880,7 @@ export async function refreshSupervisors(opts?: {
   }
   appliedGen.supervisors = gen;
   setState((s) => ({
-    supervisors: mergeSupervisorsSnapshot(s, list, supEvGen, hostGrantEvGen),
+    supervisors: mergeSupervisorsSnapshot(s, list, supEvGen, hostEvGen, hostGrantEvGen),
   }));
   return true;
 }
@@ -1733,10 +1751,6 @@ function dispatch(f: WsOut) {
           }
         }
         if (f.event.startsWith("supervisor_")) {
-          const evGen = ++supervisorEventGen;
-          const supId = supervisorEventId(f.data);
-          if (supId) supervisorEventGenById.set(supId, evGen);
-          else supervisorGlobalEventGen = evGen;
           if (f.event === "supervisor_upserted" && f.data && typeof f.data === "object") {
             const sup = (f.data as { supervisor?: SupervisorView }).supervisor;
             if (sup?.host_id) {
@@ -1785,6 +1799,10 @@ function dispatch(f: WsOut) {
               }
             }
           }
+          const evGen = ++supervisorEventGen;
+          const supId = supervisorEventId(f.data);
+          if (supId) supervisorEventGenById.set(supId, evGen);
+          else supervisorGlobalEventGen = evGen;
         }
         setState((cur) => applyAcpEvent(cur, f.event, eventData));
         if (needsAcpHydration) {
