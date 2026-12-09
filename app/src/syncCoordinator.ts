@@ -221,9 +221,44 @@ export class SyncCoordinator {
     request_id?: string | null;
     messages: MessageView[];
     has_more?: boolean;
-  }) {
+  }): boolean {
     const convId = frame.conversation_id;
+    const entry = this.states.get(convId);
+
+    // Bind to an active inflight sync request before writing messages or watermarks,
+    // so late/stale responses cannot resurrect forgotten or cleared conversations.
+    if (frame.request_id) {
+      const boundConv = this.requestToConv.get(frame.request_id);
+      if (
+        boundConv !== convId ||
+        !entry ||
+        entry.phase !== "inflight" ||
+        entry.requestId !== frame.request_id
+      ) {
+        if (boundConv === convId) this.requestToConv.delete(frame.request_id);
+        return false;
+      }
+      this.requestToConv.delete(frame.request_id);
+    } else {
+      if (!entry || entry.phase !== "inflight") {
+        return false;
+      }
+      if (entry.requestId) this.requestToConv.delete(entry.requestId);
+    }
+
+    const gen = this.generation;
+    this.clearTimer(entry);
+    entry.phase = "idle";
+    entry.requestId = undefined;
+    entry.targetLastSeq = undefined;
+    entry.deadlineAt = undefined;
+    entry.backoffMs = undefined;
+
     this.deps.onMessages(convId, frame.messages);
+
+    if (gen !== this.generation || this.states.get(convId) !== entry) {
+      return true;
+    }
 
     const lastMsg = frame.messages[frame.messages.length - 1];
     if (lastMsg) {
@@ -233,30 +268,10 @@ export class SyncCoordinator {
       );
     }
 
-    if (frame.request_id) {
-      this.requestToConv.delete(frame.request_id);
-    }
-
-    const entry = this.states.get(convId);
-    const matchesInflight =
-      entry?.phase === "inflight" &&
-      (!frame.request_id || entry.requestId === frame.request_id);
-
-    if (matchesInflight && entry) {
-      if (entry.requestId) this.requestToConv.delete(entry.requestId);
-      this.clearTimer(entry);
-      entry.phase = "idle";
-      entry.requestId = undefined;
-      entry.targetLastSeq = undefined;
-      entry.deadlineAt = undefined;
-      entry.backoffMs = undefined;
-
-      if (frame.has_more && lastMsg) {
-        this.requestSync(convId, lastMsg.seq);
-      }
-    } else if (!entry && frame.has_more && lastMsg) {
+    if (frame.has_more && lastMsg) {
       this.requestSync(convId, lastMsg.seq);
     }
+    return true;
   }
 
   /**

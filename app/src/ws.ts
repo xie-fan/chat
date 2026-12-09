@@ -341,7 +341,11 @@ async function refreshCachedMessages(convId: string, gen: number) {
         }
       }
       if (stopped || gen !== wsGen || gen !== session()) return;
-      if (inaccessible) setState((cur) => dropConversationCache(cur, convId));
+      if (inaccessible) {
+        syncCoordinator.forget(convId);
+        readSeq.delete(convId);
+        setState((cur) => dropConversationCache(cur, convId));
+      }
       else if (!(e instanceof ApiError && e.status === 404)) console.warn("message refresh failed", convId, e);
       return;
     }

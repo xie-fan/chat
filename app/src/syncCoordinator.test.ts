@@ -206,4 +206,120 @@ describe("SyncCoordinator", () => {
     coord.reset();
     coord2.reset();
   });
+
+  it("ignores late sync_messages after forget(), reset(), or mismatched request_id without resurrecting state", () => {
+    const sent: unknown[] = [];
+    const onMessages = vi.fn();
+    let seqId = 0;
+    const coord = new SyncCoordinator({
+      isOpen: () => true,
+      send: (f) => sent.push(f),
+      fetchMessages: vi.fn(),
+      onMessages,
+      newRequestId: () => `req-${++seqId}`,
+    });
+
+    const req1 = coord.requestSync("c1", 5);
+    expect(req1).toBe("req-1");
+
+    // Mismatched request_id is ignored and keeps req-1 inflight
+    expect(
+      coord.handleSyncMessages({
+        conversation_id: "c1",
+        request_id: "req-stale",
+        messages: [msg("c1", 6)],
+        has_more: true,
+      }),
+    ).toBe(false);
+    expect(onMessages).not.toHaveBeenCalled();
+    expect(coord.getWatermark("c1")).toBeUndefined();
+    expect(coord.getState("c1")?.phase).toBe("inflight");
+    expect(coord.getState("c1")?.requestId).toBe("req-1");
+
+    // Forget conversation (e.g. leaveGroup / dropConversationCache)
+    coord.forget("c1");
+    expect(coord.getState("c1")).toBeUndefined();
+    expect(coord.getWatermark("c1")).toBeUndefined();
+
+    // Late correlated response for forgotten conversation must not write messages/watermark or re-sync
+    expect(
+      coord.handleSyncMessages({
+        conversation_id: "c1",
+        request_id: "req-1",
+        messages: [msg("c1", 6)],
+        has_more: true,
+      }),
+    ).toBe(false);
+    // Late legacy (uncorrelated) response for forgotten conversation is also ignored
+    expect(
+      coord.handleSyncMessages({
+        conversation_id: "c1",
+        messages: [msg("c1", 7)],
+        has_more: true,
+      }),
+    ).toBe(false);
+    expect(onMessages).not.toHaveBeenCalled();
+    expect(coord.getWatermark("c1")).toBeUndefined();
+    expect(coord.getState("c1")).toBeUndefined();
+    expect(sent).toHaveLength(1);
+
+    // Late response after reset() is ignored
+    const req2 = coord.requestSync("c2", 10);
+    expect(req2).toBe("req-2");
+    coord.reset();
+    expect(
+      coord.handleSyncMessages({
+        conversation_id: "c2",
+        request_id: "req-2",
+        messages: [msg("c2", 11)],
+        has_more: false,
+      }),
+    ).toBe(false);
+    expect(onMessages).not.toHaveBeenCalled();
+    expect(coord.getWatermark("c2")).toBeUndefined();
+    expect(coord.getState("c2")).toBeUndefined();
+  });
+
+  it("ignores late sync_messages after timeout transitions to http_fallback", async () => {
+    const onMessages = vi.fn();
+    let resolveHttp!: (v: { messages: MessageView[]; has_more: boolean }) => void;
+    const fetchMessages = vi.fn(
+      () =>
+        new Promise<{ messages: MessageView[]; has_more: boolean }>((resolve) => {
+          resolveHttp = resolve;
+        }),
+    );
+    let seqId = 0;
+    const coord = new SyncCoordinator({
+      isOpen: () => true,
+      send: vi.fn(),
+      fetchMessages,
+      onMessages,
+      newRequestId: () => `req-${++seqId}`,
+      syncTimeoutMs: 5_000,
+    });
+
+    const req1 = coord.requestSync("c1", 2);
+    expect(req1).toBe("req-1");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(coord.getState("c1")?.phase).toBe("http_fallback");
+
+    // Late WS sync_messages for timed-out req-1 must be ignored while http_fallback is active
+    expect(
+      coord.handleSyncMessages({
+        conversation_id: "c1",
+        request_id: "req-1",
+        messages: [msg("c1", 3)],
+        has_more: false,
+      }),
+    ).toBe(false);
+    expect(onMessages).not.toHaveBeenCalled();
+    expect(coord.getWatermark("c1")).toBeUndefined();
+    expect(coord.getState("c1")?.phase).toBe("http_fallback");
+
+    resolveHttp({ messages: [msg("c1", 3)], has_more: false });
+    await vi.waitFor(() => expect(coord.getState("c1")?.phase).toBe("idle"));
+    expect(onMessages).toHaveBeenCalledTimes(1);
+    expect(coord.getWatermark("c1")).toBe(3);
+  });
 });

@@ -562,6 +562,39 @@ describe("leaveGroup", () => {
     expect(getState().conversations).toHaveLength(1);
     expect(getState().activeConv).toBe("c");
   });
+
+  it("ignores late sync_messages after leaveGroup so cleared conversation cache is not restored", async () => {
+    setState({
+      conversations: [conversation()],
+      messages: { c: [message(1)] },
+      activeConv: "c",
+    });
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/conversations/c/members/me") && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return (baseFetch as typeof fetch)(url, init);
+    }));
+
+    const sock = await open();
+    const syncReq = sock.sent.find((f) => f.type === "sync" && f.conversation_id === "c");
+    expect(syncReq).toBeDefined();
+
+    await expect(leaveGroup("c")).resolves.toBe("left");
+    expect(getState().messages.c).toBeUndefined();
+
+    // Late correlated sync_messages arrives after group was left
+    sock.frame({
+      type: "sync_messages",
+      conversation_id: "c",
+      request_id: syncReq?.request_id,
+      messages: [message(2)],
+      has_more: true,
+    });
+    expect(getState().messages.c).toBeUndefined();
+    expect(sock.sent.filter((f) => f.type === "sync" && f.conversation_id === "c")).toHaveLength(1);
+  });
 });
 
 // ===== V2 P1-5 =====
