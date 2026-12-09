@@ -24,6 +24,7 @@ const PRECACHE_OWNED_PATHS = new Set([
 ]);
 
 let syncInFlight = null;
+let syncAllowSingleClient = false;
 
 function isPrecacheOwnedRequest(request, url) {
   return request.mode === "navigate" || PRECACHE_OWNED_PATHS.has(url.pathname);
@@ -45,13 +46,13 @@ function isHtmlAppShell(res, html) {
   return /<(!doctype\s+html|html\b|head\b|body\b|script\b)|id=["']root["']/i.test(trimmed);
 }
 
-async function evictStaleCaches(activeCacheName) {
+async function evictStaleCaches(activeCacheName, { allowSingleClient = false } = {}) {
   if (typeof caches.keys !== "function" || typeof caches.delete !== "function") return;
   const windowClients =
     self.clients && typeof self.clients.matchAll === "function"
       ? await self.clients.matchAll({ type: "window", includeUncontrolled: true })
       : [];
-  if (windowClients.length > 1) return;
+  if (allowSingleClient ? windowClients.length > 1 : windowClients.length > 0) return;
   const allCacheKeys = await caches.keys();
   await Promise.allSettled(
     allCacheKeys
@@ -254,7 +255,7 @@ async function stagePrecacheUrls(prevCache, urls) {
 // 拉取 /sw-precache.json 与 /index.html，先写入独立的版本缓存并校验齐全，
 // 再在 META_CACHE 中原子切换单一活动版本标记，最后清理旧版过期缓存；
 // 任一拉取、写入或校验失败时清理未激活的版本缓存并抛错，完全保留旧活动版本不动。
-async function runSyncPrecache() {
+async function runSyncPrecache({ fromNavigation = false } = {}) {
   const manifestRes = await fetch(PRECACHE_MANIFEST_URL, { cache: "no-store" });
   if (!manifestRes.ok) {
     throw new Error(`Precache manifest fetch failed: ${manifestRes.status}`);
@@ -272,7 +273,9 @@ async function runSyncPrecache() {
   if (active && active.version === targetVersion) {
     const activeCache = await caches.open(active.cacheName);
     if (await hasCompleteShell(activeCache, requiredBaseUrls)) {
-      await evictStaleCaches(active.cacheName);
+      await evictStaleCaches(active.cacheName, {
+        allowSingleClient: fromNavigation || syncAllowSingleClient,
+      });
       return false;
     }
   }
@@ -381,16 +384,33 @@ async function runSyncPrecache() {
     throw err;
   }
 
-  // 4. 活动版本已切换后，仅在无多标签页并存（window clients <= 1）时清理旧版本与遗留缓存，
-  //    避免仍在运行旧版壳的标签页在断网后无法加载旧版带哈希懒载分块
-  await evictStaleCaches(stageCacheName);
+  // 4. 活动版本已切换后，仅在确认无旧版标签页存续时清理旧版本与遗留缓存：
+  //    install/activate 期间只要存在任何已打开窗口就保留旧缓存（单标签未刷新仍可能运行旧版）；
+  //    在线 HTML 导航触发同步且仅剩 <= 1 个窗口时才清理，避免旧版壳断网后无法加载懒载分块
+  await evictStaleCaches(stageCacheName, {
+    allowSingleClient: fromNavigation || syncAllowSingleClient,
+  });
   return true;
 }
 
-function syncPrecache() {
+function syncPrecache({ fromNavigation = false } = {}) {
+  if (fromNavigation) {
+    syncAllowSingleClient = true;
+  }
   if (!syncInFlight) {
-    syncInFlight = runSyncPrecache().finally(() => {
+    syncInFlight = runSyncPrecache({ fromNavigation }).finally(() => {
       syncInFlight = null;
+      syncAllowSingleClient = false;
+    });
+    return syncInFlight;
+  }
+  if (fromNavigation) {
+    return syncInFlight.then(async (result) => {
+      const active = await readActiveRelease();
+      if (active?.cacheName) {
+        await evictStaleCaches(active.cacheName, { allowSingleClient: true });
+      }
+      return result;
     });
   }
   return syncInFlight;
@@ -442,7 +462,7 @@ self.addEventListener("fetch", (e) => {
           } else if (e.request.mode === "navigate" && isHtmlResponse(res)) {
             // 普通发布仅更新资源、Critical CSS 或清单（/sw.js 字节未变）时，由清单摘要驱动后台原子更新；
             // 仅在确认是 HTML 导航响应时触发，避免访问 /sw-precache.json 等非 HTML 路径触发或污染外壳缓存。
-            const syncPromise = syncPrecache().catch(() => {});
+            const syncPromise = syncPrecache({ fromNavigation: true }).catch(() => {});
             if (typeof e.waitUntil === "function") e.waitUntil(syncPromise);
           }
           return res;

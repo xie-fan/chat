@@ -1336,3 +1336,162 @@ it("preserves v1 release cache during byte-changed sw.js install + activate when
   expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
   expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
 });
+
+it("preserves v1 release cache during byte-changed sw.js install + activate when a single un-reloaded v1 tab is open, and evicts after an online HTML navigation reload", async () => {
+  const v1Manifest = {
+    version: "1111aaaa9999aaaa",
+    precache: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+    assets: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+  };
+  const v2Manifest = {
+    version: "2222bbbb8888bbbb",
+    precache: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+    assets: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+  };
+
+  // Seed shared CacheStorage with an already-installed v1 release cache and active pointer
+  const v1Store = new Map<string, Response>([
+    [
+      "https://chat.test/index.html",
+      new Response(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v1.js"></script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      ),
+    ],
+    [
+      "https://chat.test/",
+      new Response(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v1.js"></script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      ),
+    ],
+    [
+      "https://chat.test/sw-precache.json",
+      new Response(JSON.stringify(v1Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ],
+    ["https://chat.test/startup.js", new Response("startup-v1", { status: 200 })],
+    ["https://chat.test/assets/index-v1.js", new Response("body:/assets/index-v1.js", { status: 200 })],
+    [
+      "https://chat.test/assets/ContactsPanel-v1.css",
+      new Response("body:/assets/ContactsPanel-v1.css", { status: 200 }),
+    ],
+  ]);
+  const metaStore = new Map<string, Response>([
+    [
+      "https://chat.test/__sw_active_version__",
+      new Response(
+        JSON.stringify({
+          version: v1Manifest.version,
+          cacheName: `chat-shell-release-${v1Manifest.version}`,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    ],
+  ]);
+  const { buckets, fakeCaches } = createMultiCacheStorage({
+    [`chat-shell-release-${v1Manifest.version}`]: v1Store,
+    "chat-shell-meta-v1": metaStore,
+  });
+
+  // Only 1 open v1 window client (never reloaded) when byte-changed v2 sw.js installs + activates
+  let claimed = false;
+  let online = true;
+  const openClients = [{ id: "tab-v1" }];
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn(async () => {
+        claimed = true;
+      }),
+      matchAll: vi.fn(async (opts?: { type?: string; includeUncontrolled?: boolean }) => {
+        if (!claimed && !opts?.includeUncontrolled) return [];
+        return openClients;
+      }),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v2.js"></script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(v2Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Byte-changed v2 SW installs while 1 un-reloaded v1 tab is open -> v1 cache MUST be preserved
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+  expect(fakeSelf.skipWaiting).toHaveBeenCalledTimes(1);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 2. Byte-changed v2 SW activates (controllerchange) -> v1 cache MUST STILL be preserved
+  let activatePromise: Promise<unknown> | undefined;
+  listeners.get("activate")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      activatePromise = p;
+    },
+  });
+  await activatePromise;
+  expect(fakeSelf.clients.claim).toHaveBeenCalledTimes(1);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 3. Go offline without reloading: the un-reloaded v1 tab opens Contacts -> v1 lazy CSS is served from cache
+  online = false;
+  let v1CssPromise: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: new Request("https://chat.test/assets/ContactsPanel-v1.css"),
+    respondWith: (p: Promise<Response>) => {
+      v1CssPromise = p;
+    },
+  });
+  const v1CssRes = await v1CssPromise;
+  expect(v1CssRes?.status).toBe(200);
+  expect(await v1CssRes?.text()).toBe("body:/assets/ContactsPanel-v1.css");
+
+  // 4. Back online and reload that single tab (HTML navigation to v2) -> v1 release cache is now evicted
+  online = true;
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  let navRes: Promise<Response> | undefined;
+  const waitUntilReload: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilReload.push(p);
+    },
+  });
+  await navRes;
+  await Promise.all(waitUntilReload);
+
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+});
