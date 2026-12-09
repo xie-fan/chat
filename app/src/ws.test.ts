@@ -3909,4 +3909,179 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(externalRefresh).not.toBeNull();
     await expect(externalRefresh!).rejects.toThrow();
   });
+
+  it("ignores delayed lower-version host_deleted after authoritative re-authorization and preserves v5 refresh (#7540086597, #4852876930)", async () => {
+    const hostV5 = {
+      id: "h1",
+      name: "Host 1",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/repo"],
+      online: true,
+      latency_ms: 5,
+      last_seen: "2026-01-01T00:00:00Z",
+      my_role: "operator" as const,
+      owner_count: 1,
+      is_team: true,
+      grant_version: 5,
+    };
+    const ws1 = {
+      id: "ws1",
+      host_id: "h1",
+      name: "repo",
+      path: "/repo",
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const sess1 = {
+      id: "s1",
+      workspace_id: "ws1",
+      agent_id: "a1",
+      title: "Session 1",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      status: "idle" as const,
+    };
+    const acpSnapshotV5 = {
+      hosts: [hostV5],
+      agents: [{ id: "a1", host_id: "h1", name: "Claude", kind: "claude", available: true }],
+      workspaces: [ws1],
+      sessions: [sess1],
+    };
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap")) {
+        return Promise.resolve(Response.json(acpSnapshotV5));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+
+    // Web client receives authoritative v5 ACP snapshot after re-authorization
+    const first = await refreshAcpBootstrap();
+    expect(first.applied).toBe(true);
+    expect(getState().acpHosts.map((h) => `${h.id}:v${h.grant_version}`)).toEqual(["h1:v5"]);
+    expect(getState().acpSessions.map((s) => s.id)).toEqual(["s1"]);
+
+    // Queued v4 host_deleted from the earlier revocation arrives late -> MUST be ignored
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1", grant_version: 4 },
+    });
+    expect(getState().acpHosts.map((h) => `${h.id}:v${h.grant_version}`)).toEqual(["h1:v5"]);
+    expect(getState().acpWorkspaces.map((w) => w.id)).toEqual(["ws1"]);
+    expect(getState().acpSessions.map((s) => s.id)).toEqual(["s1"]);
+
+    // Subsequent v5 host_upserted and v5 ACP refresh MUST NOT be blocked by a bogus v5 deletion watermark
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: { ...hostV5, name: "Host 1 Renamed" } },
+    });
+    expect(getState().acpHosts.find((h) => h.id === "h1")?.name).toBe("Host 1 Renamed");
+
+    const second = await refreshAcpBootstrap();
+    expect(second.applied).toBe(true);
+    expect(getState().acpHosts.map((h) => `${h.id}:v${h.grant_version}`)).toEqual(["h1:v5"]);
+    expect(getState().acpSessions.map((s) => s.id)).toEqual(["s1"]);
+
+    // A genuine deletion at the same version (e.g. delete_host at v5) or newer (v6) STILL deletes the host
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1", grant_version: 5 },
+    });
+    expect(getState().acpHosts).toEqual([]);
+    expect(getState().acpSessions).toEqual([]);
+  });
+
+  it("suppresses retry 500 error in refreshHostGrants when WS already delivered the full current grant list (#4852876925)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const grantV2: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const grantV3: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01T00:01:00Z" },
+    ];
+    const supV3 = {
+      bot_user_id: "sup-1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "owner" as const,
+      grant_version: 3,
+      name: "Sup",
+      username: "sup_1",
+      avatar_version: 0,
+      has_avatar: false,
+    };
+
+    let getCount = 0;
+    let resolveRetryGet!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [supV3],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getCount === 1) {
+          return Promise.resolve(new Response(JSON.stringify(grantV2), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-grant-version": "2" },
+          }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRetryGet = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const sock = await open();
+    expect(getState().supervisors[0]?.grant_version).toBe(3);
+    expect(getState().hostGrants.h1).toBeUndefined();
+
+    // Initial GET returns stale v2 -> automatically triggers retry GET #2
+    const refreshP = refreshHostGrants("h1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getCount).toBe(2);
+
+    // While retry GET #2 is in flight, WS delivers the full authoritative v3 list
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: { host_id: "h1", version: 3, grants: grantV3 },
+    });
+    expect(getState().hostGrants.h1).toEqual(grantV3);
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+
+    // Retry GET #2 fails with 500 -> refreshHostGrants resolves cleanly with the v3 list instead of throwing
+    resolveRetryGet(new Response(JSON.stringify({ code: "internal", message: "internal error" }), {
+      status: 500,
+      headers: { "content-type": "application/json" },
+    }));
+    const result = await refreshP;
+    expect(result).toEqual(grantV3);
+    expect(getState().hostGrants.h1).toEqual(grantV3);
+  });
 });

@@ -6,6 +6,7 @@ import {
   applyLocalHostGrantsPatch,
   getHostGrantEventGen,
   getHostGrantFetchGen,
+  hasCurrentFullHostGrants,
   refreshHostGrants,
 } from "../../ws";
 import Avatar from "../Avatar";
@@ -95,11 +96,13 @@ export default function HostGrantsModal({
     if (!syncPromise) return;
     try {
       const synced = await syncPromise;
-      if (synced === null) {
+      if (synced === null && !hasCurrentFullHostGrants(host.id)) {
         setErr(`${actionDoneText}，但未能同步最新授权列表，请重试`);
       }
     } catch (e) {
-      setErr(`${actionDoneText}，但同步最新授权列表失败：${formatGrantError(e, "请重试")}`);
+      if (!hasCurrentFullHostGrants(host.id)) {
+        setErr(`${actionDoneText}，但同步最新授权列表失败：${formatGrantError(e, "请重试")}`);
+      }
     }
   };
 

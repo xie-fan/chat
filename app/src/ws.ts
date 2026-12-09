@@ -868,6 +868,16 @@ export function getHostGrantFetchGen(hostId: string): number {
   return hostGrantsFetchGenById.get(hostId) ?? 0;
 }
 
+export function hasCurrentFullHostGrants(hostId: string): boolean {
+  const state = getState();
+  if (state.hostGrants[hostId] === undefined) return false;
+  const pairedVer = validGrantVersion(state.hostGrantVersions?.[hostId]);
+  if (pairedVer === null) return false;
+  const summaryVer = acpHostGrantSummaryVersionById.get(hostId) ?? 0;
+  const listVer = acpHostGrantListVersionById.get(hostId) ?? 0;
+  return pairedVer >= summaryVer && listVer >= summaryVer;
+}
+
 export function applyLocalHostGrantsPatch(
   hostId: string,
   beforeGrantEvGen: number,
@@ -954,7 +964,20 @@ export async function refreshHostGrants(
   const grantEvGen = acpHostGrantEventGenById.get(hostId) ?? 0;
   const listVer = acpHostGrantListVersionById.get(hostId) ?? 0;
   const retriesLeft = opts?.retriesLeft ?? 1;
-  const { grants: list, version: rawVersion } = await acp.listGrantsWithVersion(hostId);
+  let list: HostGrantView[];
+  let rawVersion: number | null;
+  try {
+    ({ grants: list, version: rawVersion } = await acp.listGrantsWithVersion(hostId));
+  } catch (e) {
+    if (sess !== session() || opts?.isStale?.()) return null;
+    if (
+      (acpHostGrantListVersionById.get(hostId) ?? 0) > listVer &&
+      hasCurrentFullHostGrants(hostId)
+    ) {
+      return getState().hostGrants[hostId] ?? null;
+    }
+    throw e;
+  }
   if (sess !== session() || opts?.isStale?.()) return null;
 
   const version = validGrantVersion(rawVersion);
@@ -1375,6 +1398,39 @@ function dispatch(f: WsOut) {
         let needsAcpHydration = false;
         if (f.event === "host_upserted" || f.event === "host_deleted") {
           const hostId = acpHostEventId(f.data);
+          let rawDeletedVer: number | null = null;
+          if (f.event === "host_deleted" && hostId) {
+            rawDeletedVer =
+              f.data && typeof f.data === "object"
+                ? validGrantVersion(
+                    (f.data as { grant_version?: unknown; version?: unknown }).grant_version ??
+                      (f.data as { version?: unknown }).version,
+                  )
+                : null;
+            if (rawDeletedVer !== null) {
+              const state = getState();
+              const prevHostVer = validGrantVersion(
+                state.acpHosts.find((h) => h.id === hostId)?.grant_version,
+              );
+              const prevSupVer = state.supervisors.reduce<number>((best, sup) => {
+                if (sup.host_id !== hostId) return best;
+                const v = validGrantVersion(sup.grant_version);
+                return v !== null && v > best ? v : best;
+              }, -1);
+              const knownAuthoritativeVer = Math.max(
+                acpHostGrantSummaryVersionById.get(hostId) ?? -1,
+                acpHostGrantListVersionById.get(hostId) ?? -1,
+                acpHostKnownRoleById.get(hostId)?.version ?? -1,
+                prevHostVer ?? -1,
+                prevSupVer,
+                validGrantVersion(state.hostGrantVersions?.[hostId]) ?? -1,
+              );
+              // 严格早于已确认权威授权版本的迟到撤权通知直接忽略，避免隐藏已重新授权的宿主
+              if (knownAuthoritativeVer >= 0 && rawDeletedVer < knownAuthoritativeVer) {
+                break;
+              }
+            }
+          }
           if (f.event === "host_upserted" && f.data && typeof f.data === "object") {
             const host = (f.data as { host?: AcpHost }).host;
             if (host?.id) {
@@ -1401,24 +1457,11 @@ function dispatch(f: WsOut) {
           if (f.event === "host_deleted" && hostId) {
             acpHostKnownRoleById.delete(hostId);
             hostGrantMemberVersionByHostId.delete(hostId);
-            const rawDeletedVer =
-              f.data && typeof f.data === "object"
-                ? validGrantVersion(
-                    (f.data as { grant_version?: unknown; version?: unknown }).grant_version ??
-                      (f.data as { version?: unknown }).version,
-                  )
-                : null;
             if (rawDeletedVer !== null) {
               recordHostGrantSummaryVersion(hostId, rawDeletedVer);
               const prevDeleted = acpHostDeletedVersionById.get(hostId);
-              const prevHostVer = validGrantVersion(
-                getState().acpHosts.find((h) => h.id === hostId)?.grant_version,
-              );
               const deletedVer = Math.max(
                 typeof prevDeleted === "number" ? prevDeleted : 0,
-                acpHostGrantSummaryVersionById.get(hostId) ?? 0,
-                acpHostGrantListVersionById.get(hostId) ?? 0,
-                prevHostVer ?? 0,
                 rawDeletedVer,
               );
               acpHostDeletedVersionById.set(hostId, deletedVer);

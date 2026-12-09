@@ -209,4 +209,41 @@ describe("HostGrantsModal", () => {
     expect(errBanner?.textContent).toContain("同步最新授权列表失败");
     expect(errBanner?.textContent).toContain("server unavailable");
   });
+
+  it("does not show internal error above the v3 member list when WS already delivered v3 before retry GET returns 500 (#4852876925)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const v3Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+
+    let resolveLoad!: (v: HostGrantView[] | null) => void;
+    vi.spyOn(ws, "refreshHostGrants").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    // WS delivers full v3 list while retry GET is in flight
+    await act(async () => {
+      setState((cur) => ({
+        hostGrants: { ...cur.hostGrants, h1: v3Grants },
+        hostGrantVersions: { ...(cur.hostGrantVersions ?? {}), h1: 3 },
+      }));
+    });
+    expect(el.textContent).toContain("Mate");
+
+    // Retry GET fails with 500, suppressed by ws.refreshHostGrants which resolves with the v3 list
+    await act(async () => {
+      resolveLoad(v3Grants);
+    });
+
+    expect(el.textContent).toContain("Alice");
+    expect(el.textContent).toContain("Mate");
+    expect(el.querySelector(".auth-err")).toBeNull();
+  });
 });
