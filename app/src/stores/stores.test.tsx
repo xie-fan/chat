@@ -30,7 +30,6 @@ import {
   nextSubagentDetailRequestGen,
   pushToast,
   resetSessionState,
-  resetSubagentConnSubscriptions,
   setActiveBrainRunIds,
   setActiveDirectSessionId,
   setActiveSubagentRunId,
@@ -2170,7 +2169,12 @@ describe("bounded eviction caps", () => {
       });
       expect(getState().subagentRuns.find((r) => r.id === midRunId)?.status).toBe("running");
 
-      // Genuine 2nd approval arrives on WS with stale legacy updated_at (t1 < t2)
+      // Genuine 2nd approval arrives on WS with stale legacy updated_at (t1 < t2);
+      // host SQLite is now waiting_approval(t1), so silent detail reconciliation confirms it.
+      detailSpy.mockResolvedValue({
+        run: makeLegacyRun(midRunId, "waiting_approval", t1),
+        turns: [{ ...makeTurn(midRunId, 1), updated_at: t1 }],
+      });
       await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, midRunId, {
@@ -2178,6 +2182,9 @@ describe("bounded eviction caps", () => {
             run: makeLegacyRun(midRunId, "waiting_approval", t1),
           }),
         );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
       });
       expect(getState().subagentRuns.find((r) => r.id === midRunId)?.status).toBe(
         "waiting_approval",
@@ -2321,19 +2328,63 @@ describe("bounded eviction caps", () => {
       );
       expect(host.textContent).toContain("待审批");
 
-      // 8. Devin #4852404726 — Close & reopen drawer on the SAME WS connection must NOT seed
-      //    live watermark from HTTP fetchedRun, so a stale queued waiting_approval(t1) from the
-      //    prior subscription is still rejected after reopen until WS delivers running(t2).
+      // 8. Devin #4852515710 — First-ever open on a fresh WS connection:
+      //    SubagentDrawer subscribes immediately before HTTP returns running(t2); a stale queued
+      //    waiting_approval(t1) arriving after HTTP detail must NOT regress UI back to "待审批".
+      const firstOpenRunId = "run-legacy-first-open-stale";
+      const firstOpenRunningT2 = makeLegacyRun(firstOpenRunId, "running", t2);
+      listSpy.mockResolvedValue({ host_online: true, runs: [firstOpenRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: firstOpenRunningT2,
+        turns: [{ ...makeTurn(firstOpenRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={firstOpenRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === firstOpenRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // Stale queued waiting_approval(t1) arrives on WS while host is actually running(t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, firstOpenRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(firstOpenRunId, "waiting_approval", t1),
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === firstOpenRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // 9. Devin #4852404726 & #4852515706 — Close & reopen drawer on the SAME WS connection:
+      //    (a) Stale queued waiting_approval(t1) from prior subscription while host is running(t2)
+      //        must stay "运行中".
+      //    (b) Genuine 2nd approval waiting_approval(t1) after host resumed to running(t2) while
+      //        drawer was closed (legacy host only replays turns, no running(t2) WS frame) reconciles
+      //        via authoritative detail and transitions UI to "待审批".
       const reopenRunId = "run-legacy-reopen-same-ws";
       const reopenRunningT1 = makeLegacyRun(reopenRunId, "running", t1);
       const reopenRunningT2 = makeLegacyRun(reopenRunId, "running", t2);
+      const reopenWaitingT1 = makeLegacyRun(reopenRunId, "waiting_approval", t1);
       listSpy.mockResolvedValue({ host_online: true, runs: [reopenRunningT1] });
       detailSpy.mockResolvedValue({
         run: reopenRunningT1,
         turns: [{ ...makeTurn(reopenRunId, 1), updated_at: t1 }],
       });
 
-      // Open drawer first time on this WS connection -> subscribes & seeds watermark at t1
+      // Open drawer first time on this WS connection
       await act(async () => {
         root.render(
           <SubagentDrawer
@@ -2355,8 +2406,7 @@ describe("bounded eviction caps", () => {
         await Promise.resolve();
       });
 
-      // Reopen drawer on the SAME WS connection after approval 1 resumed to running(t2),
-      // while waiting_approval(t1) from the prior subscription is still queued on the same WS.
+      // Reopen drawer on the SAME WS connection after approval 1 resumed to running(t2) while closed.
       listSpy.mockResolvedValue({ host_online: true, runs: [reopenRunningT2] });
       detailSpy.mockResolvedValue({
         run: reopenRunningT2,
@@ -2378,71 +2428,36 @@ describe("bounded eviction caps", () => {
       expect(getState().subagentRuns.find((r) => r.id === reopenRunId)?.status).toBe("running");
       expect(host.textContent).toContain("运行中");
 
-      // Stale queued waiting_approval(t1) from the prior subscription arrives -> MUST be rejected
+      // (a) Stale queued waiting_approval(t1) arrives while host is still running(t2) -> MUST stay running
       await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, reopenRunId, {
             kind: "run_status",
-            run: makeLegacyRun(reopenRunId, "waiting_approval", t1),
+            run: reopenWaitingT1,
           }),
         );
+        await Promise.resolve();
+        await Promise.resolve();
       });
       expect(getState().subagentRuns.find((r) => r.id === reopenRunId)?.status).toBe("running");
       expect(host.textContent).toContain("运行中");
 
-      // Once WS delivers running(t2), a genuine 2nd approval waiting_approval(t1) is accepted
-      await act(async () => {
-        setState((s) =>
-          applySubagentStreamEvent(s, reopenRunId, {
-            kind: "run_status",
-            run: makeLegacyRun(reopenRunId, "running", t2),
-          }),
-        );
-        setState((s) =>
-          applySubagentStreamEvent(s, reopenRunId, {
-            kind: "run_status",
-            run: makeLegacyRun(reopenRunId, "waiting_approval", t1),
-          }),
-        );
-      });
-      expect(getState().subagentRuns.find((r) => r.id === reopenRunId)?.status).toBe(
-        "waiting_approval",
-      );
-      expect(host.textContent).toContain("待审批");
-
-      // After WS reconnect (resetSubagentConnSubscriptions), opening on a fresh WS connection
-      // is once again a first-ever subscription and seeds watermark from HTTP detail.
-      await act(async () => {
-        root.render(null);
-        await Promise.resolve();
-      });
-      resetSubagentConnSubscriptions();
-      const reopenRunningT3 = makeLegacyRun(reopenRunId, "running", t3);
-      listSpy.mockResolvedValue({ host_online: true, runs: [reopenRunningT3] });
+      // (b) Genuine 2nd approval waiting_approval(t1) arrives after host actually entered waiting_approval(t1)
+      //     (legacy host did NOT re-send running(t2) on resubscribe) -> silent reconcile confirms waiting_approval
       detailSpy.mockResolvedValue({
-        run: reopenRunningT3,
+        run: reopenWaitingT1,
         turns: [{ ...makeTurn(reopenRunId, 1), updated_at: t1 }],
       });
       await act(async () => {
-        root.render(
-          <SubagentDrawer
-            supervisor={supervisorProp}
-            conversationId="conv-legacy"
-            hostId="host-legacy-1"
-            initialRunId={reopenRunId}
-            onClose={() => {}}
-          />,
-        );
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, reopenRunId, {
             kind: "run_status",
-            run: makeLegacyRun(reopenRunId, "waiting_approval", t1),
+            run: reopenWaitingT1,
           }),
         );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
       });
       expect(getState().subagentRuns.find((r) => r.id === reopenRunId)?.status).toBe(
         "waiting_approval",

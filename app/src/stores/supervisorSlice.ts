@@ -92,22 +92,28 @@ let brainDetailGen = 0;
 const evictedBrainRunMeta = new Map<string, BrainRunView>();
 const lastLiveSubagentUpdatedAt = new Map<string, string>();
 const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
-const subagentSubscribedOnConn = new Set<string>();
+const legacyApprovalReconcileListeners = new Set<(runId: string) => void>();
 
 /**
- * Record a `(hostId, runId)` subscription on the current WS connection.
- * Returns `true` only on the first-ever subscription for this key on the current
- * WS connection (cleared on WS reconnect/disconnect and `resetTurnRecency()`).
+ * Subscribe to ambiguous legacy-host `waiting_approval` rejections (when a legacy host
+ * without `status_rev` emits a live `waiting_approval` frame whose `updated_at` lags behind
+ * `existing.updated_at` and the live watermark has not yet caught up). Listeners can perform
+ * an authoritative detail fetch to distinguish stale queued frames from a genuine 2nd approval.
  */
-export function markSubagentSubscribedOnConn(key: string): boolean {
-  if (!key) return false;
-  if (subagentSubscribedOnConn.has(key)) return false;
-  subagentSubscribedOnConn.add(key);
-  return true;
+export function onLegacyApprovalReconcile(listener: (runId: string) => void): () => void {
+  legacyApprovalReconcileListeners.add(listener);
+  return () => {
+    legacyApprovalReconcileListeners.delete(listener);
+  };
 }
 
-export function resetSubagentConnSubscriptions(): void {
-  subagentSubscribedOnConn.clear();
+function notifyLegacyApprovalReconcile(runId: string): void {
+  if (!runId || legacyApprovalReconcileListeners.size === 0) return;
+  queueMicrotask(() => {
+    for (const listener of legacyApprovalReconcileListeners) {
+      listener(runId);
+    }
+  });
 }
 
 export function noteLiveSubagentTimestamp(runId: string, ts: string): void {
@@ -229,7 +235,6 @@ export function resetTurnRecency(): void {
   brainDetailGen = 0;
   evictedBrainRunMeta.clear();
   lastLiveSubagentUpdatedAt.clear();
-  subagentSubscribedOnConn.clear();
 }
 
 /**
@@ -596,10 +601,19 @@ export function applySubagentStreamEvent(
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {
+      const prevRun = curRuns.find((r) => r.id === run.id);
       const nextRuns = mergeSubagentRuns(curRuns, [run], { live: true });
       if (nextRuns !== curRuns) {
         curRuns = nextRuns;
         runsChanged = true;
+      } else if (
+        prevRun &&
+        prevRun.status === "running" &&
+        run.status === "waiting_approval" &&
+        (prevRun.status_rev == null || !Number.isFinite(prevRun.status_rev)) &&
+        (run.status_rev == null || !Number.isFinite(run.status_rev))
+      ) {
+        notifyLegacyApprovalReconcile(run.id);
       }
     }
   }

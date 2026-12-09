@@ -1348,8 +1348,9 @@ impl HostRuntime {
                     let after = v["after_seq"].as_i64();
                     // 先注册实时订阅，再推送当前 run 快照与历史 turns，避免快照与订阅之间丢失状态切换
                     self.engine.subscribe_remote_stream(run_id);
+                    let mut pending_snapshot_fallback: Option<Value> = None;
                     if let Ok(Some(run)) = self.store.get_subagent_run(run_id) {
-                        let _ = out.try_send(json!({
+                        let frame = json!({
                             "type": "subagent_stream",
                             "run_id": run_id,
                             "seq": 0,
@@ -1358,17 +1359,60 @@ impl HostRuntime {
                                 "status": run.status,
                                 "run": run,
                             })),
-                        }));
+                        });
+                        if let Err(mpsc::error::TrySendError::Full(unsent)) = out.try_send(frame) {
+                            pending_snapshot_fallback = Some(unsent);
+                        }
                     }
+                    let mut pending_turns: Vec<Value> = Vec::new();
                     if let Ok(turns) = self.store.list_subagent_turns(run_id, after, 200) {
                         for t in turns {
-                            let _ = out.try_send(json!({
+                            let frame = json!({
                                 "type": "subagent_stream",
                                 "run_id": run_id,
                                 "seq": t.seq,
                                 "event": { "kind": "turn", "turn": t },
-                            }));
+                            });
+                            if pending_snapshot_fallback.is_some() || !pending_turns.is_empty() {
+                                pending_turns.push(frame);
+                            } else if let Err(mpsc::error::TrySendError::Full(unsent)) =
+                                out.try_send(frame)
+                            {
+                                pending_turns.push(unsent);
+                            }
                         }
+                    }
+                    if pending_snapshot_fallback.is_some() || !pending_turns.is_empty() {
+                        let rt = self.clone();
+                        let out_tx = out.clone();
+                        let run_id_owned = run_id.to_string();
+                        tokio::spawn(async move {
+                            if let Some(fallback_frame) = pending_snapshot_fallback {
+                                let Ok(permit) = out_tx.reserve().await else {
+                                    return;
+                                };
+                                // 队列腾出空位后重新读取最新权威状态，避免重发旧快照
+                                let fresh_frame = match rt.store.get_subagent_run(&run_id_owned) {
+                                    Ok(Some(run)) => json!({
+                                        "type": "subagent_stream",
+                                        "run_id": run_id_owned,
+                                        "seq": 0,
+                                        "event": redact_remote_stream_event(json!({
+                                            "kind": "run_status",
+                                            "status": run.status,
+                                            "run": run,
+                                        })),
+                                    }),
+                                    _ => fallback_frame,
+                                };
+                                permit.send(fresh_frame);
+                            }
+                            for turn_frame in pending_turns {
+                                if out_tx.send(turn_frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -3271,6 +3315,116 @@ mod tests {
             assert!(snap["event"]["run"]["worktree_path"].is_null());
             assert!(out_rx.try_recv().is_err());
         }
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_subscribe_resends_authoritative_status_when_out_queue_is_full() {
+        let (dir, rt) = temp_rt("subagent_subscribe_queue_full", false);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:1".into(),
+            host_id: Some("host-test".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: None,
+        };
+
+        let run_id = "run-queue-full";
+        let mut run = crate::store::SubagentRun {
+            id: run_id.into(),
+            conversation_id: "conv-sub".into(),
+            status: "running".into(),
+            cwd: "/secret/local/repo".into(),
+            worktree_path: Some("/secret/local/wt".into()),
+            updated_at: "2026-12-08T00:00:01Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t1".into(),
+                session_id: run_id.into(),
+                seq: 1,
+                role: "assistant".into(),
+                status: "completed".into(),
+                payload: json!({ "text": "step 1" }),
+                created_at: "2026-12-08T00:00:01Z".into(),
+                updated_at: "2026-12-08T00:00:01Z".into(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t2".into(),
+                session_id: run_id.into(),
+                seq: 2,
+                role: "assistant".into(),
+                status: "completed".into(),
+                payload: json!({ "text": "step 2" }),
+                created_at: "2026-12-08T00:00:02Z".into(),
+                updated_at: "2026-12-08T00:00:02Z".into(),
+            })
+            .unwrap();
+
+        // Fill the bounded outbound queue completely before subagent_subscribe arrives.
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(2);
+        out_tx.try_send(json!({ "type": "filler", "idx": 1 })).unwrap();
+        out_tx.try_send(json!({ "type": "filler", "idx": 2 })).unwrap();
+
+        let raw = json!({
+            "type": "subagent_subscribe",
+            "run_id": run_id,
+            "after_seq": 1,
+        })
+        .to_string();
+
+        // handle_frame must NOT block the connection select! write loop even when out_tx is full.
+        let should_stop = tokio::time::timeout(
+            Duration::from_millis(500),
+            rt.handle_frame(&raw, &auth, &out_tx),
+        )
+        .await
+        .expect("handle_frame must not block when outbound queue is full");
+        assert!(!should_stop);
+
+        // Run reaches terminal status while the resent snapshot is waiting for queue capacity.
+        run.status = "completed".into();
+        run.summary = Some("done while queued".into());
+        run.finished_at = Some("2026-12-08T00:00:03Z".into());
+        run.updated_at = "2026-12-08T00:00:03Z".into();
+        rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+        assert_eq!(run.status_rev, 2);
+
+        // Drain the two filler frames to simulate the write loop freeing capacity.
+        assert_eq!(out_rx.recv().await.unwrap()["idx"], 1);
+        assert_eq!(out_rx.recv().await.unwrap()["idx"], 2);
+
+        // The spawned resend task must deliver the fresh redacted authoritative terminal status
+        // first, followed by the replayed turn frame.
+        let snap = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for resent run_status frame")
+            .expect("expected resent run_status frame");
+        assert_eq!(snap["type"], "subagent_stream");
+        assert_eq!(snap["run_id"], run_id);
+        assert_eq!(snap["event"]["kind"], "run_status");
+        assert_eq!(snap["event"]["status"], "completed");
+        assert_eq!(snap["event"]["run"]["status"], "completed");
+        assert_eq!(snap["event"]["run"]["status_rev"], 2);
+        assert_eq!(snap["event"]["run"]["cwd"], "");
+        assert!(snap["event"]["run"]["worktree_path"].is_null());
+
+        let turn = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for resent turn frame")
+            .expect("expected resent turn frame");
+        assert_eq!(turn["type"], "subagent_stream");
+        assert_eq!(turn["run_id"], run_id);
+        assert_eq!(turn["seq"], 2);
+        assert_eq!(turn["event"]["kind"], "turn");
+        assert_eq!(turn["event"]["turn"]["id"], "t2");
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

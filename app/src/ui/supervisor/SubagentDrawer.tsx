@@ -10,6 +10,7 @@ import {
   mergeSubagentRuns,
   nextSubagentDetailRequestGen,
   noteLiveSubagentTimestamp,
+  onLegacyApprovalReconcile,
   setActiveBrainRunIds,
   setActiveSubagentRunId,
   setState,
@@ -373,6 +374,56 @@ export default function SubagentDrawer({
 
   const selectedRunIdRef = useRef<string | null>(selectedRunId);
   selectedRunIdRef.current = selectedRunId;
+  const reconcileInflightRef = useRef<string | null>(null);
+
+  const reconcileLegacyApproval = useCallback(
+    async (runId: string) => {
+      if (isLocal || !resolvedSup || !resolvedSup.host_online) return;
+      if (selectedRunIdRef.current !== runId || reconcileInflightRef.current === runId) return;
+      const beforeRun = getState().subagentRuns.find((r) => r.id === runId);
+      if (
+        !beforeRun ||
+        beforeRun.status !== "running" ||
+        (beforeRun.status_rev != null && Number.isFinite(beforeRun.status_rev))
+      ) {
+        return;
+      }
+      const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
+      const reqGen = nextSubagentDetailRequestGen();
+      const isCurrent = () =>
+        getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
+      reconcileInflightRef.current = runId;
+      try {
+        const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
+        if (!isCurrent()) return;
+        const currentRun = getState().subagentRuns.find((r) => r.id === runId);
+        const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
+        if (
+          detail.run.status === "waiting_approval" &&
+          (detail.run.status_rev == null || !Number.isFinite(detail.run.status_rev)) &&
+          currentRun &&
+          currentRun.status === "running" &&
+          (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
+          currentUpdatedAt === observedUpdatedAt
+        ) {
+          noteLiveSubagentTimestamp(runId, observedUpdatedAt);
+          setState((cur) => ({
+            subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
+          }));
+        } else {
+          upsertRuns([detail.run]);
+        }
+        setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
+      } catch {
+        // 静默补拉失败不影响当前界面展示
+      } finally {
+        if (reconcileInflightRef.current === runId) {
+          reconcileInflightRef.current = null;
+        }
+      }
+    },
+    [isLocal, resolvedSup, upsertRuns],
+  );
 
   const loadRunDetail = useCallback(
     async (runId: string): Promise<SubagentRunView | null> => {
@@ -453,22 +504,21 @@ export default function SubagentDrawer({
       setLoading(false);
       return;
     }
-    let cancelled = false;
     const shouldSubscribe = !isLocal && Boolean(resolvedHostId) && hostOnline;
-    let firstEverSub = false;
+    let offLegacyReconcile: (() => void) | undefined;
     if (shouldSubscribe && resolvedHostId) {
       const existing = getState().subagentTurns[selectedRunId] ?? [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
-      firstEverSub = subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
+      subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
+      offLegacyReconcile = onLegacyApprovalReconcile((runId) => {
+        if (runId === selectedRunId) {
+          void reconcileLegacyApproval(runId);
+        }
+      });
     }
-    void loadRunDetail(selectedRunId).then((fetchedRun) => {
-      if (cancelled || !shouldSubscribe) return;
-      if (firstEverSub && fetchedRun) {
-        noteLiveSubagentTimestamp(selectedRunId, fetchedRun.updated_at || fetchedRun.started_at);
-      }
-    });
+    void loadRunDetail(selectedRunId);
     return () => {
-      cancelled = true;
+      offLegacyReconcile?.();
       if (shouldSubscribe && resolvedHostId) {
         unsubscribeSubagentRun(resolvedHostId, selectedRunId);
       }
