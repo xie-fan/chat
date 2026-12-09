@@ -29,6 +29,7 @@ import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
 import SubagentRefPills from "./SubagentRefPills";
 import SupervisorConfigModal from "./SupervisorConfigModal";
 import SupervisorStepBar from "./SupervisorStepBar";
+import { buildNormalizedSteps, matchBrainRunsToMessages } from "./supervisorSteps";
 import { useLightDismissDialog } from "./useLightDismissDialog";
 import {
   formatThinkingBadge,
@@ -242,8 +243,8 @@ describe("SupervisorStepBar", () => {
     expect(errBar.getAttribute("aria-live")).toBe("assertive");
   });
 
-  it("opens brain drawer by clicking the bar trigger without rendering a separate reasoning button", async () => {
-    const onOpenBrain = vi.fn();
+  it("collapses into a compact single line by default and expands inline steps on click", async () => {
+    const onExpand = vi.fn();
     const onCancel = vi.fn();
     const el = await mount(
       <SupervisorStepBar
@@ -257,27 +258,51 @@ describe("SupervisorStepBar", () => {
           thinking_actual: "low",
           ts: Date.now(),
         }}
+        liveTrail={[
+          {
+            conversation_id: "conv-1",
+            run_id: "br-3",
+            phase: "starting",
+            label: "正在冷启动 Codex 进程…",
+            ts: Date.now() - 3000,
+          },
+          {
+            conversation_id: "conv-1",
+            run_id: "br-3",
+            phase: "thinking",
+            label: "正在思考...",
+            detail: "检查项目结构",
+            ts: Date.now(),
+          },
+        ]}
         onCancel={onCancel}
-        onOpenBrain={onOpenBrain}
+        onExpand={onExpand}
       />,
     );
     const bar = el.querySelector('[data-testid="supervisor-step-bar"]')!;
     expect(bar.classList.contains("is-clickable")).toBe(true);
-    expect(bar.textContent).not.toContain("推理");
+    expect(bar.classList.contains("is-expanded")).toBe(false);
+    expect(el.querySelector('[data-testid="supervisor-step-panel"]')).toBeNull();
     const trigger = el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!;
-    expect(trigger).toBeTruthy();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
     await act(async () => {
       trigger.click();
     });
-    expect(onOpenBrain).toHaveBeenCalledTimes(1);
+    expect(onExpand).toHaveBeenCalledTimes(1);
     expect(onCancel).not.toHaveBeenCalled();
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const panel = el.querySelector('[data-testid="supervisor-step-panel"]')!;
+    expect(panel).toBeTruthy();
+    expect(panel.textContent).toContain("正在冷启动 Codex 进程…");
+    expect(panel.textContent).toContain("检查项目结构");
 
     const cancelBtn = el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-cancel"]')!;
     await act(async () => {
       cancelBtn.click();
     });
     expect(onCancel).toHaveBeenCalledTimes(1);
-    expect(onOpenBrain).toHaveBeenCalledTimes(1);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
 
     const onDismiss = vi.fn();
     const errEl = await mount(
@@ -288,24 +313,190 @@ describe("SupervisorStepBar", () => {
           run_id: "br-4",
           phase: "error",
           label: "执行失败",
+          detail: "主管推理超时（600s）",
           is_error: true,
           ts: Date.now(),
         }}
-        onOpenBrain={onOpenBrain}
         onDismissError={onDismiss}
       />,
     );
-    expect(errEl.textContent).not.toContain("查看原因");
+    expect(errEl.querySelector('[data-testid="supervisor-step-panel"]')).toBeNull();
     await act(async () => {
       errEl.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!.click();
     });
-    expect(onOpenBrain).toHaveBeenCalledTimes(2);
+    expect(errEl.querySelector('[data-testid="supervisor-step-panel"]')?.textContent).toContain(
+      "主管推理超时（600s）",
+    );
     expect(onDismiss).not.toHaveBeenCalled();
     await act(async () => {
       errEl.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click();
     });
     expect(onDismiss).toHaveBeenCalledTimes(1);
-    expect(onOpenBrain).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders completed brain runs collapsed inline, coalesces thoughts, and hides duplicated final_text", async () => {
+    const completedRun = {
+      id: "br-done-1",
+      conversation_id: "conv-1",
+      trigger_kind: "chat_message",
+      status: "completed",
+      resumed: true,
+      model: "test-model",
+      thinking_requested: "high",
+      thinking_actual: "high",
+      final_text: "审查完毕",
+      started_at: "2026-12-06T06:50:00Z",
+      finished_at: "2026-12-06T06:50:12Z",
+      events: [
+        {
+          id: 1,
+          run_id: "br-done-1",
+          conversation_id: "conv-1",
+          seq: 1,
+          kind: "thought",
+          payload: { text: "先检查 " },
+          created_at: "2026-12-06T06:50:01Z",
+        },
+        {
+          id: 2,
+          run_id: "br-done-1",
+          conversation_id: "conv-1",
+          seq: 2,
+          kind: "thought",
+          payload: { text: "diff 变更" },
+          created_at: "2026-12-06T06:50:02Z",
+        },
+        {
+          id: 3,
+          run_id: "br-done-1",
+          conversation_id: "conv-1",
+          seq: 3,
+          kind: "step",
+          payload: { label: "调度子代理" },
+          created_at: "2026-12-06T06:50:05Z",
+        },
+        {
+          id: 4,
+          run_id: "br-done-1",
+          conversation_id: "conv-1",
+          seq: 4,
+          kind: "final_text",
+          payload: { text: "审查完毕" },
+          created_at: "2026-12-06T06:50:12Z",
+        },
+      ],
+    };
+    const el = await mount(
+      <SupervisorStepBar supervisorName="14X 主管" run={completedRun} inline />,
+    );
+    const bar = el.querySelector('[data-testid="supervisor-step-bar"]')!;
+    expect(bar.textContent).toContain("已完成");
+    expect(bar.textContent).toContain("2 步");
+    expect(bar.textContent).toContain("12s");
+    expect(el.querySelector('[data-testid="supervisor-step-panel"]')).toBeNull();
+
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!.click();
+    });
+    const panel = el.querySelector('[data-testid="supervisor-step-panel"]')!;
+    expect(panel.textContent).toContain("用户消息");
+    expect(panel.textContent).toContain("热复用");
+    expect(panel.textContent).toContain("先检查 diff 变更");
+    expect(panel.textContent).toContain("调度子代理");
+    expect(panel.textContent).not.toContain("审查完毕");
+    expect(panel.textContent).not.toContain("chat_message");
+  });
+
+  it("matches completed brain runs to supervisor reply messages and fallback trigger messages", () => {
+    const steps = buildNormalizedSteps({
+      liveTrail: [
+        {
+          conversation_id: "conv-1",
+          run_id: "br-live",
+          phase: "thinking",
+          label: "正在思考…",
+          ts: 1000,
+        },
+      ],
+    });
+    expect(steps).toHaveLength(1);
+
+    const matched = matchBrainRunsToMessages(
+      [
+        {
+          id: "br-a",
+          conversation_id: "conv-1",
+          trigger_kind: "chat_message",
+          source_server_msg_id: "m-user-1",
+          status: "completed",
+          resumed: false,
+          model: "m",
+          thinking_requested: "",
+          thinking_actual: "",
+          final_text: "done",
+          started_at: "2026-12-06T06:50:00Z",
+          finished_at: "2026-12-06T06:50:04Z",
+        },
+        {
+          id: "br-b",
+          conversation_id: "conv-1",
+          trigger_kind: "chat_message",
+          source_server_msg_id: "m-user-2",
+          status: "cancelled",
+          resumed: true,
+          model: "m",
+          thinking_requested: "",
+          thinking_actual: "",
+          started_at: "2026-12-06T06:51:00Z",
+          finished_at: "2026-12-06T06:51:02Z",
+        },
+      ],
+      [
+        {
+          id: "m-user-1",
+          conversation_id: "conv-1",
+          seq: 1,
+          sender_id: "u1",
+          sender_username: "alice",
+          sender_name: "Alice",
+          kind: "text",
+          content: "hi",
+          attachment: null,
+          mentions: [],
+          created_at: "2026-12-06T06:49:59Z",
+        },
+        {
+          id: "m-sup-1",
+          conversation_id: "conv-1",
+          seq: 2,
+          sender_id: "sup-1",
+          sender_username: "sup_14x",
+          sender_name: "14X 主管",
+          kind: "text",
+          content: "done",
+          attachment: null,
+          reply_to_id: "m-user-1",
+          mentions: [],
+          created_at: "2026-12-06T06:50:04Z",
+        },
+        {
+          id: "m-user-2",
+          conversation_id: "conv-1",
+          seq: 3,
+          sender_id: "u1",
+          sender_username: "alice",
+          sender_name: "Alice",
+          kind: "text",
+          content: "stop",
+          attachment: null,
+          mentions: [],
+          created_at: "2026-12-06T06:50:59Z",
+        },
+      ],
+      new Set(["sup-1"]),
+    );
+    expect(matched.beforeMessage["m-sup-1"]?.map((r) => r.id)).toEqual(["br-a"]);
+    expect(matched.afterMessage["m-user-2"]?.map((r) => r.id)).toEqual(["br-b"]);
   });
 });
 
@@ -429,9 +620,8 @@ describe("SupervisorStepBar cancel button", () => {
 });
 
 describe("SubagentDrawer", () => {
-  it("exposes top-level brain tab even with 0 subagents and shows offline notice when remote host offline", async () => {
+  it("removes the separate brain reasoning tab and keeps subagents/delegations with offline notice", async () => {
     vi.spyOn(supervisors, "listSubagents").mockResolvedValue({ host_online: false, runs: [] });
-    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({ host_online: false, runs: [] });
     vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
     setState({ supervisors: [{ ...baseSup, host_online: false }] });
 
@@ -443,7 +633,8 @@ describe("SubagentDrawer", () => {
       />,
     );
     expect(el.textContent).toContain("子代理");
-    expect(el.textContent).toContain("主管推理");
+    expect(el.textContent).not.toContain("主管推理");
+    expect(el.querySelector('[data-testid="drawer-tab-brain"]')).toBeNull();
     expect(el.textContent).toContain("跨机委派");
     expect(el.textContent).toContain("离线");
   });
@@ -462,60 +653,6 @@ describe("SubagentDrawer", () => {
     expect(el.querySelector('[data-testid="approval-fallback-card"]')).toBeTruthy();
     expect(el.textContent).toContain("cargo test --offline");
     expect(el.textContent).not.toContain("未找到该子代理记录");
-  });
-
-  it("localizes brain run enums and hides duplicated final_text step", async () => {
-    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({
-      host_online: true,
-      runs: [
-        {
-          id: "br-1",
-          conversation_id: "conv-1",
-          trigger_kind: "chat_message",
-          status: "completed",
-          resumed: false,
-          model: "test-model",
-          thinking_requested: "high",
-          thinking_actual: "high",
-          final_text: "审查完毕",
-          started_at: "2026-12-06T06:50:00Z",
-          events: [
-            {
-              id: 1,
-              run_id: "br-1",
-              conversation_id: "conv-1",
-              seq: 1,
-              kind: "step",
-              payload: { label: "调度子代理" },
-              created_at: "2026-12-06T06:50:01Z",
-            },
-            {
-              id: 2,
-              run_id: "br-1",
-              conversation_id: "conv-1",
-              seq: 2,
-              kind: "final_text",
-              payload: { text: "审查完毕" },
-              created_at: "2026-12-06T06:50:02Z",
-            },
-          ],
-        },
-      ],
-    });
-    const el = await mount(
-      <SubagentDrawer
-        supervisor={{ ...baseSup, host_online: true }}
-        conversationId="conv-1"
-        initialTab="brain"
-        onClose={() => {}}
-      />,
-    );
-    await vi.waitFor(() => {
-      expect(el.textContent).toContain("用户消息");
-    });
-    expect(el.textContent).toContain("已完成");
-    expect(el.textContent).toContain("执行步骤 (1)");
-    expect(el.textContent).not.toContain("chat_message");
   });
 });
 

@@ -809,6 +809,26 @@ impl SupervisorEngine {
             .unwrap_or(false)
     }
 
+    /// 解析主管单轮推理超时：优先读取服务端同步下来的 `driver_config.timeout_secs`（10..=3600s），
+    /// 未配置时回退默认 600s（避免真实长推理被 180s 过早截断）。
+    pub fn resolved_turn_timeout(&self) -> Duration {
+        const DEFAULT_SECS: u64 = 600;
+        const MIN_SECS: u64 = 10;
+        const MAX_SECS: u64 = 3600;
+        let configured = self.remote_supervisor_meta().and_then(|meta| {
+            let v = meta
+                .get("driver_config")
+                .and_then(|dc| dc.get("timeout_secs"))
+                .or_else(|| meta.get("timeout_secs"))?;
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| (n > 0).then_some(n as u64)))
+        });
+        let secs = configured
+            .unwrap_or(DEFAULT_SECS)
+            .clamp(MIN_SECS, MAX_SECS);
+        Duration::from_secs(secs)
+    }
+
     pub fn cancel_delegation(&self, delegation_id: &str) -> bool {
         if let Some(tx) = self
             .active_delegation_cancels
@@ -1315,7 +1335,7 @@ impl SupervisorEngine {
                     agent,
                     config: cfg,
                     tool_ctx,
-                    turn_timeout: Duration::from_secs(180),
+                    turn_timeout: self.resolved_turn_timeout(),
                 },
                 sink_tx,
                 cancel_rx,
@@ -5654,6 +5674,135 @@ rl.on('line', (line) => {
         let turns6 = eng.store.list_subagent_turns(&rid6, None, 50).unwrap();
         assert!(turns6.iter().any(|t| t.role == "system" && t.payload["kind"] == "mcp_skipped"));
         assert_eq!(eng.store.get_identity("id-nomcp").unwrap().unwrap().custom_mcp_servers.len(), 1);
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervisor_turn_timeout_defaults_to_600s_and_respects_driver_config() {
+        let dir = std::env::temp_dir().join(format!("sup-timeout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        // 默认 600s（高于旧 180s）
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(600));
+
+        // 尊重 driver_config.timeout_secs（含 > 180s 与 > 600s）
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 420 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(420));
+
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 900 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(900));
+
+        // 上下界裁剪 10..=3600
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 3 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(10));
+
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 99999 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(3600));
+
+        // 验证实际传入 driver.execute_turn 的 turn_timeout 生效
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 750 } }).to_string(),
+            )
+            .unwrap();
+        let captured = Arc::new(Mutex::new(None::<Duration>));
+        struct CaptureTimeoutDriver {
+            captured: Arc<Mutex<Option<Duration>>>,
+        }
+        impl SupervisorDriver for CaptureTimeoutDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let cap = self.captured.clone();
+                Box::pin(async move {
+                    *cap.lock().unwrap() = Some(input.turn_timeout);
+                    Ok(DriverTurnOutput {
+                        final_text: "ok".into(),
+                        model: "m".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        resumed: false,
+                        cancelled: false,
+                        blocked_tools: vec![],
+                    })
+                })
+            }
+            fn invalidate_session(&self, _: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        let ag = LocalAgent {
+            id: "ag-timeout".into(),
+            preset: "custom".into(),
+            name: "TimeoutAgent".into(),
+            cmd: "true".into(),
+            env: Default::default(),
+            default_model: None,
+            model_options: vec![],
+            supports_mcp: true,
+            supports_supervisor: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.upsert_agent(&ag).unwrap();
+        let mut cfg = store.config().unwrap();
+        cfg.agent_id = Some(ag.id.clone());
+        store.set_config(&cfg).unwrap();
+        eng.set_custom_driver(Arc::new(CaptureTimeoutDriver {
+            captured: captured.clone(),
+        }));
+        eng.set_exec_gate(crate::security::ExecGateOptions {
+            trust_agents: true,
+            ..Default::default()
+        });
+
+        let req = WakeupRequest {
+            conversation_id: "conv-timeout".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-timeout".into(),
+            source_server_msg_id: None,
+            reply_to_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            requester_name: "Alice".into(),
+            content: "hello".into(),
+            extra_subagent_refs: vec![],
+        };
+        let run = eng.run_wakeup(req).await.unwrap();
+        assert_eq!(run.status, "completed");
+        assert_eq!(*captured.lock().unwrap(), Some(Duration::from_secs(750)));
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

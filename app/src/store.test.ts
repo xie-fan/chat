@@ -111,6 +111,7 @@ function state(patch: Partial<AppState> = {}): AppState {
     brainRuns: [],
     brainEvents: {},
     supervisorActivity: {},
+    supervisorStepTrails: {},
     localPendingReplies: {},
     localApprovals: {},
     directSessions: [],

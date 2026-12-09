@@ -75,9 +75,9 @@ fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -
         }
     }
     if let Some(t) = cfg.get("timeout_secs").and_then(Value::as_i64) {
-        if !(10..=600).contains(&t) {
+        if !(10..=3600).contains(&t) {
             return Err(AppError::bad_request(
-                "driver_config.timeout_secs must be 10..=600",
+                "driver_config.timeout_secs must be 10..=3600",
             ));
         }
     }

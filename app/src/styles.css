@@ -3534,21 +3534,44 @@ button.st-nav-item.on,
   flex-shrink: 0;
 }
 
-/* 聊天内瞬态实时步骤条 */
+/* 聊天内联可折叠主管执行步骤条（默认紧凑单行，点击就地展开明细） */
 .sup-step-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  align-self: flex-start;
   flex-shrink: 0;
-  margin: 6px 12px 12px;
-  padding: 6px 11px;
+  width: fit-content;
+  max-width: min(560px, calc(100% - 24px));
+  margin: 6px 12px 10px;
+  padding: 5px 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--panel, var(--surface, var(--bg)));
   font-size: 12px;
+  line-height: 1.4;
   color: var(--text);
-  max-width: min(560px, calc(100% - 24px));
+  box-sizing: border-box;
+}
+.sup-step-bar.is-inline {
+  margin: 4px 12px 2px 44px;
+  max-width: min(560px, calc(100% - 56px));
+}
+.sup-step-bar.is-settled {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-muted, var(--muted));
+}
+.sup-step-bar.is-expanded {
+  width: min(560px, calc(100% - 24px));
+  padding: 7px 11px 9px;
+}
+.sup-step-bar.is-inline.is-expanded {
+  width: min(560px, calc(100% - 56px));
+}
+.sup-step-bar.is-settled.is-expanded {
+  background: var(--panel, var(--surface, var(--bg)));
+  color: var(--text);
 }
 .sup-step-bar.is-error {
   border-color: rgba(220, 38, 38, 0.42);
@@ -3574,6 +3597,13 @@ button.st-nav-item.on,
   position: relative;
   z-index: 1;
 }
+.sup-step-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
 .sup-step-trigger {
   appearance: none;
   border: none;
@@ -3586,9 +3616,10 @@ button.st-nav-item.on,
   text-align: left;
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  gap: 5px;
   min-width: 0;
+  max-width: 100%;
   cursor: pointer;
 }
 .sup-step-trigger:hover {
@@ -3611,30 +3642,45 @@ button.st-nav-item.on,
   flex-shrink: 0;
   animation: sup-pulse 1.4s ease-in-out infinite;
 }
-.sup-step-bar.is-error .sup-step-dot {
+.sup-step-dot.is-done {
+  background: #16a34a;
+  animation: none;
+}
+.sup-step-dot.is-muted {
+  background: var(--text-muted, var(--muted));
+  opacity: 0.65;
+  animation: none;
+}
+.sup-step-bar.is-error .sup-step-dot,
+.sup-step-dot.is-error {
   background: var(--danger, #dc2626);
   animation: none;
 }
 .sup-step-who {
   font-weight: 600;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .sup-step-label {
   color: inherit;
-}
-.sup-step-detail {
-  color: var(--text-muted, var(--muted));
-  font-size: 11.5px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 260px;
 }
-.sup-step-bar.is-error .sup-step-detail {
-  color: inherit;
-  opacity: 0.9;
-  white-space: normal;
-  max-width: 100%;
+.sup-step-meta {
+  color: var(--text-muted, var(--muted));
+  font-size: 11.5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.sup-step-chev {
+  flex-shrink: 0;
+  opacity: 0.7;
+  transition: transform 0.14s ease;
+}
+.sup-step-chev.is-open {
+  transform: rotate(90deg);
 }
 .sup-step-chip {
   padding: 0 6px;
@@ -3643,12 +3689,15 @@ button.st-nav-item.on,
   background: var(--accent-soft);
   color: var(--accent);
   border: 1px solid var(--accent-ring);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .sup-step-actions {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-left: auto;
+  flex-shrink: 0;
 }
 .sup-step-link {
   appearance: none;
@@ -3660,9 +3709,130 @@ button.st-nav-item.on,
   color: var(--accent);
   cursor: pointer;
   min-block-size: 24px;
+  white-space: nowrap;
 }
 .sup-step-link:hover {
   text-decoration: underline;
+}
+.sup-step-panel {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: default;
+  color: var(--text);
+}
+.sup-step-run-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted, var(--muted));
+}
+.sup-step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.sup-step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.sup-step-item.is-error {
+  color: var(--danger, #dc2626);
+}
+.sup-step-kind {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+.sup-step-kind.is-error {
+  background: rgba(220, 38, 38, 0.12);
+  color: var(--danger, #dc2626);
+}
+.sup-step-kind.is-thought {
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--text-muted, var(--muted));
+}
+.sup-step-item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  word-break: break-word;
+}
+.sup-step-item-label {
+  color: inherit;
+}
+.sup-step-item-detail {
+  font-size: 11px;
+  color: var(--text-muted, var(--muted));
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.sup-step-item.is-error .sup-step-item-detail {
+  color: inherit;
+  opacity: 0.9;
+}
+.sup-step-item-time {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-muted, var(--muted));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sup-step-empty,
+.sup-step-loading {
+  font-size: 11px;
+  color: var(--text-muted, var(--muted));
+}
+.sup-step-err-box {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(220, 38, 38, 0.08);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+  color: var(--danger, #dc2626);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+@media (max-width: 640px) {
+  .sup-step-bar {
+    margin: 5px 10px 8px;
+    max-width: calc(100% - 20px);
+  }
+  .sup-step-bar.is-inline {
+    margin: 4px 10px 2px;
+    max-width: calc(100% - 20px);
+  }
+  .sup-step-bar.is-expanded,
+  .sup-step-bar.is-inline.is-expanded {
+    width: calc(100% - 20px);
+  }
+  .sup-step-item {
+    flex-wrap: wrap;
+  }
+  .sup-step-item-time {
+    margin-left: 0;
+  }
 }
 
 /* 聊天内紧凑权限审批条 */
