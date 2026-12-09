@@ -954,6 +954,7 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             "driver_config": {
                 "model": "claude-sonnet",
                 "warm_ttl_secs": 180,
+                "timeout_secs": 120,
                 "api_key": "sk-must-not-sync",
                 "secret_token": "tok-must-not-sync"
             },
@@ -967,6 +968,7 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     assert_eq!(sync["supervisor"]["profile_md"], "# Remote Persona");
     assert_eq!(sync["supervisor"]["driver_config"]["model"], "claude-sonnet");
     assert_eq!(sync["supervisor"]["driver_config"]["warm_ttl_secs"], 180);
+    assert_eq!(sync["supervisor"]["driver_config"]["timeout_secs"], 120);
     assert!(sync["supervisor"]["driver_config"].get("api_key").is_none());
     assert!(sync["supervisor"]["driver_config"].get("secret_token").is_none());
 

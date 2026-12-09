@@ -93,6 +93,7 @@ const SYNC_DRIVER_CONFIG_ALLOWLIST: &[&str] = &[
     "approval_timeout_secs",
     "isolate_default_customizations",
     "allowed_global_mcp_prefixes",
+    "timeout_secs",
 ];
 
 fn sanitize_driver_config_for_sync(raw: &Value) -> Value {
@@ -520,5 +521,38 @@ pub fn forward_subagent_stream(
                 let _ = conn.tx.try_send(ConnMsg::Frame(payload.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_driver_config_for_sync;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_driver_config_strips_non_allowlisted_and_sensitive_keys() {
+        let raw = json!({
+            "model": "claude-sonnet",
+            "thinking_level": "medium",
+            "warm_ttl_secs": 300,
+            "warm_max_turns": 20,
+            "max_parallel_subagents": 4,
+            "max_blocked_tool_calls": 5,
+            "approval_timeout_secs": 120,
+            "isolate_default_customizations": true,
+            "allowed_global_mcp_prefixes": ["github"],
+            "timeout_secs": 180,
+            "api_key": "sk-secret",
+            "secret_token": "tok-123",
+            "arbitrary_extra": "should-be-stripped"
+        });
+        let filtered = sanitize_driver_config_for_sync(&raw);
+        let obj = filtered.as_object().expect("filtered object");
+        assert_eq!(obj.len(), 10);
+        assert_eq!(obj["model"], "claude-sonnet");
+        assert_eq!(obj["timeout_secs"], 180);
+        assert!(!obj.contains_key("api_key"));
+        assert!(!obj.contains_key("secret_token"));
+        assert!(!obj.contains_key("arbitrary_extra"));
     }
 }
