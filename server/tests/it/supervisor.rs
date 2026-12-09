@@ -974,7 +974,8 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
         .json()
         .await
         .unwrap();
-    let bot_id = created["supervisor"]["bot_user_id"].as_str().unwrap();
+    assert_eq!(created["driver_config"]["timeout_secs"], 420);
+    let bot_id = created["bot_user_id"].as_str().unwrap();
     let create_sync = recv_type(&mut hws, "supervisor_config_sync").await;
     assert_eq!(create_sync["supervisor"]["driver_config"]["timeout_secs"], 420);
 
