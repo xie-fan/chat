@@ -429,4 +429,300 @@ describe("offline staged attachment outbox", () => {
     expect(uploadSpy).toHaveBeenCalledTimes(1);
     expect(getState().messages.c[0].attachment?.id).toBe("att-srv-42");
   });
+
+  it("flushes on the current WebSocket if a reconnect happens while staged upload is in-flight", async () => {
+    const uploadedAtt = {
+      id: "att-srv-reconnect",
+      file_name: "shot.png",
+      mime: "image/png",
+      size: 4,
+      width: 1,
+      height: 1,
+      duration_ms: null,
+    };
+    const baseFetch = globalThis.fetch;
+    let resolveUpload!: (res: Response) => void;
+    const uploadSpy = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/files") && init?.method === "POST") {
+          uploadSpy(url, init);
+          return new Promise<Response>((resolve) => {
+            resolveUpload = resolve;
+          });
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const first = await open();
+    first.close(); // offline
+
+    const fakeFile = new File([new Uint8Array([1, 2, 3, 4])], "shot.png", { type: "image/png" });
+    sendChat(
+      "c",
+      "hi",
+      {
+        id: "local:tmp-reconn",
+        file_name: "shot.png",
+        mime: "image/png",
+        size: 4,
+        width: null,
+        height: null,
+        duration_ms: null,
+      },
+      undefined,
+      false,
+      {
+        file: fakeFile,
+        staged: {
+          file_name: "shot.png",
+          mime: "image/png",
+          size: 4,
+          local_path: "/tmp/staged/shot.png",
+        },
+      },
+    );
+
+    // Reconnect #1 starts the HTTP upload
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+
+    // While HTTP upload is still in-flight, WebSocket reconnects to a third socket
+    second.close();
+    await vi.advanceTimersByTimeAsync(1000);
+    const third = Socket.all[Socket.all.length - 1];
+    expect(third).not.toBe(second);
+    third.onopen?.();
+    await vi.waitFor(() => expect(getState().wsReady).toBe(true));
+    // Still only 1 upload (not duplicated) and no send_message yet
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(third.sent.filter((f) => f.type === "send_message")).toHaveLength(0);
+
+    // Now finish the HTTP upload -> must immediately flush on `third`
+    resolveUpload(Response.json(uploadedAtt));
+    await vi.waitFor(() => {
+      const sent = third.sent.filter((f) => f.type === "send_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].attachment_id).toBe("att-srv-reconnect");
+      expect(sent[0].content).toBe("hi");
+    });
+  });
+
+  it("retries transient 503 upload errors with backoff and eventually sends", async () => {
+    const uploadedAtt = {
+      id: "att-srv-retry-ok",
+      file_name: "retry.png",
+      mime: "image/png",
+      size: 4,
+      width: 1,
+      height: 1,
+      duration_ms: null,
+    };
+    const baseFetch = globalThis.fetch;
+    let uploadAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/files") && init?.method === "POST") {
+          uploadAttempts++;
+          if (uploadAttempts === 1) {
+            return Response.json({ error: "service unavailable" }, { status: 503 });
+          }
+          return Response.json(uploadedAtt);
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const first = await open();
+    first.close();
+
+    const fakeFile = new File([new Uint8Array([1, 2, 3, 4])], "retry.png", { type: "image/png" });
+    sendChat(
+      "c",
+      "",
+      {
+        id: "local:tmp-503",
+        file_name: "retry.png",
+        mime: "image/png",
+        size: 4,
+        width: null,
+        height: null,
+        duration_ms: null,
+      },
+      undefined,
+      false,
+      {
+        file: fakeFile,
+        staged: {
+          file_name: "retry.png",
+          mime: "image/png",
+          size: 4,
+          local_path: "/tmp/staged/retry.png",
+        },
+      },
+    );
+
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.waitFor(() => expect(uploadAttempts).toBe(1));
+    expect(second.sent.filter((f) => f.type === "send_message")).toHaveLength(0);
+
+    // Advance past first backoff delay (1000ms) -> retries and succeeds
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(uploadAttempts).toBe(2);
+      const sent = second.sent.filter((f) => f.type === "send_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].attachment_id).toBe("att-srv-retry-ok");
+    });
+  });
+
+  it("marks staged attachment failed after exhausting transient 503 retries", async () => {
+    const baseFetch = globalThis.fetch;
+    let uploadAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/files") && init?.method === "POST") {
+          uploadAttempts++;
+          return Response.json({ error: "temporary outage" }, { status: 503 });
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const first = await open();
+    first.close();
+
+    const fakeFile = new File([new Uint8Array([1, 2, 3, 4])], "fail.png", { type: "image/png" });
+    sendChat(
+      "c",
+      "",
+      {
+        id: "local:tmp-503-max",
+        file_name: "fail.png",
+        mime: "image/png",
+        size: 4,
+        width: null,
+        height: null,
+        duration_ms: null,
+      },
+      undefined,
+      false,
+      {
+        file: fakeFile,
+        staged: {
+          file_name: "fail.png",
+          mime: "image/png",
+          size: 4,
+          local_path: "/tmp/staged/fail.png",
+        },
+      },
+    );
+
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.waitFor(() => expect(uploadAttempts).toBe(1));
+
+    // Advance through all backoff delays (1s + 2s + 4s + 8s)
+    for (const delay of [1000, 2000, 4000, 8000]) {
+      await vi.advanceTimersByTimeAsync(delay);
+    }
+    await vi.waitFor(() => {
+      expect(uploadAttempts).toBe(5);
+      expect(getState().messages.c[0].send_error).toBeTruthy();
+    });
+  });
+
+  it("preserves selection order for offline queued attachments and trailing text in the same conversation", async () => {
+    const baseFetch = globalThis.fetch;
+    const uploadResolvers: Array<() => void> = [];
+    const uploadedNames: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/files") && init?.method === "POST") {
+          const idx = uploadResolvers.length;
+          const fileName = idx === 0 ? "first.png" : "second.png";
+          uploadedNames.push(fileName);
+          return new Promise<Response>((resolve) => {
+            uploadResolvers.push(() =>
+              resolve(
+                Response.json({
+                  id: `att-srv-${idx + 1}`,
+                  file_name: fileName,
+                  mime: "image/png",
+                  size: 4,
+                  width: 1,
+                  height: 1,
+                  duration_ms: null,
+                }),
+              ),
+            );
+          });
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const first = await open();
+    first.close(); // offline
+
+    const file1 = new File([new Uint8Array([1])], "first.png", { type: "image/png" });
+    const file2 = new File([new Uint8Array([2])], "second.png", { type: "image/png" });
+    sendChat(
+      "c",
+      "",
+      { id: "local:1", file_name: "first.png", mime: "image/png", size: 1, width: null, height: null, duration_ms: null },
+      undefined,
+      false,
+      { file: file1, staged: { file_name: "first.png", mime: "image/png", size: 1, local_path: "/tmp/staged/first.png" } },
+    );
+    sendChat(
+      "c",
+      "",
+      { id: "local:2", file_name: "second.png", mime: "image/png", size: 1, width: null, height: null, duration_ms: null },
+      undefined,
+      false,
+      { file: file2, staged: { file_name: "second.png", mime: "image/png", size: 1, local_path: "/tmp/staged/second.png" } },
+    );
+    sendChat("c", "trailing text");
+
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+
+    // Only the first attachment upload starts; second attachment and trailing text must wait
+    await vi.waitFor(() => expect(uploadResolvers).toHaveLength(1));
+    expect(uploadedNames).toEqual(["first.png"]);
+    expect(second.sent.filter((f) => f.type === "send_message")).toHaveLength(0);
+
+    // Finish first upload -> sends first message, then starts second upload
+    uploadResolvers[0]();
+    await vi.waitFor(() => {
+      const sent = second.sent.filter((f) => f.type === "send_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].attachment_id).toBe("att-srv-1");
+      expect(uploadResolvers).toHaveLength(2);
+    });
+    expect(uploadedNames).toEqual(["first.png", "second.png"]);
+
+    // Finish second upload -> sends second message, then trailing text in exact order
+    uploadResolvers[1]();
+    await vi.waitFor(() => {
+      const sent = second.sent.filter((f) => f.type === "send_message");
+      expect(sent).toHaveLength(3);
+      expect(sent[0].attachment_id).toBe("att-srv-1");
+      expect(sent[1].attachment_id).toBe("att-srv-2");
+      expect(sent[2].content).toBe("trailing text");
+      expect(sent[2].attachment_id).toBeUndefined();
+    });
+  });
 });

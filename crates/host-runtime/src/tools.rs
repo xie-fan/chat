@@ -91,8 +91,9 @@ pub trait SubagentRuntimeHooks: Send + Sync {
         no_fallback: bool,
         model: Option<String>,
         thinking_level: Option<String>,
+        media_args: Option<Value>,
     ) -> BoxFuture<'static, Result<Value, String>> {
-        let _ = (profile_id, profile_name, no_fallback);
+        let _ = (profile_id, profile_name, no_fallback, media_args);
         self.followup_subagent(ctx, run_id, prompt, model, thinking_level)
     }
     fn cancel_subagent(
@@ -928,6 +929,7 @@ impl ExecutionCapability {
                 no_fallback,
                 model,
                 thinking,
+                Some(body),
             )
             .await
         {
@@ -2020,6 +2022,102 @@ mod tests {
         assert_eq!(replies[0].attachment_mime.as_deref(), Some("image/png"));
         let staged = replies[0].attachment_path.as_deref().expect("staged path");
         assert!(std::path::Path::new(staged).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn followup_subagent_forwards_media_args_to_hooks() {
+        struct CaptureFollowupHooks {
+            captured_args: Mutex<Option<Value>>,
+        }
+        impl SubagentRuntimeHooks for CaptureFollowupHooks {
+            fn on_step(&self, _: StepEvent) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn dispatch_subagent(
+                &self,
+                _: ToolCallContext,
+                _: Value,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                Box::pin(async { Ok(json!({ "status": "running" })) })
+            }
+            fn followup_subagent(
+                &self,
+                _: ToolCallContext,
+                run_id: String,
+                _: String,
+                _: Option<String>,
+                _: Option<String>,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "running" })) })
+            }
+            fn followup_subagent_with_profile(
+                &self,
+                _: ToolCallContext,
+                run_id: String,
+                _: String,
+                _: Option<String>,
+                _: Option<String>,
+                _: bool,
+                _: Option<String>,
+                _: Option<String>,
+                media_args: Option<Value>,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                *self.captured_args.lock().unwrap() = media_args;
+                Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "running" })) })
+            }
+            fn cancel_subagent(
+                &self,
+                _: ToolCallContext,
+                run_id: String,
+                _: Option<String>,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "cancelled" })) })
+            }
+            fn delegate_supervisor(
+                &self,
+                _: ToolCallContext,
+                _: Value,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                Box::pin(async { Ok(json!({ "state": "pending" })) })
+            }
+            fn on_local_reply(&self, _: PendingReply) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn on_approval_created(&self, _: ApprovalRequest) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn on_worker_progress(&self, _: String, _: String, _: String) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let (dir, store) = temp_store("followup-media");
+        let hooks = Arc::new(CaptureFollowupHooks {
+            captured_args: Mutex::new(None),
+        });
+        let exec = LocalToolExecutor::new(store, hooks.clone());
+        let ctx = sample_ctx(Some("operator"), Some("sm-1"));
+        let (code, body) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/followup-subagent",
+                json!({
+                    "run_id": "run-42",
+                    "prompt": "check the chart",
+                    "files": ["src/main.rs"],
+                    "attachments": ["chart.png"],
+                    "forward_attachments": false,
+                }),
+            )
+            .await;
+        assert_eq!(code, 200, "body={body}");
+        let captured = hooks.captured_args.lock().unwrap().clone().expect("media_args forwarded");
+        assert_eq!(captured["files"], json!(["src/main.rs"]));
+        assert_eq!(captured["attachments"], json!(["chart.png"]));
+        assert_eq!(captured["forward_attachments"], json!(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -29,21 +29,55 @@ pub fn staged_media_dir(data_dir: &Path) -> PathBuf {
     dir
 }
 
+/// Maximum UTF-8 byte length for a sanitized attachment filename so
+/// `{32-byte-uuid}_{safe}` always stays comfortably under Linux's 255-byte `NAME_MAX`.
+const MAX_SANITIZED_FILE_NAME_BYTES: usize = 180;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn sanitize_file_name(name: &str) -> String {
     let base = Path::new(name)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("attachment");
-    let cleaned: String = base
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_")
-        .chars()
-        .take(120)
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
+    let replaced = base.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_");
+    let trimmed = replaced.trim_matches('.');
     if trimmed.is_empty() {
+        return "attachment".to_string();
+    }
+    let capped = if trimmed.len() <= MAX_SANITIZED_FILE_NAME_BYTES {
+        trimmed.to_string()
+    } else if let Some(dot) = trimmed.rfind('.') {
+        let stem = &trimmed[..dot];
+        let ext = &trimmed[dot..]; // includes leading '.'
+        if !stem.is_empty() && ext.len() > 1 && ext.len() <= 33 {
+            let max_stem = MAX_SANITIZED_FILE_NAME_BYTES.saturating_sub(ext.len());
+            let truncated_stem = truncate_utf8_bytes(stem, max_stem).trim_end_matches('.');
+            if truncated_stem.is_empty() {
+                truncate_utf8_bytes(trimmed, MAX_SANITIZED_FILE_NAME_BYTES).to_string()
+            } else {
+                format!("{truncated_stem}{ext}")
+            }
+        } else {
+            truncate_utf8_bytes(trimmed, MAX_SANITIZED_FILE_NAME_BYTES).to_string()
+        }
+    } else {
+        truncate_utf8_bytes(trimmed, MAX_SANITIZED_FILE_NAME_BYTES).to_string()
+    };
+    let final_trimmed = capped.trim_matches('.');
+    if final_trimmed.is_empty() {
         "attachment".to_string()
     } else {
-        trimmed.to_string()
+        final_trimmed.to_string()
     }
 }
 
@@ -82,11 +116,27 @@ pub fn guess_mime_from_path(path: &Path) -> String {
 }
 
 pub fn file_uri(p: &Path) -> String {
+    if let Ok(u) = url::Url::from_file_path(p) {
+        return u.into();
+    }
     let mut s = p.to_string_lossy().replace('\\', "/");
     if !s.starts_with('/') {
         s = format!("/{s}");
     }
-    format!("file://{s}")
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity("file://".len() + bytes.len());
+    out.push_str("file://");
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_drive_colon =
+            b == b':' && idx == 2 && bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic();
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') || is_drive_colon {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Write bytes into `<data_dir>/staged_media/` with owner-only `0600` permissions.
@@ -505,5 +555,39 @@ mod tests {
 
         assert!(validate_outbound_file_path(&store, &ok_file.to_string_lossy()).is_ok());
         assert!(validate_outbound_file_path(&store, &bad_file.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn file_uri_percent_encodes_special_characters() {
+        let p = Path::new("/tmp/dir/report#draft?v=1 100%.pdf");
+        let uri = file_uri(p);
+        assert!(uri.starts_with("file:///tmp/dir/"), "uri={uri}");
+        assert!(uri.contains("%23"), "must escape #: {uri}");
+        assert!(uri.contains("%3F"), "must escape ?: {uri}");
+        assert!(uri.contains("%20"), "must escape space: {uri}");
+        assert!(uri.contains("%25"), "must escape %: {uri}");
+        let parsed = url::Url::parse(&uri).expect("valid file URI");
+        assert_eq!(parsed.to_file_path().unwrap(), p);
+    }
+
+    #[test]
+    fn sanitize_file_name_caps_utf8_bytes_for_long_cjk_names() {
+        let long_cjk = format!("{}.pdf", "汉".repeat(75));
+        assert!(long_cjk.len() > 220);
+        let safe = sanitize_file_name(&long_cjk);
+        assert!(
+            safe.len() <= MAX_SANITIZED_FILE_NAME_BYTES,
+            "safe.len()={} > {}",
+            safe.len(),
+            MAX_SANITIZED_FILE_NAME_BYTES
+        );
+        assert!(safe.ends_with(".pdf"), "should preserve extension: {safe}");
+
+        // Staging on disk with 33-byte UUID prefix must stay <= 255 bytes and succeed
+        let dir = tempfile::tempdir().unwrap();
+        let staged = stage_bytes(dir.path(), &long_cjk, b"%PDF-1.4").unwrap();
+        assert!(staged.exists());
+        let fname = staged.file_name().unwrap().to_string_lossy();
+        assert!(fname.len() <= 255, "staged filename too long: {} bytes", fname.len());
     }
 }

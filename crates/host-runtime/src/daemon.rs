@@ -60,6 +60,12 @@ fn redact_remote_stream_event(mut event: Value) -> Value {
     event
 }
 
+enum AttachmentDownloadResult {
+    Staged(PathBuf),
+    PermanentFailure,
+    TransientFailure,
+}
+
 struct CliLogCallbacks;
 
 impl CliLogCallbacks {
@@ -798,14 +804,6 @@ impl HostRuntime {
 
         // 3. 全新远程消息（来自 Web / 手机 / 群聊其他成员）
         let now = Utc::now().to_rfc3339();
-        let _ = self.store.record_processed_message(&ProcessedMessage {
-            dedupe_key: format!("server:{msg_id}"),
-            conversation_id: conv_id.clone(),
-            client_msg_id: client_msg_id.clone(),
-            server_msg_id: Some(msg_id.clone()),
-            server_seq: Some(seq),
-            created_at: now.clone(),
-        });
         let content = v["content"].as_str().unwrap_or("").to_string();
         let sender_id = v["sender_id"].as_str().unwrap_or("").to_string();
         let sender_name = v["sender_name"]
@@ -842,12 +840,31 @@ impl HostRuntime {
         });
         if let Some(ref mut att) = staged_attachment {
             if let Some(ref att_id) = att.attachment_id {
-                if let Some(path) = self.download_and_stage_attachment(att_id, &att.file_name).await
+                match self
+                    .download_and_stage_attachment(att_id, &att.file_name)
+                    .await
                 {
-                    att.local_path = Some(path.to_string_lossy().into_owned());
+                    AttachmentDownloadResult::Staged(path) => {
+                        att.local_path = Some(path.to_string_lossy().into_owned());
+                    }
+                    AttachmentDownloadResult::TransientFailure => {
+                        // 临时下载失败（如 503/网络抖动）：不写入去重表也不 ACK，留待重投/补拉重试
+                        return (None, false);
+                    }
+                    AttachmentDownloadResult::PermanentFailure => {
+                        // 永久性失败（如 404/403/超限）：按无本地附件继续处理，避免阻塞后续消息
+                    }
                 }
             }
         }
+        let _ = self.store.record_processed_message(&ProcessedMessage {
+            dedupe_key: format!("server:{msg_id}"),
+            conversation_id: conv_id.clone(),
+            client_msg_id: client_msg_id.clone(),
+            server_msg_id: Some(msg_id.clone()),
+            server_seq: Some(seq),
+            created_at: now.clone(),
+        });
         let _ = self.store.record_cached_message(&CachedMessage {
             id: msg_id.clone(),
             conversation_id: conv_id.clone(),
@@ -885,29 +902,49 @@ impl HostRuntime {
         &self,
         attachment_id: &str,
         file_name: &str,
-    ) -> Option<PathBuf> {
-        let auth = self.auth.lock().unwrap().clone()?;
-        let token = auth.host_token.as_deref()?;
+    ) -> AttachmentDownloadResult {
+        let Some(auth) = self.auth.lock().unwrap().clone() else {
+            return AttachmentDownloadResult::TransientFailure;
+        };
+        let Some(token) = auth.host_token.as_deref() else {
+            return AttachmentDownloadResult::TransientFailure;
+        };
         let url = format!(
             "{}/v1/host-runtime/files/{}",
             auth.server_url.trim_end_matches('/'),
             attachment_id
         );
-        let resp = http_client().get(&url).bearer_auth(token).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
+        let resp = match http_client().get(&url).bearer_auth(token).send().await {
+            Ok(r) => r,
+            Err(_) => return AttachmentDownloadResult::TransientFailure,
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            if status.is_server_error()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                return AttachmentDownloadResult::TransientFailure;
+            }
+            return AttachmentDownloadResult::PermanentFailure;
         }
         if resp
             .content_length()
             .is_some_and(|n| n > crate::media::MAX_STAGED_FILE_BYTES)
         {
-            return None;
+            return AttachmentDownloadResult::PermanentFailure;
         }
-        let bytes = resp.bytes().await.ok()?;
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(_) => return AttachmentDownloadResult::TransientFailure,
+        };
         if bytes.len() as u64 > crate::media::MAX_STAGED_FILE_BYTES {
-            return None;
+            return AttachmentDownloadResult::PermanentFailure;
         }
-        crate::media::stage_bytes(&self.store.data_dir, file_name, &bytes).ok()
+        match crate::media::stage_bytes(&self.store.data_dir, file_name, &bytes) {
+            Ok(path) => AttachmentDownloadResult::Staged(path),
+            Err(_) => AttachmentDownloadResult::TransientFailure,
+        }
     }
 
     fn emit_reply_status(&self, r: &PendingReply) {
@@ -3806,6 +3843,121 @@ mod tests {
             )
             .unwrap();
         assert!(!run_id.is_empty());
+
+        let _ = server_task.await;
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_transient_503_does_not_dedupe_and_redelivery_stages_attachment() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let flaky_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flaky_hits_clone = flaky_hits.clone();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /v1/host-runtime/files/att-flaky") {
+                    let hit = flaky_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if hit == 0 {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = b"\x89PNG\r\n\x1a\nok";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                } else if first_line.starts_with("GET /v1/host-runtime/files/att-missing") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-daemon-retry-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        });
+
+        let msg_flaky = json!({
+            "conversation_id": "conv-retry",
+            "message_id": "sm-flaky-1",
+            "client_msg_id": "cm-flaky-1",
+            "seq": 1,
+            "sender_id": "u1",
+            "sender_name": "Alice",
+            "content": "",
+            "attachment": {
+                "id": "att-flaky",
+                "file_name": "diagram.png",
+                "mime": "image/png",
+                "size": 10
+            }
+        });
+
+        // First delivery hits 503 -> must NOT ack, must NOT record processed or cached message
+        let (ack1, echo1) = rt.handle_inbox_message(&msg_flaky).await;
+        assert_eq!(ack1, None);
+        assert!(!echo1);
+        assert!(rt.store.get_processed_by_server_id("sm-flaky-1").unwrap().is_none());
+        assert!(rt.store.list_cached_messages("conv-retry", 10).unwrap().is_empty());
+
+        // Redelivery hits 200 -> stages attachment, records processed/cached, and ACKs
+        let (ack2, echo2) = rt.handle_inbox_message(&msg_flaky).await;
+        assert_eq!(ack2, Some(("conv-retry".to_string(), 1)));
+        assert!(!echo2);
+        assert!(rt.store.get_processed_by_server_id("sm-flaky-1").unwrap().is_some());
+        let cached = rt.store.list_cached_messages("conv-retry", 10).unwrap();
+        assert_eq!(cached.len(), 1);
+        let lp = cached[0]
+            .attachment
+            .as_ref()
+            .and_then(|a| a.local_path.as_deref())
+            .expect("staged local_path after redelivery");
+        assert!(std::path::Path::new(lp).exists());
+
+        // Permanent 404 -> still ACKs and records message without local_path so inbox doesn't stall
+        let msg_missing = json!({
+            "conversation_id": "conv-retry",
+            "message_id": "sm-missing-2",
+            "client_msg_id": "cm-missing-2",
+            "seq": 2,
+            "sender_id": "u1",
+            "sender_name": "Alice",
+            "content": "missing file",
+            "attachment": {
+                "id": "att-missing",
+                "file_name": "gone.pdf",
+                "mime": "application/pdf",
+                "size": 10
+            }
+        });
+        let (ack3, _) = rt.handle_inbox_message(&msg_missing).await;
+        assert_eq!(ack3, Some(("conv-retry".to_string(), 2)));
+        let cached_all = rt.store.list_cached_messages("conv-retry", 10).unwrap();
+        let m2 = cached_all.iter().find(|m| m.id == "sm-missing-2").expect("m2 cached");
+        assert!(m2.attachment.as_ref().unwrap().local_path.is_none());
 
         let _ = server_task.await;
         rt.shutdown_all().await;

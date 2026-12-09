@@ -130,6 +130,22 @@ type Outgoing = {
 
 const pendingLocalFiles = new Map<string, File>();
 const uploadingOutboxIds = new Set<string>();
+const UPLOAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
+const uploadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const uploadRetryAttempts = new Map<string, number>();
+
+function clearUploadRetry(clientMsgId: string) {
+  const timer = uploadRetryTimers.get(clientMsgId);
+  if (timer != null) {
+    clearTimeout(timer);
+    uploadRetryTimers.delete(clientMsgId);
+  }
+}
+
+function clearAllUploadRetryTimers() {
+  for (const timer of uploadRetryTimers.values()) clearTimeout(timer);
+  uploadRetryTimers.clear();
+}
 
 function base64ToFile(base64: string, fileName: string, mime: string): File {
   const bin = atob(base64);
@@ -219,6 +235,8 @@ export function stopWs() {
   outboxKey = "";
   pendingLocalFiles.clear();
   uploadingOutboxIds.clear();
+  clearAllUploadRetryTimers();
+  uploadRetryAttempts.clear();
   // P2-7：清理重连定时器并复位计数/水位，避免新会话继承旧状态
   if (reconnectTimer != null) {
     clearTimeout(reconnectTimer);
@@ -372,6 +390,7 @@ async function afterOpen(sock: WebSocket, gen: number) {
     // seq 同步只补新消息；离线期间的编辑/删除/reaction 要靠按 id 回刷缓存补齐
     void refreshCachedMessages(conv, gen);
   }
+  clearAllUploadRetryTimers();
   flushOutbox();
 }
 
@@ -761,6 +780,8 @@ function checkOutboxAcks() {
 
 function takeOutbox(clientMsgId: string | null): Outgoing | undefined {
   if (!clientMsgId) return;
+  clearUploadRetry(clientMsgId);
+  uploadRetryAttempts.delete(clientMsgId);
   const i = outbox.findIndex((item) => item.clientMsgId === clientMsgId);
   if (i < 0) return;
   const [item] = outbox.splice(i, 1);
@@ -796,6 +817,8 @@ function markFailed(clientMsgId: string, reason: string) {
 export function retrySend(clientMsgId: string) {
   const item = outbox.find((x) => x.clientMsgId === clientMsgId);
   if (!item) return;
+  clearUploadRetry(clientMsgId);
+  uploadRetryAttempts.delete(clientMsgId);
   item.error = undefined;
   saveOutbox();
   setOptimisticError(item, undefined);
@@ -812,12 +835,16 @@ export function discardSend(clientMsgId: string) {
     if (isLocalSupervisorDm(item.convId)) {
       void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
     }
+    flushOutbox();
   }
 }
 
-async function uploadStagedOutboxItem(item: Outgoing, sock: WebSocket) {
+async function uploadStagedOutboxItem(item: Outgoing) {
   if (uploadingOutboxIds.has(item.clientMsgId) || !item.stagedLocalPath) return;
+  const gen = wsGen;
+  clearUploadRetry(item.clientMsgId);
   uploadingOutboxIds.add(item.clientMsgId);
+  let shouldFlush = false;
   try {
     let file = pendingLocalFiles.get(item.clientMsgId);
     if (!file) {
@@ -831,7 +858,8 @@ async function uploadStagedOutboxItem(item: Outgoing, sock: WebSocket) {
     const uploaded = await files.upload(item.convId, file, {
       clientUploadId: item.clientUploadId,
     });
-    if (!outbox.includes(item)) return;
+    if (stopped || gen !== wsGen || gen !== session() || !outbox.includes(item)) return;
+    uploadRetryAttempts.delete(item.clientMsgId);
     item.attachment = uploaded;
     item.optimistic = { ...item.optimistic, attachment: uploaded };
     item.stagedLocalPath = undefined;
@@ -850,35 +878,65 @@ async function uploadStagedOutboxItem(item: Outgoing, sock: WebSocket) {
       next[idx] = { ...next[idx], attachment: uploaded, send_error: undefined };
       return { messages: { ...s.messages, [item.convId]: next } };
     });
-    if (wsGen === session() && ws === sock && ws.readyState === WebSocket.OPEN) {
-      flushOutbox();
-    }
+    shouldFlush = true;
   } catch (err) {
-    if (!outbox.includes(item)) return;
-    if (
+    if (stopped || gen !== wsGen || gen !== session() || !outbox.includes(item)) return;
+    const isPermanent =
       err instanceof ApiError &&
       err.status >= 400 &&
       err.status < 500 &&
       err.status !== 408 &&
-      err.status !== 429
-    ) {
+      err.status !== 429;
+    if (isPermanent) {
+      uploadRetryAttempts.delete(item.clientMsgId);
+      clearUploadRetry(item.clientMsgId);
       item.error = err.message || "附件上传失败";
       saveOutbox();
       setOptimisticError(item, item.error);
+      shouldFlush = true;
+    } else {
+      const attempt = uploadRetryAttempts.get(item.clientMsgId) ?? 0;
+      if (attempt < UPLOAD_RETRY_DELAYS_MS.length) {
+        uploadRetryAttempts.set(item.clientMsgId, attempt + 1);
+        const delay = UPLOAD_RETRY_DELAYS_MS[attempt];
+        clearUploadRetry(item.clientMsgId);
+        const timer = setTimeout(() => {
+          uploadRetryTimers.delete(item.clientMsgId);
+          if (stopped || gen !== wsGen || gen !== session()) return;
+          flushOutbox();
+        }, delay);
+        uploadRetryTimers.set(item.clientMsgId, timer);
+      } else {
+        uploadRetryAttempts.delete(item.clientMsgId);
+        clearUploadRetry(item.clientMsgId);
+        item.error = err instanceof Error && err.message ? err.message : "附件上传失败";
+        saveOutbox();
+        setOptimisticError(item, item.error);
+        shouldFlush = true;
+      }
     }
   } finally {
     uploadingOutboxIds.delete(item.clientMsgId);
+  }
+  if (shouldFlush && !stopped && gen === wsGen && gen === session() && ws?.readyState === WebSocket.OPEN) {
+    flushOutbox();
   }
 }
 
 function flushOutbox() {
   if (wsGen !== session() || ws?.readyState !== WebSocket.OPEN) return;
+  const blockedConvs = new Set<string>();
   for (const item of outbox) {
-    if (item.sentOn === ws || item.error) continue;
+    if (item.error) continue;
+    if (blockedConvs.has(item.convId)) continue;
     if (item.stagedLocalPath && (!item.attachment || item.attachment.id.startsWith("local:"))) {
-      void uploadStagedOutboxItem(item, ws);
+      blockedConvs.add(item.convId);
+      if (!uploadingOutboxIds.has(item.clientMsgId) && !uploadRetryTimers.has(item.clientMsgId)) {
+        void uploadStagedOutboxItem(item);
+      }
       continue;
     }
+    if (item.sentOn === ws) continue;
     ws.send(
       JSON.stringify({
         type: "send_message",

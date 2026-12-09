@@ -615,11 +615,12 @@ impl SubagentRuntimeHooks for EngineHooks {
         no_fallback: bool,
         model: Option<String>,
         thinking_level: Option<String>,
+        media_args: Option<Value>,
     ) -> BoxFuture<'static, Result<Value, String>> {
         let eng = self.upgrade();
         Box::pin(async move {
             let e = eng.ok_or_else(|| "supervisor engine shut down".to_string())?;
-            e.followup_subagent_with_options(
+            e.followup_subagent_with_media(
                 &run_id,
                 &prompt,
                 profile_id,
@@ -628,6 +629,7 @@ impl SubagentRuntimeHooks for EngineHooks {
                 model,
                 thinking_level,
                 Some(ctx),
+                media_args,
             )
             .await
         })
@@ -2065,6 +2067,33 @@ impl SupervisorEngine {
         thinking_override: Option<String>,
         ctx_opt: Option<ToolCallContext>,
     ) -> Result<Value, String> {
+        self.followup_subagent_with_media(
+            run_id,
+            prompt,
+            profile_id,
+            profile_name,
+            no_fallback,
+            model_override,
+            thinking_override,
+            ctx_opt,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn followup_subagent_with_media(
+        self: &Arc<Self>,
+        run_id: &str,
+        prompt: &str,
+        profile_id: Option<String>,
+        profile_name: Option<String>,
+        no_fallback: bool,
+        model_override: Option<String>,
+        thinking_override: Option<String>,
+        ctx_opt: Option<ToolCallContext>,
+        media_args: Option<Value>,
+    ) -> Result<Value, String> {
         let mut run = self
             .store
             .get_subagent_run(run_id)?
@@ -2257,7 +2286,8 @@ impl SupervisorEngine {
             host_id: self.host_id(),
             attachments: Vec::new(),
         });
-        let (forwarded_files, forwarded_attachments) = self.collect_subagent_media(&ctx, None);
+        let (forwarded_files, forwarded_attachments) =
+            self.collect_subagent_media(&ctx, media_args.as_ref());
         let selected_profile_name = run.profile_name.clone();
         self.launch_subagent_task(
             run,
@@ -5966,6 +5996,23 @@ rl.on('line', (line) => {
         assert_eq!(payloads[0].file_name, "screen.png");
         assert_eq!(payloads[1].file_name, "spec.pdf");
         assert!(files.is_empty());
+
+        // forward_attachments: false suppresses implicit context attachment forwarding
+        let (files_off, payloads_off) = eng.collect_subagent_media(
+            &ctx,
+            Some(&json!({ "forward_attachments": false, "files": ["src/lib.rs"] })),
+        );
+        assert_eq!(files_off, vec!["src/lib.rs".to_string()]);
+        assert!(payloads_off.is_empty());
+
+        // explicit attachments selects only the named attachment
+        let (files_sel, payloads_sel) = eng.collect_subagent_media(
+            &ctx,
+            Some(&json!({ "attachments": ["spec.pdf"] })),
+        );
+        assert!(files_sel.is_empty());
+        assert_eq!(payloads_sel.len(), 1);
+        assert_eq!(payloads_sel[0].file_name, "spec.pdf");
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
