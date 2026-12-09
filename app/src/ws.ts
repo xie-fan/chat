@@ -49,7 +49,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AcpBootstrap, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, WsOut } from "./types";
+import type { AcpBootstrap, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -66,6 +66,8 @@ const appliedGen: Record<BootstrapDomain, number> = {
   acp: 0,
 };
 let supervisorEventGen = 0;
+let supervisorGlobalEventGen = 0;
+const supervisorEventGenById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
@@ -216,6 +218,8 @@ export function stopWs() {
   appliedGen.supervisors = invalidatedGen;
   appliedGen.acp = invalidatedGen;
   supervisorEventGen++;
+  supervisorGlobalEventGen = 0;
+  supervisorEventGenById.clear();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -358,13 +362,56 @@ async function connect() {
   sock.onerror = () => sock.close();
 }
 
+function supervisorEventId(data: unknown): string | null {
+  if (!data || typeof data !== "object") return null;
+  const d = data as Record<string, unknown>;
+  if (typeof d.bot_user_id === "string" && d.bot_user_id) return d.bot_user_id;
+  if (d.supervisor && typeof d.supervisor === "object") {
+    const id = (d.supervisor as Record<string, unknown>).bot_user_id;
+    if (typeof id === "string" && id) return id;
+  }
+  return null;
+}
+
+function mergeSupervisorsSnapshot(
+  current: SupervisorView[],
+  incoming: SupervisorView[],
+  supEvGen: number,
+): SupervisorView[] {
+  if (supervisorGlobalEventGen > supEvGen) {
+    return current;
+  }
+  if (supervisorEventGenById.size === 0) {
+    return incoming;
+  }
+  const currentById = new Map(current.map((x) => [x.bot_user_id, x]));
+  const result: SupervisorView[] = [];
+  const seen = new Set<string>();
+  for (const sup of incoming) {
+    const id = sup.bot_user_id;
+    seen.add(id);
+    if ((supervisorEventGenById.get(id) ?? 0) > supEvGen) {
+      const live = currentById.get(id);
+      if (live) result.push(live);
+    } else {
+      result.push(sup);
+    }
+  }
+  for (const cur of current) {
+    const id = cur.bot_user_id;
+    if (!seen.has(id) && (supervisorEventGenById.get(id) ?? 0) > supEvGen) {
+      result.push(cur);
+    }
+  }
+  return result;
+}
+
 function applyBootstrapResult(bs: BootstrapResult, gen: number, supEvGen: number) {
   const applyMe = bs.me !== undefined && gen >= appliedGen.me;
   const applySupervisors =
     bs.supervisors !== undefined &&
     !bs.degraded?.includes("supervisors") &&
-    gen >= appliedGen.supervisors &&
-    supEvGen === supervisorEventGen;
+    gen >= appliedGen.supervisors;
   const applyConvs = bs.conversations !== undefined && gen >= appliedGen.conversations;
   const applyFriends = bs.friends !== undefined && gen >= appliedGen.friends;
   const applyRequests = bs.requests !== undefined && gen >= appliedGen.requests;
@@ -392,7 +439,10 @@ function applyBootstrapResult(bs: BootstrapResult, gen: number, supEvGen: number
       };
     }
     if (applySupervisors && bs.supervisors !== undefined) {
-      next = { ...next, supervisors: bs.supervisors };
+      next = {
+        ...next,
+        supervisors: mergeSupervisorsSnapshot(next.supervisors, bs.supervisors, supEvGen),
+      };
     }
     if (applyConvs && bs.conversations !== undefined) {
       next = {
@@ -443,11 +493,13 @@ export async function refreshSupervisors(): Promise<boolean> {
   const gen = ++domainGen;
   const supEvGen = supervisorEventGen;
   const list = await supervisors.list();
-  if (sess !== session() || gen < appliedGen.supervisors || supEvGen !== supervisorEventGen) {
+  if (sess !== session() || gen < appliedGen.supervisors) {
     return false;
   }
   appliedGen.supervisors = gen;
-  setState({ supervisors: list });
+  setState((s) => ({
+    supervisors: mergeSupervisorsSnapshot(s.supervisors, list, supEvGen),
+  }));
   return true;
 }
 
@@ -505,6 +557,7 @@ export function runBootstrap(): Promise<void> {
 async function afterOpen(sock: WebSocket, gen: number) {
   const alive = () =>
     !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
+  if (!alive()) return;
   // 1. 先立即恢复 WS 队列：重发待发消息并同步已缓存会话的 seq，避免慢目录/慢 bootstrap 延迟待发消息
   const s = getState();
   syncInflight.clear(); // 旧 socket 上的未完成 sync 随连接作废
@@ -764,8 +817,14 @@ function dispatch(f: WsOut) {
           isStale: () => stopped || connGen !== wsGen,
         }).catch(() => {});
       } else {
+        if (f.event === "host_deleted") {
+          appliedGen.acp = ++domainGen;
+        }
         if (f.event.startsWith("supervisor_")) {
-          supervisorEventGen++;
+          const evGen = ++supervisorEventGen;
+          const supId = supervisorEventId(f.data);
+          if (supId) supervisorEventGenById.set(supId, evGen);
+          else supervisorGlobalEventGen = evGen;
         }
         setState((cur) => applyAcpEvent(cur, f.event, f.data));
       }

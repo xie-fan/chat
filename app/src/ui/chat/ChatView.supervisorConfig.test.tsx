@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, convs, saveSession, supervisors } from "../../api";
 import { getState, resetSessionState, setState } from "../../store";
 import type { AcpHost, ConversationView, SupervisorView, UserPublic } from "../../types";
+import { refreshAcpBootstrap } from "../../ws";
 import ChatView from "./ChatView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -570,6 +571,128 @@ describe("ChatView supervisor DM config button on Web/Android", () => {
     });
     expect(acpSpy).toHaveBeenCalledTimes(2);
     expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1"]);
+    const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
+  });
+
+  it("shares monotonic ACP generation between ws.ts refreshAcpBootstrap and ChatView on-demand acp.bootstrap", async () => {
+    const supPeerB: UserPublic = {
+      id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const supConvB: ConversationView = {
+      ...supConv,
+      id: "conv-sup-dm-b",
+      peer: supPeerB,
+    };
+    const supViewB: SupervisorView = {
+      ...supView,
+      bot_user_id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      host_id: "host-2",
+      host_name: "LinuxBox",
+    };
+    const authorizedHostB: AcpHost = {
+      ...authorizedHost,
+      id: "host-2",
+      name: "LinuxBox",
+      os: "linux",
+      supervisor: {
+        bot_user_id: supViewB.bot_user_id,
+        username: supViewB.username,
+        display_name: supViewB.display_name,
+        driver_kind: supViewB.driver_kind,
+        disabled: false,
+      },
+    };
+
+    let resolveChatViewReq!: (val: {
+      settings: { default_permission: "ask" };
+      hosts: AcpHost[];
+      agents: [];
+      workspaces: [];
+      sessions: [];
+    }) => void;
+    let resolveWsReq!: (val: {
+      settings: { default_permission: "ask" };
+      hosts: AcpHost[];
+      agents: [];
+      workspaces: [];
+      sessions: [];
+    }) => void;
+
+    const acpSpy = vi
+      .spyOn(acp, "bootstrap")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveChatViewReq = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveWsReq = resolve;
+          }),
+      );
+
+    setState({
+      me,
+      conversations: [supConv, supConvB],
+      activeConv: supConv.id,
+      supervisors: [supView, supViewB],
+      acpHosts: [],
+      acpLoaded: false,
+      wsReady: true,
+      historyLoaded: { [supConv.id]: true, [supConvB.id]: true },
+      messages: { [supConv.id]: [], [supConvB.id]: [] },
+    });
+
+    // 1. ChatView starts on-demand acp.bootstrap (#1, delayed)
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+
+    // 2. ws.ts starts a newer refreshAcpBootstrap (#2) and resolves first with [host-1, host-2]
+    const wsRefreshP = refreshAcpBootstrap();
+    expect(acpSpy).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveWsReq({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost, authorizedHostB],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+      const res = await wsRefreshP;
+      expect(res.applied).toBe(true);
+    });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1", "host-2"]);
+
+    // 3. Delayed earlier ChatView request (#1) resolves later with only [host-1] -> must NOT overwrite #2
+    await act(async () => {
+      resolveChatViewReq({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+    });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1", "host-2"]);
+
+    // Switching to supervisor B still shows config button because host-2 was preserved
+    await act(async () => {
+      setState({ activeConv: supConvB.id });
+    });
     const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
     expect(btn).not.toBeNull();
     expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");

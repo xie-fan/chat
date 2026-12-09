@@ -1121,4 +1121,202 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts.map((h) => h.id)).toEqual(["h2"]);
     expect(getState().acpSettings.default_permission).toBe("auto_read");
   });
+
+  it("merges HTTP supervisors snapshot per supervisor ID when WS supervisor_upserted updates B during cold-start HTTP [A, B]", async () => {
+    setState({ supervisors: [] });
+    const makeSup = (id: string, name: string) => ({
+      bot_user_id: id,
+      username: id,
+      display_name: name,
+      host_id: `h-${id}`,
+      host_name: `Host ${id}`,
+      host_online: true,
+      my_role: "owner" as const,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // While HTTP [A, B] is in flight, WS delivers supervisor_upserted for B (with updated display_name)
+    sock.frame({
+      type: "acp_event",
+      event: "supervisor_upserted",
+      data: { supervisor: makeSup("sup-b", "B Live Updated") },
+    });
+    expect(getState().supervisors.map((s) => `${s.bot_user_id}:${s.display_name}`)).toEqual([
+      "sup-b:B Live Updated",
+    ]);
+
+    // Cold-start HTTP [A, B (stale)] resolves -> must keep A from HTTP AND updated B from WS
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [makeSup("sup-a", "A From HTTP"), makeSup("sup-b", "B Stale HTTP")],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().supervisors.map((s) => `${s.bot_user_id}:${s.display_name}`)).toEqual([
+      "sup-a:A From HTTP",
+      "sup-b:B Live Updated",
+    ]);
+  });
+
+  it("merges HTTP supervisors snapshot per supervisor ID when WS supervisor_deleted removes A during HTTP [A, B]", async () => {
+    const makeSup = (id: string, name: string) => ({
+      bot_user_id: id,
+      username: id,
+      display_name: name,
+      host_id: `h-${id}`,
+      host_name: `Host ${id}`,
+      host_online: true,
+      my_role: "owner" as const,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    });
+    setState({ supervisors: [makeSup("sup-a", "A Cached"), makeSup("sup-b", "B Cached")] });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // While HTTP [A, B] is in flight, WS delivers supervisor_deleted for A
+    sock.frame({
+      type: "acp_event",
+      event: "supervisor_deleted",
+      data: { bot_user_id: "sup-a", host_id: "h-sup-a" },
+    });
+    expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["sup-b"]);
+
+    // Stale HTTP [A, B] resolves -> must NOT re-add deleted A, while updating B
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [makeSup("sup-a", "A Stale"), makeSup("sup-b", "B Fresh")],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().supervisors.map((s) => `${s.bot_user_id}:${s.display_name}`)).toEqual([
+      "sup-b:B Fresh",
+    ]);
+  });
+
+  it("invalidates in-flight desktop ACP degraded retry on WS host_deleted so a revoked host is never resurrected", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const host1 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+    };
+    setState({ acpHosts: [host1], acpLoaded: true });
+
+    let acpRetryCount = 0;
+    let resolveOldRetry!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        // Both boot bootstrap (#1) and post-open bootstrap (#2) return degraded: ["acp"]
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+          degraded: ["acp"],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap?include_turns=0")) {
+        acpRetryCount++;
+        if (acpRetryCount === 1) {
+          // Old boot degraded retry stays in flight
+          return new Promise<Response>((resolve) => {
+            resolveOldRetry = resolve;
+          });
+        }
+        // Newer post-open degraded retry fails
+        return Promise.resolve(new Response("acp retry failed", { status: 500 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. Desktop boot bootstrap degrades -> old ACP retry is in flight
+    await runBootstrap();
+    expect(acpRetryCount).toBe(1);
+    expect(resolveOldRetry).toBeTypeOf("function");
+
+    // 2. WS opens -> newer bootstrap degrades and its retry fails (500)
+    const sock = await open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acpRetryCount).toBe(2);
+
+    // 3. WS delivers host_deleted removing h1
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1" },
+    });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual([]);
+
+    // 4. Old pre-revocation ACP retry resolves with h1 -> must be discarded, h1 must NOT be restored
+    resolveOldRetry(Response.json({
+      settings: { default_permission: "ask" },
+      hosts: [host1],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual([]);
+  });
 });
