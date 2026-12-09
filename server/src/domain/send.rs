@@ -402,9 +402,11 @@ pub(crate) async fn write_message(
         }
         let mut json = rec.json.clone();
         rewrite_attachment_ids(&mut json, &map);
-        sqlx::query("UPDATE messages SET record = $2 WHERE id = $1")
+        let preview = record_preview(&json).map(sqlx::types::Json);
+        sqlx::query("UPDATE messages SET record = $2, record_preview = $3 WHERE id = $1")
             .bind(message_id)
             .bind(&json)
+            .bind(preview)
             .execute(&mut **tx)
             .await?;
     }

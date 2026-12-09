@@ -173,14 +173,14 @@ pub struct AttachmentView {
 
 /// 聊天记录卡片预览（MF1）：列表/WS 帧里只带这个摘要，完整快照走 GET /messages/{id}/record。
 /// items 最多前 4 条，每条 text 截 60 字；永不含附件 id。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordPreviewItem {
     pub sender_name: String,
     pub kind: String,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordPreview {
     pub title: String,
     pub count: i64,

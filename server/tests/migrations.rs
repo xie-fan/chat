@@ -86,6 +86,17 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
         include_str!("../migrations/0041_bot_delivery.sql"),
         include_str!("../migrations/0042_acp_workspace.sql"),
         include_str!("../migrations/0043_acp_hardening.sql"),
+        include_str!("../migrations/0044_android_fcm.sql"),
+        include_str!("../migrations/0045_acp_turn_activity.sql"),
+        include_str!("../migrations/0046_restore_recovery.sql"),
+        include_str!("../migrations/0047_acp_run_identity.sql"),
+        include_str!("../migrations/0048_acp_snapshot_import.sql"),
+        include_str!("../migrations/0049_attachment_upload_retry.sql"),
+        include_str!("../migrations/0050_host_scoped_auth.sql"),
+        include_str!("../migrations/0051_acp_host_grants.sql"),
+        include_str!("../migrations/0052_machine_supervisors.sql"),
+        include_str!("../migrations/0053_host_first_supervisor.sql"),
+        include_str!("../migrations/0054_record_preview.sql"),
     ] {
         sqlx::raw_sql(script).execute(&pool).await.unwrap();
     }
@@ -420,7 +431,20 @@ async fn upgrade_0040_chat_record() {
         .connect_with(options.database(db.name()))
         .await
         .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    for p in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() <= "0040_chat_record.sql")
+    {
+        sqlx::raw_sql(&std::fs::read_to_string(p).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 
     // 列与索引
     let cols: Vec<(String, String)> = sqlx::query_as(
@@ -738,6 +762,207 @@ async fn upgrade_0042_acp_workspace() {
         .await
         .unwrap();
         assert_eq!(cnt, 1, "0043 应创建索引 {idx_name}");
+    }
+
+    pool.close().await;
+}
+
+/// 0054：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
+#[tokio::test]
+async fn upgrade_0054_record_preview() {
+    let db = testdb::TempDb::create(&format!("chat_t_mig_{}", Uuid::new_v4().simple())).await;
+    let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.database(db.name()))
+        .await
+        .unwrap();
+
+    let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let (before, after): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0054");
+    for p in &before {
+        sqlx::raw_sql(&std::fs::read_to_string(p).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let u = Uuid::new_v4();
+    let conv = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'mig54','Mig54','x')")
+        .bind(u).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','G54',$2,10)",
+    )
+    .bind(conv)
+    .bind(u)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO memberships (conversation_id,user_id,role) VALUES ($1,$2,'owner')")
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let long_cjk = "这是一段超过六十个字符的中文测试正文用于验证数据库回填与Rust预览截断逻辑在UTF8多字节字符上的完全一致性不会错位也不会乱码尾巴";
+    let long_file = "一个超级长的附件文件名_0123456789_abcdefghijklmnopqrstuvwxyz_超过六十字符截断测试.pdf";
+
+    // 1. 文本(>60字)、图片、语音、文件(>60字)、第5条(应被截掉)
+    let snap_media_and_trunc = serde_json::json!({
+        "v": 1,
+        "title": "群聊的聊天记录",
+        "source_kind": "group",
+        "count": 5,
+        "items": [
+            { "sender_name": "张三", "kind": "text", "content": long_cjk, "attachment": null, "record": null },
+            { "sender_name": "李四", "kind": "image", "content": "[图片]", "attachment": { "id": Uuid::new_v4(), "file_name": "a.png" }, "record": null },
+            { "sender_name": "王五", "kind": "audio", "content": "[语音]", "attachment": { "id": Uuid::new_v4(), "file_name": "v.ogg" }, "record": null },
+            { "sender_name": "赵六", "kind": "file", "content": "[文件]", "attachment": { "id": Uuid::new_v4(), "file_name": long_file }, "record": null },
+            { "sender_name": "第五人", "kind": "text", "content": "不应出现在预览中", "attachment": null, "record": null }
+        ]
+    });
+
+    // 2. 已撤回附件（attachment=null 退回 content）、嵌套 chat_record（有标题 + 损坏无 record）
+    let snap_recalled_and_nested = serde_json::json!({
+        "v": 1,
+        "title": "A 和 B 的聊天记录",
+        "source_kind": "dm",
+        "count": 4,
+        "items": [
+            { "sender_name": "A", "kind": "image", "content": "[已撤回的附件]", "attachment": null, "record": null },
+            { "sender_name": "B", "kind": "file", "content": "保留的说明文字", "attachment": null, "record": null },
+            { "sender_name": "A", "kind": "chat_record", "content": "[聊天记录]", "attachment": null, "record": { "v": 1, "title": "子聊天记录标题", "count": 2, "items": [] } },
+            { "sender_name": "B", "kind": "chat_record", "content": "[聊天记录]", "attachment": null, "record": null }
+        ]
+    });
+
+    // 3. 空 items 与缺失 count
+    let snap_empty = serde_json::json!({
+        "v": 1,
+        "title": "空记录",
+        "items": []
+    });
+
+    // 4. 损坏快照（缺少 title → NULL）
+    let snap_malformed = serde_json::json!({
+        "v": 1,
+        "count": 1,
+        "items": []
+    });
+
+    // 5. 已撤回的 chat_record（messages.record_preview 仍回填，但 message_views 必须掩 NULL）
+    let snap_deleted = serde_json::json!({
+        "v": 1,
+        "title": "已撤回记录",
+        "count": 1,
+        "items": [
+            { "sender_name": "A", "kind": "text", "content": "secret", "attachment": null, "record": null }
+        ]
+    });
+
+    let cases: [(i64, Option<serde_json::Value>, bool); 6] = [
+        (1, Some(snap_media_and_trunc), false),
+        (2, Some(snap_recalled_and_nested), false),
+        (3, Some(snap_empty), false),
+        (4, Some(snap_malformed), false),
+        (5, Some(snap_deleted), true),
+        (6, None, false),
+    ];
+
+    for (seq, rec, deleted) in &cases {
+        let kind = if rec.is_some() { "chat_record" } else { "text" };
+        sqlx::query(
+            "INSERT INTO messages (conversation_id, seq, sender_id, content, kind, record, deleted_at)
+             VALUES ($1, $2, $3, 'fallback', $4, $5, CASE WHEN $6 THEN now() ELSE NULL END)",
+        )
+        .bind(conv)
+        .bind(seq)
+        .bind(u)
+        .bind(kind)
+        .bind(rec)
+        .bind(deleted)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for p in &after {
+        sqlx::raw_sql(&std::fs::read_to_string(p).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // 列检查：messages.record_preview 为 jsonb；message_views 最后一列为 record_preview 且不再包含 record
+    let col_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns
+          WHERE table_name = 'messages' AND column_name = 'record_preview'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(col_type, "jsonb");
+
+    let last_col: String = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns
+          WHERE table_name = 'message_views'
+          ORDER BY ordinal_position DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(last_col, "record_preview");
+
+    let has_record_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'message_views' AND column_name = 'record')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!has_record_col, "message_views 不得再投影 messages.record");
+
+    // 逐条验证 SQL 回填结果与 Rust domain::record_preview 100% 一致，且墓碑在视图中被掩去
+    for (seq, rec, deleted) in &cases {
+        let expected = rec.as_ref().and_then(domain::record_preview);
+        let stored: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
+            sqlx::query_scalar(
+                "SELECT record_preview FROM messages WHERE conversation_id = $1 AND seq = $2",
+            )
+            .bind(conv)
+            .bind(seq)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.map(|j| j.0),
+            expected,
+            "seq={seq} SQL 回填与 Rust domain::record_preview 不一致"
+        );
+
+        let view_preview: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
+            sqlx::query_scalar(
+                "SELECT record_preview FROM message_views WHERE conversation_id = $1 AND seq = $2",
+            )
+            .bind(conv)
+            .bind(seq)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let expected_view = if *deleted { None } else { expected };
+        assert_eq!(
+            view_preview.map(|j| j.0),
+            expected_view,
+            "seq={seq} message_views.record_preview 不一致"
+        );
     }
 
     pool.close().await;

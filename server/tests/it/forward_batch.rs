@@ -1148,6 +1148,201 @@ async fn mf1_separate_idempotent_recall_between() {
     assert_eq!(forwarded.len(), 2, "不得出现重复转发行");
 }
 
+/// 0054 回归：text(>60字)、image、audio、file、已撤回附件、嵌套 chat_record 经写路径物化后，
+/// messages 列表、会话列表 last_message、WS sync、单条转发均与 domain::record_preview 完全一致。
+#[tokio::test]
+async fn mf1_materialized_record_preview_parity() {
+    let base = spawn().await;
+    let a = register(&base, &format!("mf1pa_{}", uniq())).await;
+    let b = register(&base, &format!("mf1pb_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let dm = dm_conv(&base, &a).await;
+    let selfc = self_conv(&base, &a).await["id"].as_str().unwrap().to_string();
+    let mut sa = ws_conn(&base, &a).await;
+
+    // 1. >60 字符文本
+    let long_txt = "一二三四五六七八九十".repeat(7);
+    let m_text = send_text(&mut sa, &dm, "p1", &long_txt).await;
+
+    // 2. 图片
+    let (st, img_att) = upload_att(&base, &dm, &a.access, "pic.png", "image/png", png_bytes()).await;
+    assert_eq!(st, 200);
+    let m_img = ws_send(
+        &mut sa,
+        &dm,
+        json!({"client_msg_id": "p2", "content": "", "attachment_id": img_att["id"]}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. 语音
+    let (st, aud_att) = upload_att(
+        &base,
+        &dm,
+        &a.access,
+        "voice.ogg",
+        "audio/ogg",
+        b"OggS\x00\x02dummy".to_vec(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let m_aud = ws_send(
+        &mut sa,
+        &dm,
+        json!({"client_msg_id": "p3", "content": "", "attachment_id": aud_att["id"]}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. 文件
+    let (st, file_att) = upload_att(
+        &base,
+        &dm,
+        &a.access,
+        "季度报告_2026.pdf",
+        "application/pdf",
+        b"%PDF-1.4\n".to_vec(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let m_file = ws_send(
+        &mut sa,
+        &dm,
+        json!({"client_msg_id": "p4", "content": "", "attachment_id": file_att["id"]}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 合并前 4 条（text/image/audio/file）→ selfc，同时作为嵌套源
+    let r = post_batch(
+        &base,
+        &a,
+        &dm,
+        &[m_text.clone(), m_img.clone(), m_aud.clone(), m_file.clone()],
+        std::slice::from_ref(&selfc),
+        "merged",
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let rid1 = r.json::<Value>().await.unwrap()["results"][0]["message_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5. 已撤回附件消息（先发附件再撤回附件行），以及嵌套 chat_record
+    let (st, rec_att) = upload_att(
+        &base,
+        &selfc,
+        &a.access,
+        "gone.png",
+        "image/png",
+        png_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rec_att_id = rec_att["id"].as_str().unwrap().to_string();
+    let m_recalled_att = ws_send(
+        &mut sa,
+        &selfc,
+        json!({"client_msg_id": "p5", "content": "", "attachment_id": rec_att_id}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 标记附件已撤回（模拟已被清理/撤回的附件条目）
+    let p = pool().await;
+    sqlx::query("UPDATE attachments SET recalled_at = now() WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&rec_att_id).unwrap())
+        .execute(&p)
+        .await
+        .unwrap();
+
+    // 把已撤回附件 + 嵌套 chat_record 合并转发到 dm
+    let r = post_batch(
+        &base,
+        &a,
+        &selfc,
+        &[m_recalled_att, rid1.clone()],
+        std::slice::from_ref(&dm),
+        "merged",
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let rid2 = r.json::<Value>().await.unwrap()["results"][0]["message_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 验证两条记录在 messages 列表、conversations 列表、WS sync 中的 record_preview
+    // 与 domain::record_preview(&full_snapshot) 完全一致
+    for (conv, rid) in [(&selfc, &rid1), (&dm, &rid2)] {
+        let full = get_record(&base, &a, rid).await.json::<Value>().await.unwrap();
+        let expected = serde_json::to_value(
+            chat_server::domain::record_preview(&full).expect("valid snapshot"),
+        )
+        .unwrap();
+
+        let page = conv_messages(&base, &a, conv).await;
+        let msg = page.iter().find(|m| m["id"] == *rid).unwrap();
+        assert_eq!(msg["record_preview"], expected);
+
+        // 会话列表 last_message
+        let convs: Vec<Value> = c_get(&base, &a, "/v1/conversations")
+            .await
+            .json()
+            .await
+            .unwrap();
+        let c = convs.iter().find(|c| c["id"] == *conv).unwrap();
+        if c["last_message"]["id"] == *rid {
+            assert_eq!(c["last_message"]["record_preview"], expected);
+        }
+
+        // WS sync
+        sa.send(WsMsg::Text(
+            json!({"type": "sync", "conversation_id": conv, "last_seq": 0})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let synced = next_of(&mut sa, "sync_messages").await;
+        let sm = synced["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == *rid)
+            .unwrap();
+        assert_eq!(sm["record_preview"], expected);
+    }
+
+    // 单条转发 chat_record（验证 forward_message 直读 messages.record）
+    let fwd = post_forward(
+        &base,
+        &a,
+        &rid2,
+        std::slice::from_ref(&selfc),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(fwd.status(), 200);
+    let fwd_msg = &fwd.json::<Value>().await.unwrap()["results"][0]["message"];
+    let full2 = get_record(&base, &a, &rid2).await.json::<Value>().await.unwrap();
+    let expected2 = serde_json::to_value(
+        chat_server::domain::record_preview(&full2).expect("valid snapshot"),
+    )
+    .unwrap();
+    assert_eq!(fwd_msg["record_preview"], expected2);
+}
+
 async fn c_get(base: &str, u: &TestUser, path: &str) -> reqwest::Response {
     http()
         .get(format!("{base}{path}"))

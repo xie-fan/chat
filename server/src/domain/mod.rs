@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::model::{
     AttachmentView, ConversationPref, CreatePollReq, MessageView, PollOptionView, PollView,
-    PrefUpdateReq, ReactionView, ReplyPreview, SkipMap,
+    PrefUpdateReq, ReactionView, RecordPreview, ReplyPreview, SkipMap,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
@@ -228,8 +228,8 @@ pub struct MsgViewRow {
     // 撤回（0039）：撤回者 id 与展示名（deleted_by 的 JOIN 展开）
     pub recalled_by: Option<Uuid>,
     pub recalled_by_name: Option<String>,
-    // 聊天记录（0040）：完整 jsonb 快照（墓碑为 NULL）；REST/WS 只暴露 into_view 派的 preview
-    pub record: Option<sqlx::types::Json<serde_json::Value>>,
+    // 聊天记录（0054）：物化的卡片预览（墓碑为 NULL）；完整快照仅直读 messages.record
+    pub record_preview: Option<sqlx::types::Json<RecordPreview>>,
 }
 
 impl MsgViewRow {
@@ -278,7 +278,7 @@ impl MsgViewRow {
                 })
                 .collect(),
             poll: self.poll.map(|j| j.0.into_view(viewer)),
-            record_preview: self.record.and_then(|j| record_preview(&j.0)),
+            record_preview: self.record_preview.map(|j| j.0),
             created_at: self.created_at,
             sender_avatar_version: self.sender_avatar_version,
             sender_has_avatar: self.sender_has_avatar,
