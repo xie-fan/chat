@@ -3766,4 +3766,147 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(exhaustedResult).toBeNull();
     expect(getState().hostGrants.h1).toBeUndefined();
   });
+
+  it("applies concurrent single-member local grant patches out of order and surfaces fallback refresh errors (#4852791812)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01T00:02:00Z" },
+    ];
+    let getCount = 0;
+    let failNextGet = false;
+    let bootstrapSupVersion = 1;
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [
+            {
+              bot_user_id: "sup-1",
+              host_id: "h1",
+              host_name: "Host 1",
+              host_online: true,
+              my_role: "owner",
+              grant_version: bootstrapSupVersion,
+              name: "Sup",
+              username: "sup_1",
+              avatar_version: 0,
+              has_avatar: false,
+            },
+          ],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (failNextGet) {
+          return Promise.resolve(new Response(JSON.stringify({ code: "internal", message: "db error" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }));
+        }
+        return Promise.resolve(new Response(JSON.stringify(v1Grants), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": "1" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    const initial = await refreshHostGrants("h1");
+    expect(initial).toEqual(v1Grants);
+    expect(getCount).toBe(1);
+
+    // WS disconnects and fallback GET would return 500
+    sock.close();
+    failNextGet = true;
+
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+
+    // Carol's v3 response arrives first
+    let carolRefresh: Promise<HostGrantView[] | null> | null = null;
+    const carolApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 3,
+        beforeFetchGen,
+        targetUserId: carol.id,
+        onRefresh: (p) => { carolRefresh = p; },
+      },
+    );
+    expect(carolApplied).toBe(true);
+    expect(carolRefresh).toBeNull();
+
+    // Mate's concurrent v2 response arrives second -> MUST still apply (different member!) without needing fallback GET
+    let mateRefresh: Promise<HostGrantView[] | null> | null = null;
+    const mateApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 2,
+        beforeFetchGen,
+        targetUserId: mate.id,
+        onRefresh: (p) => { mateRefresh = p; },
+      },
+    );
+    expect(mateApplied).toBe(true);
+    expect(mateRefresh).toBeNull();
+    expect(getCount).toBe(1);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("operator");
+
+    // Same-member stale receipt (Mate v2 again after Mate v4) -> MUST be discarded
+    const mateV4Applied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "owner" } : g)),
+      { version: 4, beforeFetchGen, targetUserId: mate.id },
+    );
+    expect(mateV4Applied).toBe(true);
+    const mateStaleApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "viewer" } : g)),
+      { version: 3, beforeFetchGen, targetUserId: mate.id },
+    );
+    expect(mateStaleApplied).toBe(false);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
+
+    // External v5 summary arrives -> a delayed v4 write for Carol cannot be applied blindly;
+    // fallback refresh is passed to onRefresh and its 500 failure is NOT silently swallowed
+    bootstrapSupVersion = 5;
+    await runBootstrap();
+    let externalRefresh: Promise<HostGrantView[] | null> | null = null;
+    const carolBehindExternal = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "viewer" } : g)),
+      {
+        version: 4,
+        beforeFetchGen,
+        targetUserId: carol.id,
+        onRefresh: (p) => { externalRefresh = p; },
+      },
+    );
+    expect(carolBehindExternal).toBe(false);
+    expect(externalRefresh).not.toBeNull();
+    await expect(externalRefresh!).rejects.toThrow();
+  });
 });

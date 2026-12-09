@@ -88,6 +88,21 @@ export default function HostGrantsModal({
     }
   };
 
+  const settlePatchRefresh = async (
+    syncPromise: Promise<HostGrantView[] | null> | null,
+    actionDoneText: string,
+  ) => {
+    if (!syncPromise) return;
+    try {
+      const synced = await syncPromise;
+      if (synced === null) {
+        setErr(`${actionDoneText}，但未能同步最新授权列表，请重试`);
+      }
+    } catch (e) {
+      setErr(`${actionDoneText}，但同步最新授权列表失败：${formatGrantError(e, "请重试")}`);
+    }
+  };
+
   const addMember = async (user: UserPublic) => {
     setBusyId(user.id);
     setErr("");
@@ -96,14 +111,23 @@ export default function HostGrantsModal({
     const beforeSess = session();
     try {
       const { grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole);
+      let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
         beforeEvGen,
         beforeSess,
         (prev) => [...prev.filter((g) => g.user.id !== user.id), added],
-        { version, beforeFetchGen },
+        {
+          version,
+          beforeFetchGen,
+          targetUserId: user.id,
+          onRefresh: (p) => {
+            syncPromise = p;
+          },
+        },
       );
       setCandidates((prev) => prev?.filter((u) => u.id !== user.id) ?? null);
+      await settlePatchRefresh(syncPromise, "已添加成员授权");
     } catch (e) {
       setErr(formatGrantError(e, "添加授权失败"));
     } finally {
@@ -119,13 +143,22 @@ export default function HostGrantsModal({
     const beforeSess = session();
     try {
       const { grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role);
+      let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
         beforeEvGen,
         beforeSess,
         (prev) => prev.map((g) => (g.user.id === userId ? updated : g)),
-        { version, beforeFetchGen },
+        {
+          version,
+          beforeFetchGen,
+          targetUserId: userId,
+          onRefresh: (p) => {
+            syncPromise = p;
+          },
+        },
       );
+      await settlePatchRefresh(syncPromise, "角色已修改");
     } catch (e) {
       setErr(formatGrantError(e, "修改角色失败"));
     } finally {
@@ -141,13 +174,22 @@ export default function HostGrantsModal({
     const beforeSess = session();
     try {
       const { version } = await acp.deleteGrantWithVersion(host.id, userId);
+      let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
         beforeEvGen,
         beforeSess,
         (prev) => prev.filter((g) => g.user.id !== userId),
-        { version, beforeFetchGen },
+        {
+          version,
+          beforeFetchGen,
+          targetUserId: userId,
+          onRefresh: (p) => {
+            syncPromise = p;
+          },
+        },
       );
+      await settlePatchRefresh(syncPromise, "已移除授权");
     } catch (e) {
       setErr(formatGrantError(e, "移除授权失败"));
     } finally {

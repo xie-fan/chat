@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acp } from "../../api";
 import { resetSessionState, setState } from "../../store";
 import type { AcpHost, HostGrantView, UserPublic } from "../../types";
 import * as ws from "../../ws";
@@ -110,5 +111,102 @@ describe("HostGrantsModal", () => {
 
     expect(el.textContent).toContain("暂无授权记录");
     expect(el.textContent).not.toContain("未能加载授权列表");
+  });
+
+  it("applies concurrent role edits for Mate (v2) and Carol (v3) out of order when WS is disconnected (#4852791812)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const carol: UserPublic = { ...me, id: "u3", username: "carol", display_name: "Carol" };
+    const initialGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+    vi.spyOn(ws, "refreshHostGrants")
+      .mockImplementationOnce(async (hostId) => {
+        setState((cur) => ({
+          hostGrants: { ...cur.hostGrants, [hostId]: initialGrants },
+          hostGrantVersions: { ...(cur.hostGrantVersions ?? {}), [hostId]: 1 },
+        }));
+        return initialGrants;
+      })
+      .mockRejectedValue(new Error("HTTP 500"));
+
+    let resolveMate!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let resolveCarol!: (v: { grant: HostGrantView; version: number | null }) => void;
+    vi.spyOn(acp, "upsertGrantWithVersion").mockImplementation((_hostId, userId) => {
+      if (userId === mate.id) return new Promise((r) => { resolveMate = r; });
+      return new Promise((r) => { resolveCarol = r; });
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    const carolSelect = el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement;
+    expect(mateSelect.value).toBe("viewer");
+    expect(carolSelect.value).toBe("viewer");
+
+    // Start both edits concurrently
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(carolSelect, "operator");
+      carolSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // Carol (v3) resolves first, then Mate (v2) resolves second
+    await act(async () => {
+      resolveCarol({
+        grant: { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+        version: 3,
+      });
+    });
+    await act(async () => {
+      resolveMate({
+        grant: { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+        version: 2,
+      });
+    });
+
+    expect((el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect((el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect(el.querySelector(".auth-err")).toBeNull();
+  });
+
+  it("surfaces fallback sync failure in HostGrantsModal instead of silently swallowing it (#4852791812)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const initialGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+    vi.spyOn(ws, "refreshHostGrants").mockImplementationOnce(async (hostId) => {
+      setState((cur) => ({
+        hostGrants: { ...cur.hostGrants, [hostId]: initialGrants },
+      }));
+      return initialGrants;
+    });
+    vi.spyOn(acp, "upsertGrantWithVersion").mockResolvedValueOnce({
+      grant: { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+      version: 2,
+    });
+    vi.spyOn(ws, "applyLocalHostGrantsPatch").mockImplementationOnce((_hostId, _ev, _sess, _up, opts) => {
+      opts?.onRefresh?.(Promise.reject(new Error("server unavailable")));
+      return false;
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const errBanner = el.querySelector(".auth-err");
+    expect(errBanner?.textContent).toContain("同步最新授权列表失败");
+    expect(errBanner?.textContent).toContain("server unavailable");
   });
 });

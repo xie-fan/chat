@@ -74,13 +74,16 @@ let acpHostGlobalEventGen = 0;
 const acpHostEventGenById = new Map<string, number>();
 let acpHostGrantEventGen = 0;
 const acpHostGrantEventGenById = new Map<string, number>();
-// 分别追踪授权摘要版本（HTTP 快照 / host_upserted / supervisor_upserted / host_grants_updated）
-// 与完整成员列表版本（仅由 host_grants_updated 推进），避免同版本摘要挡掉尚未应用的完整成员列表
+// 分别追踪授权摘要版本（HTTP 快照 / host_upserted / supervisor_upserted / host_grants_updated / 本地写回执）、
+// 非本地补丁的外部摘要版本（用于判断单成员写回执是否可能被外部更高版本覆盖）
+// 与完整成员列表版本（仅由 host_grants_updated 或带版本的 GET /grants 推进），避免同版本摘要挡掉尚未应用的完整成员列表
 const acpHostGrantSummaryVersionById = new Map<string, number>();
+const acpHostGrantExternalSummaryVersionById = new Map<string, number>();
 const acpHostKnownRoleById = new Map<string, { role: AcpHost["my_role"]; version: number }>();
 // null 表示旧服务端无版本撤权通知：恢复显示须以新拉取的权威 HTTP 快照为准
 const acpHostDeletedVersionById = new Map<string, number | null>();
 const acpHostGrantListVersionById = new Map<string, number>();
+const hostGrantMemberVersionByHostId = new Map<string, Map<string, number>>();
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
 const hostGrantsLatestReqGenById = new Map<string, number>();
@@ -242,9 +245,11 @@ export function stopWs() {
   acpHostGrantEventGen++;
   acpHostGrantEventGenById.clear();
   acpHostGrantSummaryVersionById.clear();
+  acpHostGrantExternalSummaryVersionById.clear();
   acpHostKnownRoleById.clear();
   acpHostDeletedVersionById.clear();
   acpHostGrantListVersionById.clear();
+  hostGrantMemberVersionByHostId.clear();
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
   hostGrantsLatestReqGenById.clear();
@@ -409,11 +414,15 @@ function recordHostGrantSummaryVersion(
   hostId: string,
   version: unknown,
   role?: AcpHost["my_role"],
+  opts?: { localPatch?: boolean },
 ) {
   const v = validGrantVersion(version);
   if (v === null) return;
   if (v > (acpHostGrantSummaryVersionById.get(hostId) ?? 0)) {
     acpHostGrantSummaryVersionById.set(hostId, v);
+  }
+  if (!opts?.localPatch && v > (acpHostGrantExternalSummaryVersionById.get(hostId) ?? 0)) {
+    acpHostGrantExternalSummaryVersionById.set(hostId, v);
   }
   if (role !== undefined) {
     const prev = acpHostKnownRoleById.get(hostId);
@@ -864,23 +873,50 @@ export function applyLocalHostGrantsPatch(
   beforeGrantEvGen: number,
   beforeSession: number,
   updater: (prev: HostGrantView[]) => HostGrantView[],
-  opts?: { version?: number | null; beforeFetchGen?: number },
+  opts?: {
+    version?: number | null;
+    beforeFetchGen?: number;
+    targetUserId?: string;
+    onRefresh?: (refreshPromise: Promise<HostGrantView[] | null>) => void;
+  },
 ): boolean {
   if (beforeSession !== session()) return false;
+  const triggerRefresh = () => {
+    const refreshP = refreshHostGrants(hostId);
+    if (opts?.onRefresh) opts.onRefresh(refreshP);
+    else void refreshP.catch(() => {});
+  };
   const version = validGrantVersion(opts?.version);
   if (version !== null) {
     const currentListVer = acpHostGrantListVersionById.get(hostId) ?? 0;
     const currentSummaryVer = acpHostGrantSummaryVersionById.get(hostId) ?? 0;
+    const currentExternalSummaryVer = acpHostGrantExternalSummaryVersionById.get(hostId) ?? 0;
     // 若已应用相同或更新版本的完整权威列表（来自 WS 或较新 GET），丢弃较旧/已涵盖的本地写回执
     if (version <= currentListVer) return false;
-    // 若已知服务端摘要版本更高，丢弃过期写回执并补拉最新权威列表以收敛
-    if (version < currentSummaryVer) {
-      void refreshHostGrants(hostId).catch(() => {});
+    if (opts?.targetUserId) {
+      const memberVersions = hostGrantMemberVersionByHostId.get(hostId);
+      const prevMemberVer = memberVersions?.get(opts.targetUserId) ?? 0;
+      // 同一成员已应用更新的本地写回执时，丢弃较旧回执
+      if (version <= prevMemberVer) return false;
+      // 仅当存在更高的外部摘要版本（非并发本地修改其他成员推高）时，无法确认该成员是否被外部改动，触发补拉
+      if (version < currentExternalSummaryVer) {
+        triggerRefresh();
+        return false;
+      }
+      let perHost = memberVersions;
+      if (!perHost) {
+        perHost = new Map<string, number>();
+        hostGrantMemberVersionByHostId.set(hostId, perHost);
+      }
+      perHost.set(opts.targetUserId, version);
+    } else if (version < currentSummaryVer) {
+      // 未指定单成员目标时按宿主级摘要版本判旧，丢弃过期写回执并补拉最新权威列表以收敛
+      triggerRefresh();
       return false;
     }
-    // 记录摘要版本水位（不推进完整列表水位，确保同版本完整 WS/GET 仍可覆盖本地局部补丁），
-    // 同时推进本地写代次以作废已在途的旧 GET
-    recordHostGrantSummaryVersion(hostId, version);
+    // 记录摘要版本水位（不推进完整列表水位与外部摘要水位，确保同版本完整 WS/GET 仍可覆盖本地局部补丁，
+    // 且并发修改不同成员的写回执不会互相阻塞），同时推进本地写代次以作废已在途的旧 GET
+    recordHostGrantSummaryVersion(hostId, version, undefined, { localPatch: true });
   } else {
     if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) return false;
     if (
@@ -888,7 +924,7 @@ export function applyLocalHostGrantsPatch(
       (hostGrantsFetchGenById.get(hostId) ?? 0) > opts.beforeFetchGen
     ) {
       // 无版本号旧服务端：写入在途期间已有较新 GET/写入落地，不能盲目用旧写回执改写，触发重拉收敛
-      void refreshHostGrants(hostId).catch(() => {});
+      triggerRefresh();
       return false;
     }
   }
@@ -939,6 +975,7 @@ export async function refreshHostGrants(
       return null;
     }
     acpHostGrantListVersionById.set(hostId, version);
+    hostGrantMemberVersionByHostId.delete(hostId);
     const derived = deriveHostGrantFields(list, getState().me?.id);
     recordHostGrantSummaryVersion(hostId, version, derived.my_role);
     hostGrantsFetchGenById.set(hostId, reqGen);
@@ -1312,6 +1349,7 @@ function dispatch(f: WsOut) {
           // 允许尚未应用过的同版本完整列表（version === prevSummaryVer && version > prevListVer）刷新 hostGrants 缓存
           if (version <= prevListVer || version < prevSummaryVer) break;
           acpHostGrantListVersionById.set(hostId, version);
+          hostGrantMemberVersionByHostId.delete(hostId);
           const grants = (f.data as { grants?: HostGrantView[] } | null)?.grants;
           const derivedRole = Array.isArray(grants)
             ? deriveHostGrantFields(grants, getState().me?.id).my_role
@@ -1362,6 +1400,7 @@ function dispatch(f: WsOut) {
           else acpHostGlobalEventGen = evGen;
           if (f.event === "host_deleted" && hostId) {
             acpHostKnownRoleById.delete(hostId);
+            hostGrantMemberVersionByHostId.delete(hostId);
             const rawDeletedVer =
               f.data && typeof f.data === "object"
                 ? validGrantVersion(
