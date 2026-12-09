@@ -16,6 +16,26 @@ export default function CtxMenu(props: {
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x: props.x, y: props.y });
+  // 打开菜单时将焦点移入首个可聚焦菜单项，关闭时若焦点仍在菜单内/回落到 body 则还原
+  useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const menu = ref.current;
+    const first = menu?.querySelector<HTMLElement>(
+      'button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    );
+    first?.focus();
+    return () => {
+      if (
+        prev &&
+        prev.isConnected &&
+        (document.activeElement === document.body ||
+          document.activeElement === null ||
+          menu?.contains(document.activeElement))
+      ) {
+        prev.focus();
+      }
+    };
+  }, []);
   // Esc 关闭（MM2 fix3）：捕获阶段拦下 Escape——事件不再下沉到 textarea，
   // composer 的 Esc 处理（取消回复/编辑等）不会连发。菜单开着才挂。
   useEffect(() => {

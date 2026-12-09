@@ -45,22 +45,19 @@ export function ChatRecordCard({
         onOpen();
       }}
       actions={
-        <div className="rc-foot">
-          <span className="rc-tag">聊天记录</span>
-          {/* 移动端没有长按菜单（MM2 留给系统文本选择）：卡片自带 ⋯ 入口开动作面板 */}
-          <button
-            type="button"
-            className="record-more"
-            data-testid="record-more"
-            aria-label="更多操作"
-            onClick={(e) => {
-              e.stopPropagation();
-              onMore();
-            }}
-          >
-            ⋯
-          </button>
-        </div>
+        /* 移动端没有长按菜单（MM2 留给系统文本选择）：卡片自带 ⋯ 入口开动作面板 */
+        <button
+          type="button"
+          className="record-more"
+          data-testid="record-more"
+          aria-label="更多操作"
+          onClick={(e) => {
+            e.stopPropagation();
+            onMore();
+          }}
+        >
+          ⋯
+        </button>
       }
     >
       <div className="rc-title" title={title}>
@@ -76,6 +73,9 @@ export function ChatRecordCard({
         ))}
       </div>
       <div className="rc-divider" />
+      <div className="rc-foot">
+        <span className="rc-tag">聊天记录</span>
+      </div>
     </InteractiveRow>
   );
 }
@@ -158,11 +158,8 @@ function RecordRow({
     body = it.content ? <RichText text={it.content} mentions={false} /> : null;
   }
 
-  return (
-    <div
-      className={`rv-item ${clickable ? "clickable" : ""}`}
-      {...(clickable ? { "data-own-action": true } : {})}
-    >
+  const rowContent = (
+    <>
       <Avatar
         userId={it.sender_id}
         name={it.sender_name}
@@ -175,22 +172,26 @@ function RecordRow({
           <span className="rv-sender">{it.sender_name}</span>
           <span className="rv-time">{recordItemTime(it.created_at)}</span>
         </div>
-        {clickable && onOpen ? (
-          <button
-            type="button"
-            className="rv-item-body rv-item-trigger"
-            data-own-action=""
-            aria-label={triggerLabel}
-            onClick={onOpen}
-          >
-            {body}
-          </button>
-        ) : (
-          <div className="rv-item-body">{body}</div>
-        )}
+        <div className="rv-item-body">{body}</div>
       </div>
-    </div>
+    </>
   );
+
+  if (clickable && onOpen) {
+    return (
+      <button
+        type="button"
+        className="rv-item clickable rv-item-trigger"
+        data-own-action=""
+        aria-label={triggerLabel}
+        onClick={onOpen}
+      >
+        {rowContent}
+      </button>
+    );
+  }
+
+  return <div className="rv-item">{rowContent}</div>;
 }
 
 /**

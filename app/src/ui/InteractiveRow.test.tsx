@@ -318,6 +318,38 @@ describe("ChatView accessibility", () => {
     expect(srBtn.type).toBe("button");
     expect(accessibleName(srBtn)).toContain("needle match");
   });
+
+  it("opens message menu from plain-text message actions via keyboard and moves focus into CtxMenu", async () => {
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      activeConv: "c1",
+      messages: { c1: [sampleMsg({ id: "m-text", content: "纯文本消息" })] },
+      hasMore: { c1: false },
+      historyLoaded: { c1: true },
+    });
+
+    const el = await mount(<ChatView />);
+    const actions = el.querySelector<HTMLElement>('[data-testid="msg-hover-actions"]')!;
+    expect(actions).not.toBeNull();
+    const moreBtn = actions.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!;
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn.type).toBe("button");
+
+    await activateWithKey(moreBtn, "Enter");
+
+    const menu = document.querySelector<HTMLElement>(".ctx-menu")!;
+    expect(menu).not.toBeNull();
+    const firstItem = menu.querySelector<HTMLButtonElement>("button.ctx-item")!;
+    expect(document.activeElement).toBe(firstItem);
+
+    // Pressing Escape closes the menu and restores focus to the trigger button
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector(".ctx-menu")).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
+  });
 });
 
 describe("ChatScreen toast accessibility", () => {
@@ -382,6 +414,7 @@ describe("ChatRecordCard and ChatRecordView accessibility", () => {
     const el = await mount(<ChatRecordCard m={recordMsg} onOpen={onOpen} onMore={onMore} />);
     const card = el.querySelector<HTMLElement>('[data-testid="record-card"]')!;
     const trigger = card.querySelector<HTMLButtonElement>(".record-card-trigger")!;
+    const footTag = card.querySelector<HTMLElement>(".rc-tag")!;
     const moreBtn = card.querySelector<HTMLButtonElement>('[data-testid="record-more"]')!;
 
     expect(card.hasAttribute("data-own-action")).toBe(true);
@@ -389,16 +422,23 @@ describe("ChatRecordCard and ChatRecordView accessibility", () => {
     expect(trigger.tagName).toBe("BUTTON");
     expect(trigger.type).toBe("button");
     expect(accessibleName(trigger)).toContain("周末团建");
+    expect(trigger.contains(footTag)).toBe(true);
     expect(trigger.contains(moreBtn)).toBe(false);
     expect(card.querySelector("button button")).toBeNull();
 
+    // Clicking the footer tag ("聊天记录") triggers onOpen
+    await act(async () => {
+      footTag.click();
+    });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
     await activateWithKey(trigger, "Enter");
     await activateWithKey(trigger, " ");
-    expect(onOpen).toHaveBeenCalledTimes(2);
+    expect(onOpen).toHaveBeenCalledTimes(3);
 
     await activateWithKey(moreBtn, " ");
     expect(onMore).toHaveBeenCalledTimes(1);
-    expect(onOpen).toHaveBeenCalledTimes(2);
+    expect(onOpen).toHaveBeenCalledTimes(3);
   });
 
   it("renders native buttons for clickable RecordRow items and non-interactive divs for text and audio", async () => {
@@ -470,24 +510,35 @@ describe("ChatRecordCard and ChatRecordView accessibility", () => {
     expect(rows).toHaveLength(4);
 
     // Text row: non-interactive div
+    expect(rows[0]!.tagName).toBe("DIV");
     expect(rows[0]!.querySelector("button.rv-item-trigger")).toBeNull();
     expect(rows[0]!.querySelector("div.rv-item-body")!.textContent).toContain("纯文本消息");
 
     // Audio row: non-interactive div wrapper (AudioBubble's own button is not nested in another button)
+    expect(rows[1]!.tagName).toBe("DIV");
     expect(rows[1]!.querySelector("button.rv-item-trigger")).toBeNull();
     expect(rows[1]!.querySelector("button button")).toBeNull();
 
-    // File row: native button trigger
-    const fileBtn = rows[2]!.querySelector<HTMLButtonElement>("button.rv-item-trigger")!;
+    // File row: full-row native button trigger (clicking sender name or avatar also opens preview)
+    const fileBtn = rows[2] as HTMLButtonElement;
+    expect(fileBtn.tagName).toBe("BUTTON");
     expect(fileBtn.type).toBe("button");
+    expect(fileBtn.classList.contains("rv-item-trigger")).toBe(true);
     expect(fileBtn.hasAttribute("data-own-action")).toBe(true);
     expect(accessibleName(fileBtn)).toContain("spec.pdf");
+    await act(async () => {
+      fileBtn.querySelector<HTMLElement>(".rv-sender")!.click();
+    });
+    expect(onPreview).toHaveBeenCalledTimes(1);
     await activateWithKey(fileBtn, "Enter");
+    expect(onPreview).toHaveBeenCalledTimes(2);
     expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({ id: "a-doc" }));
 
-    // Nested record row: native button trigger
-    const nestedBtn = rows[3]!.querySelector<HTMLButtonElement>("button.rv-item-trigger")!;
+    // Nested record row: full-row native button trigger
+    const nestedBtn = rows[3] as HTMLButtonElement;
+    expect(nestedBtn.tagName).toBe("BUTTON");
     expect(nestedBtn.type).toBe("button");
+    expect(nestedBtn.classList.contains("rv-item-trigger")).toBe(true);
     expect(accessibleName(nestedBtn)).toContain("嵌套记录");
     await activateWithKey(nestedBtn, " ");
     expect(onPushLevel).toHaveBeenCalledWith(expect.objectContaining({ title: "嵌套记录" }));

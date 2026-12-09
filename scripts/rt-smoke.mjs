@@ -58,20 +58,32 @@ await send('Page.navigate', { url: BASE });
 await new Promise(r => setTimeout(r, 3500));
 console.log('page state:', await ev(`document.querySelector('.conv-list,.auth-card,.boot')?.className`));
 
-// 打开 DM 会话
-await ev(`[...document.querySelectorAll('.conv-item')].find(e=>e.textContent.includes('${B.u}'))?.click(), 'open'`);
+// 打开 DM 会话（点击实际会话按钮，并确认会话已打开）
+const clicked = await ev(`(() => {
+  const row = [...document.querySelectorAll('.conv-item')].find(e => e.textContent.includes('${B.u}'));
+  const btn = row?.querySelector('.conv-item-trigger') ?? (row?.tagName === 'BUTTON' ? row : null);
+  if (!btn) return false;
+  btn.click();
+  return true;
+})()`);
 await new Promise(r => setTimeout(r, 1200));
+const opened = await ev(`Boolean(
+  document.querySelector('.conv-item.on')?.textContent.includes('${B.u}') &&
+  document.querySelector('.msg-scroll') &&
+  document.querySelector('.chat-head')?.textContent.includes('${B.u}')
+)`);
+console.log('dm button clicked:', clicked, 'conversation opened:', opened);
 
 // B 发消息（WS）
 bws.send(JSON.stringify({ type: 'send_message', conversation_id: dm.id, client_msg_id: 'rt1', content: 'realtime-probe-msg' }));
 await new Promise(r => setTimeout(r, 1800));
 
-const found = await ev(`document.body.innerText.includes('realtime-probe-msg')`);
-console.log('message visible WITHOUT refresh:', found);
+const found = await ev(`Boolean(document.querySelector('.msg-scroll')?.innerText.includes('realtime-probe-msg'))`);
+console.log('message visible in timeline WITHOUT refresh:', found);
 console.log('B frames seen:', JSON.stringify(bFrames.map(f=>f.type)).slice(0,300));
 console.log('B saw A presence:', bFrames.some(f=>f.type==='presence'&&f.user_id===''+A.id&&f.online));
 console.log('B got own msg ack:', bFrames.filter(f=>f.type==='message_ack').length);
 await ev(`window.__wsdbg = performance.getEntriesByType('resource').filter(e=>e.name.includes('/ws')).map(e=>e.name)`);
 console.log('ws resources:', await ev('JSON.stringify(window.__wsdbg)'));
 console.log('=== console/exceptions ==='); errors.slice(0,8).forEach(e => console.log(' ', e)); if (!errors.length) console.log('  (none)');
-chrome.kill(); process.exit(0);
+chrome.kill(); process.exit(clicked && opened && found ? 0 : 1);

@@ -2479,7 +2479,11 @@ export default function ChatView() {
                           type="button"
                           title="更多"
                           aria-label="更多"
-                          onClick={(e) => openMenu(m, e.clientX, e.clientY)}
+                          onClick={(e) => {
+                            const r = e.currentTarget.getBoundingClientRect();
+                            const fromKey = e.clientX === 0 && e.clientY === 0;
+                            openMenu(m, fromKey ? r.left : e.clientX, fromKey ? r.bottom : e.clientY);
+                          }}
                         >
                           ···
                         </button>
