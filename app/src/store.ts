@@ -98,6 +98,8 @@ export interface AppState {
   /** Machine Supervisor Agent (ADR-003 Host-First) */
   supervisors: SupervisorView[];
   hostGrants: Record<string, HostGrantView[]>;
+  /** host_id -> hostGrants[host_id] 对应的服务端 grant_version；无版本写入（如 HTTP GET）会清除该条目 */
+  hostGrantVersions?: Record<string, number>;
   localAgents: LocalAgent[];
   modelProfiles: ModelProfile[];
   subagentIdentities: SubagentIdentity[];
@@ -155,6 +157,7 @@ const emptySessionData = () => ({
   activeAcpSessionId: null as string | null,
   supervisors: [] as SupervisorView[],
   hostGrants: {} as Record<string, HostGrantView[]>,
+  hostGrantVersions: {} as Record<string, number>,
   localAgents: [] as LocalAgent[],
   modelProfiles: [] as ModelProfile[],
   subagentIdentities: [] as SubagentIdentity[],
@@ -189,7 +192,26 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
   const me = p.me === undefined ? state.me : p.me;
   const avatars = p.avatars ?? state.avatars;
   const absorbed = me === state.me ? avatars : absorbAvatarUsers(avatars, [me]);
-  state = { ...state, ...p, ...(absorbed === avatars ? {} : { avatars: absorbed }) };
+  // hostGrants 与 hostGrantVersions 成对维护：若外部未携带版本地改写某主机的 hostGrants，
+  // 自动清除该主机的来源版本，避免无版本列表被误当作高版本参与摘要合并。
+  let hostGrantVersionsPatch: { hostGrantVersions: Record<string, number> } | undefined;
+  if (p.hostGrants !== undefined && p.hostGrantVersions === undefined) {
+    const prevVersions = state.hostGrantVersions ?? {};
+    let nextVersions: Record<string, number> | null = null;
+    for (const hostId of Object.keys(prevVersions)) {
+      if (p.hostGrants[hostId] !== state.hostGrants[hostId]) {
+        if (!nextVersions) nextVersions = { ...prevVersions };
+        delete nextVersions[hostId];
+      }
+    }
+    if (nextVersions) hostGrantVersionsPatch = { hostGrantVersions: nextVersions };
+  }
+  state = {
+    ...state,
+    ...p,
+    ...(absorbed === avatars ? {} : { avatars: absorbed }),
+    ...(hostGrantVersionsPatch ?? {}),
+  };
   listeners.forEach((l) => l());
   // 本地快照只关心会话数据变化；typing/online/toast 这类高频变更不落盘
   if (p.activeConv) touchRecent(p.activeConv);
@@ -1451,8 +1473,15 @@ export function applyAcpEvent(
                 : sup,
             )
           : s.supervisors;
+      const nextHostGrantVersions = { ...(s.hostGrantVersions ?? {}) };
+      if (version !== undefined) {
+        nextHostGrantVersions[hostId] = version;
+      } else {
+        delete nextHostGrantVersions[hostId];
+      }
       return {
         hostGrants: { ...s.hostGrants, [hostId]: grants },
+        hostGrantVersions: nextHostGrantVersions,
         ...(acpHosts !== s.acpHosts ? { acpHosts } : {}),
         ...(supervisors !== s.supervisors ? { supervisors } : {}),
       };

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, resetBootstrapFallback, saveSession } from "./api";
+import { clearSession, resetBootstrapFallback, saveSession, session } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
-import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
+import { applyLocalHostGrantsPatch, discardSend, getHostGrantEventGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -2569,5 +2569,234 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.is_team).toBe(false);
     expect(getState().acpHosts[0]?.owner_count).toBe(1);
     expect(getState().acpHosts[0]?.grant_version).toBe(3);
+  });
+
+  it("rejects stale unversioned HTTP listGrants response that straddles a newer WS host_grants_updated list", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const newMember = { ...me, id: "u-member", username: "member", display_name: "Member" };
+    const hostV1 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+      grant_version: 1,
+    };
+    const supV1 = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "owner" as const,
+      grant_version: 1,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "allowlist" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+
+    let resolveGrantsGet!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [supV1],
+          acp: {
+            settings: { default_permission: "ask" },
+            hosts: [hostV1],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          },
+        }));
+      }
+      if (url.endsWith("/acp/hosts/h1/grants")) {
+        return new Promise<Response>((resolve) => {
+          resolveGrantsGet = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(getState().acpHosts[0]?.my_role).toBe("owner");
+
+    // 1. Start unversioned HTTP GET /acp/hosts/h1/grants first (e.g. SupervisorConfigModal / HostGrantsModal)
+    const beforeMutationEvGen = getHostGrantEventGen("h1");
+    const beforeMutationSess = session();
+    const pendingGet = refreshHostGrants("h1");
+
+    // 2. While HTTP GET is in flight, WS delivers newer v2 host_grants_updated (me demoted to viewer)
+    const v2Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: newMember, role: "operator" as const, created_at: "2026-01-02" },
+    ];
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 2,
+        grants: v2Grants,
+      },
+    });
+    expect(getState().hostGrants.h1).toEqual(v2Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(2);
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+
+    // 3. Earlier unversioned HTTP GET finally resolves with stale v1 list (me still owner)
+    const staleV1Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+    ];
+    resolveGrantsGet(Response.json(staleV1Grants));
+    const applied = await pendingGet;
+    expect(applied).toBeNull();
+
+    // Must NOT overwrite newer WS list or its paired version
+    expect(getState().hostGrants.h1).toEqual(v2Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(2);
+
+    // Local mutation patch started before the WS update must also be rejected
+    expect(
+      applyLocalHostGrantsPatch("h1", beforeMutationEvGen, beforeMutationSess, () => staleV1Grants),
+    ).toBe(false);
+    expect(getState().hostGrants.h1).toEqual(v2Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(2);
+
+    // 4. Subsequent delayed v1 host_upserted still reconciles against authoritative v2 grants
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV1,
+          name: "Renamed Host",
+          my_role: "owner",
+          owner_count: 2,
+          is_team: true,
+          grant_version: 1,
+        },
+      },
+    });
+    expect(getState().acpHosts[0]?.name).toBe("Renamed Host");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+  });
+
+  it("clears paired hostGrantVersions on unversioned hostGrants writes so overlays never treat unversioned lists as higher version", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const hostV1 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+      grant_version: 1,
+    };
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+          acp: {
+            settings: { default_permission: "ask" },
+            hosts: [hostV1],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    // WS delivers authoritative v2 grants (me = viewer, owner_count = 1)
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 2,
+        grants: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "viewer", created_at: "2026-01-01" },
+        ],
+      },
+    });
+    expect(getState().hostGrantVersions?.h1).toBe(2);
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+
+    // Simulate an unversioned direct write to hostGrants with stale owner list
+    setState((cur) => ({
+      hostGrants: {
+        ...cur.hostGrants,
+        h1: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+        ],
+      },
+    }));
+    // Paired version must be cleared automatically
+    expect(getState().hostGrantVersions?.h1).toBeUndefined();
+
+    // Delayed v1 host_upserted must NOT treat the unversioned hostGrants array as v2;
+    // it falls back to acpHosts[0] which still holds authoritative v2 (viewer, owner_count=1)
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV1,
+          name: "Renamed Again",
+          my_role: "owner",
+          owner_count: 2,
+          is_team: true,
+          grant_version: 1,
+        },
+      },
+    });
+    expect(getState().acpHosts[0]?.name).toBe("Renamed Again");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
   });
 });

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { acp, ApiError, auth } from "../../api";
-import { setState, useApp } from "../../store";
+import { acp, ApiError, auth, session } from "../../api";
+import { useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
+import { applyLocalHostGrantsPatch, getHostGrantEventGen, refreshHostGrants } from "../../ws";
 import Avatar from "../Avatar";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
 import { hostRoleLabel, hostRoleRank } from "./supervisorMeta";
@@ -47,10 +48,7 @@ export default function HostGrantsModal({
     setLoading(true);
     setErr("");
     try {
-      const list = await acp.listGrants(host.id);
-      setState((cur) => ({
-        hostGrants: { ...cur.hostGrants, [host.id]: list },
-      }));
+      await refreshHostGrants(host.id);
     } catch (e) {
       setErr(formatGrantError(e, "加载授权成员失败"));
     } finally {
@@ -84,13 +82,14 @@ export default function HostGrantsModal({
   const addMember = async (user: UserPublic) => {
     setBusyId(user.id);
     setErr("");
+    const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeSess = session();
     try {
       const added = await acp.upsertGrant(host.id, user.id, newRole);
-      setState((cur) => {
-        const prev = cur.hostGrants[host.id] ?? [];
-        const next = [...prev.filter((g) => g.user.id !== user.id), added];
-        return { hostGrants: { ...cur.hostGrants, [host.id]: next } };
-      });
+      applyLocalHostGrantsPatch(host.id, beforeEvGen, beforeSess, (prev) => [
+        ...prev.filter((g) => g.user.id !== user.id),
+        added,
+      ]);
       setCandidates((prev) => prev?.filter((u) => u.id !== user.id) ?? null);
     } catch (e) {
       setErr(formatGrantError(e, "添加授权失败"));
@@ -102,13 +101,13 @@ export default function HostGrantsModal({
   const changeRole = async (userId: string, role: HostRole) => {
     setBusyId(userId);
     setErr("");
+    const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeSess = session();
     try {
       const updated = await acp.upsertGrant(host.id, userId, role);
-      setState((cur) => {
-        const prev = cur.hostGrants[host.id] ?? [];
-        const next = prev.map((g) => (g.user.id === userId ? updated : g));
-        return { hostGrants: { ...cur.hostGrants, [host.id]: next } };
-      });
+      applyLocalHostGrantsPatch(host.id, beforeEvGen, beforeSess, (prev) =>
+        prev.map((g) => (g.user.id === userId ? updated : g)),
+      );
     } catch (e) {
       setErr(formatGrantError(e, "修改角色失败"));
     } finally {
@@ -119,17 +118,13 @@ export default function HostGrantsModal({
   const removeMember = async (userId: string) => {
     setBusyId(userId);
     setErr("");
+    const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeSess = session();
     try {
       await acp.deleteGrant(host.id, userId);
-      setState((cur) => {
-        const prev = cur.hostGrants[host.id] ?? [];
-        return {
-          hostGrants: {
-            ...cur.hostGrants,
-            [host.id]: prev.filter((g) => g.user.id !== userId),
-          },
-        };
-      });
+      applyLocalHostGrantsPatch(host.id, beforeEvGen, beforeSess, (prev) =>
+        prev.filter((g) => g.user.id !== userId),
+      );
     } catch (e) {
       setErr(formatGrantError(e, "移除授权失败"));
     } finally {

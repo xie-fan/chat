@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { acp, supervisors as supervisorsApi } from "../../api";
+import { supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { setState, useApp } from "../../store";
@@ -23,7 +23,7 @@ import type {
   SupervisorView,
   UserPublic,
 } from "../../types";
-import { openConversation } from "../../ws";
+import { openConversation, refreshHostGrants } from "../../ws";
 import { CpuIcon, FolderIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "../icons";
 import { confirmDialog } from "../Modal";
 import DirPickerModal from "./DirPickerModal";
@@ -272,12 +272,7 @@ export default function SupervisorConfigModal({
   useEffect(() => {
     if (triggerPolicy !== "allowlist" || !isOwner) return;
     if (s.hostGrants[host.id]?.length) return;
-    void acp
-      .listGrants(host.id)
-      .then((list) =>
-        setState((cur) => ({ hostGrants: { ...cur.hostGrants, [host.id]: list } })),
-      )
-      .catch(() => {});
+    void refreshHostGrants(host.id).catch(() => {});
   }, [triggerPolicy, isOwner, host.id, s.hostGrants]);
 
   const allowlistCandidates = useMemo<UserPublic[]>(() => {

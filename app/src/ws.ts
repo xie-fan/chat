@@ -50,7 +50,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, SupervisorView, WsOut } from "./types";
+import type { AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -78,6 +78,8 @@ const acpHostGrantEventGenById = new Map<string, number>();
 // 与完整成员列表版本（仅由 host_grants_updated 推进），避免同版本摘要挡掉尚未应用的完整成员列表
 const acpHostGrantSummaryVersionById = new Map<string, number>();
 const acpHostGrantListVersionById = new Map<string, number>();
+let hostGrantsFetchGen = 0;
+const hostGrantsFetchGenById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
@@ -237,6 +239,8 @@ export function stopWs() {
   acpHostGrantEventGenById.clear();
   acpHostGrantSummaryVersionById.clear();
   acpHostGrantListVersionById.clear();
+  hostGrantsFetchGen++;
+  hostGrantsFetchGenById.clear();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -415,8 +419,8 @@ function findAuthoritativeHostGrant(
   hostId: string,
   minVersion: number,
 ): AuthoritativeHostGrant | null {
-  const knownListVer = acpHostGrantListVersionById.get(hostId);
-  if (knownListVer !== undefined && knownListVer >= minVersion) {
+  const pairedListVer = validGrantVersion(state.hostGrantVersions?.[hostId]);
+  if (pairedListVer !== null && pairedListVer >= minVersion) {
     const liveGrants = state.hostGrants[hostId];
     if (liveGrants) {
       const derived = deriveHostGrantFields(liveGrants, state.me?.id);
@@ -425,7 +429,7 @@ function findAuthoritativeHostGrant(
         hasMyRole: true,
         owner_count: derived.owner_count,
         is_team: derived.is_team,
-        grant_version: knownListVer,
+        grant_version: pairedListVer,
         hasFullHostFields: true,
       };
     }
@@ -485,13 +489,13 @@ function applySupervisorGrantOverlay(
   if ((acpHostGrantEventGenById.get(result.host_id) ?? 0) > hostGrantEvGen) {
     const liveGrants = current.hostGrants[result.host_id];
     const role = liveGrants ? deriveHostGrantFields(liveGrants, current.me?.id).my_role : undefined;
-    const grantsVer = acpHostGrantListVersionById.get(result.host_id);
+    const grantsVer = validGrantVersion(current.hostGrantVersions?.[result.host_id]);
     const resultVer = validGrantVersion(result.grant_version);
-    if (role && (grantsVer === undefined || resultVer === null || grantsVer >= resultVer)) {
+    if (role && (resultVer === null || (grantsVer !== null && grantsVer >= resultVer))) {
       result = {
         ...result,
         my_role: role,
-        ...(grantsVer !== undefined ? { grant_version: grantsVer } : {}),
+        ...(grantsVer !== null ? { grant_version: grantsVer } : {}),
       };
     }
   }
@@ -584,13 +588,13 @@ function applyHostGrantOverlay(
   }
   if ((acpHostGrantEventGenById.get(result.id) ?? 0) > hostGrantEvGen) {
     const liveGrants = current.hostGrants[result.id];
-    const grantsVer = acpHostGrantListVersionById.get(result.id);
+    const grantsVer = validGrantVersion(current.hostGrantVersions?.[result.id]);
     const resultVer = validGrantVersion(result.grant_version);
-    if (liveGrants && (grantsVer === undefined || resultVer === null || grantsVer >= resultVer)) {
+    if (liveGrants && (resultVer === null || (grantsVer !== null && grantsVer >= resultVer))) {
       result = {
         ...result,
         ...deriveHostGrantFields(liveGrants, current.me?.id),
-        ...(grantsVer !== undefined ? { grant_version: grantsVer } : {}),
+        ...(grantsVer !== null ? { grant_version: grantsVer } : {}),
       };
     }
   }
@@ -800,6 +804,61 @@ export async function refreshAcpBootstrap(opts?: {
     return applyAcpBootstrap(cur, mergedSnapshot);
   });
   return { applied: true, snapshot: mergedSnapshot };
+}
+
+export function getHostGrantEventGen(hostId: string): number {
+  return acpHostGrantEventGenById.get(hostId) ?? 0;
+}
+
+export function applyLocalHostGrantsPatch(
+  hostId: string,
+  beforeGrantEvGen: number,
+  beforeSession: number,
+  updater: (prev: HostGrantView[]) => HostGrantView[],
+): boolean {
+  if (beforeSession !== session()) return false;
+  if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) return false;
+  setState((cur) => {
+    const prev = cur.hostGrants[hostId] ?? [];
+    const next = updater(prev);
+    const nextVersions = { ...(cur.hostGrantVersions ?? {}) };
+    delete nextVersions[hostId];
+    return {
+      hostGrants: { ...cur.hostGrants, [hostId]: next },
+      hostGrantVersions: nextVersions,
+    };
+  });
+  return true;
+}
+
+export async function refreshHostGrants(
+  hostId: string,
+  opts?: { isStale?: () => boolean },
+): Promise<HostGrantView[] | null> {
+  const sess = session();
+  const reqGen = ++hostGrantsFetchGen;
+  const grantEvGen = acpHostGrantEventGenById.get(hostId) ?? 0;
+  const listVer = acpHostGrantListVersionById.get(hostId) ?? 0;
+  const list = await acp.listGrants(hostId);
+  if (sess !== session() || opts?.isStale?.()) return null;
+  // 拒绝跨过较新 WS host_grants_updated 或较新 HTTP 查询的旧无版本列表
+  if (
+    (acpHostGrantEventGenById.get(hostId) ?? 0) > grantEvGen ||
+    (acpHostGrantListVersionById.get(hostId) ?? 0) > listVer ||
+    (hostGrantsFetchGenById.get(hostId) ?? 0) > reqGen
+  ) {
+    return null;
+  }
+  hostGrantsFetchGenById.set(hostId, reqGen);
+  setState((cur) => {
+    const nextVersions = { ...(cur.hostGrantVersions ?? {}) };
+    delete nextVersions[hostId];
+    return {
+      hostGrants: { ...cur.hostGrants, [hostId]: list },
+      hostGrantVersions: nextVersions,
+    };
+  });
+  return list;
 }
 
 function retryDegradedOptionalSections(
