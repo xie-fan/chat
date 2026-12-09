@@ -1495,3 +1495,251 @@ it("preserves v1 release cache during byte-changed sw.js install + activate when
   expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
   expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
 });
+
+it("preserves same-origin caches belonging to other apps during install, activate, and navigation eviction", async () => {
+  const v1Manifest = {
+    version: "3333aaaa3333aaaa",
+    precache: ["/assets/index-v1.js"],
+    assets: ["/assets/index-v1.js"],
+  };
+  const v2Manifest = {
+    version: "4444bbbb4444bbbb",
+    precache: ["/assets/index-v2.js"],
+    assets: ["/assets/index-v2.js"],
+  };
+
+  const foreignAppStore = new Map<string, Response>([
+    ["https://chat.test/other-app/bundle.js", new Response("other-app-bundle", { status: 200 })],
+  ]);
+  const legacyChatStore = new Map<string, Response>([
+    ["https://chat.test/index.html", new Response("legacy-shell", { status: 200 })],
+  ]);
+  const { buckets, fakeCaches } = createMultiCacheStorage({
+    "chat-shell-v1": legacyChatStore,
+    "other-app-cache-v1": foreignAppStore,
+  });
+
+  let version: "v1" | "v2" = "v1";
+  let openClients: { id: string }[] = [];
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn().mockResolvedValue(undefined),
+      matchAll: vi.fn(async () => openClients),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(
+        `<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-${version}.js"></script></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(version === "v1" ? v1Manifest : v2Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Install + activate v1 with 0 open clients -> legacy Chat cache evicted, foreign app cache preserved
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+
+  let activatePromise: Promise<unknown> | undefined;
+  listeners.get("activate")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      activatePromise = p;
+    },
+  });
+  await activatePromise;
+
+  expect(buckets.has("chat-shell-v1")).toBe(false);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+  expect(buckets.has("other-app-cache-v1")).toBe(true);
+  expect(
+    await buckets.get("other-app-cache-v1")?.get("https://chat.test/other-app/bundle.js")?.clone().text(),
+  ).toBe("other-app-bundle");
+
+  // 2. Single-client online navigation to v2 -> old Chat v1 release cache evicted, foreign app cache STILL preserved
+  version = "v2";
+  openClients = [{ id: "tab-1" }];
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  let navRes: Promise<Response> | undefined;
+  const waitUntilNav: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilNav.push(p);
+    },
+  });
+  await navRes;
+  await Promise.all(waitUntilNav);
+
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has("other-app-cache-v1")).toBe(true);
+  expect(
+    await buckets.get("other-app-cache-v1")?.get("https://chat.test/other-app/bundle.js")?.clone().text(),
+  ).toBe("other-app-bundle");
+});
+
+it("preserves v1 release cache when a single-tab navigation to / still receives stale v1 HTML while v2 manifest and /index.html are active, and evicts once / delivers v2 HTML", async () => {
+  const v1Html =
+    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v1.js"></script></body></html>';
+  const v2Html =
+    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v2.js"></script></body></html>';
+  const v1Manifest = {
+    version: "5555aaaa5555aaaa",
+    indexHash: createHash("sha256").update(v1Html).digest("hex"),
+    precache: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+    assets: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+  };
+  const v2Manifest = {
+    version: "6666bbbb6666bbbb",
+    indexHash: createHash("sha256").update(v2Html).digest("hex"),
+    precache: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+    assets: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+  };
+
+  const v1Store = new Map<string, Response>([
+    ["https://chat.test/index.html", new Response(v1Html, { status: 200, headers: { "content-type": "text/html" } })],
+    ["https://chat.test/", new Response(v1Html, { status: 200, headers: { "content-type": "text/html" } })],
+    [
+      "https://chat.test/sw-precache.json",
+      new Response(JSON.stringify(v1Manifest), { status: 200, headers: { "content-type": "application/json" } }),
+    ],
+    ["https://chat.test/startup.js", new Response("startup-v1", { status: 200 })],
+    ["https://chat.test/assets/index-v1.js", new Response("body:/assets/index-v1.js", { status: 200 })],
+    ["https://chat.test/assets/ContactsPanel-v1.css", new Response("body:/assets/ContactsPanel-v1.css", { status: 200 })],
+  ]);
+  const metaStore = new Map<string, Response>([
+    [
+      "https://chat.test/__sw_active_version__",
+      new Response(
+        JSON.stringify({
+          version: v1Manifest.version,
+          cacheName: `chat-shell-release-${v1Manifest.version}`,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    ],
+  ]);
+  const { buckets, fakeCaches } = createMultiCacheStorage({
+    [`chat-shell-release-${v1Manifest.version}`]: v1Store,
+    "chat-shell-meta-v1": metaStore,
+  });
+
+  let online = true;
+  let rootServesV2 = false;
+  const openClients = [{ id: "tab-1" }];
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn().mockResolvedValue(undefined),
+      matchAll: vi.fn(async () => openClients),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/") {
+      return new Response(rootServesV2 ? v2Html : v1Html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (pathname === "/index.html") {
+      return new Response(v2Html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(v2Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Updated SW installs + activates v2 while single tab is open -> v1 cache preserved
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({ waitUntil: (p: Promise<unknown>) => { installPromise = p; } });
+  await installPromise;
+  let activatePromise: Promise<unknown> | undefined;
+  listeners.get("activate")?.({ waitUntil: (p: Promise<unknown>) => { activatePromise = p; } });
+  await activatePromise;
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 2. Single tab reloads /, but / still returns stale v1 HTML while v2 manifest & /index.html are active
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  let staleNavRes: Promise<Response> | undefined;
+  const waitUntilStale: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => { staleNavRes = p; },
+    waitUntil: (p: Promise<unknown>) => { waitUntilStale.push(p); },
+  });
+  expect(await (await staleNavRes)?.text()).toContain("/assets/index-v1.js");
+  await Promise.all(waitUntilStale);
+
+  // v1 cache MUST STILL be preserved because the window actually received v1 HTML
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 3. Go offline -> the tab running v1 HTML can still load v1 ContactsPanel CSS from cache
+  online = false;
+  let offlineCss: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: new Request("https://chat.test/assets/ContactsPanel-v1.css"),
+    respondWith: (p: Promise<Response>) => { offlineCss = p; },
+  });
+  const v1CssRes = await offlineCss;
+  expect(v1CssRes?.status).toBe(200);
+  expect(await v1CssRes?.text()).toBe("body:/assets/ContactsPanel-v1.css");
+
+  // 4. Back online and / now returns v2 HTML -> v1 release cache is evicted
+  online = true;
+  rootServesV2 = true;
+  let freshNavRes: Promise<Response> | undefined;
+  const waitUntilFresh: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => { freshNavRes = p; },
+    waitUntil: (p: Promise<unknown>) => { waitUntilFresh.push(p); },
+  });
+  expect(await (await freshNavRes)?.text()).toContain("/assets/index-v2.js");
+  await Promise.all(waitUntilFresh);
+
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+});

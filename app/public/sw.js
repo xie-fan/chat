@@ -8,6 +8,7 @@
 // - 预缓存采用受限并发并立即消费响应体，避免 HTTP/1.1 同源连接池死锁。
 // 服务端停止/不可达时回缓存打开离线界面。/v1 API 一律不缓存（数据由 localStorage 快照兜底）。
 const LEGACY_CACHE = "chat-shell-v1";
+const LEGACY_CACHES = new Set([LEGACY_CACHE]);
 const META_CACHE = "chat-shell-meta-v1";
 const VERSION_CACHE_PREFIX = "chat-shell-release-";
 const ACTIVE_VERSION_URL = "/__sw_active_version__";
@@ -24,7 +25,6 @@ const PRECACHE_OWNED_PATHS = new Set([
 ]);
 
 let syncInFlight = null;
-let syncAllowSingleClient = false;
 
 function isPrecacheOwnedRequest(request, url) {
   return request.mode === "navigate" || PRECACHE_OWNED_PATHS.has(url.pathname);
@@ -46,6 +46,33 @@ function isHtmlAppShell(res, html) {
   return /<(!doctype\s+html|html\b|head\b|body\b|script\b)|id=["']root["']/i.test(trimmed);
 }
 
+function isOwnedCacheName(cacheName) {
+  return (
+    typeof cacheName === "string" &&
+    (cacheName === META_CACHE ||
+      LEGACY_CACHES.has(cacheName) ||
+      cacheName.startsWith(VERSION_CACHE_PREFIX))
+  );
+}
+
+async function navigationMatchesActiveRelease(navigationResponse, activeCache, expectedHtml = null) {
+  if (!navigationResponse) return false;
+  try {
+    const navHtml = await readResponseText(navigationResponse);
+    if (!isHtmlAppShell(navigationResponse, navHtml)) return false;
+    let activeHtml = expectedHtml;
+    if (typeof activeHtml !== "string" || activeHtml.length === 0) {
+      if (!activeCache || typeof activeCache.match !== "function") return false;
+      const cachedIndex = await activeCache.match("/index.html");
+      activeHtml = await readResponseText(cachedIndex);
+    }
+    if (typeof activeHtml !== "string" || activeHtml.length === 0) return false;
+    return navHtml === activeHtml;
+  } catch {
+    return false;
+  }
+}
+
 async function evictStaleCaches(activeCacheName, { allowSingleClient = false } = {}) {
   if (typeof caches.keys !== "function" || typeof caches.delete !== "function") return;
   const windowClients =
@@ -53,10 +80,12 @@ async function evictStaleCaches(activeCacheName, { allowSingleClient = false } =
       ? await self.clients.matchAll({ type: "window", includeUncontrolled: true })
       : [];
   if (allowSingleClient ? windowClients.length > 1 : windowClients.length > 0) return;
+  const keepCaches = new Set([META_CACHE]);
+  if (activeCacheName) keepCaches.add(activeCacheName);
   const allCacheKeys = await caches.keys();
   await Promise.allSettled(
     allCacheKeys
-      .filter((k) => k !== META_CACHE && k !== activeCacheName)
+      .filter((k) => isOwnedCacheName(k) && !keepCaches.has(k))
       .map((k) => caches.delete(k)),
   );
 }
@@ -255,7 +284,7 @@ async function stagePrecacheUrls(prevCache, urls) {
 // 拉取 /sw-precache.json 与 /index.html，先写入独立的版本缓存并校验齐全，
 // 再在 META_CACHE 中原子切换单一活动版本标记，最后清理旧版过期缓存；
 // 任一拉取、写入或校验失败时清理未激活的版本缓存并抛错，完全保留旧活动版本不动。
-async function runSyncPrecache({ fromNavigation = false } = {}) {
+async function runSyncPrecache({ navigationResponse = null } = {}) {
   const manifestRes = await fetch(PRECACHE_MANIFEST_URL, { cache: "no-store" });
   if (!manifestRes.ok) {
     throw new Error(`Precache manifest fetch failed: ${manifestRes.status}`);
@@ -273,9 +302,11 @@ async function runSyncPrecache({ fromNavigation = false } = {}) {
   if (active && active.version === targetVersion) {
     const activeCache = await caches.open(active.cacheName);
     if (await hasCompleteShell(activeCache, requiredBaseUrls)) {
-      await evictStaleCaches(active.cacheName, {
-        allowSingleClient: fromNavigation || syncAllowSingleClient,
-      });
+      const allowSingleClient = await navigationMatchesActiveRelease(
+        navigationResponse,
+        activeCache,
+      );
+      await evictStaleCaches(active.cacheName, { allowSingleClient });
       return false;
     }
   }
@@ -384,31 +415,32 @@ async function runSyncPrecache({ fromNavigation = false } = {}) {
     throw err;
   }
 
-  // 4. 活动版本已切换后，仅在确认无旧版标签页存续时清理旧版本与遗留缓存：
-  //    install/activate 期间只要存在任何已打开窗口就保留旧缓存（单标签未刷新仍可能运行旧版）；
-  //    在线 HTML 导航触发同步且仅剩 <= 1 个窗口时才清理，避免旧版壳断网后无法加载懒载分块
-  await evictStaleCaches(stageCacheName, {
-    allowSingleClient: fromNavigation || syncAllowSingleClient,
-  });
+  // 4. 活动版本已切换后，仅清理本应用旧版本与遗留缓存（不触碰同源其他应用缓存），
+  //    且仅在确认无旧版标签页存续时执行：
+  //    - install/activate 期间只要存在任何已打开窗口就保留旧缓存（单标签未刷新仍可能运行旧版）；
+  //    - 在线 HTML 导航触发同步时，必须确认该导航实际返回了活动版本 HTML 且仅剩 <= 1 个窗口才清理。
+  const allowSingleClient = await navigationMatchesActiveRelease(navigationResponse, null, html);
+  await evictStaleCaches(stageCacheName, { allowSingleClient });
   return true;
 }
 
-function syncPrecache({ fromNavigation = false } = {}) {
-  if (fromNavigation) {
-    syncAllowSingleClient = true;
-  }
+function syncPrecache({ navigationResponse = null } = {}) {
   if (!syncInFlight) {
-    syncInFlight = runSyncPrecache({ fromNavigation }).finally(() => {
+    syncInFlight = runSyncPrecache({ navigationResponse }).finally(() => {
       syncInFlight = null;
-      syncAllowSingleClient = false;
     });
     return syncInFlight;
   }
-  if (fromNavigation) {
+  if (navigationResponse) {
     return syncInFlight.then(async (result) => {
       const active = await readActiveRelease();
       if (active?.cacheName) {
-        await evictStaleCaches(active.cacheName, { allowSingleClient: true });
+        const activeCache = await caches.open(active.cacheName);
+        const allowSingleClient = await navigationMatchesActiveRelease(
+          navigationResponse,
+          activeCache,
+        );
+        await evictStaleCaches(active.cacheName, { allowSingleClient });
       }
       return result;
     });
@@ -462,7 +494,9 @@ self.addEventListener("fetch", (e) => {
           } else if (e.request.mode === "navigate" && isHtmlResponse(res)) {
             // 普通发布仅更新资源、Critical CSS 或清单（/sw.js 字节未变）时，由清单摘要驱动后台原子更新；
             // 仅在确认是 HTML 导航响应时触发，避免访问 /sw-precache.json 等非 HTML 路径触发或污染外壳缓存。
-            const syncPromise = syncPrecache({ fromNavigation: true }).catch(() => {});
+            // 传入导航响应副本，仅在确认窗口实际收到活动版本 HTML 后才允许在单标签下清理旧缓存。
+            const navCopy = cloneResponse(res);
+            const syncPromise = syncPrecache({ navigationResponse: navCopy }).catch(() => {});
             if (typeof e.waitUntil === "function") e.waitUntil(syncPromise);
           }
           return res;
