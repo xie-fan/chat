@@ -2,7 +2,11 @@ import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { acp, supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { setState, useApp } from "../../store";
+import { authShellStore } from "../../stores/authShellStore";
+import { chatStore } from "../../stores/chatStore";
+import { contactsStore } from "../../stores/contactsStore";
+import { shallowEqual } from "../../stores/createStore";
+import { supervisorStore } from "../../stores/supervisorStore";
 import type {
   AcpHost,
   AcpPermissionPolicy,
@@ -91,7 +95,11 @@ export default function SupervisorConfigModal({
   initialTab = "general",
   onClose,
 }: SupervisorConfigModalProps) {
-  const s = useApp();
+  const { supervisors, hostGrants } = supervisorStore.useStore(
+    (s) => ({ supervisors: s.supervisors, hostGrants: s.hostGrants }),
+    shallowEqual,
+  );
+  const friends = contactsStore.useStore((s) => s.friends);
   const titleId = useId();
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -99,8 +107,8 @@ export default function SupervisorConfigModal({
 
   const isLocal = isLocalAcpHost(host.id);
   const existing = useMemo(
-    () => s.supervisors.find((x) => x.host_id === host.id) ?? null,
-    [s.supervisors, host.id],
+    () => supervisors.find((x) => x.host_id === host.id) ?? null,
+    [supervisors, host.id],
   );
   const isOwner = host.my_role === "owner" || !host.my_role;
 
@@ -235,7 +243,7 @@ export default function SupervisorConfigModal({
     if (results[5].status === "fulfilled") setProjects(projs);
     if (results[6].status === "fulfilled") setSchedules(scheds);
     if (results[7].status === "fulfilled") setRules(perms);
-    setState({
+    supervisorStore.setState({
       ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
       ...(results[2].status === "fulfilled" ? { modelProfiles: profs } : {}),
       ...(results[3].status === "fulfilled" ? { subagentIdentities: idents } : {}),
@@ -271,23 +279,25 @@ export default function SupervisorConfigModal({
   // 白名单选择器：加载主机授权成员，与好友列表合并去重
   useEffect(() => {
     if (triggerPolicy !== "allowlist" || !isOwner) return;
-    if (s.hostGrants[host.id]?.length) return;
+    if (hostGrants[host.id]?.length) return;
     void acp
       .listGrants(host.id)
       .then((list) =>
-        setState((cur) => ({ hostGrants: { ...cur.hostGrants, [host.id]: list } })),
+        supervisorStore.setState((cur) => ({
+          hostGrants: { ...cur.hostGrants, [host.id]: list },
+        })),
       )
       .catch(() => {});
-  }, [triggerPolicy, isOwner, host.id, s.hostGrants]);
+  }, [triggerPolicy, isOwner, host.id, hostGrants]);
 
   const allowlistCandidates = useMemo<UserPublic[]>(() => {
     const map = new Map<string, UserPublic>();
-    for (const g of s.hostGrants[host.id] ?? []) {
+    for (const g of hostGrants[host.id] ?? []) {
       if (!g.user.is_bot && g.user.account_kind !== "supervisor") {
         map.set(g.user.id, g.user);
       }
     }
-    for (const f of s.friends ?? []) {
+    for (const f of friends ?? []) {
       if (!f.user.is_bot && f.user.account_kind !== "supervisor" && !map.has(f.user.id)) {
         map.set(f.user.id, f.user);
       }
@@ -295,7 +305,7 @@ export default function SupervisorConfigModal({
     return Array.from(map.values()).sort((a, b) =>
       a.display_name.localeCompare(b.display_name, "zh-CN"),
     );
-  }, [s.hostGrants, host.id, s.friends]);
+  }, [hostGrants, host.id, friends]);
 
   const closeDialog = () => {
     const el = dialogRef.current;
@@ -304,7 +314,7 @@ export default function SupervisorConfigModal({
   };
 
   const upsertSupInStore = (item: SupervisorView) => {
-    setState((cur) => {
+    supervisorStore.setState((cur) => {
       const idx = cur.supervisors.findIndex((x) => x.bot_user_id === item.bot_user_id);
       const next =
         idx >= 0
@@ -380,7 +390,7 @@ export default function SupervisorConfigModal({
     setErr("");
     try {
       await supervisorsApi.remove(existing.bot_user_id);
-      setState((cur) => ({
+      supervisorStore.setState((cur) => ({
         supervisors: cur.supervisors.filter((x) => x.bot_user_id !== existing.bot_user_id),
       }));
       closeDialog();
@@ -395,7 +405,7 @@ export default function SupervisorConfigModal({
     if (!existing) return;
     try {
       const res = await supervisorsApi.openDm(existing.bot_user_id);
-      setState({ tab: "chats" });
+      authShellStore.setState({ tab: "chats" });
       openConversation(res.conversation_id);
       closeDialog();
     } catch (e) {
@@ -439,7 +449,7 @@ export default function SupervisorConfigModal({
     });
     const nextProfiles = [...profiles.filter((p) => p.id !== saved.id), saved];
     setProfiles(nextProfiles);
-    setState({ modelProfiles: nextProfiles });
+    supervisorStore.setState({ modelProfiles: nextProfiles });
     setNotice(`已新建并绑定模型档位「${saved.name}」`);
     return saved;
   };
@@ -616,7 +626,7 @@ export default function SupervisorConfigModal({
 
   const handleAddSchedule = async () => {
     if (!schedName.trim() || !schedPrompt.trim()) return;
-    const convId = existing?.dm_conversation_id ?? s.activeConv ?? "";
+    const convId = existing?.dm_conversation_id ?? chatStore.getState().activeConv ?? "";
     if (!convId) {
       setErr("请先打开与主管的私聊会话后再创建定时任务");
       return;

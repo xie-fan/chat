@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { auth } from "../../api";
 import { cropAvatarFile } from "../../avatar";
-import { setState, useApp } from "../../store";
+import { authShellStore, useAuthShellStore } from "../../store";
 import Avatar from "../Avatar";
 
 /** 「我」页头像：点击选图 → 预览 → 确认上传，或移除。 */
 export default function AvatarSetting() {
-  const s = useApp();
+  const me = useAuthShellStore((s) => s.me);
   const inputRef = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -48,7 +48,7 @@ export default function AvatarSetting() {
     setErr("");
     try {
       const me = await auth.uploadAvatar(blob);
-      setState({ me });
+      authShellStore.setState({ me });
       clearPreview();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "上传失败");
@@ -62,7 +62,7 @@ export default function AvatarSetting() {
     setErr("");
     try {
       const me = await auth.removeAvatar();
-      setState({ me });
+      authShellStore.setState({ me });
       clearPreview();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "移除失败");
@@ -85,10 +85,10 @@ export default function AvatarSetting() {
           <img className="avatar lg avatar-preview" src={preview} alt="" />
         ) : (
           <Avatar
-            userId={s.me?.id}
-            name={s.me?.display_name}
-            avatarVersion={s.me?.avatar_version}
-            hasAvatar={s.me?.has_avatar}
+            userId={me?.id}
+            name={me?.display_name}
+            avatarVersion={me?.avatar_version}
+            hasAvatar={me?.has_avatar}
             size="lg"
           />
         )}
@@ -111,7 +111,7 @@ export default function AvatarSetting() {
             </button>
           </>
         ) : (
-          s.me?.has_avatar && (
+          me?.has_avatar && (
             <button className="danger" disabled={busy} onClick={() => void remove()}>
               {busy ? "处理中…" : "移除头像"}
             </button>

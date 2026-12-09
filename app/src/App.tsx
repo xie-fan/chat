@@ -6,14 +6,23 @@ import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
 import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
-import { flushDrafts, getState, resetSessionState, setState, useApp } from "./store";
+import {
+  authShellStore,
+  chatStore,
+  contactsStore,
+  flushDrafts,
+  resetSessionState,
+  useAuthShellStore,
+  useChatStore,
+} from "./store";
 import { openConversationFromNotification, startWs, stopWs } from "./ws";
 import AuthScreen from "./ui/AuthScreen";
 import ChatScreen from "./ui/ChatScreen";
 import { DialogHost, dismissAllDialogs } from "./ui/Modal";
 
 export default function App() {
-  const s = useApp();
+  const me = useAuthShellStore((s) => s.me);
+  const conversations = useChatStore((s) => s.conversations);
   const [booting, setBooting] = useState(() => !hasSkipAutoLogin() && loadSession() !== null);
   const [bootSeq, setBootSeq] = useState(0);
 
@@ -23,16 +32,16 @@ export default function App() {
 
   // 未读消息数同步窗口标题
   useEffect(() => {
-    syncWindowTitle(s.conversations);
-  }, [s.conversations]);
+    syncWindowTitle(conversations);
+  }, [conversations]);
 
   useEffect(() => {
-    if (!s.me) return;
+    if (!me) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenForNotificationClicks((id) => {
-      if (!disposed && getState().me) openConversationFromNotification(id);
-    }, s.me.id).then((stop) => {
+      if (!disposed && authShellStore.getState().me) openConversationFromNotification(id);
+    }, me.id).then((stop) => {
       if (disposed) stop?.();
       else {
         unlisten = stop;
@@ -43,20 +52,20 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [s.me?.id]);
+  }, [me?.id]);
 
   // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
   useEffect(() => {
-    if (s.me) {
+    if (me) {
       void startAcpHost(getServer());
     } else {
       void stopAcpHost({ keepPaired: true });
     }
-  }, [s.me?.id, bootSeq]);
+  }, [me?.id, bootSeq]);
 
   useEffect(() => {
-    if (s.me) return watchAndroidPush();
-  }, [s.me?.id, bootSeq]);
+    if (me) return watchAndroidPush();
+  }, [me?.id, bootSeq]);
 
   // 401/403 或手动登出：清敏感暂存与复用附件 chip；切账号仅切换视图态并保留多账号隔离数据
   useEffect(() => {
@@ -69,20 +78,21 @@ export default function App() {
       dismissAllDialogs();
       stopWs();
       void stopAcpHost({ keepPaired: true });
-      setState(resetSessionState());
+      resetSessionState();
       setBooting(loadSession() !== null);
       setBootSeq((n) => n + 1);
     };
     const onLogout = () => {
       clearAndroidPush();
-      const { me, drafts } = getState();
+      const me = authShellStore.getState().me;
+      const drafts = chatStore.getState().drafts;
       const scope = serverScope();
       const clean = Object.fromEntries(
         Object.entries(drafts)
           .filter(([, e]) => e.text)
           .map(([k, e]) => [k, { text: e.text }]),
       );
-      setState({ drafts: clean });
+      chatStore.setState({ drafts: clean });
       flushDrafts();
       if (me?.id) {
         clearReedits(localStorage, scope, me.id);
@@ -96,7 +106,7 @@ export default function App() {
       dismissAllDialogs();
       stopWs();
       void stopAcpHost();
-      setState(resetSessionState());
+      resetSessionState();
       setBooting(false);
     };
     window.addEventListener("chat:before-switch-account", onBeforeSwitch);
@@ -118,14 +128,16 @@ export default function App() {
         const snap = readLocalCache(localStorage, cacheKey(serverScope(), cached.id));
         if (snap) {
           seedRecent(snap.recent);
-          setState({ conversations: snap.conversations, messages: snap.messages, friends: snap.friends ?? [], friendsLoaded: false });
+          chatStore.setState({ conversations: snap.conversations, messages: snap.messages });
+          contactsStore.setState({ friends: snap.friends ?? [], friendsLoaded: false });
         }
       }
       try {
         const me = await auth.me();
         if (cancelled) return;
         purgeReedits(localStorage, serverScope(), me.id);
-        setState({ me, drafts: readDrafts(localStorage, serverScope(), me.id) });
+        authShellStore.setState({ me });
+        chatStore.setState({ drafts: readDrafts(localStorage, serverScope(), me.id) });
         void startWs();
       } catch {
         if (cancelled) return;
@@ -134,11 +146,13 @@ export default function App() {
           purgeReedits(localStorage, serverScope(), cached.id);
           const snap = readLocalCache(localStorage, cacheKey(serverScope(), cached.id));
           if (snap) seedRecent(snap.recent);
-          setState({
-            me: cached,
+          authShellStore.setState({ me: cached });
+          chatStore.setState({
             drafts: readDrafts(localStorage, serverScope(), cached.id),
             conversations: snap?.conversations ?? [],
             messages: snap?.messages ?? {},
+          });
+          contactsStore.setState({
             friends: snap?.friends ?? [],
             friendsLoaded: false,
           });
@@ -162,7 +176,7 @@ export default function App() {
             <span>正在加载会话…</span>
           </div>
         </div>
-      ) : s.me ? (
+      ) : me ? (
         <ChatScreen />
       ) : (
         <AuthScreen />

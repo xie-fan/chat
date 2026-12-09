@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { searchApi } from "../../api";
 import type { SearchParams } from "../../api";
-import { setState, useApp } from "../../store";
+import {
+  chatStore,
+  shallowEqual,
+  useAuthShellStore,
+  useChatStore,
+  useContactsStore,
+} from "../../store";
 import type { MessageView } from "../../types";
 import { openConversation } from "../../ws";
 import Avatar from "../Avatar";
@@ -33,7 +39,12 @@ function dayAfter(d: string): string | undefined {
 }
 
 export default function SearchPanel({ q }: { q: string }) {
-  const s = useApp();
+  const me = useAuthShellStore((s) => s.me);
+  const { conversations, messages } = useChatStore(
+    (s) => ({ conversations: s.conversations, messages: s.messages }),
+    shallowEqual,
+  );
+  const friends = useContactsStore((s) => s.friends);
   const [kind, setKind] = useState<KindFilter>("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [senderId, setSenderId] = useState("");
@@ -48,13 +59,13 @@ export default function SearchPanel({ q }: { q: string }) {
 
   // 上半部分「会话」：本地标题过滤即时更新（不走服务端）
   const convMatches = useMemo(
-    () => matchConvsByTitle(s.conversations, q, s.me?.id),
-    [s.conversations, q, s.me?.id],
+    () => matchConvsByTitle(conversations, q, me?.id),
+    [conversations, q, me?.id],
   );
   // 「更多筛选」发送者候选：好友 + 会话目录 peer + 已缓存消息里出现过的人
   const senders = useMemo(
-    () => senderOptions(s.friends, s.conversations, s.messages),
-    [s.friends, s.conversations, s.messages],
+    () => senderOptions(friends, conversations, messages),
+    [friends, conversations, messages],
   );
 
   const buildParams = (page?: { before: string; before_id: string }): SearchParams => ({
@@ -123,7 +134,7 @@ export default function SearchPanel({ q }: { q: string }) {
 
   // 点结果：打开会话并把定位任务交给 ChatView（pendingJump 消费后清空）
   const open = (m: MessageView) => {
-    setState({
+    chatStore.setState({
       pendingJump: { convId: m.conversation_id, messageId: m.id, seq: m.seq },
     });
     openConversation(m.conversation_id);
@@ -203,12 +214,12 @@ export default function SearchPanel({ q }: { q: string }) {
                 />
               ) : (
                 <div className={`avatar ${c.kind === "self" ? "self-avatar" : ""}`}>
-                  {c.kind === "self" ? "🗂" : convTitleOf([c], c.id, s.me?.id)[0]}
+                  {c.kind === "self" ? "🗂" : convTitleOf([c], c.id, me?.id)[0]}
                 </div>
               )}
               <div className="conv-mid">
                 <div className="conv-title">
-                  {convTitleOf(s.conversations, c.id, s.me?.id)}
+                  {convTitleOf(conversations, c.id, me?.id)}
                 </div>
               </div>
             </div>
@@ -224,7 +235,7 @@ export default function SearchPanel({ q }: { q: string }) {
             <div className="gs-item-main">
               <div className="gs-item-top">
                 <span className="gs-conv">
-                  {convTitleOf(s.conversations, m.conversation_id, s.me?.id)}
+                  {convTitleOf(conversations, m.conversation_id, me?.id)}
                 </span>
                 <span className="sr-sender">{m.sender_name}</span>
                 <span className="sr-time">{fmtTime(m.created_at)}</span>

@@ -1,6 +1,14 @@
 import { useMemo, useState } from "react";
 import { auth, friends } from "../api";
-import { setState, useApp } from "../store";
+import {
+  authShellStore,
+  chatStore,
+  contactsStore,
+  shallowEqual,
+  useChatStore,
+  useContactsStore,
+  usePresenceStore,
+} from "../store";
 import type { FriendView, UserPublic } from "../types";
 import { openConversation } from "../ws";
 import Avatar from "./Avatar";
@@ -74,11 +82,16 @@ export function FoundUserRow({
 
 export async function reloadContacts() {
   const [f, r] = await Promise.all([friends.list(), friends.requests()]);
-  setState({ friends: f, friendsLoaded: true, requests: r });
+  contactsStore.setState({ friends: f, friendsLoaded: true, requests: r });
 }
 
 export default function ContactsPanel() {
-  const s = useApp();
+  const conversations = useChatStore((s) => s.conversations);
+  const { friends: friendList, requests } = useContactsStore(
+    (s) => ({ friends: s.friends, requests: s.requests }),
+    shallowEqual,
+  );
+  const online = usePresenceStore((s) => s.online);
   const [q, setQ] = useState("");
   const [results, setResults] = useState<UserPublic[] | null>(null);
   const [picked, setPicked] = useState<UserPublic | null>(null);
@@ -120,9 +133,12 @@ export default function ContactsPanel() {
   };
 
   const openDm = (u: UserPublic) => {
-    const c = s.conversations.find((x) => x.kind === "dm" && x.peer?.id === u.id);
+    const c = conversations.find((x) => x.kind === "dm" && x.peer?.id === u.id);
     if (c) openConversation(c.id);
-    else setState({ tab: "chats", activeConv: null });
+    else {
+      chatStore.setState({ activeConv: null });
+      authShellStore.setState({ tab: "chats" });
+    }
   };
 
   const removeFriend = async (u: UserPublic) => {
@@ -137,7 +153,7 @@ export default function ContactsPanel() {
     await reloadContacts();
   };
 
-  const groups = useMemo(() => groupFriendsByLetter(s.friends), [s.friends]);
+  const groups = useMemo(() => groupFriendsByLetter(friendList), [friendList]);
   const present = useMemo(() => new Set(groups.map((g) => g.letter)), [groups]);
 
   const jump = (letter: string) => {
@@ -154,7 +170,7 @@ export default function ContactsPanel() {
         <div className="contacts-main" style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <h2 style={{ margin: 0 }}>联系人与团队成员</h2>
-            <span className="status-pill">共 {s.friends.length} 位好友</span>
+            <span className="status-pill">共 {friendList.length} 位好友</span>
           </div>
 
           <div className="bento-grid">
@@ -191,7 +207,7 @@ export default function ContactsPanel() {
                 <FoundUserRow
                   key={u.id}
                   u={u}
-                  friendList={s.friends}
+                  friendList={friendList}
                   picked={picked?.id === u.id}
                   msg={msg}
                   onPick={() => setPicked(u)}
@@ -207,17 +223,17 @@ export default function ContactsPanel() {
               <h3>
                 <span>
                   新的朋友{" "}
-                  {s.requests.incoming.length > 0 && `(${s.requests.incoming.length})`}
+                  {requests.incoming.length > 0 && `(${requests.incoming.length})`}
                 </span>
               </h3>
-              {s.requests.incoming.length === 0 && s.requests.outgoing.length === 0 && (
+              {requests.incoming.length === 0 && requests.outgoing.length === 0 && (
                 <EmptyState
                   title="暂无好友请求"
                   hint="去添加好友开始聊天"
                   testId="empty-requests"
                 />
               )}
-              {s.requests.incoming.map((r) => (
+              {requests.incoming.map((r) => (
                 <div className="row contact-row-card" key={r.id}>
                   <Avatar
                     userId={r.user.id}
@@ -238,7 +254,7 @@ export default function ContactsPanel() {
                   <button onClick={() => friends.decline(r.id).then(reloadContacts)}>拒绝</button>
                 </div>
               ))}
-              {s.requests.outgoing.map((r) => (
+              {requests.outgoing.map((r) => (
                 <div className="row contact-row-card" key={r.id}>
                   <Avatar
                     userId={r.user.id}
@@ -256,8 +272,8 @@ export default function ContactsPanel() {
           </div>
 
           <section className="bento-card" data-testid="contacts-book">
-            <h3>我的好友（{s.friends.length}）</h3>
-            {s.friends.length === 0 ? (
+            <h3>我的好友（{friendList.length}）</h3>
+            {friendList.length === 0 ? (
               <EmptyState
                 title="还没有好友"
                 hint="搜索用户名添加一位朋友"
@@ -279,19 +295,19 @@ export default function ContactsPanel() {
                           avatarVersion={u.avatar_version}
                           hasAvatar={u.has_avatar}
                         >
-                          {s.online[u.id] && <i className="online-dot" />}
+                          {online[u.id] && <i className="online-dot" />}
                         </Avatar>
                         <div className="grow">
                           <div>{u.display_name}</div>
                           <div className="muted">
                             @{u.username} ·{" "}
                             {isSupervisorUser(u)
-                              ? s.online[u.id]
+                              ? online[u.id]
                                 ? "机器主管 · 在线"
                                 : "机器主管 · 离线"
                               : u.is_bot
                                 ? "机器人"
-                                : s.online[u.id]
+                                : online[u.id]
                                   ? "在线"
                                   : "离线"}
                           </div>
@@ -311,7 +327,7 @@ export default function ContactsPanel() {
           </section>
         </div>
 
-        {s.friends.length > 0 && (
+        {friendList.length > 0 && (
           <nav className="az-index" aria-label="通讯录字母索引" data-testid="contacts-az">
             {AZ_INDEX.map((L) => (
               <button

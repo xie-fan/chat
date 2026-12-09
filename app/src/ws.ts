@@ -19,30 +19,33 @@ import { clearReuseOnAck, failReuseSend } from "./drafts";
 import { kickReasonKey } from "./servers";
 import {
   absorbAvatarUsers,
+  acpStore,
   applyAcpBootstrap,
-  applyAcpEvent,
-  applyApprovalUpdated,
-  applyGroupLeft,
-  applyLiveMessage,
+  applyAcpEventToStores,
+  applyApprovalUpdatedToStores,
+  applyGroupLeftToStores,
+  applyLiveMessageToStores,
   applyPrefUpdate,
-  applyRefreshed,
+  applyRefreshedToStores,
   applySubagentStreamEvent,
   applySupervisorActivity,
-  applySyncMessages,
-  applyUpdatedMessage,
+  applySyncMessagesToStores,
+  applyUpdatedMessageToStores,
+  authShellStore,
+  chatStore,
   clearSupervisorActivity,
+  contactsStore,
   convTitle,
-  dropConversationCache,
+  dropConversationCacheToStores,
   dropOptimistic,
-  getState,
   isOwnMessage,
-  isViewing,
+  isViewingConv,
   mergeConversationLists,
+  presenceStore,
   pushToast,
   replyPreview,
-  resolveAck,
-  setState,
   shouldNotify,
+  supervisorStore,
   updateDrafts,
   upsertMessage,
 } from "./store";
@@ -75,7 +78,7 @@ function reconnectNow() {
     sock.onclose = null;
     sock.close();
   }
-  setState({ wsReady: false });
+  authShellStore.setState({ wsReady: false });
   scheduleReconnect(wsGen);
 }
 
@@ -89,7 +92,7 @@ function scheduleHeartbeat(sock: WebSocket) {
 }
 
 function onOnline() {
-  if (stopped || getState().wsReady) return;
+  if (stopped || authShellStore.getState().wsReady) return;
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   if (reconnectTimer != null) clearTimeout(reconnectTimer);
   reconnectTimer = null;
@@ -143,7 +146,7 @@ function saveOutbox() {
 
 /** 登录后取回本账号未发出的消息，放回各会话列表；连上后 flushOutbox 按原 client_msg_id 重发 */
 function restoreOutbox() {
-  const me = getState().me;
+  const me = authShellStore.getState().me;
   outboxKey = me ? `chat_outbox:${serverScope()}:${me.id}` : "";
   outbox.length = 0;
   try {
@@ -151,7 +154,7 @@ function restoreOutbox() {
     if (Array.isArray(saved)) outbox.push(...saved.filter((x) => x?.clientMsgId && x.optimistic));
   } catch {}
   if (outbox.length === 0) return;
-  setState((s) => {
+  chatStore.setState((s) => {
     const messages = { ...s.messages };
     for (const item of outbox) {
       messages[item.convId] = upsertMessage(messages[item.convId] ?? [], {
@@ -218,7 +221,7 @@ export function stopWs() {
     ws.close();
     ws = null;
   }
-  setState({ wsReady: false });
+  authShellStore.setState({ wsReady: false });
 }
 
 export async function startWs() {
@@ -240,28 +243,29 @@ export async function refreshCatalogs(): Promise<void> {
     friendsApi.requests(),
   ]);
   if (gen !== catalogGen || sess !== session()) return;
-  setState((s) => {
-    let next = {
-      ...s,
-      conversations: mergeConversationLists(s.conversations, conversations),
-      friends,
-      friendsLoaded: true,
-      requests,
-      avatars: absorbAvatarUsers(s.avatars, [
-        s.me,
-        ...conversations.map((c) => c.peer),
-        ...friends.map((f) => f.user),
-        ...requests.incoming.map((r) => r.user),
-        ...requests.outgoing.map((r) => r.user),
-      ]),
-    };
-    for (const c of conversations) {
-      if (c.last_message && s.messages[c.id]) {
-        next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
-      }
-    }
-    return next;
+  contactsStore.setState({
+    friends,
+    friendsLoaded: true,
+    requests,
   });
+  authShellStore.setState((s) => ({
+    avatars: absorbAvatarUsers(s.avatars, [
+      s.me,
+      ...conversations.map((c) => c.peer),
+      ...friends.map((f) => f.user),
+      ...requests.incoming.map((r) => r.user),
+      ...requests.outgoing.map((r) => r.user),
+    ]),
+  }));
+  chatStore.setState((s) => ({
+    conversations: mergeConversationLists(s.conversations, conversations),
+  }));
+  const cachedMsgs = chatStore.getState().messages;
+  for (const c of conversations) {
+    if (c.last_message && cachedMsgs[c.id]) {
+      applyRefreshedToStores(c.id, [c.last_message]);
+    }
+  }
   flushNotificationRead();
 }
 
@@ -288,7 +292,7 @@ async function connect() {
   sock.onopen = () => {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
     attempts = 0;
-    setState({ wsReady: true });
+    authShellStore.setState({ wsReady: true });
     scheduleHeartbeat(sock);
     flushAcpSubscriptions(sock);
     void afterOpen(sock, gen);
@@ -306,7 +310,7 @@ async function connect() {
   };
   sock.onclose = () => {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
-    setState({ wsReady: false });
+    authShellStore.setState({ wsReady: false });
     clearHeartbeat();
     if (!stopped) scheduleReconnect(gen);
   };
@@ -326,22 +330,22 @@ async function afterOpen(sock: WebSocket, gen: number) {
     acp
       .bootstrap({ includeTurns: false })
       .then((bs) => {
-        if (alive()) setState((cur) => applyAcpBootstrap(cur, bs));
+        if (alive()) acpStore.setState((cur) => applyAcpBootstrap(cur, bs));
       })
       .catch(() => {}),
     supervisors
       .list()
       .then((list) => {
-        if (alive()) setState({ supervisors: list });
+        if (alive()) supervisorStore.setState({ supervisors: list });
       })
       .catch(() => {}),
   ]);
-  if (me && alive()) setState({ me });
+  if (me && alive()) authShellStore.setState({ me });
   if (!alive()) return;
-  const s = getState();
+  const cachedMessages = chatStore.getState().messages;
   syncInflight.clear(); // 旧 socket 上的未完成 sync 随连接作废
-  for (const conv of new Set([...Object.keys(s.messages), ...syncedSeq.keys()])) {
-    const last = syncedSeq.get(conv) ?? contiguousSeq(s.messages[conv] ?? []);
+  for (const conv of new Set([...Object.keys(cachedMessages), ...syncedSeq.keys()])) {
+    const last = syncedSeq.get(conv) ?? contiguousSeq(cachedMessages[conv] ?? []);
     syncedSeq.set(conv, last);
     sock.send(
       JSON.stringify({
@@ -361,7 +365,7 @@ async function afterOpen(sock: WebSocket, gen: number) {
  * 合并正文/墓碑/reaction/回复预览。会话已无权限时清空本地缓存。
  */
 async function refreshCachedMessages(convId: string, gen: number) {
-  const ids = (getState().messages[convId] ?? [])
+  const ids = (chatStore.getState().messages[convId] ?? [])
     .filter((m) => !m.id.startsWith("client:"))
     .map((m) => m.id);
   for (let i = 0; i < ids.length; i += 100) {
@@ -369,7 +373,7 @@ async function refreshCachedMessages(convId: string, gen: number) {
     try {
       const p = await msgs.refresh(convId, ids.slice(i, i + 100));
       if (stopped || gen !== wsGen || gen !== session()) return;
-      setState((cur) => applyRefreshed(cur, convId, p.messages));
+      applyRefreshedToStores(convId, p.messages);
     } catch (e) {
       if (stopped || gen !== wsGen || gen !== session()) return;
       let inaccessible = e instanceof ApiError && e.status === 403;
@@ -381,7 +385,7 @@ async function refreshCachedMessages(convId: string, gen: number) {
         }
       }
       if (stopped || gen !== wsGen || gen !== session()) return;
-      if (inaccessible) setState((cur) => dropConversationCache(cur, convId));
+      if (inaccessible) dropConversationCacheToStores(convId);
       else if (!(e instanceof ApiError && e.status === 404)) console.warn("message refresh failed", convId, e);
       return;
     }
@@ -412,7 +416,7 @@ function contiguousSeq(msgs: MessageView[]): number {
 function trackIncomingSeq(conv: string, seq: number) {
   let wm = syncedSeq.get(conv);
   if (wm === undefined) {
-    wm = contiguousSeq(getState().messages[conv] ?? []);
+    wm = contiguousSeq(chatStore.getState().messages[conv] ?? []);
     syncedSeq.set(conv, wm);
   }
   if (seq <= wm) return;
@@ -462,26 +466,32 @@ export function kickReasonText(reason: string): string {
 }
 
 function dispatch(f: WsOut) {
-  const s = getState();
   switch (f.type) {
     case "presence_init": {
       const online: Record<string, boolean> = {};
       f.online.forEach((u) => (online[u] = true));
-      setState({ online });
+      presenceStore.setState({ online });
       break;
     }
     case "presence":
-      setState({
-        online: { ...s.online, [f.user_id]: f.online },
-        // 同步 DM 会话里 peer 的 last_seen_at（聊天头「最后在线」）
-        conversations: f.last_seen_at
-          ? s.conversations.map((c) =>
-              c.peer?.id === f.user_id
-                ? { ...c, peer: { ...c.peer, last_seen_at: f.last_seen_at } }
-                : c,
-            )
-          : s.conversations,
-      });
+      presenceStore.setState((p) =>
+        p.online[f.user_id] === f.online ? {} : { online: { ...p.online, [f.user_id]: f.online } },
+      );
+      // 同步 DM 会话里 peer 的 last_seen_at（聊天头「最后在线」）
+      if (f.last_seen_at) {
+        chatStore.setState((c) => {
+          if (!c.conversations.some((x) => x.peer?.id === f.user_id && x.peer.last_seen_at !== f.last_seen_at)) {
+            return {};
+          }
+          return {
+            conversations: c.conversations.map((x) =>
+              x.peer?.id === f.user_id
+                ? { ...x, peer: { ...x.peer, last_seen_at: f.last_seen_at } }
+                : x,
+            ),
+          };
+        });
+      }
       break;
     case "message": {
       const msgWithCid =
@@ -489,9 +499,10 @@ function dispatch(f: WsOut) {
           ? { ...f.message, client_msg_id: f.client_msg_id }
           : f.message;
       onMessage(msgWithCid);
+      const meId = authShellStore.getState().me?.id;
       if (
         f.client_msg_id &&
-        msgWithCid.sender_id === s.me?.id &&
+        msgWithCid.sender_id === meId &&
         outbox.some((item) => item.clientMsgId === f.client_msg_id && item.convId === msgWithCid.conversation_id)
       ) {
         resolveSend(f.client_msg_id, msgWithCid);
@@ -499,14 +510,15 @@ function dispatch(f: WsOut) {
         trackIncomingSeq(msgWithCid.conversation_id, msgWithCid.seq);
       }
       // 主管发出正式回复后，自动收起非错误态的瞬态步骤条
-      const curAct = getState().supervisorActivity[msgWithCid.conversation_id];
+      const supState = supervisorStore.getState();
+      const curAct = supState.supervisorActivity[msgWithCid.conversation_id];
       if (
         curAct &&
         !curAct.is_error &&
         msgWithCid.kind !== "supervisor_approval" &&
-        getState().supervisors.some((sup) => sup.bot_user_id === msgWithCid.sender_id)
+        supState.supervisors.some((sup) => sup.bot_user_id === msgWithCid.sender_id)
       ) {
-        setState((cur) => clearSupervisorActivity(cur, msgWithCid.conversation_id));
+        supervisorStore.setState((cur) => clearSupervisorActivity(cur, msgWithCid.conversation_id));
       }
       break;
     }
@@ -515,7 +527,7 @@ function dispatch(f: WsOut) {
       break;
     }
     case "sync_messages": {
-      setState((cur) => applySyncMessages(cur, f.conversation_id, f.messages));
+      applySyncMessagesToStores(f.conversation_id, f.messages);
       // 服务端按 last_seq 之后连续有序返回 → 本页末尾即新水位
       const lastMsg = f.messages[f.messages.length - 1];
       if (lastMsg) {
@@ -534,19 +546,20 @@ function dispatch(f: WsOut) {
       break;
     }
     case "typing":
-      setState({
+      presenceStore.setState((p) => ({
         typing: {
-          ...s.typing,
+          ...p.typing,
           [f.conversation_id]: { user: f.user, ts: Date.now() },
         },
-      });
+      }));
       break;
     case "read_sync": {
       // P2-4：单调推进——迟到的旧事件不得回退已读位置、清掉新未读
       if (f.seq <= (readSeq.get(f.conversation_id) ?? -1)) break;
       readSeq.set(f.conversation_id, f.seq);
       let incomplete = false;
-      setState((cur) => ({
+      const meId = authShellStore.getState().me?.id ?? "";
+      chatStore.setState((cur) => ({
         conversations: cur.conversations.map((c) => {
           if (c.id !== f.conversation_id) return c;
           const unread = Math.min(c.unread_count, Math.max(0, c.last_seq - f.seq));
@@ -555,7 +568,7 @@ function dispatch(f: WsOut) {
           const complete = remaining.length === unread;
           if (!complete) incomplete = true;
           return { ...c, unread_count: unread, has_mention: unread > 0 &&
-            (remaining.some((m) => !m.deleted_at && m.mentions.includes(cur.me?.id ?? "")) || (!complete && c.has_mention)) };
+            (remaining.some((m) => !m.deleted_at && m.mentions.includes(meId)) || (!complete && c.has_mention)) };
         }),
       }));
       if (incomplete) void refreshCatalogs().catch((e) => console.warn("read refresh failed", e));
@@ -565,12 +578,12 @@ function dispatch(f: WsOut) {
     case "message_updated":
     case "message_deleted":
     case "reaction_update":
-      setState((cur) => applyUpdatedMessage(cur, f.message));
+      applyUpdatedMessageToStores(f.message);
       break;
     case "preference_updated": {
       // 偏好只发本人连接：直接按 conversation_id 合并；本地不认识该会话时拉目录兜底
-      const knownConv = s.conversations.some((c) => c.id === f.conversation_id);
-      setState((cur) => applyPrefUpdate(cur, f.conversation_id, f.preference));
+      const knownConv = chatStore.getState().conversations.some((c) => c.id === f.conversation_id);
+      chatStore.setState((cur) => applyPrefUpdate(cur, f.conversation_id, f.preference));
       if (!knownConv)
         void refreshCatalogs().catch((e) => console.warn("refresh failed", e));
       break;
@@ -588,15 +601,15 @@ function dispatch(f: WsOut) {
         const gen = wsGen;
         void acp.bootstrap({ includeTurns: false }).then((snapshot) => {
           if (!stopped && gen === wsGen && gen === session()) {
-            setState((cur) => applyAcpBootstrap(cur, snapshot));
+            acpStore.setState((cur) => applyAcpBootstrap(cur, snapshot));
           }
         }).catch(() => {});
       } else {
-        setState((cur) => applyAcpEvent(cur, f.event, f.data));
+        applyAcpEventToStores(f.event, f.data);
       }
       break;
     case "supervisor_activity":
-      setState((cur) =>
+      supervisorStore.setState((cur) =>
         applySupervisorActivity(cur, {
           conversation_id: f.conversation_id,
           supervisor_bot_id: f.supervisor_bot_id,
@@ -612,12 +625,10 @@ function dispatch(f: WsOut) {
       );
       break;
     case "supervisor_approval_updated":
-      setState((cur) =>
-        applyApprovalUpdated(cur, f.conversation_id, f.message_id, f.approval),
-      );
+      applyApprovalUpdatedToStores(f.conversation_id, f.message_id, f.approval);
       break;
     case "subagent_stream":
-      setState((cur) => applySubagentStreamEvent(cur, f.run_id, f.event));
+      supervisorStore.setState((cur) => applySubagentStreamEvent(cur, f.run_id, f.event));
       break;
     case "force_logout": {
       // 被踢下线（禁用/重置密码/改密/移出设备）：记本服务器的原因 → 停连接 → 回登录页
@@ -636,7 +647,7 @@ function dispatch(f: WsOut) {
         const convId = item.convId;
         const content = item.content;
         const attachmentId = item.attachment?.id;
-        setState((cur) => dropOptimistic(cur, convId, item.clientMsgId));
+        chatStore.setState((cur) => dropOptimistic(cur, convId, item.clientMsgId));
         updateDrafts((d) => failReuseSend(d, convId, attachmentId, content));
         // 打开着的会话需要同步 composer 文本态（draft 已改，组件据此回填）
         window.dispatchEvent(new CustomEvent("chat:composer-restore", { detail: { convId } }));
@@ -656,8 +667,8 @@ function inForeground(): boolean {
 
 // 回到前台：补报当前打开会话的已读（后台期间不自动已读，未读数与标题才准确）
 function readActiveOnReturn() {
-  const s = getState();
-  if (s.activeConv && isViewing(s, s.activeConv) && inForeground()) openConversation(s.activeConv);
+  const activeConv = chatStore.getState().activeConv;
+  if (activeConv && isViewingConv(activeConv) && inForeground()) openConversation(activeConv);
 }
 if (typeof window !== "undefined") {
   window.addEventListener("focus", readActiveOnReturn);
@@ -665,22 +676,31 @@ if (typeof window !== "undefined") {
 }
 
 function onMessage(m: MessageView) {
-  const known = getState().conversations.some((c) => c.id === m.conversation_id);
-  const s = getState();
+  const prevChat = chatStore.getState();
+  const prevAuth = authShellStore.getState();
+  const known = prevChat.conversations.some((c) => c.id === m.conversation_id);
   const fg = inForeground();
-  const isActive = isViewing(s, m.conversation_id) && fg;
-  const mine = isOwnMessage(m, s.me?.id);
-  setState((cur) => applyLiveMessage(cur, m, fg));
+  const isActive = isViewingConv(m.conversation_id) && fg;
+  const mine = isOwnMessage(m, prevAuth.me?.id);
+  const existed =
+    (prevChat.messages[m.conversation_id] ?? []).some((x) => x.id === m.id) ||
+    prevChat.conversations.some((c) => c.last_message?.id === m.id);
+  applyLiveMessageToStores(m, fg);
   if (!known) void refreshCatalogs().catch((e) => console.warn("refresh failed", e));
   // 当前打开且在前台的会话收到别人消息 → 上报已读
   if (isActive && !mine) sendRead(m.conversation_id, m.seq);
   // 最小应用内提示：静音会话被抑制（@我 除外）；点击打开会话
-  const cur = getState();
-  const existed = (s.messages[m.conversation_id] ?? []).some((x) => x.id === m.id)
-    || s.conversations.some((c) => c.last_message?.id === m.id);
-  if (!existed && shouldNotify(cur, m)) {
-    const c = cur.conversations.find((x) => x.id === m.conversation_id);
-    const tag = cur.me && m.mentions.includes(cur.me.id) ? "[有人@我] " : "";
+  const curAuth = authShellStore.getState();
+  const curChat = chatStore.getState();
+  const notifyState = {
+    me: curAuth.me,
+    tab: curAuth.tab,
+    activeConv: curChat.activeConv,
+    conversations: curChat.conversations,
+  };
+  if (!existed && shouldNotify(notifyState, m)) {
+    const c = curChat.conversations.find((x) => x.id === m.conversation_id);
+    const tag = curAuth.me && m.mentions.includes(curAuth.me.id) ? "[有人@我] " : "";
     pushToast({
       convId: m.conversation_id,
       title: c ? convTitle(c) : "新消息",
@@ -688,7 +708,7 @@ function onMessage(m: MessageView) {
     });
   }
   // P1-1 系统通知：窗口不在前台时弹出（与 toast 共用 !existed 去重；开关/权限/静音在内部判定）
-  if (!existed) void notifyIncoming(cur, m, openConversation);
+  if (!existed) void notifyIncoming(notifyState, m, openConversation);
 }
 
 async function refreshByWhat(what: string) {
@@ -696,7 +716,7 @@ async function refreshByWhat(what: string) {
     if (what === "conversations" || what === "friends" || what === "requests") {
       await refreshCatalogs();
     } else if (what === "me") {
-      setState({ me: await auth.me() });
+      authShellStore.setState({ me: await auth.me() });
     }
   } catch (e) {
     console.warn("refresh failed", e);
@@ -710,12 +730,7 @@ function resolveSend(clientMsgId: string | null, real: MessageView) {
   const item = takeOutbox(clientMsgId);
   // MM2：复用发送成功 → 摘掉草稿上的「复用附件」chip（一次成功发送才算消耗）
   if (item?.reuse) updateDrafts((d) => clearReuseOnAck(d, item.convId, item.attachment?.id));
-  setState((cur) => {
-    const merged = { ...cur, ...applySyncMessages(cur, real.conversation_id, [real]) };
-    return { ...merged, messages: { ...merged.messages,
-      [real.conversation_id]: resolveAck(merged.messages[real.conversation_id] ?? [], clientMsgId, real),
-    } };
-  });
+  applySyncMessagesToStores(real.conversation_id, [real], { clientMsgId, real });
   trackIncomingSeq(real.conversation_id, real.seq);
 }
 
@@ -751,7 +766,7 @@ function takeOutbox(clientMsgId: string | null): Outgoing | undefined {
 
 function setOptimisticError(item: Outgoing, sendError: string | undefined) {
   const id = `client:${item.clientMsgId}`;
-  setState((s) => ({
+  chatStore.setState((s) => ({
     messages: {
       ...s.messages,
       [item.convId]: (s.messages[item.convId] ?? []).map((m) =>
@@ -787,7 +802,7 @@ export function retrySend(clientMsgId: string) {
 export function discardSend(clientMsgId: string) {
   const item = takeOutbox(clientMsgId);
   if (item) {
-    setState((s) => dropOptimistic(s, item.convId, clientMsgId));
+    chatStore.setState((s) => dropOptimistic(s, item.convId, clientMsgId));
     if (isLocalSupervisorDm(item.convId)) {
       void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
     }
@@ -902,7 +917,7 @@ export function sendChat(
   reuse?: boolean,
 ): string | undefined {
   const clientMsgId = newClientId();
-  const me = getState().me;
+  const me = authShellStore.getState().me;
   if (!me) return undefined;
   // MM2 fix3：复用发送的乐观附件打上 recalled 标——id 是撤回保留原件，
   // 公共 /v1/files/{id} 已 404，气泡只能渲染 chip 已取回的 object URL。
@@ -951,7 +966,7 @@ export function sendChat(
     optimistic,
   });
   saveOutbox();
-  setState((s) => ({
+  chatStore.setState((s) => ({
     messages: {
       ...s.messages,
       [convId]: [...(s.messages[convId] ?? []), optimistic],
@@ -983,7 +998,7 @@ export function sendChat(
 /** 发送 Meeting Card（kind=meeting）；content 为可加入的绝对 URL。遗留纯文本会议链接仍走 sendChat。 */
 export function sendMeeting(convId: string, url: string): string | undefined {
   const clientMsgId = newClientId();
-  const me = getState().me;
+  const me = authShellStore.getState().me;
   if (!me) return undefined;
   const optimistic: MessageView = {
     id: `client:${clientMsgId}`,
@@ -1012,7 +1027,7 @@ export function sendMeeting(convId: string, url: string): string | undefined {
     optimistic,
   });
   saveOutbox();
-  setState((s) => ({
+  chatStore.setState((s) => ({
     messages: {
       ...s.messages,
       [convId]: [...(s.messages[convId] ?? []), optimistic],
@@ -1046,7 +1061,7 @@ export async function leaveGroup(convId: string): Promise<"left" | "already_left
   syncedSeq.delete(convId);
   readSeq.delete(convId);
   syncInflight.delete(convId);
-  setState((s) => applyGroupLeft(s, convId));
+  applyGroupLeftToStores(convId);
   return already ? "already_left" : "left";
 }
 
@@ -1055,13 +1070,15 @@ export async function leaveGroup(convId: string): Promise<"left" | "already_left
  * 归档会话被主动打开时即取消本人归档（§8.3，新普通消息不自动恢复）。
  */
 export function openConversation(id: string) {
-  const c = getState().conversations.find((x) => x.id === id);
-  setState({ activeConv: id, tab: "chats" });
+  const c = chatStore.getState().conversations.find((x) => x.id === id);
+  chatStore.setState({ activeConv: id });
+  authShellStore.setState({ tab: "chats" });
   markConversationRead(c);
 }
 
 export function openConversationFromNotification(id: string) {
-  setState({ activeConv: id, tab: "chats" });
+  chatStore.setState({ activeConv: id });
+  authShellStore.setState({ tab: "chats" });
   pendingNotificationRead = { id, session: session() };
   flushNotificationRead();
 }
@@ -1069,13 +1086,19 @@ export function openConversationFromNotification(id: string) {
 function flushNotificationRead() {
   const pending = pendingNotificationRead;
   if (!pending) return;
-  const s = getState();
-  if (pending.session !== session() || !isViewing(s, pending.id)) {
+  if (pending.session !== session() || !isViewingConv(pending.id)) {
     pendingNotificationRead = null;
     return;
   }
-  if (!s.friendsLoaded || !s.wsReady || wsGen !== pending.session || ws?.readyState !== WebSocket.OPEN) return;
-  const c = s.conversations.find((x) => x.id === pending.id);
+  if (
+    !contactsStore.getState().friendsLoaded ||
+    !authShellStore.getState().wsReady ||
+    wsGen !== pending.session ||
+    ws?.readyState !== WebSocket.OPEN
+  ) {
+    return;
+  }
+  const c = chatStore.getState().conversations.find((x) => x.id === pending.id);
   if (!c) return;
   pendingNotificationRead = null;
   markConversationRead(c);
@@ -1084,7 +1107,7 @@ function flushNotificationRead() {
 function markConversationRead(c: ConversationView | undefined) {
   if (!c || c.unread_count <= 0 || c.last_seq <= 0) return;
   sendRead(c.id, c.last_seq);
-  setState((cur) => ({
+  chatStore.setState((cur) => ({
     conversations: cur.conversations.map((x) =>
       x.id === c.id ? { ...x, unread_count: 0, has_mention: false } : x,
     ),

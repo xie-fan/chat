@@ -2,13 +2,12 @@ import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
-  applyApprovalUpdated,
-  applyLiveMessage,
-  applyUpdatedMessage,
+  applyApprovalUpdatedToStores,
+  applyLiveMessageToStores,
+  applyUpdatedMessageToStores,
   clearSupervisorActivity,
   convAvatarText,
   convTitle,
-  getState,
   fetchForward,
   isOwnMessage,
   isReadonlyDm,
@@ -17,10 +16,15 @@ import {
   replyPreview,
   setDraft,
   setDraftReuse,
-  setState,
   upsertMessage,
-  useApp,
 } from "../../store";
+import { acpStore } from "../../stores/acpStore";
+import { authShellStore } from "../../stores/authShellStore";
+import { chatStore, enforceMessageCaps } from "../../stores/chatStore";
+import { contactsStore } from "../../stores/contactsStore";
+import { shallowEqual } from "../../stores/createStore";
+import { presenceStore } from "../../stores/presenceStore";
+import { supervisorStore } from "../../stores/supervisorStore";
 import { isLocalAcpHost, isLocalSupervisorDm } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { copyPlainText } from "../../clipboard";
@@ -275,11 +279,73 @@ function imgDim(att: AttachmentView): React.CSSProperties | undefined {
   return { width: d.width, height: "auto", aspectRatio: `${att.width} / ${att.height}` };
 }
 
+const EMPTY_MESSAGES: MessageView[] = [];
+const EMPTY_APPROVALS: SupervisorApprovalView[] = [];
+const EMPTY_PENDING_REPLIES: import("../../types").PendingReplyView[] = [];
+
 export default function ChatView() {
-  const s = useApp();
+  const { me, wsReady } = authShellStore.useStore(
+    (s) => ({ me: s.me, wsReady: s.wsReady }),
+    shallowEqual,
+  );
+  const {
+    activeConv,
+    conv,
+    msgs,
+    hasMore,
+    replyingTo,
+    editingMessage,
+    reactionPending,
+    pendingJump,
+    reuse,
+  } = chatStore.useStore(
+    (s) => ({
+      activeConv: s.activeConv,
+      conv: s.activeConv ? (s.conversations.find((c) => c.id === s.activeConv) ?? null) : null,
+      msgs: s.activeConv ? (s.messages[s.activeConv] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
+      hasMore: s.activeConv ? (s.hasMore[s.activeConv] ?? false) : false,
+      replyingTo: s.replyingTo,
+      editingMessage: s.editingMessage,
+      reactionPending: s.reactionPending,
+      pendingJump: s.pendingJump,
+      reuse: s.activeConv ? s.drafts[s.activeConv]?.reuse : undefined,
+    }),
+    shallowEqual,
+  );
+  const peerId = conv?.kind === "dm" ? conv.peer?.id : undefined;
+  const peerOnline = presenceStore.useStore((s) => (peerId ? !!s.online[peerId] : false));
+  const typing = presenceStore.useStore((s) => (activeConv ? s.typing[activeConv] : undefined));
+  const readonly = contactsStore.useStore((s) => !!conv && isReadonlyDm(conv, s));
+  const acpHosts = acpStore.useStore((s) => s.acpHosts);
+  const {
+    supervisors: supList,
+    localAgents,
+    modelProfiles,
+    subagentIdentities,
+    subagentRuns,
+    activeStep,
+    convLocalApprovals,
+    convPendingReplies,
+  } = supervisorStore.useStore(
+    (s) => ({
+      supervisors: s.supervisors,
+      localAgents: s.localAgents,
+      modelProfiles: s.modelProfiles,
+      subagentIdentities: s.subagentIdentities,
+      subagentRuns: s.subagentRuns,
+      activeStep: activeConv ? s.supervisorActivity[activeConv] : undefined,
+      convLocalApprovals: activeConv
+        ? (s.localApprovals[activeConv] ?? EMPTY_APPROVALS)
+        : EMPTY_APPROVALS,
+      convPendingReplies: activeConv
+        ? (s.localPendingReplies[activeConv] ?? EMPTY_PENDING_REPLIES)
+        : EMPTY_PENDING_REPLIES,
+    }),
+    shallowEqual,
+  );
   // 输入框初值取当前会话草稿（组件重挂时不再闪空）
   const [text, setText] = useState(() => {
-    const st = getState();
+    const st = chatStore.getState();
     return st.activeConv ? (st.drafts[st.activeConv]?.text ?? "") : "";
   });
   const [showInfo, setShowInfo] = useState(false);
@@ -350,20 +416,20 @@ export default function ChatView() {
   useEffect(() => {
     setSupDrawer({ open: false, tab: "subagents", runId: null });
     setShowSupConfig(false);
-  }, [s.activeConv]);
+  }, [activeConv]);
 
-  const activeConvObj = s.conversations.find((c) => c.id === s.activeConv) ?? null;
+  const activeConvObj = conv;
   const activeSupervisor = activeConvObj
     ? activeConvObj.kind === "dm" && activeConvObj.peer
-      ? s.supervisors.find((x) => x.bot_user_id === activeConvObj.peer!.id) ?? null
+      ? supList.find((x) => x.bot_user_id === activeConvObj.peer!.id) ?? null
       : members
-          .map((m) => s.supervisors.find((x) => x.bot_user_id === m.user.id))
+          .map((m) => supList.find((x) => x.bot_user_id === m.user.id))
           .find((x): x is NonNullable<typeof x> => Boolean(x)) ?? null
     : null;
   const activeSupervisorHost = activeSupervisor
-    ? s.acpHosts.find((h) => h.id === activeSupervisor.host_id) ?? null
+    ? acpHosts.find((h) => h.id === activeSupervisor.host_id) ?? null
     : activeConvObj?.kind === "dm" && activeConvObj.peer
-      ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
+      ? acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
       : null;
   const isLocalSupDm = Boolean(activeConvObj && isLocalSupervisorDm(activeConvObj.id));
   const activeConvHasSupervisor = Boolean(
@@ -371,7 +437,7 @@ export default function ChatView() {
       (activeSupervisor ||
         (activeConvObj.kind === "dm" && isSupervisorUser(activeConvObj.peer)) ||
         members.some((m) => isSupervisorUser(m.user)) ||
-        (s.messages[activeConvObj.id] ?? []).some(
+        msgs.some(
           (m) => m.kind === "supervisor_approval" || (m.subagent_refs?.length ?? 0) > 0,
         )),
   );
@@ -388,10 +454,10 @@ export default function ChatView() {
         hostBridge.listPendingApprovals(activeConvObj.id).catch(() => []),
       ]).then(([runs, replies, approvals]) => {
         if (!alive) return;
-        setState((cur) => {
+        const serverMsgs = chatStore.getState().messages[activeConvObj.id] ?? [];
+        supervisorStore.setState((cur) => {
           const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
           for (const r of runs) byId.set(r.id, r);
-          const serverMsgs = cur.messages[activeConvObj.id] ?? [];
           const seenIds = new Set(serverMsgs.filter((m) => !m.id.startsWith("client:")).map((m) => m.id));
           const seenCids = new Set(serverMsgs.map((m) => m.client_msg_id).filter(Boolean));
           const unsynced = replies.filter(
@@ -423,7 +489,7 @@ export default function ChatView() {
         })
         .then((res) => {
           if (!alive || !res.runs?.length) return;
-          setState((cur) => {
+          supervisorStore.setState((cur) => {
             const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
             for (const r of res.runs) byId.set(r.id, r);
             return {
@@ -446,12 +512,10 @@ export default function ChatView() {
   ) => {
     const serverId = approval.server_approval_id ?? (approval.host_id ? approval.id : null);
     const localHost = isLocalAcpHost(approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id);
-    if (s.wsReady && serverId && !serverId.startsWith("local:")) {
+    if (wsReady && serverId && !serverId.startsWith("local:")) {
       try {
         const updated = await supervisors.resolveApproval(serverId, decision);
-        setState((cur) =>
-          applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
-        );
+        applyApprovalUpdatedToStores(approval.conversation_id, approval.message_id, updated);
         return;
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
@@ -465,11 +529,9 @@ export default function ChatView() {
       const updated = await hostBridge.resolveApprovalLocal({
         approvalId: approval.id,
         decision,
-        decidedByName: s.me?.display_name,
+        decidedByName: me?.display_name,
       });
-      setState((cur) =>
-        applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
-      );
+      applyApprovalUpdatedToStores(approval.conversation_id, approval.message_id, updated);
       return;
     }
     throw new Error("当前离线且非本机宿主，无法提交审批");
@@ -477,11 +539,11 @@ export default function ChatView() {
 
   const [cancellingBrain, setCancellingBrain] = useState(false);
   const [starterSummary, setStarterSummary] = useState<SupervisorSummaryView | null>(null);
-  const activeConvMsgCount = activeConvObj ? (s.messages[activeConvObj.id]?.length ?? 0) : 0;
+  const activeConvMsgCount = msgs.length;
 
   useEffect(() => {
     setCancellingBrain(false);
-  }, [activeConvObj?.id, activeConvObj ? s.supervisorActivity[activeConvObj.id]?.run_id : undefined]);
+  }, [activeConvObj?.id, activeStep?.run_id]);
 
   useEffect(() => {
     if (!activeConvObj || activeConvObj.kind !== "dm" || !activeSupervisor || activeConvMsgCount > 0) {
@@ -502,7 +564,7 @@ export default function ChatView() {
         .then(([ids, projs, profRes]) => {
           if (cancelled) return;
           const profMap = new Map((profRes.list ?? []).map((p) => [p.id, p]));
-          const agMap = new Map(s.localAgents.map((a) => [a.id, a]));
+          const agMap = new Map(localAgents.map((a) => [a.id, a]));
           setStarterSummary({
             host_online: true,
             identities: ids.map((it) => {
@@ -548,7 +610,7 @@ export default function ChatView() {
             scan_roots_count: 0,
             schedules: [],
             permission_rules: [],
-            agent_count: s.localAgents.length,
+            agent_count: localAgents.length,
           });
         })
         .catch(() => {});
@@ -571,9 +633,9 @@ export default function ChatView() {
     activeSupervisor?.host_online,
     activeSupervisorHost?.id,
     activeConvMsgCount,
-    s.localAgents,
-    s.modelProfiles,
-    s.subagentIdentities,
+    localAgents,
+    modelProfiles,
+    subagentIdentities,
   ]);
 
   const handleCancelBrainRun = async (convId: string, runId?: string) => {
@@ -596,7 +658,7 @@ export default function ChatView() {
           reason: "用户手动停止",
         });
       }
-      const runningSubs = s.subagentRuns.filter(
+      const runningSubs = subagentRuns.filter(
         (r) => r.conversation_id === convId && isSubagentActive(r.status),
       ).length;
       setHint(
@@ -651,15 +713,11 @@ export default function ChatView() {
   const draftRevision = useRef(0);
   const jumpRequest = useRef(0);
 
-  const conv = s.conversations.find((c) => c.id === s.activeConv) ?? null;
-  const msgs = conv ? (s.messages[conv.id] ?? []) : [];
-  const hasMore = conv ? (s.hasMore[conv.id] ?? false) : false;
   // MF2：多选态只在本会话生效；recordView 的最外层消息（撤回监听、附件转发的 outerId）
   const msMode = !!ms && !!conv && ms.convId === conv.id;
-  const readonly = !!conv && isReadonlyDm(conv, s);
-  const fileDropBlocked = !!(readonly || msMode || s.editingMessage);
+  const fileDropBlocked = !!(readonly || msMode || editingMessage);
   const recordDead = (outerId: string) => !!msgs.find((x) => x.id === outerId)?.deleted_at;
-  const current = (token: object | null) => token != null && token === viewOwner.current && gen === session() && getState().activeConv === conv?.id;
+  const current = (token: object | null) => token != null && token === viewOwner.current && gen === session() && chatStore.getState().activeConv === conv?.id;
 
   // 群聊拉成员列表（@补全用）
   useEffect(() => {
@@ -705,15 +763,15 @@ export default function ChatView() {
     setMutBusy(false);
     // V2 P1-3：旧会话草稿落库。编辑态中输入框是被编辑内容，真草稿在 draftBeforeEdit
     if (prevConv.current != null && prevConv.current !== conv?.id) {
-      setDraft(prevConv.current, getState().editingMessage ? draftBeforeEdit.current : text);
+      setDraft(prevConv.current, chatStore.getState().editingMessage ? draftBeforeEdit.current : text);
       draftBeforeEdit.current = "";
     }
     prevConv.current = conv?.id ?? null;
     // 切换会话时退出回复/编辑态（目标属于旧会话）
-    setState({ replyingTo: null, editingMessage: null });
+    chatStore.setState({ replyingTo: null, editingMessage: null });
     setShowEmoji(false);
     setShowCode(false);
-    setText(conv ? (getState().drafts[conv.id]?.text ?? "") : "");
+    setText(conv ? (chatStore.getState().drafts[conv.id]?.text ?? "") : "");
   }, [conv?.id]);
 
   // 只认最后一次请求，换会话后旧会话的响应作废
@@ -748,7 +806,7 @@ export default function ChatView() {
   // 打开会话时装载本账号在本服务器的暂存；每 30s 扫一遍把超过 15 分钟的剔除；
   // 登出时清掉（servers.removeServerData 按 chat_reedit: 键前缀兜底）。
   useEffect(() => {
-    const meId = getState().me?.id;
+    const meId = authShellStore.getState().me?.id;
     const reload = () =>
       setReedits(meId ? readReedits(localStorage, serverScope(), meId) : []);
     reload();
@@ -786,7 +844,7 @@ export default function ChatView() {
     const onRestore = (e: Event) => {
       const { convId } = (e as CustomEvent<{ convId: string }>).detail;
       if (conv?.id === convId) {
-        setText(getState().drafts[convId]?.text ?? "");
+        setText(chatStore.getState().drafts[convId]?.text ?? "");
       }
     };
     window.addEventListener("chat:composer-restore", onRestore);
@@ -817,7 +875,6 @@ export default function ChatView() {
 
   // MM2：复用 chip 的缩略图走鉴权的 /recalled → objectURL，存进 reuseUrls 表。
   // 只取图片 kind：file 的 ?thumb=1 回退原件全文（白拉一个大 blob，chip 也用不上）。
-  const reuse = conv ? s.drafts[conv.id]?.reuse : undefined;
   const reuseId = reuse?.attachment_id ?? null;
   useEffect(() => {
     if (!reuse || reuse.expired || !reuseId || reuse.kind !== "image" || !serverSupportsRecall()) {
@@ -845,10 +902,11 @@ export default function ChatView() {
   // 组件卸载时无条件全收。
   useEffect(() => {
     const inUse = new Set<string>();
-    for (const d of Object.values(s.drafts)) {
+    const chatSnapshot = chatStore.getState();
+    for (const d of Object.values(chatSnapshot.drafts)) {
       if (d.reuse && !d.reuse.expired) inUse.add(d.reuse.attachment_id);
     }
-    for (const list of Object.values(s.messages)) {
+    for (const list of Object.values(chatSnapshot.messages)) {
       for (const m of list) {
         const a = m.attachment;
         if (a?.recalled && m.id.startsWith("client:")) inUse.add(a.id);
@@ -862,7 +920,7 @@ export default function ChatView() {
       for (const id of dead) delete next[id];
       return next;
     });
-  }, [s.drafts, s.messages]);
+  }, [reuse, msgs]);
   useEffect(
     () => () => {
       for (const u of Object.values(reuseUrlsRef.current)) URL.revokeObjectURL(u);
@@ -888,20 +946,26 @@ export default function ChatView() {
   useEffect(() => {
     if (!conv) return;
     setShowInfo(false);
-    if (getState().historyLoaded[conv.id] || historyInflight.has(conv.id)) return;
+    if (chatStore.getState().historyLoaded[conv.id] || historyInflight.has(conv.id)) return;
     historyInflight.add(conv.id);
     convs
       .messages(conv.id, { limit: 50 })
       .then((p) =>
-        setState((st) => {
+        chatStore.setState((st) => {
           const merged = p.messages.reduce(
             (l, m) => upsertMessage(l, m),
             st.messages[conv.id] ?? [],
           );
+          const capped = enforceMessageCaps(
+            { ...st.messages, [conv.id]: merged },
+            st.activeConv,
+            { ...st.hasMore, [conv.id]: (merged[0]?.seq ?? 1) > 1 },
+            { ...st.historyLoaded, [conv.id]: true },
+          );
           return {
-            messages: { ...st.messages, [conv.id]: merged },
-            hasMore: { ...st.hasMore, [conv.id]: (merged[0]?.seq ?? 1) > 1 },
-            historyLoaded: { ...st.historyLoaded, [conv.id]: true },
+            messages: capped.messages,
+            hasMore: capped.hasMore,
+            historyLoaded: capped.historyLoaded,
           };
         }),
       )
@@ -910,9 +974,8 @@ export default function ChatView() {
   }, [conv?.id]);
 
   // 新消息 / 主管步骤条 / 审批条 / 输入态出现时滚到底（若本来就在底部）
-  const activeStep = conv ? s.supervisorActivity[conv.id] : undefined;
-  const localApprovalCount = conv ? (s.localApprovals[conv.id]?.length ?? 0) : 0;
-  const typingTs = conv ? s.typing[conv.id]?.ts : undefined;
+  const localApprovalCount = convLocalApprovals.length;
+  const typingTs = typing?.ts;
   useEffect(() => {
     if (stickBottom.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -930,12 +993,12 @@ export default function ChatView() {
 
   // V2 P3-1：消费全局搜索跳转 —— 会话打开后定位并闪烁目标消息，随后清空
   useEffect(() => {
-    const pj = s.pendingJump;
+    const pj = pendingJump;
     if (!pj || !conv || pj.convId !== conv.id) return;
-    setState({ pendingJump: null });
+    chatStore.setState({ pendingJump: null });
     void jumpToRef(pj.messageId, pj.seq);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.pendingJump, conv?.id]);
+  }, [pendingJump, conv?.id]);
 
   // ===== MF2：多选模式 / 批量转发 / 聊天记录查看页 =====
 
@@ -1066,7 +1129,7 @@ export default function ChatView() {
   useEffect(() => {
     if (!conv || !isLinuxDesktop()) return;
     let disposed = false;
-    const stillActive = () => !disposed && gen === session() && getState().activeConv === conv.id;
+    const stillActive = () => !disposed && gen === session() && chatStore.getState().activeConv === conv.id;
     const subscription = listenForNativeDrops(async (paths, target) => {
       if (!stillActive()) return;
       if (!chatView.current?.contains(target)) return;
@@ -1107,9 +1170,7 @@ export default function ChatView() {
     );
   }
 
-  const title = convTitle(conv, s.me?.id);
-  const peerOnline = conv.kind === "dm" && conv.peer ? !!s.online[conv.peer.id] : false;
-  const typing = s.typing[conv.id];
+  const title = convTitle(conv, me?.id);
   const typingFresh = typing && Date.now() - typing.ts < 5000;
 
   // 生命周期入口可见性（服务端在锁内二次校验；这里只做 UI 层收敛）
@@ -1117,7 +1178,7 @@ export default function ChatView() {
   const canEditMsg = (m: MessageView) =>
     !m.id.startsWith("client:") &&
     !m.deleted_at &&
-    isOwnMessage(m, s.me?.id) &&
+    isOwnMessage(m, me?.id) &&
     m.kind === "text" &&
     withinEditWindow(m);
   const canActMsg = (m: MessageView) =>
@@ -1138,9 +1199,9 @@ export default function ChatView() {
   };
 
   const menuCtx = (): MenuCtx => ({
-    meId: s.me?.id,
+    meId: me?.id,
     myRole:
-      conv.kind === "group" && conv.owner_id === s.me?.id ? "owner" : undefined,
+      conv.kind === "group" && conv.owner_id === me?.id ? "owner" : undefined,
     convType: conv.kind,
     now: Date.now(),
     readOnly: !!readonly,
@@ -1180,8 +1241,8 @@ export default function ChatView() {
     setSheet(null);
     if (mutBusy) return;
     if (!(await confirmDialog("撤回这条消息？所有人将看到“消息已撤回”", { danger: true }))) return;
-    const mine = m.sender_id === s.me?.id;
-    const meId = s.me?.id;
+    const mine = m.sender_id === me?.id;
+    const meId = me?.id;
     const canReedit =
       mine &&
       !!meId &&
@@ -1215,7 +1276,7 @@ export default function ChatView() {
     setMutErr(null);
     try {
       const tomb = await msgsApi.recall(m.id, newClientId());
-      setState((st) => applyUpdatedMessage(st, tomb));
+      applyUpdatedMessageToStores(tomb);
       if (canReedit && meId) {
         patchReedit(localStorage, serverScope(), meId, m.id, {
           recalled_attachment_id: tomb.recalled_attachment_id ?? null,
@@ -1240,7 +1301,7 @@ export default function ChatView() {
 
   /** 「重新编辑」：原文回填 composer；带过附件则挂「复用附件」chip。用过即删。 */
   const reeditMsg = async (entry: ReeditEntry) => {
-    const meId = s.me?.id;
+    const meId = me?.id;
     if (!meId) return;
     removeReedit(localStorage, serverScope(), meId, entry.message_id);
     setReedits(readReedits(localStorage, serverScope(), meId));
@@ -1456,7 +1517,7 @@ export default function ChatView() {
         // 单转幂等键 fwd:{op}:{target} 不含源消息 id——每条必须新 op
         const r = await msgsApi.forward(id, p.targets, newClientId());
         const oks = r.results.filter((x) => x.ok && x.message);
-        for (const x of oks) setState((st) => applyLiveMessage(st, x.message!));
+        for (const x of oks) applyLiveMessageToStores(x.message!);
         if (r.results.some((x) => x.ok)) sent++;
       } catch {
         break; // 首个 4xx/网络错误停手，不放大失败
@@ -1488,7 +1549,7 @@ export default function ChatView() {
         recordAttachmentId: p.attachmentId,
       });
       const oks = resp.results.filter((r) => r.ok && r.message);
-      for (const r of oks) setState((st) => applyLiveMessage(st, r.message!));
+      for (const r of oks) applyLiveMessageToStores(r.message!);
       pushToast({ title: "转发", text: forwardRespToast(resp).text });
       if (oks.length > 0) recSub.current = null; // 同上：落定后下次同参换新 op
     } catch (e) {
@@ -1570,12 +1631,12 @@ export default function ChatView() {
 
   const loadMore = async () => {
     if (!conv) return;
-    const first = (getState().messages[conv.id] ?? [])[0];
+    const first = (chatStore.getState().messages[conv.id] ?? [])[0];
     if (!first) return;
     setLoadingMore(true);
     try {
       const p = await convs.messages(conv.id, { before_seq: first.seq, limit: 50 });
-      setState((st) => ({
+      chatStore.setState((st) => ({
         messages: {
           ...st.messages,
           [conv.id]: prependMessages(st.messages[conv.id] ?? [], p.messages),
@@ -1593,7 +1654,7 @@ export default function ChatView() {
   // ---------- 生命周期动作 ----------
 
   const startReply = (m: MessageView) => {
-    setState({ replyingTo: m, editingMessage: null });
+    chatStore.setState({ replyingTo: m, editingMessage: null });
     setMutErr(null);
     taRef.current?.focus();
   };
@@ -1601,7 +1662,7 @@ export default function ChatView() {
   const startEdit = (m: MessageView) => {
     draftRevision.current++; // 新编辑态：在途的旧编辑回调一律作废
     draftBeforeEdit.current = text; // 暂存草稿，取消/保存后还原
-    setState({ editingMessage: m, replyingTo: null });
+    chatStore.setState({ editingMessage: m, replyingTo: null });
     setText(m.content);
     setMutErr(null);
     taRef.current?.focus();
@@ -1609,7 +1670,7 @@ export default function ChatView() {
 
   const cancelEdit = () => {
     draftRevision.current++;
-    setState({ editingMessage: null });
+    chatStore.setState({ editingMessage: null });
     setText(draftBeforeEdit.current);
     draftBeforeEdit.current = "";
     setMutErr(null);
@@ -1618,7 +1679,7 @@ export default function ChatView() {
   /** 编辑提交：REST + expected_version；结果未确认的重试复用同一 client_op_id 幂等回放，
    * 409 说明期间被别人（另一设备）改过。回调先判归属：取消/改编辑另一条/换会话或账号后不碰编辑态与草稿。 */
   const submitEdit = async () => {
-    const em = s.editingMessage;
+    const em = editingMessage;
     const t = text.trim();
     const token = viewOwner.current;
     const rev = draftRevision.current;
@@ -1640,8 +1701,8 @@ export default function ChatView() {
         {
           owner: viewOwner.current,
           rev: draftRevision.current,
-          editingId: getState().editingMessage?.id ?? null,
-          activeConv: getState().activeConv,
+          editingId: chatStore.getState().editingMessage?.id ?? null,
+          activeConv: chatStore.getState().activeConv,
           gen: session(),
         },
       );
@@ -1656,7 +1717,7 @@ export default function ChatView() {
       // 服务端确认（含幂等回放视图）按版本合并进列表；
       // 只有用户仍停留在本次编辑态时才退出编辑并还原草稿
       const own = mine();
-      setState((st) => ({
+      chatStore.setState((st) => ({
         messages: {
           ...st.messages,
           [conv.id]: upsertMessage(st.messages[conv.id] ?? [], updated),
@@ -1682,7 +1743,7 @@ export default function ChatView() {
    * 服务端确认后立即并入 self 会话本地缓存；广播帧到达按 id 去重。 */
   const doFavorite = async (m: MessageView) => {
     setMsgMenu(null);
-    const self = s.conversations.find((c) => c.kind === "self");
+    const self = chatStore.getState().conversations.find((c) => c.kind === "self");
     if (!self || mutBusy) return;
     setMutBusy(true);
     setMutErr(null);
@@ -1690,7 +1751,7 @@ export default function ChatView() {
       const resp = await msgsApi.forward(m.id, [self.id], newClientId());
       const r = resp.results[0];
       if (r?.ok && r.message) {
-        setState((st) => ({ ...st, ...applyLiveMessage(st, r.message!) }));
+        applyLiveMessageToStores(r.message!);
         pushToast({ convId: self.id, title: "收藏", text: "已收藏到文件传输助手" });
       } else {
         setMutErr(r?.message_text ?? "收藏失败");
@@ -1705,19 +1766,19 @@ export default function ChatView() {
   /** reaction 切换：已表态→取消，未表态→添加；服务端确认后更新 */
   const toggleReaction = async (m: MessageView, emoji: string) => {
     const key = `${m.id}:${emoji}`;
-    if (s.reactionPending[key]) return;
-    setState((st) => ({
+    if (reactionPending[key]) return;
+    chatStore.setState((st) => ({
       reactionPending: { ...st.reactionPending, [key]: true },
     }));
     setMutErr(null);
     try {
       const mine = (m.reactions ?? []).some((r) => r.emoji === emoji && r.reacted_by_me);
       const res = await msgsApi.react(m.id, emoji, !mine, newClientId());
-      setState((st) => applyUpdatedMessage(st, res));
+      applyUpdatedMessageToStores(res);
     } catch (e) {
       setMutErr(e instanceof Error ? e.message : "表情操作失败");
     } finally {
-      setState((st) => {
+      chatStore.setState((st) => {
         const next = { ...st.reactionPending };
         delete next[key];
         return { reactionPending: next };
@@ -1728,7 +1789,7 @@ export default function ChatView() {
   const send = async () => {
     const t = text.trim();
     if (readonly || sending || mutBusy) return;
-    if (s.editingMessage) {
+    if (editingMessage) {
       await submitEdit();
       return;
     }
@@ -1736,7 +1797,7 @@ export default function ChatView() {
     // 已过期的 chip 不参与发送，也不自动重发。
     const chip = reuse && !reuse.expired ? reuse : undefined;
     if (!t && pendingFiles.length === 0 && !chip) return;
-    if (isLocalSupDm && !s.wsReady && (pendingFiles.length > 0 || chip)) {
+    if (isLocalSupDm && !wsReady && (pendingFiles.length > 0 || chip)) {
       setSendErr("离线本机主管私聊仅支持纯文本消息，附件请联网后发送");
       return;
     }
@@ -1745,8 +1806,8 @@ export default function ChatView() {
     // 上传期间用户可能继续输入、加附件、切会话：完成后只清本次发出的那部分
     const sentText = text;
     const sentFiles = pendingFiles;
-    const rt0 = s.replyingTo;
-  const still = () => gen === session() && getState().activeConv === conv.id;
+    const rt0 = replyingTo;
+  const still = () => gen === session() && chatStore.getState().activeConv === conv.id;
     try {
       if (chip) {
         // 复用发送：附件来自撤回保留原件，本地没有 File 可直接上传
@@ -1771,7 +1832,7 @@ export default function ChatView() {
           );
           stickBottom.current = true;
         }
-        if (getState().replyingTo === rt0) setState({ replyingTo: null });
+        if (chatStore.getState().replyingTo === rt0) chatStore.setState({ replyingTo: null });
         return;
       }
       // 先上传待发附件，文字随最后一个附件消息一起发
@@ -1804,9 +1865,9 @@ export default function ChatView() {
         pendingUploadKeys.current.delete(file);
       }
       if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt);
-      const draft = getState().drafts[conv.id]?.text ?? "";
+      const draft = chatStore.getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
-      if (getState().replyingTo === rt0) setState({ replyingTo: null });
+      if (chatStore.getState().replyingTo === rt0) chatStore.setState({ replyingTo: null });
       if (still()) {
         setText((cur) => unsentText(cur, sentText));
         setPendingFiles((p) => p.filter((f) => !sentFiles.includes(f)));
@@ -1829,7 +1890,7 @@ export default function ChatView() {
     ? members
         .filter(
           (x) =>
-            x.user.id !== s.me?.id &&
+            x.user.id !== me?.id &&
             (x.user.username.toLowerCase().startsWith(ac.prefix.toLowerCase()) ||
               x.user.display_name.toLowerCase().includes(ac.prefix.toLowerCase())),
         )
@@ -1841,7 +1902,7 @@ export default function ChatView() {
     const caret = taRef.current?.selectionStart ?? text.length;
     const next = text.slice(0, ac.start) + "@" + item.user.username + " " + text.slice(caret);
     setText(next);
-    if (!s.editingMessage) setDraft(conv.id, next);
+    if (!editingMessage) setDraft(conv.id, next);
     setAc(null);
     taRef.current?.focus();
   };
@@ -1867,10 +1928,10 @@ export default function ChatView() {
   const jumpToMessage = async (id: string, seq: number, token: number) => {
     setShowSearch(false);
     setFlashId(id);
-    if (!(getState().messages[conv.id] ?? []).some((x) => x.id === id)) {
+    if (!(chatStore.getState().messages[conv.id] ?? []).some((x) => x.id === id)) {
       try {
         // 补到缓存最早一条为止，不留断档；缓存为空时补到最新（随后的首屏历史与之重叠）
-        const cached = (getState().messages[conv.id] ?? []).filter((x) => !x.id.startsWith("client:"));
+        const cached = (chatStore.getState().messages[conv.id] ?? []).filter((x) => !x.id.startsWith("client:"));
         const stop = cached[0]?.seq ?? conv.last_seq + 1;
         const got = await fetchForward(
           (after) => convs.messages(conv.id, { after_seq: after, limit: 200 }),
@@ -1879,14 +1940,21 @@ export default function ChatView() {
         );
         if (token !== jumpRequest.current) return;
         // P1-11：按 id/seq 合并进现有窗口，不能整体替换（会丢弃实时/乐观消息）
-        setState((st) => {
+        chatStore.setState((st) => {
           const merged = got.reduce(
             (l, x) => upsertMessage(l, x),
             st.messages[conv.id] ?? [],
           );
+          const capped = enforceMessageCaps(
+            { ...st.messages, [conv.id]: merged },
+            st.activeConv,
+            { ...st.hasMore, [conv.id]: (merged[0]?.seq ?? 1) > 1 },
+            st.historyLoaded,
+          );
           return {
-            messages: { ...st.messages, [conv.id]: merged },
-            hasMore: { ...st.hasMore, [conv.id]: (merged[0]?.seq ?? 1) > 1 },
+            messages: capped.messages,
+            hasMore: capped.hasMore,
+            historyLoaded: capped.historyLoaded,
           };
         });
       } catch (e) {
@@ -1995,7 +2063,7 @@ export default function ChatView() {
   const onInput = (v: string) => {
     setText(v);
     // V2 P1-3：编辑态下输入框是被编辑消息内容，不能当草稿存
-    if (!s.editingMessage) setDraft(conv.id, v);
+    if (!editingMessage) setDraft(conv.id, v);
     // @补全：光标前最近的 @ 前缀，只在群里
     const caret = taRef.current?.selectionStart ?? v.length;
     const mm = /(^|[\s\n])@([A-Za-z0-9_]*)$/.exec(v.slice(0, caret));
@@ -2029,7 +2097,7 @@ export default function ChatView() {
       }}
     >
       <header className="chat-head">
-        <button className="chat-back" aria-label="返回" onClick={() => setState({ activeConv: null })}>
+        <button className="chat-back" aria-label="返回" onClick={() => chatStore.setState({ activeConv: null })}>
           ‹
         </button>
         {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
@@ -2072,7 +2140,7 @@ export default function ChatView() {
               ? "在你的设备间同步消息与文件"
               : conv.kind === "dm"
                 ? isSupervisorUser(conv.peer)
-                  ? isLocalSupDm && !s.wsReady
+                  ? isLocalSupDm && !wsReady
                     ? "机器主管 · 本机离线直连（纯文本）"
                     : peerOnline || isLocalSupDm
                       ? isLocalSupDm
@@ -2090,7 +2158,7 @@ export default function ChatView() {
           </div>
         </div>
         {(() => {
-          const convRuns = s.subagentRuns.filter((r) => r.conversation_id === conv.id);
+          const convRuns = subagentRuns.filter((r) => r.conversation_id === conv.id);
           const activeCnt = convRuns.filter((r) => isSubagentActive(r.status)).length;
           if (!activeConvHasSupervisor && convRuns.length === 0) return null;
           return (
@@ -2175,7 +2243,7 @@ export default function ChatView() {
           key={conv.id}
           convId={conv.id}
           announcement={conv.announcement}
-          canEdit={conv.owner_id === s.me?.id}
+          canEdit={conv.owner_id === me?.id}
         />
       )}
       <PinnedBar
@@ -2213,7 +2281,7 @@ export default function ChatView() {
         {loadingMore && (<><div className="msg-sys">加载历史…</div><Skeleton rows={2} /></>)}
         {!hasMore && msgs.length > 0 && <div className="msg-sys">— 没有更多了 —</div>}
         {(() => {
-          const pendingReplies = s.localPendingReplies[conv.id] ?? [];
+          const pendingReplies = convPendingReplies;
           const syntheticReplies: MessageView[] = pendingReplies
             .filter((r) => {
               if (r.status === "synced") {
@@ -2263,7 +2331,7 @@ export default function ChatView() {
             displayMsgs.length === 0 &&
             conv.kind === "dm" &&
             activeSupervisor &&
-            !s.supervisorActivity[conv.id]
+            !activeStep
           ) {
             const starterProjects = starterSummary?.projects ?? [];
             const starterIdentities = starterSummary?.identities ?? [];
@@ -2347,7 +2415,7 @@ export default function ChatView() {
             );
           }
           const supervisorSenderIds = new Set<string>();
-          for (const sup of s.supervisors) supervisorSenderIds.add(sup.bot_user_id);
+          for (const sup of supList) supervisorSenderIds.add(sup.bot_user_id);
           if (conv.kind === "dm" && isSupervisorUser(conv.peer)) {
             supervisorSenderIds.add(conv.peer!.id);
           }
@@ -2363,7 +2431,7 @@ export default function ChatView() {
             }
           });
           return displayMsgs.map((m, i) => {
-          const mine = isOwnMessage(m, s.me?.id);
+          const mine = isOwnMessage(m, me?.id);
           const isSupervisorMsg =
             !mine &&
             (supervisorSenderIds.has(m.sender_id) || (m.subagent_refs?.length ?? 0) > 0);
@@ -2437,7 +2505,7 @@ export default function ChatView() {
                   grouped ? (
                     <div className="msg-avatar-spacer" aria-hidden />
                   ) : (conv.kind === "dm" && isSupervisorUser(conv.peer)) ||
-                    s.supervisors.some((x) => x.bot_user_id === m.sender_id) ||
+                    supList.some((x) => x.bot_user_id === m.sender_id) ||
                     members.some(
                       (mm) => mm.user.id === m.sender_id && isSupervisorUser(mm.user),
                     ) ? (
@@ -2497,7 +2565,7 @@ export default function ChatView() {
                               <button
                                 key={e}
                                 className="rx-pick"
-                                disabled={!!s.reactionPending[`${m.id}:${e}`]}
+                                disabled={!!reactionPending[`${m.id}:${e}`]}
                                 onClick={() => {
                                   setEmojiPick(null);
                                   void toggleReaction(m, e);
@@ -2584,7 +2652,7 @@ export default function ChatView() {
                         className={`bubble deleted ${flashId === m.id ? "flash" : ""}`}
                         data-testid="msg-tombstone"
                       >
-                        {tombstoneText(m, { meId: s.me?.id, convType: conv.kind })}
+                        {tombstoneText(m, { meId: me?.id, convType: conv.kind })}
                         {(() => {
                           // MM2：本地留有原文且在 15 分钟窗口内 → 「重新编辑」
                           const entry = reedits.find(
@@ -2613,7 +2681,7 @@ export default function ChatView() {
                             ? "is-supervisor-md"
                             : ""
                         } ${
-                          m.mentions.includes(s.me?.id ?? "") ? "mentioned" : ""
+                          m.mentions.includes(me?.id ?? "") ? "mentioned" : ""
                         } ${flashId === m.id ? "flash" : ""}`}
                       >
                         {m.forwarded_from && (
@@ -2778,7 +2846,7 @@ export default function ChatView() {
                     {visibleSubagentRefs.length > 0 && (
                       <SubagentRefPills
                         refs={visibleSubagentRefs}
-                        liveRuns={s.subagentRuns}
+                        liveRuns={subagentRuns}
                         onOpenSubagent={(ref) =>
                           setSupDrawer({
                             open: true,
@@ -2796,7 +2864,7 @@ export default function ChatView() {
                           <button
                             key={r.emoji}
                             className={`rx-chip ${r.reacted_by_me ? "me" : ""}`}
-                            disabled={!!s.reactionPending[`${m.id}:${r.emoji}`]}
+                            disabled={!!reactionPending[`${m.id}:${r.emoji}`]}
                             title={r.reacted_by_me ? "取消表态" : "表态"}
                             onClick={() => void toggleReaction(m, r.emoji)}
                           >
@@ -2825,7 +2893,7 @@ export default function ChatView() {
           );
           });
         })()}
-        {(s.localApprovals[conv.id] ?? []).map((appr) => (
+        {convLocalApprovals.map((appr) => (
           <div key={`local-appr-${appr.id}`} className="sup-local-appr-wrap">
             <ApprovalInlineBar
               approval={appr}
@@ -2851,8 +2919,8 @@ export default function ChatView() {
             />
           </div>
         ))}
-        {s.supervisorActivity[conv.id] && (() => {
-          const act = s.supervisorActivity[conv.id];
+        {activeStep && (() => {
+          const act = activeStep;
           const lastMsg = msgs[msgs.length - 1];
           const detailText = (act.detail ?? "").trim();
           const lastContent = lastMsg && !isTombstone(lastMsg) ? lastMsg.content : "";
@@ -2880,7 +2948,7 @@ export default function ChatView() {
                 canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
               }
               onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
-              onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+              onDismissError={() => supervisorStore.setState((cur) => clearSupervisorActivity(cur, conv.id))}
             />
           );
         })()}
@@ -2986,36 +3054,36 @@ export default function ChatView() {
                 </div>
               </div>
             )}
-            {s.replyingTo && (
+            {replyingTo && (
               <div className="composer-banner">
-                <span className="cb-label">回复 {s.replyingTo.sender_name}</span>
+                <span className="cb-label">回复 {replyingTo.sender_name}</span>
                 <span className="cb-text">
-                  {s.replyingTo.deleted_at
-                    ? msgDeletedText(s.replyingTo)
-                    : s.replyingTo.kind === "chat_record"
-                      ? recordLabel(s.replyingTo)
-                      : s.replyingTo.kind === "supervisor_approval"
-                        ? s.replyingTo.supervisor_approval
-                          ? `[权限审批] ${s.replyingTo.supervisor_approval.tool_title}`
+                  {replyingTo.deleted_at
+                    ? msgDeletedText(replyingTo)
+                    : replyingTo.kind === "chat_record"
+                      ? recordLabel(replyingTo)
+                      : replyingTo.kind === "supervisor_approval"
+                        ? replyingTo.supervisor_approval
+                          ? `[权限审批] ${replyingTo.supervisor_approval.tool_title}`
                           : "[权限审批]"
-                        : s.replyingTo.attachment
-                          ? kindLabel(s.replyingTo.kind)
-                          : s.replyingTo.content.slice(0, 60)}
+                        : replyingTo.attachment
+                          ? kindLabel(replyingTo.kind)
+                          : replyingTo.content.slice(0, 60)}
                 </span>
                 <button
                   className="icon-btn"
                   title="取消回复"
                   aria-label="取消回复"
-                  onClick={() => setState({ replyingTo: null })}
+                  onClick={() => chatStore.setState({ replyingTo: null })}
                 >
                   ✕
                 </button>
               </div>
             )}
-            {s.editingMessage && (
+            {editingMessage && (
               <div className="composer-banner editing">
                 <span className="cb-label">正在编辑消息</span>
-                <span className="cb-text">{s.editingMessage.content.slice(0, 60)}</span>
+                <span className="cb-text">{editingMessage.content.slice(0, 60)}</span>
                 <button
                   className="icon-btn"
                   title="取消编辑"
@@ -3165,8 +3233,8 @@ export default function ChatView() {
                   if (e.key === "Escape") {
                     if (ac) setAc(null);
                     else if (emojiPick) setEmojiPick(null);
-                    else if (s.editingMessage) cancelEdit();
-                    else if (s.replyingTo) setState({ replyingTo: null });
+                    else if (editingMessage) cancelEdit();
+                    else if (replyingTo) chatStore.setState({ replyingTo: null });
                   }
                 }}
                 rows={3}
@@ -3238,7 +3306,7 @@ export default function ChatView() {
                     (!text.trim() && pendingFiles.length === 0 && !(reuse && !reuse.expired))
                   }
                 >
-                  {s.editingMessage ? (mutBusy ? "保存中…" : "保存") : sending ? "发送中…" : "发送"}
+                  {editingMessage ? (mutBusy ? "保存中…" : "保存") : sending ? "发送中…" : "发送"}
                 </button>
               </div>
             </div>

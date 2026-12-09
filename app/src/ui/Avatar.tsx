@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { getServer } from "../api";
-import { noteAvatarMiss, senderAvatar, useApp } from "../store";
+import { noteAvatarMiss, senderAvatar, useAuthShellStore } from "../store";
 import { avatarColor } from "./avatarColor";
 
 type Size = "sm" | "md" | "lg";
@@ -15,7 +15,7 @@ export function initialOf(name?: string | null): string {
 }
 
 /** 有头像用图片，加载失败或无头像回落首字母 + 稳定色。叠加元素（在线点）由调用方放进 children。 */
-export default function Avatar({
+const Avatar = memo(function Avatar({
   userId,
   name,
   avatarVersion,
@@ -34,7 +34,7 @@ export default function Avatar({
   title?: string;
   children?: React.ReactNode;
 }) {
-  const stored = useApp().avatars[userId ?? ""];
+  const stored = useAuthShellStore((s) => (userId ? s.avatars[userId] : undefined));
   const picked = userId
     ? senderAvatar(stored, avatarVersion, hasAvatar)
     : { version: 0, has: false };
@@ -70,4 +70,6 @@ export default function Avatar({
       {children}
     </div>
   );
-}
+});
+
+export default Avatar;

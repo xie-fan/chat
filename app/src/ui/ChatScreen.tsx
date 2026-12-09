@@ -2,11 +2,15 @@ import { useEffect, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
+  authShellStore,
   dismissToast,
   isMuted,
   pendingAcpApprovalsCount,
-  setState,
-  useApp,
+  shallowEqual,
+  useAcpStore,
+  useAuthShellStore,
+  useChatStore,
+  useContactsStore,
 } from "../store";
 import {
   readThemeChoice,
@@ -35,7 +39,21 @@ import {
 import MePanel from "./me/MePanel";
 
 export default function ChatScreen() {
-  const s = useApp();
+  const { me, tab, wsReady, toasts } = useAuthShellStore(
+    (s) => ({ me: s.me, tab: s.tab, wsReady: s.wsReady, toasts: s.toasts }),
+    shallowEqual,
+  );
+  const totalUnread = useChatStore((s) =>
+    s.conversations.reduce(
+      (n, c) => (isMuted(c) && !c.has_mention ? n : n + c.unread_count),
+      0,
+    ),
+  );
+  const pendingReq = useContactsStore((s) => s.requests.incoming.length);
+  const desktop = isDesktopShell();
+  const pendingApprovals = useAcpStore((s) =>
+    desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0,
+  );
   const [isDark, setIsDark] = useState(() =>
     resolveRenderedDark(readThemeChoice(localStorage)),
   );
@@ -59,19 +77,11 @@ export default function ChatScreen() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  const desktop = isDesktopShell();
   useEffect(() => {
-    if (!desktop && s.tab === "agents") {
-      setState({ tab: "chats" });
+    if (!desktop && tab === "agents") {
+      authShellStore.setState({ tab: "chats" });
     }
-  }, [desktop, s.tab]);
-
-  const totalUnread = s.conversations.reduce(
-    (n, c) => (isMuted(c) && !c.has_mention ? n : n + c.unread_count),
-    0,
-  );
-  const pendingReq = s.requests.incoming.length;
-  const pendingApprovals = desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0;
+  }, [desktop, tab]);
 
   return (
     <div className="shell">
@@ -79,22 +89,22 @@ export default function ChatScreen() {
         <button
           type="button"
           className="rail-avatar-btn"
-          onClick={() => setState({ tab: "me" })}
-          title={s.me?.display_name || "个人设置"}
+          onClick={() => authShellStore.setState({ tab: "me" })}
+          title={me?.display_name || "个人设置"}
           style={{ border: "none", background: "transparent", padding: 0, cursor: "pointer" }}
         >
           <Avatar
             className="rail-avatar"
-            userId={s.me?.id}
-            name={s.me?.display_name ?? ""}
-            avatarVersion={s.me?.avatar_version}
-            hasAvatar={s.me?.has_avatar}
+            userId={me?.id}
+            name={me?.display_name ?? ""}
+            avatarVersion={me?.avatar_version}
+            hasAvatar={me?.has_avatar}
           />
         </button>
 
         <button
-          className={`rail-btn${s.tab === "chats" ? " on" : ""}`}
-          onClick={() => setState({ tab: "chats" })}
+          className={`rail-btn${tab === "chats" ? " on" : ""}`}
+          onClick={() => authShellStore.setState({ tab: "chats" })}
           data-testid="rail-chats"
         >
           <ChatBubbleIcon />
@@ -105,8 +115,8 @@ export default function ChatScreen() {
         </button>
 
         <button
-          className={`rail-btn${s.tab === "contacts" ? " on" : ""}`}
-          onClick={() => setState({ tab: "contacts" })}
+          className={`rail-btn${tab === "contacts" ? " on" : ""}`}
+          onClick={() => authShellStore.setState({ tab: "contacts" })}
           data-testid="rail-contacts"
         >
           <ContactsIcon />
@@ -116,8 +126,8 @@ export default function ChatScreen() {
 
         {desktop && (
           <button
-            className={`rail-btn${s.tab === "agents" ? " on" : ""}`}
-            onClick={() => setState({ tab: "agents" })}
+            className={`rail-btn${tab === "agents" ? " on" : ""}`}
+            onClick={() => authShellStore.setState({ tab: "agents" })}
             data-testid="rail-agents"
             title="本机直连 Agent（仅桌面端）"
           >
@@ -130,18 +140,18 @@ export default function ChatScreen() {
         )}
 
         <button
-          className={`rail-btn${s.tab === "me" ? " on" : ""}`}
-          onClick={() => setState({ tab: "me" })}
+          className={`rail-btn${tab === "me" ? " on" : ""}`}
+          onClick={() => authShellStore.setState({ tab: "me" })}
           data-testid="rail-me"
         >
           <GearIcon />
           <span>设置</span>
         </button>
 
-        {s.me?.role === "admin" && (
+        {me?.role === "admin" && (
           <button
-            className={`rail-btn${s.tab === "admin" ? " on" : ""}`}
-            onClick={() => setState({ tab: "admin" })}
+            className={`rail-btn${tab === "admin" ? " on" : ""}`}
+            onClick={() => authShellStore.setState({ tab: "admin" })}
             data-testid="rail-admin"
           >
             <ShieldIcon />
@@ -151,10 +161,10 @@ export default function ChatScreen() {
 
         <div className="rail-foot">
           <div
-            title={s.wsReady ? "实时连接正常" : "正在重连服务器…"}
-            style={{ color: s.wsReady ? "var(--ok)" : "var(--text-muted)" }}
+            title={wsReady ? "实时连接正常" : "正在重连服务器…"}
+            style={{ color: wsReady ? "var(--ok)" : "var(--text-muted)" }}
           >
-            {s.wsReady ? <WifiIcon size={16} /> : <WifiOffIcon size={16} />}
+            {wsReady ? <WifiIcon size={16} /> : <WifiOffIcon size={16} />}
           </div>
           <button
             type="button"
@@ -168,19 +178,19 @@ export default function ChatScreen() {
         </div>
       </nav>
 
-      {s.tab === "chats" && (
+      {tab === "chats" && (
         <>
           <ConvList />
           <ChatView />
         </>
       )}
-      {s.tab === "contacts" && <ContactsPanel />}
-      {s.tab === "agents" && desktop && <AcpWorkspaceView />}
-      {s.tab === "me" && <MePanel />}
-      {s.tab === "admin" && s.me?.role === "admin" && <AdminPanel />}
+      {tab === "contacts" && <ContactsPanel />}
+      {tab === "agents" && desktop && <AcpWorkspaceView />}
+      {tab === "me" && <MePanel />}
+      {tab === "admin" && me?.role === "admin" && <AdminPanel />}
 
       <div className="toasts" aria-live="polite">
-        {s.toasts.map((t) => (
+        {toasts.map((t) => (
           <div
             key={t.id}
             className="toast"

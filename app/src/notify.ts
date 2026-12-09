@@ -1,6 +1,8 @@
 import { getServer, isDesktopShell, session } from "./api";
 import { accountIdOf } from "./servers";
 import { convTitle, isMuted, isOwnMessage, type AppState } from "./store";
+
+type NotifyState = Pick<AppState, "me" | "conversations">;
 import { RECORD_TITLE_MAX, recordLabel } from "./ui/chat/chatRecord";
 import { systemBarText } from "./ui/chat/systemMessage";
 import type { ConversationView, MessageView } from "./types";
@@ -112,7 +114,7 @@ function windowForeground(): boolean {
  * 静音会话只放行 @本人。与 shouldNotify 的差异：窗口已在后台时，
  * 「当前打开的会话」也需要系统通知（用户实际看不到它）。
  */
-export function shouldSystemNotify(s: AppState, m: MessageView, env: NotifyEnv): boolean {
+export function shouldSystemNotify(s: NotifyState, m: MessageView, env: NotifyEnv): boolean {
   if (!env.enabled || env.foreground) return false;
   if (s.me == null || isOwnMessage(m, s.me.id)) return false;
   const conv = s.conversations.find((c) => c.id === m.conversation_id);
@@ -227,7 +229,7 @@ export async function showSystemNotification(o: {
 
 /** ws 新消息入口：读环境 → 判定 → 组文案 → 弹通知（Tauri 顺带闪任务栏） */
 export async function notifyIncoming(
-  s: AppState,
+  s: NotifyState,
   m: MessageView,
   onOpen?: (convId: string) => void,
 ): Promise<void> {

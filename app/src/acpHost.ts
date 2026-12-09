@@ -5,7 +5,12 @@ import {
   type ExecConfirmPayload,
   type LocalPolicyView,
 } from "./hostBridge";
-import { applyLocalHostEvent, getState, setState } from "./store";
+import {
+  acpStore,
+  applyLocalHostEventToStores,
+  chatStore,
+  supervisorStore,
+} from "./store";
 import type {
   AcpDirListing,
   AcpHost,
@@ -53,7 +58,7 @@ export function isLocalAcpHost(hostId: string | null | undefined): boolean {
   const known = getLocalAcpHostId();
   if (known && hostId === known) return true;
   if (!known && memLocalMeta) {
-    const h = getState().acpHosts.find((x) => x.id === hostId);
+    const h = acpStore.getState().acpHosts.find((x) => x.id === hostId);
     if (
       h &&
       (h.ip === "Client-Daemon" || h.ip === "Local-Only") &&
@@ -70,12 +75,11 @@ export function isLocalAcpHost(hostId: string | null | undefined): boolean {
 /** 判断某会话是否是当前桌面端本机宿主的机器主管私聊（支持零服务端往返与离线纯文本） */
 export function isLocalSupervisorDm(convId: string | null | undefined): boolean {
   if (!isDesktopShell() || !convId) return false;
-  const s = getState();
-  const conv = s.conversations.find((c) => c.id === convId);
+  const conv = chatStore.getState().conversations.find((c) => c.id === convId);
   if (!conv || conv.kind !== "dm" || !conv.peer) return false;
-  const sup = s.supervisors.find((x) => x.bot_user_id === conv.peer!.id);
+  const sup = supervisorStore.getState().supervisors.find((x) => x.bot_user_id === conv.peer!.id);
   if (sup) return !sup.disabled_at && isLocalAcpHost(sup.host_id);
-  const host = s.acpHosts.find((h) => h.supervisor?.bot_user_id === conv.peer!.id);
+  const host = acpStore.getState().acpHosts.find((h) => h.supervisor?.bot_user_id === conv.peer!.id);
   return Boolean(host && !host.supervisor?.disabled && isLocalAcpHost(host.id));
 }
 
@@ -122,7 +126,7 @@ async function ensureHostEventBridge(): Promise<void> {
       if (ev.type === "host_status" && ev.host_id) {
         setLocalAcpHostId(ev.host_id);
       }
-      setState((cur) => applyLocalHostEvent(cur, ev));
+      applyLocalHostEventToStores(ev);
     });
   } catch {}
 }
@@ -161,7 +165,7 @@ export async function hydrateLocalHostState(): Promise<void> {
     for (const a of approvals) {
       (localApprovals[a.conversation_id] ??= []).push(a);
     }
-    setState({
+    supervisorStore.setState({
       localAgents: agents,
       modelProfiles,
       subagentIdentities: identities,
@@ -200,7 +204,7 @@ export async function startAcpHost(serverUrl = getServer()): Promise<void> {
   // 顺便拉取当前账号可见的主管目录（离线失败忽略）
   void supervisors
     .list()
-    .then((list) => setState({ supervisors: list }))
+    .then((list) => supervisorStore.setState({ supervisors: list }))
     .catch(() => {});
 }
 
@@ -302,7 +306,7 @@ export async function setCloudControlEnabled(enabled: boolean): Promise<LocalPol
 
 export async function renameHostLocalFirst(hostId: string, name: string): Promise<AcpHost> {
   const uh = await acp.renameHost(hostId, name);
-  setState((cur) => ({
+  acpStore.setState((cur) => ({
     acpHosts: cur.acpHosts.map((x) => (x.id === uh.id ? uh : x)),
   }));
   return uh;

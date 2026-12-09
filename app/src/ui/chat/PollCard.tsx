@@ -1,7 +1,12 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, msgs, polls, session } from "../../api";
-import { applyRefreshed, applyUpdatedMessage, getState, setState, useApp } from "../../store";
+import {
+  applyRefreshedToStores,
+  applyUpdatedMessageToStores,
+  chatStore,
+  useAuthShellStore,
+} from "../../store";
 import type { ConversationView, MemberView, MessageView } from "../../types";
 
 export function schedulePollDeadline(expiresAt: string, onExpire: () => void): () => void {
@@ -36,7 +41,7 @@ export default function PollCard({
   setBusy: (v: boolean) => void;
   onErr: (msg: string | null) => void;
 }) {
-  const s = useApp();
+  const me = useAuthShellStore((s) => s.me);
   const p = m.poll;
   const gen = session();
   const owner = useRef<object | null>(null);
@@ -49,10 +54,10 @@ export default function PollCard({
     return () => { if (owner.current === token) owner.current = null; };
   }, [m.id, conv.id, gen]);
 
-  const current = (token: object | null) => token != null && owner.current === token && gen === session() && getState().activeConv === conv.id;
+  const current = (token: object | null) => token != null && owner.current === token && gen === session() && chatStore.getState().activeConv === conv.id;
   const refresh = async (token: object | null) => {
     const page = await msgs.refresh(conv.id, [m.id]);
-    if (current(token)) setState((st) => applyRefreshed(st, conv.id, page.messages));
+    if (current(token)) applyRefreshedToStores(conv.id, page.messages);
   };
   useEffect(() => {
     if (!p?.expires_at || p.expired || p.closed_at) return;
@@ -65,7 +70,7 @@ export default function PollCard({
   }, [m.id, conv.id, gen, p?.expires_at, p?.expired, p?.closed_at]);
 
   if (!p) return null;
-  const meId = s.me?.id;
+  const meId = me?.id;
   const expired = p.expired || (!!p.expires_at && Date.parse(p.expires_at) <= Math.max(now, Date.now()));
   const closed = !!p.closed_at || expired;
   const mySet = new Set(p.my_option_ids);
@@ -73,7 +78,7 @@ export default function PollCard({
 
   const nameOf = (id: string) =>
     id === meId
-      ? (s.me?.display_name ?? "我")
+      ? (me?.display_name ?? "我")
       : (members.find((x) => x.user.id === id)?.user.display_name ?? "成员");
 
   const submit = async (ids: string[]) => {
@@ -85,7 +90,7 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.vote(m.id, ids, newClientId());
-      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
+      if (current(token)) applyUpdatedMessageToStores(v);
     } catch (e) {
       if (!current(token)) return;
       if (e instanceof ApiError && e.status === 409) {
@@ -117,7 +122,7 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.close(m.id, newClientId());
-      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
+      if (current(token)) applyUpdatedMessageToStores(v);
     } catch (e) {
       if (!current(token)) return;
       if (e instanceof ApiError && e.status === 409) await refresh(token).catch(() => {});

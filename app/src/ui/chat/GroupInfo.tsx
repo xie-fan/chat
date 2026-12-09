@@ -2,14 +2,17 @@ import { useEffect, useState } from "react";
 import { convs } from "../../api";
 import {
   absorbAvatarUsers,
-  applyGroupLeft,
+  applyGroupLeftToStores,
   applyPrefUpdate,
+  authShellStore,
+  chatStore,
   convAvatarText,
   convTitle,
   isMuted,
   isPinned,
-  setState,
-  useApp,
+  useAuthShellStore,
+  useContactsStore,
+  usePresenceStore,
 } from "../../store";
 import type {
   AttachmentView,
@@ -35,7 +38,9 @@ export default function GroupInfo({
   /** V2 P3-1：文件与图片页签里点缩略图或文件条目 → 外层预览弹窗 */
   onPreview?: (att: AttachmentView, m?: MessageView) => void;
 }) {
-  const s = useApp();
+  const me = useAuthShellStore((s) => s.me);
+  const friends = useContactsStore((s) => s.friends);
+  const online = usePresenceStore((s) => s.online);
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [tab, setTab] = useState<"info" | "media">("info");
   const [renaming, setRenaming] = useState(false);
@@ -46,10 +51,10 @@ export default function GroupInfo({
   const [prefBusy, setPrefBusy] = useState(false);
 
   const isGroup = conv.kind === "group";
-  const isOwner = detail?.owner_id === s.me?.id;
+  const isOwner = detail?.owner_id === me?.id;
   const memberIds = new Set(detail?.members.map((m) => m.user.id));
-  const invitable = s.friends.filter((f) => !memberIds.has(f.user.id));
-  const title = convTitle(conv, s.me?.id);
+  const invitable = friends.filter((f) => !memberIds.has(f.user.id));
+  const title = convTitle(conv, me?.id);
   const pinned = isPinned(conv);
   const muted = isMuted(conv);
 
@@ -57,8 +62,8 @@ export default function GroupInfo({
     if (!isGroup) return;
     const [d, l] = await Promise.all([convs.detail(conv.id), convs.list()]);
     setDetail(d);
-    setState((cur) => ({
-      conversations: l,
+    chatStore.setState({ conversations: l });
+    authShellStore.setState((cur) => ({
       avatars: absorbAvatarUsers(cur.avatars, [
         ...d.members.map((m) => m.user),
         ...l.map((c) => c.peer),
@@ -83,7 +88,7 @@ export default function GroupInfo({
     setPrefBusy(true);
     try {
       const pref = await convs.setPref(conv.id, body);
-      setState((cur) => applyPrefUpdate(cur, conv.id, pref));
+      chatStore.setState((cur) => applyPrefUpdate(cur, conv.id, pref));
     } catch (e) {
       showErr(e);
     } finally {
@@ -132,7 +137,7 @@ export default function GroupInfo({
       showErr(e);
       return;
     }
-    setState((st) => applyGroupLeft(st, conv.id));
+    applyGroupLeftToStores(conv.id);
     onClose();
   };
 
@@ -277,7 +282,7 @@ export default function GroupInfo({
 
               <div className="gi-ann">
                 <h4>群公告</h4>
-                {editingAnn && conv.owner_id === s.me?.id ? (
+                {editingAnn && conv.owner_id === me?.id ? (
                   <AnnouncementEditor
                     initial={conv.announcement?.text ?? ""}
                     onCancel={() => setEditingAnn(false)}
@@ -298,7 +303,7 @@ export default function GroupInfo({
                           : ""}
                       </div>
                     )}
-                    {conv.owner_id === s.me?.id && (
+                    {conv.owner_id === me?.id && (
                       <button type="button" onClick={() => setEditingAnn(true)}>
                         编辑
                       </button>
@@ -354,7 +359,7 @@ export default function GroupInfo({
                       hasAvatar={m.user.has_avatar}
                       size="sm"
                     >
-                      {s.online[m.user.id] && <i className="online-dot" />}
+                      {online[m.user.id] && <i className="online-dot" />}
                     </Avatar>
                     <div className="grow">
                       {m.user.display_name}
@@ -365,7 +370,7 @@ export default function GroupInfo({
                         m.user.is_bot && <span className="tag">机器人</span>
                       )}
                     </div>
-                    {isOwner && m.user.id !== s.me?.id && (
+                    {isOwner && m.user.id !== me?.id && (
                       <>
                         {!m.user.is_bot &&
                           (!m.user.account_kind || m.user.account_kind === "human") && (
