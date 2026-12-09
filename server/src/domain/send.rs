@@ -733,7 +733,7 @@ pub(crate) async fn view_by_id(
     viewer: Uuid,
     id: Uuid,
 ) -> Result<MessageView, sqlx::Error> {
-    let row = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(id)
         .fetch_one(executor)
         .await?;

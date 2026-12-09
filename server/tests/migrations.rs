@@ -901,7 +901,7 @@ async fn upgrade_0055_record_preview() {
             .unwrap();
     }
 
-    // 列检查：messages.record_preview 为 jsonb；message_views 最后一列为 record_preview 且不再包含 record
+    // 列检查：messages.record_preview 为 jsonb；message_views 保留 record 兼容列并在末尾追加 record_preview
     let col_type: String = sqlx::query_scalar(
         "SELECT data_type FROM information_schema.columns
           WHERE table_name = 'messages' AND column_name = 'record_preview'",
@@ -928,7 +928,10 @@ async fn upgrade_0055_record_preview() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(!has_record_col, "message_views 不得再投影 messages.record");
+    assert!(
+        has_record_col,
+        "message_views 应保留 record 列以兼容 <=0053 旧二进制滚升与只回滚旧二进制"
+    );
 
     // 0055 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
     // 但 message_views 通过兼容分支已能实时返回与 Rust domain::record_preview 完全一致的摘要，且墓碑掩 NULL。
@@ -1153,6 +1156,309 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
         .unwrap();
     assert_eq!(view_preview.map(|j| j.0), domain::record_preview(&rec));
 
+    // 验收回滚/滚升兼容：<=0053 旧二进制的 SELECT * / SELECT record FROM message_views 仍可正常工作
+    let legacy_rec: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT record FROM message_views WHERE conversation_id = $1 AND seq = 1",
+    )
+    .bind(conv)
+    .fetch_one(&upg_pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_rec, Some(rec.clone()));
+
+    // 新二进制通过显式投影（跳过 record）正常读取 record_preview
+    let new_views = domain::messages_after(&upg_pool, conv, u, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(new_views.len(), 1);
+    assert_eq!(new_views[0].record_preview, domain::record_preview(&rec));
+
+    // 模拟只回滚到 <=0053 旧二进制后写入新 chat_record（仅写 record，record_preview 为 NULL）
+    let rollback_rec = serde_json::json!({
+        "v": 1,
+        "title": "回滚期间旧二进制写入",
+        "count": 1,
+        "items": [
+            { "sender_name": "Bob", "kind": "text", "content": "written by v0.13.0", "attachment": null, "record": null }
+        ]
+    });
+    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,record) VALUES ($1,2,$2,'[聊天记录]','chat_record',$3)")
+        .bind(conv)
+        .bind(u)
+        .bind(&rollback_rec)
+        .execute(&upg_pool)
+        .await
+        .unwrap();
+    // 再次升级回新版后：未回填前视图短路兜底立即可读，随后后台分批回填收敛
+    let after_reupgrade = domain::messages_after(&upg_pool, conv, u, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(after_reupgrade.len(), 2);
+    assert_eq!(
+        after_reupgrade[1].record_preview,
+        domain::record_preview(&rollback_rec)
+    );
+    {
+        let mut conn = upg_pool.acquire().await.unwrap();
+        let batch = domain::backfill_record_previews_batch(&mut conn, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(batch.updated, 2);
+    }
+
     upg_pool.close().await;
+    let _ = std::fs::remove_dir_all(&v013_dir);
+}
+
+/// 验收与 #51（0054_message_ai_context.sql）合并后的空库、v0.13.0 升级及旧二进制回滚路径：
+/// 先执行 #51 的 0054，再执行本 PR 的 0055，最终 message_views 必须同时保留 record、ai_context 与
+/// record_preview，三者均满足撤回掩码（deleted_at IS NOT NULL => NULL）。
+#[tokio::test]
+async fn sqlx_migrator_combined_0054_ai_context_and_0055_record_preview() {
+    let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+
+    // 构造包含 0001..0053 + #51 的 0054_message_ai_context.sql + 本 PR 的 0055_record_preview.sql 的迁移目录
+    let mig_0054_ai_context = r#"
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS ai_context jsonb;
+
+CREATE OR REPLACE VIEW message_views AS
+SELECT
+    m.id,
+    m.conversation_id,
+    m.seq,
+    m.sender_id,
+    u.username::text AS sender_username,
+    u.display_name AS sender_name,
+    CASE WHEN m.deleted_at IS NULL THEN m.content ELSE '消息已撤回' END AS content,
+    m.kind,
+    CASE WHEN m.deleted_at IS NULL THEN a.id END AS att_id,
+    CASE WHEN m.deleted_at IS NULL THEN a.file_name END AS att_name,
+    CASE WHEN m.deleted_at IS NULL THEN a.mime END AS att_mime,
+    CASE WHEN m.deleted_at IS NULL THEN a.size END AS att_size,
+    CASE WHEN m.deleted_at IS NULL THEN mmx.mentions END AS mentions,
+    m.created_at,
+    m.reply_to_id,
+    CASE WHEN m.reply_to_id IS NULL THEN NULL ELSE jsonb_build_object(
+        'message_id', rm.id,
+        'seq', rm.seq,
+        'sender_name', ru.display_name,
+        'excerpt', CASE WHEN rm.deleted_at IS NULL THEN left(rm.content, 120) ELSE '' END,
+        'kind', rm.kind,
+        'deleted', rm.deleted_at IS NOT NULL,
+        'recalled_by_name', rdu.display_name
+    ) END AS reply_to,
+    m.edited_at,
+    m.edit_version,
+    m.deleted_at,
+    COALESCE(rx.reactions, '[]'::jsonb) AS reactions,
+    CASE WHEN m.deleted_at IS NULL THEN pz.poll END AS poll,
+    CASE WHEN m.deleted_at IS NULL THEN a.width END AS att_width,
+    CASE WHEN m.deleted_at IS NULL THEN a.height END AS att_height,
+    CASE WHEN m.deleted_at IS NULL THEN a.thumb_path IS NOT NULL END AS att_has_thumb,
+    CASE WHEN m.deleted_at IS NULL THEN a.duration_ms END AS att_duration_ms,
+    u.avatar_version AS sender_avatar_version,
+    u.avatar_path IS NOT NULL AS sender_has_avatar,
+    m.forwarded_from,
+    m.deleted_by AS recalled_by,
+    du.display_name AS recalled_by_name,
+    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record END AS record,
+    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.ai_context END AS ai_context
+FROM messages m
+JOIN users u ON u.id = m.sender_id
+LEFT JOIN attachments a ON a.id = m.attachment_id AND m.deleted_at IS NULL
+LEFT JOIN users du ON du.id = m.deleted_by
+LEFT JOIN messages rm ON rm.id = m.reply_to_id
+LEFT JOIN users ru ON ru.id = rm.sender_id
+LEFT JOIN users rdu ON rdu.id = rm.deleted_by
+LEFT JOIN LATERAL (
+    SELECT array_agg(user_id) AS mentions
+    FROM message_mentions
+    WHERE message_id = m.id
+) mmx ON true
+LEFT JOIN LATERAL (
+    SELECT jsonb_agg(jsonb_build_object('emoji', t.emoji, 'users', t.users)) AS reactions
+    FROM (
+        SELECT emoji, array_agg(user_id) AS users
+        FROM message_reactions
+        WHERE message_id = m.id
+        GROUP BY emoji
+    ) t
+) rx ON true
+LEFT JOIN LATERAL (
+    SELECT jsonb_build_object(
+        'question',       p.question,
+        'allow_multiple', p.allow_multiple,
+        'anonymous',      p.anonymous,
+        'closed_at',      p.closed_at,
+        'expires_at',     p.expires_at,
+        'expired',        (p.expires_at IS NOT NULL AND p.expires_at <= now()),
+        'version',        p.version,
+        'total_voters',   COALESCE(tv.n, 0),
+        'options',        COALESCE(opts.items, '[]'::jsonb)
+    ) AS poll
+    FROM polls p
+    LEFT JOIN LATERAL (
+        SELECT count(DISTINCT v.user_id) AS n
+        FROM poll_votes v
+        WHERE v.poll_id = p.message_id
+    ) tv ON true
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+            jsonb_build_object(
+                'id',     o.id,
+                'index',  o.option_index,
+                'label',  o.label,
+                'count',  COALESCE(oc.cnt, 0),
+                'voters', COALESCE(oc.voters, '[]'::jsonb)
+            ) ORDER BY o.option_index
+        ) AS items
+        FROM poll_options o
+        LEFT JOIN LATERAL (
+            SELECT count(*) AS cnt, jsonb_agg(v.user_id) AS voters
+            FROM poll_votes v
+            WHERE v.poll_id = o.poll_id AND v.option_id = o.id
+        ) oc ON true
+        WHERE o.poll_id = p.message_id
+    ) opts ON true
+    WHERE p.message_id = m.id
+) pz ON true;
+"#;
+
+    let combined_dir =
+        std::env::temp_dir().join(format!("chat-combined-54-55-{}", Uuid::new_v4().simple()));
+    let v013_dir =
+        std::env::temp_dir().join(format!("chat-v013-54-55-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    std::fs::create_dir_all(&v013_dir).unwrap();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        std::fs::copy(&path, combined_dir.join(name)).unwrap();
+        if name <= "0053_host_first_supervisor.sql" {
+            std::fs::copy(&path, v013_dir.join(name)).unwrap();
+        }
+    }
+    std::fs::write(
+        combined_dir.join("0054_message_ai_context.sql"),
+        mig_0054_ai_context,
+    )
+    .unwrap();
+
+    let combined_migrator = sqlx::migrate::Migrator::new(combined_dir.as_path())
+        .await
+        .unwrap();
+    let v013_migrator = sqlx::migrate::Migrator::new(v013_dir.as_path())
+        .await
+        .unwrap();
+
+    // 1. 合并后空库初始化：0001..0053 + 0054(#51) + 0055(#60)
+    let empty_db =
+        testdb::TempDb::create(&format!("chat_t_comb_empty_{}", Uuid::new_v4().simple())).await;
+    let empty_pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.clone().database(empty_db.name()))
+        .await
+        .unwrap();
+    combined_migrator
+        .run(&empty_pool)
+        .await
+        .expect("combined 0054+0055 empty DB migration should succeed");
+
+    let tail_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns
+          WHERE table_name = 'message_views'
+          ORDER BY ordinal_position DESC LIMIT 3",
+    )
+    .fetch_all(&empty_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tail_cols,
+        vec![
+            "record_preview".to_string(),
+            "ai_context".to_string(),
+            "record".to_string(),
+        ],
+        "合并后 message_views 末尾三列应依次为 record, ai_context, record_preview"
+    );
+    empty_pool.close().await;
+
+    // 2. 合并后 v0.13.0（0001..0053）升级到 0054 + 0055，验证三列与撤回掩码
+    let upg_db =
+        testdb::TempDb::create(&format!("chat_t_comb_upg_{}", Uuid::new_v4().simple())).await;
+    let upg_pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.database(upg_db.name()))
+        .await
+        .unwrap();
+    v013_migrator.run(&upg_pool).await.unwrap();
+
+    let u = Uuid::new_v4();
+    let conv = Uuid::new_v4();
+    let rec = serde_json::json!({
+        "v": 1,
+        "title": "合并升级记录",
+        "count": 1,
+        "items": [
+            { "sender_name": "Alice", "kind": "text", "content": "combined test", "attachment": null, "record": null }
+        ]
+    });
+    let ai_ctx = serde_json::json!({ "model_override": "gpt-5", "thinking_level": "high" });
+    sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'comb_u','Comb','x')")
+        .bind(u).execute(&upg_pool).await.unwrap();
+    sqlx::query("INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','CombG',$2,2)")
+        .bind(conv).bind(u).execute(&upg_pool).await.unwrap();
+    sqlx::query("INSERT INTO memberships (conversation_id,user_id,role) VALUES ($1,$2,'owner')")
+        .bind(conv).bind(u).execute(&upg_pool).await.unwrap();
+    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,record) VALUES ($1,1,$2,'[聊天记录]','chat_record',$3)")
+        .bind(conv).bind(u).bind(&rec).execute(&upg_pool).await.unwrap();
+    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,record,deleted_at) VALUES ($1,2,$2,'消息已撤回','chat_record',$3,now())")
+        .bind(conv).bind(u).bind(&rec).execute(&upg_pool).await.unwrap();
+
+    combined_migrator
+        .run(&upg_pool)
+        .await
+        .expect("v0.13.0 -> 0054+0055 upgrade should succeed");
+
+    // 写入 ai_context，验证活跃消息保留三列、撤回消息全部掩 NULL
+    sqlx::query("UPDATE messages SET ai_context = $1 WHERE conversation_id = $2")
+        .bind(&ai_ctx)
+        .bind(conv)
+        .execute(&upg_pool)
+        .await
+        .unwrap();
+
+    let (r1, ai1, rp1): (
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<sqlx::types::Json<chat_server::model::RecordPreview>>,
+    ) = sqlx::query_as(
+        "SELECT record, ai_context, record_preview FROM message_views WHERE conversation_id = $1 AND seq = 1",
+    )
+    .bind(conv)
+    .fetch_one(&upg_pool)
+    .await
+    .unwrap();
+    assert_eq!(r1, Some(rec.clone()));
+    assert_eq!(ai1, Some(ai_ctx.clone()));
+    assert_eq!(rp1.map(|j| j.0), domain::record_preview(&rec));
+
+    let (r2, ai2, rp2): (
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<sqlx::types::Json<chat_server::model::RecordPreview>>,
+    ) = sqlx::query_as(
+        "SELECT record, ai_context, record_preview FROM message_views WHERE conversation_id = $1 AND seq = 2",
+    )
+    .bind(conv)
+    .fetch_one(&upg_pool)
+    .await
+    .unwrap();
+    assert!(r2.is_none(), "撤回消息的 record 必须掩 NULL");
+    assert!(ai2.is_none(), "撤回消息的 ai_context 必须掩 NULL");
+    assert!(rp2.is_none(), "撤回消息的 record_preview 必须掩 NULL");
+
+    upg_pool.close().await;
+    let _ = std::fs::remove_dir_all(&combined_dir);
     let _ = std::fs::remove_dir_all(&v013_dir);
 }

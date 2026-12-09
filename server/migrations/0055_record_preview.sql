@@ -1,26 +1,48 @@
 -- 0055：将聊天记录卡片预览（record_preview）在写入时物化到 messages.record_preview，
--- 并重建 message_views 投影 record_preview 而非完整 messages.record（最大 1 MiB）。
--- 避免列表、历史、WS sync、搜索、Bot 拉取等所有读路径触发 TOAST 解压与全量 JSON 解析。
+-- 并在 message_views 末尾追加 record_preview 列，所有新版读路径改为显式投影（跳过 record），
+-- 避免列表、历史、WS sync、搜索、Bot 拉取等读路径触发 TOAST 解压与 1 MiB 快照跨网传输。
 --
--- 升级与锁说明：
--- 1. 本迁移仅包含元数据级 DDL（加可空列 + 重建视图），不在迁移事务内执行全表 UPDATE 回填，
+-- 升级、兼容过渡与回滚说明：
+-- 1. 本迁移仅包含元数据级 DDL（加可空列 + CREATE OR REPLACE VIEW），不在迁移事务内执行全表 UPDATE 回填，
 --    避免 ALTER TABLE 的 ACCESS EXCLUSIVE 锁持有至回填结束，也避免服务启动阻塞在历史回填上。
 -- 2. 历史 chat_record 行由服务启动后的后台分批回填任务逐步补齐 messages.record_preview；
 --    回填完成前，message_views 通过 CASE 短路对未回填行从 m.record 兼容计算预览，
 --    回填完成后直接返回 m.record_preview，不再触发 m.record 的 TOAST 读取。
--- 3. 因 message_views 末列由 record 切换为 record_preview（沿用 0035 模式），升级前应先停止
---    <=0053 的旧版服务实例，再启动新版服务执行瞬时元数据迁移（停机窗口仅毫秒级 DDL + 重启）。
+-- 3. 兼容过渡与安全回滚：使用 CREATE OR REPLACE VIEW 保留原第 30 列 record（墓碑掩 NULL），
+--    并在末尾追加 record_preview。旧版 <=0053 二进制（滚升期间或只回滚旧二进制时）仍可正常读取
+--    message_views.record 且可正常写入 record（record_preview 可空）；新版读路径通过显式列清单
+--    跳过 record，PostgreSQL 规划器会彻底裁剪该列，不触碰 m.record TOAST。
+-- 4. 与 #51（0054_message_ai_context.sql）合并兼容：若 messages.ai_context 列已存在，
+--    CREATE OR REPLACE VIEW 自动保留 ai_context（墓碑掩 NULL）并在其后追加 record_preview，
+--    不丢失 #51 的视图列。
 --
 -- 不变量：messages.record 仅在 write_message 写入一次且永不修改；
 -- 若未来调整预览格式，必须通过新迁移/后台任务从 messages.record 回填 messages.record_preview。
 
-ALTER TABLE messages ADD COLUMN record_preview jsonb;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS record_preview jsonb;
 
--- 重建 message_views（沿用 0035 的 DROP VIEW / CREATE VIEW 模式）：
--- 末尾列由 record 改为 record_preview（墓碑消息同样掩去为 NULL）。
-DROP VIEW message_views;
+-- 使用 CREATE OR REPLACE VIEW 兼容追加 record_preview：
+-- 保留既有 record 列（及 #51 存在时的 ai_context 列），不 DROP VIEW，支持旧二进制滚升与只回滚旧二进制。
+DO $mig0055$
+DECLARE
+    has_ai_context boolean;
+    ai_context_col text := '';
+BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'messages'
+          AND column_name = 'ai_context'
+    ) INTO has_ai_context;
 
-CREATE VIEW message_views AS
+    IF has_ai_context THEN
+        ai_context_col := E',\n    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.ai_context END AS ai_context';
+    END IF;
+
+    EXECUTE
+$view_prefix$
+CREATE OR REPLACE VIEW message_views AS
 SELECT
     m.id,
     m.conversation_id,
@@ -64,6 +86,10 @@ SELECT
     -- 撤回（0039）：recalled = deleted_at IS NOT NULL 由读模型派生；撤回者与展示名
     m.deleted_by AS recalled_by,
     du.display_name AS recalled_by_name,
+    -- 兼容过渡列（0040）：保留供 <=0053 旧二进制滚升与只回滚旧二进制使用；新版读路径显式跳过此列不触碰 TOAST
+    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record END AS record$view_prefix$
+    || ai_context_col
+    || $view_suffix$,
     -- 聊天记录（0055）：优先读物化的卡片预览（墓碑掩 NULL）；未完成后台回填的历史行
     -- 兼容从 m.record 现算（与 server/src/domain/record.rs 保持完全一致），回填后短路不触碰 TOAST。
     CASE
@@ -209,4 +235,7 @@ LEFT JOIN LATERAL (
         WHERE o.poll_id = p.message_id
     ) opts ON true
     WHERE p.message_id = m.id
-) pz ON true;
+) pz ON true
+$view_suffix$;
+END
+$mig0055$;

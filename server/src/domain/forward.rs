@@ -125,7 +125,7 @@ pub async fn forward_message(
     op: Uuid,
 ) -> Result<Vec<Forwarded>, PostError> {
     record_source_member(pool, uid, message_id).await?;
-    let src = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let src = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(message_id)
         .fetch_one(pool)
         .await
