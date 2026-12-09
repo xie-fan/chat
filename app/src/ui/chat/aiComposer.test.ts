@@ -306,4 +306,35 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       charsNeeded: "@bot ".length,
     });
   });
+
+  it("planMentionedDraft uses trim-aware send-time length at the 4000-char boundary", () => {
+    const body3984 = "a".repeat(MAX_CHAT_MESSAGE_CHARS - "@supervisor_bot ".length);
+    // 3984 正文 + 尾随空格：trim 后正好 4000 字符，允许补 @supervisor_bot 并保留原草稿
+    const withTrailingSpace = `${body3984} `;
+    const trailingPlan = planSummarizeSelectedDraft(withTrailingSpace, 3, "supervisor_bot");
+    expect(trailingPlan).toEqual({
+      text: `@supervisor_bot ${withTrailingSpace}`,
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+    expect(Array.from(trailingPlan.text.trim()).length).toBe(MAX_CHAT_MESSAGE_CHARS);
+
+    // 3984 正文 + 前导/尾随空白：折叠前导空白后 trim 仍正好 4000 字符，允许补 @supervisor_bot
+    const withLeadingAndTrailing = `  ${body3984}  `;
+    const leadTrailPlan = planAskSupervisorDraft(withLeadingAndTrailing, "supervisor_bot");
+    expect(leadTrailPlan).toEqual({
+      text: `@supervisor_bot ${body3984}  `,
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+    expect(Array.from(leadTrailPlan.text.trim()).length).toBe(MAX_CHAT_MESSAGE_CHARS);
+
+    // 3985 正文 + 尾随空白：trim 后超出 1 字，charsNeeded 按 trim 后精确提示 1 字（非含尾随空格的 3 字）
+    const overByOneWithSpaces = `${body3984}b  `;
+    expect(planSummarizeSelectedDraft(overByOneWithSpaces, 3, "supervisor_bot")).toEqual({
+      text: overByOneWithSpaces,
+      mentionOmittedForLimit: true,
+      charsNeeded: 1,
+    });
+  });
 });

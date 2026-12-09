@@ -767,37 +767,176 @@ async fn upgrade_0042_acp_workspace() {
     pool.close().await;
 }
 
-/// 0057：使用真实 `sqlx::migrate::Migrator` 验证 ai_context 迁移在空库、独立分支以及合并版
-/// （0001..0053 + #62 0055 friendships 索引 + #60 56561e5 0056 record_preview + #51 0057 ai_context）
-/// 的空库与既有库升级下均无错完成，保留 record、record_preview 与撤回掩码并在末尾追加 ai_context。
+/// 0057：直接用实际 `./migrations` 验证空库迁移与 `ai_context` 墓碑掩码。
+/// 独立分支（尚无 0055_record_preview）断言末两列为 `record, ai_context`；
+/// 合入 #60（含 0055_record_preview）后自动断言末三列为 `record, record_preview, ai_context`。
 #[tokio::test]
-async fn upgrade_0057_message_ai_context_empty_and_merged_0055_0056() {
+async fn upgrade_0057_message_ai_context_empty_db() {
+    let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+    let db = testdb::TempDb::create(&format!("chat_t_m57e_{}", Uuid::new_v4().simple())).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.database(db.name()))
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+    let has_record_preview: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'messages' AND column_name = 'record_preview')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    if has_record_preview {
+        let tail_cols: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns
+              WHERE table_schema = current_schema() AND table_name = 'message_views'
+              ORDER BY ordinal_position DESC LIMIT 3",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tail_cols,
+            vec![
+                "ai_context".to_string(),
+                "record_preview".to_string(),
+                "record".to_string(),
+            ]
+        );
+    } else {
+        let tail_cols: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns
+              WHERE table_schema = current_schema() AND table_name = 'message_views'
+              ORDER BY ordinal_position DESC LIMIT 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tail_cols,
+            vec!["ai_context".to_string(), "record".to_string()]
+        );
+    }
+
+    // 验证未撤回消息可读出 ai_context，墓碑消息的 ai_context 被掩去为 NULL
+    let u = Uuid::new_v4();
+    let conv = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'mig57e','Mig57E','x')")
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','G57E',$2,2)")
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO memberships (conversation_id,user_id,role) VALUES ($1,$2,'owner')")
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,ai_context) VALUES ($1,1,$2,'live','text','{\"project_id\":\"p1\"}'::jsonb)")
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,ai_context,deleted_at) VALUES ($1,2,$2,'gone','text','{\"project_id\":\"p2\"}'::jsonb,now())")
+        .bind(conv)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let ai_live: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT ai_context FROM message_views WHERE conversation_id = $1 AND seq = 1",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ai_deleted: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT ai_context FROM message_views WHERE conversation_id = $1 AND seq = 2",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ai_live.as_ref().unwrap()["project_id"], "p1");
+    assert!(ai_deleted.is_none(), "墓碑消息的 ai_context 必须掩去");
+
+    pool.close().await;
+}
+
+/// 0055 + 0057 + 0058 整合迁移测试：使用真实 `sqlx::migrate::Migrator` 验证
+/// `#60 (0055_record_preview) -> #51 (0057_message_ai_context) -> #62 (0058_friendships_user_b_index)`
+/// 在空库与 `v0.13.0 (0001..0053)` 既有库升级下均无错完成，保留 `record, record_preview, ai_context` 顺序、
+/// 历史 `chat_record` 预览兼容及三列墓碑掩码。
+///
+/// - 当整合库已包含实际 `0055_record_preview.sql` 与 `0058_friendships_user_b_index.sql` 时，
+///   直接读取实际目录中的三份脚本，绝不再写入重复版本号文件；
+/// - 独立分支尚未合入 #60/#62 时，仅补充缺失的 `0055_record_preview.sql` / `0058_friendships_user_b_index.sql`。
+#[tokio::test]
+async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
 
-    // 构造合并后的临时迁移目录（0001..0053 + #62 0055 + #60 56561e5 0056 + #51 0057）
-    let merged_dir = std::env::temp_dir().join(format!("chat_mig_merged_{}", Uuid::new_v4().simple()));
-    let v013_dir = std::env::temp_dir().join(format!("chat_mig_v013_{}", Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&merged_dir).unwrap();
-    std::fs::create_dir_all(&v013_dir).unwrap();
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let v013_guard = TempDirGuard(
+        std::env::temp_dir().join(format!("chat_mig_v013_{}", Uuid::new_v4().simple())),
+    );
+    std::fs::create_dir_all(&v013_guard.0).unwrap();
 
     let src_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+    let mut has_actual_0055_rp = false;
+    let mut has_actual_0058_idx = false;
     for entry in std::fs::read_dir(src_dir).unwrap() {
         let p = entry.unwrap().path();
         let name = p.file_name().unwrap().to_str().unwrap();
         if name.ends_with(".sql") {
-            std::fs::copy(&p, merged_dir.join(name)).unwrap();
             if name <= "0053_host_first_supervisor.sql" {
-                std::fs::copy(&p, v013_dir.join(name)).unwrap();
+                std::fs::copy(&p, v013_guard.0.join(name)).unwrap();
+            }
+            if name.starts_with("0055_") && name.contains("record_preview") {
+                has_actual_0055_rp = true;
+            }
+            if name.starts_with("0058_") && name.contains("friendships") {
+                has_actual_0058_idx = true;
             }
         }
     }
-    // 使用 #62 实际索引脚本（若 #62 锁定 0055）与 #60（56561e5）最新 0056_record_preview.sql
-    // （#62 仅建 friendships 索引，无论 #60/#62 谁占 0055/0056，#51 的 0057 均在二者之后执行）
-    let mig_0055_idx = "CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);";
-    let mig_0056_rp = r###"
+
+    // 整合库已具备全部三份实际脚本时，直接指向实际 migrations 目录；
+    // 否则在临时目录中复制实际脚本并仅补齐缺失的 0055 / 0058，避免与已有脚本撞号。
+    let mut merged_guard: Option<TempDirGuard> = None;
+    let merged_path: std::path::PathBuf = if has_actual_0055_rp && has_actual_0058_idx {
+        src_dir.to_path_buf()
+    } else {
+        let dir = std::env::temp_dir().join(format!("chat_mig_merged_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in std::fs::read_dir(src_dir).unwrap() {
+            let p = entry.unwrap().path();
+            let name = p.file_name().unwrap().to_str().unwrap();
+            if name.ends_with(".sql") {
+                std::fs::copy(&p, dir.join(name)).unwrap();
+            }
+        }
+        if !has_actual_0055_rp {
+            let mig_0055_rp = r###"
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS record_preview jsonb;
 
-DO $mig0056$
+DO $mig0055$
 DECLARE
     has_ai_context boolean;
     ai_context_col text := '';
@@ -1004,37 +1143,21 @@ LEFT JOIN LATERAL (
 ) pz ON true
 $view_suffix$;
 END
-$mig0056$;
+$mig0055$;
 "###;
-    std::fs::write(merged_dir.join("0055_friendships_user_b_index.sql"), mig_0055_idx).unwrap();
-    std::fs::write(merged_dir.join("0056_record_preview.sql"), mig_0056_rp).unwrap();
+            std::fs::write(dir.join("0055_record_preview.sql"), mig_0055_rp).unwrap();
+        }
+        if !has_actual_0058_idx {
+            let mig_0058_idx =
+                "CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);";
+            std::fs::write(dir.join("0058_friendships_user_b_index.sql"), mig_0058_idx).unwrap();
+        }
+        let p = dir.clone();
+        merged_guard = Some(TempDirGuard(dir));
+        p
+    };
 
-    // 1) 独立分支空库直接跑 sqlx::migrate!("./migrations")
-    {
-        let db = testdb::TempDb::create(&format!("chat_t_m57e_{}", Uuid::new_v4().simple())).await;
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with(options.clone().database(db.name()))
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-
-        let tail_cols: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name FROM information_schema.columns
-              WHERE table_schema = current_schema() AND table_name = 'message_views'
-              ORDER BY ordinal_position DESC LIMIT 2",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            tail_cols,
-            vec!["ai_context".to_string(), "record".to_string()]
-        );
-        pool.close().await;
-    }
-
-    // 2) 合并版空库直接跑 sqlx::migrate::Migrator（0001..0053 + #62 0055 + #60 56561e5 0056 + #51 0057）
+    // 1) 合并版空库直接跑 sqlx::migrate::Migrator（0001..0053 + #60 0055 + #51 0057 + #62 0058）
     {
         let db = testdb::TempDb::create(&format!("chat_t_m57me_{}", Uuid::new_v4().simple())).await;
         let pool = PgPoolOptions::new()
@@ -1042,18 +1165,18 @@ $mig0056$;
             .connect_with(options.clone().database(db.name()))
             .await
             .unwrap();
-        let migrator = sqlx::migrate::Migrator::new(merged_dir.as_path())
+        let migrator = sqlx::migrate::Migrator::new(merged_path.as_path())
             .await
             .unwrap();
         migrator.run(&pool).await.unwrap();
 
         let applied: Vec<i64> = sqlx::query_scalar(
-            "SELECT version FROM _sqlx_migrations WHERE version IN (55, 56, 57) AND success = true ORDER BY version",
+            "SELECT version FROM _sqlx_migrations WHERE version IN (55, 57, 58) AND success = true ORDER BY version",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(applied, vec![55, 56, 57]);
+        assert_eq!(applied, vec![55, 57, 58]);
 
         let tail_cols: Vec<String> = sqlx::query_scalar(
             "SELECT column_name FROM information_schema.columns
@@ -1074,8 +1197,8 @@ $mig0056$;
         pool.close().await;
     }
 
-    // 3) 合并版既有库升级（先用 Migrator 跑到 v0.13.0 / 0053，写入历史 chat_record，
-    //    再用合并版 Migrator 升级到 #62 0055 + #60 56561e5 0056 + #51 0057）：验证不触发视图改名错误，
+    // 2) 合并版既有库升级（先用 Migrator 跑到 v0.13.0 / 0053，写入历史 chat_record，
+    //    再用合并版 Migrator 升级到 #60 0055 + #51 0057 + #62 0058）：验证不触发视图改名错误，
     //    保留 record, record_preview 顺序与名称并追加 ai_context，三列均保留撤回掩码。
     let db = testdb::TempDb::create(&format!("chat_t_m57mu_{}", Uuid::new_v4().simple())).await;
     let pool = PgPoolOptions::new()
@@ -1084,7 +1207,7 @@ $mig0056$;
         .await
         .unwrap();
 
-    sqlx::migrate::Migrator::new(v013_dir.as_path())
+    sqlx::migrate::Migrator::new(v013_guard.0.as_path())
         .await
         .unwrap()
         .run(&pool)
@@ -1136,24 +1259,23 @@ $mig0056$;
         .await
         .unwrap();
 
-    // 使用真实 Migrator 升级既有库（0055 -> 0056 -> 0057）
-    sqlx::migrate::Migrator::new(merged_dir.as_path())
+    // 使用真实 Migrator 升级既有库（0055 -> 0057 -> 0058）
+    sqlx::migrate::Migrator::new(merged_path.as_path())
         .await
         .unwrap()
         .run(&pool)
         .await
         .unwrap();
-
-    let _ = std::fs::remove_dir_all(&merged_dir);
-    let _ = std::fs::remove_dir_all(&v013_dir);
+    drop(merged_guard);
+    drop(v013_guard);
 
     let applied: Vec<i64> = sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE version IN (55, 56, 57) AND success = true ORDER BY version",
+        "SELECT version FROM _sqlx_migrations WHERE version IN (55, 57, 58) AND success = true ORDER BY version",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(applied, vec![55, 56, 57]);
+    assert_eq!(applied, vec![55, 57, 58]);
 
     let tail_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
@@ -1178,7 +1300,7 @@ $mig0056$;
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(has_idx, "0055 的 idx_friendships_user_b 必须存在");
+    assert!(has_idx, "0058 的 idx_friendships_user_b 必须存在");
 
     // 写入 ai_context 并撤回 seq=2，验证未撤回行保留 record/record_preview(含回填兼容)/ai_context，撤回行三列均掩 NULL
     sqlx::query("UPDATE messages SET ai_context = '{\"project_id\":\"p57\"}'::jsonb WHERE conversation_id = $1")

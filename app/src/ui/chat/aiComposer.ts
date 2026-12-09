@@ -410,10 +410,17 @@ function planMentionedDraft(
   }
   if (targetUser && !hasExactMention(base, targetUser)) {
     const candidate = `${mentionPrefix}${base}`;
-    const overflow = charLength(candidate) - maxChars;
-    if (overflow <= 0) {
+    if (charLength(candidate.trim()) <= maxChars) {
       return { text: candidate, mentionOmittedForLimit: false, charsNeeded: 0 };
     }
+    const trimmedStart = base.trimStart();
+    if (trimmedStart !== base) {
+      const compactCandidate = `${mentionPrefix}${trimmedStart}`;
+      if (charLength(compactCandidate.trim()) <= maxChars) {
+        return { text: compactCandidate, mentionOmittedForLimit: false, charsNeeded: 0 };
+      }
+    }
+    const overflow = charLength(`${mentionPrefix}${trimmed}`) - maxChars;
     return { text: base, mentionOmittedForLimit: true, charsNeeded: overflow };
   }
   return { text: base, mentionOmittedForLimit: false, charsNeeded: 0 };
