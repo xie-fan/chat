@@ -151,7 +151,7 @@ export default function ConvList() {
             return (
               <InteractiveRow
                 key={c.id}
-                className={`conv-item${s.activeConv === c.id ? " on" : ""}`}
+                className={`conv-item${s.activeConv === c.id ? " on" : ""}${menu?.c.id === c.id ? " menu-open" : ""}`}
                 triggerClassName="conv-item-trigger"
                 onActivate={() => openConversation(c.id)}
                 onContextMenu={(e) => openMenu(e, c)}

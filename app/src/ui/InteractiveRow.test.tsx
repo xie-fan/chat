@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { StrictMode, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, convs, searchApi, setServer, supervisors } from "../api";
@@ -198,6 +198,7 @@ describe("ConvList accessibility", () => {
 
     await activateWithKey(menuBtn, "Enter");
     expect(openSpy).toHaveBeenCalledTimes(2);
+    expect(row.classList.contains("menu-open")).toBe(true);
     expect(menuBtn.classList.contains("open")).toBe(true);
     const menu = document.querySelector<HTMLElement>(".ctx-menu")!;
     expect(menu).not.toBeNull();
@@ -208,9 +209,39 @@ describe("ConvList accessibility", () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     expect(document.querySelector(".ctx-menu")).toBeNull();
+    expect(row.classList.contains("menu-open")).toBe(false);
     expect(menuBtn.classList.contains("open")).toBe(false);
     expect(document.activeElement).toBe(menuBtn);
     expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("keeps CtxMenu open under React StrictMode when opened via keyboard on 会话操作", async () => {
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+    });
+
+    const el = await mount(
+      <StrictMode>
+        <ConvList />
+      </StrictMode>,
+    );
+    const row = el.querySelector<HTMLElement>(".conv-item")!;
+    const menuBtn = row.querySelector<HTMLButtonElement>(".conv-menu-btn")!;
+
+    await activateWithKey(menuBtn, "Enter");
+    const menu = document.querySelector<HTMLElement>(".ctx-menu")!;
+    expect(menu).not.toBeNull();
+    expect(row.classList.contains("menu-open")).toBe(true);
+    expect(menuBtn.classList.contains("open")).toBe(true);
+    expect(menu.contains(document.activeElement)).toBe(true);
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector(".ctx-menu")).toBeNull();
+    expect(row.classList.contains("menu-open")).toBe(false);
+    expect(document.activeElement).toBe(menuBtn);
   });
 });
 
@@ -401,6 +432,39 @@ describe("ChatView accessibility", () => {
     const actions = el.querySelector<HTMLElement>('[data-testid="msg-hover-actions"]')!;
     expect(actions).not.toBeNull();
     expect(actions.querySelector('button[aria-label="更多"]')).toBeNull();
+  });
+
+  it("keeps CtxMenu open under React StrictMode when opened via keyboard on 更多", async () => {
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      activeConv: "c1",
+      messages: { c1: [sampleMsg({ id: "m-strict", content: "StrictMode 菜单测试" })] },
+      hasMore: { c1: false },
+      historyLoaded: { c1: true },
+    });
+
+    const el = await mount(
+      <StrictMode>
+        <ChatView />
+      </StrictMode>,
+    );
+    const moreBtn = el.querySelector<HTMLButtonElement>(
+      '[data-testid="msg-hover-actions"] button[aria-label="更多"]',
+    )!;
+    expect(moreBtn).not.toBeNull();
+
+    await activateWithKey(moreBtn, "Enter");
+    const menu = document.querySelector<HTMLElement>(".ctx-menu")!;
+    expect(menu).not.toBeNull();
+    const firstItem = menu.querySelector<HTMLButtonElement>("button.ctx-item")!;
+    expect(document.activeElement).toBe(firstItem);
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector(".ctx-menu")).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
   });
 });
 

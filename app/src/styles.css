@@ -1236,9 +1236,10 @@ input.switch:focus-visible { outline: 2px solid var(--green); outline-offset: 2p
 /* 右键菜单比视口高时改为内部滚动，保证底部项可点（定位夹紧见 ui/chat/menuPos.ts） */
 .ctx-menu { max-height: calc(100vh - 8px); overflow-y: auto; }
 
-/* 会话列表：悬停/键盘聚焦显出 ⋯ 按钮时，右侧时间与未读数左移让位，不再被按钮盖住 */
+/* 会话列表：悬停/键盘聚焦/菜单打开显出 ⋯ 按钮时，右侧时间与未读数左移让位，不再被按钮盖住 */
 .conv-item:hover .conv-right,
-.conv-item:focus-within .conv-right { margin-right: 30px; }
+.conv-item:focus-within .conv-right,
+.conv-item.menu-open .conv-right { margin-right: 30px; }
 
 /* 窄屏：悬停工具栏会盖住上一条消息，改为不显示；操作走长按/右键菜单。
    表情选择器（.open 由「表情」菜单项显式打开，不靠悬停）改为在气泡内侧占行，

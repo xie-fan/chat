@@ -17,6 +17,7 @@ export default function CtxMenu(props: {
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const restoringFocusRef = useRef(false);
   const [pos, setPos] = useState({ x: props.x, y: props.y });
   // 打开菜单时将焦点移入首个可聚焦菜单项，关闭时若焦点仍在菜单内/回落到 body 则还原
   useEffect(() => {
@@ -32,12 +33,17 @@ export default function CtxMenu(props: {
           document.activeElement === null ||
           menu?.contains(document.activeElement))
       ) {
-        prev.focus();
-        if (document.activeElement !== prev) {
-          prev
-            .closest(".interactive-row")
-            ?.querySelector<HTMLElement>(".interactive-row-trigger")
-            ?.focus();
+        restoringFocusRef.current = true;
+        try {
+          prev.focus();
+          if (document.activeElement !== prev) {
+            prev
+              .closest(".interactive-row")
+              ?.querySelector<HTMLElement>(".interactive-row-trigger")
+              ?.focus();
+          }
+        } finally {
+          restoringFocusRef.current = false;
         }
       }
     };
@@ -98,6 +104,7 @@ export default function CtxMenu(props: {
         style={{ left: pos.x, top: pos.y }}
         onClick={(e) => e.stopPropagation()}
         onBlur={(e) => {
+          if (restoringFocusRef.current) return;
           const next = e.relatedTarget;
           if (next instanceof Node && !ref.current?.contains(next)) {
             props.onClose();
