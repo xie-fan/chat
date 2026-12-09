@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, setServer, supervisors } from "../../api";
 import {
+  applyAcpEvent,
   applyApprovalUpdated,
   applyLiveMessage,
   applyLocalHostEvent,
@@ -1210,5 +1211,224 @@ describe("echo-driven store reducers & preview helpers", () => {
       await act(async () => r.unmount());
       hostEl.remove();
     }
+  });
+
+  it("keeps legacy unversioned host without my_role editable as Owner while treating versioned missing my_role as revoked", async () => {
+    vi.spyOn(supervisors, "summary").mockResolvedValue({
+      host_online: true,
+      scan_roots_count: 0,
+      agent_count: 0,
+      agents: [],
+      model_profiles: [],
+      identities: [],
+      projects: [],
+      schedules: [],
+      permission_rules: [],
+    });
+
+    // 1. Legacy protocol host without my_role or grant metadata -> treated as Owner
+    const legacyHost: AcpHost = {
+      id: "host-legacy",
+      name: "LegacyHost",
+      os: "Linux",
+      ip: "10.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 10,
+      last_seen: "2026-12-05T10:00:00Z",
+    };
+    const legacySup: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-legacy",
+      host_id: "host-legacy",
+      host_name: "LegacyHost",
+    };
+    setState({ acpHosts: [legacyHost], supervisors: [legacySup], hostGrants: {}, hostGrantVersions: {} });
+    const legacyOnClose = vi.fn();
+    const legacyEl = await mount(<SupervisorConfigModal host={legacyHost} onClose={legacyOnClose} />);
+    expect(legacyOnClose).not.toHaveBeenCalled();
+    expect(legacyEl.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(legacyEl.textContent).toContain("删除主管");
+    const legacyDisplayInput = legacyEl.querySelector('input[placeholder="如 14X 主管"]') as HTMLInputElement;
+    expect(legacyDisplayInput.disabled).toBe(false);
+
+    // 2. Versioned snapshot with cleared my_role (revoked) -> never enables Owner controls and closes
+    const revokedHost: AcpHost = {
+      ...legacyHost,
+      id: "host-revoked",
+      name: "RevokedHost",
+      my_role: undefined,
+      owner_count: 1,
+      is_team: false,
+      grant_version: 5,
+    };
+    const revokedSup: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-revoked",
+      host_id: "host-revoked",
+      host_name: "RevokedHost",
+      my_role: undefined as unknown as SupervisorView["my_role"],
+      grant_version: 5,
+    };
+    setState({ acpHosts: [revokedHost], supervisors: [revokedSup], hostGrants: {}, hostGrantVersions: {} });
+    const revokedOnClose = vi.fn();
+    const revokedEl = await mount(<SupervisorConfigModal host={revokedHost} onClose={revokedOnClose} />);
+    expect(revokedOnClose).toHaveBeenCalled();
+    expect(revokedEl.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(revokedEl.textContent).not.toContain("删除主管");
+    expect(revokedEl.textContent).toContain("访问权限已被撤销");
+    const revokedDisplayInput = revokedEl.querySelector('input[placeholder="如 14X 主管"]') as HTMLInputElement;
+    expect(revokedDisplayInput.disabled).toBe(true);
+  });
+
+  it("keeps controls read-only and closes an open modal when a Viewer receives an overlaid revoked snapshot or live revocation", async () => {
+    vi.spyOn(supervisors, "summary").mockResolvedValue({
+      host_online: true,
+      scan_roots_count: 0,
+      agent_count: 0,
+      agents: [],
+      model_profiles: [],
+      identities: [],
+      projects: [],
+      schedules: [],
+      permission_rules: [],
+    });
+
+    const me = { id: "u-viewer", username: "viewer", display_name: "Viewer", role: "user" as const, last_seen_at: null };
+    const mate = { id: "u-owner", username: "owner", display_name: "Owner", role: "user" as const, last_seen_at: null };
+    const remoteHostV3: AcpHost = {
+      ...baseHost,
+      id: "host-remote",
+      name: "RemoteHost",
+      my_role: "viewer",
+      owner_count: 1,
+      is_team: true,
+      grant_version: 3,
+    };
+    const remoteSupV3: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-remote",
+      host_id: "host-remote",
+      host_name: "RemoteHost",
+      my_role: "viewer",
+      grant_version: 3,
+    };
+    setState({
+      me,
+      acpHosts: [remoteHostV3],
+      supervisors: [remoteSupV3],
+      hostGrants: {},
+      hostGrantVersions: {},
+    });
+
+    const onClose = vi.fn();
+    const el = await mount(<SupervisorConfigModal host={remoteHostV3} onClose={onClose} />);
+    // Initially Viewer read-only
+    expect(onClose).not.toHaveBeenCalled();
+    expect(el.textContent).toContain("你当前角色为 viewer");
+    expect(el.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(el.textContent).not.toContain("删除主管");
+    const displayInput = el.querySelector('input[placeholder="如 14X 主管"]') as HTMLInputElement;
+    expect(displayInput.disabled).toBe(true);
+
+    // Overlaid v5 grants snapshot omits current user -> clears my_role before delayed v4 host_deleted arrives
+    await act(async () => {
+      setState((cur) => ({
+        ...cur,
+        acpHosts: [{ ...remoteHostV3, my_role: undefined, owner_count: 1, is_team: false, grant_version: 5 }],
+        supervisors: [{ ...remoteSupV3, my_role: undefined as unknown as SupervisorView["my_role"], grant_version: 5 }],
+        hostGrants: { "host-remote": [{ host_id: "host-remote", user: mate, role: "owner", created_at: "2026-12-05T10:00:00Z" }] },
+        hostGrantVersions: { "host-remote": 5 },
+      }));
+    });
+
+    // Must NOT enable Owner controls ("保存设置" / "删除主管") and must close the modal
+    expect(el.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(el.textContent).not.toContain("删除主管");
+    expect(displayInput.disabled).toBe(true);
+    expect(el.textContent).toContain("访问权限已被撤销");
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("closes an open Owner modal and disables controls when live host_grants_updated omits me or host_deleted removes the host", async () => {
+    vi.spyOn(supervisors, "summary").mockResolvedValue({
+      host_online: true,
+      scan_roots_count: 0,
+      agent_count: 0,
+      agents: [],
+      model_profiles: [],
+      identities: [],
+      projects: [],
+      schedules: [],
+      permission_rules: [],
+    });
+
+    const me = { id: "u-me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
+    const mate = { id: "u-mate", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const ownerHost: AcpHost = {
+      ...baseHost,
+      id: "host-team",
+      name: "TeamHost",
+      my_role: "owner",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+    };
+    const ownerSup: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-team",
+      host_id: "host-team",
+      host_name: "TeamHost",
+      my_role: "owner",
+      grant_version: 3,
+    };
+
+    // Case A: live host_grants_updated omitting current user
+    setState({
+      me,
+      acpHosts: [ownerHost],
+      supervisors: [ownerSup],
+      hostGrants: {},
+      hostGrantVersions: {},
+    });
+    const onCloseGrants = vi.fn();
+    const elGrants = await mount(<SupervisorConfigModal host={ownerHost} onClose={onCloseGrants} />);
+    expect(onCloseGrants).not.toHaveBeenCalled();
+    expect(elGrants.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(elGrants.textContent).toContain("删除主管");
+
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_grants_updated", {
+          host_id: "host-team",
+          version: 4,
+          grants: [{ host_id: "host-team", user: mate, role: "owner", created_at: "2026-12-05T10:00:00Z" }],
+        }),
+      );
+    });
+    expect(getState().acpHosts.find((h) => h.id === "host-team")?.my_role).toBeUndefined();
+    expect(elGrants.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elGrants.textContent).not.toContain("删除主管");
+    expect(onCloseGrants).toHaveBeenCalled();
+
+    // Case B: live host_deleted removing the host from store
+    setState({
+      me,
+      acpHosts: [ownerHost],
+      supervisors: [ownerSup],
+      hostGrants: {},
+      hostGrantVersions: {},
+    });
+    const onCloseDeleted = vi.fn();
+    const elDeleted = await mount(<SupervisorConfigModal host={ownerHost} onClose={onCloseDeleted} />);
+    expect(onCloseDeleted).not.toHaveBeenCalled();
+    expect(elDeleted.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+
+    await act(async () => {
+      setState((cur) => applyAcpEvent(cur, "host_deleted", { host_id: "host-team", grant_version: 4 }));
+    });
+    expect(elDeleted.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elDeleted.textContent).not.toContain("删除主管");
+    expect(onCloseDeleted).toHaveBeenCalled();
   });
 });

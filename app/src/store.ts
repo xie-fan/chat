@@ -1458,17 +1458,20 @@ export function applyAcpEvent(
         ...deriveHostGrantFields(grants, s.me?.id),
         ...(version !== undefined ? { grant_version: version } : {}),
       };
+      const hasKnownMe = Boolean(s.me?.id);
       const acpHosts =
-        grantFields.my_role && s.acpHosts.some((h) => h.id === hostId)
-          ? s.acpHosts.map((h) => (h.id === hostId ? { ...h, ...grantFields } : h))
+        hasKnownMe && s.acpHosts.some((h) => h.id === hostId)
+          ? s.acpHosts.map((h) =>
+              h.id === hostId ? { ...h, ...grantFields, my_role: grantFields.my_role } : h,
+            )
           : s.acpHosts;
       const supervisors =
-        grantFields.my_role && (s.supervisors ?? []).some((sup) => sup.host_id === hostId)
+        hasKnownMe && (s.supervisors ?? []).some((sup) => sup.host_id === hostId)
           ? s.supervisors.map((sup) =>
               sup.host_id === hostId
                 ? {
                     ...sup,
-                    my_role: grantFields.my_role!,
+                    my_role: grantFields.my_role as SupervisorView["my_role"],
                     ...(version !== undefined ? { grant_version: version } : {}),
                   }
                 : sup,

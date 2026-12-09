@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
@@ -98,11 +98,55 @@ export default function SupervisorConfigModal({
   const dialogRef = useLightDismissDialog(onClose);
 
   const isLocal = isLocalAcpHost(host.id);
+  const storeHost = useMemo(
+    () => s.acpHosts.find((x) => x.id === host.id) ?? null,
+    [s.acpHosts, host.id],
+  );
+  const liveHost = storeHost ?? host;
   const existing = useMemo(
     () => s.supervisors.find((x) => x.host_id === host.id) ?? null,
     [s.supervisors, host.id],
   );
-  const isOwner = host.my_role === "owner" || !host.my_role;
+  const accessTrackRef = useRef({
+    hostId: host.id,
+    sawHostInStore: Boolean(storeHost),
+    sawRole: Boolean(liveHost.my_role),
+  });
+  if (accessTrackRef.current.hostId !== host.id) {
+    accessTrackRef.current = {
+      hostId: host.id,
+      sawHostInStore: Boolean(storeHost),
+      sawRole: Boolean(liveHost.my_role),
+    };
+  } else {
+    if (storeHost) accessTrackRef.current.sawHostInStore = true;
+    if (liveHost.my_role) accessTrackRef.current.sawRole = true;
+  }
+  const hostRemovedFromStore = accessTrackRef.current.sawHostInStore && !storeHost;
+  const liveGrants = s.hostGrants[host.id];
+  const pairedGrantsVer = s.hostGrantVersions?.[host.id];
+  const hostGrantVer = liveHost.grant_version;
+  const grantsCanJudgeAccess =
+    !liveHost.my_role ||
+    (pairedGrantsVer !== undefined &&
+      (hostGrantVer === undefined || pairedGrantsVer >= hostGrantVer));
+  const grantsOmitMe = Boolean(
+    s.me?.id &&
+      Array.isArray(liveGrants) &&
+      grantsCanJudgeAccess &&
+      !liveGrants.some((g) => g.user.id === s.me!.id),
+  );
+  const protocolConfirmedNoRole =
+    !liveHost.my_role &&
+    (liveHost.grant_version !== undefined ||
+      liveHost.owner_count !== undefined ||
+      liveHost.is_team !== undefined ||
+      (existing?.grant_version !== undefined && !existing.my_role) ||
+      accessTrackRef.current.sawRole);
+  const isAccessRevoked = hostRemovedFromStore || grantsOmitMe || protocolConfirmedNoRole;
+  const isLegacyNoRole = !isAccessRevoked && !liveHost.my_role;
+  const isOwner = !isAccessRevoked && (liveHost.my_role === "owner" || isLegacyNoRole);
+  const canEditLocal = isLocal && !isAccessRevoked;
 
   const [tab, setTab] = useState<TabKey>(initialTab);
   const [busy, setBusy] = useState(false);
@@ -292,11 +336,17 @@ export default function SupervisorConfigModal({
     );
   }, [s.hostGrants, host.id, s.friends]);
 
-  const closeDialog = () => {
+  const closeDialog = useCallback(() => {
     const el = dialogRef.current;
     if (el && typeof el.close === "function" && el.open) el.close();
     else onClose();
-  };
+  }, [dialogRef, onClose]);
+
+  useEffect(() => {
+    if (isAccessRevoked) {
+      closeDialog();
+    }
+  }, [isAccessRevoked, closeDialog]);
 
   const upsertSupInStore = (item: SupervisorView) => {
     setState((cur) => {
@@ -310,6 +360,7 @@ export default function SupervisorConfigModal({
   };
 
   const handleSaveGeneral = async () => {
+    if (isAccessRevoked || (!isOwner && !canEditLocal)) return;
     setBusy(true);
     setErr("");
     setNotice("");
@@ -362,7 +413,7 @@ export default function SupervisorConfigModal({
   };
 
   const handleDeleteSupervisor = async () => {
-    if (!existing) return;
+    if (!existing || !isOwner || isAccessRevoked) return;
     if (
       !(await confirmDialog(
         `确定删除「${existing.display_name}」？删除后其账号将停用并退出群聊，聊天历史保留。`,
@@ -801,11 +852,15 @@ export default function SupervisorConfigModal({
           {/* ===== Tab 1: 基础与路由 ===== */}
           {tab === "general" && (
             <div className="sup-form-stack">
-              {!isOwner && (
-                <div className="sup-offline-banner">
-                  你当前角色为 <strong>{host.my_role}</strong>，仅主机 Owner 可修改服务端路由策略；敏感命令与环境变量已脱敏。
+              {isAccessRevoked ? (
+                <div className="sup-offline-banner" role="alert">
+                  你对该主机的访问权限已被撤销，当前配置仅只读查看。
                 </div>
-              )}
+              ) : !isOwner ? (
+                <div className="sup-offline-banner">
+                  你当前角色为 <strong>{liveHost.my_role}</strong>，仅主机 Owner 可修改服务端路由策略；敏感命令与环境变量已脱敏。
+                </div>
+              ) : null}
 
               <div className="sup-form-grid">
                 <div className="sup-field">
@@ -1174,7 +1229,7 @@ export default function SupervisorConfigModal({
                 <textarea
                   id={`${idPrefix}-profile`}
                   rows={5}
-                  disabled={!isOwner && !isLocal}
+                  disabled={!isOwner && !canEditLocal}
                   value={profileMd}
                   onChange={(e) => setProfileMd(e.target.value)}
                   placeholder="例如：默认代码审查使用「代码审查官」身份；常用项目位于 D:\projects 或 ~/projects 下。"
@@ -2090,7 +2145,7 @@ export default function SupervisorConfigModal({
         </div>
 
         {/* Sticky 底部操作栏：避免长表单滚动到底才找到保存按钮 */}
-        {tab === "general" && (isOwner || isLocal) && (
+        {tab === "general" && (isOwner || canEditLocal) && (
           <footer className="sup-modal-footer">
             {existing && isOwner ? (
               <button
