@@ -41,6 +41,7 @@ html {
   --badge-muted-bg: #59677B;
   --badge-muted-fg: #FFFFFF;
   --focus-outline: var(--accent-fg);
+  --focus-outline-on-accent: var(--on-accent);
   --mention-mine-fg: var(--on-accent);
   --mention-mine-bg: rgba(0, 0, 0, 0.18);
 
@@ -800,6 +801,7 @@ button.danger-fill { background: var(--danger-bg); border-color: var(--danger-bg
 .msg-row.mine .voice-dur,
 .msg-row.mine .poll-meta,
 .msg-row.mine .poll-foot,
+.msg-row.mine .bubble .muted,
 .msg-row.mine .rc-line,
 .msg-row.mine .rc-tag,
 .msg-row.mine .record-more {
@@ -1447,6 +1449,7 @@ input.switch:focus-visible { outline: 2px solid var(--focus-outline); outline-of
   display: flex; flex-direction: column; gap: 4px;
 }
 .record-card:focus-visible { outline: 2px solid var(--focus-outline); }
+.msg-row.mine .record-card:focus-visible { outline: 2px solid var(--focus-outline-on-accent); }
 .rc-title {
   font-weight: 600; font-size: 14px; line-height: 1.4;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

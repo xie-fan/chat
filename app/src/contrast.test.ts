@@ -356,6 +356,13 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
       }
     });
 
+    it("meets >= 3:1 (WCAG 2.2 SC 1.4.11) for --focus-outline-on-accent against --bubble-out", () => {
+      expect(
+        contrastRatio(color("--focus-outline-on-accent"), color("--bubble-out")),
+        `${theme}/${accent}: --focus-outline-on-accent on --bubble-out`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+    });
+
     it("meets >= 4.5:1 for outgoing bubble secondary text (--bubble-out-muted composited on --bubble-out)", () => {
       const bubbleOut = color("--bubble-out");
       expect(
@@ -400,7 +407,17 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
       );
     }
 
-    for (const sel of [".msg-row.mine .edited-mark", ".msg-row.mine .fwd-from"]) {
+    const mineRecordFocus = findRule(".msg-row.mine .record-card:focus-visible");
+    expect(
+      mineRecordFocus?.declarations["outline"],
+      "Expected .msg-row.mine .record-card:focus-visible to use --focus-outline-on-accent",
+    ).toContain("var(--focus-outline-on-accent)");
+
+    for (const sel of [
+      ".msg-row.mine .edited-mark",
+      ".msg-row.mine .fwd-from",
+      ".msg-row.mine .bubble .muted",
+    ]) {
       const rule = findRule(sel);
       expect(rule?.declarations["color"], `Expected ${sel} to use --bubble-out-muted`).toBe(
         "var(--bubble-out-muted)",
