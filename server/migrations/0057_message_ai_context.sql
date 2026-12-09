@@ -1,7 +1,7 @@
--- 0056: 消息可选结构化 AI 执行上下文（ai_context jsonb），随消息落库并透传给机器主管宿主。
+-- 0057: 消息可选结构化 AI 执行上下文（ai_context jsonb），随消息落库并透传给机器主管宿主。
 -- 旧客户端与旧宿主忽略此字段；墓碑消息掩去 ai_context。
 --
--- 合并顺序兼容（#62 占 0054，#60 占 0055，本迁移占 0056）：
+-- 合并顺序兼容（#60/#62 占 0054..0056 区间，本迁移占 0057，确保接在 #60/#62 之后无号段冲突）：
 -- #60 的 0055_record_preview.sql 将 message_views 末列从 record 替换为 record_preview。
 -- PostgreSQL 不允许 CREATE OR REPLACE VIEW 修改已有列名；因此本迁移在运行期检测
 -- message_views 是否已包含 record_preview 列：
@@ -154,7 +154,7 @@ BEGIN
                         END
                     ELSE NULL
                 END AS record_preview,
-                -- 结构化 AI 执行上下文（0056）：墓碑掩 NULL
+                -- 结构化 AI 执行上下文（0057）：墓碑掩 NULL
                 CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.ai_context END AS ai_context
             FROM messages m
             JOIN users u ON u.id = m.sender_id

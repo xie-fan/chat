@@ -1914,12 +1914,10 @@ export default function ChatView() {
       setState({ editingMessage: null });
     }
     const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
-    setText((cur) => {
-      const base = restoredBase ?? cur;
-      const next = buildAskSupervisorDraft(base, groupMentionUsername);
-      setDraft(conv.id, next);
-      return next;
-    });
+    const base = restoredBase ?? text;
+    const next = buildAskSupervisorDraft(base, groupMentionUsername);
+    setText(next);
+    setDraft(conv.id, next);
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
@@ -1934,9 +1932,6 @@ export default function ChatView() {
       .filter((x): x is MessageView => Boolean(x));
     const { items, capped } = capReferencedMessages(selectedMsgs, MAX_AI_REFERENCED_MESSAGES);
     if (items.length === 0) return;
-    if (capped) {
-      showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
-    }
     const wasEditing = Boolean(getState().editingMessage);
     let restoredBase: string | null = null;
     if (wasEditing) {
@@ -1955,16 +1950,19 @@ export default function ChatView() {
     syncAiDraft({ refMsgs: refItems });
     const groupMentionUsername =
       conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
-    let preservedDraft = false;
-    setText((cur) => {
-      const base = restoredBase ?? cur;
-      preservedDraft = Boolean(base.trim());
-      const next = buildSummarizeSelectedDraft(base, items.length, groupMentionUsername);
-      setDraft(conv.id, next);
-      return next;
-    });
+    const base = restoredBase ?? text;
+    const preservedDraft = Boolean(base.trim());
+    const next = buildSummarizeSelectedDraft(base, items.length, groupMentionUsername);
+    setText(next);
+    setDraft(conv.id, next);
     if (preservedDraft) {
-      showHint(`已附加 ${items.length} 条引用消息并保留原草稿`);
+      showHint(
+        capped
+          ? `最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息，已附加引用并保留原草稿`
+          : `已附加 ${items.length} 条引用消息并保留原草稿`,
+      );
+    } else if (capped) {
+      showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
     }
     setSlash(null);
     setShowTemplates(false);
