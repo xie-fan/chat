@@ -42,11 +42,22 @@ import type {
   HostGrantView,
   HostRole,
   HostTokenBundle,
+  IdentityProfileBinding,
+  LocalAgent,
+  LocalProject,
+  LocalScheduleView,
+  ModelProfile,
+  PermissionRuleView,
+  ProjectCandidate,
+  ScanRoot,
   SubagentDetailView,
+  SubagentIdentity,
   SubagentRunView,
   SupervisorApprovalView,
   SupervisorDelegationView,
   SupervisorDriverKind,
+  SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
   SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
@@ -1550,6 +1561,20 @@ export const supervisors = {
       `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/followup`,
       { prompt },
     ),
+  mergeWorktree: (
+    botUserId: string,
+    runId: string,
+    opts?: { target_branch?: string; cleanup?: boolean },
+  ) =>
+    post<{ ok: boolean; message?: string; merged?: boolean }>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/worktree/merge`,
+      opts ?? {},
+    ),
+  cleanupWorktree: (botUserId: string, runId: string) =>
+    post<{ ok: boolean }>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/worktree/cleanup`,
+      {},
+    ),
   listDelegations: (botUserId: string) =>
     get<SupervisorDelegationView[]>(`/supervisors/${botUserId}/delegations`),
   /** 在线审批仲裁（先到先得，落败返回 409 already_resolved） */
@@ -1558,4 +1583,107 @@ export const supervisors = {
       `/supervisor-approvals/${encodeURIComponent(approvalId)}/resolve`,
       { decision },
     ),
+};
+
+// ---------- Host-First Live RPC Control Plane (Owner-gated) ----------
+export const hostControlApi = {
+  getSupervisorConfig: (hostId: string) =>
+    get<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`),
+  setSupervisorConfig: (
+    hostId: string,
+    config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
+  ) => put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
+
+  listAgents: (hostId: string) =>
+    get<LocalAgent[]>(`/acp/hosts/${hostId}/local-agents`),
+  upsertAgent: (
+    hostId: string,
+    agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
+  ) => post<LocalAgent>(`/acp/hosts/${hostId}/local-agents`, agent),
+  deleteAgent: (hostId: string, agentId: string) =>
+    del<void>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}`),
+  probeAgent: (hostId: string, agentId: string) =>
+    post<{
+      installed: boolean;
+      installable?: boolean;
+      default_model?: string | null;
+      models: string[];
+      thinking_options?: string[];
+      error?: string | null;
+    }>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}/probe`, {}),
+
+  listModelProfiles: (hostId: string) =>
+    get<ModelProfile[]>(`/acp/hosts/${hostId}/model-profiles`),
+  upsertModelProfile: (
+    hostId: string,
+    profile: {
+      id?: string;
+      name: string;
+      description?: string;
+      agent_id: string;
+      model: string;
+      thinking_level: string;
+    },
+  ) => post<ModelProfile>(`/acp/hosts/${hostId}/model-profiles`, profile),
+  deleteModelProfile: (hostId: string, profileId: string) =>
+    del<void>(`/acp/hosts/${hostId}/model-profiles/${encodeURIComponent(profileId)}`),
+
+  listIdentities: (hostId: string) =>
+    get<SubagentIdentity[]>(`/acp/hosts/${hostId}/identities`),
+  upsertIdentity: (
+    hostId: string,
+    identity: Partial<SubagentIdentity> & {
+      name: string;
+      profiles: IdentityProfileBinding[];
+      permission_policy: AcpPermissionPolicy;
+      mode: "read" | "write";
+    },
+  ) => post<SubagentIdentity>(`/acp/hosts/${hostId}/identities`, identity),
+  deleteIdentity: (hostId: string, identityId: string) =>
+    del<void>(`/acp/hosts/${hostId}/identities/${encodeURIComponent(identityId)}`),
+
+  listScanRoots: (hostId: string) =>
+    get<ScanRoot[]>(`/acp/hosts/${hostId}/scan-roots`),
+  upsertScanRoot: (hostId: string, root: { id?: string; path: string; label?: string }) =>
+    post<ScanRoot>(`/acp/hosts/${hostId}/scan-roots`, root),
+  deleteScanRoot: (hostId: string, rootId: string) =>
+    del<void>(`/acp/hosts/${hostId}/scan-roots/${encodeURIComponent(rootId)}`),
+
+  listProjects: (hostId: string) =>
+    get<LocalProject[]>(`/acp/hosts/${hostId}/projects`),
+  upsertProject: (
+    hostId: string,
+    project: {
+      id?: string;
+      name: string;
+      path: string;
+      description?: string;
+      is_favorite?: boolean;
+    },
+  ) => post<LocalProject>(`/acp/hosts/${hostId}/projects`, project),
+  deleteProject: (hostId: string, projectId: string) =>
+    del<void>(`/acp/hosts/${hostId}/projects/${encodeURIComponent(projectId)}`),
+  findProjects: (hostId: string, query: string) =>
+    get<ProjectCandidate[]>(
+      `/acp/hosts/${hostId}/projects/find?q=${encodeURIComponent(query)}`,
+    ),
+
+  listSchedules: (hostId: string) =>
+    get<LocalScheduleView[]>(`/acp/hosts/${hostId}/schedules`),
+  upsertSchedule: (
+    hostId: string,
+    schedule: Partial<LocalScheduleView> & {
+      conversation_id: string;
+      name: string;
+      schedule_kind: "once" | "interval" | "cron";
+      prompt: string;
+    },
+  ) => post<LocalScheduleView>(`/acp/hosts/${hostId}/schedules`, schedule),
+  deleteSchedule: (hostId: string, scheduleId: string) =>
+    del<void>(`/acp/hosts/${hostId}/schedules/${encodeURIComponent(scheduleId)}`),
+
+  listPermissionRules: (hostId: string) =>
+    get<PermissionRuleView[]>(`/acp/hosts/${hostId}/permission-rules`),
+  deletePermissionRule: (hostId: string, ruleId: string) =>
+    del<void>(`/acp/hosts/${hostId}/permission-rules/${encodeURIComponent(ruleId)}`),
 };

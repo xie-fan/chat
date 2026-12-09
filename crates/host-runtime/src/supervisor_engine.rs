@@ -6670,7 +6670,6 @@ rl.on('line', (line) => {
                 .status,
             "cancelled"
         );
->>>>>>> pr49
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

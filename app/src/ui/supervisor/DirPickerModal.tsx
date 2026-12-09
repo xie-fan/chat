@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useState } from "react";
-import { hostBridge } from "../../hostBridge";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { createHostControl } from "../../hostBridge";
 import type { AcpDirListing, LocalProject } from "../../types";
 import { ChevronLeftIcon, FolderIcon, RefreshIcon, XIcon } from "../icons";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
@@ -7,21 +7,29 @@ import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDia
 export interface DirPickerModalProps {
   title?: string;
   initialPath?: string;
+  hostId?: string;
+  isLocal?: boolean;
   favorites?: LocalProject[];
   onSelect: (path: string) => void;
   onClose: () => void;
 }
 
-/** 离线本机目录选择器（复用现有 `hostBridge.listDir`，零额外 Rust 依赖） */
+/** 目录选择器（本机走 Tauri IPC，远端在线宿主走 Live RPC） */
 export default function DirPickerModal({
-  title = "选择本机目录",
+  title = "选择目录",
   initialPath = "",
+  hostId = "",
+  isLocal = true,
   favorites = [],
   onSelect,
   onClose,
 }: DirPickerModalProps) {
   const titleId = useId();
   const dialogRef = useLightDismissDialog(onClose);
+  const hostControl = useMemo(
+    () => createHostControl({ hostId, isLocal }),
+    [hostId, isLocal],
+  );
   const [listing, setListing] = useState<AcpDirListing | null>(null);
   const [pathInput, setPathInput] = useState(initialPath);
   const [loading, setLoading] = useState(true);
@@ -31,25 +39,25 @@ export default function DirPickerModal({
     setLoading(true);
     setErr("");
     try {
-      const res = await hostBridge.listDir(target);
+      const res = await hostControl.listDir(target);
       setListing(res);
       setPathInput(res.path || target);
     } catch (e) {
       // 初始路径不存在时自动回退到根目录
       if (target) {
         try {
-          const root = await hostBridge.listDir("");
+          const root = await hostControl.listDir("");
           setListing(root);
           setPathInput(root.path || "");
           setErr(`无法打开「${target}」，已回退到根目录`);
           return;
         } catch {}
       }
-      setErr(e instanceof Error ? e.message : "读取本机目录失败");
+      setErr(e instanceof Error ? e.message : "读取宿主目录失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [hostControl]);
 
   useEffect(() => {
     void load(initialPath.trim());

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { acp, supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
-import { hostBridge } from "../../hostBridge";
+import { createHostControl } from "../../hostBridge";
 import { setState, useApp } from "../../store";
 import type {
   AcpHost,
@@ -18,6 +18,7 @@ import type {
   SubagentIdentity,
   SupervisorDriverKind,
   SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
   SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
@@ -107,6 +108,16 @@ export default function SupervisorConfigModal({
     [s.supervisors, host.id],
   );
   const isOwner = host.my_role === "owner" || !host.my_role;
+  const canManageHost = isLocal || (isOwner && host.online);
+  const hostControl = useMemo(
+    () =>
+      createHostControl({
+        hostId: host.id,
+        isLocal,
+        supervisorBotId: existing?.bot_user_id,
+      }),
+    [host.id, isLocal, existing?.bot_user_id],
+  );
 
   const [tab, setTab] = useState<TabKey>(initialTab);
   const [busy, setBusy] = useState(false);
@@ -144,9 +155,16 @@ export default function SupervisorConfigModal({
     () => (host.is_team ? "team" : "me"),
   );
 
-  // ---- Local SQLite states (desktop local host only) ----
+  // ---- Local SQLite states (local desktop or online remote owner via Live RPC) ----
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [loadedLocalCfg, setLoadedLocalCfg] = useState<SupervisorLocalConfig | null>(null);
+  const [localCfgState, setLocalCfgState] = useState<"idle" | "loading" | "loaded" | "error">(
+    "idle",
+  );
+  const loadSeqRef = useRef(0);
+  const activeHostIdRef = useRef(host.id);
+  activeHostIdRef.current = host.id;
   const [mcpPrefixInput, setMcpPrefixInput] = useState("");
   const [agents, setAgents] = useState<LocalAgent[]>([]);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
@@ -190,11 +208,18 @@ export default function SupervisorConfigModal({
   }, [existing]);
 
   const loadLocalData = useCallback(async () => {
-    if (!isLocal) return;
+    const reqSeq = ++loadSeqRef.current;
+    const reqHostId = host.id;
+    if (!canManageHost) {
+      setLocalCfgState("idle");
+      setLoadedLocalCfg(null);
+      return;
+    }
     setLoadWarn("");
+    setLocalCfgState("loading");
     const labels = [
       "主管运行配置",
-      "本机 Agent",
+      "宿主 Agent",
       "模型档位",
       "子代理",
       "扫描根目录",
@@ -203,15 +228,16 @@ export default function SupervisorConfigModal({
       "审批规则",
     ] as const;
     const results = await Promise.allSettled([
-      hostBridge.getSupervisorConfig(),
-      hostBridge.listAgents(),
-      hostBridge.listModelProfiles(),
-      hostBridge.listIdentities(),
-      hostBridge.listScanRoots(),
-      hostBridge.listProjects(),
-      hostBridge.listSchedules(),
-      hostBridge.listPermissionRules(),
+      hostControl.getSupervisorConfig(),
+      hostControl.listAgents(),
+      hostControl.listModelProfiles(),
+      hostControl.listIdentities(),
+      hostControl.listScanRoots(),
+      hostControl.listProjects(),
+      hostControl.listSchedules(),
+      hostControl.listPermissionRules(),
     ]);
+    if (loadSeqRef.current !== reqSeq || activeHostIdRef.current !== reqHostId) return;
     const failed: string[] = [];
     const pick = <T,>(idx: number, fallback: T): T => {
       const r = results[idx];
@@ -230,8 +256,14 @@ export default function SupervisorConfigModal({
     const perms = pick<PermissionRuleView[]>(7, []);
 
     if (results[0].status === "fulfilled") {
-      setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
-      setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
+      const mergedCfg: SupervisorLocalConfig = { ...DEFAULT_LOCAL_CFG, ...cfg };
+      setLocalCfg(mergedCfg);
+      setLoadedLocalCfg(mergedCfg);
+      setLocalCfgState("loaded");
+      setMcpPrefixInput((mergedCfg.allowed_global_mcp_prefixes ?? []).join(", "));
+    } else {
+      setLoadedLocalCfg(null);
+      setLocalCfgState("error");
     }
     if (results[1].status === "fulfilled") setAgents(ags);
     if (results[2].status === "fulfilled") setProfiles(profs);
@@ -240,20 +272,22 @@ export default function SupervisorConfigModal({
     if (results[5].status === "fulfilled") setProjects(projs);
     if (results[6].status === "fulfilled") setSchedules(scheds);
     if (results[7].status === "fulfilled") setRules(perms);
-    setState({
-      ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
-      ...(results[2].status === "fulfilled" ? { modelProfiles: profs } : {}),
-      ...(results[3].status === "fulfilled" ? { subagentIdentities: idents } : {}),
-      ...(results[5].status === "fulfilled" ? { localProjects: projs } : {}),
-      ...(results[4].status === "fulfilled" ? { scanRoots: roots } : {}),
-    });
-    if (failed.length > 0) {
-      setLoadWarn(`部分本机配置读取失败：${failed.join("；")}`);
+    if (isLocal) {
+      setState({
+        ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
+        ...(results[2].status === "fulfilled" ? { modelProfiles: profs } : {}),
+        ...(results[3].status === "fulfilled" ? { subagentIdentities: idents } : {}),
+        ...(results[5].status === "fulfilled" ? { localProjects: projs } : {}),
+        ...(results[4].status === "fulfilled" ? { scanRoots: roots } : {}),
+      });
     }
-  }, [isLocal]);
+    if (failed.length > 0) {
+      setLoadWarn(`部分宿主配置读取失败：${failed.join("；")}`);
+    }
+  }, [canManageHost, host.id, hostControl, isLocal]);
 
   const loadRemoteSummary = useCallback(async () => {
-    if (isLocal || !existing) return;
+    if (canManageHost || !existing) return;
     setSummaryLoading(true);
     try {
       const sum = await supervisorsApi.summary(existing.bot_user_id);
@@ -263,7 +297,7 @@ export default function SupervisorConfigModal({
     } finally {
       setSummaryLoading(false);
     }
-  }, [isLocal, existing]);
+  }, [canManageHost, existing]);
 
   useEffect(() => {
     void loadLocalData();
@@ -381,7 +415,116 @@ export default function SupervisorConfigModal({
           upsertSupInStore(savedSup);
         }
       }
-      setNotice("主管配置已保存");
+      let skippedHostWrite = false;
+      if (canManageHost) {
+        if (localCfgState !== "loaded" || !loadedLocalCfg) {
+          skippedHostWrite = true;
+        } else {
+          const prefixes = mcpPrefixInput
+            .split(",")
+            .map((x) => x.trim())
+            .filter(Boolean);
+          const nextLocal: SupervisorLocalConfig = {
+            ...localCfg,
+            driver_kind: driverKind,
+            profile_md: profileMd,
+            allowed_global_mcp_prefixes: prefixes,
+          };
+          if (isLocal) {
+            const saved = await hostControl.setSupervisorConfig(nextLocal);
+            const mergedSaved: SupervisorLocalConfig = { ...DEFAULT_LOCAL_CFG, ...saved };
+            setLocalCfg(mergedSaved);
+            setLoadedLocalCfg(mergedSaved);
+          } else {
+            const patch: SupervisorLocalConfigPatch = {};
+            let hasDiff = false;
+            const eqArr = (a: string[] = [], b: string[] = []) =>
+              a.length === b.length && a.every((v, i) => v === b[i]);
+            if (nextLocal.driver_kind !== loadedLocalCfg.driver_kind) {
+              patch.driver_kind = nextLocal.driver_kind;
+              hasDiff = true;
+            }
+            if ((nextLocal.agent_id ?? null) !== (loadedLocalCfg.agent_id ?? null)) {
+              patch.agent_id = nextLocal.agent_id ?? null;
+              hasDiff = true;
+            }
+            if (nextLocal.model !== loadedLocalCfg.model) {
+              patch.model = nextLocal.model;
+              hasDiff = true;
+            }
+            if (nextLocal.thinking_level !== loadedLocalCfg.thinking_level) {
+              patch.thinking_level = nextLocal.thinking_level;
+              hasDiff = true;
+            }
+            if (nextLocal.profile_md !== loadedLocalCfg.profile_md) {
+              patch.profile_md = nextLocal.profile_md;
+              hasDiff = true;
+            }
+            if (
+              !eqArr(
+                nextLocal.allowed_global_mcp_prefixes,
+                loadedLocalCfg.allowed_global_mcp_prefixes,
+              )
+            ) {
+              patch.allowed_global_mcp_prefixes = nextLocal.allowed_global_mcp_prefixes;
+              hasDiff = true;
+            }
+            if (
+              nextLocal.isolate_default_customizations !==
+              loadedLocalCfg.isolate_default_customizations
+            ) {
+              patch.isolate_default_customizations = nextLocal.isolate_default_customizations;
+              hasDiff = true;
+            }
+            if (nextLocal.warm_ttl_secs !== loadedLocalCfg.warm_ttl_secs) {
+              patch.warm_ttl_secs = nextLocal.warm_ttl_secs;
+              hasDiff = true;
+            }
+            if (nextLocal.warm_max_turns !== loadedLocalCfg.warm_max_turns) {
+              patch.warm_max_turns = nextLocal.warm_max_turns;
+              hasDiff = true;
+            }
+            if (nextLocal.max_parallel_subagents !== loadedLocalCfg.max_parallel_subagents) {
+              patch.max_parallel_subagents = nextLocal.max_parallel_subagents;
+              hasDiff = true;
+            }
+            if (nextLocal.max_blocked_tool_calls !== loadedLocalCfg.max_blocked_tool_calls) {
+              patch.max_blocked_tool_calls = nextLocal.max_blocked_tool_calls;
+              hasDiff = true;
+            }
+            if (nextLocal.approval_timeout_secs !== loadedLocalCfg.approval_timeout_secs) {
+              patch.approval_timeout_secs = nextLocal.approval_timeout_secs;
+              hasDiff = true;
+            }
+            if ((nextLocal.api_base_url ?? "") !== (loadedLocalCfg.api_base_url ?? "")) {
+              patch.api_base_url = nextLocal.api_base_url ?? "";
+              hasDiff = true;
+            }
+            if (nextLocal.api_timeout_secs !== loadedLocalCfg.api_timeout_secs) {
+              patch.api_timeout_secs = nextLocal.api_timeout_secs;
+              hasDiff = true;
+            }
+            if (nextLocal.api_max_steps !== loadedLocalCfg.api_max_steps) {
+              patch.api_max_steps = nextLocal.api_max_steps;
+              hasDiff = true;
+            }
+            if (hasDiff) {
+              if (typeof loadedLocalCfg.config_version === "number") {
+                patch.expected_version = loadedLocalCfg.config_version;
+              }
+              const saved = await hostControl.setSupervisorConfig(patch);
+              const mergedSaved: SupervisorLocalConfig = { ...DEFAULT_LOCAL_CFG, ...saved };
+              setLocalCfg(mergedSaved);
+              setLoadedLocalCfg(mergedSaved);
+            }
+          }
+        }
+      }
+      if (skippedHostWrite) {
+        setNotice("云端主管配置已保存；宿主机运行配置尚未成功加载，已跳过宿主写入以避免覆盖默认配置");
+      } else {
+        setNotice("主管配置已保存");
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存失败");
     } finally {
@@ -431,7 +574,7 @@ export default function SupervisorConfigModal({
     setErr("");
     setNotice("");
     try {
-      await hostBridge.upsertModelProfile({
+      await hostControl.upsertModelProfile({
         id: saveAsNew ? undefined : draft.id,
         name: draft.name.trim(),
         description: draft.description.trim(),
@@ -453,7 +596,7 @@ export default function SupervisorConfigModal({
   const handleCreateInlineProfile = async (draft: ModelProfileDraft): Promise<ModelProfile> => {
     setErr("");
     setNotice("");
-    const saved = await hostBridge.upsertModelProfile({
+    const saved = await hostControl.upsertModelProfile({
       name: draft.name.trim(),
       description: draft.description.trim(),
       agent_id: draft.agent_id,
@@ -462,7 +605,7 @@ export default function SupervisorConfigModal({
     });
     const nextProfiles = [...profiles.filter((p) => p.id !== saved.id), saved];
     setProfiles(nextProfiles);
-    setState({ modelProfiles: nextProfiles });
+    if (isLocal) setState({ modelProfiles: nextProfiles });
     setNotice(`已新建并绑定模型档位「${saved.name}」`);
     return saved;
   };
@@ -483,7 +626,7 @@ export default function SupervisorConfigModal({
     setBusy(true);
     setErr("");
     try {
-      await hostBridge.deleteModelProfile(prof.id);
+      await hostControl.deleteModelProfile(prof.id);
       await loadLocalData();
       setNotice(`已删除模型档位「${prof.name}」`);
     } catch (e) {
@@ -508,7 +651,7 @@ export default function SupervisorConfigModal({
     setNotice("");
     try {
       // 不再因绑定 Pi 档位而清空 builtin_tools / custom_mcp_servers；MCP 归属身份，运行时按 attempt 跳过。
-      await hostBridge.upsertIdentity({
+      await hostControl.upsertIdentity({
         id: editingIdent.id,
         name: editingIdent.name.trim(),
         description: editingIdent.description.trim(),
@@ -540,7 +683,7 @@ export default function SupervisorConfigModal({
     setBusy(true);
     setErr("");
     try {
-      await hostBridge.deleteIdentity(ident.id);
+      await hostControl.deleteIdentity(ident.id);
       await loadLocalData();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "删除身份失败");
@@ -591,7 +734,7 @@ export default function SupervisorConfigModal({
     setBusy(true);
     setErr("");
     try {
-      await hostBridge.upsertScanRoot({
+      await hostControl.upsertScanRoot({
         path: newRootPath.trim(),
         label: newRootLabel.trim() || newRootPath.trim().split(/[\\/]/).pop() || "",
       });
@@ -610,7 +753,7 @@ export default function SupervisorConfigModal({
     setBusy(true);
     setErr("");
     try {
-      await hostBridge.upsertProject({
+      await hostControl.upsertProject({
         name: newProjName.trim(),
         path: newProjPath.trim(),
         description: newProjDesc.trim(),
@@ -630,7 +773,7 @@ export default function SupervisorConfigModal({
   const handleProbeProjects = async () => {
     setErr("");
     try {
-      const hits = await hostBridge.findProjects(probeQuery, true);
+      const hits = await hostControl.findProjects(probeQuery, true);
       setProbeHits(hits);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "检索项目失败");
@@ -647,7 +790,7 @@ export default function SupervisorConfigModal({
     setBusy(true);
     setErr("");
     try {
-      await hostBridge.upsertSchedule({
+      await hostControl.upsertSchedule({
         conversation_id: convId,
         name: schedName.trim(),
         schedule_kind: schedKind,
@@ -673,16 +816,16 @@ export default function SupervisorConfigModal({
   const selectedSupAgent = agents.find((a) => a.id === localCfg.agent_id) ?? null;
   const supModelOpts = selectedSupAgent?.model_options ?? [];
   const thinkValues = useMemo(() => new Set(THINKING_LEVEL_OPTIONS.map((o) => o.value)), []);
-  const remoteOnline = !isLocal && Boolean(remoteSummary?.host_online);
-  const profCount = isLocal
+  const remoteOnline = !canManageHost && Boolean(remoteSummary?.host_online);
+  const profCount = canManageHost
     ? profiles.length
     : remoteOnline && remoteSummary?.model_profiles
       ? remoteSummary.model_profiles.length
       : null;
-  const identCount = isLocal ? identities.length : remoteOnline ? remoteSummary!.identities.length : null;
-  const projCount = isLocal ? projects.length : remoteOnline ? remoteSummary!.projects.length : null;
-  const schedCount = isLocal ? schedules.length : remoteOnline ? remoteSummary!.schedules.length : null;
-  const ruleCount = isLocal
+  const identCount = canManageHost ? identities.length : remoteOnline ? remoteSummary!.identities.length : null;
+  const projCount = canManageHost ? projects.length : remoteOnline ? remoteSummary!.projects.length : null;
+  const schedCount = canManageHost ? schedules.length : remoteOnline ? remoteSummary!.schedules.length : null;
+  const ruleCount = canManageHost
     ? rules.length
     : remoteOnline
       ? remoteSummary!.permission_rules.length
@@ -703,7 +846,19 @@ export default function SupervisorConfigModal({
             <h2 id={titleId} className="sup-drawer-title">
               {existing ? `主管设置 · ${existing.display_name}` : `为 @${host.name} 启用主管`}
             </h2>
-            {isLocal && <span className="sup-local-tag">本机 SQLite</span>}
+            {isLocal ? (
+              <span className="sup-local-tag">本机 SQLite</span>
+            ) : isOwner && host.online ? (
+              <span className="sup-rpc-badge is-online" data-testid="sup-rpc-status-badge">
+                <span className="sup-rpc-dot" aria-hidden="true" />
+                在线 · 安全 RPC 直连
+              </span>
+            ) : !host.online ? (
+              <span className="sup-rpc-badge is-offline" data-testid="sup-rpc-status-badge">
+                <span className="sup-rpc-dot" aria-hidden="true" />
+                离线 · 只读
+              </span>
+            ) : null}
           </div>
           <div className="row" style={{ gap: 6 }}>
             {existing && (
@@ -715,14 +870,14 @@ export default function SupervisorConfigModal({
                 去对话
               </button>
             )}
-            {(isLocal || existing) && (
+            {(canManageHost || existing) && (
               <button
                 type="button"
                 className="icon-btn"
-                aria-label={isLocal ? "刷新本机配置" : "刷新只读摘要"}
-                title={isLocal ? "刷新本机配置" : "刷新只读摘要"}
+                aria-label={canManageHost ? "刷新宿主配置" : "刷新只读摘要"}
+                title={canManageHost ? "刷新宿主配置" : "刷新只读摘要"}
                 disabled={summaryLoading}
-                onClick={() => void (isLocal ? loadLocalData() : loadRemoteSummary())}
+                onClick={() => void (canManageHost ? loadLocalData() : loadRemoteSummary())}
               >
                 <RefreshIcon size={14} />
               </button>
@@ -768,28 +923,27 @@ export default function SupervisorConfigModal({
           ))}
         </div>
 
-        {!isLocal && tab !== "general" && (
+        {!isLocal && canManageHost && (
+          <div className="sup-rpc-infobar" role="status" data-testid="sup-rpc-infobar">
+            <span>
+              已直连远端宿主 <strong>@{host.name}</strong>，修改将实时写入宿主 SQLite。命令环境变量与 MCP 密钥保持脱敏，仅支持覆写。
+            </span>
+          </div>
+        )}
+
+        {!canManageHost && tab !== "general" && (
           <div className="sup-offline-banner" role="status">
-            {!existing ? (
-              host.online ? (
-                <>
-                  宿主机 <strong>@{host.name}</strong> 当前在线；请先在「基础与路由」中创建主管，随后可在此查看脱敏只读摘要。修改本地配置请前往宿主机桌面端或使用{" "}
-                  <code className="sup-mono">chat-host</code> CLI。
-                </>
-              ) : (
-                <>
-                  请先在「基础与路由」中创建主管，并在宿主机 <strong>@{host.name}</strong> 上线后查看脱敏只读摘要。
-                </>
-              )
-            ) : remoteOnline ? (
+            {!host.online ? (
               <>
-                <strong>只读预览</strong> · 已通过安全 RPC 拉取 <strong>@{host.name}</strong> 的脱敏摘要（隐藏命令、环境变量与本机路径），修改请前往宿主机桌面客户端或使用{" "}
-                <code className="sup-mono">chat-host</code> CLI。
+                宿主机 <strong>@{host.name}</strong> 当前离线或未连线；待宿主重新上线后即可直接远程编辑模型档位、子代理、项目、定时与审批规则。
+              </>
+            ) : !existing ? (
+              <>
+                宿主机 <strong>@{host.name}</strong> 当前在线；请先在「基础与路由」中创建主管。
               </>
             ) : (
               <>
-                宿主机 <strong>@{host.name}</strong> 当前离线或未连线；连线后可在此查看脱敏只读摘要，修改子代理身份、常用项目、定时与审批规则请前往宿主机桌面客户端或使用{" "}
-                <code className="sup-mono">chat-host</code> CLI。
+                <strong>只读预览</strong> · 已通过安全 RPC 拉取 <strong>@{host.name}</strong> 的脱敏摘要（仅宿主 Owner 可修改配置）。
               </>
             )}
           </div>
@@ -907,7 +1061,7 @@ export default function SupervisorConfigModal({
                       </span>
                     </div>
                   </div>
-                  {!isLocal && remoteSummary?.host_online && remoteSummary.supervisor_agent_name && (
+                  {!canManageHost && remoteSummary?.host_online && remoteSummary.supervisor_agent_name && (
                     <div className="sup-field">
                       <span className="sup-label-txt">宿主机主管 Agent（只读摘要）</span>
                       <div className="row" style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
@@ -984,15 +1138,40 @@ export default function SupervisorConfigModal({
                 </div>
               )}
 
-              {isLocal && (
-                <fieldset className="sup-fieldset">
+              {canManageHost && (
+                <fieldset
+                  className="sup-fieldset"
+                  disabled={localCfgState !== "loaded"}
+                  data-testid="sup-runtime-fieldset"
+                >
                   <legend>
-                    {driverKind === "builtin_api" ? "直连模型 API 设置（仅存本机）" : "本机运行时设置"}
+                    {driverKind === "builtin_api"
+                      ? isLocal
+                        ? "直连模型 API 设置（仅存本机）"
+                        : "直连模型 API 设置（宿主机）"
+                      : isLocal
+                        ? "本机运行时设置"
+                        : "宿主运行时设置"}
                   </legend>
+                  {localCfgState === "loading" && (
+                    <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                      正在加载宿主机运行时配置…
+                    </div>
+                  )}
+                  {localCfgState === "error" && (
+                    <div
+                      className="sup-offline-banner"
+                      style={{ marginBottom: 8 }}
+                      role="status"
+                      data-testid="sup-local-cfg-load-error"
+                    >
+                      宿主机运行时配置加载失败，已锁定写入以防默认配置覆盖原设置。请点击右上角刷新重试。
+                    </div>
+                  )}
                   {driverKind === "builtin_api" ? (
                     <>
                       <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
-                        API Key 与接口地址仅保存在本机 SQLite，绝不上传至中心服务器；留空时自动回退至宿主机环境变量（
+                        API Key 仅保存在宿主机 SQLite，绝不上传至中心服务器或经远端返回；留空时自动回退至宿主机环境变量（
                         <code className="sup-mono">OPENAI_BASE_URL</code> /{" "}
                         <code className="sup-mono">OPENAI_API_KEY</code> /{" "}
                         <code className="sup-mono">OPENAI_MODEL</code>）。
@@ -1012,27 +1191,37 @@ export default function SupervisorConfigModal({
                         </div>
                         <div className="sup-field">
                           <label htmlFor={`${idPrefix}-api-key`}>API Key（仅存本机）</label>
-                          <div className="row" style={{ gap: 6 }}>
+                          {isLocal ? (
+                            <div className="row" style={{ gap: 6 }}>
+                              <input
+                                id={`${idPrefix}-api-key`}
+                                className="sup-mono"
+                                style={{ flex: 1 }}
+                                type={showApiKey ? "text" : "password"}
+                                autoComplete="off"
+                                value={localCfg.api_key ?? ""}
+                                onChange={(e) =>
+                                  setLocalCfg({ ...localCfg, api_key: e.target.value })
+                                }
+                                placeholder="sk-...（留空则读取环境变量）"
+                              />
+                              <button
+                                type="button"
+                                className="btn-ghost sup-mini-btn"
+                                onClick={() => setShowApiKey((v) => !v)}
+                              >
+                                {showApiKey ? "隐藏" : "显示"}
+                              </button>
+                            </div>
+                          ) : (
                             <input
                               id={`${idPrefix}-api-key`}
                               className="sup-mono"
-                              style={{ flex: 1 }}
-                              type={showApiKey ? "text" : "password"}
-                              autoComplete="off"
-                              value={localCfg.api_key ?? ""}
-                              onChange={(e) =>
-                                setLocalCfg({ ...localCfg, api_key: e.target.value })
-                              }
-                              placeholder="sk-...（留空则读取环境变量）"
+                              disabled
+                              value={localCfg.has_api_key ? "已在宿主机配置（仅本机可修改）" : "未配置（仅本机或环境变量可设置）"}
+                              readOnly
                             />
-                            <button
-                              type="button"
-                              className="btn-ghost sup-mini-btn"
-                              onClick={() => setShowApiKey((v) => !v)}
-                            >
-                              {showApiKey ? "隐藏" : "显示"}
-                            </button>
-                          </div>
+                          )}
                         </div>
                         <div className="sup-field">
                           <label htmlFor={`${idPrefix}-api-model`}>主管模型</label>
@@ -1349,7 +1538,7 @@ export default function SupervisorConfigModal({
           )}
 
           {/* ===== Tab 1.5: 模型档位（ModelProfile） ===== */}
-          {tab === "profiles" && isLocal && (
+          {tab === "profiles" && canManageHost && (
             <ModelProfileManager
               agents={agents}
               profiles={profiles}
@@ -1361,7 +1550,7 @@ export default function SupervisorConfigModal({
           )}
 
           {/* ===== Tab 2: 子代理 / 身份（Subagent Identity） ===== */}
-          {tab === "identities" && isLocal && (
+          {tab === "identities" && canManageHost && (
             <div className="sup-form-stack">
               <div className="row between">
                 <span className="muted" style={{ fontSize: 12.5 }}>
@@ -1743,7 +1932,7 @@ export default function SupervisorConfigModal({
           )}
 
           {/* ===== Tab 3: 常用项目与扫描根目录 ===== */}
-          {tab === "projects" && isLocal && (
+          {tab === "projects" && canManageHost && (
             <div className="sup-form-stack">
               <fieldset className="sup-fieldset">
                 <legend>扫描根目录（主管可自动查找其下项目，跳过点目录与 .chat-worktrees）</legend>
@@ -1791,7 +1980,7 @@ export default function SupervisorConfigModal({
                           className="icon-btn"
                           aria-label={`删除根目录 ${r.path}`}
                           onClick={() =>
-                            void hostBridge.deleteScanRoot(r.id).then(loadLocalData)
+                            void hostControl.deleteScanRoot(r.id).then(loadLocalData)
                           }
                         >
                           <TrashIcon size={13} />
@@ -1859,7 +2048,7 @@ export default function SupervisorConfigModal({
                           className="icon-btn"
                           aria-label={`删除项目 ${p.name}`}
                           onClick={() =>
-                            void hostBridge.deleteProject(p.id).then(loadLocalData)
+                            void hostControl.deleteProject(p.id).then(loadLocalData)
                           }
                         >
                           <TrashIcon size={13} />
@@ -1906,7 +2095,7 @@ export default function SupervisorConfigModal({
           )}
 
           {/* ===== Tab 4: 本地定时巡检 ===== */}
-          {tab === "schedules" && isLocal && (
+          {tab === "schedules" && canManageHost && (
             <div className="sup-form-stack">
               <div className="sup-fieldset">
                 <div className="sup-form-grid">
@@ -2003,7 +2192,7 @@ export default function SupervisorConfigModal({
                         className="icon-btn"
                         aria-label={`删除定时任务 ${sc.name}`}
                         onClick={() =>
-                          void hostBridge.deleteSchedule(sc.id).then(loadLocalData)
+                          void hostControl.deleteSchedule(sc.id).then(loadLocalData)
                         }
                       >
                         <TrashIcon size={13} />
@@ -2016,7 +2205,7 @@ export default function SupervisorConfigModal({
           )}
 
           {/* ===== Tab 5: 持久化审批规则 ===== */}
-          {tab === "rules" && isLocal && (
+          {tab === "rules" && canManageHost && (
             <div className="sup-form-stack">
               <span className="muted" style={{ fontSize: 12.5 }}>
                 点击「始终允许」后按（身份 × 项目 × 归一化命令）持久化在本机，可随时撤销。
@@ -2038,7 +2227,7 @@ export default function SupervisorConfigModal({
                         type="button"
                         className="btn-ghost sup-mini-btn"
                         onClick={() =>
-                          void hostBridge.deletePermissionRule(r.id).then(loadLocalData)
+                          void hostControl.deletePermissionRule(r.id).then(loadLocalData)
                         }
                       >
                         撤销
@@ -2050,8 +2239,8 @@ export default function SupervisorConfigModal({
             </div>
           )}
 
-          {/* ===== Web / 远端在线只读脱敏摘要 ===== */}
-          {!isLocal && tab !== "general" && (
+          {/* ===== 离线或非 Owner 只读脱敏摘要 ===== */}
+          {!canManageHost && tab !== "general" && (
             <div className="sup-form-stack" data-testid={`sup-remote-summary-${tab}`}>
               {summaryLoading && !remoteSummary ? (
                 <div className="muted sup-empty-pad">正在从宿主机拉取只读摘要…</div>
@@ -2245,18 +2434,23 @@ export default function SupervisorConfigModal({
         {/* Sticky 底部操作栏：避免长表单滚动到底才找到保存按钮 */}
         {tab === "general" && (isOwner || isLocal) && (
           <footer className="sup-modal-footer">
-            {existing && isOwner ? (
-              <button
-                type="button"
-                className="danger sup-mini-btn"
-                disabled={busy}
-                onClick={() => void handleDeleteSupervisor()}
-              >
-                删除主管
-              </button>
-            ) : (
-              <span />
-            )}
+            <div className="row" style={{ gap: 8 }}>
+              {existing && isOwner ? (
+                <button
+                  type="button"
+                  className="danger sup-mini-btn"
+                  disabled={busy}
+                  onClick={() => void handleDeleteSupervisor()}
+                >
+                  删除主管
+                </button>
+              ) : null}
+              {!isLocal && canManageHost && (
+                <span className="muted" style={{ fontSize: 12 }}>
+                  所有远端变更受 Owner 权限校验
+                </span>
+              )}
+            </div>
             <div className="row" style={{ gap: 8 }}>
               <button type="button" className="btn-ghost" onClick={closeDialog}>
                 关闭
@@ -2268,13 +2462,19 @@ export default function SupervisorConfigModal({
                 data-testid="sup-cfg-save"
                 onClick={() => void handleSaveGeneral()}
               >
-                {busy ? "保存中…" : existing ? "保存设置" : "创建主管"}
+                {busy
+                  ? "保存中…"
+                  : existing
+                    ? !isLocal && canManageHost
+                      ? "保存到宿主"
+                      : "保存设置"
+                    : "创建主管"}
               </button>
             </div>
           </footer>
         )}
 
-        {tab === "identities" && isLocal && editingIdent && (
+        {tab === "identities" && canManageHost && editingIdent && (
           <footer className="sup-modal-footer">
             <span className="muted" style={{ fontSize: 12 }}>
               {editingIdent.id ? `正在编辑「${editingIdent.name || "未命名"}」` : "正在新建子代理"}
@@ -2305,6 +2505,8 @@ export default function SupervisorConfigModal({
         <DirPickerModal
           title={dirPickerTarget === "scan_root" ? "选择扫描根目录" : "选择常用项目目录"}
           initialPath={dirPickerTarget === "scan_root" ? newRootPath : newProjPath}
+          hostId={host.id}
+          isLocal={isLocal}
           favorites={projects}
           onSelect={(chosen) => {
             const base = chosen.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";

@@ -2,7 +2,7 @@
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acp, setServer, supervisors } from "../../api";
+import { acp, hostControlApi, setServer, supervisors } from "../../api";
 import {
   applyApprovalUpdated,
   applyLiveMessage,
@@ -1665,5 +1665,281 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(el.textContent).toContain("模型 API Base URL 必须以 http:// 或 https:// 开头");
     expect(updateSpy).not.toHaveBeenCalled();
     expect(savedLocalCalls.length).toBe(0);
+  });
+
+  it("unlocks SupervisorConfigModal runtime settings & tabs over live RPC for online remote owner", async () => {
+    const remoteHost: AcpHost = {
+      id: "host-remote-mac",
+      name: "Mac-Studio",
+      os: "macOS",
+      ip: "10.0.0.8",
+      roots: ["/Users/dev/code"],
+      online: true,
+      latency_ms: 15,
+      last_seen: "2026-12-08T00:00:00Z",
+      my_role: "owner",
+    };
+    const sup: SupervisorView = {
+      bot_user_id: "sup-remote-1",
+      username: "sup_mac",
+      display_name: "Mac-Studio 主管",
+      has_avatar: false,
+      avatar_version: 0,
+      host_id: remoteHost.id,
+      host_name: remoteHost.name,
+      host_online: true,
+      created_by_user_id: "u-owner",
+      billing_user_id: "u-owner",
+      driver_kind: "acp_cli",
+      driver_agent_id: null,
+      driver_config: {},
+      trigger_policy: "owner_only",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "# Remote",
+      profile_version: 1,
+      max_parallel_workers: 3,
+      max_hop_depth: 3,
+      disabled_at: null,
+      dm_conversation_id: "conv-dm-1",
+      my_role: "owner",
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    setState({ supervisors: [sup] });
+
+    const cfgSpy = vi.spyOn(hostControlApi, "getSupervisorConfig").mockResolvedValue({
+      driver_kind: "acp_cli",
+      agent_id: "ag-1",
+      model: "claude-sonnet-4",
+      thinking_level: "high",
+      profile_md: "# Remote",
+      allowed_global_mcp_prefixes: ["ai-memory"],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      config_version: 5,
+    });
+    vi.spyOn(hostControlApi, "listAgents").mockResolvedValue([
+      {
+        id: "ag-1",
+        preset: "claude",
+        name: "Claude Code",
+        cmd: "claude-acp",
+        env: {},
+        has_env_secrets: true,
+        default_model: "claude-sonnet-4",
+        model_options: ["claude-sonnet-4"],
+        supports_mcp: true,
+        supports_supervisor: true,
+        created_at: "2026-12-08T00:00:00Z",
+        updated_at: "2026-12-08T00:00:00Z",
+      },
+    ]);
+    vi.spyOn(hostControlApi, "listModelProfiles").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listIdentities").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listScanRoots").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listProjects").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listSchedules").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listPermissionRules").mockResolvedValue([]);
+    const updateSupSpy = vi.spyOn(supervisors, "update").mockResolvedValue(sup);
+    const setCfgSpy = vi
+      .spyOn(hostControlApi, "setSupervisorConfig")
+      .mockImplementation(async (_hid, patch) => ({
+        driver_kind: "acp_cli",
+        agent_id: "ag-1",
+        model: "claude-sonnet-4",
+        thinking_level: "high",
+        profile_md: "# Remote",
+        allowed_global_mcp_prefixes: ["ai-memory"],
+        isolate_default_customizations: true,
+        warm_ttl_secs: 900,
+        warm_max_turns: 20,
+        max_parallel_subagents: 3,
+        max_blocked_tool_calls: 5,
+        approval_timeout_secs: 600,
+        ...patch,
+        config_version: 6,
+      }));
+
+    const el = await mount(<SupervisorConfigModal host={remoteHost} onClose={() => {}} />);
+    await vi.waitFor(() => {
+      expect(cfgSpy).toHaveBeenCalledWith(remoteHost.id);
+    });
+    expect(el.textContent).toContain("在线 · 安全 RPC 直连");
+    expect(el.textContent).toContain("已直连远端宿主");
+    expect(el.textContent).toContain("宿主运行时设置");
+    expect(el.textContent).toContain("保存到宿主");
+
+    // Edit profile_md and click save -> sends field-level patch with expected_version
+    const profileArea = el.querySelector("textarea") as HTMLTextAreaElement;
+    const setTextarea = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setTextarea.call(profileArea, "# Remote Updated");
+      profileArea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(updateSupSpy).toHaveBeenCalled();
+      expect(setCfgSpy).toHaveBeenCalledWith(remoteHost.id, {
+        profile_md: "# Remote Updated",
+        expected_version: 5,
+      });
+    });
+
+    // Switch to projects tab -> unlocked editing controls (not read-only summary)
+    const projTab = el.querySelector('[data-testid="sup-cfg-tab-projects"]') as HTMLButtonElement;
+    await act(async () => {
+      projTab.click();
+    });
+    expect(el.querySelector('[data-testid="sup-remote-summary-projects"]')).toBeNull();
+    expect(el.textContent).toContain("添加根目录");
+  });
+
+  it("blocks overwriting host local config with defaults when getSupervisorConfig fails", async () => {
+    const remoteHost: AcpHost = {
+      id: "host-remote-err",
+      name: "Flaky-Box",
+      os: "Linux",
+      ip: "10.0.0.19",
+      roots: [],
+      online: true,
+      latency_ms: 40,
+      last_seen: "2026-12-08T00:00:00Z",
+      my_role: "owner",
+    };
+    const sup: SupervisorView = {
+      bot_user_id: "sup-err-1",
+      username: "sup_flaky",
+      display_name: "Flaky 主管",
+      has_avatar: false,
+      avatar_version: 0,
+      host_id: remoteHost.id,
+      host_name: remoteHost.name,
+      host_online: true,
+      created_by_user_id: "u-owner",
+      billing_user_id: "u-owner",
+      driver_kind: "acp_cli",
+      driver_agent_id: null,
+      driver_config: {},
+      trigger_policy: "owner_only",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "# Keep",
+      profile_version: 1,
+      max_parallel_workers: 3,
+      max_hop_depth: 3,
+      disabled_at: null,
+      dm_conversation_id: "conv-dm-err",
+      my_role: "owner",
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    setState({ supervisors: [sup] });
+
+    vi.spyOn(hostControlApi, "getSupervisorConfig").mockRejectedValue(new Error("RPC timeout"));
+    vi.spyOn(hostControlApi, "listAgents").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listModelProfiles").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listIdentities").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listScanRoots").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listProjects").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listSchedules").mockResolvedValue([]);
+    vi.spyOn(hostControlApi, "listPermissionRules").mockResolvedValue([]);
+    const updateSupSpy = vi.spyOn(supervisors, "update").mockResolvedValue(sup);
+    const setCfgSpy = vi.spyOn(hostControlApi, "setSupervisorConfig");
+
+    const el = await mount(<SupervisorConfigModal host={remoteHost} onClose={() => {}} />);
+    await vi.waitFor(() => {
+      expect(el.querySelector('[data-testid="sup-local-cfg-load-error"]')).not.toBeNull();
+    });
+    const fieldset = el.querySelector(
+      '[data-testid="sup-runtime-fieldset"]',
+    ) as HTMLFieldSetElement;
+    expect(fieldset.disabled).toBe(true);
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(updateSupSpy).toHaveBeenCalled();
+    });
+    expect(setCfgSpy).not.toHaveBeenCalled();
+    expect(el.textContent).toContain("已跳过宿主写入");
+  });
+
+  it("unlocks remote SubagentDrawer worktree merge/cleanup for Operator even when worktree_path is redacted", async () => {
+    const sup: SupervisorView = {
+      bot_user_id: "sup-wt-1",
+      username: "sup_wt",
+      display_name: "WT 主管",
+      has_avatar: false,
+      avatar_version: 0,
+      host_id: "host-wt-1",
+      host_name: "Build-Box",
+      host_online: true,
+      created_by_user_id: "u-owner",
+      billing_user_id: "u-owner",
+      driver_kind: "acp_cli",
+      driver_agent_id: null,
+      driver_config: {},
+      trigger_policy: "owner_only",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 3,
+      max_hop_depth: 3,
+      disabled_at: null,
+      dm_conversation_id: "conv-wt-1",
+      my_role: "operator",
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    const run = {
+      id: "run-wt-1",
+      conversation_id: "conv-wt-1",
+      identity_name: "开发",
+      agent_name: "Claude Code",
+      preset: "claude",
+      project_name: "chat",
+      cwd: "",
+      mode: "write" as const,
+      use_worktree: true,
+      worktree_path: null,
+      worktree_branch: "subagent/fix-1",
+      title: "修复 worktree",
+      prompt: "fix",
+      model: "claude-sonnet-4",
+      thinking_requested: "high",
+      thinking_actual: "high",
+      status: "completed" as const,
+      started_at: "2026-12-08T00:00:00Z",
+      finished_at: "2026-12-08T00:01:00Z",
+      updated_at: "2026-12-08T00:01:00Z",
+    };
+    setState({ supervisors: [sup], subagentRuns: [run] });
+    vi.spyOn(supervisors, "listSubagents").mockResolvedValue({ host_online: true, runs: [run] });
+    vi.spyOn(supervisors, "getSubagentDetail").mockResolvedValue({ run, turns: [] });
+
+    const el = await mount(
+      <SubagentDrawer supervisor={sup} initialRunId={run.id} onClose={() => {}} />,
+    );
+    await vi.waitFor(() => {
+      expect(el.querySelector('[data-testid="worktree-merge-btn"]')).not.toBeNull();
+    });
+    const mergeBtn = el.querySelector('[data-testid="worktree-merge-btn"]') as HTMLButtonElement;
+    const cleanupBtn = el.querySelector('[data-testid="worktree-cleanup-btn"]') as HTMLButtonElement;
+    expect(mergeBtn.disabled).toBe(false);
+    expect(cleanupBtn.disabled).toBe(false);
   });
 });

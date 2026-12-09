@@ -776,8 +776,83 @@ impl HostStore {
     pub fn config(&self) -> Result<SupervisorLocalConfig, String> {
         self.get_json("supervisor_config")
     }
+    pub fn supervisor_config_version(&self) -> u64 {
+        let Ok(db) = self.conn.lock() else {
+            return 0;
+        };
+        db.query_row(
+            "SELECT value FROM kv_meta WHERE key = ?1",
+            params!["supervisor_config_version"],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+    }
     pub fn set_config(&self, value: &SupervisorLocalConfig) -> Result<(), String> {
-        self.put_kv("supervisor_config", &encode(value))
+        let next = value.clone();
+        self.set_config_checked(None, |cfg| {
+            *cfg = next;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn set_config_checked<F>(
+        &self,
+        expected_version: Option<u64>,
+        update: F,
+    ) -> Result<(SupervisorLocalConfig, u64), String>
+    where
+        F: FnOnce(&mut SupervisorLocalConfig) -> Result<(), String>,
+    {
+        let mut db = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let current_ver: u64 = tx
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = ?1",
+                params!["supervisor_config_version"],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if let Some(expected) = expected_version {
+            if expected != current_ver {
+                return Err(format!(
+                    "主管本地配置版本冲突（期望 v{expected}，当前 v{current_ver}），请刷新后重试"
+                ));
+            }
+        }
+        let mut cfg: SupervisorLocalConfig = tx
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = ?1",
+                params!["supervisor_config"],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|v| decode(&v))
+            .transpose()?
+            .unwrap_or_default();
+        update(&mut cfg)?;
+        let next_ver = current_ver.saturating_add(1);
+        tx.execute(
+            "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params!["supervisor_config", encode(&cfg)],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params!["supervisor_config_version", next_ver.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((cfg, next_ver))
     }
     pub fn local_policy(&self) -> Result<LocalPolicy, String> {
         self.get_json("local_policy")

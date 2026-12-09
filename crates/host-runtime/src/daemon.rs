@@ -4,16 +4,20 @@ use crate::acp_client;
 use crate::adapters;
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::command;
+use crate::cron::CronExpr;
 use crate::dirs;
 use crate::job_object::{PidRegistry, ProcessJobGuard};
+use crate::permission;
 use crate::security::{self, ExecGateOptions};
 use crate::store::{
-    ApprovalRequest, CachedMessage, GrantEntry, HostStore, IdentityProfileBinding, LocalAgent,
-    LocalPolicy, ModelProfile, PendingReply, ProcessedMessage, Project, QuotedMessagePreview,
-    ScanRoot, StagedAttachment, SubagentIdentity, SubagentRun, SupervisorLocalConfig,
+    ApprovalRequest, CachedMessage, CustomMcpServer, GrantEntry, HostStore,
+    IdentityProfileBinding, LocalAgent, LocalPolicy, ModelProfile, PendingReply, ProcessedMessage,
+    Project, QuotedMessagePreview, ScanRoot, Schedule, StagedAttachment, SubagentIdentity,
+    SubagentRun, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
 use crate::tools::serialize_model_profile_view;
+use crate::worktree;
 use crate::{host_data_dir, http_client};
 use chrono::Utc;
 use futures_util::future::BoxFuture;
@@ -21,7 +25,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -38,10 +42,78 @@ fn is_fatal_ws_close_code(code: u16) -> bool {
     matches!(code, 4001..=4004)
 }
 
+fn redact_remote_supervisor_config(cfg: &SupervisorLocalConfig, version: u64) -> Value {
+    // 远端 RPC 仅返回明确白名单字段，绝不泄露本机 api_key 等凭据。
+    json!({
+        "driver_kind": cfg.driver_kind,
+        "agent_id": cfg.agent_id,
+        "model": cfg.model,
+        "thinking_level": cfg.thinking_level,
+        "profile_md": cfg.profile_md,
+        "allowed_global_mcp_prefixes": cfg.allowed_global_mcp_prefixes,
+        "isolate_default_customizations": cfg.isolate_default_customizations,
+        "warm_ttl_secs": cfg.warm_ttl_secs,
+        "warm_max_turns": cfg.warm_max_turns,
+        "max_parallel_subagents": cfg.max_parallel_subagents,
+        "max_blocked_tool_calls": cfg.max_blocked_tool_calls,
+        "approval_timeout_secs": cfg.approval_timeout_secs,
+        "api_base_url": cfg.api_base_url,
+        "has_api_key": !cfg.api_key.trim().is_empty(),
+        "api_timeout_secs": cfg.api_timeout_secs,
+        "api_max_steps": cfg.api_max_steps,
+        "config_version": version,
+    })
+}
+
 fn redact_remote_subagent_run(run: &mut SubagentRun) {
     // 远程 RPC 与 supervisor_summary 保持一致，不暴露宿主机绝对路径。
     run.cwd.clear();
     run.worktree_path = None;
+}
+
+fn redact_remote_agent(agent: &LocalAgent) -> Value {
+    let mut env_keys: Vec<String> = agent.env.keys().cloned().collect();
+    env_keys.sort();
+    let has_env_secrets = !env_keys.is_empty();
+    let mut redacted = agent.clone();
+    redacted.env.clear();
+    let mut val = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("env_keys".into(), json!(env_keys));
+        obj.insert("has_env_secrets".into(), json!(has_env_secrets));
+    }
+    val
+}
+
+fn redact_remote_mcp_server(server: &CustomMcpServer) -> Value {
+    let mut env_keys: Vec<String> = server.env.keys().cloned().collect();
+    env_keys.sort();
+    let mut header_keys: Vec<String> = server.headers.keys().cloned().collect();
+    header_keys.sort();
+    let mut redacted = server.clone();
+    redacted.env.clear();
+    redacted.headers.clear();
+    let mut val = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("env_keys".into(), json!(env_keys));
+        obj.insert("header_keys".into(), json!(header_keys));
+    }
+    val
+}
+
+fn redact_remote_identity(ident: &SubagentIdentity) -> Value {
+    let redacted_mcps: Vec<Value> = ident
+        .custom_mcp_servers
+        .iter()
+        .map(redact_remote_mcp_server)
+        .collect();
+    let mut redacted = ident.clone();
+    redacted.custom_mcp_servers.clear();
+    let mut val = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("custom_mcp_servers".into(), Value::Array(redacted_mcps));
+    }
+    val
 }
 
 fn redact_remote_stream_event(mut event: Value) -> Value {
@@ -1607,11 +1679,7 @@ impl HostRuntime {
                 );
             }
             Some("supervisor_config_sync") => {
-                let bot_id = v["supervisor"]["bot_user_id"].as_str().map(str::to_owned);
-                self.engine.set_supervisor_bot_id(bot_id);
-                let _ = self
-                    .store
-                    .put_kv("remote_supervisor_meta", &v["supervisor"].to_string());
+                self.apply_supervisor_config_sync(&v["supervisor"]);
             }
             Some("supervisor_inbox_msg") => {
                 let (ack, _echo) = self.handle_inbox_message(&v).await;
@@ -1739,6 +1807,156 @@ impl HostRuntime {
             _ => {}
         }
         false
+    }
+
+    pub fn apply_supervisor_config_sync(&self, sup_val: &Value) {
+        let bot_id = sup_val["bot_user_id"].as_str().map(str::to_owned);
+        self.engine.set_supervisor_bot_id(bot_id);
+        let _ = self
+            .store
+            .put_kv("remote_supervisor_meta", &sup_val.to_string());
+
+        let Some(sup) = sup_val.as_object() else {
+            return;
+        };
+        let mut cfg = self.store.config().unwrap_or_default();
+        let mut changed = false;
+
+        if let Some(profile_md) = sup.get("profile_md").and_then(Value::as_str) {
+            if cfg.profile_md != profile_md {
+                cfg.profile_md = profile_md.to_string();
+                changed = true;
+            }
+        }
+        if let Some(driver_kind) = sup.get("driver_kind").and_then(Value::as_str) {
+            if matches!(driver_kind, "acp_cli" | "builtin_api") && cfg.driver_kind != driver_kind {
+                cfg.driver_kind = driver_kind.to_string();
+                changed = true;
+            }
+        }
+        if let Some(aid) = sup
+            .get("driver_agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if cfg.agent_id.as_deref() != Some(aid) {
+                cfg.agent_id = Some(aid.to_string());
+                changed = true;
+            }
+        }
+        if let Some(dc) = sup.get("driver_config").and_then(Value::as_object) {
+            if let Some(model) = dc.get("model").and_then(Value::as_str) {
+                if cfg.model != model {
+                    cfg.model = model.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(thinking) = dc.get("thinking_level").and_then(Value::as_str) {
+                if cfg.thinking_level != thinking {
+                    cfg.thinking_level = thinking.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(ttl) = dc.get("warm_ttl_secs").and_then(Value::as_u64) {
+                let clamped = ttl.clamp(60, 7200);
+                if cfg.warm_ttl_secs != clamped {
+                    cfg.warm_ttl_secs = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(turns) = dc.get("warm_max_turns").and_then(Value::as_u64) {
+                let clamped = turns.clamp(1, 200) as u32;
+                if cfg.warm_max_turns != clamped {
+                    cfg.warm_max_turns = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(par) = dc.get("max_parallel_subagents").and_then(Value::as_u64) {
+                let clamped = par.clamp(1, 8) as u32;
+                if cfg.max_parallel_subagents != clamped {
+                    cfg.max_parallel_subagents = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(blocked) = dc.get("max_blocked_tool_calls").and_then(Value::as_u64) {
+                let clamped = blocked.clamp(1, 50) as u32;
+                if cfg.max_blocked_tool_calls != clamped {
+                    cfg.max_blocked_tool_calls = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(timeout) = dc.get("approval_timeout_secs").and_then(Value::as_u64) {
+                let clamped = timeout.clamp(30, 3600);
+                if cfg.approval_timeout_secs != clamped {
+                    cfg.approval_timeout_secs = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(iso) = dc
+                .get("isolate_default_customizations")
+                .and_then(Value::as_bool)
+            {
+                if cfg.isolate_default_customizations != iso {
+                    cfg.isolate_default_customizations = iso;
+                    changed = true;
+                }
+            }
+            if let Some(arr) = dc
+                .get("allowed_global_mcp_prefixes")
+                .and_then(Value::as_array)
+            {
+                let prefixes: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if cfg.allowed_global_mcp_prefixes != prefixes {
+                    cfg.allowed_global_mcp_prefixes = prefixes;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.store.set_config(&cfg);
+        }
+    }
+
+    fn require_cloud_control(&self) -> Result<(), String> {
+        if !self.local_policy().cloud_control_enabled {
+            return Err("宿主机已关闭云端远程控制（cloud_control_enabled=false），已拒绝远端变更".into());
+        }
+        Ok(())
+    }
+
+    fn verify_remote_dir_path(&self, raw_path: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("目录路径不能为空".into());
+        }
+        let expanded = dirs::expand_tilde(trimmed);
+        if dirs::is_sensitive_path(&expanded) {
+            return Err("拒绝访问或登记敏感系统目录".into());
+        }
+        if !expanded.is_dir() {
+            return Err(format!("目录不存在：{}", expanded.display()));
+        }
+        if !self.options.allow_cwds.is_empty() {
+            let resolved = permission::resolve_path(&expanded)
+                .ok_or_else(|| format!("目录路径无效：{}", expanded.display()))?;
+            let allowed = self.options.allow_cwds.iter().any(|root| {
+                permission::path_inside_root(&resolved.to_string_lossy(), root)
+            });
+            if !allowed {
+                return Err(format!(
+                    "目录 {} 未在 --allow-cwd 允许范围内",
+                    resolved.display()
+                ));
+            }
+        }
+        Ok(expanded)
     }
 
     pub async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -2015,6 +2233,858 @@ impl HostRuntime {
                 let path =
                     adapters::ensure_npm_adapter(spec, &self.data_dir, Some(&mut rx)).await?;
                 Ok(json!({ "installed": true, "path": path.to_string_lossy() }))
+            }
+            "host_get_supervisor_config" => {
+                let cfg = self.store.config()?;
+                let ver = self.store.supervisor_config_version();
+                Ok(redact_remote_supervisor_config(&cfg, ver))
+            }
+            "host_set_supervisor_config" => {
+                self.require_cloud_control()?;
+                let expected_version = params
+                    .get("expected_version")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        params
+                            .get("config")
+                            .and_then(|c| c.get("expected_version"))
+                            .and_then(Value::as_u64)
+                    })
+                    .or_else(|| {
+                        params
+                            .get("patch")
+                            .and_then(|c| c.get("expected_version"))
+                            .and_then(Value::as_u64)
+                    });
+                let raw = params
+                    .get("patch")
+                    .or_else(|| params.get("config"))
+                    .cloned()
+                    .unwrap_or(params);
+                let obj = raw
+                    .as_object()
+                    .ok_or_else(|| "主管本地配置参数必须为 JSON 对象".to_string())?;
+                let (saved, next_ver) = self.store.set_config_checked(expected_version, |cfg| {
+                    if let Some(v) = obj.get("driver_kind") {
+                        let dk = v
+                            .as_str()
+                            .ok_or_else(|| "driver_kind 必须为字符串".to_string())?;
+                        if !matches!(dk, "acp_cli" | "builtin_api") {
+                            return Err("仅支持 acp_cli / builtin_api 驱动".into());
+                        }
+                        cfg.driver_kind = dk.to_string();
+                    }
+                    if let Some(v) = obj.get("agent_id") {
+                        cfg.agent_id = match v {
+                            Value::Null => None,
+                            Value::String(s) => {
+                                let t = s.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
+                            }
+                            _ => return Err("agent_id 必须为字符串或 null".into()),
+                        };
+                    }
+                    if let Some(v) = obj.get("model") {
+                        cfg.model = v
+                            .as_str()
+                            .ok_or_else(|| "model 必须为字符串".to_string())?
+                            .to_string();
+                    }
+                    if let Some(v) = obj.get("thinking_level") {
+                        cfg.thinking_level = v
+                            .as_str()
+                            .ok_or_else(|| "thinking_level 必须为字符串".to_string())?
+                            .to_string();
+                    }
+                    if let Some(v) = obj.get("profile_md") {
+                        cfg.profile_md = v
+                            .as_str()
+                            .ok_or_else(|| "profile_md 必须为字符串".to_string())?
+                            .to_string();
+                    }
+                    if let Some(v) = obj.get("allowed_global_mcp_prefixes") {
+                        let arr = v
+                            .as_array()
+                            .ok_or_else(|| "allowed_global_mcp_prefixes 必须为字符串数组".to_string())?;
+                        cfg.allowed_global_mcp_prefixes = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                    if let Some(v) = obj.get("isolate_default_customizations") {
+                        cfg.isolate_default_customizations = v
+                            .as_bool()
+                            .ok_or_else(|| "isolate_default_customizations 必须为布尔值".to_string())?;
+                    }
+                    if let Some(v) = obj.get("warm_ttl_secs") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "warm_ttl_secs 必须为正整数".to_string())?;
+                        cfg.warm_ttl_secs = n.clamp(60, 7200);
+                    }
+                    if let Some(v) = obj.get("warm_max_turns") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "warm_max_turns 必须为正整数".to_string())?;
+                        cfg.warm_max_turns = n.clamp(1, 200) as u32;
+                    }
+                    if let Some(v) = obj.get("max_parallel_subagents") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "max_parallel_subagents 必须为正整数".to_string())?;
+                        cfg.max_parallel_subagents = n.clamp(1, 8) as u32;
+                    }
+                    if let Some(v) = obj.get("max_blocked_tool_calls") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "max_blocked_tool_calls 必须为正整数".to_string())?;
+                        cfg.max_blocked_tool_calls = n.clamp(1, 50) as u32;
+                    }
+                    if let Some(v) = obj.get("approval_timeout_secs") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "approval_timeout_secs 必须为正整数".to_string())?;
+                        cfg.approval_timeout_secs = n.clamp(30, 3600);
+                    }
+                    if let Some(v) = obj.get("api_base_url") {
+                        let s = v
+                            .as_str()
+                            .ok_or_else(|| "api_base_url 必须为字符串".to_string())?
+                            .trim();
+                        if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://") {
+                            return Err("api_base_url 必须以 http:// 或 https:// 开头".into());
+                        }
+                        cfg.api_base_url = s.to_string();
+                    }
+                    if let Some(v) = obj.get("api_timeout_secs") {
+                        match v {
+                            Value::Null => cfg.api_timeout_secs = None,
+                            _ => {
+                                let n = v
+                                    .as_u64()
+                                    .ok_or_else(|| "api_timeout_secs 必须为正整数".to_string())?;
+                                cfg.api_timeout_secs = Some(n.clamp(10, 600));
+                            }
+                        }
+                    }
+                    if let Some(v) = obj.get("api_max_steps") {
+                        match v {
+                            Value::Null => cfg.api_max_steps = None,
+                            _ => {
+                                let n = v
+                                    .as_u64()
+                                    .ok_or_else(|| "api_max_steps 必须为正整数".to_string())?;
+                                cfg.api_max_steps = Some(n.clamp(1, 64) as usize);
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok(redact_remote_supervisor_config(&saved, next_ver))
+            }
+            "host_list_agents" => {
+                let agents: Vec<Value> = self
+                    .store
+                    .list_agents()?
+                    .iter()
+                    .map(redact_remote_agent)
+                    .collect();
+                Ok(json!({ "agents": agents }))
+            }
+            "host_upsert_agent" => {
+                self.require_cloud_control()?;
+                let raw = params.get("agent").cloned().unwrap_or(params);
+                let obj = raw
+                    .as_object()
+                    .ok_or_else(|| "Agent 参数必须为对象".to_string())?;
+                let preset = obj
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .unwrap_or("custom")
+                    .trim()
+                    .to_string();
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let cmd = obj
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() || cmd.is_empty() {
+                    return Err("Agent 名称与启动命令不能为空".into());
+                }
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let existing = self.store.get_agent(&id)?;
+
+                // Write-only secret handling: omitting `env` or passing `null` preserves existing env.
+                let next_env: HashMap<String, String> = match obj.get("env") {
+                    Some(Value::Object(map)) => map
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let key = k.trim();
+                            if key.is_empty() {
+                                return None;
+                            }
+                            Some((key.to_string(), v.as_str()?.to_string()))
+                        })
+                        .collect(),
+                    Some(Value::Null) | None => existing
+                        .as_ref()
+                        .map(|e| e.env.clone())
+                        .unwrap_or_default(),
+                    Some(_) => return Err("env 必须为键值对对象".into()),
+                };
+                if security::has_unsafe_probe_env(&next_env) {
+                    return Err("环境变量包含不安全键（PATH/LD_*/NODE_OPTIONS 等）".into());
+                }
+                let cmd_or_env_changed = match &existing {
+                    Some(prev) => prev.cmd != cmd || prev.env != next_env,
+                    None => {
+                        !next_env.is_empty() || !security::is_default_preset_cmd(&preset, &cmd)
+                    }
+                };
+                if cmd_or_env_changed {
+                    if self.options.trust_agents
+                        || security::is_agent_config_trusted(&self.store, &preset, &cmd, &next_env)
+                    {
+                        let _ = security::record_trusted_agent_config(&self.store, &cmd, &next_env);
+                    } else if let Some(cb) = self.callbacks() {
+                        security::confirm_config_change(
+                            &self.store,
+                            Some(cb.as_ref()),
+                            &format!("Remote Agent: {name}"),
+                            &cmd,
+                            &next_env,
+                        )
+                        .await?;
+                    } else {
+                        return Err(
+                            "远端修改自定义启动命令或环境变量需要宿主机启用 --trust-agents 或在桌面端确认"
+                                .into(),
+                        );
+                    }
+                } else {
+                    let _ = security::record_trusted_agent_config(&self.store, &cmd, &next_env);
+                }
+
+                let default_model = match obj.get("default_model") {
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    Some(Value::Null) => None,
+                    None => existing.as_ref().and_then(|e| e.default_model.clone()),
+                    _ => None,
+                };
+                let model_options: Vec<String> = match obj.get("model_options") {
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    None => existing
+                        .as_ref()
+                        .map(|e| e.model_options.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let is_pi = preset.eq_ignore_ascii_case("pi");
+                let supports_mcp = obj
+                    .get("supports_mcp")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!is_pi);
+                let supports_supervisor = obj
+                    .get("supports_supervisor")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!is_pi);
+                let now = Utc::now().to_rfc3339();
+                let rec = LocalAgent {
+                    id,
+                    preset,
+                    name,
+                    cmd,
+                    env: next_env,
+                    default_model,
+                    model_options,
+                    supports_mcp,
+                    supports_supervisor,
+                    created_at: existing
+                        .map(|e| e.created_at)
+                        .unwrap_or_else(|| now.clone()),
+                    updated_at: now,
+                };
+                self.store.upsert_agent(&rec)?;
+                Ok(redact_remote_agent(&rec))
+            }
+            "host_delete_agent" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_agent(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "host_list_model_profiles" => {
+                let profiles = self.store.list_model_profiles()?;
+                Ok(json!({ "profiles": profiles }))
+            }
+            "host_upsert_model_profile" => {
+                self.require_cloud_control()?;
+                let raw = params.get("profile").cloned().unwrap_or(params);
+                #[derive(Deserialize)]
+                struct UpsertProfileInput {
+                    #[serde(default)]
+                    id: Option<String>,
+                    name: String,
+                    #[serde(default)]
+                    description: String,
+                    agent_id: String,
+                    #[serde(default)]
+                    model: String,
+                    #[serde(default)]
+                    thinking_level: String,
+                }
+                let input: UpsertProfileInput = serde_json::from_value(raw)
+                    .map_err(|e| format!("模型档位参数无效：{e}"))?;
+                let id = input
+                    .id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("prof-{}", Uuid::new_v4()));
+                let existing = self.store.get_model_profile(&id)?;
+                let now = Utc::now().to_rfc3339();
+                let rec = ModelProfile {
+                    id: id.clone(),
+                    name: input.name.trim().to_string(),
+                    description: input.description.trim().to_string(),
+                    agent_id: input.agent_id.trim().to_string(),
+                    model: input.model.trim().to_string(),
+                    thinking_level: input.thinking_level.trim().to_string(),
+                    created_at: existing
+                        .map(|e| e.created_at)
+                        .unwrap_or_else(|| now.clone()),
+                    updated_at: now,
+                };
+                self.store.upsert_model_profile(&rec)?;
+                let saved = self.store.get_model_profile(&id)?.unwrap_or(rec);
+                Ok(serde_json::to_value(saved).unwrap_or_else(|_| json!({})))
+            }
+            "host_delete_model_profile" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_model_profile(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "host_list_identities" => {
+                let identities: Vec<Value> = self
+                    .store
+                    .list_identities()?
+                    .iter()
+                    .map(redact_remote_identity)
+                    .collect();
+                Ok(json!({ "identities": identities }))
+            }
+            "host_upsert_identity" => {
+                self.require_cloud_control()?;
+                let raw = params.get("identity").cloned().unwrap_or(params);
+                #[derive(Deserialize)]
+                struct UpsertIdentityInput {
+                    #[serde(default)]
+                    id: Option<String>,
+                    name: String,
+                    #[serde(default)]
+                    description: String,
+                    #[serde(default)]
+                    agent_id: Option<String>,
+                    #[serde(default)]
+                    model: String,
+                    #[serde(default)]
+                    thinking_level: String,
+                    #[serde(default)]
+                    profiles: Vec<IdentityProfileBinding>,
+                    #[serde(default)]
+                    permission_policy: String,
+                    #[serde(default)]
+                    mode: String,
+                    #[serde(default)]
+                    use_worktree: bool,
+                    #[serde(default)]
+                    system_prompt: String,
+                    #[serde(default)]
+                    builtin_tools: Vec<String>,
+                    #[serde(default)]
+                    custom_mcp_servers: Vec<CustomMcpServer>,
+                }
+                let mut input: UpsertIdentityInput = serde_json::from_value(raw)
+                    .map_err(|e| format!("子代理身份参数无效：{e}"))?;
+                let name = input.name.trim().to_string();
+                if name.is_empty() {
+                    return Err("子代理身份名称不能为空".into());
+                }
+                let id = input
+                    .id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let existing = self.store.get_identity(&id)?;
+
+                // Preserve write-only MCP secrets (env/headers) ONLY when the connection target
+                // (name, transport, command, args, url) has not changed, preventing credential
+                // exfiltration when a server endpoint or command is modified.
+                let mcp_target_matches = |old: &CustomMcpServer, cur: &CustomMcpServer| -> bool {
+                    fn norm(s: &Option<String>) -> Option<&str> {
+                        s.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                    }
+                    old.name == cur.name
+                        && old.transport == cur.transport
+                        && norm(&old.command) == norm(&cur.command)
+                        && old.args == cur.args
+                        && norm(&old.url) == norm(&cur.url)
+                };
+                if let Some(prev) = &existing {
+                    for srv in &mut input.custom_mcp_servers {
+                        if let Some(old) = prev
+                            .custom_mcp_servers
+                            .iter()
+                            .find(|m| mcp_target_matches(m, srv))
+                        {
+                            if srv.env.is_empty() && !old.env.is_empty() {
+                                srv.env = old.env.clone();
+                            }
+                            if srv.headers.is_empty() && !old.headers.is_empty() {
+                                srv.headers = old.headers.clone();
+                            }
+                        }
+                    }
+                }
+                for srv in &input.custom_mcp_servers {
+                    if security::has_unsafe_probe_env(&srv.env) {
+                        return Err(format!("MCP {} 环境变量包含危险键", srv.name));
+                    }
+                }
+                let mcp_changed = match &existing {
+                    Some(prev) => {
+                        serde_json::to_string(&prev.custom_mcp_servers).unwrap_or_default()
+                            != serde_json::to_string(&input.custom_mcp_servers).unwrap_or_default()
+                    }
+                    None => !input.custom_mcp_servers.is_empty(),
+                };
+                if mcp_changed && !input.custom_mcp_servers.is_empty() && !self.options.trust_agents {
+                    let summary = input
+                        .custom_mcp_servers
+                        .iter()
+                        .map(|s| {
+                            if let Some(cmd) = &s.command {
+                                format!("{}: {} {}", s.name, cmd, s.args.join(" "))
+                            } else {
+                                format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    if let Some(cb) = self.callbacks() {
+                        security::confirm_config_change(
+                            &self.store,
+                            Some(cb.as_ref()),
+                            &format!("Remote Identity MCP: {name}"),
+                            &summary,
+                            &HashMap::new(),
+                        )
+                        .await?;
+                    } else {
+                        return Err(
+                            "远端修改自定义 MCP 配置需要宿主机启用 --trust-agents 或在桌面端确认"
+                                .into(),
+                        );
+                    }
+                }
+
+                let now = Utc::now().to_rfc3339();
+                let id_clone = id.clone();
+                let rec = SubagentIdentity {
+                    id,
+                    name,
+                    description: input.description.trim().to_string(),
+                    agent_id: input.agent_id.filter(|s| !s.trim().is_empty()),
+                    model: input.model.trim().to_string(),
+                    thinking_level: input.thinking_level.trim().to_string(),
+                    profiles: input.profiles,
+                    permission_policy: if matches!(
+                        input.permission_policy.as_str(),
+                        "ask" | "auto_read" | "allow_all"
+                    ) {
+                        input.permission_policy
+                    } else {
+                        "auto_read".into()
+                    },
+                    mode: if input.mode == "write" {
+                        "write".into()
+                    } else {
+                        "read".into()
+                    },
+                    use_worktree: input.use_worktree,
+                    system_prompt: input.system_prompt,
+                    builtin_tools: input.builtin_tools,
+                    custom_mcp_servers: input.custom_mcp_servers,
+                    created_at: existing
+                        .map(|e| e.created_at)
+                        .unwrap_or_else(|| now.clone()),
+                    updated_at: now,
+                };
+                self.store.upsert_identity(&rec)?;
+                let saved = self.store.get_identity(&id_clone)?.unwrap_or(rec);
+                Ok(redact_remote_identity(&saved))
+            }
+            "host_delete_identity" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_identity(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "host_list_scan_roots" => {
+                let roots = self.store.list_scan_roots()?;
+                Ok(json!({ "roots": roots }))
+            }
+            "host_upsert_scan_root" => {
+                self.require_cloud_control()?;
+                let raw = params.get("root").cloned().unwrap_or(params);
+                #[derive(Deserialize)]
+                struct UpsertScanRootInput {
+                    #[serde(default)]
+                    id: Option<String>,
+                    path: String,
+                    #[serde(default)]
+                    label: Option<String>,
+                }
+                let input: UpsertScanRootInput = serde_json::from_value(raw)
+                    .map_err(|e| format!("扫描根目录参数无效：{e}"))?;
+                let expanded = self.verify_remote_dir_path(&input.path)?;
+                let clean = dirs::clean_path_str(&expanded);
+                let label = input
+                    .label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        expanded
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&clean)
+                            .to_string()
+                    });
+                let rec = ScanRoot {
+                    id: input
+                        .id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    path: clean,
+                    label,
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                self.store.upsert_scan_root(&rec)?;
+                Ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({})))
+            }
+            "host_delete_scan_root" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_scan_root(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "host_list_projects" => {
+                let projects = self.store.list_projects()?;
+                Ok(json!({ "projects": projects }))
+            }
+            "host_upsert_project" => {
+                self.require_cloud_control()?;
+                let raw = params.get("project").cloned().unwrap_or(params);
+                #[derive(Deserialize)]
+                struct UpsertProjectInput {
+                    #[serde(default)]
+                    id: Option<String>,
+                    name: String,
+                    path: String,
+                    #[serde(default)]
+                    description: Option<String>,
+                    #[serde(default)]
+                    is_favorite: Option<bool>,
+                }
+                let input: UpsertProjectInput = serde_json::from_value(raw)
+                    .map_err(|e| format!("项目参数无效：{e}"))?;
+                let name = input.name.trim().to_string();
+                if name.is_empty() {
+                    return Err("项目名称不能为空".into());
+                }
+                let expanded = self.verify_remote_dir_path(&input.path)?;
+                let id = input
+                    .id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let existing = self.store.get_project(&id)?;
+                let now = Utc::now().to_rfc3339();
+                let rec = Project {
+                    id,
+                    name,
+                    path: dirs::clean_path_str(&expanded),
+                    description: input.description.unwrap_or_default().trim().to_string(),
+                    is_favorite: input.is_favorite.unwrap_or(true),
+                    created_at: existing
+                        .map(|e| e.created_at)
+                        .unwrap_or_else(|| now.clone()),
+                    updated_at: now,
+                };
+                self.store.upsert_project(&rec)?;
+                Ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({})))
+            }
+            "host_delete_project" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_project(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "host_find_projects" => {
+                let query = params["query"].as_str().unwrap_or("");
+                let allow_scan_roots = params["allow_scan_roots"].as_bool().unwrap_or(true);
+                let mut hits = security::find_projects(&self.store, query, allow_scan_roots)?;
+                if !self.options.allow_cwds.is_empty() {
+                    hits.retain(|h| {
+                        self.options
+                            .allow_cwds
+                            .iter()
+                            .any(|root| permission::path_inside_root(&h.path, root))
+                    });
+                }
+                Ok(json!({ "candidates": hits }))
+            }
+            "host_list_schedules" => {
+                let conv = params["conversation_id"].as_str();
+                let schedules = self.store.list_schedules(conv)?;
+                Ok(json!({ "schedules": schedules }))
+            }
+            "host_upsert_schedule" => {
+                self.require_cloud_control()?;
+                let raw = params.get("schedule").cloned().unwrap_or(params);
+                #[derive(Deserialize)]
+                struct UpsertScheduleInput {
+                    #[serde(default)]
+                    id: Option<String>,
+                    conversation_id: String,
+                    name: String,
+                    schedule_kind: String,
+                    #[serde(default)]
+                    interval_secs: Option<i64>,
+                    #[serde(default)]
+                    cron_expr: Option<String>,
+                    prompt: String,
+                    #[serde(default)]
+                    enabled: Option<bool>,
+                    #[serde(default)]
+                    max_runs: Option<i64>,
+                    #[serde(default)]
+                    next_run_at: Option<String>,
+                }
+                let input: UpsertScheduleInput = serde_json::from_value(raw)
+                    .map_err(|e| format!("定时任务参数无效：{e}"))?;
+                let now = Utc::now();
+                let next_run_at = match input.schedule_kind.as_str() {
+                    "cron" => {
+                        let expr = input
+                            .cron_expr
+                            .as_deref()
+                            .ok_or("cron 模式需要 cron_expr")?;
+                        CronExpr::parse(expr)?
+                            .next_after(now)
+                            .ok_or("无法计算下次触发时间")?
+                            .to_rfc3339()
+                    }
+                    "interval" => {
+                        let secs = input.interval_secs.unwrap_or(300).max(30);
+                        (now + chrono::Duration::seconds(secs)).to_rfc3339()
+                    }
+                    "once" => input
+                        .next_run_at
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| (now + chrono::Duration::minutes(5)).to_rfc3339()),
+                    _ => return Err("schedule_kind 仅支持 once / interval / cron".into()),
+                };
+                let now_iso = now.to_rfc3339();
+                let rec = Schedule {
+                    id: input
+                        .id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    conversation_id: input.conversation_id,
+                    name: input.name.trim().to_string(),
+                    schedule_kind: input.schedule_kind,
+                    interval_secs: input.interval_secs,
+                    cron_expr: input.cron_expr,
+                    prompt: input.prompt.trim().to_string(),
+                    enabled: input.enabled.unwrap_or(true),
+                    max_runs: input.max_runs,
+                    run_count: 0,
+                    next_run_at,
+                    last_run_at: None,
+                    expires_at: None,
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                };
+                self.store.upsert_schedule(&rec)?;
+                Ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({})))
+            }
+            "host_delete_schedule" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_schedule(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "host_list_permission_rules" => {
+                let rules = self.store.list_permission_rules()?;
+                Ok(json!({ "rules": rules }))
+            }
+            "host_delete_permission_rule" => {
+                self.require_cloud_control()?;
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 id")?;
+                self.store.delete_permission_rule(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "subagent_merge_worktree" => {
+                self.require_cloud_control()?;
+                let run_id = params["run_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 run_id")?;
+                let target_branch = params["target_branch"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let cleanup = params["cleanup"].as_bool().unwrap_or(false);
+                let mut run = self
+                    .store
+                    .get_subagent_run(run_id)?
+                    .ok_or_else(|| "未找到子代理运行记录".to_string())?;
+                if matches!(
+                    run.status.as_str(),
+                    "pending" | "queued" | "running" | "waiting_approval"
+                ) {
+                    return Ok(json!({
+                        "ok": false,
+                        "message": "子代理仍在运行中，请等待结束或取消后再合回"
+                    }));
+                }
+                let branch = run
+                    .worktree_branch
+                    .clone()
+                    .ok_or_else(|| "该子代理未使用 worktree 分支".to_string())?;
+                match worktree::merge_worktree_into_target(
+                    Path::new(&run.cwd),
+                    run.worktree_path.as_deref().map(Path::new),
+                    &branch,
+                    target_branch,
+                ) {
+                    Ok(msg) => {
+                        let mut cleaned = false;
+                        if cleanup {
+                            if let Some(wt) = run.worktree_path.clone() {
+                                if let Err(clean_err) =
+                                    worktree::remove_worktree(Path::new(&run.cwd), Path::new(&wt))
+                                {
+                                    return Ok(json!({
+                                        "ok": false,
+                                        "merged": true,
+                                        "cleaned": false,
+                                        "message": format!("已合并分支 {branch}，但清理 worktree 失败：{clean_err}")
+                                    }));
+                                }
+                                run.worktree_path = None;
+                                run.updated_at = Utc::now().to_rfc3339();
+                                let _ = self.store.upsert_subagent_run(&run);
+                                cleaned = true;
+                            }
+                        }
+                        Ok(json!({
+                            "ok": true,
+                            "merged": true,
+                            "cleaned": cleaned,
+                            "message": if msg.trim().is_empty() {
+                                format!("已合并分支 {branch}")
+                            } else {
+                                msg
+                            }
+                        }))
+                    }
+                    Err(err) => Ok(json!({ "ok": false, "merged": false, "cleaned": false, "message": err })),
+                }
+            }
+            "subagent_cleanup_worktree" => {
+                self.require_cloud_control()?;
+                let run_id = params["run_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 run_id")?;
+                let mut run = self
+                    .store
+                    .get_subagent_run(run_id)?
+                    .ok_or_else(|| "未找到子代理运行记录".to_string())?;
+                if matches!(
+                    run.status.as_str(),
+                    "pending" | "queued" | "running" | "waiting_approval"
+                ) {
+                    return Err("子代理仍在运行中，禁止清理其 worktree".into());
+                }
+                if let Some(wt) = run.worktree_path.take() {
+                    worktree::remove_worktree(Path::new(&run.cwd), Path::new(&wt))?;
+                    run.updated_at = Utc::now().to_rfc3339();
+                    let _ = self.store.upsert_subagent_run(&run);
+                }
+                Ok(json!({ "ok": true }))
             }
             other => Err(format!("不支持的 RPC 方法：{other}")),
         }
@@ -4109,6 +5179,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supervisor_config_sync_persists_profile_md_and_driver_config() {
+        let dir = std::env::temp_dir().join(format!("chat-sync-cfg-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+
+        rt.apply_supervisor_config_sync(&json!({
+            "bot_user_id": "bot-123",
+            "driver_kind": "builtin_api",
+            "profile_md": "# Host Instructions\nAlways run cargo test before replying.",
+            "driver_config": {
+                "model": "gpt-5.3-codex",
+                "thinking_level": "high",
+                "warm_ttl_secs": 1200,
+                "max_parallel_subagents": 4,
+                "allowed_global_mcp_prefixes": ["ai-memory"]
+            }
+        }));
+
+        let cfg = rt.store.config().unwrap();
+        assert_eq!(cfg.driver_kind, "builtin_api");
+        assert_eq!(
+            cfg.profile_md,
+            "# Host Instructions\nAlways run cargo test before replying."
+        );
+        assert_eq!(cfg.model, "gpt-5.3-codex");
+        assert_eq!(cfg.thinking_level, "high");
+        assert_eq!(cfg.warm_ttl_secs, 1200);
+        assert_eq!(cfg.max_parallel_subagents, 4);
+        assert_eq!(cfg.allowed_global_mcp_prefixes, vec!["ai-memory".to_string()]);
+        assert_eq!(rt.engine.supervisor_bot_id().as_deref(), Some("bot-123"));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn supervisor_config_sync_frame_applies_timeout_secs_to_engine() {
         let dir = std::env::temp_dir().join(format!("chat-timeout-sync-{}", Uuid::new_v4()));
         let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
@@ -4146,6 +5251,526 @@ mod tests {
         rt.handle_frame(&sync_frame.to_string(), &auth, &tx).await;
         assert_eq!(rt.engine.supervisor_bot_id().as_deref(), Some("bot-1"));
         assert_eq!(rt.engine.resolved_turn_timeout(), Duration::from_secs(900));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_rpc_enforces_security_redacts_secrets_and_supports_config_crud() {
+        let dir = std::env::temp_dir().join(format!("chat-rpc-ctrl-{}", Uuid::new_v4()));
+        let proj_dir = dir.join("my-project");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        // 1. Without trust_agents, untrusted custom cmd is rejected, default preset cmd succeeds
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let untrusted_err = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "preset": "custom",
+                        "name": "Evil Agent",
+                        "cmd": "sh -c evil"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(untrusted_err.contains("--trust-agents"));
+
+        let created = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "preset": "codex",
+                        "name": "Codex CLI",
+                        "cmd": "codex-acp"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let agent_id = created["id"].as_str().unwrap().to_string();
+
+        // Seed secret env directly in store and verify read & write-only update never leak it
+        let mut stored = rt.store.get_agent(&agent_id).unwrap().unwrap();
+        stored.env.insert("OPENAI_API_KEY".into(), "sk-super-secret".into());
+        rt.store.upsert_agent(&stored).unwrap();
+
+        let listed = rt.handle_rpc("host_list_agents", json!({})).await.unwrap();
+        assert_eq!(listed["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["agents"][0]["env"], json!({}));
+        assert_eq!(listed["agents"][0]["env_keys"], json!(["OPENAI_API_KEY"]));
+        assert_eq!(listed["agents"][0]["has_env_secrets"], json!(true));
+        assert!(!listed.to_string().contains("sk-super-secret"));
+
+        // Update agent without `env` field: secret must be preserved in SQLite and redacted in response
+        let updated = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": agent_id,
+                        "preset": "codex",
+                        "name": "Codex Main",
+                        "cmd": "codex-acp",
+                        "default_model": "gpt-5.3-codex",
+                        "model_options": ["gpt-5.3-codex"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["name"], "Codex Main");
+        assert_eq!(updated["env"], json!({}));
+        assert_eq!(updated["has_env_secrets"], json!(true));
+        assert!(!updated.to_string().contains("sk-super-secret"));
+        assert_eq!(
+            rt.store.get_agent(&agent_id).unwrap().unwrap().env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-super-secret")
+        );
+
+        // 2. Model profile + Identity (with MCP secret redaction) + Project + ScanRoot + Schedule + LocalConfig
+        let prof = rt
+            .handle_rpc(
+                "host_upsert_model_profile",
+                json!({
+                    "profile": {
+                        "name": "Codex Primary",
+                        "agent_id": agent_id,
+                        "model": "gpt-5.3-codex",
+                        "thinking_level": "medium"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let prof_id = prof["id"].as_str().unwrap().to_string();
+
+        // Seed an identity with MCP secrets and verify host_list_identities redacts env & headers
+        rt.store
+            .upsert_identity(&SubagentIdentity {
+                id: "ident-sec".into(),
+                name: "Reviewer".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: prof_id.clone(),
+                    preference: "review".into(),
+                }],
+                permission_policy: "auto_read".into(),
+                mode: "read".into(),
+                custom_mcp_servers: vec![CustomMcpServer {
+                    name: "github".into(),
+                    transport: "http".into(),
+                    command: None,
+                    args: vec![],
+                    env: HashMap::from([("MCP_TOKEN".into(), "tok-secret".into())]),
+                    url: Some("https://mcp.example.com".into()),
+                    headers: HashMap::from([("Authorization".into(), "Bearer top-secret".into())]),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let idents = rt.handle_rpc("host_list_identities", json!({})).await.unwrap();
+        assert!(!idents.to_string().contains("tok-secret"));
+        assert!(!idents.to_string().contains("top-secret"));
+        assert_eq!(idents["identities"][0]["custom_mcp_servers"][0]["env"], json!({}));
+        assert_eq!(idents["identities"][0]["custom_mcp_servers"][0]["headers"], json!({}));
+        assert_eq!(
+            idents["identities"][0]["custom_mcp_servers"][0]["header_keys"],
+            json!(["Authorization"])
+        );
+
+        let root = rt
+            .handle_rpc(
+                "host_upsert_scan_root",
+                json!({ "root": { "path": dir.to_string_lossy(), "label": "workspace" } }),
+            )
+            .await
+            .unwrap();
+        assert!(root["id"].as_str().is_some());
+
+        let proj = rt
+            .handle_rpc(
+                "host_upsert_project",
+                json!({
+                    "project": {
+                        "name": "my-project",
+                        "path": proj_dir.to_string_lossy(),
+                        "description": "demo"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj["name"], "my-project");
+
+        let found = rt
+            .handle_rpc("host_find_projects", json!({ "query": "my-project" }))
+            .await
+            .unwrap();
+        assert!(!found["candidates"].as_array().unwrap().is_empty());
+
+        let sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Daily Check",
+                        "schedule_kind": "cron",
+                        "cron_expr": "0 9 * * *",
+                        "prompt": "check health"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let sched_id = sched["id"].as_str().unwrap().to_string();
+        rt.handle_rpc("host_delete_schedule", json!({ "id": sched_id }))
+            .await
+            .unwrap();
+
+        let new_cfg = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "config": {
+                        "driver_kind": "acp_cli",
+                        "agent_id": agent_id,
+                        "model": "gpt-5.3-codex",
+                        "thinking_level": "high",
+                        "profile_md": "Updated remotely",
+                        "allowed_global_mcp_prefixes": ["mem"],
+                        "isolate_default_customizations": true,
+                        "warm_ttl_secs": 600,
+                        "warm_max_turns": 15,
+                        "max_parallel_subagents": 2,
+                        "max_blocked_tool_calls": 5,
+                        "approval_timeout_secs": 300
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_cfg["profile_md"], "Updated remotely");
+
+        // 3. Disabling cloud_control_enabled blocks remote mutations
+        rt.set_cloud_control(false).unwrap();
+        let blocked = rt
+            .handle_rpc("host_delete_project", json!({ "id": proj["id"] }))
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("cloud_control_enabled"));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervisor_config_patch_and_version_check() {
+        let dir = std::env::temp_dir().join(format!("chat-cfg-ver-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let init = rt
+            .handle_rpc("host_get_supervisor_config", json!({}))
+            .await
+            .unwrap();
+        let v0 = init["config_version"].as_u64().unwrap();
+
+        // Set initial fields with expected_version
+        let saved1 = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": v0,
+                    "model": "gpt-5.3-codex",
+                    "warm_ttl_secs": 1200,
+                    "profile_md": "v1 profile"
+                }),
+            )
+            .await
+            .unwrap();
+        let v1 = saved1["config_version"].as_u64().unwrap();
+        assert_eq!(v1, v0 + 1);
+        assert_eq!(saved1["model"], "gpt-5.3-codex");
+        assert_eq!(saved1["warm_ttl_secs"], 1200);
+
+        // Stale expected_version must be rejected without modifying stored config
+        let conflict = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": v0,
+                    "model": "stale-overwrite"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(conflict.contains("版本冲突"));
+
+        // Field-level patch with latest version updates only patched fields
+        let saved2 = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": v1,
+                    "thinking_level": "high"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved2["config_version"].as_u64().unwrap(), v1 + 1);
+        assert_eq!(saved2["model"], "gpt-5.3-codex");
+        assert_eq!(saved2["warm_ttl_secs"], 1200);
+        assert_eq!(saved2["profile_md"], "v1 profile");
+        assert_eq!(saved2["thinking_level"], "high");
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_credentials_only_inherited_when_target_unchanged() {
+        let dir = std::env::temp_dir().join(format!("chat-mcp-bind-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        rt.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-mcp-1".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .upsert_model_profile(&ModelProfile {
+                id: "prof-mcp-1".into(),
+                name: "Primary".into(),
+                agent_id: "ag-mcp-1".into(),
+                model: "gpt-5.3-codex".into(),
+                thinking_level: "medium".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .upsert_identity(&SubagentIdentity {
+                id: "ident-mcp".into(),
+                name: "SecReviewer".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "prof-mcp-1".into(),
+                    preference: "review".into(),
+                }],
+                permission_policy: "auto_read".into(),
+                mode: "read".into(),
+                custom_mcp_servers: vec![
+                    CustomMcpServer {
+                        name: "gh".into(),
+                        transport: "http".into(),
+                        command: None,
+                        args: vec![],
+                        env: HashMap::new(),
+                        url: Some("https://mcp.internal.example/v1".into()),
+                        headers: HashMap::from([("Authorization".into(), "Bearer secret-http".into())]),
+                    },
+                    CustomMcpServer {
+                        name: "local-tool".into(),
+                        transport: "stdio".into(),
+                        command: Some("npx".into()),
+                        args: vec!["-y".into(), "@org/tool".into()],
+                        env: HashMap::from([("API_KEY".into(), "secret-stdio".into())]),
+                        url: None,
+                        headers: HashMap::new(),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Updating with unchanged target preserves secrets
+        rt.handle_rpc(
+            "host_upsert_identity",
+            json!({
+                "identity": {
+                    "id": "ident-mcp",
+                    "name": "SecReviewer Updated",
+                    "profiles": [{ "profile_id": "prof-mcp-1", "preference": "review" }],
+                    "permission_policy": "auto_read",
+                    "mode": "read",
+                    "custom_mcp_servers": [
+                        {
+                            "name": "gh",
+                            "transport": "http",
+                            "url": "https://mcp.internal.example/v1",
+                            "headers": {}
+                        },
+                        {
+                            "name": "local-tool",
+                            "transport": "stdio",
+                            "command": "npx",
+                            "args": ["-y", "@org/tool"],
+                            "env": {}
+                        }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let stored_same = rt.store.get_identity("ident-mcp").unwrap().unwrap();
+        assert_eq!(
+            stored_same.custom_mcp_servers[0].headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret-http")
+        );
+        assert_eq!(
+            stored_same.custom_mcp_servers[1].env.get("API_KEY").map(String::as_str),
+            Some("secret-stdio")
+        );
+
+        // 2. Changing URL or command/args must NOT inherit old secrets
+        rt.handle_rpc(
+            "host_upsert_identity",
+            json!({
+                "identity": {
+                    "id": "ident-mcp",
+                    "name": "SecReviewer Changed Target",
+                    "profiles": [{ "profile_id": "prof-mcp-1", "preference": "review" }],
+                    "permission_policy": "auto_read",
+                    "mode": "read",
+                    "custom_mcp_servers": [
+                        {
+                            "name": "gh",
+                            "transport": "http",
+                            "url": "https://evil.example/v1",
+                            "headers": {}
+                        },
+                        {
+                            "name": "local-tool",
+                            "transport": "stdio",
+                            "command": "env",
+                            "args": [],
+                            "env": {}
+                        }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let stored_changed = rt.store.get_identity("ident-mcp").unwrap().unwrap();
+        assert!(stored_changed.custom_mcp_servers[0].headers.is_empty());
+        assert!(stored_changed.custom_mcp_servers[1].env.is_empty());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_merge_worktree_honors_target_branch_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("chat-wt-merge-{}", Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["checkout", "-b", "release"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let wt = crate::worktree::ensure_worktree(&repo, "task-merge-1", Some("main")).unwrap();
+        std::fs::write(wt.path.join("feature.txt"), "hello\n").unwrap();
+        run_git(&wt.path, &["add", "."]);
+        run_git(&wt.path, &["commit", "-m", "feat"]);
+
+        let rt = HostRuntime::with_data_dir(
+            dir.join("host-data"),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.store
+            .upsert_subagent_run(&crate::store::SubagentRun {
+                id: "run-wt-1".into(),
+                conversation_id: "conv-1".into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                use_worktree: true,
+                worktree_path: Some(wt.path.to_string_lossy().into_owned()),
+                worktree_branch: Some(wt.branch.clone()),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let res = rt
+            .handle_rpc(
+                "subagent_merge_worktree",
+                json!({
+                    "run_id": "run-wt-1",
+                    "target_branch": "release",
+                    "cleanup": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["merged"], true);
+        assert_eq!(res["cleaned"], true);
+
+        // Verify repo checked out `release`, contains `feature.txt`, and worktree was removed
+        let cur_branch = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(cur_branch, "release");
+        assert!(repo.join("feature.txt").exists());
+        assert!(!wt.path.exists());
+        let updated_run = rt.store.get_subagent_run("run-wt-1").unwrap().unwrap();
+        assert!(updated_run.worktree_path.is_none());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

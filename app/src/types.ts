@@ -1036,9 +1036,19 @@ export interface SupervisorLocalConfig {
   approval_timeout_secs: number;
   api_base_url?: string;
   api_key?: string;
+  /** 远端只读脱敏视图：是否已在本机配置 API Key（密钥本身绝不经远端返回） */
+  has_api_key?: boolean;
   api_timeout_secs?: number;
   api_max_steps?: number;
+  /** 宿主机单调配置版本（用于远端写入乐观并发校验） */
+  config_version?: number;
 }
+
+export type SupervisorLocalConfigPatch = Partial<
+  Omit<SupervisorLocalConfig, "config_version">
+> & {
+  expected_version?: number;
+};
 
 export interface LocalAgent {
   id: string;
@@ -1046,6 +1056,10 @@ export interface LocalAgent {
   name: string;
   cmd: string;
   env: Record<string, string>;
+  /** 远端只写脱敏视图：已配置的环境变量键名列表（值不回传） */
+  env_keys?: string[];
+  /** 远端只写脱敏视图：是否已配置环境变量密钥 */
+  has_env_secrets?: boolean;
   default_model?: string | null;
   model_options: string[];
   supports_mcp: boolean;
@@ -1086,8 +1100,12 @@ export interface CustomMcpServer {
   command?: string | null;
   args: string[];
   env: Record<string, string>;
+  /** 远端只写脱敏视图：已配置的环境变量键名列表 */
+  env_keys?: string[];
   url?: string | null;
   headers: Record<string, string>;
+  /** 远端只写脱敏视图：已配置的请求头键名列表 */
+  header_keys?: string[];
 }
 
 export interface ModelProfile {
