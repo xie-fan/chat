@@ -1793,22 +1793,10 @@ impl HostStore {
             .map_err(|e| e.to_string())
     }
     /// Check whether a durable wakeup (`pending_wakeups.id == brain_run.id`) has already
-    /// persisted its completion result or any outbound reply, so restart recovery stays
-    /// idempotent even if the process crashed before removing the `pending_wakeups` row.
+    /// persisted an explicit terminal `BrainRun` state, so restart recovery stays idempotent
+    /// without misclassifying mid-turn `post_message` progress replies as full completion.
     pub fn is_wakeup_already_finalized(&self, wakeup_id: &str) -> Result<bool, String> {
         let db = self.db();
-        let has_reply = db
-            .query_row(
-                "SELECT 1 FROM pending_replies WHERE brain_run_id=?1 LIMIT 1",
-                [wakeup_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .is_some();
-        if has_reply {
-            return Ok(true);
-        }
         if let Some(run) = get_entity_conn::<BrainRun>(&db, "brain_run", wakeup_id)? {
             if run.status == "completed" {
                 return Ok(true);
@@ -1819,6 +1807,59 @@ impl HostStore {
             }
         }
         Ok(false)
+    }
+    /// Atomically persist `post_message` reply chunks (with echo check and `INSERT OR IGNORE`
+    /// on deterministic `reply_client_msg_id`) and write the `tool_idempotency` cache record
+    /// in a single SQLite transaction. Returns `(inserted_chunk_indices, cached_response_json)`.
+    pub fn persist_post_message_replies(
+        &self,
+        idempotency_key: &str,
+        brain_run_id: &str,
+        replies: &mut [PendingReply],
+    ) -> Result<(Vec<usize>, Value), String> {
+        let mut db = self.db();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let mut inserted_indices = Vec::new();
+        let mut reply_ids = Vec::with_capacity(replies.len());
+        let mut still_waiting = false;
+        for (idx, reply) in replies.iter_mut().enumerate() {
+            if insert_pending_reply_with_echo_check_conn(&tx, reply)? {
+                inserted_indices.push(idx);
+                if reply.status == "waiting_echo" {
+                    still_waiting = true;
+                }
+                reply_ids.push(reply.id.clone());
+            } else if let Some((existing_id, existing_status)) = tx
+                .query_row(
+                    "SELECT id, status FROM pending_replies WHERE reply_client_msg_id=?1",
+                    [&reply.reply_client_msg_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                reply.id = existing_id.clone();
+                reply.status = existing_status.clone();
+                if existing_status == "waiting_echo" {
+                    still_waiting = true;
+                }
+                reply_ids.push(existing_id);
+            } else {
+                reply_ids.push(reply.id.clone());
+            }
+        }
+        let resp = serde_json::json!({
+            "status": if still_waiting { "waiting_echo" } else { "queued" },
+            "posted_count": reply_ids.len(),
+            "reply_ids": reply_ids,
+        });
+        tx.execute(
+            "INSERT INTO tool_idempotency VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO UPDATE SET response_json=excluded.response_json",
+            params![idempotency_key, brain_run_id, "post_message", encode(&resp), now()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((inserted_indices, resp))
     }
     /// Atomically persist the terminal `BrainRun`, optional `final_text` brain event,
     /// any auto-generated `PendingReply` rows (with echo check and `INSERT OR IGNORE`),

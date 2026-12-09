@@ -1266,9 +1266,6 @@ impl SupervisorEngine {
                         .await;
                     if let Some(pid) = queued.pending_wakeup_id {
                         eng.pending_wakeup_ids.lock().unwrap().remove(&pid);
-                        if !eng.is_shutting_down() {
-                            let _ = eng.store.delete_pending_wakeup(&pid);
-                        }
                     }
                 }
             });
@@ -1721,15 +1718,21 @@ impl SupervisorEngine {
                     }
                 }
                 let delete_pending_wakeup = !out.cancelled || !self.is_shutting_down();
-                let inserted_reply_indices = self
-                    .store
-                    .finalize_brain_run_with_replies(
-                        &run,
-                        (!trimmed.is_empty()).then_some(trimmed.as_str()),
-                        &mut auto_replies,
-                        delete_pending_wakeup,
-                    )
-                    .unwrap_or_default();
+                let inserted_reply_indices = match self.store.finalize_brain_run_with_replies(
+                    &run,
+                    (!trimmed.is_empty()).then_some(trimmed.as_str()),
+                    &mut auto_replies,
+                    delete_pending_wakeup,
+                ) {
+                    Ok(indices) => indices,
+                    Err(e) => {
+                        eprintln!(
+                            "[supervisor] failed to commit terminal brain_run {}: {}",
+                            run.id, e
+                        );
+                        return Err(format!("持久化主管终态失败：{e}"));
+                    }
+                };
                 self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
                 for idx in inserted_reply_indices {
                     if let Some(reply) = auto_replies.get(idx).cloned() {
@@ -1774,15 +1777,21 @@ impl SupervisorEngine {
             Vec::new()
         };
         let delete_pending_wakeup = !self.is_shutting_down();
-        let inserted_reply_indices = self
-            .store
-            .finalize_brain_run_with_replies(
-                &run,
-                None,
-                &mut err_replies,
-                delete_pending_wakeup,
-            )
-            .unwrap_or_default();
+        let inserted_reply_indices = match self.store.finalize_brain_run_with_replies(
+            &run,
+            None,
+            &mut err_replies,
+            delete_pending_wakeup,
+        ) {
+            Ok(indices) => indices,
+            Err(commit_err) => {
+                eprintln!(
+                    "[supervisor] failed to commit terminal error for brain_run {}: {}",
+                    run.id, commit_err
+                );
+                return Err(format!("{err}（持久化主管终态失败：{commit_err}）"));
+            }
+        };
         self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
         self.emit_step(
             &req.conversation_id,

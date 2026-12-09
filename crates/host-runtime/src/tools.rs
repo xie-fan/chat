@@ -1215,10 +1215,14 @@ impl MessagingCapability {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let explicit_key = body
+            .get("dedupe_key")
+            .or_else(|| body.get("tool_call_id"))
+            .and_then(Value::as_str);
         let key = idempotency_key(
             &ctx.brain_run_id,
             "post_message",
-            body.get("dedupe_key").and_then(Value::as_str),
+            explicit_key,
             &json!({ "conversation_id": conv_id, "content": raw, "file_path": file_path, "reply_to_id": explicit_reply_to }),
         );
         if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
@@ -1229,6 +1233,11 @@ impl MessagingCapability {
             }
             return (200, cached);
         }
+        let stable_call_id = {
+            let mut h = Sha256::new();
+            h.update(key.as_bytes());
+            hex::encode(&h.finalize()[..16])
+        };
 
         // 先校验待发送附件路径（越界/非法文件不消耗额度也不暂存）
         let validated_outbound = if let Some(fp) = file_path {
@@ -1310,9 +1319,9 @@ impl MessagingCapability {
             }
         });
 
-        let mut reply_ids = Vec::with_capacity(chunks.len());
         let last_idx = chunks.len().saturating_sub(1);
         let now_iso = Utc::now().to_rfc3339();
+        let mut replies = Vec::with_capacity(chunks.len());
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let chunk_refs = if idx == last_idx && !refs.is_empty() {
                 Value::Array(refs.clone())
@@ -1327,7 +1336,7 @@ impl MessagingCapability {
             } else {
                 (None, None, None)
             };
-            let mut reply = PendingReply {
+            replies.push(PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: conv_id.clone(),
                 brain_run_id: (!ctx.brain_run_id.is_empty()).then(|| ctx.brain_run_id.clone()),
@@ -1342,7 +1351,7 @@ impl MessagingCapability {
                     None
                 },
                 server_msg_id: None,
-                reply_client_msg_id: format!("sup-{}-{}", Uuid::new_v4(), idx),
+                reply_client_msg_id: format!("sup-tool-{stable_call_id}-{idx}"),
                 content: chunk,
                 subagent_refs: chunk_refs,
                 attachment_path: att_path,
@@ -1358,33 +1367,41 @@ impl MessagingCapability {
                 attempts: 0,
                 created_at: now_iso.clone(),
                 updated_at: now_iso.clone(),
-            };
-            if let Err(e) = self.store.insert_pending_reply_with_echo_check(&mut reply) {
+            });
+        }
+        let (inserted_indices, resp) = match self.store.persist_post_message_replies(
+            &key,
+            &ctx.brain_run_id,
+            &mut replies,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some((ref p, _, _)) = staged_outbound {
+                    let _ = std::fs::remove_file(p);
+                }
                 quota_guard.settle();
                 return (500, json!({ "error": e }));
             }
+        };
+        if let Some((ref p, _, _)) = staged_outbound {
+            if !inserted_indices.contains(&last_idx) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        for _ in 0..inserted_indices.len() {
             quota_guard.record_enqueued();
-            reply_ids.push(reply.id.clone());
-            self.hooks.on_local_reply(reply).await;
         }
         quota_guard.settle();
-
-        let still_waiting = waiting_echo
-            && self
-                .store
-                .get_processed_by_client_id(&ctx.source_client_msg_id)
-                .ok()
-                .flatten()
-                .and_then(|p| p.server_msg_id)
-                .is_none();
-        let resp = json!({
-            "status": if still_waiting { "waiting_echo" } else { "queued" },
-            "posted_count": reply_ids.len(),
-            "reply_ids": reply_ids,
-        });
-        let _ = self
-            .store
-            .put_tool_idempotency(&key, &ctx.brain_run_id, "post_message", &resp);
+        if is_source_conv && inserted_indices.is_empty() {
+            if let Ok(mut m) = self.posted.lock() {
+                m.entry(ctx.brain_run_id.clone()).or_default().posted_to_source = true;
+            }
+        }
+        for idx in inserted_indices {
+            if let Some(reply) = replies.get(idx).cloned() {
+                self.hooks.on_local_reply(reply).await;
+            }
+        }
         (200, resp)
     }
 
