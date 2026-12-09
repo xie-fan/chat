@@ -3156,4 +3156,156 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().hostGrants.h1).toEqual(latestGrants);
     expect(pendingGrantsResolvers).toHaveLength(2);
   });
+
+  it("does not resurrect a host deleted by host_deleted when a delayed v2 host_upserted arrives and clears cached pre-revocation role (#4852497689)", async () => {
+    delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+
+    const hostV3Owner = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+    };
+
+    let acpBootstrapCalls = 0;
+    let acpBootstrapMode: "initial_v3" | "fail_500" | "confirm_v4" = "initial_v3";
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap")) {
+        acpBootstrapCalls++;
+        if (acpBootstrapMode === "initial_v3") {
+          return Promise.resolve(Response.json({
+            settings: { default_permission: "ask" },
+            hosts: [hostV3Owner],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          }));
+        }
+        if (acpBootstrapMode === "confirm_v4") {
+          return Promise.resolve(Response.json({
+            settings: { default_permission: "ask" },
+            hosts: [{ ...hostV3Owner, my_role: "viewer", owner_count: 1, grant_version: 4 }],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          }));
+        }
+        return Promise.resolve(new Response("acp bootstrap failed", { status: 500 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. Web settings page loads host h1 at v3 owner
+    const sock = await open();
+    const initial = await refreshAcpBootstrap();
+    expect(initial.applied).toBe(true);
+    expect(getState().acpHosts).toHaveLength(1);
+    expect(getState().acpHosts[0]?.my_role).toBe("owner");
+    expect(getState().acpHosts[0]?.grant_version).toBe(3);
+    expect(acpBootstrapCalls).toBe(1);
+
+    // 2. Authorization revoked -> host_deleted removes h1
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1" },
+    });
+    expect(getState().acpHosts).toHaveLength(0);
+
+    // 3. Delayed v2 viewer host_upserted arrives while acp.bootstrap fails 500
+    acpBootstrapMode = "fail_500";
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV3Owner,
+          my_role: "viewer",
+          owner_count: 1,
+          grant_version: 2,
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Must NOT resurrect h1 (especially not as cached pre-revocation owner) and must trigger authoritative refreshAcpBootstrap
+    expect(getState().acpHosts).toHaveLength(0);
+    expect(acpBootstrapCalls).toBe(2);
+
+    // 4. Even a delayed v3 heartbeat (equal to deletedVer) is dropped and triggers refreshAcpBootstrap
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV3Owner,
+          grant_version: 3,
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().acpHosts).toHaveLength(0);
+    expect(acpBootstrapCalls).toBe(3);
+
+    // 5. Once authoritative HTTP acp.bootstrap confirms re-granted access (v4 viewer), h1 is restored as viewer (never owner)
+    acpBootstrapMode = "confirm_v4";
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV3Owner,
+          my_role: "viewer",
+          grant_version: 2,
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acpBootstrapCalls).toBe(4);
+    expect(getState().acpHosts).toHaveLength(1);
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(4);
+
+    // 6. Revoke again at v4, then a strictly newer v5 host_upserted (re-grant) immediately restores h1 with its new role
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1" },
+    });
+    expect(getState().acpHosts).toHaveLength(0);
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV3Owner,
+          my_role: "operator",
+          owner_count: 1,
+          grant_version: 5,
+        },
+      },
+    });
+    expect(getState().acpHosts).toHaveLength(1);
+    expect(getState().acpHosts[0]?.my_role).toBe("operator");
+    expect(getState().acpHosts[0]?.grant_version).toBe(5);
+  });
 });

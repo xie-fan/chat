@@ -78,6 +78,7 @@ const acpHostGrantEventGenById = new Map<string, number>();
 // 与完整成员列表版本（仅由 host_grants_updated 推进），避免同版本摘要挡掉尚未应用的完整成员列表
 const acpHostGrantSummaryVersionById = new Map<string, number>();
 const acpHostKnownRoleById = new Map<string, { role: AcpHost["my_role"]; version: number }>();
+const acpHostDeletedVersionById = new Map<string, number>();
 const acpHostGrantListVersionById = new Map<string, number>();
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
@@ -241,6 +242,7 @@ export function stopWs() {
   acpHostGrantEventGenById.clear();
   acpHostGrantSummaryVersionById.clear();
   acpHostKnownRoleById.clear();
+  acpHostDeletedVersionById.clear();
   acpHostGrantListVersionById.clear();
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
@@ -651,7 +653,10 @@ function mergeAcpBootstrapSnapshot(
     const hosts = current.acpHosts.map((cur) =>
       applyHostGrantOverlay(current, cur, incomingById.get(cur.id), hostGrantEvGen),
     );
-    for (const h of hosts) recordHostGrantSummaryVersion(h.id, h.grant_version, h.my_role);
+    for (const h of hosts) {
+      acpHostDeletedVersionById.delete(h.id);
+      recordHostGrantSummaryVersion(h.id, h.grant_version, h.my_role);
+    }
     const liveHostIds = new Set(hosts.map((h) => h.id));
     const workspaces = incoming.workspaces.filter((w) => liveHostIds.has(w.host_id));
     const liveWsIds = new Set(workspaces.map((w) => w.id));
@@ -688,7 +693,10 @@ function mergeAcpBootstrapSnapshot(
       mergedHosts.push(applyHostGrantOverlay(current, cur, undefined, hostGrantEvGen));
     }
   }
-  for (const h of mergedHosts) recordHostGrantSummaryVersion(h.id, h.grant_version, h.my_role);
+  for (const h of mergedHosts) {
+    acpHostDeletedVersionById.delete(h.id);
+    recordHostGrantSummaryVersion(h.id, h.grant_version, h.my_role);
+  }
   if (deletedHostIds.size === 0) {
     return { ...incoming, hosts: mergedHosts };
   }
@@ -1277,11 +1285,50 @@ function dispatch(f: WsOut) {
         let eventData = f.data;
         let needsAcpHydration = false;
         if (f.event === "host_upserted" || f.event === "host_deleted") {
-          const evGen = ++acpHostEventGen;
           const hostId = acpHostEventId(f.data);
+          if (f.event === "host_upserted" && f.data && typeof f.data === "object") {
+            const host = (f.data as { host?: AcpHost }).host;
+            if (host?.id) {
+              const incomingVer = validGrantVersion(host.grant_version);
+              const deletedVer = acpHostDeletedVersionById.get(host.id);
+              if (deletedVer !== undefined) {
+                if (incomingVer === null || incomingVer <= deletedVer) {
+                  // 宿主已收到 host_deleted：丢弃未超过删除版本水位的迟到 host_upserted，
+                  // 不恢复宿主（也不套用撤权前缓存角色），交由权威 HTTP ACP bootstrap 确认是否仍有权限
+                  const connGen = wsGen;
+                  void refreshAcpBootstrap({
+                    isStale: () => stopped || connGen !== wsGen,
+                  }).catch(() => {});
+                  break;
+                }
+                acpHostDeletedVersionById.delete(host.id);
+              }
+            }
+          }
+          const evGen = ++acpHostEventGen;
           if (hostId) acpHostEventGenById.set(hostId, evGen);
           else acpHostGlobalEventGen = evGen;
-          if (f.event === "host_upserted" && f.data && typeof f.data === "object") {
+          if (f.event === "host_deleted" && hostId) {
+            acpHostKnownRoleById.delete(hostId);
+            const rawDeletedVer =
+              f.data && typeof f.data === "object"
+                ? validGrantVersion(
+                    (f.data as { grant_version?: unknown; version?: unknown }).grant_version ??
+                      (f.data as { version?: unknown }).version,
+                  )
+                : null;
+            const prevHostVer = validGrantVersion(
+              getState().acpHosts.find((h) => h.id === hostId)?.grant_version,
+            );
+            const deletedVer = Math.max(
+              acpHostDeletedVersionById.get(hostId) ?? 0,
+              acpHostGrantSummaryVersionById.get(hostId) ?? 0,
+              acpHostGrantListVersionById.get(hostId) ?? 0,
+              prevHostVer ?? 0,
+              rawDeletedVer ?? 0,
+            );
+            acpHostDeletedVersionById.set(hostId, deletedVer);
+          } else if (f.event === "host_upserted" && f.data && typeof f.data === "object") {
             const host = (f.data as { host?: AcpHost }).host;
             if (host?.id) {
               const incomingVer = validGrantVersion(host.grant_version);
