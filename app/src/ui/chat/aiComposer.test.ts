@@ -14,12 +14,14 @@ import {
   extractSlashQuery,
   filterPendingAiItems,
   filterSlashItems,
+  findConflictingSupervisorMentions,
   hasExactMention,
   loadPromptTemplates,
   planAskSupervisorDraft,
   planPendingAiAction,
   planSummarizeSelectedDraft,
   promptTemplatesKey,
+  removeExactMentions,
   renderTemplateBody,
   resolveDraftReplyTarget,
   resolveSlashReplacementRange,
@@ -782,5 +784,104 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
     expect(Array.from(applied.text).length).toBe(MAX_CHAT_MESSAGE_CHARS);
     expect(hasExactMention(applied.text, "a")).toBe(false);
     expect(hasExactMention(applied.text, "supervisor_beta")).toBe(true);
+  });
+
+  it("detects handwritten conflicting supervisor mentions and only removes them on explicit user choice", () => {
+    const groupSups = ["sup_a", "sup_b", "sup_c"];
+
+    // 1. 草稿同时包含开头自动添加的 @sup_a 与正文中手写的 @sup_c：切换到 sup_b 时仅替换自动 @sup_a，
+    //    保留手写 @sup_c 不静默改写，同时返回 conflictingHandwrittenMentions: ["sup_c"] 供 UI 显式提示
+    const withAutoAAndHandC = planAskSupervisorDraft(
+      "@sup_a 请对比 @sup_c 的方案",
+      "sup_b",
+      MAX_CHAT_MESSAGE_CHARS,
+      "sup_a",
+      groupSups,
+    );
+    expect(withAutoAAndHandC).toEqual({
+      text: "@sup_b 请对比 @sup_c 的方案",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "sup_b",
+      conflictingHandwrittenMentions: ["sup_c"],
+    });
+
+    // 2. 草稿同时包含开头自动添加的 @sup_a 与正文中手写的同名 @sup_a：切换到 sup_b 时仅替换开头自动 @sup_a，
+    //    完整保留正文手写 @sup_a，并显式报告冲突 ["sup_a"]
+    const withAutoAAndHandA = planSummarizeSelectedDraft(
+      "@sup_a 请对比 @sup_a 的结论",
+      3,
+      "sup_b",
+      MAX_CHAT_MESSAGE_CHARS,
+      "sup_a",
+      groupSups,
+    );
+    expect(withAutoAAndHandA).toEqual({
+      text: "@sup_b 请对比 @sup_a 的结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "sup_b",
+      conflictingHandwrittenMentions: ["sup_a"],
+    });
+
+    // 3. 仅包含自动添加的 @sup_a（无手写冲突）：切换到 sup_b 后自动替换且无冲突提示
+    const onlyAutoA = planAskSupervisorDraft(
+      "@sup_a 请看下这个实现",
+      "sup_b",
+      MAX_CHAT_MESSAGE_CHARS,
+      "sup_a",
+      groupSups,
+    );
+    expect(onlyAutoA).toEqual({
+      text: "@sup_b 请看下这个实现",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "sup_b",
+    });
+    expect(onlyAutoA.conflictingHandwrittenMentions).toBeUndefined();
+
+    // 4. 精确匹配检测：忽略前缀碰撞（@sup_a_v2、@sup_a2、@SUP_A）与普通成员 @alice，去重并保留顺序
+    expect(
+      findConflictingSupervisorMentions(
+        "@sup_b 请让 @alice 和 @sup_a_v2 @sup_a2 @SUP_A 参考 @sup_c 与 @sup_a",
+        "sup_b",
+        ["sup_a", "sup_b", "sup_c", "sup_a"],
+      ),
+    ).toEqual(["sup_a", "sup_c"]);
+    expect(
+      findConflictingSupervisorMentions("@sup_b @sup_a_v2 @alice 请看下", "sup_b", groupSups),
+    ).toEqual([]);
+
+    // 5. pending_action 恢复时同样检测手写冲突且绝不静默删改手写内容
+    const pendingToB = {
+      kind: "ask_supervisor" as const,
+      mention_username: "sup_b",
+      items: [{ id: "m1", sender_name: "Alice", content: "测试" }],
+    };
+    const pendingPlanned = planPendingAiAction(
+      pendingToB,
+      "@sup_a 请对比 @sup_c 的方案",
+      MAX_CHAT_MESSAGE_CHARS,
+      "sup_a",
+      groupSups,
+    );
+    expect(pendingPlanned).toEqual({
+      text: "@sup_b 请对比 @sup_c 的方案",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "sup_b",
+      conflictingHandwrittenMentions: ["sup_c"],
+    });
+
+    // 6. 仅当用户显式确认「移除冲突 @」时调用 removeExactMentions：
+    //    保留目标 @sup_b、普通成员 @alice、前缀碰撞与换行，精准移除指定冲突主管
+    expect(removeExactMentions("@sup_b @sup_a 帮我看下", ["sup_a"])).toBe("@sup_b 帮我看下");
+    expect(
+      removeExactMentions(withAutoAAndHandC.text, withAutoAAndHandC.conflictingHandwrittenMentions!),
+    ).toBe("@sup_b 请对比 的方案");
+    expect(
+      removeExactMentions("第一行 @sup_a\n@sup_c 第二行 @sup_a_v2 @alice", ["sup_a", "sup_c"]),
+    ).toBe("第一行\n第二行 @sup_a_v2 @alice");
+    expect(removeExactMentions("请@sup_a帮我看下", ["sup_a"])).toBe("请帮我看下");
   });
 });

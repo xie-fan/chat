@@ -195,9 +195,11 @@ import {
   MAX_AI_REFERENCED_MESSAGES,
   MAX_CHAT_MESSAGE_CHARS,
   PERMISSION_OPTIONS,
+  findConflictingSupervisorMentions,
   planAskSupervisorDraft,
   planPendingAiAction,
   planSummarizeSelectedDraft,
+  removeExactMentions,
   renderTemplateBody,
   resolveDraftReplyTarget,
   resolveSlashReplacementRange,
@@ -557,6 +559,11 @@ export default function ChatView() {
   const [pendingAiAction, setPendingAiAction] = useState<DraftAiPendingAction | null>(() =>
     s.activeConv ? (getState().drafts[s.activeConv]?.ai?.pending_action ?? null) : null,
   );
+  // 群聊切换目标主管时，若草稿仍含手写的其他主管 @，显式提示用户选择保留或移除，绝不静默删改
+  const [mentionConflictPrompt, setMentionConflictPrompt] = useState<{
+    targetUsername: string;
+    conflictingUsernames: string[];
+  } | null>(null);
   // `/` 斜杠指令与模板库面板状态
   const [slash, setSlash] = useState<{ start: number; query: string } | null>(null);
   const [slashTab, setSlashTab] = useState<"templates" | "commands">("templates");
@@ -591,6 +598,7 @@ export default function ChatView() {
     setAiPermissionPolicy(saved?.permission_policy ?? "");
     setAiRefMsgs(saved?.referenced_messages ?? []);
     setPendingAiAction(saved?.pending_action ?? null);
+    setMentionConflictPrompt(null);
     setSlash(null);
     setShowTemplates(false);
     setEditingTpl(null);
@@ -1953,6 +1961,53 @@ export default function ChatView() {
     return true;
   };
 
+  const getGroupSupervisorUsernames = (): string[] => {
+    if (conv.kind !== "group") return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (u?: string | null) => {
+      const trimmed = u?.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    };
+    const memberIds = new Set<string>();
+    for (const mem of members) {
+      memberIds.add(mem.user.id);
+      if (isSupervisorUser(mem.user)) add(mem.user.username);
+    }
+    for (const sup of s.supervisors) {
+      if (memberIds.has(sup.bot_user_id)) add(sup.username);
+    }
+    if (activeSupervisorTarget?.username) add(activeSupervisorTarget.username);
+    const savedReplyUser = getState().drafts[conv.id]?.ai?.reply_to?.sender_username;
+    if (savedReplyUser) add(savedReplyUser);
+    return out;
+  };
+
+  const syncHandwrittenMentionConflict = (
+    targetUsername: string | undefined,
+    conflicts: string[] | undefined,
+  ) => {
+    if (conv.kind === "group" && targetUsername && conflicts && conflicts.length > 0) {
+      setMentionConflictPrompt({
+        targetUsername,
+        conflictingUsernames: conflicts,
+      });
+    } else {
+      setMentionConflictPrompt(null);
+    }
+  };
+
+  const removeConflictingHandwrittenMentions = (conflictingUsernames: string[]) => {
+    const nextText = removeExactMentions(text, conflictingUsernames);
+    setText(nextText);
+    setDraft(conv.id, nextText);
+    setMentionConflictPrompt(null);
+    window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
   const askSupervisorAbout = (m: MessageView) => {
     if (!activeConvHasSupervisor || readonly) return;
     const { items } = capReferencedMessages([m]);
@@ -1972,11 +2027,13 @@ export default function ChatView() {
     const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
     const prevAutoMention =
       conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
+    const groupSupUsernames = conv.kind === "group" ? getGroupSupervisorUsernames() : undefined;
     const planned = planAskSupervisorDraft(
       base,
       groupMentionUsername,
       MAX_CHAT_MESSAGE_CHARS,
       prevAutoMention,
+      groupSupUsernames,
     );
     if (
       conv.kind === "group" &&
@@ -2014,6 +2071,7 @@ export default function ChatView() {
     }
     setText(planned.text);
     setDraft(conv.id, planned.text);
+    syncHandwrittenMentionConflict(groupMentionUsername, planned.conflictingHandwrittenMentions);
     if (conv.kind === "group" && supIsAuthor) {
       syncAiDraft({
         refMsgs: refItems,
@@ -2060,12 +2118,14 @@ export default function ChatView() {
       conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
     const prevAutoMention =
       conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
+    const groupSupUsernames = conv.kind === "group" ? getGroupSupervisorUsernames() : undefined;
     const planned = planSummarizeSelectedDraft(
       base,
       items.length,
       groupMentionUsername,
       MAX_CHAT_MESSAGE_CHARS,
       prevAutoMention,
+      groupSupUsernames,
     );
     setMs(null);
     if (wasEditing) {
@@ -2106,6 +2166,7 @@ export default function ChatView() {
     );
     setText(planned.text);
     setDraft(conv.id, planned.text);
+    syncHandwrittenMentionConflict(groupMentionUsername, planned.conflictingHandwrittenMentions);
     syncAiDraft({
       refMsgs: refItems,
       pendingAction: null,
@@ -2147,11 +2208,13 @@ export default function ChatView() {
         : { ...pendingAiAction, items };
     const prevAutoMention =
       conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
+    const groupSupUsernames = conv.kind === "group" ? getGroupSupervisorUsernames() : undefined;
     const planned = planPendingAiAction(
       effectivePending,
       text,
       MAX_CHAT_MESSAGE_CHARS,
       prevAutoMention,
+      groupSupUsernames,
     );
     if (conv.kind === "group" && planned.mentionOmittedForLimit) {
       if (effectivePending !== pendingAiAction) {
@@ -2182,6 +2245,7 @@ export default function ChatView() {
     setPendingAiAction(null);
     setText(planned.text);
     setDraft(conv.id, planned.text);
+    syncHandwrittenMentionConflict(targetUser, planned.conflictingHandwrittenMentions);
     syncAiDraft({
       refMsgs: items,
       pendingAction: null,
@@ -2360,6 +2424,7 @@ export default function ChatView() {
           setText("");
           setAc(null);
           setSlash(null);
+          setMentionConflictPrompt(null);
           setAiRefMsgs((cur) => unsentRefMsgs(cur, sentRefIds));
           setStagedPreview((cur) =>
             cur?.kind === "reuse" && cur.reuse.attachment_id === chip.attachment_id
@@ -2422,6 +2487,7 @@ export default function ChatView() {
         );
         setAc(null);
         setSlash(null);
+        setMentionConflictPrompt(null);
         setAiRefMsgs((cur) => unsentRefMsgs(cur, sentRefIds));
         stickBottom.current = true;
       }
@@ -4007,6 +4073,42 @@ export default function ChatView() {
                 )}
               </div>
             )}
+            {activeConvHasSupervisor &&
+              conv.kind === "group" &&
+              mentionConflictPrompt &&
+              !s.editingMessage && (() => {
+                const liveConflicts = findConflictingSupervisorMentions(
+                  text,
+                  mentionConflictPrompt.targetUsername,
+                  getGroupSupervisorUsernames(),
+                );
+                if (liveConflicts.length === 0) return null;
+                return (
+                  <div className="ai-conflict-bar" data-testid="ai-mention-conflict-bar">
+                    <span className="ai-conflict-text">
+                      草稿中仍包含手写的 {liveConflicts.map((u) => `@${u}`).join("、")}（将同时唤醒多位主管，当前目标 @{mentionConflictPrompt.targetUsername}）
+                    </span>
+                    <span className="ai-pending-actions">
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        data-testid="ai-conflict-keep"
+                        onClick={() => setMentionConflictPrompt(null)}
+                      >
+                        保留手写 @
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-xs primary"
+                        data-testid="ai-conflict-remove"
+                        onClick={() => removeConflictingHandwrittenMentions(liveConflicts)}
+                      >
+                        移除冲突 @
+                      </button>
+                    </span>
+                  </div>
+                );
+              })()}
             {activeConvHasSupervisor && pendingAiAction && !s.editingMessage && (() => {
               const pendingPlan = planPendingAiAction(
                 pendingAiAction,

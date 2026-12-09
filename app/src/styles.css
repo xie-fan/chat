@@ -5330,7 +5330,8 @@ button.sup-diff-ln.is-quoteable:hover {
   color: var(--text-main);
 }
 
-.ai-pending-bar {
+.ai-pending-bar,
+.ai-conflict-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5341,6 +5342,15 @@ button.sup-diff-ln.is-quoteable:hover {
   border: 1px solid color-mix(in srgb, var(--warn, #d97706) 45%, var(--border-subtle));
   background: color-mix(in srgb, var(--warn, #d97706) 10%, var(--bg-panel));
   font-size: 12px;
+  color: var(--text-main);
+}
+
+.ai-conflict-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
   color: var(--text-main);
 }
 
