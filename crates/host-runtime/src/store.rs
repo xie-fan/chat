@@ -17,6 +17,19 @@ use uuid::Uuid;
 fn now() -> String {
     Utc::now().to_rfc3339()
 }
+fn ensure_monotonic_updated_at(prev_updated_at: Option<&str>, candidate: &str) -> String {
+    let prev_dt = prev_updated_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let cand_dt = chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
+        .map(|d| d.with_timezone(&Utc));
+    match (prev_dt, cand_dt) {
+        (Some(p), Some(c)) if c <= p => (p + chrono::Duration::nanoseconds(1)).to_rfc3339(),
+        (Some(p), None) => (p + chrono::Duration::nanoseconds(1)).to_rfc3339(),
+        _ => candidate.to_string(),
+    }
+}
 fn encode<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
@@ -1167,15 +1180,18 @@ impl HostStore {
         let mut next = x.clone();
         self.upsert_subagent_run_monotone(&mut next)
     }
-    /// 在单事务内原子读取现有 `status_rev` 并严格递增后落库，同时回写到 `run.status_rev`。
-    /// 确保并发任务（审批 waiter、主循环、取消、追问）对同一 run 的写入拥有全局单调修订号。
+    /// 在单事务内原子读取现有 `status_rev` 与 `updated_at`，确保两者均严格单调递增后落库，并回写到 `run`。
+    /// 即使并发任务（审批 waiter、主循环、取消、追问）在同一纳秒或持有旧时间戳写入，也不会碰撞或倒退。
     pub fn upsert_subagent_run_monotone(&self, run: &mut SubagentRun) -> Result<(), String> {
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let prev_rev = get_entity_conn::<SubagentRun>(&tx, "subagent_run", &run.id)?
-            .map(|r| r.status_rev)
-            .unwrap_or(0);
+        let prev = get_entity_conn::<SubagentRun>(&tx, "subagent_run", &run.id)?;
+        let prev_rev = prev.as_ref().map(|r| r.status_rev).unwrap_or(0);
         run.status_rev = prev_rev.max(run.status_rev).saturating_add(1);
+        run.updated_at = ensure_monotonic_updated_at(
+            prev.as_ref().map(|r| r.updated_at.as_str()),
+            &run.updated_at,
+        );
         put_entity_conn(&tx, "subagent_run", &run.id, run)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -1241,7 +1257,7 @@ impl HostStore {
                     }
                 }
             }
-            run.updated_at = now.to_string();
+            run.updated_at = ensure_monotonic_updated_at(Some(&run.updated_at), now);
             run.status_rev = run.status_rev.saturating_add(1);
             put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
             // 同步收口该 run 下残留的未终态子轮次与 pending 审批，避免 UI 悬挂。
@@ -1302,7 +1318,7 @@ impl HostStore {
             return Ok(None);
         }
         run.status = "running".into();
-        run.updated_at = updated_at.to_string();
+        run.updated_at = ensure_monotonic_updated_at(Some(&run.updated_at), updated_at);
         run.status_rev = run.status_rev.saturating_add(1);
         put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -2673,14 +2689,25 @@ mod tests {
             .expect("matching attempt should resume");
         assert_eq!(resumed.status, "running");
         assert_eq!(resumed.status_rev, 2);
-        // 即使主循环持有旧快照（status_rev 仍为 1），upsert_subagent_run_monotone 仍严格递增至 3
+        // 即使主循环持有旧快照（status_rev 仍为 1 且 updated_at 相同或更旧），
+        // upsert_subagent_run_monotone 仍严格递增 status_rev 至 3 并推进 updated_at（至少 +1ns）
         let mut stale_snapshot = resumed.clone();
         stale_snapshot.status = "completed".into();
         stale_snapshot.status_rev = 1;
+        stale_snapshot.updated_at = "2026-12-07T00:02:01Z".into();
         store
             .upsert_subagent_run_monotone(&mut stale_snapshot)
             .unwrap();
         assert_eq!(stale_snapshot.status_rev, 3);
+        let resumed_ts = chrono::DateTime::parse_from_rfc3339(&resumed.updated_at).unwrap();
+        let completed_ts =
+            chrono::DateTime::parse_from_rfc3339(&stale_snapshot.updated_at).unwrap();
+        assert!(
+            completed_ts > resumed_ts,
+            "updated_at must advance strictly even on same-instant write: {} vs {}",
+            stale_snapshot.updated_at,
+            resumed.updated_at
+        );
         assert_eq!(
             store.get_subagent_run("run-wait").unwrap().unwrap().status_rev,
             3

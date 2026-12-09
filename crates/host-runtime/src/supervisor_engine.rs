@@ -5936,10 +5936,11 @@ rl.on('line', (line) => {
             chrono::DateTime::parse_from_rfc3339(&events[resumed_running_idx].1).unwrap();
         let second_wait_ts =
             chrono::DateTime::parse_from_rfc3339(&events[second_wait_idx].1).unwrap();
+        let completed_ts = chrono::DateTime::parse_from_rfc3339(&events[completed_idx].1).unwrap();
 
         assert!(
-            resumed_running_ts >= first_wait_ts,
-            "resumed running updated_at ({}) must be >= first waiting_approval ({})",
+            resumed_running_ts > first_wait_ts,
+            "resumed running updated_at ({}) must be > first waiting_approval ({})",
             events[resumed_running_idx].1,
             events[first_wait_idx].1
         );
@@ -5950,6 +5951,12 @@ rl.on('line', (line) => {
             events[resumed_running_idx].1
         );
         assert!(
+            completed_ts > second_wait_ts,
+            "completed updated_at ({}) must be > second waiting_approval ({})",
+            events[completed_idx].1,
+            events[second_wait_idx].1
+        );
+        assert!(
             events[first_wait_idx].2 < events[resumed_running_idx].2
                 && events[resumed_running_idx].2 < events[second_wait_idx].2
                 && events[second_wait_idx].2 < events[completed_idx].2,
@@ -5957,18 +5964,26 @@ rl.on('line', (line) => {
         );
         assert_eq!(final_run.status_rev, events[completed_idx].2);
 
-        // Verify follow-up advances status_rev strictly past the prior completed revision
+        // Verify follow-up advances status_rev and updated_at strictly past the prior completed revision
         let pre_followup_rev = final_run.status_rev;
         let _ = eng
             .followup_subagent(&run_id, "continue after approvals", None, None, None)
             .await
             .unwrap();
         let after_followup = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+        let after_followup_ts =
+            chrono::DateTime::parse_from_rfc3339(&after_followup.updated_at).unwrap();
         assert!(
             after_followup.status_rev > pre_followup_rev,
             "follow-up status_rev ({}) must be > prior completed status_rev ({})",
             after_followup.status_rev,
             pre_followup_rev
+        );
+        assert!(
+            after_followup_ts > completed_ts,
+            "follow-up updated_at ({}) must be > prior completed updated_at ({})",
+            after_followup.updated_at,
+            events[completed_idx].1
         );
 
         eng.shutdown().await;

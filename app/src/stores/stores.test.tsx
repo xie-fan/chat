@@ -1822,6 +1822,94 @@ describe("bounded eviction caps", () => {
       expect(finalRun?.summary).toBe("completed via ws");
       // Turns from the detail response were still merged cleanly
       expect(getState().subagentTurns["run-drawer"]?.map((t) => t.seq)).toEqual([1]);
+
+      // 4. Reverse race on the same mounted SubagentDrawer:
+      //    HTTP detail snapshot returns `completed` (t4) first, followed by older queued WS
+      //    `waiting_approval` (t2) and `running` (t3) frames -> must stay `completed`;
+      //    then a subsequent follow-up with newer `updated_at` (t5 > t4) transitions cleanly
+      //    back to `running`.
+      const detailCompletedT4 = makeRun("run-drawer-rev", "completed", "2026-01-01T00:00:04.000000Z", {
+        finished_at: "2026-01-01T00:00:04.000000Z",
+        summary: "completed via http detail",
+      });
+      const queuedWaitingT2 = makeRun(
+        "run-drawer-rev",
+        "waiting_approval",
+        "2026-01-01T00:00:02.000000Z",
+      );
+      const queuedRunningT3 = makeRun("run-drawer-rev", "running", "2026-01-01T00:00:03.000000Z");
+      const followupRunningT5 = makeRun("run-drawer-rev", "running", "2026-01-01T00:00:05.000000Z", {
+        finished_at: null,
+      });
+
+      listSpy.mockResolvedValue({ host_online: true, runs: [detailCompletedT4] });
+      detailSpy.mockResolvedValue({
+        run: detailCompletedT4,
+        turns: [makeTurn("run-drawer-rev", 1)],
+      });
+
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={{
+              bot_user_id: "bot-sup-1",
+              username: "sup_bot",
+              display_name: "Supervisor",
+              host_id: "host-remote-1",
+              host_name: "Remote Host",
+              host_online: true,
+              my_role: "owner",
+              driver_kind: "acp_cli",
+              driver_config: {},
+              trigger_policy: "owner_only",
+              allowed_sender_ids: [],
+              notify_conv_ids: [],
+              profile_md: "",
+              profile_version: 1,
+              max_parallel_workers: 2,
+              max_hop_depth: 2,
+              disabled_at: null,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+            }}
+            conversationId="conv-race"
+            hostId="host-remote-1"
+            initialRunId="run-drawer-rev"
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === "run-drawer-rev")?.status).toBe(
+        "completed",
+      );
+
+      // Older queued WS frames arrive after HTTP completed snapshot via both local & stream paths
+      await act(async () => {
+        setState((s) =>
+          applyLocalHostEvent(s, { type: "subagent_upserted", run: queuedWaitingT2 }),
+        );
+        setState((s) =>
+          applySubagentStreamEvent(s, "run-drawer-rev", {
+            kind: "run_status",
+            run: queuedRunningT3,
+          }),
+        );
+      });
+      const afterStaleWs = getState().subagentRuns.find((r) => r.id === "run-drawer-rev");
+      expect(afterStaleWs?.status).toBe("completed");
+      expect(afterStaleWs?.updated_at).toBe("2026-01-01T00:00:04.000000Z");
+
+      // Subsequent follow-up with newer updated_at (t5 > t4) transitions cleanly back to running
+      await act(async () => {
+        setState((s) =>
+          applyLocalHostEvent(s, { type: "subagent_upserted", run: followupRunningT5 }),
+        );
+      });
+      const afterFollowup = getState().subagentRuns.find((r) => r.id === "run-drawer-rev");
+      expect(afterFollowup?.status).toBe("running");
+      expect(afterFollowup?.updated_at).toBe("2026-01-01T00:00:05.000000Z");
     } finally {
       await act(async () => {
         root.unmount();
