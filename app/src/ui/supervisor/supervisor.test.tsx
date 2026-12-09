@@ -1707,4 +1707,91 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(getState().hostGrants["host-demote-del"]).toBeUndefined();
     expect(getState().hostGrantVersions?.["host-demote-del"]).toBeUndefined();
   });
+
+  it("enables Owner controls in SupervisorConfigModal when promoted to v4 Owner even if acpHosts still caches stale v3 Viewer (including after supervisor_deleted)", async () => {
+    const hostV3Viewer: AcpHost = {
+      id: "host-promote-del",
+      name: "PromoteDelHost",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/workspace"],
+      online: true,
+      latency_ms: 15,
+      last_seen: "2026-12-05T10:00:00Z",
+      my_role: "viewer",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-promote-del",
+        username: "sup_promote_del",
+        display_name: "PromoteDel 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV4Owner: SupervisorView = {
+      bot_user_id: "bot-promote-del",
+      username: "sup_promote_del",
+      display_name: "PromoteDel 主管",
+      host_id: "host-promote-del",
+      host_name: "PromoteDelHost",
+      host_online: true,
+      driver_kind: "acp_cli",
+      driver_config: {},
+      trigger_policy: "owner_only",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      max_hop_depth: 3,
+      max_parallel_workers: 3,
+      profile_md: "",
+      profile_version: 1,
+      disabled_at: null,
+      created_at: "2026-12-05T10:00:00Z",
+      updated_at: "2026-12-05T10:00:00Z",
+      my_role: "owner",
+      grant_version: 4,
+    };
+
+    setState({
+      acpHosts: [hostV3Viewer],
+      supervisors: [supV4Owner],
+    });
+
+    const onCloseLive = vi.fn();
+    const elLive = await mount(
+      <SupervisorConfigModal host={hostV3Viewer} onClose={onCloseLive} />,
+    );
+    expect(onCloseLive).not.toHaveBeenCalled();
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(elLive.textContent).not.toContain("你当前角色为 viewer");
+
+    // Delete supervisor while acpHosts still caches stale v3 viewer -> hostConfirmedRoles keeps v4 owner
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "supervisor_deleted", {
+          bot_user_id: "bot-promote-del",
+          host_id: "host-promote-del",
+        }),
+      );
+    });
+    expect(getState().supervisors).toHaveLength(0);
+    expect(getState().acpHosts.find((h) => h.id === "host-promote-del")?.my_role).toBe("viewer");
+    expect(getState().hostConfirmedRoles?.["host-promote-del"]).toEqual({
+      role: "owner",
+      version: 4,
+    });
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(elLive.textContent).toContain("创建主管");
+
+    // Re-opening the modal after supervisor_deleted also stays Owner and shows "创建主管"
+    const onCloseReopen = vi.fn();
+    const elReopen = await mount(
+      <SupervisorConfigModal host={hostV3Viewer} onClose={onCloseReopen} />,
+    );
+    expect(onCloseReopen).not.toHaveBeenCalled();
+    expect(elReopen.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(elReopen.textContent).toContain("创建主管");
+    expect(elReopen.textContent).not.toContain("你当前角色为 viewer");
+  });
 });

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { setState, useApp } from "../../store";
+import { resolveEffectiveHostRoleInfo, setState, useApp } from "../../store";
 import type {
   AcpHost,
   AcpPermissionPolicy,
@@ -87,10 +87,6 @@ function emptyIdentityDraft(defaultProfileId = ""): IdentityDraft {
   };
 }
 
-function validGrantVersion(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
-}
-
 export default function SupervisorConfigModal({
   host,
   initialTab = "general",
@@ -128,47 +124,23 @@ export default function SupervisorConfigModal({
     if (liveHost.my_role) accessTrackRef.current.sawRole = true;
   }
   const hostRemovedFromStore = accessTrackRef.current.sawHostInStore && !storeHost;
-  const liveGrants = s.hostGrants[host.id];
-  const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[host.id]);
-  const hostGrantVer = validGrantVersion(liveHost.grant_version);
-  const supGrantVer = validGrantVersion(existing?.grant_version);
-  const confirmedRoleEntry = s.hostConfirmedRoles?.[host.id];
-  const confirmedGrantVer = validGrantVersion(confirmedRoleEntry?.version);
-  const grantsKnown = Boolean(s.me?.id && Array.isArray(liveGrants));
-  const myGrantRole: HostRole | undefined = grantsKnown
-    ? liveGrants!.find((g) => g.user.id === s.me!.id)?.role
-    : undefined;
-
-  let bestVersioned: { version: number; role: HostRole | undefined } | null = null;
-  if (grantsKnown && pairedGrantsVer !== null) {
-    bestVersioned = { version: pairedGrantsVer, role: myGrantRole };
-  }
-  if (hostGrantVer !== null && (!bestVersioned || hostGrantVer > bestVersioned.version)) {
-    bestVersioned = { version: hostGrantVer, role: liveHost.my_role };
-  }
-  if (supGrantVer !== null && (!bestVersioned || supGrantVer > bestVersioned.version)) {
-    bestVersioned = { version: supGrantVer, role: existing?.my_role };
-  }
-  if (
-    confirmedGrantVer !== null &&
-    (!bestVersioned || confirmedGrantVer > bestVersioned.version)
-  ) {
-    bestVersioned = { version: confirmedGrantVer, role: confirmedRoleEntry?.role };
-  }
-  const effectiveRole: HostRole | undefined = bestVersioned
-    ? bestVersioned.role
-    : (liveHost.my_role ?? existing?.my_role);
+  const {
+    role: effectiveRole,
+    version: bestVersion,
+    grantsKnown,
+    pairedGrantsVer,
+    myGrantRole,
+  } = resolveEffectiveHostRoleInfo(s, host);
 
   const grantsCanJudgeAccess =
     !effectiveRole ||
-    (pairedGrantsVer !== null &&
-      (bestVersioned === null || pairedGrantsVer >= bestVersioned.version));
+    (pairedGrantsVer !== null && (bestVersion === null || pairedGrantsVer >= bestVersion));
   const grantsOmitMe = Boolean(
     grantsKnown && grantsCanJudgeAccess && myGrantRole === undefined,
   );
   const protocolConfirmedNoRole =
     !effectiveRole &&
-    (bestVersioned !== null ||
+    (bestVersion !== null ||
       liveHost.owner_count !== undefined ||
       liveHost.is_team !== undefined ||
       accessTrackRef.current.sawRole);

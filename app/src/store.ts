@@ -137,20 +137,37 @@ function validGrantVersion(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
+/** 宿主当前有效角色及版本解析结果。 */
+export interface EffectiveHostRoleInfo {
+  role: HostRole | undefined;
+  version: number | null;
+  grantsKnown: boolean;
+  pairedGrantsVer: number | null;
+  myGrantRole: HostRole | undefined;
+}
+
 /**
- * 解析当前用户在指定宿主上的最新已确认角色：
+ * 解析当前用户在指定宿主上的最新已确认角色及版本信息：
  * 在 hostGrants（配对 hostGrantVersions）、acpHosts、supervisors 与 hostConfirmedRoles 之间
  * 取 grant_version 最高者（同版本按 grants > host > supervisor > confirmed 决胜），
  * 无版本号旧协议回退到 liveHost.my_role ?? existing?.my_role。
  */
-export function resolveEffectiveHostRole(
+export function resolveEffectiveHostRoleInfo(
   s: AppState,
   hostOrId: AcpHost | string | null | undefined,
   fallbackSup?: SupervisorView | null,
-): HostRole | undefined {
+): EffectiveHostRoleInfo {
   const hostId = typeof hostOrId === "string" ? hostOrId : hostOrId?.id;
   const fallbackHost = typeof hostOrId === "object" && hostOrId ? hostOrId : null;
-  if (!hostId) return fallbackSup?.my_role;
+  if (!hostId) {
+    return {
+      role: fallbackSup?.my_role,
+      version: null,
+      grantsKnown: false,
+      pairedGrantsVer: null,
+      myGrantRole: undefined,
+    };
+  }
   const liveHost = s.acpHosts.find((x) => x.id === hostId) ?? fallbackHost;
   const existing = (s.supervisors ?? []).find((x) => x.host_id === hostId) ?? fallbackSup ?? null;
   const liveGrants = s.hostGrants[hostId];
@@ -180,7 +197,21 @@ export function resolveEffectiveHostRole(
   ) {
     bestVersioned = { version: confirmedGrantVer, role: confirmedEntry?.role };
   }
-  return bestVersioned ? bestVersioned.role : (liveHost?.my_role ?? existing?.my_role);
+  return {
+    role: bestVersioned ? bestVersioned.role : (liveHost?.my_role ?? existing?.my_role),
+    version: bestVersioned ? bestVersioned.version : null,
+    grantsKnown,
+    pairedGrantsVer,
+    myGrantRole,
+  };
+}
+
+export function resolveEffectiveHostRole(
+  s: AppState,
+  hostOrId: AcpHost | string | null | undefined,
+  fallbackSup?: SupervisorView | null,
+): HostRole | undefined {
+  return resolveEffectiveHostRoleInfo(s, hostOrId, fallbackSup).role;
 }
 
 const emptySessionData = () => ({
