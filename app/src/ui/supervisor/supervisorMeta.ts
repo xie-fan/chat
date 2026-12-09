@@ -218,7 +218,7 @@ export function driverKindLabel(kind: SupervisorDriverKind | string): string {
     case "acp_cli":
       return "本地 CLI 常驻热会话";
     case "builtin_api":
-      return "直连模型 API（即将支持）";
+      return "直连模型 API";
     default:
       return kind;
   }

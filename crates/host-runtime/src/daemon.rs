@@ -2147,7 +2147,7 @@ const CLI_USAGE: &str = "\
   chat-host identity add --name <NAME> (--profile <ID_OR_NAME[=PREF]>... | --agent <AGENT_ID> [--model <MODEL>] [--thinking <LEVEL>]) [--mode <read|write>] [--policy <ask|auto_read|allow_all>] [--desc <DESC>] [--prompt <TEXT>] [--worktree]
   chat-host identity remove <ID>
   chat-host supervisor show
-  chat-host supervisor set [--agent <AGENT_ID>] [--model <MODEL>] [--thinking <LEVEL>] [--profile <TEXT>]";
+  chat-host supervisor set [--driver <acp_cli|builtin_api>] [--agent <AGENT_ID>] [--model <MODEL>] [--thinking <LEVEL>] [--profile <TEXT>] [--api-base-url <URL>] [--api-key <KEY>] [--api-timeout-secs <N>] [--api-max-steps <N>]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunCliArgs {
@@ -2213,10 +2213,15 @@ enum CliAction {
     IdentityRemove(String),
     SupervisorShow,
     SupervisorSet {
+        driver: Option<String>,
         agent_id: Option<String>,
         model: Option<String>,
         thinking: Option<String>,
         profile: Option<String>,
+        api_base_url: Option<String>,
+        api_key: Option<String>,
+        api_timeout_secs: Option<u64>,
+        api_max_steps: Option<u32>,
     },
 }
 
@@ -2490,24 +2495,72 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
         "supervisor" => match rest.first().map(String::as_str) {
             Some("show") if rest.len() == 1 => Ok(CliAction::SupervisorShow),
             Some("set") => {
-                let (mut agent_id, mut model, mut thinking, mut profile) =
-                    (None, None, None, None);
+                let (
+                    mut driver,
+                    mut agent_id,
+                    mut model,
+                    mut thinking,
+                    mut profile,
+                    mut api_base_url,
+                    mut api_key,
+                    mut api_timeout_secs,
+                    mut api_max_steps,
+                ) = (None, None, None, None, None, None, None, None, None);
                 let mut i = 1;
                 while i < rest.len() {
                     match rest[i].as_str() {
+                        "--driver" => driver = Some(next_flag_val(rest, &mut i, "--driver")?),
                         "--agent" => agent_id = Some(next_flag_val(rest, &mut i, "--agent")?),
                         "--model" => model = Some(next_flag_val(rest, &mut i, "--model")?),
                         "--thinking" => thinking = Some(next_flag_val(rest, &mut i, "--thinking")?),
                         "--profile" => profile = Some(next_flag_val(rest, &mut i, "--profile")?),
+                        "--api-base-url" => {
+                            api_base_url = Some(next_flag_val(rest, &mut i, "--api-base-url")?)
+                        }
+                        "--api-key" => api_key = Some(next_flag_val(rest, &mut i, "--api-key")?),
+                        "--api-timeout-secs" => {
+                            let raw = next_flag_val(rest, &mut i, "--api-timeout-secs")?;
+                            let secs = raw.parse::<u64>().map_err(|_| {
+                                format!("--api-timeout-secs 必须为整数（10..=600），收到：{raw}")
+                            })?;
+                            if !(10..=600).contains(&secs) {
+                                return Err(format!(
+                                    "--api-timeout-secs 必须在 10..=600 之间，收到：{secs}"
+                                ));
+                            }
+                            api_timeout_secs = Some(secs);
+                        }
+                        "--api-max-steps" => {
+                            let raw = next_flag_val(rest, &mut i, "--api-max-steps")?;
+                            let steps = raw.parse::<u32>().map_err(|_| {
+                                format!("--api-max-steps 必须为整数（1..=64），收到：{raw}")
+                            })?;
+                            if !(1..=64).contains(&steps) {
+                                return Err(format!(
+                                    "--api-max-steps 必须在 1..=64 之间，收到：{steps}"
+                                ));
+                            }
+                            api_max_steps = Some(steps);
+                        }
                         other => return Err(format!("supervisor set 未知参数：{other}")),
                     }
                     i += 1;
                 }
+                if let Some(ref d) = driver {
+                    if !matches!(d.as_str(), "acp_cli" | "builtin_api") {
+                        return Err(format!("--driver 仅支持 acp_cli 或 builtin_api，收到：{d}"));
+                    }
+                }
                 Ok(CliAction::SupervisorSet {
+                    driver,
                     agent_id,
                     model,
                     thinking,
                     profile,
+                    api_base_url,
+                    api_key,
+                    api_timeout_secs,
+                    api_max_steps,
                 })
             }
             _ => Err("supervisor 子命令仅支持 show | set".into()),
@@ -3084,7 +3137,10 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             Ok(())
         }
         CliAction::SupervisorShow => {
-            let cfg = store.config().unwrap_or_default();
+            let mut cfg = store.config().unwrap_or_default();
+            if !cfg.api_key.trim().is_empty() {
+                cfg.api_key = "*** (stored locally) ***".into();
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
@@ -3092,12 +3148,23 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             Ok(())
         }
         CliAction::SupervisorSet {
+            driver,
             agent_id,
             model,
             thinking,
             profile,
+            api_base_url,
+            api_key,
+            api_timeout_secs,
+            api_max_steps,
         } => {
             let mut cfg: SupervisorLocalConfig = store.config().unwrap_or_default();
+            if let Some(d) = driver {
+                if !matches!(d.as_str(), "acp_cli" | "builtin_api") {
+                    return Err(format!("仅支持 acp_cli / builtin_api 驱动，收到：{d}"));
+                }
+                cfg.driver_kind = d;
+            }
             if let Some(aid) = agent_id {
                 if aid.is_empty() {
                     cfg.agent_id = None;
@@ -3119,6 +3186,18 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             }
             if let Some(p) = profile {
                 cfg.profile_md = p;
+            }
+            if let Some(url) = api_base_url {
+                cfg.api_base_url = url;
+            }
+            if let Some(key) = api_key {
+                cfg.api_key = key;
+            }
+            if let Some(secs) = api_timeout_secs {
+                cfg.api_timeout_secs = Some(secs.clamp(10, 600));
+            }
+            if let Some(steps) = api_max_steps {
+                cfg.api_max_steps = Some(steps.clamp(1, 64));
             }
             store.set_config(&cfg)?;
             println!("已更新主管本地配置。");
@@ -3980,6 +4059,51 @@ mod tests {
         assert!(m2.attachment.as_ref().unwrap().local_path.is_none());
 
         let _ = server_task.await;
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cli_supervisor_set_builtin_api_persists_locally_and_never_leaks_in_summary() {
+        let dir = std::env::temp_dir().join(format!("chat-cli-api-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args: Vec<String> = [
+            "chat-host",
+            "supervisor",
+            "set",
+            "--driver",
+            "builtin_api",
+            "--api-base-url",
+            "https://api.example.com/v1",
+            "--api-key",
+            "sk-local-only-999",
+            "--model",
+            "gpt-4o",
+            "--api-timeout-secs",
+            "90",
+            "--api-max-steps",
+            "12",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let action = parse_cli_args(&args).unwrap();
+        execute_cli_store_action(action, &dir).unwrap();
+
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let cfg = rt.store.config().unwrap();
+        assert_eq!(cfg.driver_kind, "builtin_api");
+        assert_eq!(cfg.api_base_url, "https://api.example.com/v1");
+        assert_eq!(cfg.api_key, "sk-local-only-999");
+        assert_eq!(cfg.model, "gpt-4o");
+        assert_eq!(cfg.api_timeout_secs, Some(90));
+        assert_eq!(cfg.api_max_steps, Some(12));
+
+        let summary = rt.handle_rpc("supervisor_summary", json!({})).await.unwrap();
+        let summary_str = summary.to_string();
+        assert!(!summary_str.contains("sk-local-only-999"));
+        assert!(!summary_str.contains("api_key"));
+
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

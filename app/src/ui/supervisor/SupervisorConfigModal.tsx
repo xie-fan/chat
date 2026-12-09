@@ -57,6 +57,10 @@ const DEFAULT_LOCAL_CFG: SupervisorLocalConfig = {
   max_parallel_subagents: 3,
   max_blocked_tool_calls: 5,
   approval_timeout_secs: 600,
+  api_base_url: "",
+  api_key: "",
+  api_timeout_secs: 120,
+  api_max_steps: 16,
 };
 
 interface IdentityDraft {
@@ -142,6 +146,7 @@ export default function SupervisorConfigModal({
 
   // ---- Local SQLite states (desktop local host only) ----
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [mcpPrefixInput, setMcpPrefixInput] = useState("");
   const [agents, setAgents] = useState<LocalAgent[]>([]);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
@@ -315,10 +320,42 @@ export default function SupervisorConfigModal({
   };
 
   const handleSaveGeneral = async () => {
-    setBusy(true);
     setErr("");
     setNotice("");
+    const trimmedBaseUrl = (localCfg.api_base_url ?? "").trim();
+    if (isLocal && driverKind === "builtin_api" && trimmedBaseUrl) {
+      let validUrl = false;
+      try {
+        const parsed = new URL(trimmedBaseUrl);
+        validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        validUrl = false;
+      }
+      if (!validUrl) {
+        setErr("模型 API Base URL 必须以 http:// 或 https:// 开头");
+        return;
+      }
+    }
+    setBusy(true);
     try {
+      if (isLocal) {
+        const prefixes = mcpPrefixInput
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const nextLocal: SupervisorLocalConfig = {
+          ...localCfg,
+          driver_kind: driverKind,
+          profile_md: profileMd,
+          allowed_global_mcp_prefixes: prefixes,
+          api_base_url: trimmedBaseUrl,
+          api_key: (localCfg.api_key ?? "").trim(),
+          api_timeout_secs: Math.min(600, Math.max(10, Number(localCfg.api_timeout_secs) || 120)),
+          api_max_steps: Math.min(64, Math.max(1, Number(localCfg.api_max_steps) || 16)),
+        };
+        const saved = await hostBridge.setSupervisorConfig(nextLocal);
+        setLocalCfg(saved);
+      }
       let savedSup: SupervisorView | null = existing;
       if (isOwner) {
         if (!existing) {
@@ -343,20 +380,6 @@ export default function SupervisorConfigModal({
           });
           upsertSupInStore(savedSup);
         }
-      }
-      if (isLocal) {
-        const prefixes = mcpPrefixInput
-          .split(",")
-          .map((x) => x.trim())
-          .filter(Boolean);
-        const nextLocal: SupervisorLocalConfig = {
-          ...localCfg,
-          driver_kind: driverKind,
-          profile_md: profileMd,
-          allowed_global_mcp_prefixes: prefixes,
-        };
-        const saved = await hostBridge.setSupervisorConfig(nextLocal);
-        setLocalCfg(saved);
       }
       setNotice("主管配置已保存");
     } catch (e) {
@@ -963,7 +986,130 @@ export default function SupervisorConfigModal({
 
               {isLocal && (
                 <fieldset className="sup-fieldset">
-                  <legend>本机运行时设置</legend>
+                  <legend>
+                    {driverKind === "builtin_api" ? "直连模型 API 设置（仅存本机）" : "本机运行时设置"}
+                  </legend>
+                  {driverKind === "builtin_api" ? (
+                    <>
+                      <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                        API Key 与接口地址仅保存在本机 SQLite，绝不上传至中心服务器；留空时自动回退至宿主机环境变量（
+                        <code className="sup-mono">OPENAI_BASE_URL</code> /{" "}
+                        <code className="sup-mono">OPENAI_API_KEY</code> /{" "}
+                        <code className="sup-mono">OPENAI_MODEL</code>）。
+                      </div>
+                      <div className="sup-form-grid">
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-api-url`}>API Base URL（OpenAI 兼容）</label>
+                          <input
+                            id={`${idPrefix}-api-url`}
+                            className="sup-mono"
+                            value={localCfg.api_base_url ?? ""}
+                            onChange={(e) =>
+                              setLocalCfg({ ...localCfg, api_base_url: e.target.value })
+                            }
+                            placeholder="https://api.openai.com/v1"
+                          />
+                        </div>
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-api-key`}>API Key（仅存本机）</label>
+                          <div className="row" style={{ gap: 6 }}>
+                            <input
+                              id={`${idPrefix}-api-key`}
+                              className="sup-mono"
+                              style={{ flex: 1 }}
+                              type={showApiKey ? "text" : "password"}
+                              autoComplete="off"
+                              value={localCfg.api_key ?? ""}
+                              onChange={(e) =>
+                                setLocalCfg({ ...localCfg, api_key: e.target.value })
+                              }
+                              placeholder="sk-...（留空则读取环境变量）"
+                            />
+                            <button
+                              type="button"
+                              className="btn-ghost sup-mini-btn"
+                              onClick={() => setShowApiKey((v) => !v)}
+                            >
+                              {showApiKey ? "隐藏" : "显示"}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-api-model`}>主管模型</label>
+                          <input
+                            id={`${idPrefix}-api-model`}
+                            className="sup-mono"
+                            value={localCfg.model}
+                            onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
+                            placeholder="如 gpt-4o、deepseek-chat、claude-sonnet-4"
+                          />
+                        </div>
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-api-timeout`}>单轮超时 (秒)</label>
+                          <input
+                            id={`${idPrefix}-api-timeout`}
+                            type="number"
+                            min={10}
+                            max={600}
+                            value={localCfg.api_timeout_secs ?? 120}
+                            onChange={(e) =>
+                              setLocalCfg({
+                                ...localCfg,
+                                api_timeout_secs: Number(e.target.value) || 120,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div className="sup-form-grid sup-grid-4">
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-api-steps`}>最大工具步数</label>
+                          <input
+                            id={`${idPrefix}-api-steps`}
+                            type="number"
+                            min={1}
+                            max={64}
+                            value={localCfg.api_max_steps ?? 16}
+                            onChange={(e) =>
+                              setLocalCfg({
+                                ...localCfg,
+                                api_max_steps: Number(e.target.value) || 16,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-par`}>最大并行子代理</label>
+                          <input
+                            id={`${idPrefix}-par`}
+                            type="number"
+                            min={1}
+                            max={8}
+                            value={localCfg.max_parallel_subagents}
+                            onChange={(e) =>
+                              setLocalCfg({
+                                ...localCfg,
+                                max_parallel_subagents: Number(e.target.value) || 3,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="sup-field">
+                          <label htmlFor={`${idPrefix}-hop`}>跨机最大跳数</label>
+                          <input
+                            id={`${idPrefix}-hop`}
+                            type="number"
+                            min={1}
+                            max={8}
+                            disabled={!isOwner}
+                            value={maxHopDepth}
+                            onChange={(e) => setMaxHopDepth(Number(e.target.value) || 3)}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
                   <div className="sup-form-grid">
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-agent`}>主管 Agent（Pi 不可用）</label>
@@ -1171,6 +1317,8 @@ export default function SupervisorConfigModal({
                       />
                     </div>
                   </div>
+                    </>
+                  )}
                 </fieldset>
               )}
 

@@ -58,6 +58,18 @@ pub struct SupervisorLocalConfig {
     pub max_blocked_tool_calls: u32,
     #[serde(default = "approval")]
     pub approval_timeout_secs: u64,
+    /// Local-only OpenAI-compatible API base URL for `builtin_api` driver (never synced to server).
+    #[serde(default)]
+    pub api_base_url: String,
+    /// Local-only API key for `builtin_api` driver (stored ONLY in host SQLite, never synced to server).
+    #[serde(default)]
+    pub api_key: String,
+    /// Per-request / turn timeout in seconds for `builtin_api` driver (`None` = unset, falls back to env var / default 120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_timeout_secs: Option<u64>,
+    /// Maximum ReAct tool-calling steps per turn for `builtin_api` driver (`None` = unset, falls back to env var / default 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_max_steps: Option<u32>,
 }
 fn driver() -> String {
     "acp_cli".into()
@@ -80,6 +92,12 @@ fn blocked() -> u32 {
 fn approval() -> u64 {
     600
 }
+fn api_timeout() -> u64 {
+    120
+}
+fn api_max_steps() -> u32 {
+    16
+}
 impl Default for SupervisorLocalConfig {
     fn default() -> Self {
         Self {
@@ -95,6 +113,82 @@ impl Default for SupervisorLocalConfig {
             max_parallel_subagents: 3,
             max_blocked_tool_calls: 5,
             approval_timeout_secs: 600,
+            api_base_url: String::new(),
+            api_key: String::new(),
+            api_timeout_secs: None,
+            api_max_steps: None,
+        }
+    }
+}
+
+/// Effective `builtin_api` runtime settings after applying environment variable fallbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBuiltinApiConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub timeout_secs: u64,
+    pub max_steps: u32,
+}
+
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl SupervisorLocalConfig {
+    /// Resolves `builtin_api` settings with precedence: local SQLite config -> env vars -> defaults.
+    pub fn resolve_builtin_api(&self) -> ResolvedBuiltinApiConfig {
+        let base_url = if !self.api_base_url.trim().is_empty() {
+            self.api_base_url.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_BASE_URL", "OPENAI_BASE_URL"])
+                .unwrap_or_else(|| "https://api.openai.com/v1".into())
+        };
+        let api_key = if !self.api_key.trim().is_empty() {
+            self.api_key.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_KEY", "OPENAI_API_KEY"]).unwrap_or_default()
+        };
+        let model = if !self.model.trim().is_empty() {
+            self.model.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"]).unwrap_or_default()
+        };
+        let timeout_secs = self
+            .api_timeout_secs
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                first_non_empty_env(&["CHAT_SUPERVISOR_API_TIMEOUT_SECS"])
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or_else(api_timeout)
+            .clamp(10, 600);
+        let max_steps = self
+            .api_max_steps
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                first_non_empty_env(&["CHAT_SUPERVISOR_API_MAX_STEPS"])
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or_else(api_max_steps)
+            .clamp(1, 64);
+
+        ResolvedBuiltinApiConfig {
+            base_url,
+            api_key,
+            model,
+            timeout_secs,
+            max_steps,
         }
     }
 }
@@ -529,7 +623,10 @@ CREATE TABLE IF NOT EXISTS entity_json(kind TEXT NOT NULL,id TEXT NOT NULL,paylo
 CREATE TABLE IF NOT EXISTS cached_messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL,sender_id TEXT NOT NULL,sender_name TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS staged_media_pins(local_path TEXT PRIMARY KEY,owner_id TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_staged_media_pins_owner ON staged_media_pins(owner_id);
-CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at);
+CREATE TABLE IF NOT EXISTS supervisor_context_epochs(conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,system_prompt TEXT NOT NULL,system_prompt_hash TEXT NOT NULL,tools_hash TEXT NOT NULL,summary_prefix TEXT,status TEXT NOT NULL DEFAULT 'active',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(conversation_id,epoch));
+CREATE TABLE IF NOT EXISTS supervisor_context_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,turn_index INTEGER NOT NULL DEFAULT 0,role TEXT NOT NULL,content TEXT,reasoning_content TEXT,tool_calls_json TEXT,tool_call_id TEXT,tool_name TEXT,approx_tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,UNIQUE(conversation_id,epoch,seq));
+CREATE TABLE IF NOT EXISTS supervisor_compaction_drafts(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,source_epoch INTEGER NOT NULL,from_turn INTEGER NOT NULL,to_turn INTEGER NOT NULL,summary_text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'staged',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at); CREATE INDEX IF NOT EXISTS idx_sup_ctx_msgs ON supervisor_context_messages(conversation_id,epoch,seq); CREATE INDEX IF NOT EXISTS idx_sup_compact_drafts ON supervisor_compaction_drafts(conversation_id,source_epoch,status);
 "#;
 
 impl HostStore {
@@ -557,6 +654,7 @@ impl HostStore {
             "ALTER TABLE pending_replies ADD COLUMN attachment_id TEXT",
             "ALTER TABLE cached_messages ADD COLUMN attachment_json TEXT",
             "ALTER TABLE cached_messages ADD COLUMN reply_to_preview_json TEXT",
+            "ALTER TABLE supervisor_context_messages ADD COLUMN reasoning_content TEXT",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -2840,6 +2938,51 @@ mod tests {
         assert_eq!(reopened.config_version(), cur_ver + 3);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_builtin_api_distinguishes_explicit_defaults_from_unset_env_fallback() {
+        let prev_timeout = std::env::var("CHAT_SUPERVISOR_API_TIMEOUT_SECS").ok();
+        let prev_steps = std::env::var("CHAT_SUPERVISOR_API_MAX_STEPS").ok();
+
+        std::env::set_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS", "45");
+        std::env::set_var("CHAT_SUPERVISOR_API_MAX_STEPS", "6");
+
+        // 1. Unset (`None`) falls back to environment variables
+        let unset_cfg: SupervisorLocalConfig = serde_json::from_str(r#"{"driver_kind":"builtin_api"}"#).unwrap();
+        assert_eq!(unset_cfg.api_timeout_secs, None);
+        assert_eq!(unset_cfg.api_max_steps, None);
+        let resolved_unset = unset_cfg.resolve_builtin_api();
+        assert_eq!(resolved_unset.timeout_secs, 45);
+        assert_eq!(resolved_unset.max_steps, 6);
+
+        // 2. Explicitly saved `120` / `16` (the default numbers) must NOT be overridden by env vars
+        let explicit_cfg: SupervisorLocalConfig = serde_json::from_str(
+            r#"{"driver_kind":"builtin_api","api_timeout_secs":120,"api_max_steps":16}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_cfg.api_timeout_secs, Some(120));
+        assert_eq!(explicit_cfg.api_max_steps, Some(16));
+        let resolved_explicit = explicit_cfg.resolve_builtin_api();
+        assert_eq!(resolved_explicit.timeout_secs, 120);
+        assert_eq!(resolved_explicit.max_steps, 16);
+
+        // 3. When env vars are cleared, unset falls back to defaults (120 / 16)
+        std::env::remove_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS");
+        std::env::remove_var("CHAT_SUPERVISOR_API_MAX_STEPS");
+        let resolved_default = unset_cfg.resolve_builtin_api();
+        assert_eq!(resolved_default.timeout_secs, 120);
+        assert_eq!(resolved_default.max_steps, 16);
+
+        // Restore original env vars
+        match prev_timeout {
+            Some(v) => std::env::set_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS", v),
+            None => std::env::remove_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS"),
+        }
+        match prev_steps {
+            Some(v) => std::env::set_var("CHAT_SUPERVISOR_API_MAX_STEPS", v),
+            None => std::env::remove_var("CHAT_SUPERVISOR_API_MAX_STEPS"),
+        }
     }
 }
 impl Drop for HostStore {
