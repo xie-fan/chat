@@ -5,6 +5,8 @@ import { writeDrafts, type DraftEntry, type DraftReuse } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
 import type {
+  AcpTurn,
+  BrainEventView,
   HostGrantView,
   MessageView,
   SupervisorApprovalView,
@@ -205,7 +207,17 @@ export function getState(): AppState {
   return useAppStore.getState();
 }
 
-function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppState> {
+interface SetStateOptions {
+  preserveSubagentRunId?: string;
+  preserveDirectSessionId?: string;
+  preserveBrainRunId?: string;
+}
+
+function transformPatch(
+  prev: AppState,
+  patch: Partial<AppState>,
+  opts?: SetStateOptions,
+): Partial<AppState> {
   let nextPatch = patch;
 
   // 1. Absorb `me` avatar info automatically when `me` changes.
@@ -249,24 +261,15 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
 
   // 3. Enforce bounded eviction caps on `subagentTurns` (preserving active/explicitly-fetched detail).
   if (nextPatch.subagentTurns !== undefined) {
-    const changedIds: string[] = [];
     for (const id of Object.keys(nextPatch.subagentTurns)) {
       if (nextPatch.subagentTurns[id] !== prev.subagentTurns[id]) {
         touchTurnRecency(subagentTurnRecency, id);
-        changedIds.push(id);
       }
     }
     const protectedIds = new Set<string>();
     const activeRun = getActiveSubagentRunId();
     if (activeRun) protectedIds.add(activeRun);
-    if (changedIds.length === 1) {
-      const id = changedIds[0];
-      const nextLen = nextPatch.subagentTurns[id]?.length ?? 0;
-      const prevLen = prev.subagentTurns[id]?.length ?? 0;
-      if (nextLen > MAX_TURNS_PER_SUBAGENT && nextLen - prevLen > 1) {
-        protectedIds.add(id);
-      }
-    }
+    if (opts?.preserveSubagentRunId) protectedIds.add(opts.preserveSubagentRunId);
     const capped = enforceTurnMapCap(
       nextPatch.subagentTurns,
       MAX_SUBAGENT_TURN_RUNS,
@@ -281,24 +284,15 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
 
   // 4. Enforce bounded eviction caps on `directTurns` (preserving active/explicitly-fetched detail).
   if (nextPatch.directTurns !== undefined) {
-    const changedIds: string[] = [];
     for (const id of Object.keys(nextPatch.directTurns)) {
       if (nextPatch.directTurns[id] !== prev.directTurns[id]) {
         touchTurnRecency(directTurnRecency, id);
-        changedIds.push(id);
       }
     }
     const protectedIds = new Set<string>();
     const activeSession = getActiveDirectSessionId();
     if (activeSession) protectedIds.add(activeSession);
-    if (changedIds.length === 1) {
-      const id = changedIds[0];
-      const nextLen = nextPatch.directTurns[id]?.length ?? 0;
-      const prevLen = prev.directTurns[id]?.length ?? 0;
-      if (nextLen > MAX_TURNS_PER_DIRECT_SESSION && nextLen - prevLen > 1) {
-        protectedIds.add(id);
-      }
-    }
+    if (opts?.preserveDirectSessionId) protectedIds.add(opts.preserveDirectSessionId);
     const capped = enforceTurnMapCap(
       nextPatch.directTurns,
       MAX_DIRECT_TURN_SESSIONS,
@@ -313,22 +307,13 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
 
   // 5. Enforce bounded eviction caps on `brainEvents` (preserving active/viewed/explicitly-fetched runs).
   if (nextPatch.brainEvents !== undefined) {
-    const changedIds: string[] = [];
     for (const id of Object.keys(nextPatch.brainEvents)) {
       if (nextPatch.brainEvents[id] !== prev.brainEvents[id]) {
         touchTurnRecency(brainEventRecency, id);
-        changedIds.push(id);
       }
     }
     const protectedIds = new Set<string>(getActiveBrainRunIds());
-    if (changedIds.length === 1) {
-      const id = changedIds[0];
-      const nextLen = nextPatch.brainEvents[id]?.length ?? 0;
-      const prevLen = prev.brainEvents[id]?.length ?? 0;
-      if (nextLen > MAX_EVENTS_PER_BRAIN_RUN && nextLen - prevLen > 1) {
-        protectedIds.add(id);
-      }
-    }
+    if (opts?.preserveBrainRunId) protectedIds.add(opts.preserveBrainRunId);
     const capped = enforceTurnMapCap(
       nextPatch.brainEvents,
       MAX_BRAIN_EVENT_RUNS,
@@ -344,17 +329,16 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
   return nextPatch;
 }
 
-/**
- * Imperative state update with patch transforms (avatar absorption, eviction caps)
- * and strict no-op bailouts for empty or unchanged patches.
- */
-export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)): void {
+function setStateWithOptions(
+  patch: Partial<AppState> | ((s: AppState) => Partial<AppState>),
+  opts?: SetStateOptions,
+): void {
   const prev = useAppStore.getState();
   const raw = typeof patch === "function" ? patch(prev) : patch;
   if (!raw || typeof raw !== "object") return;
   if (Object.keys(raw).length === 0) return;
 
-  const transformed = transformPatch(prev, raw);
+  const transformed = transformPatch(prev, raw, opts);
   const changed: Partial<AppState> = {};
   let hasChange = false;
   for (const key of Object.keys(transformed) as Array<keyof AppState>) {
@@ -367,6 +351,44 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
   if (!hasChange) return;
 
   useAppStore.setState(changed);
+}
+
+/**
+ * Imperative state update with patch transforms (avatar absorption, eviction caps)
+ * and strict no-op bailouts for empty or unchanged patches.
+ */
+export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)): void {
+  setStateWithOptions(patch);
+}
+
+/** Explicitly load full subagent turn detail without truncation/eviction for `runId`. */
+export function setSubagentTurnsDetail(runId: string, turns: AcpTurn[]): void {
+  setStateWithOptions(
+    (cur) => ({
+      subagentTurns: { ...cur.subagentTurns, [runId]: turns },
+    }),
+    { preserveSubagentRunId: runId },
+  );
+}
+
+/** Explicitly load full direct-session turn detail without truncation/eviction for `sessionId`. */
+export function setDirectTurnsDetail(sessionId: string, turns: AcpTurn[]): void {
+  setStateWithOptions(
+    (cur) => ({
+      directTurns: { ...cur.directTurns, [sessionId]: turns },
+    }),
+    { preserveDirectSessionId: sessionId },
+  );
+}
+
+/** Explicitly load full brain-run event detail without truncation/eviction for `runId`. */
+export function setBrainEventsDetail(runId: string, events: BrainEventView[]): void {
+  setStateWithOptions(
+    (cur) => ({
+      brainEvents: { ...cur.brainEvents, [runId]: events },
+    }),
+    { preserveBrainRunId: runId },
+  );
 }
 
 // ---------- Avatar & Toast actions ----------

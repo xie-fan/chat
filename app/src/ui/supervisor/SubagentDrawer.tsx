@@ -8,6 +8,7 @@ import {
   setActiveBrainRunIds,
   setActiveSubagentRunId,
   setState,
+  setSubagentTurnsDetail,
   useAppStore,
 } from "../../store";
 import type {
@@ -379,9 +380,7 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           upsertRuns([detail.run]);
-          setState((cur) => ({
-            subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
-          }));
+          setSubagentTurnsDetail(runId, detail.turns ?? []);
         } else if (resolvedSup) {
           if (!resolvedSup.host_online) {
             setRemoteOffline(true);
@@ -393,9 +392,7 @@ export default function SubagentDrawer({
           );
           setRemoteOffline(false);
           upsertRuns([detail.run]);
-          setState((cur) => ({
-            subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
-          }));
+          setSubagentTurnsDetail(runId, detail.turns ?? []);
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : "加载子代理详情失败";

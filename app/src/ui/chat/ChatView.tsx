@@ -941,6 +941,14 @@ export default function ChatView() {
   const activeStep = conv ? s.supervisorActivity[conv.id] : undefined;
   const localApprovalCount = conv ? (s.localApprovals[conv.id]?.length ?? 0) : 0;
   const typingTs = conv ? s.activeTyping?.ts : undefined;
+  const [typingTick, setTypingTick] = useState(0);
+  useEffect(() => {
+    if (typingTs == null) return;
+    const remaining = typingTs + 5000 - Date.now();
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => setTypingTick((n) => n + 1), remaining);
+    return () => clearTimeout(timer);
+  }, [typingTs, typingTick]);
   useEffect(() => {
     if (stickBottom.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;

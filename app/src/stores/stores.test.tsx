@@ -29,8 +29,11 @@ import {
   setActiveBrainRunIds,
   setActiveDirectSessionId,
   setActiveSubagentRunId,
+  setBrainEventsDetail,
+  setDirectTurnsDetail,
   setDraft,
   setState,
+  setSubagentTurnsDetail,
   updateToast,
   useAppStore,
 } from "../store";
@@ -409,6 +412,83 @@ describe("React render isolation for ConvList and Avatar", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("ChatView clears active typing indicator automatically after 5s while isolating other conversations", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    setState({
+      me: {
+        id: "u1",
+        username: "alice",
+        display_name: "Alice",
+        role: "user",
+        last_seen_at: null,
+        is_bot: false,
+        avatar_version: 0,
+        has_avatar: false,
+      },
+      wsReady: true,
+      conversations: [makeConv("c1", "u2", "Bob"), makeConv("c2", "u3", "Carol")],
+      activeConv: "c1",
+      historyLoaded: { c1: true },
+      messages: { c1: [makeMessage("c1", 1)] },
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
+    try {
+      let renders = 0;
+      const onRender = () => {
+        renders++;
+      };
+
+      const { host } = await mount(
+        <Profiler id="chat-view-typing-ttl" onRender={onRender}>
+          <ChatView />
+        </Profiler>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const bob = makeConv("c1", "u2", "Bob").peer!;
+      const carol = makeConv("c2", "u3", "Carol").peer!;
+
+      // Active conversation receives a typing event -> indicator appears.
+      await act(async () => {
+        setState((s) => ({
+          typing: { ...s.typing, c1: { user: bob, ts: Date.now() } },
+        }));
+      });
+      expect(host.textContent).toContain("Bob 正在输入…");
+      const rendersAfterActiveTyping = renders;
+
+      // Typing events in another conversation must NOT re-render ChatView.
+      await act(async () => {
+        setState((s) => ({
+          typing: { ...s.typing, c2: { user: carol, ts: Date.now() + 100 } },
+        }));
+      });
+      expect(renders).toBe(rendersAfterActiveTyping);
+      expect(host.textContent).toContain("Bob 正在输入…");
+
+      // Advance 4.9s -> indicator still visible.
+      await act(async () => {
+        vi.advanceTimersByTime(4900);
+      });
+      expect(host.textContent).toContain("Bob 正在输入…");
+
+      // Advance remaining 100ms (total 5s) -> indicator clears automatically without other state changes.
+      await act(async () => {
+        vi.advanceTimersByTime(100);
+      });
+      expect(host.textContent).not.toContain("Bob 正在输入…");
+    } finally {
+      fetchSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("toast timer leak prevention", () => {
@@ -624,9 +704,7 @@ describe("bounded eviction caps", () => {
   it("preserves explicitly fetched and actively viewed full turn details in directTurns and subagentTurns", () => {
     // 1. Explicitly fetching 450 direct turns preserves all 450 turns (seq 1..450).
     const direct450 = Array.from({ length: 450 }, (_, i) => makeTurn("ds-detail", i + 1));
-    setState((s) => ({
-      directTurns: { ...s.directTurns, "ds-detail": direct450 },
-    }));
+    setDirectTurnsDetail("ds-detail", direct450);
     expect(getState().directTurns["ds-detail"]).toHaveLength(450);
     expect(getState().directTurns["ds-detail"][0].seq).toBe(1);
 
@@ -653,9 +731,7 @@ describe("bounded eviction caps", () => {
 
     // 3. Explicitly fetching 480 subagent turns preserves all 480 turns (seq 1..480).
     const sub480 = Array.from({ length: 480 }, (_, i) => makeTurn("run-detail", i + 1));
-    setState((s) => ({
-      subagentTurns: { ...s.subagentTurns, "run-detail": sub480 },
-    }));
+    setSubagentTurnsDetail("run-detail", sub480);
     expect(getState().subagentTurns["run-detail"]).toHaveLength(480);
     expect(getState().subagentTurns["run-detail"][0].seq).toBe(1);
 
@@ -674,6 +750,65 @@ describe("bounded eviction caps", () => {
     );
     expect(getState().subagentTurns["run-detail"]).toHaveLength(MAX_TURNS_PER_SUBAGENT);
     expect(getState().subagentTurns["run-detail"][0].seq).toBe(82);
+  });
+
+  it("caps inactive 400-turn runs/sessions on queued multi-turn stream batches while preserving explicit detail loads", () => {
+    // 1. Seed an inactive subagent run at the 400-turn cap.
+    const sub400 = Array.from({ length: MAX_TURNS_PER_SUBAGENT }, (_, i) =>
+      makeTurn("run-queued", i + 1),
+    );
+    setState({ subagentTurns: { "run-queued": sub400 } });
+    expect(getState().subagentTurns["run-queued"]).toHaveLength(MAX_TURNS_PER_SUBAGENT);
+
+    // A queued 2-turn streaming batch arrives after closing the detail view (no active run).
+    // Must stay capped at 400 turns (NOT misclassified as a bulk detail fetch).
+    setState((s) =>
+      applySubagentStreamEvent(s, "run-queued", {
+        batch: [
+          { turn: makeTurn("run-queued", MAX_TURNS_PER_SUBAGENT + 1) },
+          { turn: makeTurn("run-queued", MAX_TURNS_PER_SUBAGENT + 2) },
+        ],
+      }),
+    );
+    expect(getState().subagentTurns["run-queued"]).toHaveLength(MAX_TURNS_PER_SUBAGENT);
+    expect(getState().subagentTurns["run-queued"][0].seq).toBe(3);
+    expect(getState().subagentTurns["run-queued"][MAX_TURNS_PER_SUBAGENT - 1].seq).toBe(
+      MAX_TURNS_PER_SUBAGENT + 2,
+    );
+
+    // 2. Seed an inactive direct session at the 400-turn cap; a non-detail 2-turn batch stays capped.
+    const direct400 = Array.from({ length: MAX_TURNS_PER_DIRECT_SESSION }, (_, i) =>
+      makeTurn("ds-queued", i + 1),
+    );
+    setState({ directTurns: { "ds-queued": direct400 } });
+    setState((s) => ({
+      directTurns: {
+        ...s.directTurns,
+        "ds-queued": [
+          ...(s.directTurns["ds-queued"] ?? []),
+          makeTurn("ds-queued", MAX_TURNS_PER_DIRECT_SESSION + 1),
+          makeTurn("ds-queued", MAX_TURNS_PER_DIRECT_SESSION + 2),
+        ],
+      },
+    }));
+    expect(getState().directTurns["ds-queued"]).toHaveLength(MAX_TURNS_PER_DIRECT_SESSION);
+    expect(getState().directTurns["ds-queued"][0].seq).toBe(3);
+
+    // 3. Explicit detail loads remain untruncated even without an active ID set.
+    const fullSub = Array.from({ length: 450 }, (_, i) => makeTurn("run-explicit", i + 1));
+    setSubagentTurnsDetail("run-explicit", fullSub);
+    expect(getState().subagentTurns["run-explicit"]).toHaveLength(450);
+    expect(getState().subagentTurns["run-explicit"][0].seq).toBe(1);
+
+    const fullDirect = Array.from({ length: 450 }, (_, i) => makeTurn("ds-explicit", i + 1));
+    setDirectTurnsDetail("ds-explicit", fullDirect);
+    expect(getState().directTurns["ds-explicit"]).toHaveLength(450);
+    expect(getState().directTurns["ds-explicit"][0].seq).toBe(1);
+
+    const fullBrain = Array.from({ length: 450 }, (_, i) => makeBrainEvent("brain-explicit", i + 1));
+    setBrainEventsDetail("brain-explicit", fullBrain);
+    expect(getState().brainEvents["brain-explicit"]).toHaveLength(450);
+    expect(getState().brainEvents["brain-explicit"][0].seq).toBe(1);
   });
 
   it("evicts turn maps by access-order LRU without pre-trimming and preserves the currently open run", () => {

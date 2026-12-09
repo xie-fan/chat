@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   getActiveDirectSessionId,
   setActiveDirectSessionId,
+  setDirectTurnsDetail,
   setState,
   useAppStore,
 } from "../../store";
@@ -145,11 +146,7 @@ export default function AcpWorkspaceView() {
     setPermPolicy(activeSession.permission_policy || "auto_read");
     void hostBridge
       .getDirectTurns(activeSession.id)
-      .then((rows) =>
-        setState((cur) => ({
-          directTurns: { ...cur.directTurns, [activeSession.id]: rows },
-        })),
-      )
+      .then((rows) => setDirectTurnsDetail(activeSession.id, rows))
       .catch(() => {});
   }, [desktop, activeSession?.id, activeAgent?.default_model]);
 
