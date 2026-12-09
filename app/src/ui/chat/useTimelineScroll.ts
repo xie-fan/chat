@@ -24,10 +24,18 @@ export function useTimelineScroll({
   bottomStickKey,
 }: UseTimelineScrollOptions) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
   const jumpRequest = useRef(0);
+  const alignTokenRef = useRef(0);
+  const refineTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const jumpingRef = useRef(false);
   const programmaticScrollRef = useRef(false);
+  const lastProgrammaticScrollTopRef = useRef<number | null>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const scrollMarginRef = useRef(0);
+  const prevScrollMarginRef = useRef(0);
   const [flashId, setFlashId] = useState<string | null>(null);
   const [pendingJumpTarget, setPendingJumpTarget] = useState<{
     id: string;
@@ -40,12 +48,55 @@ export function useTimelineScroll({
   const prevConvIdRef = useRef(convId);
   const prevFirstIdRef = useRef<string | null>(displayMsgs[0]?.id ?? null);
 
+  const cancelPendingJumpAlign = useCallback(() => {
+    alignTokenRef.current++;
+    if (refineTimersRef.current.length > 0) {
+      for (const t of refineTimersRef.current) clearTimeout(t);
+      refineTimersRef.current = [];
+    }
+  }, []);
+
+  const measureScrollMargin = useCallback(() => {
+    const scrollEl = scrollRef.current;
+    const listEl = listRef.current;
+    const headerEl = headerRef.current;
+    let next = 0;
+    if (scrollEl && listEl) {
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const listRect = listEl.getBoundingClientRect();
+      if (listRect.height > 0 || scrollRect.height > 0 || listRect.top !== scrollRect.top) {
+        const delta = Math.round(listRect.top - scrollRect.top + scrollEl.scrollTop);
+        if (delta > 0) next = delta;
+      }
+      if (next === 0 && listEl.offsetTop > 0) {
+        next = listEl.offsetTop;
+      }
+    }
+    if (next === 0 && headerEl) {
+      const h = Math.round(headerEl.getBoundingClientRect().height || headerEl.offsetHeight || 0);
+      if (h > 0) next = h;
+    }
+    scrollMarginRef.current = next;
+    setScrollMargin((prev) => (prev === next ? prev : next));
+  }, []);
+
+  const hasMsgs = displayMsgs.length > 0;
+  useLayoutEffect(() => {
+    measureScrollMargin();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measureScrollMargin);
+    if (headerRef.current) ro.observe(headerRef.current);
+    if (scrollRef.current) ro.observe(scrollRef.current);
+    return () => ro.disconnect();
+  }, [convId, loadingMore, hasMore, hasMsgs, measureScrollMargin]);
+
   const virtualizer = useVirtualizer({
     count: displayMsgs.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ESTIMATED_ROW_HEIGHT,
     getItemKey: (index) => displayMsgsRef.current[index]?.id ?? index,
     overscan: 8,
+    scrollMargin,
     useFlushSync: false,
     initialRect: { width: 800, height: 600 },
     measureElement: (el) => {
@@ -59,6 +110,7 @@ export function useTimelineScroll({
       try {
         const adjustedOffset = Math.max(0, offset + (options.adjustments ?? 0));
         el.scrollTop = adjustedOffset;
+        lastProgrammaticScrollTopRef.current = el.scrollTop;
         el.dispatchEvent(new Event("scroll"));
       } finally {
         programmaticScrollRef.current = false;
@@ -86,17 +138,25 @@ export function useTimelineScroll({
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
     !stickBottom.current && item.start < (instance.scrollOffset ?? 0);
 
-  // 会话切换时复位贴底状态与闪烁高亮
+  // 会话切换或卸载时复位贴底状态、高亮并清理延迟跳转对齐定时器
   useEffect(() => {
     stickBottom.current = true;
     jumpingRef.current = false;
     jumpRequest.current++;
+    cancelPendingJumpAlign();
+    lastProgrammaticScrollTopRef.current = null;
     setFlashId(null);
     setPendingJumpTarget(null);
-  }, [convId]);
+    return () => {
+      cancelPendingJumpAlign();
+    };
+  }, [convId, cancelPendingJumpAlign]);
 
-  // 向上 prepend（loadMore）时按新增行数即时补偿 scrollTop，保持当前视口锚点不动
+  // 向上 prepend（loadMore）时按新增行数与顶部提示偏移变化即时补偿 scrollTop，保持当前视口锚点不动
   useLayoutEffect(() => {
+    const prevScrollMargin = prevScrollMarginRef.current;
+    prevScrollMarginRef.current = scrollMargin;
+
     if (prevConvIdRef.current !== convId) {
       prevConvIdRef.current = convId;
       prevFirstIdRef.current = displayMsgs[0]?.id ?? null;
@@ -119,11 +179,12 @@ export function useTimelineScroll({
     for (let i = 0; i < prependedCount; i++) {
       addedHeight += virtualizer.measurementsCache[i]?.size ?? ESTIMATED_ROW_HEIGHT;
     }
-    if (addedHeight > 0) {
-      const nextTop = el.scrollTop + addedHeight;
+    const marginDelta = scrollMargin - prevScrollMargin;
+    if (addedHeight + marginDelta !== 0) {
+      const nextTop = Math.max(0, el.scrollTop + addedHeight + marginDelta);
       virtualizer.scrollToOffset(nextTop, { align: "start" });
     }
-  }, [convId, displayMsgs, virtualizer]);
+  }, [convId, displayMsgs, scrollMargin, virtualizer]);
 
   const totalSize = virtualizer.getTotalSize();
 
@@ -131,55 +192,67 @@ export function useTimelineScroll({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!stickBottom.current || !el) return;
-    const target = el.scrollHeight > 0 ? el.scrollHeight : totalSize;
+    const target = el.scrollHeight > 0 ? el.scrollHeight : totalSize + scrollMarginRef.current;
     if (target > 0) {
       el.scrollTop = target;
+      lastProgrammaticScrollTopRef.current = el.scrollTop;
     }
-  }, [convId, displayMsgs.length, totalSize, bottomStickKey]);
+  }, [convId, displayMsgs.length, totalSize, scrollMargin, bottomStickKey]);
 
   const scrollToBottom = useCallback(() => {
     stickBottom.current = true;
+    cancelPendingJumpAlign();
     const el = scrollRef.current;
     if (!el) return;
     const lastIdx = displayMsgsRef.current.length - 1;
     if (lastIdx >= 0) {
       virtualizer.scrollToIndex(lastIdx, { align: "end" });
     }
-    const target = el.scrollHeight > 0 ? el.scrollHeight : virtualizer.getTotalSize();
+    const target = el.scrollHeight > 0 ? el.scrollHeight : virtualizer.getTotalSize() + scrollMarginRef.current;
     if (target > 0) {
       el.scrollTop = target;
+      lastProgrammaticScrollTopRef.current = el.scrollTop;
     }
-  }, [virtualizer]);
+  }, [virtualizer, cancelPendingJumpAlign]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     if (programmaticScrollRef.current) return;
-    const contentHeight = Math.max(el.scrollHeight, virtualizer.getTotalSize());
+    const isProgrammaticEcho =
+      lastProgrammaticScrollTopRef.current !== null &&
+      Math.abs(el.scrollTop - lastProgrammaticScrollTopRef.current) <= 1;
+    lastProgrammaticScrollTopRef.current = null;
+    if (!isProgrammaticEcho) {
+      cancelPendingJumpAlign();
+    }
+    const contentHeight = Math.max(el.scrollHeight, virtualizer.getTotalSize() + scrollMarginRef.current);
     const viewportHeight = el.clientHeight || 600;
     stickBottom.current = contentHeight - el.scrollTop - viewportHeight < 60;
     if (el.scrollTop < 40 && hasMore && !loadingMore) {
       void onLoadMore();
     }
-  }, [hasMore, loadingMore, onLoadMore, virtualizer]);
+  }, [hasMore, loadingMore, onLoadMore, virtualizer, cancelPendingJumpAlign]);
 
-  // 基于虚拟索引滚动到目标消息并在动态行高测量稳定后按固定消息 ID 做二次对齐
+  // 基于虚拟索引滚动到目标消息并在动态行高测量稳定后按固定消息 ID 做二次对齐；
+  // 若期间用户手动滚动，则立即失效，避免把视口拉回。
   const alignToMessage = useCallback(
     (targetId: string, index: number, token: number) => {
       if (token !== jumpRequest.current || index < 0) return;
+      cancelPendingJumpAlign();
+      const alignToken = alignTokenRef.current;
       virtualizer.scrollToIndex(index, { align: "center" });
       jumpingRef.current = false;
       const refine = () => {
-        if (token !== jumpRequest.current) return;
+        if (token !== jumpRequest.current || alignToken !== alignTokenRef.current) return;
         const curIdx = displayMsgsRef.current.findIndex((m) => m.id === targetId);
         if (curIdx >= 0) {
           virtualizer.scrollToIndex(curIdx, { align: "center" });
         }
       };
-      setTimeout(refine, 60);
-      setTimeout(refine, 240);
+      refineTimersRef.current = [setTimeout(refine, 60), setTimeout(refine, 240)];
     },
-    [virtualizer],
+    [virtualizer, cancelPendingJumpAlign],
   );
 
   // 当 fetchRangeForJump 把目标消息合入 displayMsgs 后，消费待定位目标
@@ -199,6 +272,7 @@ export function useTimelineScroll({
   const jumpToMessage = useCallback(
     async (id: string, seq: number) => {
       const token = ++jumpRequest.current;
+      cancelPendingJumpAlign();
       stickBottom.current = false;
       jumpingRef.current = true;
       setPendingJumpTarget(null);
@@ -223,13 +297,16 @@ export function useTimelineScroll({
         if (token === jumpRequest.current) setFlashId(null);
       }, 2600);
     },
-    [fetchRangeForJump, alignToMessage],
+    [fetchRangeForJump, alignToMessage, cancelPendingJumpAlign],
   );
 
   return {
     scrollRef,
+    headerRef,
+    listRef,
     virtualizer,
     totalSize,
+    scrollMargin,
     flashId,
     onScroll,
     scrollToBottom,

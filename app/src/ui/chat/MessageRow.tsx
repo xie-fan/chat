@@ -62,6 +62,8 @@ export interface MessageRowProps {
   isEmojiPickOpen: boolean;
   isPinned: boolean;
   isPollBusy: boolean;
+  visitId?: number;
+  isVisitActive?: (id: number) => boolean;
   isSupervisorMsg: boolean;
   isSupervisorSender: boolean;
   visibleSubagentRefs: SubagentRefView[];
@@ -113,6 +115,8 @@ const MessageRow = memo(function MessageRow({
   isEmojiPickOpen,
   isPinned,
   isPollBusy,
+  visitId,
+  isVisitActive,
   isSupervisorMsg,
   isSupervisorSender,
   visibleSubagentRefs,
@@ -477,7 +481,7 @@ const MessageRow = memo(function MessageRow({
                       );
                     })()}
                   {m.attachment && m.kind === "audio" && (
-                    <AudioBubble att={m.attachment} recalledUrl={recalledUrl} />
+                    <AudioBubble att={m.attachment} recalledUrl={recalledUrl} persistOnUnmount />
                   )}
                   {m.attachment && m.kind === "file" && (
                     <div
@@ -562,6 +566,8 @@ const MessageRow = memo(function MessageRow({
                       busy={isPollBusy}
                       setBusy={(v) => onSetPollBusy(m.id, v)}
                       onErr={onSetMutErr}
+                      visitId={visitId}
+                      isVisitActive={isVisitActive}
                     />
                   ) : (
                     showText(m) &&

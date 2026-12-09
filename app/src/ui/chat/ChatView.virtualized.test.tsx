@@ -360,10 +360,16 @@ describe("ChatView virtualized timeline & isolated typing", () => {
           );
         });
 
-        // Let initial mount async effects (e.g. /info, /friends) settle before capturing baseline render counts
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 20));
-        });
+        // Let initial mount async effects (e.g. /info, /friends, auth check) settle before capturing baseline render counts
+        let lastCounts = "";
+        for (let attempt = 0; attempt < 10; attempt++) {
+          await act(async () => {
+            await new Promise((r) => setTimeout(r, 25));
+          });
+          const curCounts = `${appRenders}:${screenRenders}:${convListRenders}:${timelineRenders}`;
+          if (curCounts === lastCounts) break;
+          lastCounts = curCounts;
+        }
 
         const baseApp = appRenders;
         const baseScreen = screenRenders;
@@ -778,7 +784,7 @@ describe("ChatView virtualized timeline & isolated typing", () => {
     const root = createRoot(host);
     try {
       await act(async () => {
-        root.render(<AudioBubble att={att} />);
+        root.render(<AudioBubble att={att} persistOnUnmount />);
       });
 
       const playBtn = host.querySelector(".voice-play") as HTMLButtonElement;
@@ -810,7 +816,7 @@ describe("ChatView virtualized timeline & isolated typing", () => {
 
       // Remount when scrolled back -> still playing at 60% without creating a second Audio
       await act(async () => {
-        root.render(<AudioBubble att={att} />);
+        root.render(<AudioBubble att={att} persistOnUnmount />);
       });
       expect(instances.length).toBe(1);
       const remountedBtn = host.querySelector(".voice-play") as HTMLButtonElement;
@@ -881,6 +887,365 @@ describe("ChatView virtualized timeline & isolated typing", () => {
     } finally {
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+
+  it("pauses AudioBubble on unmount when persistOnUnmount is false (e.g. closing files panel)", async () => {
+    const att: AttachmentView = {
+      id: "voice-panel-1",
+      file_name: "panel.ogg",
+      mime: "audio/ogg",
+      size: 8000,
+      duration_ms: 8000,
+    };
+
+    vi.spyOn(files, "access").mockResolvedValue({
+      url: "https://example.test/panel.ogg",
+      expiresAt: Date.now() + 300_000,
+    });
+
+    class FakeAudio extends EventTarget {
+      src = "";
+      preload = "";
+      paused = true;
+      ended = false;
+      currentTime = 0;
+      duration = 8;
+      pauseCalls = 0;
+      play = vi.fn(async () => {
+        this.paused = false;
+        this.dispatchEvent(new Event("play"));
+      });
+      pause = vi.fn(() => {
+        this.pauseCalls++;
+        this.paused = true;
+        this.dispatchEvent(new Event("pause"));
+      });
+    }
+
+    const instances: FakeAudio[] = [];
+    vi.stubGlobal(
+      "Audio",
+      class extends FakeAudio {
+        constructor() {
+          super();
+          instances.push(this);
+        }
+      },
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<AudioBubble att={att} />);
+      });
+
+      const playBtn = host.querySelector(".voice-play") as HTMLButtonElement;
+      await act(async () => {
+        playBtn.click();
+      });
+
+      await vi.waitFor(() => expect(instances.length).toBe(1));
+      const audio = instances[0];
+      expect(audio.paused).toBe(false);
+
+      // Closing files panel unmounts AudioBubble (persistOnUnmount defaults to false) -> pauses immediately
+      await act(async () => {
+        root.render(<div />);
+      });
+      expect(audio.paused).toBe(true);
+      expect(audio.pauseCalls).toBe(1);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("isolates PollCard vote requests across A -> B -> A switch so stale failures do not clear busy or set error", async () => {
+    const convA = makeConv("c1", 1);
+    const convB = makeConv("c2", 1);
+    const pollMsg = makeMessage("c1", 1, {
+      id: "m-poll-visit",
+      kind: "poll",
+      content: "Dinner?",
+      poll: {
+        question: "Dinner?",
+        allow_multiple: false,
+        anonymous: false,
+        closed_at: null,
+        expired: false,
+        expires_at: null,
+        version: 1,
+        total_voters: 0,
+        my_option_ids: [],
+        options: [{ id: "opt-1", index: 0, label: "Sushi", count: 0, voters: [] }],
+      },
+    });
+    const updatedPollMsg: MessageView = {
+      ...pollMsg,
+      edit_version: 1,
+      poll: {
+        ...pollMsg.poll!,
+        version: 2,
+        total_voters: 1,
+        my_option_ids: ["opt-1"],
+        options: [{ id: "opt-1", index: 0, label: "Sushi", count: 1, voters: ["u1"] }],
+      },
+    };
+
+    const deferreds: Array<{
+      resolve: (m: MessageView) => void;
+      reject: (e: Error) => void;
+    }> = [];
+    vi.spyOn(polls, "vote").mockImplementation(
+      () =>
+        new Promise<MessageView>((resolve, reject) => {
+          deferreds.push({ resolve, reject });
+        }),
+    );
+
+    setState({
+      me: { id: "u1", username: "alice", display_name: "Alice", role: "user", last_seen_at: null },
+      conversations: [convA, convB],
+      activeConv: "c1",
+      messages: { c1: [pollMsg], c2: [makeMessage("c2", 1)] },
+      hasMore: { c1: false, c2: false },
+      historyLoaded: { c1: true, c2: true },
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<ChatView />);
+      });
+
+      // Visit 1 in conv A: click vote (Request 1 starts)
+      const opt1 = host.querySelector(".poll-opt") as HTMLButtonElement;
+      expect(opt1).not.toBeNull();
+      await act(async () => {
+        opt1.click();
+      });
+      expect(deferreds.length).toBe(1);
+      expect(opt1.disabled).toBe(true);
+
+      // Switch to conv B, then back to conv A (Visit 2 in conv A)
+      await act(async () => {
+        setState({ activeConv: "c2" });
+      });
+      await act(async () => {
+        setState({ activeConv: "c1" });
+      });
+
+      // Visit 2 in conv A: button is enabled; click vote (Request 2 starts)
+      const opt2 = host.querySelector(".poll-opt") as HTMLButtonElement;
+      expect(opt2).not.toBeNull();
+      expect(opt2.disabled).toBe(false);
+      await act(async () => {
+        opt2.click();
+      });
+      expect(deferreds.length).toBe(2);
+      expect(opt2.disabled).toBe(true);
+
+      // Request 1 from Visit 1 fails -> must NOT re-enable Visit 2's button or show stale error
+      await act(async () => {
+        deferreds[0].reject(new Error("stale visit 1 error"));
+      });
+      expect((host.querySelector(".poll-opt") as HTMLButtonElement).disabled).toBe(true);
+      expect(host.textContent).not.toContain("stale visit 1 error");
+
+      // Request 2 from Visit 2 succeeds -> updates poll, clears busy, still no stale error
+      await act(async () => {
+        deferreds[1].resolve(updatedPollMsg);
+      });
+      expect((host.querySelector(".poll-opt") as HTMLButtonElement).disabled).toBe(false);
+      expect(host.textContent).not.toContain("stale visit 1 error");
+      expect(getState().messages.c1?.[0]?.poll?.total_voters).toBe(1);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("cancels delayed secondary jump alignment when the user manually scrolls away", async () => {
+    vi.useFakeTimers();
+    try {
+      const msgs = Array.from({ length: 120 }, (_, i) => makeMessage("c1", i + 1));
+      let exposedJump: ((id: string, seq: number) => Promise<void>) | null = null;
+      let exposedVirtualizer: ReturnType<typeof useTimelineScroll>["virtualizer"] | null = null;
+
+      function Harness() {
+        const { scrollRef, virtualizer, onScroll, jumpToMessage } = useTimelineScroll({
+          convId: "c1",
+          displayMsgs: msgs,
+          hasMore: false,
+          loadingMore: false,
+          onLoadMore: async () => 0,
+          fetchRangeForJump: async () => true,
+          bottomStickKey: "",
+        });
+        exposedJump = jumpToMessage;
+        exposedVirtualizer = virtualizer;
+        return <div className="msg-scroll" ref={scrollRef} onScroll={onScroll} style={{ height: 600 }} />;
+      }
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      try {
+        await act(async () => {
+          root.render(<Harness />);
+        });
+        const scrollEl = host.querySelector(".msg-scroll") as HTMLDivElement;
+        Object.defineProperty(scrollEl, "clientHeight", { configurable: true, value: 600 });
+        Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, value: 8160 });
+
+        const scrollSpy = vi.spyOn(exposedVirtualizer!, "scrollToIndex");
+
+        await act(async () => {
+          await exposedJump!("m-40", 40);
+        });
+        expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+        // User manually scrolls to a different position before the 60ms/240ms refine timers fire
+        scrollEl.scrollTop = 500;
+        await act(async () => {
+          scrollEl.dispatchEvent(new Event("scroll"));
+        });
+
+        // Advance past both 60ms and 240ms refine timers
+        await act(async () => {
+          vi.advanceTimersByTime(300);
+        });
+
+        // Secondary alignment must have been cancelled and viewport must remain at user's scrollTop
+        expect(scrollSpy).toHaveBeenCalledTimes(1);
+        expect(scrollEl.scrollTop).toBe(500);
+      } finally {
+        await act(async () => root.unmount());
+        host.remove();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("includes top header/loading skeleton height as virtualizer scrollMargin", async () => {
+    const msgs = Array.from({ length: 40 }, (_, i) => makeMessage("c1", i + 1));
+    let exposedMargin = -1;
+    let firstItemStart = -1;
+
+    function Harness({ loadingMore }: { loadingMore: boolean }) {
+      const { scrollRef, headerRef, listRef, virtualizer, scrollMargin, onScroll } = useTimelineScroll({
+        convId: "c1",
+        displayMsgs: msgs,
+        hasMore: true,
+        loadingMore,
+        onLoadMore: async () => 0,
+        fetchRangeForJump: async () => true,
+        bottomStickKey: "",
+      });
+      exposedMargin = scrollMargin;
+      const items = virtualizer.getVirtualItems();
+      firstItemStart = items[0]?.start ?? -1;
+      return (
+        <div className="msg-scroll" ref={scrollRef} onScroll={onScroll} style={{ height: 600 }}>
+          <div ref={headerRef} data-testid="hdr">
+            {loadingMore ? "加载历史…" : null}
+          </div>
+          <div ref={listRef} data-testid="lst" style={{ position: "relative" }}>
+            {items.map((it) => (
+              <div
+                key={it.key}
+                data-vindex={it.index}
+                style={{ transform: `translateY(${it.start - scrollMargin}px)` }}
+              />
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<Harness loadingMore={false} />);
+      });
+      const hdr = host.querySelector('[data-testid="hdr"]') as HTMLDivElement;
+      vi.spyOn(hdr, "getBoundingClientRect").mockReturnValue({
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 800,
+        bottom: 120,
+        width: 800,
+        height: 120,
+        toJSON: () => ({}),
+      });
+
+      await act(async () => {
+        root.render(<Harness loadingMore={true} />);
+      });
+
+      expect(exposedMargin).toBe(120);
+      // Item 0's virtual start includes scrollMargin (120), while its DOM translateY subtracts scrollMargin (0px)
+      expect(firstItemStart).toBeGreaterThanOrEqual(120);
+      const item0 = host.querySelector('[data-vindex="0"]') as HTMLDivElement | null;
+      if (item0) {
+        expect(item0.style.transform).toBe("translateY(0px)");
+      }
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("automatically hides typing indicator in MessageTimeline after 5 seconds via expiry timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const conv = makeConv("c1", 1);
+      const msgs = [makeMessage("c1", 1)];
+      setState({
+        me: { id: "u1", username: "alice", display_name: "Alice", role: "user", last_seen_at: null },
+        conversations: [conv],
+        activeConv: "c1",
+        messages: { c1: msgs },
+        hasMore: { c1: false },
+        historyLoaded: { c1: true },
+        typing: {
+          c1: {
+            user: { id: "u2", username: "bob", display_name: "Bob", role: "user", last_seen_at: null },
+            ts: Date.now(),
+          },
+        },
+      });
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      try {
+        await act(async () => {
+          root.render(<ChatView />);
+        });
+        expect(host.textContent).toContain("Bob 正在输入…");
+
+        // Advance 5000ms without any external store update -> timer fires and hides indicator
+        await act(async () => {
+          vi.advanceTimersByTime(5000);
+        });
+        expect(host.textContent).not.toContain("Bob 正在输入…");
+      } finally {
+        await act(async () => root.unmount());
+        host.remove();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

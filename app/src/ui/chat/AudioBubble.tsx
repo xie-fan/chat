@@ -10,6 +10,7 @@ import { audioBubbleWidth, formatVoiceDuration } from "./voice";
  */
 let activeAudio: HTMLAudioElement | null = null;
 let activeId: string | null = null;
+let activeOwner: object | null = null;
 let activeCleanup: (() => void) | null = null;
 let playSeq = 0;
 const savedTime = new Map<string, number>();
@@ -41,6 +42,7 @@ function detachActive(preserveTime: boolean) {
   const prevCleanup = activeCleanup;
   activeAudio = null;
   activeId = null;
+  activeOwner = null;
   activeCleanup = null;
   prevCleanup?.();
   if (prevAudio) {
@@ -82,9 +84,19 @@ function createAudioElement(): HTMLAudioElement {
   return document.createElement("audio");
 }
 
-export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView; recalledUrl?: string }) {
+export default function AudioBubble({
+  att,
+  recalledUrl,
+  persistOnUnmount = false,
+}: {
+  att: AttachmentView;
+  recalledUrl?: string;
+  persistOnUnmount?: boolean;
+}) {
   const acquiring = useRef(false);
   const mounted = useRef(true);
+  const instanceToken = useRef({});
+  const pendingSeqRef = useRef<number | null>(null);
   const access = useAttachmentAccess(att.recalled ? undefined : att.id);
   const duration = att.duration_ms ?? 0;
   const [state, setState] = useState(() => readPlaybackState(att.id, duration));
@@ -98,8 +110,17 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
     return () => {
       mounted.current = false;
       unsub();
+      if (!persistOnUnmount) {
+        if (pendingSeqRef.current !== null && pendingSeqRef.current === playSeq) {
+          playSeq++;
+        }
+        pendingSeqRef.current = null;
+        if (activeId === att.id && activeOwner === instanceToken.current) {
+          detachActive(false);
+        }
+      }
     };
-  }, [att.id, duration]);
+  }, [att.id, duration, persistOnUnmount]);
 
   const toggle = async () => {
     if (acquiring.current) return;
@@ -108,6 +129,7 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
       return;
     }
     const seq = ++playSeq;
+    pendingSeqRef.current = seq;
     const cached = access && access.expiresAt > Date.now() ? access.url : undefined;
     acquiring.current = true;
     setError(false);
@@ -115,11 +137,12 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
       // 通常已有预取的票据，可在点击事件内直接调用 play。停留过久则临时续签。
       let url = att.recalled ? recalledUrl : cached;
       if (!att.recalled && !url) url = (await files.access(att.id)).url;
-      if (!url || seq !== playSeq) return;
+      if (!url || seq !== playSeq || (!persistOnUnmount && !mounted.current)) return;
 
       let el: HTMLAudioElement;
       if (activeId === att.id && activeAudio) {
         el = activeAudio;
+        activeOwner = instanceToken.current;
         if (el.src !== url) {
           const time = el.currentTime || savedTime.get(att.id) || 0;
           el.src = url;
@@ -158,6 +181,7 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
         el.addEventListener("ended", onEnd);
         activeAudio = el;
         activeId = id;
+        activeOwner = instanceToken.current;
         activeCleanup = () => {
           el.removeEventListener("timeupdate", onTime);
           el.removeEventListener("play", onPlay);
@@ -176,6 +200,7 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
         setError(true);
       }
     } finally {
+      if (pendingSeqRef.current === seq) pendingSeqRef.current = null;
       acquiring.current = false;
     }
   };

@@ -28,6 +28,8 @@ export default function PollCard({
   busy,
   setBusy,
   onErr,
+  visitId,
+  isVisitActive,
 }: {
   m: MessageView;
   conv: ConversationView;
@@ -35,6 +37,8 @@ export default function PollCard({
   busy: boolean;
   setBusy: (v: boolean) => void;
   onErr: (msg: string | null) => void;
+  visitId?: number;
+  isVisitActive?: (id: number) => boolean;
 }) {
   const meId = useAppSelector((s) => s.me?.id);
   const meDisplayName = useAppSelector((s) => s.me?.display_name);
@@ -48,17 +52,21 @@ export default function PollCard({
     owner.current = token;
     inflight.current = false;
     return () => { if (owner.current === token) owner.current = null; };
-  }, [m.id, conv.id, gen]);
+  }, [m.id, conv.id, gen, visitId]);
 
-  const isSameConvSession = () => gen === session() && getState().activeConv === conv.id;
-  const current = (token: object | null) => token != null && owner.current === token && isSameConvSession();
+  const isSameVisit = (reqVisitId: number | undefined) =>
+    gen === session() &&
+    getState().activeConv === conv.id &&
+    (isVisitActive && reqVisitId !== undefined ? isVisitActive(reqVisitId) : true);
+  const current = (token: object | null) =>
+    token != null && owner.current === token && isSameVisit(visitId);
   const refresh = async (token: object | null) => {
     const page = await msgs.refresh(conv.id, [m.id]);
     if (current(token)) setState((st) => applyRefreshed(st, conv.id, page.messages));
   };
-  const refreshForSession = async () => {
+  const refreshForVisit = async (reqVisitId: number | undefined) => {
     const page = await msgs.refresh(conv.id, [m.id]);
-    if (isSameConvSession()) setState((st) => applyRefreshed(st, conv.id, page.messages));
+    if (isSameVisit(reqVisitId)) setState((st) => applyRefreshed(st, conv.id, page.messages));
   };
   useEffect(() => {
     if (!p?.expires_at || p.expired || p.closed_at) return;
@@ -68,7 +76,7 @@ export default function PollCard({
       setNow(Date.now());
       void refresh(token).catch(() => {});
     });
-  }, [m.id, conv.id, gen, p?.expires_at, p?.expired, p?.closed_at]);
+  }, [m.id, conv.id, gen, visitId, p?.expires_at, p?.expired, p?.closed_at]);
 
   if (!p) return null;
   const expired = p.expired || (!!p.expires_at && Date.parse(p.expires_at) <= Math.max(now, Date.now()));
@@ -83,6 +91,7 @@ export default function PollCard({
 
   const submit = async (ids: string[]) => {
     const token = owner.current;
+    const reqVisitId = visitId;
     if (busy || inflight.current || closed || !current(token)) return;
     if (p.expires_at && Date.parse(p.expires_at) <= Date.now()) { setNow(Date.now()); return; }
     inflight.current = true;
@@ -90,16 +99,16 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.vote(m.id, ids, newClientId());
-      if (isSameConvSession()) setState((st) => applyUpdatedMessage(st, v));
+      if (isSameVisit(reqVisitId)) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
-      if (!isSameConvSession()) return;
+      if (!isSameVisit(reqVisitId)) return;
       if (e instanceof ApiError && e.status === 409) {
-        await refreshForSession().catch(() => {});
+        await refreshForVisit(reqVisitId).catch(() => {});
       }
-      if (isSameConvSession()) onErr(e instanceof Error ? e.message : "投票失败");
+      if (isSameVisit(reqVisitId)) onErr(e instanceof Error ? e.message : "投票失败");
     } finally {
       if (owner.current === token) inflight.current = false;
-      if (isSameConvSession()) setBusy(false);
+      if (isSameVisit(reqVisitId)) setBusy(false);
     }
   };
 
@@ -116,6 +125,7 @@ export default function PollCard({
 
   const close = async () => {
     const token = owner.current;
+    const reqVisitId = visitId;
     if (busy || inflight.current || closed || !current(token)) return;
     if (!window.confirm("关闭投票？关闭后不可再投，结果仍可查看")) return;
     inflight.current = true;
@@ -123,14 +133,14 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.close(m.id, newClientId());
-      if (isSameConvSession()) setState((st) => applyUpdatedMessage(st, v));
+      if (isSameVisit(reqVisitId)) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
-      if (!isSameConvSession()) return;
-      if (e instanceof ApiError && e.status === 409) await refreshForSession().catch(() => {});
-      if (isSameConvSession()) onErr(e instanceof Error ? e.message : "关闭失败");
+      if (!isSameVisit(reqVisitId)) return;
+      if (e instanceof ApiError && e.status === 409) await refreshForVisit(reqVisitId).catch(() => {});
+      if (isSameVisit(reqVisitId)) onErr(e instanceof Error ? e.message : "关闭失败");
     } finally {
       if (owner.current === token) inflight.current = false;
-      if (isSameConvSession()) setBusy(false);
+      if (isSameVisit(reqVisitId)) setBusy(false);
     }
   };
 

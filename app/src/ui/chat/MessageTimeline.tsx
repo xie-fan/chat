@@ -1,4 +1,4 @@
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { supervisors } from "../../api";
@@ -39,6 +39,7 @@ import { useTimelineScroll } from "./useTimelineScroll";
 const EMPTY_MSGS: MessageView[] = [];
 const EMPTY_REPLIES: never[] = [];
 const EMPTY_APPROVALS: SupervisorApprovalView[] = [];
+let nextTimelineVisitId = 0;
 
 export interface MessageTimelineProps {
   conv: ConversationView;
@@ -138,18 +139,43 @@ const MessageTimeline = memo(
 
     const [pollBusy, setPollBusy] = useState<Record<string, boolean>>({});
     const [starterSummary, setStarterSummary] = useState<SupervisorSummaryView | null>(null);
+    const [typingTick, setTypingTick] = useState(0);
+
+    const activeVisitIdRef = useRef(0);
+    const visitConvRef = useRef<string | null>(null);
+    if (visitConvRef.current !== conv.id) {
+      visitConvRef.current = conv.id;
+      activeVisitIdRef.current = ++nextTimelineVisitId;
+    }
+    const visitId = activeVisitIdRef.current;
+    const isVisitActive = useCallback((id: number) => activeVisitIdRef.current === id, []);
 
     const handleSetPollBusy = useCallback((msgId: string, busy: boolean) => {
       setPollBusy((b) => (b[msgId] === busy ? b : { ...b, [msgId]: busy }));
     }, []);
 
-    // 切换会话或离开聊天页时清空投票忙碌态并停止正在播放的语音
+    // 切换会话或离开聊天页时清空投票忙碌态、失效旧会话访问并停止正在播放的语音
     useEffect(() => {
+      const currentVisit = visitId;
+      activeVisitIdRef.current = currentVisit;
       setPollBusy({});
       return () => {
+        if (activeVisitIdRef.current === currentVisit) {
+          activeVisitIdRef.current = 0;
+        }
         stopActiveAudio();
       };
-    }, [conv.id]);
+    }, [visitId]);
+
+    // 输入提示 5 秒到期定时器（迁移自 #48），无需外部 store 触发即可自动隐藏
+    const typingTs = typing?.ts;
+    useEffect(() => {
+      if (typingTs == null) return;
+      const remaining = typingTs + 5000 - Date.now();
+      if (remaining <= 0) return;
+      const timer = setTimeout(() => setTypingTick((n) => n + 1), remaining);
+      return () => clearTimeout(timer);
+    }, [typingTs, typingTick]);
 
     // 空会话主管欢迎卡片的摘要拉取
     const activeConvMsgCount = msgs.length;
@@ -332,8 +358,11 @@ const MessageTimeline = memo(
 
     const {
       scrollRef,
+      headerRef,
+      listRef,
       virtualizer,
       totalSize,
+      scrollMargin,
       flashId,
       onScroll,
       scrollToBottom,
@@ -374,13 +403,15 @@ const MessageTimeline = memo(
 
     return (
       <div className="msg-scroll chat-dot-bg" ref={scrollRef} onScroll={onScroll}>
-        {loadingMore && (
-          <>
-            <div className="msg-sys">加载历史…</div>
-            <Skeleton rows={2} />
-          </>
-        )}
-        {!hasMore && msgs.length > 0 && <div className="msg-sys">— 没有更多了 —</div>}
+        <div ref={headerRef} className="msg-timeline-header" data-testid="msg-timeline-header">
+          {loadingMore && (
+            <>
+              <div className="msg-sys">加载历史…</div>
+              <Skeleton rows={2} />
+            </>
+          )}
+          {!hasMore && msgs.length > 0 && <div className="msg-sys">— 没有更多了 —</div>}
+        </div>
 
         {showSupervisorStarter ? (
           (() => {
@@ -464,6 +495,7 @@ const MessageTimeline = memo(
           })()
         ) : (
           <div
+            ref={listRef}
             className="msg-virtual-list"
             data-testid="msg-virtual-list"
             style={{
@@ -501,7 +533,7 @@ const MessageTimeline = memo(
                     top: 0,
                     left: 0,
                     width: "100%",
-                    transform: `translateY(${vItem.start}px)`,
+                    transform: `translateY(${vItem.start - scrollMargin}px)`,
                     display: "flow-root",
                   }}
                 >
@@ -518,6 +550,8 @@ const MessageTimeline = memo(
                     isEmojiPickOpen={emojiPick === m.id}
                     isPinned={pinnedIds.has(m.id)}
                     isPollBusy={!!pollBusy[m.id]}
+                    visitId={visitId}
+                    isVisitActive={isVisitActive}
                     isSupervisorMsg={isSupervisorMsg}
                     isSupervisorSender={isSupervisorSender}
                     visibleSubagentRefs={visibleSubagentRefs}
