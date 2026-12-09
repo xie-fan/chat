@@ -831,6 +831,7 @@ mod tests {
             .insert_pending_reply(&PendingReply {
                 id: "pr-keep".into(),
                 conversation_id: "conv-1".into(),
+                brain_run_id: None,
                 source_client_msg_id: "cm-src".into(),
                 reply_to_server_msg_id: None,
                 server_msg_id: None,

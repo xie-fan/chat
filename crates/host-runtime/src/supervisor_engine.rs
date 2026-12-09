@@ -1184,6 +1184,14 @@ impl SupervisorEngine {
         };
         let mut recovered = 0usize;
         for item in items {
+            if self
+                .store
+                .is_wakeup_already_finalized(&item.id)
+                .unwrap_or(false)
+            {
+                let _ = self.store.delete_pending_wakeup(&item.id);
+                continue;
+            }
             match serde_json::from_str::<WakeupRequest>(&item.request_json) {
                 Ok(req) => {
                     let already_in_flight = {
@@ -1307,6 +1315,33 @@ impl SupervisorEngine {
         let _conv_guard = conv_lock.lock().await;
         if self.is_shutting_down() {
             return Err("supervisor engine shutting down".into());
+        }
+        if self
+            .store
+            .is_wakeup_already_finalized(&brain_run_id)
+            .unwrap_or(false)
+        {
+            let _ = self.store.delete_pending_wakeup(&brain_run_id);
+            if let Ok(Some(existing)) = self.store.get_brain_run(&brain_run_id) {
+                return Ok(existing);
+            }
+            return Ok(BrainRun {
+                id: brain_run_id,
+                conversation_id: req.conversation_id,
+                trigger_kind: req.trigger_kind,
+                source_client_msg_id: (!req.source_client_msg_id.is_empty())
+                    .then_some(req.source_client_msg_id),
+                source_server_msg_id: req.source_server_msg_id,
+                status: "completed".into(),
+                resumed: false,
+                model: String::new(),
+                thinking_requested: String::new(),
+                thinking_actual: String::new(),
+                final_text: None,
+                error_text: None,
+                started_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+            });
         }
 
         let cfg = self.store.config().unwrap_or_default();
@@ -1657,19 +1692,9 @@ impl SupervisorEngine {
                 let trimmed = out.final_text.trim().to_string();
                 run.final_text = (!trimmed.is_empty()).then(|| trimmed.clone());
                 run.finished_at = Some(Utc::now().to_rfc3339());
-                let _ = self.store.upsert_brain_run(&run);
-                if !trimmed.is_empty() {
-                    let _ = self.store.append_brain_event(
-                        &brain_run_id,
-                        &req.conversation_id,
-                        "final_text",
-                        &json!({ "text": trimmed }),
-                    );
-                }
-                self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
-
-                // ADR-003 自动兜底：聊天/子代理完成触发且未显式 post_message -> 自动分块落库并附带 subagent_refs
+                // ADR-003 自动兜底：聊天/子代理完成触发且未显式 post_message -> 自动分块并与 brain_run/pending_wakeups 清理原子落库
                 let tools = self.tools();
+                let mut auto_replies = Vec::new();
                 if is_chat_trigger && !out.cancelled && !tools.posted_to_source_conv(&brain_run_id)
                 {
                     let mut ref_ids = tools.dispatched_run_ids(&brain_run_id);
@@ -1686,7 +1711,29 @@ impl SupervisorEngine {
                         String::new()
                     };
                     if !fallback_text.is_empty() {
-                        self.enqueue_auto_reply(&req, &fallback_text, &ref_ids).await;
+                        auto_replies = self.build_auto_replies(
+                            &req,
+                            &brain_run_id,
+                            "sup-auto",
+                            &fallback_text,
+                            &ref_ids,
+                        );
+                    }
+                }
+                let delete_pending_wakeup = !out.cancelled || !self.is_shutting_down();
+                let inserted_reply_indices = self
+                    .store
+                    .finalize_brain_run_with_replies(
+                        &run,
+                        (!trimmed.is_empty()).then_some(trimmed.as_str()),
+                        &mut auto_replies,
+                        delete_pending_wakeup,
+                    )
+                    .unwrap_or_default();
+                self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
+                for idx in inserted_reply_indices {
+                    if let Some(reply) = auto_replies.get(idx).cloned() {
+                        self.notify_local_reply(reply).await;
                     }
                 }
                 if let Some(ref did) = active_del_id {
@@ -1719,7 +1766,23 @@ impl SupervisorEngine {
         run.status = "failed".into();
         run.error_text = Some(err.clone());
         run.finished_at = Some(Utc::now().to_rfc3339());
-        let _ = self.store.upsert_brain_run(&run);
+        let mut err_replies = if emit_visible_reply && !self.tools().posted_to_source_conv(&run.id)
+        {
+            let text = format!("⚠️ 主管执行失败：{err}");
+            self.build_auto_replies(req, &run.id, "sup-err", &text, &req.extra_subagent_refs)
+        } else {
+            Vec::new()
+        };
+        let delete_pending_wakeup = !self.is_shutting_down();
+        let inserted_reply_indices = self
+            .store
+            .finalize_brain_run_with_replies(
+                &run,
+                None,
+                &mut err_replies,
+                delete_pending_wakeup,
+            )
+            .unwrap_or_default();
         self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
         self.emit_step(
             &req.conversation_id,
@@ -1729,10 +1792,10 @@ impl SupervisorEngine {
             Some(err.clone()),
             true,
         );
-        if emit_visible_reply && !self.tools().posted_to_source_conv(&run.id) {
-            let text = format!("⚠️ 主管执行失败：{err}");
-            self.enqueue_auto_reply(req, &text, &req.extra_subagent_refs)
-                .await;
+        for idx in inserted_reply_indices {
+            if let Some(reply) = err_replies.get(idx).cloned() {
+                self.notify_local_reply(reply).await;
+            }
         }
         if req.trigger_kind == "delegation" && !req.source_client_msg_id.trim().is_empty() {
             let cb = { self.bridge.lock().unwrap().on_delegation_done.clone() };
@@ -1749,7 +1812,14 @@ impl SupervisorEngine {
         Err(err)
     }
 
-    async fn enqueue_auto_reply(&self, req: &WakeupRequest, text: &str, ref_ids: &[String]) {
+    fn build_auto_replies(
+        &self,
+        req: &WakeupRequest,
+        brain_run_id: &str,
+        prefix: &str,
+        text: &str,
+        ref_ids: &[String],
+    ) -> Vec<PendingReply> {
         let host_id = self.host_id();
         let mut refs = Vec::new();
         for rid in ref_ids.iter().take(20) {
@@ -1762,10 +1832,12 @@ impl SupervisorEngine {
             !req.source_client_msg_id.is_empty() && req.source_server_msg_id.is_none();
         let last_idx = chunks.len().saturating_sub(1);
         let now = Utc::now().to_rfc3339();
+        let mut out = Vec::with_capacity(chunks.len());
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let mut reply = PendingReply {
+            out.push(PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: req.conversation_id.clone(),
+                brain_run_id: (!brain_run_id.is_empty()).then(|| brain_run_id.to_string()),
                 source_client_msg_id: req.source_client_msg_id.clone(),
                 reply_to_server_msg_id: if idx == 0 {
                     req.source_server_msg_id
@@ -1775,7 +1847,7 @@ impl SupervisorEngine {
                     None
                 },
                 server_msg_id: None,
-                reply_client_msg_id: format!("sup-auto-{}-{}", Uuid::new_v4(), idx),
+                reply_client_msg_id: format!("{prefix}-{brain_run_id}-{idx}"),
                 content: chunk,
                 subagent_refs: if idx == last_idx && !refs.is_empty() {
                     Value::Array(refs.clone())
@@ -1795,15 +1867,9 @@ impl SupervisorEngine {
                 attempts: 0,
                 created_at: now.clone(),
                 updated_at: now.clone(),
-            };
-            if self
-                .store
-                .insert_pending_reply_with_echo_check(&mut reply)
-                .is_ok()
-            {
-                self.notify_local_reply(reply).await;
-            }
+            });
         }
+        out
     }
 
     fn resolve_supervisor_agent(&self, cfg: &SupervisorLocalConfig) -> Result<LocalAgent, String> {

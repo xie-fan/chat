@@ -503,6 +503,7 @@ pub struct CachedMessage {
 pub struct PendingReply {
     pub id: String,
     pub conversation_id: String,
+    pub brain_run_id: Option<String>,
     pub source_client_msg_id: String,
     pub reply_to_server_msg_id: Option<String>,
     pub server_msg_id: Option<String>,
@@ -664,6 +665,8 @@ impl HostStore {
             "ALTER TABLE pending_replies ADD COLUMN attachment_name TEXT",
             "ALTER TABLE pending_replies ADD COLUMN attachment_mime TEXT",
             "ALTER TABLE pending_replies ADD COLUMN attachment_id TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN brain_run_id TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_replies_brain_run ON pending_replies(brain_run_id)",
             "ALTER TABLE cached_messages ADD COLUMN attachment_json TEXT",
             "ALTER TABLE cached_messages ADD COLUMN reply_to_preview_json TEXT",
             "ALTER TABLE supervisor_context_messages ADD COLUMN reasoning_content TEXT",
@@ -1697,8 +1700,31 @@ impl HostStore {
         let quote_json = cached.reply_to_preview.as_ref().map(encode);
         let mut db = self.db();
         let tx = db.transaction().map_err(|e| e.to_string())?;
-        let inserted = tx
-            .execute(
+        let already_processed_by_client = if processed.dedupe_key.starts_with("server:") {
+            if let Some(cmid) = processed
+                .client_msg_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tx.query_row(
+                    "SELECT 1 FROM processed_messages WHERE client_msg_id=?1 LIMIT 1",
+                    [cmid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let inserted = if already_processed_by_client {
+            false
+        } else {
+            tx.execute(
                 "INSERT OR IGNORE INTO processed_messages VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
                     processed.dedupe_key,
@@ -1710,7 +1736,8 @@ impl HostStore {
                 ],
             )
             .map_err(|e| e.to_string())?
-            > 0;
+                > 0
+        };
         if inserted {
             tx.execute(
                 "INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -1764,6 +1791,83 @@ impl HostStore {
         self.db()
             .execute("DELETE FROM pending_wakeups WHERE id=?1", [id])
             .map_err(|e| e.to_string())
+    }
+    /// Check whether a durable wakeup (`pending_wakeups.id == brain_run.id`) has already
+    /// persisted its completion result or any outbound reply, so restart recovery stays
+    /// idempotent even if the process crashed before removing the `pending_wakeups` row.
+    pub fn is_wakeup_already_finalized(&self, wakeup_id: &str) -> Result<bool, String> {
+        let db = self.db();
+        let has_reply = db
+            .query_row(
+                "SELECT 1 FROM pending_replies WHERE brain_run_id=?1 LIMIT 1",
+                [wakeup_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .is_some();
+        if has_reply {
+            return Ok(true);
+        }
+        if let Some(run) = get_entity_conn::<BrainRun>(&db, "brain_run", wakeup_id)? {
+            if run.status == "completed" {
+                return Ok(true);
+            }
+            if run.status == "failed" && run.error_text.as_deref() != Some("宿主重启，推理已中断")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Atomically persist the terminal `BrainRun`, optional `final_text` brain event,
+    /// any auto-generated `PendingReply` rows (with echo check and `INSERT OR IGNORE`),
+    /// and (when `delete_pending_wakeup` is true) delete the matching `pending_wakeups`
+    /// row in a single SQLite transaction. Returns the indices of newly inserted replies.
+    pub fn finalize_brain_run_with_replies(
+        &self,
+        run: &BrainRun,
+        final_text_event: Option<&str>,
+        replies: &mut [PendingReply],
+        delete_pending_wakeup: bool,
+    ) -> Result<Vec<usize>, String> {
+        let mut db = self.db();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        put_entity_conn(&tx, "brain_run", &run.id, run)?;
+        if let Some(text) = final_text_event.filter(|t| !t.trim().is_empty()) {
+            let ts = now();
+            let seq = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq),0)+1 FROM brain_events WHERE run_id=?1",
+                    [&run.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO brain_events(run_id,conversation_id,seq,kind,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    run.id,
+                    run.conversation_id,
+                    seq,
+                    "final_text",
+                    encode(&serde_json::json!({ "text": text })),
+                    ts
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut inserted_indices = Vec::new();
+        for (idx, reply) in replies.iter_mut().enumerate() {
+            if insert_pending_reply_with_echo_check_conn(&tx, reply)? {
+                inserted_indices.push(idx);
+            }
+        }
+        if delete_pending_wakeup {
+            tx.execute("DELETE FROM pending_wakeups WHERE id=?1", [&run.id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted_indices)
     }
     pub fn bind_processed_server_id(&self, c: &str, s: &str, seq: i64) -> Result<bool, String> {
         let db = self.db();
@@ -1872,45 +1976,7 @@ impl HostStore {
         x: &mut PendingReply,
     ) -> Result<(), String> {
         let db = self.db();
-        if x.status == "waiting_echo" && !x.source_client_msg_id.is_empty() {
-            let bound: Option<String> = db
-                .query_row(
-                    "SELECT server_msg_id FROM processed_messages WHERE client_msg_id=?1 AND server_msg_id IS NOT NULL LIMIT 1",
-                    [&x.source_client_msg_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(sid) = bound.filter(|s| !s.is_empty()) {
-                x.status = "ready".into();
-                if x.reply_to_server_msg_id.is_none() {
-                    x.reply_to_server_msg_id = Some(sid);
-                }
-            }
-        }
-        db.execute(
-            "INSERT INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16)",
-            params![
-                x.id,
-                x.conversation_id,
-                x.source_client_msg_id,
-                x.reply_to_server_msg_id,
-                x.server_msg_id,
-                x.reply_client_msg_id,
-                x.content,
-                encode(&x.subagent_refs),
-                x.status,
-                x.error_text,
-                x.attempts,
-                x.created_at,
-                x.attachment_path,
-                x.attachment_name,
-                x.attachment_mime,
-                x.attachment_id
-            ],
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        insert_pending_reply_with_echo_check_conn(&db, x).map(|_| ())
     }
     fn row_reply(r: &Row<'_>) -> rusqlite::Result<PendingReply> {
         Ok(PendingReply {
@@ -1931,6 +1997,7 @@ impl HostStore {
             attachment_name: r.get(14)?,
             attachment_mime: r.get(15)?,
             attachment_id: r.get(16)?,
+            brain_run_id: r.get(17)?,
         })
     }
     pub fn list_pending_replies(
@@ -1940,7 +2007,7 @@ impl HostStore {
     ) -> Result<Vec<PendingReply>, String> {
         let db = self.db();
         let mut st = db
-            .prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id FROM pending_replies ORDER BY created_at ASC")
+            .prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id,brain_run_id FROM pending_replies ORDER BY created_at ASC")
             .map_err(|e| e.to_string())?;
         let rows = st
             .query_map([], Self::row_reply)
@@ -2297,6 +2364,53 @@ fn delete_entity_conn(conn: &Connection, kind: &str, id: &str) -> Result<(), Str
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+fn insert_pending_reply_with_echo_check_conn(
+    conn: &Connection,
+    x: &mut PendingReply,
+) -> Result<bool, String> {
+    if x.status == "waiting_echo" && !x.source_client_msg_id.is_empty() {
+        let bound: Option<String> = conn
+            .query_row(
+                "SELECT server_msg_id FROM processed_messages WHERE client_msg_id=?1 AND server_msg_id IS NOT NULL LIMIT 1",
+                [&x.source_client_msg_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(sid) = bound.filter(|s| !s.is_empty()) {
+            x.status = "ready".into();
+            if x.reply_to_server_msg_id.is_none() {
+                x.reply_to_server_msg_id = Some(sid);
+            }
+        }
+    }
+    let n = conn
+        .execute(
+            "INSERT OR IGNORE INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id,brain_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16,?17)",
+            params![
+                x.id,
+                x.conversation_id,
+                x.source_client_msg_id,
+                x.reply_to_server_msg_id,
+                x.server_msg_id,
+                x.reply_client_msg_id,
+                x.content,
+                encode(&x.subagent_refs),
+                x.status,
+                x.error_text,
+                x.attempts,
+                x.created_at,
+                x.attachment_path,
+                x.attachment_name,
+                x.attachment_mime,
+                x.attachment_id,
+                x.brain_run_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
 }
 
 const CONFIG_VERSION_KV_KEY: &str = "config_version";

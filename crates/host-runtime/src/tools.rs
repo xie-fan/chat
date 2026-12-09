@@ -1330,6 +1330,7 @@ impl MessagingCapability {
             let mut reply = PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: conv_id.clone(),
+                brain_run_id: (!ctx.brain_run_id.is_empty()).then(|| ctx.brain_run_id.clone()),
                 source_client_msg_id: if is_source_conv {
                     ctx.source_client_msg_id.clone()
                 } else {

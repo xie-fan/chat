@@ -1415,6 +1415,7 @@ impl HostRuntime {
                 // 提交与 ACK 前将预取附件升级为硬保护并校验文件仍存在；若排队期间被暂存上限淘汰则重新下载，绝不静默丢弃
                 let commit_pin_owner = format!("inbox_commit:{}", Uuid::new_v4());
                 let mut pinned_commit_path = false;
+                let mut redownloaded = false;
                 if let Some(ref mut att) = msg.staged_attachment {
                     if let Some(old_lp) = att.local_path.clone() {
                         if let Err(e) = self.store.pin_staged_media(&old_lp, &commit_pin_owner) {
@@ -1432,6 +1433,7 @@ impl HostRuntime {
                             self.store
                                 .unpin_prefetched_staged_path(std::path::Path::new(&old_lp));
                             if let Some(ref att_id) = att.attachment_id {
+                                redownloaded = true;
                                 let dl_res = if allow_inner_retries {
                                     self.download_and_stage_attachment(att_id, &att.file_name)
                                         .await
@@ -1479,6 +1481,33 @@ impl HostRuntime {
                                 att.local_path = None;
                             }
                         }
+                    }
+                }
+
+                // 重新下载期间桌面 IPC 可能已写入同一 client_msg_id 并唤醒主管：写入持久队列前再次复查回声去重
+                if redownloaded {
+                    if let Some((ack, was_echo_hit)) = self
+                        .try_handle_inbox_echo_or_dedupe(
+                            conv_id,
+                            &msg.msg_id,
+                            msg.seq,
+                            msg.client_msg_id.as_deref(),
+                        )
+                        .await
+                    {
+                        if pinned_commit_path {
+                            let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                        }
+                        if let Some(lp) = msg
+                            .staged_attachment
+                            .as_ref()
+                            .and_then(|a| a.local_path.as_deref())
+                        {
+                            self.store
+                                .unpin_prefetched_staged_path(std::path::Path::new(lp));
+                            let _ = std::fs::remove_file(lp);
+                        }
+                        return InboxCommitOutcome::Committed { ack, was_echo_hit };
                     }
                 }
 
@@ -1570,6 +1599,18 @@ impl HostRuntime {
                 if inserted {
                     self.engine
                         .trigger_persisted_wakeup(brain_run_id, wakeup_req);
+                } else if msg.client_msg_id.is_some() {
+                    if let Some((ack, was_echo_hit)) = self
+                        .try_handle_inbox_echo_or_dedupe(
+                            conv_id,
+                            &msg.msg_id,
+                            msg.seq,
+                            msg.client_msg_id.as_deref(),
+                        )
+                        .await
+                    {
+                        return InboxCommitOutcome::Committed { ack, was_echo_hit };
+                    }
                 }
                 InboxCommitOutcome::Committed {
                     ack: self.resolve_inbox_ack(conv_id, msg.seq),
@@ -5594,6 +5635,7 @@ mod tests {
         let reply = PendingReply {
             id: "pr-mm-1".into(),
             conversation_id: "conv-mm".into(),
+            brain_run_id: None,
             source_client_msg_id: "cm-in-1".into(),
             reply_to_server_msg_id: None,
             server_msg_id: None,
@@ -7816,6 +7858,548 @@ mod tests {
         assert!(turns[1].contains("second-behind-sqlite-lock"));
 
         rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_is_idempotent_when_completed_wakeup_or_reply_already_persisted() {
+        use crate::store::{BrainRun, PendingReply, PendingWakeup};
+        use crate::supervisor_engine::{
+            DriverTurnInput, DriverTurnOutput, SupervisorDriver, WakeupRequest,
+        };
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDriver {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl SupervisorDriver for CountingDriver {
+            fn execute_turn(
+                &self,
+                _input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let calls = self.calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(DriverTurnOutput {
+                        final_text: "done once".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-idemp-restart-{}", Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let completed_id = "wakeup-already-completed".to_string();
+        let replied_before_crash_id = "wakeup-replied-before-crash".to_string();
+
+        let req_completed = WakeupRequest {
+            conversation_id: "conv-idemp".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: String::new(),
+            source_server_msg_id: Some("srv-idemp-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: None,
+            content: "run-once-please".into(),
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: Vec::new(),
+            extra_subagent_refs: Vec::new(),
+        };
+        let req_replied = WakeupRequest {
+            conversation_id: "conv-idemp".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: String::new(),
+            source_server_msg_id: Some("srv-idemp-2".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: None,
+            content: "tool-already-replied".into(),
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: Vec::new(),
+            extra_subagent_refs: Vec::new(),
+        };
+
+        // --- Run 1: Normal atomic completion + inject both crash-before-cleanup boundaries ---
+        {
+            let rt1 =
+                HostRuntime::with_data_dir(data_dir.clone(), HostRuntimeOptions::default()).unwrap();
+            let mut cfg = rt1.store.config().unwrap();
+            cfg.driver_kind = "builtin_api".into();
+            rt1.store.set_config(&cfg).unwrap();
+
+            let calls_run1 = Arc::new(AtomicUsize::new(0));
+            rt1.engine.set_custom_driver(Arc::new(CountingDriver {
+                calls: calls_run1.clone(),
+            }));
+
+            let now = Utc::now().to_rfc3339();
+            let req1_json = serde_json::to_string(&req_completed).unwrap();
+            rt1.store
+                .commit_inbox_message_with_wakeup(
+                    &ProcessedMessage {
+                        dedupe_key: "server:srv-idemp-1".into(),
+                        conversation_id: "conv-idemp".into(),
+                        client_msg_id: None,
+                        server_msg_id: Some("srv-idemp-1".into()),
+                        server_seq: Some(1),
+                        created_at: now.clone(),
+                    },
+                    &CachedMessage {
+                        id: "srv-idemp-1".into(),
+                        conversation_id: "conv-idemp".into(),
+                        seq: 1,
+                        sender_id: "u1".into(),
+                        sender_name: "Alice".into(),
+                        content: "run-once-please".into(),
+                        attachment: None,
+                        reply_to_preview: None,
+                        created_at: now.clone(),
+                    },
+                    &PendingWakeup {
+                        id: completed_id.clone(),
+                        conversation_id: "conv-idemp".into(),
+                        seq: 1,
+                        request_json: req1_json.clone(),
+                        created_at: now.clone(),
+                    },
+                )
+                .unwrap();
+
+            // Execute once: finalize_brain_run_with_replies must atomically persist brain_run,
+            // insert 1 pending_reply with brain_run_id, AND delete pending_wakeups.
+            let run = rt1
+                .engine
+                .run_wakeup_with_id(completed_id.clone(), req_completed.clone())
+                .await
+                .unwrap();
+            assert_eq!(run.status, "completed");
+            assert_eq!(calls_run1.load(Ordering::SeqCst), 1);
+            assert!(
+                rt1.store.list_pending_wakeups().unwrap().is_empty(),
+                "atomic finalization must delete pending_wakeups in the same transaction"
+            );
+            let replies_after_run1 = rt1
+                .store
+                .list_pending_replies(Some("conv-idemp"), None)
+                .unwrap();
+            assert_eq!(replies_after_run1.len(), 1);
+            assert_eq!(
+                replies_after_run1[0].brain_run_id.as_deref(),
+                Some(completed_id.as_str())
+            );
+
+            // Fault injection Boundary A: re-insert uncleaned pending_wakeups row for already-completed task
+            let req2_json = serde_json::to_string(&req_replied).unwrap();
+            rt1.store
+                .commit_inbox_message_with_wakeup(
+                    &ProcessedMessage {
+                        dedupe_key: "server:srv-idemp-2".into(),
+                        conversation_id: "conv-idemp".into(),
+                        client_msg_id: None,
+                        server_msg_id: Some("srv-idemp-2".into()),
+                        server_seq: Some(2),
+                        created_at: now.clone(),
+                    },
+                    &CachedMessage {
+                        id: "srv-idemp-2".into(),
+                        conversation_id: "conv-idemp".into(),
+                        seq: 2,
+                        sender_id: "u1".into(),
+                        sender_name: "Alice".into(),
+                        content: "tool-already-replied".into(),
+                        attachment: None,
+                        reply_to_preview: None,
+                        created_at: now.clone(),
+                    },
+                    &PendingWakeup {
+                        id: replied_before_crash_id.clone(),
+                        conversation_id: "conv-idemp".into(),
+                        seq: 2,
+                        request_json: req2_json,
+                        created_at: now.clone(),
+                    },
+                )
+                .unwrap();
+            // Simulate Boundary B: post_message persisted a reply under replied_before_crash_id,
+            // while brain_run was still "running" when the host crashed before finalization.
+            rt1.store
+                .upsert_brain_run(&BrainRun {
+                    id: replied_before_crash_id.clone(),
+                    conversation_id: "conv-idemp".into(),
+                    trigger_kind: "chat_message".into(),
+                    source_client_msg_id: None,
+                    source_server_msg_id: Some("srv-idemp-2".into()),
+                    status: "running".into(),
+                    resumed: false,
+                    model: "mock".into(),
+                    thinking_requested: String::new(),
+                    thinking_actual: String::new(),
+                    final_text: None,
+                    error_text: None,
+                    started_at: now.clone(),
+                    finished_at: None,
+                })
+                .unwrap();
+            rt1.store
+                .insert_pending_reply(&PendingReply {
+                    id: "pr-tool-sent".into(),
+                    conversation_id: "conv-idemp".into(),
+                    brain_run_id: Some(replied_before_crash_id.clone()),
+                    source_client_msg_id: String::new(),
+                    reply_to_server_msg_id: Some("srv-idemp-2".into()),
+                    server_msg_id: None,
+                    reply_client_msg_id: "sup-tool-sent-0".into(),
+                    content: "reply already persisted via post_message".into(),
+                    subagent_refs: Value::Null,
+                    status: "ready".into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            rt1.shutdown_all().await;
+
+            // Inject the stale uncleaned pending_wakeups row for Boundary A directly into SQLite
+            let conn = rusqlite::Connection::open(data_dir.join("host-runtime.db")).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO pending_wakeups(id,conversation_id,seq,request_json,created_at) VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![completed_id, "conv-idemp", 1i64, req1_json, now],
+            )
+            .unwrap();
+        }
+
+        // --- Run 2: Restart host; neither boundary may re-execute or duplicate replies ---
+        let rt2 =
+            HostRuntime::with_data_dir(data_dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let calls_run2 = Arc::new(AtomicUsize::new(0));
+        rt2.engine.set_custom_driver(Arc::new(CountingDriver {
+            calls: calls_run2.clone(),
+        }));
+
+        let recovered = rt2.recover_pending_wakeups();
+        assert_eq!(
+            recovered, 0,
+            "already-completed or already-replied wakeups must not be re-enqueued"
+        );
+        assert!(
+            rt2.store.list_pending_wakeups().unwrap().is_empty(),
+            "stale finalized pending_wakeups rows must be cleaned up on recovery"
+        );
+
+        // Even a direct call with the same persistent task ID must be a no-op
+        let _ = rt2
+            .engine
+            .run_wakeup_with_id(completed_id.clone(), req_completed)
+            .await
+            .unwrap();
+        let _ = rt2
+            .engine
+            .run_wakeup_with_id(replied_before_crash_id.clone(), req_replied)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            calls_run2.load(Ordering::SeqCst),
+            0,
+            "driver must not execute again for already-finalized wakeups"
+        );
+        let replies_after_restart = rt2
+            .store
+            .list_pending_replies(Some("conv-idemp"), None)
+            .unwrap();
+        assert_eq!(
+            replies_after_restart.len(),
+            2,
+            "restart must not emit duplicate replies: {replies_after_restart:?}"
+        );
+
+        rt2.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn redownload_evicted_attachment_rechecks_echo_dedupe_before_persisting_wakeup() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        struct RecordDriver {
+            seen_source_server_ids: Arc<Mutex<Vec<Option<String>>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for RecordDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let seen = self.seen_source_server_ids.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    if input.warm_prompt.contains("same-cmid-msg") {
+                        seen.lock().unwrap().push(
+                            input
+                                .attachments
+                                .first()
+                                .and_then(|a| a.attachment_id.clone()),
+                        );
+                        notify.notify_waiters();
+                    }
+                    Ok(DriverTurnOutput {
+                        final_text: "ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let att11_hits = Arc::new(AtomicUsize::new(0));
+        let (seq10_release_tx, seq10_release_rx) = oneshot::channel::<()>();
+        let seq10_release = Arc::new(tokio::sync::Mutex::new(Some(seq10_release_rx)));
+        let (att11_first_done_tx, att11_first_done_rx) = oneshot::channel::<()>();
+        let att11_first_done = Arc::new(Mutex::new(Some(att11_first_done_tx)));
+        let (att11_redl_started_tx, att11_redl_started_rx) = oneshot::channel::<()>();
+        let att11_redl_started = Arc::new(Mutex::new(Some(att11_redl_started_tx)));
+        let (att11_redl_release_tx, att11_redl_release_rx) = oneshot::channel::<()>();
+        let att11_redl_release = Arc::new(tokio::sync::Mutex::new(Some(att11_redl_release_rx)));
+
+        let att11_hits_srv = att11_hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let att11_hits_srv = att11_hits_srv.clone();
+                let seq10_release = seq10_release.clone();
+                let att11_first_done = att11_first_done.clone();
+                let att11_redl_started = att11_redl_started.clone();
+                let att11_redl_release = att11_redl_release.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("GET /v1/host-runtime/files/att-slow-10") {
+                        if let Some(rx) = seq10_release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        let body = b"slow-10";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else if req.contains("GET /v1/host-runtime/files/att-redl-11") {
+                        let hit = att11_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hit == 2 {
+                            if let Some(tx) = att11_redl_started.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = att11_redl_release.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                        }
+                        let body = b"redl-11";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        if hit == 1 {
+                            if let Some(tx) = att11_first_done.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-redl-echo-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.set_inbox_retry_delays_ms(vec![20, 20, 20]);
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://{addr}"),
+            host_id: Some("h-redl".into()),
+            host_token: Some("tok-redl".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        });
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        rt.engine.set_custom_driver(Arc::new(RecordDriver {
+            seen_source_server_ids: seen.clone(),
+            notify: notify.clone(),
+        }));
+
+        // Fill 199 hard-protected staged slots so seq=10 evicts seq=11's prefetched attachment
+        for i in 0..199 {
+            let p = crate::media::stage_bytes(
+                &dir,
+                &format!("hard_{i:03}.bin"),
+                b"hard-pinned",
+            )
+            .unwrap();
+            rt.store
+                .pin_staged_media(&p.to_string_lossy(), &format!("hard-owner-{i}"))
+                .unwrap();
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-redl-echo",
+                "conv_type": "dm",
+                "message_id": "srv-10",
+                "seq": 10,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "first-slow-msg",
+                "attachment": {
+                    "id": "att-slow-10",
+                    "file_name": "slow10.png",
+                    "mime": "image/png",
+                    "size": 7
+                }
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-redl-echo",
+                "conv_type": "dm",
+                "message_id": "msg-11",
+                "client_msg_id": "cmid-redl-11",
+                "seq": 11,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "same-cmid-msg",
+                "attachment": {
+                    "id": "att-redl-11",
+                    "file_name": "redl11.png",
+                    "mime": "image/png",
+                    "size": 7
+                }
+            }),
+            out_tx.clone(),
+        );
+
+        // Wait for seq=11's initial prefetch to finish, then release seq=10 so seq=10 evicts seq=11's file
+        tokio::time::timeout(Duration::from_secs(3), att11_first_done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = seq10_release_tx.send(());
+
+        // Wait until seq=11 enters commit-time re-download (GET #2 paused)
+        tokio::time::timeout(Duration::from_secs(3), att11_redl_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // While GET #2 is paused, desktop IPC processes the exact same client_msg_id
+        rt.send_local_supervisor_message(
+            "conv-redl-echo",
+            "cmid-redl-11",
+            "same-cmid-msg",
+            "u1",
+            "Alice",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Release GET #2; commit_prepared_inbox_item must re-check echo dedupe and NOT enqueue a second turn
+        let _ = att11_redl_release_tx.send(());
+
+        let mut max_ack = 0i64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while max_ack < 11 && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+            {
+                if frame["type"] == "supervisor_inbox_ack" {
+                    max_ack = max_ack.max(frame["seq"].as_i64().unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(max_ack, 11, "ACK must advance to seq=11");
+
+        // Wait until the single local turn runs, then give a short window to verify no second turn fires
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while seen.lock().unwrap().is_empty() && tokio::time::Instant::now() < turn_deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "same client_msg_id must only wake supervisor once even when local IPC races with commit-time re-download; got={:?}",
+            seen.lock().unwrap()
+        );
+        let proc = rt
+            .store
+            .get_processed_by_client_id("cmid-redl-11")
+            .unwrap()
+            .expect("processed row for cmid-redl-11");
+        assert_eq!(proc.server_msg_id.as_deref(), Some("msg-11"));
+        assert_eq!(proc.server_seq, Some(11));
+
+        rt.shutdown_all().await;
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
