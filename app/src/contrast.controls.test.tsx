@@ -261,7 +261,7 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       }
     });
 
-    it("meets >= 4.5:1 for rendered outgoing bubble metadata, mentions, links, and muted unread badge", () => {
+    it("meets >= 4.5:1 for rendered outgoing and incoming meeting cards, outgoing bubble metadata, mentions, links, and muted unread badge", () => {
       setTheme(theme, accent);
 
       document.body.innerHTML = `
@@ -273,6 +273,18 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
                 <span class="mt">@bob</span>
                 <a class="rt-link" href="https://example.com">link</a>
                 <span class="edited-mark">（已编辑）</span>
+                <div class="meeting-card">
+                  <div class="meeting-card-title">视频会议</div>
+                  <div class="meeting-card-link">https://meet.example.com/abc</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="msg-row">
+          <div class="msg-body">
+            <div class="bubble-wrap">
+              <div class="bubble" data-testid="incoming-bubble">
                 <div class="meeting-card">
                   <div class="meeting-card-title">视频会议</div>
                   <div class="meeting-card-link">https://meet.example.com/abc</div>
@@ -302,6 +314,21 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
         expect(
           contrastRatio(computedColor(el, "color"), meetingCardBg),
           `${theme}/${accent}: .msg-row.mine .meeting-card ${sel}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+
+      const incomingBubble = document.querySelector('[data-testid="incoming-bubble"]')!;
+      const incomingBubbleBg = computedColor(incomingBubble, "backgroundColor");
+      const incomingMeetingCard = incomingBubble.querySelector(".meeting-card")!;
+      const incomingMeetingCardBg = compositeOver(
+        computedColor(incomingMeetingCard, "backgroundColor"),
+        incomingBubbleBg,
+      );
+      for (const sel of [".meeting-card-title", ".meeting-card-link"]) {
+        const el = incomingMeetingCard.querySelector(sel)!;
+        expect(
+          contrastRatio(computedColor(el, "color"), incomingMeetingCardBg),
+          `${theme}/${accent}: incoming .meeting-card ${sel}`,
         ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
       }
 
