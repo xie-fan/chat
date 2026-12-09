@@ -359,3 +359,74 @@ describe("force_logout reason copy", () => {
     expect(kickReasonText(reason)).toBe(want);
   });
 });
+
+describe("offline staged attachment outbox", () => {
+  it("uploads staged local attachment via POST /v1/files on reconnect before sending WS frame", async () => {
+    const uploadedAtt = {
+      id: "att-srv-42",
+      file_name: "shot.png",
+      mime: "image/png",
+      size: 4,
+      width: 1,
+      height: 1,
+      duration_ms: null,
+    };
+    const baseFetch = globalThis.fetch;
+    const uploadSpy = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/files") && init?.method === "POST") {
+          uploadSpy(url, init);
+          return Response.json(uploadedAtt);
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const first = await open();
+    first.close(); // 离线状态
+
+    const fakeFile = new File([new Uint8Array([1, 2, 3, 4])], "shot.png", { type: "image/png" });
+    sendChat(
+      "c",
+      "",
+      {
+        id: "local:tmp-1",
+        file_name: "shot.png",
+        mime: "image/png",
+        size: 4,
+        width: null,
+        height: null,
+        duration_ms: null,
+      },
+      undefined,
+      false,
+      {
+        file: fakeFile,
+        staged: {
+          file_name: "shot.png",
+          mime: "image/png",
+          size: 4,
+          local_path: "/tmp/staged/shot.png",
+        },
+      },
+    );
+
+    // 离线期间未发任何 WS 帧
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // 重连后自动先上传附件，再发送带服务端 attachment_id 的 send_message
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.waitFor(() => {
+      const sent = second.sent.filter((f) => f.type === "send_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].attachment_id).toBe("att-srv-42");
+      expect(sent[0].content).toBe("");
+    });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(getState().messages.c[0].attachment?.id).toBe("att-srv-42");
+  });
+});

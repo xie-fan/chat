@@ -287,10 +287,19 @@ async fn store_upload(
 pub(super) async fn upload_file(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    mut mp: Multipart,
+    mp: Multipart,
 ) -> AppResult<Json<AttachmentView>> {
     let uid = uid_of(&headers, &st).await?;
-    let (quota_mb, quota_bytes, used_bytes) = upload_quota(&st, uid).await?;
+    upload_file_for_user(&st, uid, mp).await
+}
+
+/// 复用的附件上传核心：校验配额、会话成员资格、client_upload_id 幂等与落盘。
+pub(crate) async fn upload_file_for_user(
+    st: &SharedState,
+    uid: Uuid,
+    mut mp: Multipart,
+) -> AppResult<Json<AttachmentView>> {
+    let (quota_mb, quota_bytes, used_bytes) = upload_quota(st, uid).await?;
     let rd = read_upload(
         &st.cfg.files_dir,
         &mut mp,
@@ -306,7 +315,7 @@ pub(super) async fn upload_file(
             Uuid::parse_str(v.trim()).map_err(|_| AppError::bad_request("bad conversation_id"))?
         }
     };
-    require_member(&st, conv, uid).await?;
+    require_member(st, conv, uid).await?;
     let upload_key = rd.fields.get("client_upload_id")
         .map(|raw| Uuid::parse_str(raw.trim()).map_err(|_| AppError::bad_request("bad client_upload_id")))
         .transpose()?;
@@ -351,7 +360,7 @@ pub(super) async fn upload_file(
         None => None,
     };
     let attachment = store_upload(
-            &st,
+            st,
             &mut tx,
             uid,
             conv,
@@ -435,7 +444,7 @@ pub(super) fn mime_base(mime: &str) -> String {
 }
 
 #[derive(Deserialize)]
-pub(super) struct FileQuery {
+pub(crate) struct FileQuery {
     dl: Option<u8>,
     thumb: Option<u8>,
     ticket: Option<String>,
@@ -585,6 +594,27 @@ async fn serve_attachment(
     .await
 }
 
+/// 复用的附件下载核心：校验会话成员资格后流式返回附件。非成员和撤回件统一返回 404。
+pub(crate) async fn download_file_for_user(
+    st: &SharedState,
+    uid: Uuid,
+    id: Uuid,
+    q: &FileQuery,
+    req: axum::extract::Request,
+) -> AppResult<axum::response::Response> {
+    let file = member_attachment(st, id, uid).await?;
+    serve_attachment(
+        st,
+        q,
+        &file.file_name,
+        &file.mime,
+        &file.storage_path,
+        file.thumb_path.as_deref(),
+        req,
+    )
+    .await
+}
+
 /// 读取附件（Bearer 或短时附件票据）。非成员和撤回件统一返回 404。
 pub(super) async fn download_file(
     State(st): State<SharedState>,
@@ -597,17 +627,7 @@ pub(super) async fn download_file(
         Some(raw) if !headers.contains_key(header::AUTHORIZATION) => ticket_uid(&st, id, raw).await?,
         _ => uid_of(&headers, &st).await?,
     };
-    let file = member_attachment(&st, id, uid).await?;
-    serve_attachment(
-        &st,
-        &q,
-        &file.file_name,
-        &file.mime,
-        &file.storage_path,
-        file.thumb_path.as_deref(),
-        req,
-    )
-    .await
+    download_file_for_user(&st, uid, id, &q, req).await
 }
 
 /// 撤回附件取回：仅持有 Bearer 的会话成员、上传者本人、保留期内可取回。

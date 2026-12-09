@@ -366,6 +366,30 @@ pub struct ApprovalRequest {
     pub created_at: String,
     pub decided_at: Option<String>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct StagedAttachment {
+    pub attachment_id: Option<String>,
+    pub file_name: String,
+    pub mime: String,
+    pub size: i64,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_ms: Option<i32>,
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuotedMessagePreview {
+    pub message_id: String,
+    pub seq: i64,
+    pub sender_name: String,
+    pub excerpt: String,
+    pub kind: String,
+    pub deleted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CachedMessage {
@@ -375,6 +399,8 @@ pub struct CachedMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub content: String,
+    pub attachment: Option<StagedAttachment>,
+    pub reply_to_preview: Option<QuotedMessagePreview>,
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -388,6 +414,10 @@ pub struct PendingReply {
     pub reply_client_msg_id: String,
     pub content: String,
     pub subagent_refs: Value,
+    pub attachment_path: Option<String>,
+    pub attachment_name: Option<String>,
+    pub attachment_mime: Option<String>,
+    pub attachment_id: Option<String>,
     pub status: String,
     pub error_text: Option<String>,
     pub attempts: i64,
@@ -518,6 +548,16 @@ impl HostStore {
             "ALTER TABLE pending_replies ADD COLUMN server_msg_id TEXT",
             [],
         );
+        for sql in [
+            "ALTER TABLE pending_replies ADD COLUMN attachment_path TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN attachment_name TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN attachment_mime TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN attachment_id TEXT",
+            "ALTER TABLE cached_messages ADD COLUMN attachment_json TEXT",
+            "ALTER TABLE cached_messages ADD COLUMN reply_to_preview_json TEXT",
+        ] {
+            let _ = conn.execute(sql, []);
+        }
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?1)",
             [now()],
@@ -765,7 +805,25 @@ impl HostStore {
     }
 
     pub fn record_cached_message(&self, m: &CachedMessage) -> Result<(), String> {
-        self.db().execute("INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![m.id,m.conversation_id,m.seq,m.sender_id,m.sender_name,m.content,m.created_at]).map(|_|()).map_err(|e|e.to_string())
+        let att_json = m.attachment.as_ref().map(encode);
+        let quote_json = m.reply_to_preview.as_ref().map(encode);
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    m.id,
+                    m.conversation_id,
+                    m.seq,
+                    m.sender_id,
+                    m.sender_name,
+                    m.content,
+                    m.created_at,
+                    att_json,
+                    quote_json
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     pub fn list_cached_messages(
         &self,
@@ -773,9 +831,13 @@ impl HostStore {
         limit: usize,
     ) -> Result<Vec<CachedMessage>, String> {
         let db = self.db();
-        let mut st=db.prepare("SELECT id,conversation_id,seq,sender_id,sender_name,content,created_at FROM cached_messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2").map_err(|e|e.to_string())?;
+        let mut st = db
+            .prepare("SELECT id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json FROM cached_messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2")
+            .map_err(|e| e.to_string())?;
         let mut v = st
             .query_map(params![conversation_id, limit as i64], |r| {
+                let att_raw: Option<String> = r.get(7)?;
+                let quote_raw: Option<String> = r.get(8)?;
                 Ok(CachedMessage {
                     id: r.get(0)?,
                     conversation_id: r.get(1)?,
@@ -784,6 +846,8 @@ impl HostStore {
                     sender_name: r.get(4)?,
                     content: r.get(5)?,
                     created_at: r.get(6)?,
+                    attachment: att_raw.as_deref().and_then(|s| decode(s).ok()),
+                    reply_to_preview: quote_raw.as_deref().and_then(|s| decode(s).ok()),
                 })
             })
             .map_err(|e| e.to_string())?
@@ -1470,7 +1534,7 @@ impl HostStore {
             }
         }
         db.execute(
-            "INSERT INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+            "INSERT INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16)",
             params![
                 x.id,
                 x.conversation_id,
@@ -1483,7 +1547,11 @@ impl HostStore {
                 x.status,
                 x.error_text,
                 x.attempts,
-                x.created_at
+                x.created_at,
+                x.attachment_path,
+                x.attachment_name,
+                x.attachment_mime,
+                x.attachment_id
             ],
         )
         .map(|_| ())
@@ -1504,6 +1572,10 @@ impl HostStore {
             attempts: r.get(10)?,
             created_at: r.get(11)?,
             updated_at: r.get(12)?,
+            attachment_path: r.get(13)?,
+            attachment_name: r.get(14)?,
+            attachment_mime: r.get(15)?,
+            attachment_id: r.get(16)?,
         })
     }
     pub fn list_pending_replies(
@@ -1512,7 +1584,9 @@ impl HostStore {
         status: Option<&str>,
     ) -> Result<Vec<PendingReply>, String> {
         let db = self.db();
-        let mut st=db.prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at FROM pending_replies ORDER BY created_at ASC").map_err(|e|e.to_string())?;
+        let mut st = db
+            .prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id FROM pending_replies ORDER BY created_at ASC")
+            .map_err(|e| e.to_string())?;
         let rows = st
             .query_map([], Self::row_reply)
             .map_err(|e| e.to_string())?;
@@ -1548,6 +1622,19 @@ impl HostStore {
             .into_iter()
             .filter(|r| r.source_client_msg_id == src)
             .collect())
+    }
+    pub fn set_pending_reply_attachment_id(
+        &self,
+        id: &str,
+        attachment_id: &str,
+    ) -> Result<(), String> {
+        self.db()
+            .execute(
+                "UPDATE pending_replies SET attachment_id=?2,updated_at=?3 WHERE id=?1",
+                params![id, attachment_id, now()],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     pub fn update_pending_reply_status(
         &self,
@@ -2196,6 +2283,7 @@ mod tests {
                 attempts: 0,
                 created_at: ts.clone(),
                 updated_at: ts.clone(),
+                ..Default::default()
             })
             .unwrap();
         let ready = store

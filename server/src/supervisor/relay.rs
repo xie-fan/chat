@@ -2,7 +2,7 @@
 
 use crate::acp::authz::HostRole;
 use crate::domain;
-use crate::model::{MessageView, WsOut};
+use crate::model::{AttachmentView, MessageView, ReplyPreview, WsOut};
 use crate::state::{ConnMsg, SharedState};
 use crate::supervisor::{json_uuid_vec, members_host_roles};
 use dashmap::DashMap;
@@ -231,7 +231,9 @@ pub async fn dispatch_chat_message(st: &SharedState, conv_id: Uuid, msg: &Messag
                         "sender_name": msg.sender_name,
                         "sender_host_role": role.map(|x| x.as_str()),
                         "content": msg.content,
+                        "attachment": msg.attachment,
                         "reply_to_id": msg.reply_to_id,
+                        "reply_to_preview": msg.reply_to_preview,
                         "created_at": msg.created_at,
                     }),
                 );
@@ -276,12 +278,28 @@ pub async fn catchup_supervisor_inbox(st: &SharedState, host_id: Uuid) {
                 msg.id AS message_id, msg.seq, msg.client_msg_id,
                 msg.sender_id, u.username::text AS sender_username, u.display_name AS sender_name,
                 msg.content, msg.reply_to_id, msg.created_at,
-                g.role AS sender_role
+                g.role AS sender_role,
+                a.id AS att_id, a.file_name AS att_name, a.mime AS att_mime, a.size AS att_size,
+                a.width AS att_width, a.height AS att_height,
+                (a.thumb_path IS NOT NULL) AS att_has_thumb, a.duration_ms AS att_duration_ms,
+                CASE WHEN msg.reply_to_id IS NULL THEN NULL ELSE jsonb_build_object(
+                    'message_id', rm.id,
+                    'seq', rm.seq,
+                    'sender_name', ru.display_name,
+                    'excerpt', CASE WHEN rm.deleted_at IS NULL THEN left(rm.content, 120) ELSE '' END,
+                    'kind', rm.kind,
+                    'deleted', rm.deleted_at IS NOT NULL,
+                    'recalled_by_name', rdu.display_name
+                ) END AS reply_to
            FROM memberships m
            JOIN conversations c ON c.id = m.conversation_id
            JOIN messages msg ON msg.conversation_id = m.conversation_id AND msg.seq > m.delivered_seq
            JOIN users u ON u.id = msg.sender_id
            LEFT JOIN acp_host_grants g ON g.host_id = $2 AND g.user_id = msg.sender_id
+           LEFT JOIN attachments a ON a.id = msg.attachment_id AND msg.deleted_at IS NULL
+           LEFT JOIN messages rm ON rm.id = msg.reply_to_id
+           LEFT JOIN users ru ON ru.id = rm.sender_id
+           LEFT JOIN users rdu ON rdu.id = rm.deleted_by
           WHERE m.user_id = $1
             AND msg.deleted_at IS NULL
             AND msg.sender_id <> $1
@@ -323,6 +341,25 @@ pub async fn catchup_supervisor_inbox(st: &SharedState, host_id: Uuid) {
             continue;
         }
         conv_has_unacked.insert(conv_id);
+        let attachment = r.get::<Option<Uuid>, _>("att_id").map(|id| AttachmentView {
+            id,
+            file_name: r.get::<Option<String>, _>("att_name").unwrap_or_default(),
+            mime: r.get::<Option<String>, _>("att_mime").unwrap_or_default(),
+            size: r.get::<Option<i64>, _>("att_size").unwrap_or_default(),
+            width: r.get::<Option<i32>, _>("att_width"),
+            height: r.get::<Option<i32>, _>("att_height"),
+            has_thumb: r.get::<Option<bool>, _>("att_has_thumb").unwrap_or(false),
+            duration_ms: r.get::<Option<i32>, _>("att_duration_ms"),
+        });
+        let reply_to_preview = r
+            .get::<Option<sqlx::types::Json<ReplyPreview>>, _>("reply_to")
+            .map(|j| {
+                let mut p = j.0;
+                if p.kind == "chat_record" && !p.deleted {
+                    p.excerpt = p.excerpt.lines().next().unwrap_or_default().to_string();
+                }
+                p
+            });
         notify_host_frame(
             st,
             host_id,
@@ -339,7 +376,9 @@ pub async fn catchup_supervisor_inbox(st: &SharedState, host_id: Uuid) {
                 "sender_name": r.get::<String, _>("sender_name"),
                 "sender_host_role": role.map(|x| x.as_str()),
                 "content": r.get::<String, _>("content"),
+                "attachment": attachment,
                 "reply_to_id": r.get::<Option<Uuid>, _>("reply_to_id"),
+                "reply_to_preview": reply_to_preview,
                 "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
             }),
         );

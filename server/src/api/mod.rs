@@ -42,7 +42,7 @@ use messages::*;
 use users::*;
 
 /// multipart 边界/表单字段/文件头的额外余量；文件本体仍由流式检查卡 upload_max_bytes
-const UPLOAD_BODY_MARGIN: usize = 1024 * 1024;
+pub(crate) const UPLOAD_BODY_MARGIN: usize = 1024 * 1024;
 
 /// 头像上限。路由单独设 body 上限，不复用附件的 25MB。
 pub(crate) const AVATAR_MAX_BYTES: usize = 1024 * 1024;
@@ -245,7 +245,7 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         )
         .nest("/acp", crate::acp::routes::router(cfg))
         .merge(crate::supervisor::routes::router())
-        .nest("/host-runtime", crate::supervisor::host_api::router())
+        .nest("/host-runtime", crate::supervisor::host_api::router(cfg))
     // （维护模式闸在 build_router 里 .layer 到 /v1 子路由上：from_fn_with_state 需要 state）
 }
 

@@ -117,6 +117,8 @@ pub fn run() {
             acp_host::host_delete_permission_rule,
             acp_host::host_supervisor_send_local,
             acp_host::host_supervisor_discard_local,
+            acp_host::host_stage_local_attachment,
+            acp_host::host_read_staged_attachment,
             acp_host::host_list_subagents,
             acp_host::host_get_subagent_detail,
             acp_host::host_cancel_brain_run,

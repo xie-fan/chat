@@ -8,8 +8,8 @@
 //! 5. 本地 15s 定时唤醒 `cron` 循环（skip-missed）。
 
 use crate::acp_client::{
-    self, AgentConfig, PendingPerms, PromptStartMsg, WarmAcpSession, WarmSessionConfig,
-    WarmTurnOutcome,
+    self, AgentConfig, AttachmentPayload, PendingPerms, PromptStartMsg, WarmAcpSession,
+    WarmSessionConfig, WarmTurnOutcome,
 };
 use crate::auth::HostCallbacks;
 use crate::cron::CronExpr;
@@ -18,8 +18,9 @@ use crate::permission::PermissionCache;
 use crate::security::GateError;
 use crate::store::{
     resolve_identity_profiles_pure, ApprovalRequest, BrainRun, CustomMcpServer, HostStore,
-    LocalAgent, ModelProfile, PendingReply, PermissionRule, ResolvedIdentityProfile, Schedule,
-    SubagentAttempt, SubagentIdentity, SubagentRun, SubagentTurn, SupervisorLocalConfig,
+    LocalAgent, ModelProfile, PendingReply, PermissionRule, QuotedMessagePreview,
+    ResolvedIdentityProfile, Schedule, StagedAttachment, SubagentAttempt, SubagentIdentity,
+    SubagentRun, SubagentTurn, SupervisorLocalConfig,
 };
 use crate::tools::{
     normalize_command_for_rule, split_message_chunks, DirWriteLocks, LocalToolExecutor, StepEvent,
@@ -65,7 +66,7 @@ pub struct EngineBridge {
     pub on_delegation_done: Option<DelegationDoneFn>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WakeupRequest {
     pub conversation_id: String,
     pub conv_type: String,
@@ -77,6 +78,8 @@ pub struct WakeupRequest {
     pub requester_host_role: Option<String>,
     pub content: String,
     pub reply_to_id: Option<String>,
+    pub reply_to_preview: Option<QuotedMessagePreview>,
+    pub attachments: Vec<StagedAttachment>,
     pub extra_subagent_refs: Vec<String>,
 }
 
@@ -86,6 +89,7 @@ pub struct DriverTurnInput {
     pub conversation_id: String,
     pub cold_prompt: String,
     pub warm_prompt: String,
+    pub attachments: Vec<StagedAttachment>,
     pub agent: LocalAgent,
     pub config: SupervisorLocalConfig,
     pub tool_ctx: ToolCallContext,
@@ -282,6 +286,7 @@ impl SupervisorDriver for AcpWarmDriver {
                         .run_turn(
                             &input.brain_run_id,
                             &input.warm_prompt,
+                            &input.attachments,
                             &input.config.model,
                             &input.config.thinking_level,
                             event_sink.clone(),
@@ -340,6 +345,7 @@ impl SupervisorDriver for AcpWarmDriver {
                 .run_turn(
                     &input.brain_run_id,
                     &input.cold_prompt,
+                    &input.attachments,
                     &input.config.model,
                     &input.config.thinking_level,
                     event_sink.clone(),
@@ -382,6 +388,7 @@ impl SupervisorDriver for AcpWarmDriver {
                             .run_turn(
                                 &input.brain_run_id,
                                 &input.cold_prompt,
+                                &input.attachments,
                                 &input.config.model,
                                 &input.config.thinking_level,
                                 event_sink,
@@ -1128,6 +1135,7 @@ impl SupervisorEngine {
             requester_host_role: req.requester_host_role.clone(),
             trigger_kind: req.trigger_kind.clone(),
             host_id: self.host_id(),
+            attachments: req.attachments.clone(),
         };
 
         let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
@@ -1312,6 +1320,7 @@ impl SupervisorEngine {
                     conversation_id: req.conversation_id.clone(),
                     cold_prompt,
                     warm_prompt,
+                    attachments: req.attachments.clone(),
                     agent,
                     config: cfg,
                     tool_ctx,
@@ -1465,6 +1474,10 @@ impl SupervisorEngine {
                 } else {
                     Value::Null
                 },
+                attachment_path: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_id: None,
                 status: if waiting_echo {
                     "waiting_echo".into()
                 } else {
@@ -1510,11 +1523,44 @@ impl SupervisorEngine {
                             .as_str()
                             .or_else(|| m["sender_username"].as_str())
                             .unwrap_or("用户");
-                        let content = m["content"].as_str()?.trim();
-                        if content.is_empty() {
+                        let content = m["content"].as_str().unwrap_or("").trim();
+                        let att_label = m.get("attachment").and_then(Value::as_object).map(|a| {
+                            let fname = a.get("file_name").and_then(Value::as_str).unwrap_or("");
+                            let mime = a.get("mime").and_then(Value::as_str).unwrap_or("");
+                            let dur = a.get("duration_ms").and_then(Value::as_i64).map(|d| d as i32);
+                            crate::media::format_attachment_label(fname, mime, dur)
+                        });
+                        if content.is_empty() && att_label.is_none() {
                             return None;
                         }
-                        Some(format!("- {sender}: {}", content.chars().take(400).collect::<String>()))
+                        let quote_prefix = m
+                            .get("reply_to_preview")
+                            .and_then(Value::as_object)
+                            .map(|q| {
+                                let qs = q.get("sender_name").and_then(Value::as_str).unwrap_or("用户");
+                                let deleted = q.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+                                if deleted {
+                                    format!("[回复 {qs}: (已撤回)] ")
+                                } else {
+                                    let ex: String = q
+                                        .get("excerpt")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(80)
+                                        .collect();
+                                    format!("[回复 {qs}: \"{ex}\"] ")
+                                }
+                            })
+                            .unwrap_or_default();
+                        let body = match (att_label, content.is_empty()) {
+                            (Some(lbl), true) => lbl,
+                            (Some(lbl), false) => {
+                                format!("{lbl} {}", content.chars().take(400).collect::<String>())
+                            }
+                            (None, _) => content.chars().take(400).collect::<String>(),
+                        };
+                        Some(format!("- {sender}: {quote_prefix}{body}"))
                     })
                     .collect();
             }
@@ -1523,12 +1569,34 @@ impl SupervisorEngine {
             .list_cached_messages(conv_id, limit)
             .unwrap_or_default()
             .into_iter()
-            .map(|m| {
-                format!(
-                    "- {}: {}",
-                    m.sender_name,
-                    m.content.chars().take(400).collect::<String>()
-                )
+            .filter_map(|m| {
+                let content = m.content.trim();
+                let att_label = m.attachment.as_ref().map(|a| {
+                    crate::media::format_attachment_label(&a.file_name, &a.mime, a.duration_ms)
+                });
+                if content.is_empty() && att_label.is_none() {
+                    return None;
+                }
+                let quote_prefix = m
+                    .reply_to_preview
+                    .as_ref()
+                    .map(|q| {
+                        if q.deleted {
+                            format!("[回复 {}: (已撤回)] ", q.sender_name)
+                        } else {
+                            let ex: String = q.excerpt.chars().take(80).collect();
+                            format!("[回复 {}: \"{ex}\"] ", q.sender_name)
+                        }
+                    })
+                    .unwrap_or_default();
+                let body = match (att_label, content.is_empty()) {
+                    (Some(lbl), true) => lbl,
+                    (Some(lbl), false) => {
+                        format!("{lbl} {}", content.chars().take(400).collect::<String>())
+                    }
+                    (None, _) => content.chars().take(400).collect::<String>(),
+                };
+                Some(format!("- {}: {quote_prefix}{body}", m.sender_name))
             })
             .collect()
     }
@@ -1601,12 +1669,44 @@ impl SupervisorEngine {
             "approval_resolved" => format!("## 审批结果事件\n{}", req.content),
             "cron" => format!("## 定时唤醒\n{}\n（若无需打扰用户可保持静默，不调用 post_message。）", req.content),
             "delegation" => format!("## 跨机委派任务\n{}", req.content),
-            _ => format!(
-                "## 新消息（{} / {}）\n{}",
-                req.requester_name,
-                req.conv_type,
-                req.content
-            ),
+            _ => {
+                let mut section = format!("## 新消息（{} / {}）\n", req.requester_name, req.conv_type);
+                if let Some(ref q) = req.reply_to_preview {
+                    if q.deleted {
+                        section.push_str(&format!("> 引用回复 {}：（原消息已撤回）\n", q.sender_name));
+                    } else {
+                        let ex: String = q.excerpt.chars().take(200).collect();
+                        section.push_str(&format!("> 引用回复 {}：{ex}\n", q.sender_name));
+                    }
+                }
+                if !req.attachments.is_empty() {
+                    section.push_str("### 附带文件\n");
+                    for att in &req.attachments {
+                        let lbl = crate::media::format_attachment_label(
+                            &att.file_name,
+                            &att.mime,
+                            att.duration_ms,
+                        );
+                        if let Some(ref lp) = att.local_path {
+                            section.push_str(&format!(
+                                "- {lbl} (mime={}, size={}B, local_path={lp})\n",
+                                att.mime, att.size
+                            ));
+                        } else {
+                            section.push_str(&format!(
+                                "- {lbl} (mime={}, size={}B, 未能下载到本地)\n",
+                                att.mime, att.size
+                            ));
+                        }
+                    }
+                }
+                if req.content.trim().is_empty() && !req.attachments.is_empty() {
+                    section.push_str("（用户发送了附件，无附加文字）");
+                } else {
+                    section.push_str(&req.content);
+                }
+                section
+            }
         };
         if self.store.identities_stale_for(&req.conversation_id) {
             base.push_str("\n\n（提示：本机子代理身份或模型档位配置已更新，派发前请重新调用 `list_identities` 获取最新配置。）");
@@ -1900,10 +2000,14 @@ impl SupervisorEngine {
             .map(|i| i.custom_mcp_servers.clone())
             .unwrap_or_default();
 
+        let (forwarded_files, forwarded_attachments) =
+            self.collect_subagent_media(&ctx, Some(&args));
         self.launch_subagent_task(
             run,
             queue,
             full_prompt,
+            forwarded_files,
+            forwarded_attachments,
             perm_policy,
             base_branch,
             custom_mcp,
@@ -2151,12 +2255,16 @@ impl SupervisorEngine {
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: self.host_id(),
+            attachments: Vec::new(),
         });
+        let (forwarded_files, forwarded_attachments) = self.collect_subagent_media(&ctx, None);
         let selected_profile_name = run.profile_name.clone();
         self.launch_subagent_task(
             run,
             queue,
             launch_prompt,
+            forwarded_files,
+            forwarded_attachments,
             perm_policy,
             None,
             custom_mcp,
@@ -2314,6 +2422,8 @@ impl SupervisorEngine {
                     appr.id, appr.tool_title, appr.command_preview, actor, decision
                 ),
                 reply_to_id: None,
+                reply_to_preview: None,
+                attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
             });
         }
@@ -2439,12 +2549,88 @@ impl SupervisorEngine {
         }
     }
 
+    fn collect_subagent_media(
+        &self,
+        ctx: &ToolCallContext,
+        args: Option<&Value>,
+    ) -> (Vec<String>, Vec<AttachmentPayload>) {
+        let mut files: Vec<String> = args
+            .and_then(|a| a.get("files"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut attachments: Vec<AttachmentPayload> = Vec::new();
+        let explicit_atts = args
+            .and_then(|a| a.get("attachments"))
+            .and_then(Value::as_array);
+        if let Some(arr) = explicit_atts {
+            for item in arr {
+                let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(matched) = ctx.attachments.iter().find(|a| {
+                    a.local_path.as_deref() == Some(raw)
+                        || a.attachment_id.as_deref() == Some(raw)
+                        || a.file_name == raw
+                }) {
+                    if let Some(payload) = crate::media::load_attachment_payload(matched) {
+                        attachments.push(payload);
+                    }
+                    continue;
+                }
+                if let Ok(valid_path) = crate::media::validate_outbound_file_path(&self.store, raw) {
+                    let staged = StagedAttachment {
+                        attachment_id: None,
+                        file_name: valid_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment")
+                            .to_string(),
+                        mime: crate::media::guess_mime_from_path(&valid_path),
+                        size: std::fs::metadata(&valid_path).map(|m| m.len() as i64).unwrap_or(0),
+                        width: None,
+                        height: None,
+                        duration_ms: None,
+                        local_path: Some(valid_path.to_string_lossy().into_owned()),
+                    };
+                    if let Some(payload) = crate::media::load_attachment_payload(&staged) {
+                        attachments.push(payload);
+                    }
+                }
+            }
+        } else {
+            let forward_flag = args
+                .and_then(|a| a.get("forward_attachments"))
+                .and_then(Value::as_bool);
+            if forward_flag != Some(false) {
+                for att in &ctx.attachments {
+                    if let Some(payload) = crate::media::load_attachment_payload(att) {
+                        attachments.push(payload);
+                    }
+                }
+            }
+        }
+        files.truncate(32);
+        attachments.truncate(8);
+        (files, attachments)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_subagent_task(
         self: &Arc<Self>,
         mut run: SubagentRun,
         queue: Vec<AttemptSpec>,
         prompt: String,
+        files: Vec<String>,
+        attachments: Vec<AttachmentPayload>,
         perm_policy: String,
         base_branch: Option<String>,
         custom_mcp: Vec<CustomMcpServer>,
@@ -2800,8 +2986,8 @@ impl SupervisorEngine {
                     thinking_level: run.thinking_requested.clone(),
                     permission_policy: perm_policy.clone(),
                     text: prompt.clone(),
-                    files: Vec::new(),
-                    attachments: Vec::new(),
+                    files: files.clone(),
+                    attachments: attachments.clone(),
                     supervisor_mode: false,
                     isolate_default_customizations: false,
                     wakeup_id: None,
@@ -3395,6 +3581,8 @@ impl SupervisorEngine {
                 requester_host_role: ctx.requester_host_role.clone(),
                 content: body,
                 reply_to_id: run.source_server_msg_id.clone(),
+                reply_to_preview: None,
+                attachments: Vec::new(),
                 extra_subagent_refs: vec![run.id.clone()],
             });
         }
@@ -3636,6 +3824,8 @@ impl SupervisorEngine {
                 requester_host_role: Some("owner".into()),
                 content: s.prompt.clone(),
                 reply_to_id: None,
+                reply_to_preview: None,
+                attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
             });
             fired += 1;
@@ -4304,6 +4494,7 @@ rl.on('line', (line) => {
                 content: "first".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4332,6 +4523,7 @@ rl.on('line', (line) => {
                 content: "second".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4419,6 +4611,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4475,6 +4668,7 @@ rl.on('line', (line) => {{
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -4532,6 +4726,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -4603,6 +4798,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await;
         let runs = eng.store.list_brain_runs(Some("c-wf"), 10).unwrap();
@@ -4658,6 +4854,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await;
         let runs2 = eng.store.list_brain_runs(Some("c-wcf"), 10).unwrap();
@@ -4729,6 +4926,7 @@ rl.on('line', (line) => {{
                 content: "try".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4994,6 +5192,7 @@ rl.on('line', (line) => {{
             content: "帮我改后端".into(),
             reply_to_id: None,
             extra_subagent_refs: vec![],
+            ..Default::default()
         };
         let cold = eng.build_cold_prompt(&SupervisorLocalConfig::default(), &req, &[]);
         assert!(!cold.contains("## 可用子代理身份"));
@@ -5017,6 +5216,7 @@ rl.on('line', (line) => {{
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
+            attachments: Vec::new(),
         };
         let err_missing = eng
             .spawn_subagent_from_tool(
@@ -5292,6 +5492,7 @@ rl.on('line', (line) => {
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
+            attachments: Vec::new(),
         };
         let wait_run = |eng: Arc<SupervisorEngine>, rid: String| async move {
             for _ in 0..250 {
@@ -5654,6 +5855,117 @@ rl.on('line', (line) => {
         let turns6 = eng.store.list_subagent_turns(&rid6, None, 50).unwrap();
         assert!(turns6.iter().any(|t| t.role == "system" && t.payload["kind"] == "mcp_skipped"));
         assert_eq!(eng.store.get_identity("id-nomcp").unwrap().unwrap().custom_mcp_servers.len(), 1);
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multimodal_history_and_prompts_preserve_captionless_attachments_and_quotes() {
+        let dir = std::env::temp_dir().join(format!("chat-sup-mm-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let img_path = crate::media::stage_bytes(
+            &store.data_dir,
+            "screen.png",
+            b"\x89PNG\r\n\x1a\nimg",
+        )
+        .unwrap();
+        let staged_img = crate::store::StagedAttachment {
+            attachment_id: Some("att-1".into()),
+            file_name: "screen.png".into(),
+            mime: "image/png".into(),
+            size: 11,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(img_path.to_string_lossy().into_owned()),
+        };
+        let pdf_path = crate::media::stage_bytes(
+            &store.data_dir,
+            "spec.pdf",
+            b"%PDF-1.4",
+        )
+        .unwrap();
+        let staged_pdf = crate::store::StagedAttachment {
+            attachment_id: Some("att-2".into()),
+            file_name: "spec.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 8,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(pdf_path.to_string_lossy().into_owned()),
+        };
+
+        let quote = crate::store::QuotedMessagePreview {
+            message_id: "msg-prev".into(),
+            seq: 0,
+            sender_name: "Alice".into(),
+            excerpt: "请看这张架构图".into(),
+            kind: "image".into(),
+            deleted: false,
+        };
+
+        store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "sm-1".into(),
+                conversation_id: "conv-mm".into(),
+                seq: 1,
+                sender_id: "u1".into(),
+                sender_name: "Bob".into(),
+                content: "".into(),
+                attachment: Some(staged_img.clone()),
+                reply_to_preview: Some(quote.clone()),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        let eng = SupervisorEngine::new(store.clone());
+        let lines = eng.fetch_recent_lines("conv-mm", 20).await;
+        assert_eq!(lines.len(), 1, "captionless attachment must not be filtered out");
+        assert!(lines[0].contains("[图片: screen.png]"), "line={}", lines[0]);
+        assert!(lines[0].contains("回复 Alice"), "line={}", lines[0]);
+
+        let req = WakeupRequest {
+            conversation_id: "conv-mm".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "user_message".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: Some("sm-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Bob".into(),
+            requester_host_role: Some("owner".into()),
+            content: "".into(),
+            reply_to_id: Some("msg-prev".into()),
+            reply_to_preview: Some(quote),
+            attachments: vec![staged_img.clone()],
+            extra_subagent_refs: Vec::new(),
+        };
+        let warm = eng.build_warm_prompt(&req);
+        assert!(warm.contains("引用回复 Alice"), "warm={warm}");
+        assert!(warm.contains("screen.png"), "warm={warm}");
+        let cfg = SupervisorLocalConfig::default();
+        let cold = eng.build_cold_prompt(&cfg, &req, &lines);
+        assert!(cold.contains("引用回复 Alice"), "cold={cold}");
+        assert!(cold.contains("screen.png"), "cold={cold}");
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-mm".into(),
+            conversation_id: "conv-mm".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: Some("sm-1".into()),
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            conv_type: "dm".into(),
+            trigger_kind: "user_message".into(),
+            host_id: "h-1".into(),
+            attachments: vec![staged_img.clone(), staged_pdf.clone()],
+        };
+        let (files, payloads) = eng.collect_subagent_media(&ctx, Some(&json!({})));
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0].file_name, "screen.png");
+        assert_eq!(payloads[1].file_name, "spec.pdf");
+        assert!(files.is_empty());
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

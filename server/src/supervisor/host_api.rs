@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -27,8 +27,11 @@ static RATE: OnceLock<DashMap<Uuid, VecDeque<Instant>>> = OnceLock::new();
 #[derive(Deserialize)]
 struct HostMessageReq {
     conversation_id: Uuid,
+    #[serde(default)]
     content: String,
     client_msg_id: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<Uuid>,
     reply_to_id: Option<Uuid>,
     subagent_refs: Option<Vec<SubagentRefView>>,
 }
@@ -138,7 +141,7 @@ async fn post_host_message(
     let (host, sup) = require_active_host_supervisor(&st, &headers).await?;
     rate_limit(host)?;
     let trimmed = req.content.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 4000 {
+    if (trimmed.is_empty() && req.attachment_id.is_none()) || trimmed.chars().count() > 4000 {
         return Err(AppError::bad_request("content must be 1..=4000 characters"));
     }
     if domain::membership(&st.pool, req.conversation_id, sup.bot_user_id)
@@ -161,6 +164,7 @@ async fn post_host_message(
         &st.pool,
         domain::PostMessage {
             client_msg_id: req.client_msg_id.as_deref(),
+            attachment_id: req.attachment_id,
             reply_to_id: req.reply_to_id,
             supervisor_approval: false,
             no_mentions: false,
@@ -652,9 +656,36 @@ pub async fn cancel_delegations_for_supervisor(
     Ok(rows.len())
 }
 
-pub fn router() -> Router<SharedState> {
+async fn upload_host_file(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    mp: Multipart,
+) -> AppResult<Json<crate::model::AttachmentView>> {
+    let (_, sup) = require_active_host_supervisor(&st, &headers).await?;
+    crate::api::upload_file_for_user(&st, sup.bot_user_id, mp).await
+}
+
+async fn download_host_file(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<crate::api::FileQuery>,
+    req: axum::extract::Request,
+) -> AppResult<Response> {
+    let (_, sup) = require_active_host_supervisor(&st, &headers).await?;
+    crate::api::download_file_for_user(&st, sup.bot_user_id, id, &q, req).await
+}
+
+pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
     Router::new()
         .route("/messages", post(post_host_message))
+        .route(
+            "/files",
+            post(upload_host_file).layer(DefaultBodyLimit::max(
+                cfg.upload_max_bytes + crate::api::UPLOAD_BODY_MARGIN,
+            )),
+        )
+        .route("/files/{id}", get(download_host_file))
         .route("/conversations/{id}/recent", get(recent_messages))
         .route("/approvals", post(create_approval))
         .route("/approvals/{id}/resolve", post(resolve_approval_from_host))

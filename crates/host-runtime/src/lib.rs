@@ -12,6 +12,7 @@ pub mod cron;
 pub mod job_object;
 pub mod loopback_proxy;
 pub mod mcp_bridge;
+pub mod media;
 pub mod run_survival;
 pub mod security;
 pub mod store;

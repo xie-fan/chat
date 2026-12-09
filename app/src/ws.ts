@@ -5,6 +5,7 @@ import {
   auth,
   clearSession,
   convs,
+  files,
   friends as friendsApi,
   msgs,
   serverScope,
@@ -13,7 +14,7 @@ import {
   wsBase,
 } from "./api";
 import { isLocalSupervisorDm } from "./acpHost";
-import { hostBridge } from "./hostBridge";
+import { hostBridge, type StagedAttachmentPayload } from "./hostBridge";
 import { messageLine, notifyIncoming } from "./notify";
 import { clearReuseOnAck, failReuseSend } from "./drafts";
 import { kickReasonKey } from "./servers";
@@ -119,7 +120,23 @@ type Outgoing = {
   sentOn?: WebSocket;
   /** 最近一次写入 socket 的时间（不持久化）：ack 看门狗据此判超时 */
   sentAt?: number;
+  /** 离线本机主管暂存附件路径：重连后先上传拿 server attachment_id 再发 WS */
+  stagedLocalPath?: string;
+  stagedFileName?: string;
+  stagedMime?: string;
+  stagedSize?: number;
+  clientUploadId?: string;
 };
+
+const pendingLocalFiles = new Map<string, File>();
+const uploadingOutboxIds = new Set<string>();
+
+function base64ToFile(base64: string, fileName: string, mime: string): File {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new File([bytes], fileName, { type: mime || "application/octet-stream" });
+}
 
 /** ack 看门狗：发出 ACK_TIMEOUT_MS 未确认即重连重放，
  * 看门狗检查未确认的发送，超时后按原幂等键重放。 */
@@ -200,6 +217,8 @@ export function stopWs() {
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
   outboxKey = "";
+  pendingLocalFiles.clear();
+  uploadingOutboxIds.clear();
   // P2-7：清理重连定时器并复位计数/水位，避免新会话继承旧状态
   if (reconnectTimer != null) {
     clearTimeout(reconnectTimer);
@@ -786,6 +805,8 @@ export function retrySend(clientMsgId: string) {
 /** 失败气泡「删除」：放弃这条（若关联离线本机主管回复则降级为仅本机） */
 export function discardSend(clientMsgId: string) {
   const item = takeOutbox(clientMsgId);
+  pendingLocalFiles.delete(clientMsgId);
+  uploadingOutboxIds.delete(clientMsgId);
   if (item) {
     setState((s) => dropOptimistic(s, item.convId, clientMsgId));
     if (isLocalSupervisorDm(item.convId)) {
@@ -794,10 +815,70 @@ export function discardSend(clientMsgId: string) {
   }
 }
 
+async function uploadStagedOutboxItem(item: Outgoing, sock: WebSocket) {
+  if (uploadingOutboxIds.has(item.clientMsgId) || !item.stagedLocalPath) return;
+  uploadingOutboxIds.add(item.clientMsgId);
+  try {
+    let file = pendingLocalFiles.get(item.clientMsgId);
+    if (!file) {
+      const b64 = await hostBridge.readStagedAttachment(item.stagedLocalPath);
+      file = base64ToFile(
+        b64,
+        item.stagedFileName || item.attachment?.file_name || "attachment",
+        item.stagedMime || item.attachment?.mime || "application/octet-stream",
+      );
+    }
+    const uploaded = await files.upload(item.convId, file, {
+      clientUploadId: item.clientUploadId,
+    });
+    if (!outbox.includes(item)) return;
+    item.attachment = uploaded;
+    item.optimistic = { ...item.optimistic, attachment: uploaded };
+    item.stagedLocalPath = undefined;
+    item.stagedFileName = undefined;
+    item.stagedMime = undefined;
+    item.stagedSize = undefined;
+    item.clientUploadId = undefined;
+    pendingLocalFiles.delete(item.clientMsgId);
+    saveOutbox();
+    setState((s) => {
+      const list = s.messages[item.convId];
+      if (!list) return {};
+      const idx = list.findIndex((m) => m.id === item.optimistic.id);
+      if (idx < 0) return {};
+      const next = list.slice();
+      next[idx] = { ...next[idx], attachment: uploaded, send_error: undefined };
+      return { messages: { ...s.messages, [item.convId]: next } };
+    });
+    if (wsGen === session() && ws === sock && ws.readyState === WebSocket.OPEN) {
+      flushOutbox();
+    }
+  } catch (err) {
+    if (!outbox.includes(item)) return;
+    if (
+      err instanceof ApiError &&
+      err.status >= 400 &&
+      err.status < 500 &&
+      err.status !== 408 &&
+      err.status !== 429
+    ) {
+      item.error = err.message || "附件上传失败";
+      saveOutbox();
+      setOptimisticError(item, item.error);
+    }
+  } finally {
+    uploadingOutboxIds.delete(item.clientMsgId);
+  }
+}
+
 function flushOutbox() {
   if (wsGen !== session() || ws?.readyState !== WebSocket.OPEN) return;
   for (const item of outbox) {
     if (item.sentOn === ws || item.error) continue;
+    if (item.stagedLocalPath && (!item.attachment || item.attachment.id.startsWith("local:"))) {
+      void uploadStagedOutboxItem(item, ws);
+      continue;
+    }
     ws.send(
       JSON.stringify({
         type: "send_message",
@@ -900,6 +981,10 @@ export function sendChat(
   attachment?: AttachmentView,
   replyTo?: MessageView,
   reuse?: boolean,
+  localStaged?: {
+    file?: File;
+    staged: StagedAttachmentPayload;
+  },
 ): string | undefined {
   const clientMsgId = newClientId();
   const me = getState().me;
@@ -941,6 +1026,10 @@ export function sendChat(
     reactions: [],
     created_at: new Date().toISOString(),
   };
+  const clientUploadId = localStaged?.staged.local_path ? newClientId() : undefined;
+  if (localStaged?.file) {
+    pendingLocalFiles.set(clientMsgId, localStaged.file);
+  }
   outbox.push({
     convId,
     clientMsgId,
@@ -949,6 +1038,11 @@ export function sendChat(
     reuse,
     replyToId: replyTo?.id,
     optimistic,
+    stagedLocalPath: localStaged?.staged.local_path ?? undefined,
+    stagedFileName: localStaged?.staged.file_name,
+    stagedMime: localStaged?.staged.mime,
+    stagedSize: localStaged?.staged.size,
+    clientUploadId,
   });
   saveOutbox();
   setState((s) => ({
@@ -958,8 +1052,11 @@ export function sendChat(
     },
   }));
   flushOutbox();
-  // Host-First 回声驱动同步：桌面端给本机主管发纯文本私聊时，同时经 IPC 立即本地唤醒（离线可用；零新发信字段）
-  if (!attachment && content.trim() && isLocalSupervisorDm(convId)) {
+  // Host-First 回声驱动同步：桌面端给本机主管发私聊时，文本或已本地暂存的附件均经 IPC 立即本地唤醒（离线可用）
+  if (
+    isLocalSupervisorDm(convId) &&
+    ((!attachment && content.trim()) || Boolean(localStaged?.staged.local_path))
+  ) {
     const serverReplyId =
       replyTo && !replyTo.id.startsWith("client:") && !replyTo.id.startsWith("local:")
         ? replyTo.id
@@ -972,6 +1069,8 @@ export function sendChat(
         senderUserId: me.id,
         senderName: me.display_name,
         replyToId: serverReplyId,
+        attachment: localStaged?.staged ?? null,
+        replyToPreview: replyTo ? replyPreview(replyTo) : null,
       })
       .catch((e) => {
         console.warn("local supervisor wake failed, relying on server relay", e);

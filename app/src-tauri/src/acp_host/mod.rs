@@ -14,10 +14,11 @@ use host_runtime::cron::CronExpr;
 use host_runtime::daemon::{probe_agent_full, HostRuntime, HostRuntimeOptions, PairStatus};
 use host_runtime::dirs;
 use host_runtime::security::{self, ProjectCandidate};
+use base64::Engine as _;
 use host_runtime::store::{
     CustomMcpServer, DirectSession, DirectTurn, IdentityProfileBinding, LocalAgent, LocalPolicy,
-    ModelProfile, PendingReply, PermissionRule, Project, ScanRoot, Schedule, SubagentIdentity,
-    SubagentRun, SupervisorLocalConfig,
+    ModelProfile, PendingReply, PermissionRule, Project, QuotedMessagePreview, ScanRoot, Schedule,
+    StagedAttachment, SubagentIdentity, SubagentRun, SupervisorLocalConfig,
 };
 use host_runtime::supervisor_engine::approval_to_view;
 use host_runtime::worktree;
@@ -884,6 +885,8 @@ pub async fn host_supervisor_send_local(
     sender_user_id: String,
     sender_name: String,
     reply_to_id: Option<String>,
+    attachment: Option<StagedAttachment>,
+    reply_to_preview: Option<QuotedMessagePreview>,
 ) -> Result<Value, String> {
     let brain_run_id = state.bind_app(&app).send_local_supervisor_message(
         &conversation_id,
@@ -892,8 +895,36 @@ pub async fn host_supervisor_send_local(
         &sender_user_id,
         &sender_name,
         reply_to_id,
+        attachment,
+        reply_to_preview,
     )?;
     Ok(json!({ "brain_run_id": brain_run_id }))
+}
+
+#[tauri::command]
+pub async fn host_stage_local_attachment(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    file_name: String,
+    mime: String,
+    data_base64: String,
+) -> Result<StagedAttachment, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| format!("附件 base64 解码失败：{e}"))?;
+    state
+        .bind_app(&app)
+        .stage_local_attachment(&file_name, &mime, &bytes)
+}
+
+#[tauri::command]
+pub async fn host_read_staged_attachment(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    local_path: String,
+) -> Result<String, String> {
+    let bytes = state.bind_app(&app).read_staged_attachment(&local_path)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 #[tauri::command]

@@ -9,8 +9,8 @@ use crate::job_object::{PidRegistry, ProcessJobGuard};
 use crate::security::{self, ExecGateOptions};
 use crate::store::{
     ApprovalRequest, CachedMessage, GrantEntry, HostStore, IdentityProfileBinding, LocalAgent,
-    LocalPolicy, ModelProfile, PendingReply, ProcessedMessage, Project, ScanRoot, SubagentIdentity,
-    SubagentRun, SupervisorLocalConfig,
+    LocalPolicy, ModelProfile, PendingReply, ProcessedMessage, Project, QuotedMessagePreview,
+    ScanRoot, StagedAttachment, SubagentIdentity, SubagentRun, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
 use crate::tools::serialize_model_profile_view;
@@ -516,6 +516,38 @@ impl HostRuntime {
 
     // ---- 桌面端 0ms RTT 本机直连 DM（回声驱动去重） ----
 
+    /// 将桌面端离线/本机附件写入宿主机私有暂存目录（0600 权限），返回含 local_path 的 StagedAttachment。
+    pub fn stage_local_attachment(
+        &self,
+        file_name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<StagedAttachment, String> {
+        let dest = crate::media::stage_bytes(&self.store.data_dir, file_name, bytes)?;
+        let resolved_mime = if mime.trim().is_empty() {
+            crate::media::guess_mime_from_path(&dest)
+        } else {
+            mime.trim().to_string()
+        };
+        Ok(StagedAttachment {
+            attachment_id: None,
+            file_name: crate::media::sanitize_file_name(file_name),
+            mime: resolved_mime,
+            size: bytes.len() as i64,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(dest.to_string_lossy().into_owned()),
+        })
+    }
+
+    /// 读取宿主机私有暂存目录内的文件字节（仅限 staged_media 目录内），用于桌面端重连补传。
+    pub fn read_staged_attachment(&self, local_path: &str) -> Result<Vec<u8>, String> {
+        let canon = crate::media::resolve_staged_file(&self.store.data_dir, local_path)?;
+        std::fs::read(&canon).map_err(|e| format!("读取暂存附件失败: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn send_local_supervisor_message(
         &self,
         conversation_id: &str,
@@ -524,10 +556,12 @@ impl HostRuntime {
         sender_user_id: &str,
         sender_name: &str,
         reply_to_id: Option<String>,
+        attachment: Option<StagedAttachment>,
+        reply_to_preview: Option<QuotedMessagePreview>,
     ) -> Result<String, String> {
         self.ensure_background_loop();
         let trimmed = content.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachment.is_none() {
             return Err("消息内容不能为空".into());
         }
         if client_msg_id.trim().is_empty() {
@@ -535,6 +569,16 @@ impl HostRuntime {
         }
         if self.engine.remote_supervisor_disabled() {
             return Err("该机器主管已被停用".into());
+        }
+        // 校验本地暂存路径（若传入）必须位于宿主机私有暂存目录内
+        let mut validated_att = attachment;
+        if let Some(ref mut att) = validated_att {
+            if let Some(ref lp) = att.local_path {
+                if !lp.trim().is_empty() {
+                    let canon = crate::media::resolve_staged_file(&self.store.data_dir, lp)?;
+                    att.local_path = Some(canon.to_string_lossy().into_owned());
+                }
+            }
         }
         // 本地团队租约校验（ADR §6.1 仅允许 owner/operator；本机首次未同步时默认 owner）
         let grants = self.store.list_grants().unwrap_or_default();
@@ -592,8 +636,11 @@ impl HostRuntime {
             sender_id: sender_user_id.to_string(),
             sender_name: sender_name.to_string(),
             content: trimmed.to_string(),
+            attachment: validated_att.clone(),
+            reply_to_preview: reply_to_preview.clone(),
             created_at: now,
         });
+        let attachments = validated_att.into_iter().collect();
         let brain_run_id = self.engine.trigger_wakeup(WakeupRequest {
             conversation_id: conversation_id.to_string(),
             conv_type: "dm".into(),
@@ -605,6 +652,8 @@ impl HostRuntime {
             requester_host_role: Some(role),
             content: trimmed.to_string(),
             reply_to_id,
+            reply_to_preview,
+            attachments,
             extra_subagent_refs: Vec::new(),
         });
         Ok(brain_run_id)
@@ -764,6 +813,41 @@ impl HostRuntime {
             .or_else(|| v["sender_username"].as_str())
             .unwrap_or("用户")
             .to_string();
+        let reply_to_preview = v
+            .get("reply_to_preview")
+            .filter(|q| q.is_object())
+            .and_then(|q| serde_json::from_value::<QuotedMessagePreview>(q.clone()).ok());
+        let mut staged_attachment = v.get("attachment").and_then(Value::as_object).map(|a| {
+            StagedAttachment {
+                attachment_id: a.get("id").and_then(Value::as_str).map(str::to_owned),
+                file_name: a
+                    .get("file_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment")
+                    .to_string(),
+                mime: a
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+                size: a.get("size").and_then(Value::as_i64).unwrap_or(0),
+                width: a.get("width").and_then(Value::as_i64).map(|n| n as i32),
+                height: a.get("height").and_then(Value::as_i64).map(|n| n as i32),
+                duration_ms: a
+                    .get("duration_ms")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32),
+                local_path: None,
+            }
+        });
+        if let Some(ref mut att) = staged_attachment {
+            if let Some(ref att_id) = att.attachment_id {
+                if let Some(path) = self.download_and_stage_attachment(att_id, &att.file_name).await
+                {
+                    att.local_path = Some(path.to_string_lossy().into_owned());
+                }
+            }
+        }
         let _ = self.store.record_cached_message(&CachedMessage {
             id: msg_id.clone(),
             conversation_id: conv_id.clone(),
@@ -771,6 +855,8 @@ impl HostRuntime {
             sender_id: sender_id.clone(),
             sender_name: sender_name.clone(),
             content: content.clone(),
+            attachment: staged_attachment.clone(),
+            reply_to_preview: reply_to_preview.clone(),
             created_at: v["created_at"]
                 .as_str()
                 .map(str::to_owned)
@@ -788,9 +874,40 @@ impl HostRuntime {
             requester_host_role: v["sender_host_role"].as_str().map(str::to_owned),
             content,
             reply_to_id: v["reply_to_id"].as_str().map(str::to_owned),
+            reply_to_preview,
+            attachments: staged_attachment.into_iter().collect(),
             extra_subagent_refs: Vec::new(),
         });
         (Some((conv_id, seq)), false)
+    }
+
+    async fn download_and_stage_attachment(
+        &self,
+        attachment_id: &str,
+        file_name: &str,
+    ) -> Option<PathBuf> {
+        let auth = self.auth.lock().unwrap().clone()?;
+        let token = auth.host_token.as_deref()?;
+        let url = format!(
+            "{}/v1/host-runtime/files/{}",
+            auth.server_url.trim_end_matches('/'),
+            attachment_id
+        );
+        let resp = http_client().get(&url).bearer_auth(token).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > crate::media::MAX_STAGED_FILE_BYTES)
+        {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.len() as u64 > crate::media::MAX_STAGED_FILE_BYTES {
+            return None;
+        }
+        crate::media::stage_bytes(&self.store.data_dir, file_name, &bytes).ok()
     }
 
     fn emit_reply_status(&self, r: &PendingReply) {
@@ -815,13 +932,126 @@ impl HostRuntime {
         }
     }
 
-    pub async fn sync_pending_reply(&self, reply: PendingReply) {
+    pub async fn sync_pending_reply(&self, mut reply: PendingReply) {
         let Some(auth) = self.auth.lock().unwrap().clone() else {
             return;
         };
         let Some(token) = auth.host_token.as_deref() else {
             return;
         };
+        // 若附带本地暂存文件且尚未上传，先走 POST /v1/host-runtime/files 幂等上传拿到 attachment_id
+        if reply.attachment_id.is_none() {
+            if let Some(ref att_path) = reply.attachment_path {
+                let bytes = match std::fs::read(att_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let err = format!("读取待发送附件失败：{e}");
+                        if let Ok(Some(u)) = self.store.update_pending_reply_status(
+                            &reply.id,
+                            "local_only",
+                            None,
+                            Some(&err),
+                            true,
+                        ) {
+                            self.emit_reply_status(&u);
+                        }
+                        return;
+                    }
+                };
+                let fname = reply
+                    .attachment_name
+                    .as_deref()
+                    .unwrap_or("attachment");
+                let mime = reply
+                    .attachment_mime
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
+                let upload_key = crate::media::deterministic_upload_uuid(&reply.id);
+                let (content_type, body) = crate::media::build_multipart_upload(
+                    &reply.conversation_id,
+                    &upload_key,
+                    fname,
+                    mime,
+                    &bytes,
+                );
+                let upload_url = format!(
+                    "{}/v1/host-runtime/files",
+                    auth.server_url.trim_end_matches('/')
+                );
+                match http_client()
+                    .post(&upload_url)
+                    .bearer_auth(token)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let v: Value = resp.json().await.unwrap_or_default();
+                        let Some(att_id) = v["id"].as_str().filter(|s| !s.is_empty()) else {
+                            let err = "附件上传响应缺少 id".to_string();
+                            let _ = self.store.update_pending_reply_status(
+                                &reply.id,
+                                "ready",
+                                None,
+                                Some(&err),
+                                true,
+                            );
+                            return;
+                        };
+                        reply.attachment_id = Some(att_id.to_string());
+                        let _ = self
+                            .store
+                            .set_pending_reply_attachment_id(&reply.id, att_id);
+                    }
+                    Ok(resp)
+                        if matches!(
+                            resp.status(),
+                            reqwest::StatusCode::FORBIDDEN
+                                | reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::BAD_REQUEST
+                                | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                        ) =>
+                    {
+                        let code = resp.status();
+                        let msg = resp.text().await.unwrap_or_default();
+                        let err = format!("附件上传被拒绝 ({code})：{msg}");
+                        if let Ok(Some(u)) = self.store.update_pending_reply_status(
+                            &reply.id,
+                            "local_only",
+                            None,
+                            Some(&err),
+                            true,
+                        ) {
+                            self.emit_reply_status(&u);
+                        }
+                        return;
+                    }
+                    Ok(resp) => {
+                        let err = format!("附件暂未上传 ({})", resp.status());
+                        let _ = self.store.update_pending_reply_status(
+                            &reply.id,
+                            "ready",
+                            None,
+                            Some(&err),
+                            true,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        let err = format!("附件上传网络错误：{e}");
+                        let _ = self.store.update_pending_reply_status(
+                            &reply.id,
+                            "ready",
+                            None,
+                            Some(&err),
+                            true,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         let url = format!(
             "{}/v1/host-runtime/messages",
             auth.server_url.trim_end_matches('/')
@@ -831,6 +1061,9 @@ impl HostRuntime {
             "content": reply.content,
             "client_msg_id": reply.reply_client_msg_id,
         });
+        if let Some(ref att_id) = reply.attachment_id {
+            payload["attachment_id"] = json!(att_id);
+        }
         if let Some(ref rt) = reply.reply_to_server_msg_id {
             payload["reply_to_id"] = json!(rt);
         }
@@ -1402,6 +1635,8 @@ impl HostRuntime {
                     requester_host_role: Some("operator".into()),
                     content: format!("委派 ID: {del_id}\n标题: {title}\n目标: {goal}"),
                     reply_to_id: None,
+                    reply_to_preview: None,
+                    attachments: Vec::new(),
                     extra_subagent_refs: Vec::new(),
                 });
             }
@@ -1438,6 +1673,8 @@ impl HostRuntime {
                             d["id"].as_str().unwrap_or("")
                         ),
                         reply_to_id: None,
+                        reply_to_preview: None,
+                        attachments: Vec::new(),
                         extra_subagent_refs: Vec::new(),
                     });
                 }
@@ -3013,7 +3250,7 @@ mod tests {
         ));
         security::record_trusted_agent_config(&rt.store, "echo", &HashMap::new()).unwrap();
 
-        rt.send_local_supervisor_message("conv-1", "cm-echo-1", "hi", "u1", "Alice", None)
+        rt.send_local_supervisor_message("conv-1", "cm-echo-1", "hi", "u1", "Alice", None, None, None)
             .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3134,6 +3371,7 @@ mod tests {
             attempts: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
+            ..Default::default()
         };
         rt.store
             .insert_pending_reply_with_echo_check(&mut pr)
@@ -3153,7 +3391,7 @@ mod tests {
             })
             .unwrap();
         assert!(rt
-            .send_local_supervisor_message("c1", "cm-race", "dup", "u-owner", "Owner", None)
+            .send_local_supervisor_message("c1", "cm-race", "dup", "u-owner", "Owner", None, None, None)
             .is_err());
 
         // 3. P1 #5: viewer lease rejected; disabled supervisor blocks local send & cron
@@ -3170,7 +3408,7 @@ mod tests {
             )
             .unwrap();
         assert!(rt
-            .send_local_supervisor_message("c1", "cm-view", "hi", "u-view", "Viewer", None)
+            .send_local_supervisor_message("c1", "cm-view", "hi", "u-view", "Viewer", None, None, None)
             .is_err());
         rt.store
             .put_kv(
@@ -3179,7 +3417,7 @@ mod tests {
             )
             .unwrap();
         assert!(rt
-            .send_local_supervisor_message("c1", "cm-dis", "hi", "u-owner", "Owner", None)
+            .send_local_supervisor_message("c1", "cm-dis", "hi", "u-owner", "Owner", None, None, None)
             .is_err());
         assert_eq!(rt.engine.tick_due_schedules(), 0);
 
@@ -3233,6 +3471,7 @@ mod tests {
             requester_host_role: None,
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
+            attachments: Vec::new(),
         };
         assert_eq!(tools.read_only.get_subagent(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
         assert_eq!(tools.read_only.read_subagent_output(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
@@ -3406,6 +3645,169 @@ mod tests {
         assert_eq!(list["runs"][0]["cwd"], "");
         assert!(list["runs"][0]["worktree_path"].is_null());
 
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_runtime_file_download_and_reply_upload_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_msg_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let seen_upload: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let seen_msg_clone = seen_msg_body.clone();
+        let seen_upload_clone = seen_upload.clone();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /v1/host-runtime/files/att-in-1") {
+                    let body = b"\x89PNG\r\n\x1a\nhello";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                } else if first_line.starts_with("POST /v1/host-runtime/files") {
+                    assert!(req.contains("multipart/form-data"), "expected multipart upload");
+                    *seen_upload_clone.lock().unwrap() = true;
+                    let resp_body = json!({
+                        "id": "att-out-99",
+                        "name": "out.txt",
+                        "mime": "text/plain",
+                        "size": 5
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("POST /v1/host-runtime/messages") {
+                    if let Some((_, body_str)) = req.split_once("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<Value>(body_str.trim()) {
+                            *seen_msg_clone.lock().unwrap() = Some(v);
+                        }
+                    }
+                    let resp_body = json!({ "id": "srv-msg-1", "seq": 10 }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-daemon-mm-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let auth = HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        };
+        *rt.auth.lock().unwrap() = Some(auth.clone());
+
+        // 1) handle_inbox_message 下载并暂存无正文图片附件 + 引用预览
+        rt.handle_inbox_message(&json!({
+            "conversation_id": "conv-mm",
+            "message_id": "sm-in-1",
+            "client_msg_id": "cm-in-1",
+            "seq": 1,
+            "sender_user_id": "u1",
+            "sender_name": "Alice",
+            "sender_role": "owner",
+            "content": "",
+            "attachment": {
+                "id": "att-in-1",
+                "file_name": "photo.png",
+                "mime": "image/png",
+                "size": 13
+            },
+            "reply_to_preview": {
+                "message_id": "sm-0",
+                "seq": 0,
+                "sender_name": "Bot",
+                "excerpt": "发图给我",
+                "kind": "text",
+                "deleted": false
+            }
+        }))
+        .await;
+
+        let cached = rt.store.list_cached_messages("conv-mm", 10).unwrap();
+        assert_eq!(cached.len(), 1);
+        let att = cached[0].attachment.as_ref().expect("attachment staged");
+        assert_eq!(att.file_name, "photo.png");
+        assert!(std::path::Path::new(att.local_path.as_deref().unwrap()).exists());
+        assert_eq!(
+            cached[0].reply_to_preview.as_ref().map(|q| q.sender_name.as_str()),
+            Some("Bot")
+        );
+
+        // 2) sync_pending_reply 先上传附件再发送带 attachment_id 的消息
+        let out_staged = rt.stage_local_attachment("out.txt", "text/plain", b"hello").unwrap();
+        let out_path = out_staged.local_path.clone().unwrap();
+        assert_eq!(rt.read_staged_attachment(&out_path).unwrap(), b"hello");
+
+        let reply = PendingReply {
+            id: "pr-mm-1".into(),
+            conversation_id: "conv-mm".into(),
+            source_client_msg_id: "cm-in-1".into(),
+            reply_to_server_msg_id: None,
+            server_msg_id: None,
+            reply_client_msg_id: "rcm-mm-1".into(),
+            content: "".into(),
+            subagent_refs: json!([]),
+            attachment_path: Some(out_path),
+            attachment_name: Some("out.txt".into()),
+            attachment_mime: Some("text/plain".into()),
+            attachment_id: None,
+            status: "ready".into(),
+            error_text: None,
+            attempts: 0,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        rt.store.insert_pending_reply(&reply).unwrap();
+        rt.sync_pending_reply(reply).await;
+
+        assert!(*seen_upload.lock().unwrap(), "file upload endpoint should be called");
+        let posted = seen_msg_body.lock().unwrap().clone().expect("message posted");
+        assert_eq!(posted["attachment_id"], "att-out-99");
+        assert_eq!(posted["content"], "");
+
+        // 3) send_local_supervisor_message 支持无正文纯附件消息
+        let run_id = rt
+            .send_local_supervisor_message(
+                "conv-mm",
+                "cm-local-att",
+                "",
+                "u1",
+                "Alice",
+                None,
+                Some(out_staged),
+                None,
+            )
+            .unwrap();
+        assert!(!run_id.is_empty());
+
+        let _ = server_task.await;
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

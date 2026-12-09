@@ -3045,6 +3045,7 @@ pub struct WarmAcpSession {
     drv: Driver<tokio::process::ChildStdin>,
     session_id: String,
     session_res: Value,
+    image_ok: bool,
     current_model: String,
     applied_thinking: String,
     turns: u32,
@@ -3199,7 +3200,7 @@ impl WarmAcpSession {
         };
 
         let init_res = tokio::time::timeout(startup_timeout, async {
-            let _ = drv
+            let init_resp = drv
                 .call(
                     "initialize",
                     json!({
@@ -3211,6 +3212,12 @@ impl WarmAcpSession {
                     }),
                 )
                 .await?;
+            let image_ok = init_resp
+                .get("agentCapabilities")
+                .and_then(|c| c.get("promptCapabilities"))
+                .and_then(|p| p.get("image"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let new_res = drv
                 .call(
                     "session/new",
@@ -3234,11 +3241,11 @@ impl WarmAcpSession {
             )
             .await
             .unwrap_or_default();
-            Ok::<_, String>((sid, new_res, applied_thinking))
+            Ok::<_, String>((sid, new_res, applied_thinking, image_ok))
         })
         .await;
 
-        let (session_id, session_res, applied_thinking) = match init_res {
+        let (session_id, session_res, applied_thinking, image_ok) = match init_res {
             Ok(Ok(tuple)) => tuple,
             Ok(Err(e)) => {
                 command::kill_child_tree(&mut child).await;
@@ -3261,6 +3268,7 @@ impl WarmAcpSession {
             drv,
             session_id,
             session_res,
+            image_ok,
             current_model: cfg.model,
             applied_thinking,
             turns: 0,
@@ -3302,6 +3310,7 @@ impl WarmAcpSession {
         &mut self,
         turn_session_id: &str,
         text: &str,
+        attachments: &[crate::store::StagedAttachment],
         model: &str,
         thinking_level: &str,
         sink: mpsc::Sender<Value>,
@@ -3343,6 +3352,8 @@ impl WarmAcpSession {
             }
         }
 
+        let prompt_blocks =
+            crate::media::build_staged_prompt_blocks(text, attachments, self.image_ok);
         let prompt_res = tokio::time::timeout(turn_timeout, async {
             let prompt_req_id = self
                 .drv
@@ -3350,7 +3361,7 @@ impl WarmAcpSession {
                     "session/prompt",
                     json!({
                         "sessionId": self.session_id,
-                        "prompt": [{ "type": "text", "text": text }],
+                        "prompt": prompt_blocks,
                         "_meta": { "thinkingLevel": req_thinking },
                     }),
                 )

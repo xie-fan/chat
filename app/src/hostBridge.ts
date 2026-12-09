@@ -18,6 +18,7 @@ import type {
   PendingReplyView,
   PermissionRuleView,
   ProjectCandidate,
+  ReplyPreview,
   ScanRoot,
   SubagentDetailView,
   SubagentIdentity,
@@ -26,6 +27,17 @@ import type {
   SupervisorApprovalView,
   SupervisorLocalConfig,
 } from "./types";
+
+export interface StagedAttachmentPayload {
+  attachment_id?: string | null;
+  file_name: string;
+  mime: string;
+  size: number;
+  width?: number | null;
+  height?: number | null;
+  duration_ms?: number | null;
+  local_path?: string | null;
+}
 
 export interface LocalPolicyView {
   allow_all_local: boolean;
@@ -239,7 +251,18 @@ export const hostBridge = {
     senderUserId: string;
     senderName: string;
     replyToId?: string | null;
+    attachment?: StagedAttachmentPayload | null;
+    replyToPreview?: ReplyPreview | null;
   }) => invoke<{ brain_run_id: string }>("host_supervisor_send_local", args),
+
+  stageLocalAttachment: (args: {
+    fileName: string;
+    mime: string;
+    dataBase64: string;
+  }) => invoke<StagedAttachmentPayload>("host_stage_local_attachment", args),
+
+  readStagedAttachment: (localPath: string) =>
+    invoke<string>("host_read_staged_attachment", { localPath }),
 
   discardLocalSupervisorMessage: (clientMsgId: string) =>
     invoke<void>("host_supervisor_discard_local", { clientMsgId }),

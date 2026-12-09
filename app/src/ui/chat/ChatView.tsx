@@ -1736,8 +1736,8 @@ export default function ChatView() {
     // 已过期的 chip 不参与发送，也不自动重发。
     const chip = reuse && !reuse.expired ? reuse : undefined;
     if (!t && pendingFiles.length === 0 && !chip) return;
-    if (isLocalSupDm && !s.wsReady && (pendingFiles.length > 0 || chip)) {
-      setSendErr("离线本机主管私聊仅支持纯文本消息，附件请联网后发送");
+    if (isLocalSupDm && !s.wsReady && chip) {
+      setSendErr("复用撤回附件需联网后发送");
       return;
     }
     setSending(true);
@@ -1746,7 +1746,16 @@ export default function ChatView() {
     const sentText = text;
     const sentFiles = pendingFiles;
     const rt0 = s.replyingTo;
-  const still = () => gen === session() && getState().activeConv === conv.id;
+    const still = () => gen === session() && getState().activeConv === conv.id;
+    const fileToBase64 = async (file: File): Promise<string> => {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < buf.length; i += chunk) {
+        bin += String.fromCharCode(...buf.subarray(i, i + chunk));
+      }
+      return btoa(bin);
+    };
     try {
       if (chip) {
         // 复用发送：附件来自撤回保留原件，本地没有 File 可直接上传
@@ -1772,6 +1781,59 @@ export default function ChatView() {
           stickBottom.current = true;
         }
         if (getState().replyingTo === rt0) setState({ replyingTo: null });
+        return;
+      }
+      if (isLocalSupDm && !s.wsReady && sentFiles.length > 0) {
+        // 离线本机主管私聊：先通过 IPC 将附件暂存到本机宿主，立即唤醒主管，重连后由 outbox 自动上传
+        const stagedEntries = [];
+        for (const file of sentFiles) {
+          const dataBase64 = await fileToBase64(file);
+          const staged = await hostBridge.stageLocalAttachment({
+            fileName: file.name || "attachment",
+            mime: file.type || "application/octet-stream",
+            dataBase64,
+          });
+          stagedEntries.push({ file, staged });
+        }
+        if (!still()) {
+          throw new Error("会话已切换，附件未发送");
+        }
+        const rt = rt0 ?? undefined;
+        stagedEntries.forEach(({ file, staged }, i) => {
+          const localAtt: AttachmentView = {
+            id: `local:${newClientId()}`,
+            file_name: staged.file_name,
+            mime: staged.mime,
+            size: staged.size,
+            duration_ms: staged.duration_ms ?? null,
+            width: staged.width ?? null,
+            height: staged.height ?? null,
+          };
+          sendChat(
+            conv.id,
+            i === stagedEntries.length - 1 ? t : "",
+            localAtt,
+            i === stagedEntries.length - 1 ? rt : undefined,
+            false,
+            { file, staged },
+          );
+        });
+        for (const file of sentFiles) {
+          pendingUploaded.current.delete(file);
+          pendingUploadKeys.current.delete(file);
+        }
+        const draft = getState().drafts[conv.id]?.text ?? "";
+        if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText));
+        if (getState().replyingTo === rt0) setState({ replyingTo: null });
+        if (still()) {
+          setText((cur) => unsentText(cur, sentText));
+          setPendingFiles((p) => p.filter((f) => !sentFiles.includes(f)));
+          setStagedPreview((cur) =>
+            cur?.kind === "pending" && sentFiles.includes(cur.file) ? null : cur,
+          );
+          setAc(null);
+          stickBottom.current = true;
+        }
         return;
       }
       // 先上传待发附件，文字随最后一个附件消息一起发

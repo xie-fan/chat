@@ -1,7 +1,7 @@
 use crate::cron::CronExpr;
 use crate::store::{
     agent_effective_supports_mcp, ApprovalRequest, HostStore, LocalAgent, ModelProfile,
-    PendingReply, Schedule, SubagentIdentity,
+    PendingReply, Schedule, StagedAttachment, SubagentIdentity,
 };
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::BoxFuture;
@@ -32,6 +32,8 @@ pub struct ToolCallContext {
     pub requester_host_role: Option<String>,
     pub trigger_kind: String,
     pub host_id: String,
+    #[serde(default)]
+    pub attachments: Vec<StagedAttachment>,
 }
 
 impl ToolCallContext {
@@ -1147,8 +1149,13 @@ impl MessagingCapability {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if raw.is_empty() {
-            return (400, json!({ "error": "post_message 缺少 content" }));
+        let file_path = body
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if raw.is_empty() && file_path.is_none() {
+            return (400, json!({ "error": "post_message 缺少 content 或 file_path" }));
         }
         let conv_id = body
             .get("conversation_id")
@@ -1168,7 +1175,7 @@ impl MessagingCapability {
             &ctx.brain_run_id,
             "post_message",
             body.get("dedupe_key").and_then(Value::as_str),
-            &json!({ "conversation_id": conv_id, "content": raw, "reply_to_id": explicit_reply_to }),
+            &json!({ "conversation_id": conv_id, "content": raw, "file_path": file_path, "reply_to_id": explicit_reply_to }),
         );
         if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
             if conv_id == ctx.conversation_id {
@@ -1178,6 +1185,31 @@ impl MessagingCapability {
             }
             return (200, cached);
         }
+
+        // 校验并暂存待发送附件（严格限制在已授权项目工作区、子代理目录或暂存目录内）
+        let staged_outbound = if let Some(fp) = file_path {
+            let valid_path = match crate::media::validate_outbound_file_path(&self.store, fp) {
+                Ok(p) => p,
+                Err(e) => {
+                    let status = if e.contains("不在已授权") { 403 } else { 400 };
+                    return (status, json!({ "error": e }));
+                }
+            };
+            let fname = valid_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            let mime = crate::media::guess_mime_from_path(&valid_path);
+            let (staged_path, _) =
+                match crate::media::stage_file_copy(&self.store.data_dir, &valid_path, &fname) {
+                    Ok(v) => v,
+                    Err(e) => return (400, json!({ "error": e })),
+                };
+            Some((staged_path.to_string_lossy().into_owned(), fname, mime))
+        } else {
+            None
+        };
 
         let mut refs: Vec<Value> = Vec::new();
         if let Some(ids) = body.get("subagent_run_ids").and_then(Value::as_array) {
@@ -1190,7 +1222,11 @@ impl MessagingCapability {
             }
         }
 
-        let chunks = split_message_chunks(raw, MAX_MESSAGE_CHARS, MAX_MESSAGE_CHUNKS);
+        let chunks = if raw.is_empty() {
+            vec![String::new()]
+        } else {
+            split_message_chunks(raw, MAX_MESSAGE_CHARS, MAX_MESSAGE_CHUNKS)
+        };
         let is_source_conv = conv_id == ctx.conversation_id;
         let waiting_echo = is_source_conv
             && !ctx.source_client_msg_id.is_empty()
@@ -1213,6 +1249,14 @@ impl MessagingCapability {
             } else {
                 Value::Null
             };
+            let (att_path, att_name, att_mime) = if idx == last_idx {
+                match &staged_outbound {
+                    Some((p, n, m)) => (Some(p.clone()), Some(n.clone()), Some(m.clone())),
+                    None => (None, None, None),
+                }
+            } else {
+                (None, None, None)
+            };
             let mut reply = PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: conv_id.clone(),
@@ -1230,6 +1274,10 @@ impl MessagingCapability {
                 reply_client_msg_id: format!("sup-{}-{}", Uuid::new_v4(), idx),
                 content: chunk,
                 subagent_refs: chunk_refs,
+                attachment_path: att_path,
+                attachment_name: att_name,
+                attachment_mime: att_mime,
+                attachment_id: None,
                 status: if waiting_echo {
                     "waiting_echo".into()
                 } else {
@@ -1550,6 +1598,7 @@ mod tests {
             requester_host_role: role.map(str::to_owned),
             trigger_kind: "chat_message".into(),
             host_id: "host-1".into(),
+            attachments: Vec::new(),
         }
     }
 
@@ -1909,6 +1958,68 @@ mod tests {
             .await;
         assert_eq!(c_full, 200);
         assert!(!store.identities_stale_for("conv-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_message_with_file_path_validates_workspace_and_allows_empty_caption() {
+        let dir = std::env::temp_dir().join(format!("chat-tools-file-{}", Uuid::new_v4()));
+        let proj_dir = dir.join("proj");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let allowed_file = proj_dir.join("diagram.png");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&allowed_file, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        let store = Arc::new(HostStore::open(&dir.join("store")).unwrap());
+        store
+            .upsert_project(&Project {
+                id: "p-1".into(),
+                name: "proj".into(),
+                path: proj_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+        let ctx = sample_ctx(Some("operator"), Some("sm-1"));
+
+        // 越界文件必须返回 403
+        let (code_deny, body_deny) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({
+                    "content": "here is secret",
+                    "file_path": outside_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert_eq!(code_deny, 403, "outside file must be rejected: {body_deny}");
+
+        // 允许项目目录内的文件且支持空文本附带附件
+        let (code_ok, body_ok) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({
+                    "content": "",
+                    "file_path": allowed_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert_eq!(code_ok, 200, "allowed file should succeed: {body_ok}");
+        let replies = store.list_pending_replies(Some("conv-1"), None).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].content, "");
+        assert_eq!(replies[0].attachment_name.as_deref(), Some("diagram.png"));
+        assert_eq!(replies[0].attachment_mime.as_deref(), Some("image/png"));
+        let staged = replies[0].attachment_path.as_deref().expect("staged path");
+        assert!(std::path::Path::new(staged).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
