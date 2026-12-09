@@ -274,6 +274,7 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
                 <a class="rt-link" href="https://example.com">link</a>
                 <span class="edited-mark">（已编辑）</span>
                 <div class="meeting-card">
+                  <div class="meeting-card-title">视频会议</div>
                   <div class="meeting-card-link">https://meet.example.com/abc</div>
                 </div>
               </div>
@@ -286,11 +287,21 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       const bubble = document.querySelector('[data-testid="mine-bubble"]')!;
       const bubbleBg = computedColor(bubble, "backgroundColor");
 
-      for (const sel of [".fwd-from", ".edited-mark", ".rt-link", ".meeting-card-link"]) {
+      for (const sel of [".fwd-from", ".edited-mark", ".rt-link"]) {
         const el = bubble.querySelector(sel)!;
         expect(
           contrastRatio(computedColor(el, "color"), bubbleBg),
           `${theme}/${accent}: .msg-row.mine ${sel}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+
+      const meetingCard = bubble.querySelector(".meeting-card")!;
+      const meetingCardBg = compositeOver(computedColor(meetingCard, "backgroundColor"), bubbleBg);
+      for (const sel of [".meeting-card-title", ".meeting-card-link"]) {
+        const el = meetingCard.querySelector(sel)!;
+        expect(
+          contrastRatio(computedColor(el, "color"), meetingCardBg),
+          `${theme}/${accent}: .msg-row.mine .meeting-card ${sel}`,
         ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
       }
 

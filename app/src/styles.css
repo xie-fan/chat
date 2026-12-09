@@ -1645,6 +1645,10 @@ input.switch:focus-visible { outline: 2px solid var(--focus-outline); outline-of
   background: var(--accent-soft);
   border: 1px solid var(--accent-ring);
 }
+.msg-row.mine .meeting-card {
+  background: rgba(0, 0, 0, 0.14);
+  border-color: rgba(255, 255, 255, 0.22);
+}
 .meeting-card-title { font-weight: 600; margin-bottom: 6px; }
 .meeting-card-link {
   font-size: 12px;
