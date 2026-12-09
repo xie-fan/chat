@@ -1504,10 +1504,10 @@ async fn restore_accepts_v52_backup_after_0053_upgrade() {
 /// 历史 chat_record 消息的 record_preview 应在恢复事务内从 record 回填，
 /// 消息列表、会话列表最后一条预览与 /record 均保持完整一致。
 #[tokio::test]
-async fn restore_backfills_record_preview_from_pre_0056_backup() {
-    let (_guard, base, st, _files_dir) = spawn_backup_env("pre56").await;
-    let admin = register(&base, &format!("p56a_{}", uniq())).await;
-    let bob = register(&base, &format!("p56b_{}", uniq())).await;
+async fn restore_backfills_record_preview_from_pre_0055_backup() {
+    let (_guard, base, st, _files_dir) = spawn_backup_env("pre55").await;
+    let admin = register(&base, &format!("p55a_{}", uniq())).await;
+    let bob = register(&base, &format!("p55b_{}", uniq())).await;
     befriend(&base, &admin, &bob).await;
     let dm = dm_conv(&base, &admin).await;
     let selfc = self_conv(&base, &admin).await["id"]
@@ -1534,13 +1534,13 @@ async fn restore_backfills_record_preview_from_pre_0056_backup() {
     let txt = ws_send(
         &mut sb,
         &dm,
-        json!({"client_msg_id": "p56-txt", "content": "pre-0056 record item"}),
+        json!({"client_msg_id": "p55-txt", "content": "pre-0055 record item"}),
     )
     .await;
     let img = ws_send(
         &mut sb,
         &dm,
-        json!({"client_msg_id": "p56-img", "content": "", "attachment_id": att["id"]}),
+        json!({"client_msg_id": "p55-img", "content": "", "attachment_id": att["id"]}),
     )
     .await;
     let r = forward_batch::post_batch(
@@ -1571,7 +1571,7 @@ async fn restore_backfills_record_preview_from_pre_0056_backup() {
             .await
             .unwrap();
     assert_eq!(expected_preview["count"], 2);
-    assert_eq!(expected_preview["items"][0]["text"], "pre-0056 record item");
+    assert_eq!(expected_preview["items"][0]["text"], "pre-0055 record item");
     assert_eq!(expected_preview["items"][1]["text"], "[图片]");
 
     let name = create_and_wait_backup(&base, &admin.access).await;
@@ -1580,7 +1580,7 @@ async fn restore_backfills_record_preview_from_pre_0056_backup() {
     // 模拟 0053 备份：manifest.migration_version 拨回 53，并从 messages.csv 删掉 record_preview 列
     let mut entries = read_backup(&bytes);
     let mut manifest: Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
-    assert!(manifest["migration_version"].as_i64().unwrap() >= 56);
+    assert!(manifest["migration_version"].as_i64().unwrap() >= 55);
     manifest["migration_version"] = json!(53);
     entries.insert(
         "manifest.json".into(),
@@ -1593,9 +1593,9 @@ async fn restore_backfills_record_preview_from_pre_0056_backup() {
     assert!(stripped_header.contains("record"));
     assert!(!stripped_header.contains("record_preview"));
     entries.insert("db/messages.csv".into(), stripped_mcsv.into_bytes());
-    let pre56_backup = write_backup(&entries);
+    let pre55_backup = write_backup(&entries);
 
-    let r = restore_upload(&base, &admin.access, pre56_backup, Some("RESTORE")).await;
+    let r = restore_upload(&base, &admin.access, pre55_backup, Some("RESTORE")).await;
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 
     // 1) 库内 record_preview 已回填并与原预览完全一致；普通消息仍为 NULL
@@ -1608,7 +1608,7 @@ async fn restore_backfills_record_preview_from_pre_0056_backup() {
     assert_eq!(
         restored_preview.as_ref(),
         Some(&expected_preview),
-        "恢复 pre-0056 备份后应回填 messages.record_preview"
+        "恢复 pre-0055 备份后应回填 messages.record_preview"
     );
     let non_record_previews: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM messages WHERE record IS NULL AND record_preview IS NOT NULL",

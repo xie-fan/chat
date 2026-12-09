@@ -96,7 +96,7 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
         include_str!("../migrations/0051_acp_host_grants.sql"),
         include_str!("../migrations/0052_machine_supervisors.sql"),
         include_str!("../migrations/0053_host_first_supervisor.sql"),
-        include_str!("../migrations/0056_record_preview.sql"),
+        include_str!("../migrations/0055_record_preview.sql"),
     ] {
         sqlx::raw_sql(script).execute(&pool).await.unwrap();
     }
@@ -767,9 +767,9 @@ async fn upgrade_0042_acp_workspace() {
     pool.close().await;
 }
 
-/// 0056：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
+/// 0055：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
 #[tokio::test]
-async fn upgrade_0056_record_preview() {
+async fn upgrade_0055_record_preview() {
     let db = testdb::TempDb::create(&format!("chat_t_mig_{}", Uuid::new_v4().simple())).await;
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
     let pool = PgPoolOptions::new()
@@ -783,9 +783,11 @@ async fn upgrade_0056_record_preview() {
         .map(|e| e.unwrap().path())
         .collect();
     files.sort();
+    // 仅运行到 0055，避免后续迁移合入后干扰 0055 的未回填/视图状态断言
+    files.retain(|p| p.file_name().unwrap().to_str().unwrap() <= "0055_record_preview.sql");
     let (before, after): (Vec<_>, Vec<_>) = files
         .into_iter()
-        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0056");
+        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0055");
     for p in &before {
         sqlx::raw_sql(&std::fs::read_to_string(p).unwrap())
             .execute(&pool)
@@ -930,10 +932,10 @@ async fn upgrade_0056_record_preview() {
     .unwrap();
     assert!(
         has_record_col,
-        "message_views 应保留 record 列以兼容 <=0053 旧二进制滚升与只回滚旧二进制"
+        "message_views 应保留 record 列以保证 CREATE OR REPLACE VIEW 列顺序兼容"
     );
 
-    // 0056 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
+    // 0055 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
     // 但 message_views 通过兼容分支已能实时返回与 Rust domain::record_preview 完全一致的摘要，且墓碑掩 NULL。
     for (seq, rec, deleted) in &cases {
         let stored_before: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
@@ -947,7 +949,7 @@ async fn upgrade_0056_record_preview() {
             .unwrap();
         assert!(
             stored_before.is_none(),
-            "seq={seq} 0056 迁移不应同步全表回填 messages.record_preview"
+            "seq={seq} 0055 迁移不应同步全表回填 messages.record_preview"
         );
 
         let expected = rec.as_ref().and_then(domain::record_preview);
@@ -1038,10 +1040,12 @@ async fn upgrade_0056_record_preview() {
     pool.close().await;
 }
 
-/// 通过真实 `sqlx::migrate!` 验证空库初始化与 v0.13.0（0001..0053）数据库升级至 0056，
-/// 确保跳过已预留的 0054（#51）与 0055（#62）编号时 `_sqlx_migrations` 无版本/校验和冲突。
+/// 通过真实 `sqlx::migrate!` 验证空库初始化与 v0.13.0（0001..0053）数据库升级至包含 0055 的最新迁移集，
+/// 断言指定版本 `55` 成功入账、无失败记录且最终读模型正常（不硬编码 `MAX(version)`，兼容后续 #62/#51 合入）；
+/// 同时验证 v0.13.0（0001..0053）迁移器启动校验会在已升至 0055 的库上返回 `VersionMissing(55)`，
+/// 明确不支持仅回滚旧二进制。
 #[tokio::test]
-async fn sqlx_migrator_empty_and_v013_upgrade_to_0056() {
+async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
 
     // 1. 空库直接运行 sqlx::migrate!("./migrations")
@@ -1056,17 +1060,27 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0056() {
         .run(&empty_pool)
         .await
         .expect("empty DB sqlx::migrate! should succeed");
-    let (max_ver, failed): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(MAX(version), 0), count(*) FILTER (WHERE NOT success) FROM _sqlx_migrations",
+    let (has_55, failed): (bool, i64) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 55 AND success),
+                count(*) FILTER (WHERE NOT success)
+           FROM _sqlx_migrations",
     )
     .fetch_one(&empty_pool)
     .await
     .unwrap();
-    assert_eq!(max_ver, 56);
+    assert!(has_55, "migration 0055 must be recorded as succeeded");
     assert_eq!(failed, 0);
+    let has_preview_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'message_views' AND column_name = 'record_preview')",
+    )
+    .fetch_one(&empty_pool)
+    .await
+    .unwrap();
+    assert!(has_preview_col, "final message_views must expose record_preview");
     empty_pool.close().await;
 
-    // 2. 先按 v0.13.0（<= 0053）建立 _sqlx_migrations 并写入历史 chat_record，再升级到当前迁移集（0056）
+    // 2. 先按 v0.13.0（<= 0053）建立 _sqlx_migrations 并写入历史 chat_record，再升级到当前迁移集（含 0055）
     let v013_dir =
         std::env::temp_dir().join(format!("chat-v013-migs-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&v013_dir).unwrap();
@@ -1134,18 +1148,23 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0056() {
         .await
         .unwrap();
 
-    // 使用当前迁移集升级到 0056
+    // 使用当前迁移集升级（含 0055）
     sqlx::migrate!("./migrations")
         .run(&upg_pool)
         .await
-        .expect("v0.13.0 -> 0056 sqlx::migrate! should succeed");
-    let post_max: i64 =
-        sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success")
-            .fetch_one(&upg_pool)
-            .await
-            .unwrap();
-    assert_eq!(post_max, 56);
+        .expect("v0.13.0 -> latest sqlx::migrate! should succeed");
+    let (upg_has_55, upg_failed): (bool, i64) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 55 AND success),
+                count(*) FILTER (WHERE NOT success)
+           FROM _sqlx_migrations",
+    )
+    .fetch_one(&upg_pool)
+    .await
+    .unwrap();
+    assert!(upg_has_55, "migration 0055 must be recorded as succeeded");
+    assert_eq!(upg_failed, 0);
 
+    // 验证最终读模型：message_views.record_preview、保留的 record 列以及 domain::messages_after 显式投影
     let view_preview: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
         sqlx::query_scalar(
             "SELECT record_preview FROM message_views WHERE conversation_id = $1 AND seq = 1",
@@ -1156,7 +1175,6 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0056() {
         .unwrap();
     assert_eq!(view_preview.map(|j| j.0), domain::record_preview(&rec));
 
-    // 验收回滚/滚升兼容：<=0053 旧二进制的 SELECT * / SELECT record FROM message_views 仍可正常工作
     let legacy_rec: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT record FROM message_views WHERE conversation_id = $1 AND seq = 1",
     )
@@ -1166,63 +1184,161 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0056() {
     .unwrap();
     assert_eq!(legacy_rec, Some(rec.clone()));
 
-    // 新二进制通过显式投影（跳过 record）正常读取 record_preview
     let new_views = domain::messages_after(&upg_pool, conv, u, 0, 10)
         .await
         .unwrap();
     assert_eq!(new_views.len(), 1);
     assert_eq!(new_views[0].record_preview, domain::record_preview(&rec));
 
-    // 模拟只回滚到 <=0053 旧二进制后写入新 chat_record（仅写 record，record_preview 为 NULL）
-    let rollback_rec = serde_json::json!({
-        "v": 1,
-        "title": "回滚期间旧二进制写入",
-        "count": 1,
-        "items": [
-            { "sender_name": "Bob", "kind": "text", "content": "written by v0.13.0", "attachment": null, "record": null }
-        ]
-    });
-    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,record) VALUES ($1,2,$2,'[聊天记录]','chat_record',$3)")
-        .bind(conv)
-        .bind(u)
-        .bind(&rollback_rec)
-        .execute(&upg_pool)
-        .await
-        .unwrap();
-    // 再次升级回新版后：未回填前视图短路兜底立即可读，随后后台分批回填收敛
-    let after_reupgrade = domain::messages_after(&upg_pool, conv, u, 0, 10)
-        .await
-        .unwrap();
-    assert_eq!(after_reupgrade.len(), 2);
-    assert_eq!(
-        after_reupgrade[1].record_preview,
-        domain::record_preview(&rollback_rec)
-    );
+    // 分批回填收敛
     {
         let mut conn = upg_pool.acquire().await.unwrap();
         let batch = domain::backfill_record_previews_batch(&mut conn, None, 10)
             .await
             .unwrap();
-        assert_eq!(batch.updated, 2);
+        assert_eq!(batch.updated, 1);
     }
+
+    // 3. 验证旧版 v0.13.0（0001..0053）启动迁移校验会因 VersionMissing(55) 拒绝启动：
+    //    明确不能仅回滚旧二进制，必须先恢复升级前数据库备份或手工回退迁移。
+    let rollback_err = v013_migrator
+        .run(&upg_pool)
+        .await
+        .expect_err("v0.13.0 migrator must reject DB upgraded past 0053 with VersionMissing(55)");
+    assert!(
+        matches!(rollback_err, sqlx::migrate::MigrateError::VersionMissing(55)),
+        "expected MigrateError::VersionMissing(55), got: {rollback_err:?}"
+    );
 
     upg_pool.close().await;
     let _ = std::fs::remove_dir_all(&v013_dir);
 }
 
-/// 验收与 #51（0054_message_ai_context.sql）、#62（0055_friendships_user_b_index.sql）合并后的
-/// 空库、v0.13.0 升级及旧二进制回滚路径：
-/// 依次执行 0054(#51) -> 0055(#62) -> 0056(#60)，验证 `_sqlx_migrations` 无版本冲突、
-/// `idx_friendships_user_b` 存在，且最终 `message_views` 同时保留 record、ai_context 与
-/// record_preview，三者均满足撤回掩码（deleted_at IS NOT NULL => NULL）。
+/// 使用真实三份迁移脚本按真实 SQLx 顺序联合验收：
+/// 0055（本 PR #60 `0055_record_preview.sql`）
+/// -> 0056（#62 `0056_friendships_user_b_index.sql`）
+/// -> 0057（#51 `0057_message_ai_context.sql`）。
+/// 验证空库初始化与 v0.13.0（0001..0053）升级均无号段/视图列冲突，`idx_friendships_user_b` 存在，
+/// 最终 `message_views` 末尾三列依次为 `record, record_preview, ai_context`，三列均满足撤回掩码，
+/// 且 `domain::messages_after` 显式投影正常工作。
 #[tokio::test]
-async fn sqlx_migrator_combined_0054_0055_0056() {
+async fn sqlx_migrator_combined_0055_0056_0057() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
 
-    // 构造包含 0001..0053 + #51(0054) + #62(0055) + 本 PR(0056) 的完整迁移目录
-    let mig_0054_ai_context = r#"
+    // #62（4d84bdb）实际 0056_friendships_user_b_index.sql
+    let mig_0056_friendships_idx = "\
+-- Index on friendships(user_b, user_a) so lookups filtering by user_b = $1
+-- can use index / index-only scans instead of sequential scans.
+CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);
+";
+
+    // #51（7003180）实际 0057_message_ai_context.sql
+    let mig_0057_ai_context = r#"
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS ai_context jsonb;
 
+DO $mig0057$
+DECLARE
+    has_record_preview boolean;
+    record_preview_col text := '';
+BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'message_views'
+          AND column_name = 'record_preview'
+    ) INTO has_record_preview;
+
+    IF has_record_preview THEN
+        record_preview_col := $rp_col$,
+    CASE
+        WHEN m.deleted_at IS NOT NULL THEN NULL
+        WHEN m.record_preview IS NOT NULL THEN m.record_preview
+        WHEN m.record IS NOT NULL THEN
+            CASE
+                WHEN jsonb_typeof(m.record) = 'object' AND jsonb_typeof(m.record->'title') = 'string' THEN
+                    jsonb_build_object(
+                        'title', m.record->>'title',
+                        'count', CASE
+                            WHEN jsonb_typeof(m.record->'count') = 'number'
+                                 AND (m.record->>'count') ~ '^-?[0-9]{1,18}$'
+                            THEN (m.record->>'count')::bigint
+                            ELSE 0::bigint
+                        END,
+                        'items', CASE
+                            WHEN jsonb_typeof(m.record->'items') = 'array' THEN
+                                COALESCE(
+                                    (
+                                        SELECT jsonb_agg(
+                                            jsonb_build_object(
+                                                'sender_name', CASE
+                                                    WHEN jsonb_typeof(elem.it->'sender_name') = 'string'
+                                                    THEN elem.it->>'sender_name'
+                                                    ELSE ''
+                                                END,
+                                                'kind', CASE
+                                                    WHEN jsonb_typeof(elem.it->'kind') = 'string'
+                                                    THEN elem.it->>'kind'
+                                                    ELSE ''
+                                                END,
+                                                'text', left(
+                                                    CASE
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'chat_record' THEN
+                                                            '[聊天记录] ' || CASE
+                                                                WHEN jsonb_typeof(elem.it->'record') = 'object'
+                                                                     AND jsonb_typeof(elem.it->'record'->'title') = 'string'
+                                                                THEN elem.it->'record'->>'title'
+                                                                ELSE ''
+                                                            END
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'image'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[图片]'
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'audio'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[语音]'
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'file'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[文件] ' || CASE
+                                                                WHEN jsonb_typeof(elem.it->'attachment') = 'object'
+                                                                     AND jsonb_typeof(elem.it->'attachment'->'file_name') = 'string'
+                                                                THEN elem.it->'attachment'->>'file_name'
+                                                                ELSE ''
+                                                            END
+                                                        ELSE
+                                                            CASE
+                                                                WHEN jsonb_typeof(elem.it->'content') = 'string'
+                                                                THEN elem.it->>'content'
+                                                                ELSE ''
+                                                            END
+                                                    END,
+                                                    60
+                                                )
+                                            )
+                                            ORDER BY elem.ord
+                                        )
+                                        FROM (
+                                            SELECT it, ord
+                                            FROM jsonb_array_elements(m.record->'items') WITH ORDINALITY AS t(it, ord)
+                                            ORDER BY ord
+                                            LIMIT 4
+                                        ) elem
+                                    ),
+                                    '[]'::jsonb
+                                )
+                            ELSE '[]'::jsonb
+                        END
+                    )
+                ELSE NULL
+            END
+        ELSE NULL
+    END AS record_preview$rp_col$;
+    END IF;
+
+    EXECUTE
+$view_prefix$
 CREATE OR REPLACE VIEW message_views AS
 SELECT
     m.id,
@@ -1263,7 +1379,9 @@ SELECT
     m.forwarded_from,
     m.deleted_by AS recalled_by,
     du.display_name AS recalled_by_name,
-    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record END AS record,
+    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record END AS record$view_prefix$
+    || record_preview_col
+    || $view_suffix$,
     CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.ai_context END AS ai_context
 FROM messages m
 JOIN users u ON u.id = m.sender_id
@@ -1323,35 +1441,36 @@ LEFT JOIN LATERAL (
         WHERE o.poll_id = p.message_id
     ) opts ON true
     WHERE p.message_id = m.id
-) pz ON true;
+) pz ON true
+$view_suffix$;
+END
+$mig0057$;
 "#;
 
-    let mig_0055_friendships_idx = "\
-CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);
-";
-
     let combined_dir =
-        std::env::temp_dir().join(format!("chat-combined-54-55-56-{}", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("chat-combined-55-56-57-{}", Uuid::new_v4().simple()));
     let v013_dir =
-        std::env::temp_dir().join(format!("chat-v013-54-55-56-{}", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("chat-v013-55-56-57-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&combined_dir).unwrap();
     std::fs::create_dir_all(&v013_dir).unwrap();
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap();
-        std::fs::copy(&path, combined_dir.join(name)).unwrap();
+        if name <= "0055_record_preview.sql" {
+            std::fs::copy(&path, combined_dir.join(name)).unwrap();
+        }
         if name <= "0053_host_first_supervisor.sql" {
             std::fs::copy(&path, v013_dir.join(name)).unwrap();
         }
     }
     std::fs::write(
-        combined_dir.join("0054_message_ai_context.sql"),
-        mig_0054_ai_context,
+        combined_dir.join("0056_friendships_user_b_index.sql"),
+        mig_0056_friendships_idx,
     )
     .unwrap();
     std::fs::write(
-        combined_dir.join("0055_friendships_user_b_index.sql"),
-        mig_0055_friendships_idx,
+        combined_dir.join("0057_message_ai_context.sql"),
+        mig_0057_ai_context,
     )
     .unwrap();
 
@@ -1362,7 +1481,7 @@ CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a)
         .await
         .unwrap();
 
-    // 1. 合并后空库初始化：0001..0053 + 0054(#51) + 0055(#62) + 0056(#60)
+    // 1. 合并后空库初始化：0001..0053 + 0055(#60) + 0056(#62) + 0057(#51)
     let empty_db =
         testdb::TempDb::create(&format!("chat_t_comb_empty_{}", Uuid::new_v4().simple())).await;
     let empty_pool = PgPoolOptions::new()
@@ -1373,15 +1492,17 @@ CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a)
     combined_migrator
         .run(&empty_pool)
         .await
-        .expect("combined 0054+0055+0056 empty DB migration should succeed");
+        .expect("combined 0055+0056+0057 empty DB migration should succeed");
 
-    let (comb_max, comb_failed): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(MAX(version), 0), count(*) FILTER (WHERE NOT success) FROM _sqlx_migrations",
+    let (ok_count, comb_failed): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE version IN (55, 56, 57) AND success),
+                count(*) FILTER (WHERE NOT success)
+           FROM _sqlx_migrations",
     )
     .fetch_one(&empty_pool)
     .await
     .unwrap();
-    assert_eq!(comb_max, 56);
+    assert_eq!(ok_count, 3, "versions 55, 56, 57 must all succeed");
     assert_eq!(comb_failed, 0);
 
     let has_friendships_idx: bool = sqlx::query_scalar(
@@ -1391,7 +1512,7 @@ CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a)
     .fetch_one(&empty_pool)
     .await
     .unwrap();
-    assert!(has_friendships_idx, "0055(#62) 应创建 idx_friendships_user_b");
+    assert!(has_friendships_idx, "0056(#62) 应创建 idx_friendships_user_b");
 
     let tail_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
@@ -1404,15 +1525,15 @@ CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a)
     assert_eq!(
         tail_cols,
         vec![
-            "record_preview".to_string(),
             "ai_context".to_string(),
+            "record_preview".to_string(),
             "record".to_string(),
         ],
-        "合并后 message_views 末尾三列应依次为 record, ai_context, record_preview"
+        "按 0055(#60)->0056(#62)->0057(#51) 合并后 message_views 末尾三列应依次为 record, record_preview, ai_context"
     );
     empty_pool.close().await;
 
-    // 2. 合并后 v0.13.0（0001..0053）升级到 0054 + 0055 + 0056，验证三列、撤回掩码与旧二进制回滚
+    // 2. 合并后 v0.13.0（0001..0053）升级到 0055 + 0056 + 0057，验证三列、撤回掩码与新版显式读路径
     let upg_db =
         testdb::TempDb::create(&format!("chat_t_comb_upg_{}", Uuid::new_v4().simple())).await;
     let upg_pool = PgPoolOptions::new()
@@ -1447,7 +1568,7 @@ CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a)
     combined_migrator
         .run(&upg_pool)
         .await
-        .expect("v0.13.0 -> 0054+0055+0056 upgrade should succeed");
+        .expect("v0.13.0 -> 0055+0056+0057 upgrade should succeed");
 
     // 写入 ai_context，验证活跃消息保留三列、撤回消息全部掩 NULL
     sqlx::query("UPDATE messages SET ai_context = $1 WHERE conversation_id = $2")
@@ -1457,35 +1578,43 @@ CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a)
         .await
         .unwrap();
 
-    let (r1, ai1, rp1): (
-        Option<serde_json::Value>,
+    let (r1, rp1, ai1): (
         Option<serde_json::Value>,
         Option<sqlx::types::Json<chat_server::model::RecordPreview>>,
+        Option<serde_json::Value>,
     ) = sqlx::query_as(
-        "SELECT record, ai_context, record_preview FROM message_views WHERE conversation_id = $1 AND seq = 1",
+        "SELECT record, record_preview, ai_context FROM message_views WHERE conversation_id = $1 AND seq = 1",
     )
     .bind(conv)
     .fetch_one(&upg_pool)
     .await
     .unwrap();
     assert_eq!(r1, Some(rec.clone()));
-    assert_eq!(ai1, Some(ai_ctx.clone()));
     assert_eq!(rp1.map(|j| j.0), domain::record_preview(&rec));
+    assert_eq!(ai1, Some(ai_ctx.clone()));
 
-    let (r2, ai2, rp2): (
-        Option<serde_json::Value>,
+    let (r2, rp2, ai2): (
         Option<serde_json::Value>,
         Option<sqlx::types::Json<chat_server::model::RecordPreview>>,
+        Option<serde_json::Value>,
     ) = sqlx::query_as(
-        "SELECT record, ai_context, record_preview FROM message_views WHERE conversation_id = $1 AND seq = 2",
+        "SELECT record, record_preview, ai_context FROM message_views WHERE conversation_id = $1 AND seq = 2",
     )
     .bind(conv)
     .fetch_one(&upg_pool)
     .await
     .unwrap();
     assert!(r2.is_none(), "撤回消息的 record 必须掩 NULL");
-    assert!(ai2.is_none(), "撤回消息的 ai_context 必须掩 NULL");
     assert!(rp2.is_none(), "撤回消息的 record_preview 必须掩 NULL");
+    assert!(ai2.is_none(), "撤回消息的 ai_context 必须掩 NULL");
+
+    // 新版显式列投影（domain::messages_after）在三 PR 合并后的视图上应正常读取
+    let views = domain::messages_after(&upg_pool, conv, u, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(views.len(), 2);
+    assert_eq!(views[0].record_preview, domain::record_preview(&rec));
+    assert!(views[1].record_preview.is_none());
 
     upg_pool.close().await;
     let _ = std::fs::remove_dir_all(&combined_dir);
