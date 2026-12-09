@@ -3192,6 +3192,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagent_subscribe_returns_terminal_status_after_detail_read_window() {
+        let (dir, rt) = temp_rt("subagent_subscribe_terminal_window", false);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:1".into(),
+            host_id: Some("host-test".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: None,
+        };
+
+        for (run_id, terminal_status, summary) in [
+            ("run-window-completed", "completed", Some("finished work")),
+            ("run-window-cancelled", "cancelled", Some("cancelled by user")),
+        ] {
+            let mut run = crate::store::SubagentRun {
+                id: run_id.into(),
+                conversation_id: "conv-sub".into(),
+                status: "running".into(),
+                cwd: "/secret/local/repo".into(),
+                worktree_path: Some("/secret/local/wt".into()),
+                updated_at: "2026-12-08T00:00:01Z".into(),
+                ..Default::default()
+            };
+            rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+            rt.store
+                .upsert_subagent_turn(&crate::store::SubagentTurn {
+                    id: format!("{run_id}-t1"),
+                    session_id: run_id.into(),
+                    seq: 1,
+                    role: "assistant".into(),
+                    status: "completed".into(),
+                    payload: json!({ "text": "step 1" }),
+                    created_at: "2026-12-08T00:00:01Z".into(),
+                    updated_at: "2026-12-08T00:00:01Z".into(),
+                })
+                .unwrap();
+
+            // 1. Remote drawer reads detail while run is still running.
+            let detail = rt
+                .handle_rpc("subagent_detail", json!({ "run_id": run_id }))
+                .await
+                .expect("subagent_detail should succeed");
+            assert_eq!(detail["run"]["status"], "running");
+            assert_eq!(detail["run"]["status_rev"], 1);
+
+            // 2. Run transitions to terminal status (completed / cancelled) before subagent_subscribe arrives.
+            run.status = terminal_status.into();
+            run.summary = summary.map(str::to_string);
+            run.finished_at = Some("2026-12-08T00:00:03Z".into());
+            run.updated_at = "2026-12-08T00:00:03Z".into();
+            rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+            assert_eq!(run.status_rev, 2);
+
+            // 3. subagent_subscribe arrives after the terminal transition and must immediately return
+            //    the redacted authoritative terminal status alongside any new turns.
+            let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+            let raw = json!({
+                "type": "subagent_subscribe",
+                "run_id": run_id,
+                "after_seq": 1,
+            })
+            .to_string();
+            assert!(!rt.handle_frame(&raw, &auth, &out_tx).await);
+
+            let snap = out_rx
+                .try_recv()
+                .expect("expected authoritative terminal run_status frame on subscribe");
+            assert_eq!(snap["type"], "subagent_stream");
+            assert_eq!(snap["run_id"], run_id);
+            assert_eq!(snap["event"]["kind"], "run_status");
+            assert_eq!(snap["event"]["status"], terminal_status);
+            assert_eq!(snap["event"]["run"]["status"], terminal_status);
+            assert_eq!(snap["event"]["run"]["status_rev"], 2);
+            assert_eq!(snap["event"]["run"]["finished_at"], "2026-12-08T00:00:03Z");
+            assert_eq!(snap["event"]["run"]["cwd"], "");
+            assert!(snap["event"]["run"]["worktree_path"].is_null());
+            assert!(out_rx.try_recv().is_err());
+        }
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn security_parity_cloud_control_and_untrusted_headless() {
         let (dir, rt) = temp_rt("sec", false);
         let p = rt.set_cloud_control(false).unwrap();

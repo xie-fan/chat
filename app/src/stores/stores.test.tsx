@@ -2448,6 +2448,54 @@ describe("bounded eviction caps", () => {
         "waiting_approval",
       );
       expect(host.textContent).toContain("待审批");
+
+      // 9. Codex P2 — Terminal status (completed / cancelled) occurring between detail read
+      //    and host subscription: initial HTTP detail sees running(rev 1), then host pushes
+      //    authoritative run_status snapshot on subagent_subscribe with completed/cancelled(rev 2),
+      //    so the drawer does not remain stuck on "运行中".
+      for (const [termRunId, termStatus, expectedLabel] of [
+        ["run-terminal-completed-window", "completed", "已完成"],
+        ["run-terminal-cancelled-window", "cancelled", "已取消"],
+      ] as const) {
+        const termRunningRev1 = makeLegacyRun(termRunId, "running", t1, { status_rev: 1 });
+        const termFinalRev2 = makeLegacyRun(termRunId, termStatus, t2, {
+          status_rev: 2,
+          finished_at: t2,
+        });
+        listSpy.mockResolvedValue({ host_online: true, runs: [termRunningRev1] });
+        detailSpy.mockResolvedValue({
+          run: termRunningRev1,
+          turns: [{ ...makeTurn(termRunId, 1), updated_at: t1 }],
+        });
+        await act(async () => {
+          root.render(
+            <SubagentDrawer
+              supervisor={supervisorProp}
+              conversationId="conv-legacy"
+              hostId="host-legacy-1"
+              initialRunId={termRunId}
+              onClose={() => {}}
+            />,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === termRunId)?.status).toBe("running");
+        expect(host.textContent).toContain("运行中");
+
+        // Host responds to subagent_subscribe with the authoritative terminal run_status snapshot
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, termRunId, {
+              kind: "run_status",
+              status: termStatus,
+              run: termFinalRev2,
+            }),
+          );
+        });
+        expect(getState().subagentRuns.find((r) => r.id === termRunId)?.status).toBe(termStatus);
+        expect(host.textContent).toContain(expectedLabel);
+      }
     } finally {
       await act(async () => {
         root.unmount();
