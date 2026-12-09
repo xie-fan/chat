@@ -473,22 +473,27 @@ export default function SubagentDrawer({
           currentUpdatedAt && observedUpdatedAt
             ? compareRfc3339(currentUpdatedAt, observedUpdatedAt)
             : null;
-        const hasNotAdvanced = tsCmp !== null ? tsCmp <= 0 : currentUpdatedAt === observedUpdatedAt;
-        if (
+        const isLegacyDetailWaitingApproval =
           observedStatus === "running" &&
           detail.run.status === "waiting_approval" &&
           (detail.run.status_rev == null || !Number.isFinite(detail.run.status_rev)) &&
-          currentRun &&
+          currentRun !== undefined &&
           currentRun.status === "running" &&
           (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
-          sameAttempt &&
-          hasNotAdvanced
-        ) {
-          noteLiveSubagentTimestamp(runId, observedUpdatedAt);
-          noteLegacyApprovalFloor(runId, observedUpdatedAt);
-          setState((cur) => ({
-            subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
-          }));
+          sameAttempt;
+        const isUnchangedRunningSnapshot =
+          tsCmp !== null ? tsCmp === 0 : currentUpdatedAt === observedUpdatedAt;
+        if (isLegacyDetailWaitingApproval) {
+          if (isUnchangedRunningSnapshot) {
+            noteLiveSubagentTimestamp(runId, observedUpdatedAt);
+            noteLegacyApprovalFloor(runId, observedUpdatedAt);
+            setState((cur) => ({
+              subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
+            }));
+          }
+          // Otherwise currentRun is running on the same attempt with a different updated_at
+          // (forward advance or NTP clock rollback); skip overwriting it with the stale
+          // waiting_approval snapshot (even if severe rollback made t_rollback <= detail.run.updated_at).
         } else {
           upsertRuns([detail.run], { legacyApprovalEpoch });
         }

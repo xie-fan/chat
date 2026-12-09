@@ -4878,6 +4878,147 @@ describe("bounded eviction caps", () => {
         "fresher reconcile output after later manual refresh returned waiting_approval",
       );
       expect(host.textContent).not.toContain("待审批");
+
+      // 31. Devin #4853801122 — Silent reconcileLegacyApproval Case A starts while
+      //     running(t2) and reads waiting_approval(t1) (delayed). Meanwhile approval
+      //     resumes under NTP clock rollback (t_rollback < t2, tested for both
+      //     t1 < t_rollback < t2 and severe rollback t_rollback < t1 < t2), manual
+      //     refresh + live WS deliver running(t_rollback) + new output. When the
+      //     delayed reconcile returns waiting_approval(t1), drawer MUST stay "运行中"
+      //     with the new output intact instead of regressing to "待审批".
+      const tRollbackMid = "2026-01-01T00:00:01.500000Z"; // t1 < tRollbackMid < t2
+      const tRollbackSevere = "2026-01-01T00:00:00.500000Z"; // tRollbackSevere < t1 < t2
+      for (const [caseTag, tRollback] of [
+        ["mid", tRollbackMid],
+        ["severe", tRollbackSevere],
+      ] as const) {
+        const ntpCaseARunId = `run-legacy-case-a-ntp-rollback-${caseTag}`;
+        const ntpRunningT2 = makeLegacyRun(ntpCaseARunId, "running", t2);
+        const ntpWaitingT1 = makeLegacyRun(ntpCaseARunId, "waiting_approval", t1);
+        const ntpRunningRollback = makeLegacyRun(ntpCaseARunId, "running", tRollback);
+        const ntpTurn1: AcpTurn = {
+          ...makeTurn(ntpCaseARunId, 1),
+          updated_at: t1,
+        };
+        const ntpResumedTurn: AcpTurn = {
+          ...makeTurn(ntpCaseARunId, 2),
+          payload: { text: `ntp rollback resumed output (${caseTag})` },
+          updated_at: tRollback,
+        };
+
+        // Initial HTTP load delivers running(t2) (no live watermark yet)
+        listSpy.mockResolvedValue({ host_online: true, runs: [ntpRunningT2] });
+        detailSpy.mockResolvedValue({
+          run: ntpRunningT2,
+          turns: [ntpTurn1],
+        });
+        await act(async () => {
+          root.render(
+            <SubagentDrawer
+              supervisor={supervisorProp}
+              conversationId="conv-legacy"
+              hostId="host-legacy-1"
+              initialRunId={ntpCaseARunId}
+              onClose={() => {}}
+            />,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.status).toBe("running");
+
+        let resolveDelayedReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const delayedReconcilePromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveDelayedReconcile = resolve;
+        });
+        detailSpy.mockReturnValueOnce(delayedReconcilePromise).mockResolvedValueOnce({
+          run: ntpRunningRollback,
+          turns: [ntpTurn1, ntpResumedTurn],
+        });
+
+        // Step 1: Legacy WS waiting_approval(t1) while running(t2) (without live watermark)
+        //         triggers silent reconcileLegacyApproval Case A (delayed on waiting_approval(t1))
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, ntpCaseARunId, {
+              kind: "run_status",
+              run: ntpWaitingT1,
+            }),
+          );
+          await Promise.resolve();
+        });
+
+        // Step 2: Live WS establishes waiting_approval(t1) with legacyApprovalFloor at t2,
+        //         then approval resumes on host under NTP rollback with running(tRollback).
+        //         Manual refresh + live WS deliver running(tRollback) + new output.
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, ntpCaseARunId, {
+              kind: "run_status",
+              run: ntpRunningT2,
+            }),
+          );
+          setState((s) =>
+            applySubagentStreamEvent(s, ntpCaseARunId, {
+              kind: "run_status",
+              run: ntpWaitingT1,
+            }),
+          );
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.status).toBe(
+          "waiting_approval",
+        );
+
+        const ntpRefreshBtn = host.querySelector(
+          'button[aria-label="刷新"]',
+        ) as HTMLButtonElement | null;
+        expect(ntpRefreshBtn).not.toBeNull();
+        await act(async () => {
+          ntpRefreshBtn!.click();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, ntpCaseARunId, {
+              kind: "run_status",
+              run: ntpRunningRollback,
+            }),
+          );
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.status).toBe("running");
+        expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.updated_at).toBe(
+          tRollback,
+        );
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).toContain(`ntp rollback resumed output (${caseTag})`);
+
+        // Step 3: Delayed silent reconcile from Step 1 finally returns waiting_approval(t1).
+        //         Because currentRun is running(tRollback) with tRollback !== t2, Case A must
+        //         NOT force waiting_approval or fall through to upsertRuns([waiting_approval(t1)]).
+        await act(async () => {
+          resolveDelayedReconcile({
+            run: ntpWaitingT1,
+            turns: [ntpTurn1],
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.status).toBe("running");
+        expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.updated_at).toBe(
+          tRollback,
+        );
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).toContain(`ntp rollback resumed output (${caseTag})`);
+        expect(host.textContent).not.toContain("待审批");
+      }
     } finally {
       await act(async () => {
         root.unmount();
