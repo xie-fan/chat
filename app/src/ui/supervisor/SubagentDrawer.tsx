@@ -387,6 +387,7 @@ export default function SubagentDrawer({
   const reconcilePendingRef = useRef<string | null>(null);
   const reconcileRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconcileRetryCountRef = useRef<number>(0);
+  const reconcileSuccessSeqRef = useRef<number>(0);
   const mountedRef = useRef(true);
 
   const clearReconcileRetryTimer = useCallback(() => {
@@ -403,6 +404,7 @@ export default function SubagentDrawer({
       reconcilePendingRef.current = null;
       clearReconcileRetryTimer();
       reconcileRetryCountRef.current = 0;
+      reconcileSuccessSeqRef.current = 0;
     };
   }, [clearReconcileRetryTimer]);
 
@@ -442,8 +444,10 @@ export default function SubagentDrawer({
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
         if (!isCurrent()) return;
+        reconcileSuccessSeqRef.current += 1;
         reconcileRetryCountRef.current = 0;
         setRemoteOffline(false);
+        setErr("");
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
         if (
@@ -506,6 +510,7 @@ export default function SubagentDrawer({
       const fgGen = ++foregroundLoadGenRef.current;
       const reqGen = nextSubagentDetailRequestGen();
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
+      const startReconcileSuccessSeq = reconcileSuccessSeqRef.current;
       const isCurrent = () =>
         getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
       const isLatestForeground = () =>
@@ -542,6 +547,7 @@ export default function SubagentDrawer({
         return null;
       } catch (e) {
         if (!isCurrent()) return null;
+        if (reconcileSuccessSeqRef.current !== startReconcileSuccessSeq) return null;
         const msg = e instanceof Error ? e.message : "加载子代理详情失败";
         if (msg.includes("离线") || msg.includes("offline") || msg.includes("503")) {
           setRemoteOffline(true);
@@ -606,6 +612,7 @@ export default function SubagentDrawer({
       offLegacyReconcile?.();
       clearReconcileRetryTimer();
       reconcileRetryCountRef.current = 0;
+      reconcileSuccessSeqRef.current = 0;
       if (reconcilePendingRef.current === selectedRunId) {
         reconcilePendingRef.current = null;
       }

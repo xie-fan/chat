@@ -492,6 +492,14 @@ export function pickFresherSubagentRun(
     if (!opts?.live && opts?.legacyApprovalEpoch !== undefined) {
       return opts.legacyApprovalEpoch >= floorEntry.epoch ? incoming : existing;
     }
+    if (
+      opts?.live &&
+      legacyApprovalReconcileListeners.size > 0 &&
+      activeSubagentRunId === existing.id &&
+      incoming.status !== "waiting_approval"
+    ) {
+      return existing;
+    }
     const existingTs = existing.updated_at || existing.started_at;
     const incomingTs = incoming.updated_at || incoming.started_at;
     const floorCmp = compareRfc3339(floorEntry.floorTs, existingTs);

@@ -2036,12 +2036,16 @@ describe("bounded eviction caps", () => {
       expect(host.textContent).toContain("待审批");
 
       // Resume running after 1st approval with newer updated_at (t2)
+      detailSpy.mockResolvedValueOnce({ run: runningT2, turns: [makeTurn(runId, 1)] });
       await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, runId, { kind: "run_status", run: runningT2 }),
         );
+        await Promise.resolve();
+        await Promise.resolve();
       });
       expect(getState().subagentRuns.find((r) => r.id === runId)?.status).toBe("running");
+      expect(getState().subagentRuns.find((r) => r.id === runId)?.updated_at).toBe(t2);
       expect(host.textContent).toContain("运行中");
 
       // 2nd approval from legacy host carries stale updated_at (t1 < t2) via WS stream
@@ -3867,6 +3871,353 @@ describe("bounded eviction caps", () => {
       );
       expect(host.textContent).toContain("待审批");
       expect(host.textContent).not.toContain("运行中");
+
+      // 23. Devin #4853370438 — When host send queue is temporarily full, server 503 body is
+      //     "机器节点连接繁忙或已断开", which manual refresh (loadRunDetail) writes into err.
+      //     Verify both orderings:
+      //     (a) Manual 503 arrives BEFORE reconcileLegacyApproval retry succeeds -> reconcile clears err.
+      //     (b) In-flight manual 503 rejects AFTER reconcileLegacyApproval retry succeeds -> stale err
+      //         is suppressed without bumping nextSubagentDetailRequestGen(), and "刷新" is re-enabled.
+      const busyMsg = "机器节点连接繁忙或已断开";
+
+      // 23a: Manual 503 before reconcile success
+      const errBeforeRunId = "run-legacy-503-err-before-reconcile";
+      const errBeforeRunningT2 = makeLegacyRun(errBeforeRunId, "running", t2);
+      const errBeforeWaitingT1 = makeLegacyRun(errBeforeRunId, "waiting_approval", t1);
+      const errBeforeRunningT3 = makeLegacyRun(errBeforeRunId, "running", tRollback);
+      const errBeforeNewTurn: AcpTurn = {
+        ...makeTurn(errBeforeRunId, 2),
+        payload: { text: "recovered output after 503 before" },
+        updated_at: tRollback,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [errBeforeRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: errBeforeRunningT2,
+        turns: [{ ...makeTurn(errBeforeRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={errBeforeRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      detailSpy.mockResolvedValueOnce({
+        run: errBeforeWaitingT1,
+        turns: [{ ...makeTurn(errBeforeRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, errBeforeRunId, {
+            kind: "run_status",
+            run: errBeforeWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === errBeforeRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      const errBeforeRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(errBeforeRefreshBtn).not.toBeNull();
+
+      vi.useFakeTimers();
+      try {
+        detailSpy
+          .mockRejectedValueOnce(new Error(busyMsg))
+          .mockRejectedValueOnce(new Error(busyMsg))
+          .mockResolvedValueOnce({
+            run: errBeforeRunningT3,
+            turns: [{ ...makeTurn(errBeforeRunId, 1), updated_at: t1 }, errBeforeNewTurn],
+          });
+
+        // Live WS running(tRollback) triggers silent reconcile -> 503 busyMsg -> schedules 500ms retry
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, errBeforeRunId, {
+              kind: "run_status",
+              run: errBeforeRunningT3,
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        // Manual refresh at 100ms rejects immediately with busyMsg -> sets err in drawer
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+          errBeforeRefreshBtn!.click();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(host.textContent).toContain(busyMsg);
+        expect(errBeforeRefreshBtn!.disabled).toBe(false);
+
+        // Remaining 400ms elapses -> automatic reconcile retry succeeds -> clears err & shows "运行中"
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(400);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === errBeforeRunId)?.status).toBe("running");
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).toContain("recovered output after 503 before");
+        expect(host.textContent).not.toContain(busyMsg);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // 23b: In-flight manual 503 rejects AFTER reconcileLegacyApproval succeeds
+      const errAfterRunId = "run-legacy-503-err-after-reconcile";
+      const errAfterRunningT2 = makeLegacyRun(errAfterRunId, "running", t2);
+      const errAfterWaitingT1 = makeLegacyRun(errAfterRunId, "waiting_approval", t1);
+      const errAfterRunningT3 = makeLegacyRun(errAfterRunId, "running", tRollback);
+      const errAfterNewTurn: AcpTurn = {
+        ...makeTurn(errAfterRunId, 2),
+        payload: { text: "recovered output before late 503" },
+        updated_at: tRollback,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [errAfterRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: errAfterRunningT2,
+        turns: [{ ...makeTurn(errAfterRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={errAfterRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      detailSpy.mockResolvedValueOnce({
+        run: errAfterWaitingT1,
+        turns: [{ ...makeTurn(errAfterRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, errAfterRunId, {
+            kind: "run_status",
+            run: errAfterWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === errAfterRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      const errAfterRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(errAfterRefreshBtn).not.toBeNull();
+
+      vi.useFakeTimers();
+      try {
+        let rejectLateManual503!: (err: Error) => void;
+        const lateManual503Promise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+          (_resolve, reject) => {
+            rejectLateManual503 = reject;
+          },
+        );
+        detailSpy
+          .mockRejectedValueOnce(new Error(busyMsg))
+          .mockReturnValueOnce(lateManual503Promise)
+          .mockResolvedValueOnce({
+            run: errAfterRunningT3,
+            turns: [{ ...makeTurn(errAfterRunId, 1), updated_at: t1 }, errAfterNewTurn],
+          });
+
+        // Step 1: Live WS running(tRollback) triggers silent reconcile -> 503 -> schedules 500ms retry
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, errAfterRunId, {
+              kind: "run_status",
+              run: errAfterRunningT3,
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        // Step 2: At 100ms, user clicks "刷新" -> stays in-flight
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+          errAfterRefreshBtn!.click();
+          await Promise.resolve();
+        });
+        expect(errAfterRefreshBtn!.disabled).toBe(true);
+
+        // Step 3: Remaining 400ms elapses -> scheduled reconcile retry succeeds FIRST
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(400);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === errAfterRunId)?.status).toBe("running");
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).toContain("recovered output before late 503");
+
+        // Step 4: In-flight manual refresh now rejects LATE with busyMsg -> stale err suppressed
+        await act(async () => {
+          rejectLateManual503(new Error(busyMsg));
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(host.textContent).not.toContain(busyMsg);
+        expect(host.textContent).toContain("运行中");
+        expect(errAfterRefreshBtn!.disabled).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // 24. Devin #4853370203 — Delayed WS running(t4) with t4 > floorTs arriving AFTER a 4th
+      //     waiting_approval frame has bumped floorEntry.epoch must NOT directly overwrite
+      //     waiting_approval via t4 > floorTs; it must trigger authoritative reconcile so the
+      //     drawer stays "待审批" while the 4th approval is pending, while exact floorTs replays
+      //     stay rejected without extra HTTP fetches and terminal statuses still win immediately.
+      const t5 = "2026-01-01T00:00:05.000000Z";
+      const delayedWsHigherTsRunId = "run-legacy-delayed-ws-running-gt-floor";
+      const dwsRunningT2 = makeLegacyRun(delayedWsHigherTsRunId, "running", t2);
+      const dwsWaitingT1 = makeLegacyRun(delayedWsHigherTsRunId, "waiting_approval", t1);
+      const dwsRunningT4 = makeLegacyRun(delayedWsHigherTsRunId, "running", t4);
+      const dwsRunningT5 = makeLegacyRun(delayedWsHigherTsRunId, "running", t5);
+      listSpy.mockResolvedValue({ host_online: true, runs: [dwsRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: dwsRunningT2,
+        turns: [{ ...makeTurn(delayedWsHigherTsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={delayedWsHigherTsRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Confirm waiting_approval(t1) with floor t2, epoch E1
+      detailSpy.mockResolvedValueOnce({
+        run: dwsWaitingT1,
+        turns: [{ ...makeTurn(delayedWsHigherTsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsHigherTsRunId, {
+            kind: "run_status",
+            run: dwsWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsHigherTsRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      // 4th live WS waiting_approval(t1) advances floorEntry.epoch to E2 (floorTs remains t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsHigherTsRunId, {
+            kind: "run_status",
+            run: dwsWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Delayed WS running(t4) where t4 > floorTs t2 arrives -> must NOT overwrite waiting_approval;
+      // triggers authoritative reconcile confirming waiting_approval(t1) -> stays "待审批"
+      const callsBeforeDelayedHigherWs = detailSpy.mock.calls.length;
+      detailSpy.mockResolvedValueOnce({
+        run: dwsWaitingT1,
+        turns: [{ ...makeTurn(delayedWsHigherTsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsHigherTsRunId, {
+            kind: "run_status",
+            run: dwsRunningT4,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeDelayedHigherWs + 1);
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsHigherTsRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+      expect(host.textContent).not.toContain("运行中");
+
+      // Exact floorTs replay running(t2) stays rejected WITHOUT triggering an extra HTTP fetch
+      const callsBeforeExactFloorReplay = detailSpy.mock.calls.length;
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsHigherTsRunId, {
+            kind: "run_status",
+            run: dwsRunningT2,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeExactFloorReplay);
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsHigherTsRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      // Once 4th approval actually resumes on host DB (running(t5)), live WS running(t5) triggers
+      // reconcile which confirms running(t5) -> transitions cleanly to "运行中"
+      detailSpy.mockResolvedValueOnce({
+        run: dwsRunningT5,
+        turns: [{ ...makeTurn(delayedWsHigherTsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsHigherTsRunId, {
+            kind: "run_status",
+            run: dwsRunningT5,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeExactFloorReplay + 1);
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsHigherTsRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
     } finally {
       await act(async () => {
         root.unmount();
