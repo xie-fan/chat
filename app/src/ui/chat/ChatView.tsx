@@ -992,11 +992,19 @@ export default function ChatView() {
       setPreview(null);
       showHint("该消息已被撤回");
     } else if (preview?.m) {
-      const live = msgs.find(
-        (m) =>
-          (preview.m!.client_msg_id && m.client_msg_id === preview.m!.client_msg_id) ||
-          m.id === preview.m!.id,
-      );
+      const previewClientMsgId =
+        preview.m.client_msg_id ||
+        (preview.m.id.startsWith("client:") ? preview.m.id.slice("client:".length) : undefined);
+      const previewAttId = preview.att.id;
+      const live =
+        msgs.find(
+          (m) =>
+            m.id === preview.m!.id ||
+            (previewClientMsgId && m.client_msg_id === previewClientMsgId),
+        ) ??
+        (preview.m.id.startsWith("client:") && !isLocalAttachmentId(previewAttId)
+          ? msgs.find((m) => !m.id.startsWith("client:") && m.attachment?.id === previewAttId)
+          : undefined);
       if (live) {
         const wasLocalAtt = isLocalAttachmentId(preview.att.id);
         const hasConfirmedAtt = !!live.attachment && !isLocalAttachmentId(live.attachment.id);
@@ -1006,10 +1014,13 @@ export default function ChatView() {
               ? { ...cur, att: live.attachment!, m: live, localFile: undefined }
               : cur,
           );
-        } else if (live.id !== preview.m.id) {
+        } else if (
+          live.id !== preview.m.id ||
+          (live.attachment && live.attachment.id !== preview.att.id)
+        ) {
           setPreview((cur) =>
             cur && cur.m && cur.m.id === preview.m!.id
-              ? { ...cur, att: live.attachment ?? cur.att, m: live }
+              ? { ...cur, att: live.attachment ?? cur.att, m: live, localFile: undefined }
               : cur,
           );
         }

@@ -235,7 +235,7 @@ it("updates open offline attachment preview from 待发送 to confirmed attachme
     expect(document.body.textContent).toContain("待发送");
     expect(document.querySelector('[data-testid="viewer-download"]')).toBeNull();
 
-    // Simulate WS message_ack replacing optimistic message with confirmed server message
+    // Simulate upload completing on optimistic message (no client_msg_id on optimistic, matching sendChat)
     await act(async () => {
       setState((s) => ({
         messages: {
@@ -243,7 +243,7 @@ it("updates open offline attachment preview from 待发送 to confirmed attachme
           [conv.id]: [
             {
               ...optimisticMsg,
-              id: "srv-msg-1",
+              client_msg_id: undefined,
               attachment: {
                 ...optimisticMsg.attachment,
                 id: "srv-att-1",
@@ -254,10 +254,35 @@ it("updates open offline attachment preview from 待发送 to confirmed attachme
       }));
     });
 
-    // Open preview must immediately drop 待发送 badge and restore download action
     await vi.waitFor(() => {
       expect(document.body.textContent).not.toContain("待发送");
       expect(document.querySelector('[data-testid="viewer-download"]')).not.toBeNull();
+    });
+
+    // Simulate WS message_ack replacing client:<id> with confirmed server message id
+    await act(async () => {
+      setState((s) => ({
+        messages: {
+          ...s.messages,
+          [conv.id]: [
+            {
+              ...optimisticMsg,
+              id: "srv-msg-1",
+              client_msg_id: undefined,
+              attachment: {
+                ...optimisticMsg.attachment,
+                id: "srv-att-1",
+              },
+            },
+          ],
+        },
+      }));
+    });
+
+    // Open preview must switch to the confirmed message and expose the forward button
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="viewer-download"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="viewer-forward"]')).not.toBeNull();
     });
   } finally {
     await act(async () => root.unmount());

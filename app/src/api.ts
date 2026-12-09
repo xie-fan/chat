@@ -690,7 +690,59 @@ async function tryRefresh(gen: number, srv: string): Promise<RefreshOutcome> {
   return owner.promise;
 }
 
-async function raw(srv: string, path: string, init?: RequestInit, timeoutMs?: number): Promise<Response> {
+function xhrPostFormData(
+  url: string,
+  headers: Record<string, string>,
+  body: FormData,
+  opts: { signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void },
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(opts.signal.reason ?? new ApiError(408, "附件上传已取消"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      xhr.abort();
+      finish(() => reject(opts.signal?.reason ?? new ApiError(408, "附件上传超时，请稍后重试")));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    xhr.open("POST", url);
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+    if (opts.onProgress && xhr.upload) {
+      xhr.upload.onprogress = (e) => {
+        opts.onProgress?.(e.loaded, e.lengthComputable ? e.total : 0);
+      };
+    }
+    xhr.onload = () => {
+      finish(() => resolve(new Response(xhr.responseText, { status: xhr.status })));
+    };
+    xhr.onerror = () => {
+      finish(() => reject(new TypeError("Network request failed")));
+    };
+    xhr.onabort = () => {
+      finish(() => reject(opts.signal?.reason ?? new ApiError(408, "附件上传已取消")));
+    };
+    xhr.send(body);
+  });
+}
+
+async function raw(
+  srv: string,
+  path: string,
+  init?: RequestInit,
+  timeoutMs?: number,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<Response> {
   requireIdentity();
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string>),
@@ -698,23 +750,38 @@ async function raw(srv: string, path: string, init?: RequestInit, timeoutMs?: nu
   const at = readAuth(localStorage, encServer(srv))?.access;
   if (at) headers["authorization"] = `Bearer ${at}`;
   if (typeof init?.body === "string") headers["Content-Type"] = "application/json";
+  if (
+    onProgress &&
+    typeof XMLHttpRequest !== "undefined" &&
+    init?.body instanceof FormData &&
+    (init.method ?? "GET").toUpperCase() === "POST"
+  ) {
+    return xhrPostFormData(`${srv}/v1${path}`, headers, init.body, {
+      signal: init.signal ?? undefined,
+      onProgress,
+    });
+  }
   return timedFetch(`${srv}/v1${path}`, { ...init, headers }, timeoutMs);
 }
 
 // 登录/注册的 401 是业务错误（密码错/邀请码无效），与会话凭据无关：不触发刷新、不登出
 const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/register"]);
 
-async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: number }): Promise<T> {
+async function call<T>(
+  path: string,
+  init?: RequestInit,
+  opts?: { timeoutMs?: number; onProgress?: (loaded: number, total: number) => void },
+): Promise<T> {
   const gen = session();
   const srv = getServer();
-  let res = await raw(srv, path, init, opts?.timeoutMs);
+  let res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress);
   requireSession(gen);
   if (res.status === 401 && !NO_REFRESH_PATHS.has(path)) {
     const refreshed = await tryRefresh(gen, srv);
     requireSession(gen);
     if (refreshed.r === "transient") throw new ApiError(503, "暂时连不上服务器，请稍后再试");
     if (refreshed.r === "ok") {
-      res = await raw(srv, path, init, opts?.timeoutMs);
+      res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress);
       requireSession(gen);
     }
     // 只有服务端明确拒绝 refresh 或新 access token 才登出；
@@ -1131,7 +1198,13 @@ export const files = {
   upload: async (
     conversationId: string,
     file: File,
-    opts?: { durationMs?: number; clientUploadId?: string; timeoutMs?: number },
+    opts?: {
+      durationMs?: number;
+      clientUploadId?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      onProgress?: (loaded: number, total: number) => void;
+    },
   ): Promise<AttachmentView> => {
     const fd = new FormData();
     fd.append("conversation_id", conversationId);
@@ -1140,8 +1213,8 @@ export const files = {
     if (opts?.clientUploadId) fd.append("client_upload_id", opts.clientUploadId);
     return call<AttachmentView>(
       "/files",
-      { method: "POST", body: fd },
-      { timeoutMs: opts?.timeoutMs ?? 0 },
+      { method: "POST", body: fd, signal: opts?.signal },
+      { timeoutMs: opts?.timeoutMs ?? 0, onProgress: opts?.onProgress },
     );
   },
   removeUnsent: (id: string) => del<void>(`/files/${encodeURIComponent(id)}`),

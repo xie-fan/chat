@@ -134,9 +134,23 @@ const pendingLocalFiles = new Map<string, File>();
 const pendingLocalPreviewUrls = new Map<string, string>();
 const uploadingOutboxIds = new Set<string>();
 const UPLOAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
-const STAGED_UPLOAD_TIMEOUT_MS = 60_000;
+/** 无上传进度（卡死）超时：只要有字节持续上传就会重置，避免慢链路正常传输被截断 */
+const STAGED_UPLOAD_STALL_TIMEOUT_MS = 60_000;
+/** 总预算下限（2 分钟）与上限（30 分钟），按文件大小线性扩容（按 64 KiB/s 保底速率估算） */
+const STAGED_UPLOAD_MIN_TOTAL_BUDGET_MS = 120_000;
+const STAGED_UPLOAD_MAX_TOTAL_BUDGET_MS = 30 * 60_000;
+const STAGED_UPLOAD_MIN_BYTES_PER_SEC = 64 * 1024;
 const uploadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const uploadRetryAttempts = new Map<string, number>();
+
+export function computeStagedUploadTotalBudgetMs(sizeBytes: number): number {
+  const safeBytes = Math.max(0, Number.isFinite(sizeBytes) ? sizeBytes : 0);
+  const transferMs = Math.ceil(safeBytes / STAGED_UPLOAD_MIN_BYTES_PER_SEC) * 1_000;
+  return Math.min(
+    STAGED_UPLOAD_MAX_TOTAL_BUDGET_MS,
+    Math.max(STAGED_UPLOAD_MIN_TOTAL_BUDGET_MS, STAGED_UPLOAD_MIN_TOTAL_BUDGET_MS + transferMs),
+  );
+}
 
 export function isLocalAttachmentId(id: string | undefined | null): id is string {
   return Boolean(id && id.startsWith("local:"));
@@ -824,16 +838,18 @@ async function refreshByWhat(what: string) {
  * 移出待发队列、按 ack 语义用真身替换乐观气泡。ack 对应条目已不在队列里
  * （如另一标签页清过）也照常并入真身，不丢消息。 */
 function resolveSend(clientMsgId: string | null, real: MessageView) {
+  const realWithCid =
+    clientMsgId && !real.client_msg_id ? { ...real, client_msg_id: clientMsgId } : real;
   const item = takeOutbox(clientMsgId);
   // MM2：复用发送成功 → 摘掉草稿上的「复用附件」chip（一次成功发送才算消耗）
   if (item?.reuse) updateDrafts((d) => clearReuseOnAck(d, item.convId, item.attachment?.id));
   setState((cur) => {
-    const merged = { ...cur, ...applySyncMessages(cur, real.conversation_id, [real]) };
+    const merged = { ...cur, ...applySyncMessages(cur, realWithCid.conversation_id, [realWithCid]) };
     return { ...merged, messages: { ...merged.messages,
-      [real.conversation_id]: resolveAck(merged.messages[real.conversation_id] ?? [], clientMsgId, real),
+      [realWithCid.conversation_id]: resolveAck(merged.messages[realWithCid.conversation_id] ?? [], clientMsgId, realWithCid),
     } };
   });
-  trackIncomingSeq(real.conversation_id, real.seq);
+  trackIncomingSeq(realWithCid.conversation_id, realWithCid.seq);
 }
 
 function scheduleAckWatchdog() {
@@ -939,19 +955,50 @@ async function uploadStagedOutboxItem(item: Outgoing) {
         item.stagedMime || item.attachment?.mime || "application/octet-stream",
       );
     }
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const fileSize = file.size || item.stagedSize || item.attachment?.size || 0;
+    const totalBudgetMs = computeStagedUploadTotalBudgetMs(fileSize);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let totalTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastLoaded = -1;
+    let rejectTimeout: ((err: Error) => void) | undefined;
+
+    const triggerTimeout = (msg: string) => {
+      const err = new ApiError(408, msg);
+      controller?.abort(err);
+      rejectTimeout?.(err);
+    };
+    const armStallTimer = () => {
+      if (stallTimer !== undefined) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        triggerTimeout("附件上传无响应超时，请稍后重试");
+      }, STAGED_UPLOAD_STALL_TIMEOUT_MS);
+    };
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      rejectTimeout = reject;
+      armStallTimer();
+      totalTimer = setTimeout(() => {
+        triggerTimeout("附件上传超过总时限，请稍后重试");
+      }, totalBudgetMs);
+    });
+
     const uploaded = await Promise.race([
       files.upload(item.convId, file, {
         clientUploadId: item.clientUploadId,
-        timeoutMs: STAGED_UPLOAD_TIMEOUT_MS,
+        timeoutMs: 0,
+        signal: controller?.signal,
+        onProgress: (loaded) => {
+          if (loaded > lastLoaded) {
+            lastLoaded = loaded;
+            armStallTimer();
+          }
+        },
       }),
-      new Promise<never>((_, reject) => {
-        timeoutTimer = setTimeout(() => {
-          reject(new ApiError(408, "附件上传超时，请稍后重试"));
-        }, STAGED_UPLOAD_TIMEOUT_MS);
-      }),
+      timeoutPromise,
     ]).finally(() => {
-      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      if (stallTimer !== undefined) clearTimeout(stallTimer);
+      if (totalTimer !== undefined) clearTimeout(totalTimer);
     });
     if (stopped || gen !== wsGen || gen !== session() || !outbox.includes(item)) return;
     uploadRetryAttempts.delete(item.clientMsgId);

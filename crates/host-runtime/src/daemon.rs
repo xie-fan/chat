@@ -289,6 +289,25 @@ impl Default for HostRuntimeOptions {
     }
 }
 
+#[derive(Default)]
+struct ConvInboxPipeline {
+    pending_seqs: std::collections::BTreeSet<i64>,
+    ready_acks: std::collections::BTreeSet<i64>,
+}
+
+#[derive(Default)]
+struct InboxPipelineState {
+    convs: std::collections::HashMap<String, ConvInboxPipeline>,
+}
+
+enum InboxAttemptOutcome {
+    Done {
+        ack: Option<(String, i64)>,
+        was_echo: bool,
+    },
+    TransientFailure,
+}
+
 #[derive(Clone)]
 pub struct HostRuntime {
     pub store: Arc<HostStore>,
@@ -304,6 +323,9 @@ pub struct HostRuntime {
     bg_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     grants_awaiting_sync: Arc<std::sync::atomic::AtomicBool>,
     inbox_ack_blocked_convs: Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    inbox_pipeline: Arc<Mutex<InboxPipelineState>>,
+    inbox_conn_gen: Arc<std::sync::atomic::AtomicU64>,
+    inbox_retry_delays_ms: Arc<Mutex<Option<Vec<u64>>>>,
     options: HostRuntimeOptions,
 }
 
@@ -366,6 +388,9 @@ impl HostRuntime {
             bg_stop: Arc::new(Mutex::new(None)),
             grants_awaiting_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             inbox_ack_blocked_convs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            inbox_pipeline: Arc::new(Mutex::new(InboxPipelineState::default())),
+            inbox_conn_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            inbox_retry_delays_ms: Arc::new(Mutex::new(None)),
             options,
         })
     }
@@ -903,16 +928,144 @@ impl HostRuntime {
         None
     }
 
-    /// 处理一条服务端投递的 `supervisor_inbox_msg`（独立公开方法，便于单测验证回声去重！）。
-    /// 返回 `(should_ack_seq, was_echo_hit)`。
-    pub async fn handle_inbox_message(&self, v: &Value) -> (Option<(String, i64)>, bool) {
+    fn reset_inbox_pipeline(&self) {
+        self.inbox_conn_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inbox_ack_blocked_convs.lock().unwrap().clear();
+        self.inbox_pipeline.lock().unwrap().convs.clear();
+    }
+
+    fn next_inbox_retry_delay_ms(&self, attempt: usize, default_delays: &[u64]) -> u64 {
+        let custom = self.inbox_retry_delays_ms.lock().unwrap();
+        let slice = custom.as_deref().unwrap_or(default_delays);
+        if slice.is_empty() {
+            return 200;
+        }
+        slice[attempt.min(slice.len() - 1)]
+    }
+
+    #[cfg(test)]
+    fn set_inbox_retry_delays_ms(&self, delays: Vec<u64>) {
+        *self.inbox_retry_delays_ms.lock().unwrap() = Some(delays);
+    }
+
+    /// 异步派发 `supervisor_inbox_msg`：绝不阻塞 WS 读循环（保持 Ping/Pong 与并发 RPC 畅通），
+    /// 附件临时下载失败（如 503/超时）时在当前连接内指数退避重试，并在更早序号完成后按顺序推进 ACK 水位。
+    pub fn dispatch_inbox_message(&self, v: Value, out: mpsc::Sender<Value>) {
         let conv_id = match v["conversation_id"].as_str() {
             Some(s) if !s.is_empty() => s.to_string(),
-            _ => return (None, false),
+            _ => return,
         };
         let msg_id = match v["message_id"].as_str() {
             Some(s) if !s.is_empty() => s.to_string(),
-            _ => return (None, false),
+            _ => return,
+        };
+        let _ = msg_id;
+        let seq = v["seq"].as_i64().unwrap_or(0);
+        let conn_gen = self
+            .inbox_conn_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut pipe = self.inbox_pipeline.lock().unwrap();
+            let entry = pipe.convs.entry(conv_id.clone()).or_default();
+            if !entry.pending_seqs.insert(seq) {
+                return;
+            }
+        }
+        let rt = self.clone();
+        tokio::spawn(async move {
+            const DEFAULT_RETRY_DELAYS_MS: &[u64] =
+                &[200, 500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+            let mut attempt = 0usize;
+            loop {
+                if out.is_closed()
+                    || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
+                {
+                    return;
+                }
+                match rt.handle_inbox_message_attempt(&v, false).await {
+                    InboxAttemptOutcome::Done { .. } => {
+                        let ack_seq = {
+                            if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst)
+                                != conn_gen
+                            {
+                                return;
+                            }
+                            let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                            let Some(entry) = pipe.convs.get_mut(&conv_id) else {
+                                return;
+                            };
+                            entry.pending_seqs.remove(&seq);
+                            entry.ready_acks.insert(seq);
+                            let min_pending = entry.pending_seqs.iter().next().copied();
+                            let to_remove: Vec<i64> = entry
+                                .ready_acks
+                                .iter()
+                                .copied()
+                                .take_while(|&s| min_pending.map_or(true, |p| s < p))
+                                .collect();
+                            let mut highest_safe: Option<i64> = None;
+                            for s in to_remove {
+                                entry.ready_acks.remove(&s);
+                                highest_safe = Some(s);
+                            }
+                            if entry.pending_seqs.is_empty() && entry.ready_acks.is_empty() {
+                                pipe.convs.remove(&conv_id);
+                            }
+                            highest_safe
+                        };
+                        if let Some(s) = ack_seq {
+                            let _ = out
+                                .send(json!({
+                                    "type": "supervisor_inbox_ack",
+                                    "conversation_id": conv_id,
+                                    "seq": s,
+                                }))
+                                .await;
+                        }
+                        return;
+                    }
+                    InboxAttemptOutcome::TransientFailure => {
+                        let delay_ms = rt.next_inbox_retry_delay_ms(attempt, DEFAULT_RETRY_DELAYS_MS);
+                        attempt = attempt.saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// 处理一条服务端投递的 `supervisor_inbox_msg`（独立公开方法，便于单测验证回声去重！）。
+    /// 返回 `(should_ack_seq, was_echo_hit)`。
+    pub async fn handle_inbox_message(&self, v: &Value) -> (Option<(String, i64)>, bool) {
+        match self.handle_inbox_message_attempt(v, true).await {
+            InboxAttemptOutcome::Done { ack, was_echo } => (ack, was_echo),
+            InboxAttemptOutcome::TransientFailure => (None, false),
+        }
+    }
+
+    async fn handle_inbox_message_attempt(
+        &self,
+        v: &Value,
+        allow_inner_retries: bool,
+    ) -> InboxAttemptOutcome {
+        let conv_id = match v["conversation_id"].as_str() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return InboxAttemptOutcome::Done {
+                    ack: None,
+                    was_echo: false,
+                }
+            }
+        };
+        let msg_id = match v["message_id"].as_str() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return InboxAttemptOutcome::Done {
+                    ack: None,
+                    was_echo: false,
+                }
+            }
         };
         let seq = v["seq"].as_i64().unwrap_or(0);
         let client_msg_id = v["client_msg_id"]
@@ -921,11 +1074,11 @@ impl HostRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        if let Some(res) = self
+        if let Some((ack, was_echo)) = self
             .try_handle_inbox_echo_or_dedupe(&conv_id, &msg_id, seq, client_msg_id.as_deref())
             .await
         {
-            return res;
+            return InboxAttemptOutcome::Done { ack, was_echo };
         }
 
         // 3. 全新远程消息（来自 Web / 手机 / 群聊其他成员）
@@ -966,17 +1119,23 @@ impl HostRuntime {
         });
         if let Some(ref mut att) = staged_attachment {
             if let Some(ref att_id) = att.attachment_id {
-                match self
-                    .download_and_stage_attachment(att_id, &att.file_name)
-                    .await
-                {
+                let dl_res = if allow_inner_retries {
+                    self.download_and_stage_attachment(att_id, &att.file_name)
+                        .await
+                } else {
+                    self.download_and_stage_attachment_once(att_id, &att.file_name)
+                        .await
+                };
+                match dl_res {
                     AttachmentDownloadResult::Staged(path) => {
                         att.local_path = Some(path.to_string_lossy().into_owned());
                     }
                     AttachmentDownloadResult::TransientFailure => {
-                        // 临时下载失败（重试后仍失败）：不写入去重表也不 ACK，同时阻止同会话后续更大 seq 推进服务端水位
-                        self.record_inbox_ack_block(&conv_id, seq);
-                        return (None, false);
+                        if allow_inner_retries {
+                            // 直接同步调用路径：不写入去重表也不 ACK，同时阻止同会话后续更大 seq 推进服务端水位
+                            self.record_inbox_ack_block(&conv_id, seq);
+                        }
+                        return InboxAttemptOutcome::TransientFailure;
                     }
                     AttachmentDownloadResult::PermanentFailure => {
                         // 永久性失败（如 404/403/超限）：按无本地附件继续处理，避免阻塞后续消息
@@ -986,14 +1145,14 @@ impl HostRuntime {
         }
 
         // 附件下载期间本机 IPC 可能已写入 client_msg_id 并唤醒主管：下载完成后再次复查去重，防止重复唤醒
-        if let Some(res) = self
+        if let Some((ack, was_echo)) = self
             .try_handle_inbox_echo_or_dedupe(&conv_id, &msg_id, seq, client_msg_id.as_deref())
             .await
         {
             if let Some(lp) = staged_attachment.as_ref().and_then(|a| a.local_path.as_deref()) {
                 let _ = std::fs::remove_file(lp);
             }
-            return res;
+            return InboxAttemptOutcome::Done { ack, was_echo };
         }
 
         let _ = self.store.record_processed_message(&ProcessedMessage {
@@ -1034,7 +1193,10 @@ impl HostRuntime {
             attachments: staged_attachment.into_iter().collect(),
             extra_subagent_refs: Vec::new(),
         });
-        (self.resolve_inbox_ack(&conv_id, seq), false)
+        InboxAttemptOutcome::Done {
+            ack: self.resolve_inbox_ack(&conv_id, seq),
+            was_echo: false,
+        }
     }
 
     async fn download_and_stage_attachment(
@@ -1494,6 +1656,13 @@ impl HostRuntime {
         }
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
         let mut was_ready = false;
+        struct InboxResetGuard(HostRuntime);
+        impl Drop for InboxResetGuard {
+            fn drop(&mut self) {
+                self.0.reset_inbox_pipeline();
+            }
+        }
+        let _inbox_guard = InboxResetGuard(self.clone());
         loop {
             tokio::select! {
                 biased;
@@ -1714,7 +1883,7 @@ impl HostRuntime {
                 if let Some(cb) = self.callbacks() {
                     cb.on_status(true, hid);
                 }
-                self.inbox_ack_blocked_convs.lock().unwrap().clear();
+                self.reset_inbox_pipeline();
                 let rt = self.clone();
                 tokio::spawn(async move {
                     rt.flush_ready_replies().await;
@@ -1757,16 +1926,7 @@ impl HostRuntime {
                 self.apply_supervisor_config_sync(&v["supervisor"]);
             }
             Some("supervisor_inbox_msg") => {
-                let (ack, _echo) = self.handle_inbox_message(&v).await;
-                if let Some((conv_id, seq)) = ack {
-                    let _ = out
-                        .send(json!({
-                            "type": "supervisor_inbox_ack",
-                            "conversation_id": conv_id,
-                            "seq": seq,
-                        }))
-                        .await;
-                }
+                self.dispatch_inbox_message(v, out.clone());
             }
             Some("rpc_call") => {
                 let req_id = v["req_id"].as_str().unwrap_or("").to_string();
@@ -5357,6 +5517,183 @@ mod tests {
             "echo hit after download must not duplicate cached message or trigger second wakeup"
         );
 
+        let _ = server_task.await;
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_inbox_message_recovers_on_same_connection_after_repeated_503_and_acks_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+
+        let server_task = tokio::spawn(async move {
+            // Return 503 for the first 6 attempts (> old 4 fast retries), then 200 OK on attempt 7
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 6 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                        )
+                        .await;
+                } else {
+                    let body = b"\x89PNG\r\n\x1a\nrecovered-in-conn";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    break;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-daemon-inconn-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.set_inbox_retry_delays_ms(vec![15, 20, 25]);
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        });
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+
+        // Dispatch seq=10 with attachment that fails 503 six times before recovering
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": "conv-inconn",
+                "message_id": "sm-10",
+                "seq": 10,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "please inspect",
+                "attachment": {
+                    "id": "att-recover",
+                    "file_name": "shot.png",
+                    "mime": "image/png",
+                    "size": 25
+                }
+            }),
+            out_tx.clone(),
+        );
+        // Dispatch seq=11 (plain text, succeeds immediately) while seq=10 is still retrying
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": "conv-inconn",
+                "message_id": "sm-11",
+                "seq": 11,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "follow up text"
+            }),
+            out_tx.clone(),
+        );
+
+        // Wait until seq=10 recovers on attempt 7 (same connection, no redelivery)
+        let ack = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("must receive ordered ACK once attachment service recovers")
+            .expect("channel open");
+        assert_eq!(ack["type"], "supervisor_inbox_ack");
+        assert_eq!(ack["conversation_id"], "conv-inconn");
+        // Ordered watermark: seq=11 was held until seq=10 succeeded, then advanced directly to 11
+        assert_eq!(ack["seq"], 11);
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 7,
+            "expected >= 7 attempts across backoff retries, got {}",
+            attempts.load(Ordering::SeqCst)
+        );
+
+        // Verify seq=10 was staged and cached with local_path
+        let cached = rt.store.list_cached_messages("conv-inconn", 10).unwrap();
+        let m10 = cached
+            .iter()
+            .find(|m| m.id == "sm-10")
+            .expect("seq=10 cached after in-connection recovery");
+        assert!(m10.attachment.as_ref().and_then(|a| a.local_path.as_deref()).is_some());
+
+        let _ = server_task.await;
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_frame_inbox_attachment_download_does_not_block_ws_read_loop() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // Intentionally hang until test finishes
+                let _ = hold_rx.await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-daemon-nonblock-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let auth = HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        };
+        *rt.auth.lock().unwrap() = Some(auth.clone());
+
+        let (out_tx, _out_rx) = mpsc::channel::<Value>(16);
+        let frame = json!({
+            "type": "supervisor_inbox_msg",
+            "conversation_id": "conv-hang",
+            "message_id": "sm-hang",
+            "seq": 1,
+            "sender_id": "u1",
+            "sender_name": "Alice",
+            "content": "hanging file",
+            "attachment": {
+                "id": "att-hang",
+                "file_name": "big.bin",
+                "mime": "application/octet-stream",
+                "size": 100
+            }
+        })
+        .to_string();
+
+        let started = std::time::Instant::now();
+        let should_stop = rt.handle_frame(&frame, &auth, &out_tx).await;
+        assert!(!should_stop);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "handle_frame must return immediately instead of blocking WS read loop on attachment download"
+        );
+
+        rt.reset_inbox_pipeline();
+        let _ = hold_tx.send(());
+        server_task.abort();
         let _ = server_task.await;
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

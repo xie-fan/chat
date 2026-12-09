@@ -860,4 +860,119 @@ describe("offline staged attachment outbox", () => {
       expect(sent[0].content).toBe("after hanging upload");
     });
   });
+
+  it("allows slow staged uploads with continuous progress to exceed 60s without timing out", async () => {
+    const uploadInstances: Array<{
+      upload: { onprogress: ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) | null };
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+      onabort: (() => void) | null;
+      status: number;
+      responseText: string;
+      aborted: boolean;
+      open: () => void;
+      setRequestHeader: () => void;
+      send: () => void;
+      abort: () => void;
+    }> = [];
+
+    class FakeXHR {
+      upload = {
+        onprogress: null as ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) | null,
+      };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      status = 0;
+      responseText = "";
+      aborted = false;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        uploadInstances.push(this);
+      }
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+    }
+
+    const prevXhr = (globalThis as Record<string, unknown>).XMLHttpRequest;
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    try {
+      const first = await open();
+      first.close(); // offline
+
+      const payload = new Uint8Array(2 * 1024 * 1024); // 2 MiB
+      const file = new File([payload], "slow-video.bin", { type: "application/octet-stream" });
+      sendChat(
+        "c",
+        "",
+        {
+          id: "local:slow",
+          file_name: "slow-video.bin",
+          mime: "application/octet-stream",
+          size: payload.byteLength,
+          width: null,
+          height: null,
+          duration_ms: null,
+        },
+        undefined,
+        false,
+        {
+          file,
+          staged: {
+            file_name: "slow-video.bin",
+            mime: "application/octet-stream",
+            size: payload.byteLength,
+            local_path: "/tmp/staged/slow-video.bin",
+          },
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(1000);
+      const second = Socket.all[Socket.all.length - 1];
+      second.onopen?.();
+
+      await vi.waitFor(() => expect(uploadInstances).toHaveLength(1));
+      const xhr = uploadInstances[0];
+
+      // Simulate slow upload taking 95 seconds (> 60s stall limit) with progress every 20s
+      let loaded = 0;
+      for (let step = 1; step <= 4; step++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        loaded += 400_000;
+        xhr.upload.onprogress?.({ loaded, total: payload.byteLength, lengthComputable: true });
+      }
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(xhr.aborted).toBe(false);
+      expect(uploadInstances).toHaveLength(1);
+
+      // Complete upload at t = 95s
+      xhr.status = 200;
+      xhr.responseText = JSON.stringify({
+        id: "srv-slow-1",
+        file_name: "slow-video.bin",
+        mime: "application/octet-stream",
+        size: payload.byteLength,
+        width: null,
+        height: null,
+        duration_ms: null,
+      });
+      xhr.onload?.();
+
+      await vi.waitFor(() => {
+        const sent = second.sent.filter((f) => f.type === "send_message");
+        expect(sent).toHaveLength(1);
+        expect(sent[0].attachment_id).toBe("srv-slow-1");
+      });
+      expect(uploadInstances).toHaveLength(1);
+    } finally {
+      if (prevXhr === undefined) {
+        delete (globalThis as Record<string, unknown>).XMLHttpRequest;
+      } else {
+        vi.stubGlobal("XMLHttpRequest", prevXhr);
+      }
+    }
+  });
 });
