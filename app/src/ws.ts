@@ -422,7 +422,7 @@ function recordHostGrantSummaryVersion(
   hostId: string,
   version: unknown,
   role?: AcpHost["my_role"],
-  opts?: { localPatch?: boolean },
+  opts?: { localPatch?: boolean; clearRole?: boolean },
 ) {
   const v = validGrantVersion(version);
   if (v === null) return;
@@ -432,10 +432,15 @@ function recordHostGrantSummaryVersion(
   if (!opts?.localPatch && v > (acpHostGrantExternalSummaryVersionById.get(hostId) ?? 0)) {
     acpHostGrantExternalSummaryVersionById.set(hostId, v);
   }
-  if (role !== undefined) {
+  if (role) {
     const prev = acpHostKnownRoleById.get(hostId);
     if (!prev || v > prev.version) {
       acpHostKnownRoleById.set(hostId, { role, version: v });
+    }
+  } else if (opts?.clearRole) {
+    const prev = acpHostKnownRoleById.get(hostId);
+    if (prev && prev.version <= v) {
+      acpHostKnownRoleById.delete(hostId);
     }
   }
 }
@@ -1083,23 +1088,28 @@ export async function refreshHostGrants(
     hostGrantMemberVersionByHostId.delete(hostId);
     hostGrantLocalPatchVersionsByHostId.delete(hostId);
     hostGrantBaseListVersionByHostId.delete(hostId);
-    const derived = deriveHostGrantFields(list, getState().me?.id);
-    recordHostGrantSummaryVersion(hostId, version, derived.my_role);
+    const myId = getState().me?.id;
+    const derived = deriveHostGrantFields(list, myId);
+    recordHostGrantSummaryVersion(hostId, version, derived.my_role, {
+      clearRole: Boolean(myId && !derived.my_role),
+    });
     hostGrantsFetchGenById.set(hostId, reqGen);
     setState((cur) => {
       const grantFields = {
         ...deriveHostGrantFields(list, cur.me?.id),
         grant_version: version,
       };
-      const acpHosts = cur.acpHosts.some(
-        (h) => h.id === hostId && (validGrantVersion(h.grant_version) ?? 0) <= version,
-      )
-        ? cur.acpHosts.map((h) =>
-            h.id === hostId && (validGrantVersion(h.grant_version) ?? 0) <= version
-              ? { ...h, ...grantFields }
-              : h,
-          )
-        : cur.acpHosts;
+      const acpHosts =
+        grantFields.my_role &&
+        cur.acpHosts.some(
+          (h) => h.id === hostId && (validGrantVersion(h.grant_version) ?? 0) <= version,
+        )
+          ? cur.acpHosts.map((h) =>
+              h.id === hostId && (validGrantVersion(h.grant_version) ?? 0) <= version
+                ? { ...h, ...grantFields }
+                : h,
+            )
+          : cur.acpHosts;
       const supervisors =
         grantFields.my_role &&
         (cur.supervisors ?? []).some(
@@ -1463,10 +1473,13 @@ function dispatch(f: WsOut) {
           hostGrantLocalPatchVersionsByHostId.delete(hostId);
           hostGrantBaseListVersionByHostId.delete(hostId);
           const grants = (f.data as { grants?: HostGrantView[] } | null)?.grants;
+          const myId = getState().me?.id;
           const derivedRole = Array.isArray(grants)
-            ? deriveHostGrantFields(grants, getState().me?.id).my_role
+            ? deriveHostGrantFields(grants, myId).my_role
             : undefined;
-          recordHostGrantSummaryVersion(hostId, version, derivedRole);
+          recordHostGrantSummaryVersion(hostId, version, derivedRole, {
+            clearRole: Boolean(Array.isArray(grants) && myId && !derivedRole),
+          });
         }
         if (hostId) acpHostGrantEventGenById.set(hostId, ++acpHostGrantEventGen);
         setState((cur) => applyAcpEvent(cur, f.event, f.data));
@@ -1501,21 +1514,29 @@ function dispatch(f: WsOut) {
               const prevHostVer = validGrantVersion(
                 state.acpHosts.find((h) => h.id === hostId)?.grant_version,
               );
-              const prevSupVer = state.supervisors.reduce<number>((best, sup) => {
+              const prevSupVer = state.supervisors.reduce<number | null>((best, sup) => {
                 if (sup.host_id !== hostId) return best;
                 const v = validGrantVersion(sup.grant_version);
-                return v !== null && v > best ? v : best;
-              }, -1);
-              const knownAuthoritativeVer = Math.max(
-                acpHostGrantSummaryVersionById.get(hostId) ?? -1,
-                acpHostGrantListVersionById.get(hostId) ?? -1,
-                acpHostKnownRoleById.get(hostId)?.version ?? -1,
-                prevHostVer ?? -1,
-                prevSupVer,
-                validGrantVersion(state.hostGrantVersions?.[hostId]) ?? -1,
-              );
-              // 严格早于已确认权威授权版本的迟到撤权通知直接忽略，避免隐藏已重新授权的宿主
-              if (knownAuthoritativeVer >= 0 && rawDeletedVer < knownAuthoritativeVer) {
+                return v !== null && (best === null || v > best) ? v : best;
+              }, null);
+              const knownRoleEntry = acpHostKnownRoleById.get(hostId);
+              const knownRoleVer = knownRoleEntry?.role ? knownRoleEntry.version : null;
+              const myId = state.me?.id;
+              const pairedGrants = state.hostGrants[hostId];
+              const pairedGrantsVer =
+                myId &&
+                Array.isArray(pairedGrants) &&
+                pairedGrants.some((g) => g.user.id === myId)
+                  ? validGrantVersion(state.hostGrantVersions?.[hostId])
+                  : null;
+              let knownAccessVer: number | null = null;
+              for (const v of [prevHostVer, prevSupVer, knownRoleVer, pairedGrantsVer]) {
+                if (v !== null && (knownAccessVer === null || v > knownAccessVer)) {
+                  knownAccessVer = v;
+                }
+              }
+              // 仅在更新版本明确确认当前用户仍具访问权时，才忽略迟到的低版本撤权通知，避免隐藏已重新授权的宿主
+              if (knownAccessVer !== null && rawDeletedVer < knownAccessVer) {
                 break;
               }
             }

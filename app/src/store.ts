@@ -1458,9 +1458,10 @@ export function applyAcpEvent(
         ...deriveHostGrantFields(grants, s.me?.id),
         ...(version !== undefined ? { grant_version: version } : {}),
       };
-      const acpHosts = s.acpHosts.some((h) => h.id === hostId)
-        ? s.acpHosts.map((h) => (h.id === hostId ? { ...h, ...grantFields } : h))
-        : s.acpHosts;
+      const acpHosts =
+        grantFields.my_role && s.acpHosts.some((h) => h.id === hostId)
+          ? s.acpHosts.map((h) => (h.id === hostId ? { ...h, ...grantFields } : h))
+          : s.acpHosts;
       const supervisors =
         grantFields.my_role && (s.supervisors ?? []).some((sup) => sup.host_id === hostId)
           ? s.supervisors.map((sup) =>
