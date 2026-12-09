@@ -7,6 +7,8 @@ export interface DialogBehaviorOptions {
   enabled?: boolean;
   /** 为 false 时非模态下不响应 Escape 关闭（如移动端已收起的抽屉），默认 true */
   escapeDismiss?: boolean;
+  /** 关闭前的防误触拦截器（仅拦截轻触/原生 cancel 关窗，不阻止原生 dialog 已关闭后的 onClose 状态清理） */
+  shouldIgnoreLightDismiss?: () => boolean;
 }
 
 /**
@@ -59,10 +61,17 @@ export function useLightDismissDialog(
   onClose: () => void,
   options: DialogBehaviorOptions = {},
 ) {
-  const { nonModal = false, enabled = true, escapeDismiss = true } = options;
+  const {
+    nonModal = false,
+    enabled = true,
+    escapeDismiss = true,
+    shouldIgnoreLightDismiss,
+  } = options;
   const ref = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const shouldIgnoreLightDismissRef = useRef(shouldIgnoreLightDismiss);
+  shouldIgnoreLightDismissRef.current = shouldIgnoreLightDismiss;
 
   // 在首次渲染挂载前捕获触发元素，避免 StrictMode 双挂载覆盖原始焦点
   const prevFocusRef = useRef<HTMLElement | null | undefined>(undefined);
@@ -107,6 +116,12 @@ export function useLightDismissDialog(
       restoreOnce();
       onCloseRef.current();
     };
+    const handleCancel = (event: Event) => {
+      if (shouldIgnoreLightDismissRef.current?.()) {
+        event.preventDefault();
+      }
+    };
+    dialog.addEventListener("cancel", handleCancel);
     dialog.addEventListener("close", handleClose);
 
     const hasShowModal = typeof dialog.showModal === "function";
@@ -180,6 +195,7 @@ export function useLightDismissDialog(
     const handlePointerUp = (event: PointerEvent) => {
       if (pressedOutside !== true || !isOutside(event)) return;
       pressedOutside = null;
+      if (shouldIgnoreLightDismissRef.current?.()) return;
       dismiss();
     };
     const handleClick = (event: MouseEvent) => {
@@ -190,6 +206,7 @@ export function useLightDismissDialog(
       const outside = isOutside(event);
       pressedOutside = null;
       if (!outside) return;
+      if (shouldIgnoreLightDismissRef.current?.()) return;
       dismiss();
     };
 
@@ -220,6 +237,7 @@ export function useLightDismissDialog(
     return () => {
       closingFromUnmount = true;
       removeModal(dialog);
+      dialog.removeEventListener("cancel", handleCancel);
       dialog.removeEventListener("close", handleClose);
       if (needBackdropFallback) {
         dialog.removeEventListener("pointerdown", handlePointerDown);

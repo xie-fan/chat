@@ -3147,6 +3147,8 @@ button.st-nav-item.on,
 
 .pv-mobile-layer.is-collapsed {
   pointer-events: none;
+  visibility: hidden;
+  transition: visibility 0s linear 0.24s;
 }
 
 .pv-mobile-mask {
@@ -3241,6 +3243,7 @@ button.st-nav-item.on,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .pv-mobile-layer.is-collapsed,
   .pv-mobile-mask,
   .pv-mobile-sheet,
   .pv-media-stage img {

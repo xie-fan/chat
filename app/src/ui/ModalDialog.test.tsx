@@ -399,21 +399,124 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(drawer.getAttribute("aria-label")).toBe("spec.md");
     expect(showModalSpy).toHaveBeenCalled();
 
-    // Collapse by clicking mask -> switches to nonModal show() and ignores Escape
-    const mask = host.querySelector<HTMLElement>('[data-testid="pv-mobile-mask"]')!;
-    act(() => mask.click());
+    // Collapse by clicking mask -> switches to nonModal show(), marks dialog inert, moves focus to edge pill, and ignores Escape
+    const collapseBtn = host.querySelector<HTMLButtonElement>('[data-testid="pv-mobile-collapse"]')!;
+    act(() => {
+      collapseBtn.focus();
+      collapseBtn.click();
+    });
     expect(drawer.getAttribute("data-collapsed")).toBe("1");
+    expect(drawer.hasAttribute("inert")).toBe(true);
+    expect(drawer.inert).toBe(true);
+    expect(drawer.getAttribute("aria-hidden")).toBe("true");
     expect(showSpy).toHaveBeenCalled();
+
+    const pill = host.querySelector<HTMLButtonElement>('[data-testid="pv-edge-pill"]')!;
+    expect(document.activeElement).toBe(pill);
 
     pressEsc();
     expect(onClose).not.toHaveBeenCalled();
 
-    // Re-expand via edge pill -> back to modal showModal(), Escape now closes
-    const pill = host.querySelector<HTMLButtonElement>('[data-testid="pv-edge-pill"]')!;
+    // Re-expand via edge pill -> removes inert, moves focus back into drawer, Escape now closes
     act(() => pill.click());
     expect(drawer.getAttribute("data-collapsed")).toBe("0");
+    expect(drawer.hasAttribute("inert")).toBe(false);
+    expect(drawer.inert).toBe(false);
+    expect(drawer.contains(document.activeElement)).toBe(true);
 
     pressEsc();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("FilePreview separates pre-close ghost-click interception from post-close state cleanup", async () => {
+    // 1. Mobile drawer: ghost-click guard blocks close button & native cancel,
+    //    but once native <dialog> closes (dialog.close() / Escape), onClose MUST still run
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 390 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 844 });
+    const mobileOnClose = vi.fn();
+    let ignoreClicks = true;
+
+    await act(async () => {
+      root.render(
+        <FilePreview
+          variant="chat"
+          target={{
+            kind: "local-file",
+            key: "mob:guard.txt",
+            file: new File(["guard"], "guard.txt", { type: "text/plain" }),
+          }}
+          shouldIgnoreClick={() => ignoreClicks}
+          onClose={mobileOnClose}
+        />,
+      );
+    });
+
+    const drawer = host.querySelector<HTMLDialogElement>('[data-testid="pv-mobile-drawer"]')!;
+    expect(drawer.open).toBe(true);
+
+    // Ghost click on close button is blocked BEFORE closing
+    const closeBtn = host.querySelector<HTMLButtonElement>('[data-testid="viewer-close"]')!;
+    act(() => closeBtn.click());
+    expect(drawer.open).toBe(true);
+    expect(mobileOnClose).not.toHaveBeenCalled();
+
+    // Cancelable native cancel event is prevented BEFORE closing
+    const cancelEv = new Event("cancel", { cancelable: true });
+    act(() => {
+      drawer.dispatchEvent(cancelEv);
+    });
+    expect(cancelEv.defaultPrevented).toBe(true);
+    expect(drawer.open).toBe(true);
+    expect(mobileOnClose).not.toHaveBeenCalled();
+
+    // Once native <dialog> actually closes, onClose MUST run even while shouldIgnoreClick() is true
+    act(() => {
+      drawer.close();
+    });
+    expect(drawer.open).toBe(false);
+    expect(mobileOnClose).toHaveBeenCalledTimes(1);
+
+    // 2. Desktop modal: backdrop light-dismiss is intercepted before closing,
+    //    while native close still cleans up React state
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 800 });
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    const desktopOnClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <FilePreview
+          variant="chat"
+          target={{
+            kind: "local-file",
+            key: "desk:guard.txt",
+            file: new File(["desktop"], "guard.txt", { type: "text/plain" }),
+          }}
+          shouldIgnoreClick={() => ignoreClicks}
+          onClose={desktopOnClose}
+        />,
+      );
+    });
+
+    const modal = host.querySelector<HTMLDialogElement>('[data-testid="file-preview-modal"]')!;
+    expect(modal.open).toBe(true);
+
+    // Backdrop click during ghost-click window does NOT close dialog or invoke onClose
+    act(() => {
+      modal.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      modal.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(modal.open).toBe(true);
+    expect(desktopOnClose).not.toHaveBeenCalled();
+
+    // Native close still invokes onClose unconditionally
+    act(() => {
+      modal.close();
+    });
+    expect(modal.open).toBe(false);
+    expect(desktopOnClose).toHaveBeenCalledTimes(1);
+    ignoreClicks = false;
   });
 });

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { copyPlainText } from "../clipboard";
 import type { AcpAttachment, AcpHostFileContent } from "../types";
 import { AcpMarkdown } from "./acp/AcpMarkdown";
@@ -462,6 +462,8 @@ export default function FilePreview({
 
   const sheetRef = useRef<HTMLDivElement>(null);
   const codeBodyRef = useRef<HTMLDivElement>(null);
+  const edgePillRef = useRef<HTMLButtonElement>(null);
+  const prevMobileCollapsedRef = useRef(false);
   const gestureRef = useRef<{
     mode: "collapse" | "expand";
     source: "touch" | "pointer";
@@ -976,16 +978,64 @@ export default function FilePreview({
     setDragOffsetPx(null);
   };
 
-  const handleClose = useCallback(() => {
+  const handleCloseClick = useCallback(() => {
     if (shouldIgnoreClick?.()) return;
     onClose();
   }, [onClose, shouldIgnoreClick]);
 
-  const mobileDialogRef = useLightDismissDialog(handleClose, {
+  const mobileDialogRef = useLightDismissDialog(onClose, {
     nonModal: collapsed,
     enabled: layoutMode === "mobile-drawer",
     escapeDismiss: !collapsed,
+    shouldIgnoreLightDismiss: shouldIgnoreClick,
   });
+
+  const isMobileDrawerHidden =
+    layoutMode === "mobile-drawer" && collapsed && dragOffsetPx === null;
+
+  // 在 useLightDismissDialog 的 useEffect 调用 show() 之前同步 inert，
+  // 确保折叠态抽屉内的屏外控件彻底移出 Tab 顺序与可访问性树
+  useLayoutEffect(() => {
+    const dialog = mobileDialogRef.current;
+    if (!dialog) return;
+    dialog.inert = isMobileDrawerHidden;
+    if (isMobileDrawerHidden) {
+      dialog.setAttribute("inert", "");
+    } else {
+      dialog.removeAttribute("inert");
+    }
+  }, [isMobileDrawerHidden, mobileDialogRef]);
+
+  // 移动端抽屉折叠时把焦点移回右侧展开按钮（或释放回聊天区），避免焦点滞留在屏外控件；
+  // 重新展开时把焦点带回抽屉内
+  useEffect(() => {
+    if (layoutMode !== "mobile-drawer") {
+      prevMobileCollapsedRef.current = false;
+      return;
+    }
+    const wasCollapsed = prevMobileCollapsedRef.current;
+    prevMobileCollapsedRef.current = collapsed;
+
+    if (!wasCollapsed && collapsed) {
+      if (edgePillRef.current?.isConnected) {
+        edgePillRef.current.focus();
+      } else {
+        const dialog = mobileDialogRef.current;
+        const active = document.activeElement;
+        if (dialog && active instanceof HTMLElement && dialog.contains(active)) {
+          active.blur();
+        }
+      }
+    } else if (wasCollapsed && !collapsed) {
+      const dialog = mobileDialogRef.current;
+      if (dialog && !dialog.contains(document.activeElement)) {
+        const firstFocusable = dialog.querySelector<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (firstFocusable ?? dialog).focus();
+      }
+    }
+  }, [layoutMode, collapsed, mobileDialogRef]);
 
   const copyContent = async () => {
     if (!data.textContent) return;
@@ -1177,7 +1227,7 @@ export default function FilePreview({
           data-testid="viewer-close"
           aria-label="关闭预览"
           title="关闭"
-          onClick={handleClose}
+          onClick={handleCloseClick}
         >
           <XIcon size={17} />
         </button>
@@ -1486,6 +1536,7 @@ export default function FilePreview({
             onPointerCancel={() => finishGesture("pointer", undefined, true)}
           >
             <button
+              ref={edgePillRef}
               type="button"
               className="pv-edge-pill"
               data-testid="pv-edge-pill"
@@ -1506,7 +1557,8 @@ export default function FilePreview({
   return (
     <ModalDialog
       label={data.fileName}
-      onClose={handleClose}
+      onClose={onClose}
+      shouldIgnoreLightDismiss={shouldIgnoreClick}
       data-testid="file-preview-modal"
     >
       <div className="pv-modal">
