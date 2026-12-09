@@ -542,6 +542,8 @@ pub struct SupervisorEngine {
     warm_driver: Arc<Mutex<Option<Arc<AcpWarmDriver>>>>,
     direct_driver: Arc<Mutex<Option<Arc<DirectApiDriver>>>>,
     conv_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
+    wakeup_queues:
+        Arc<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<(String, WakeupRequest)>>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_brain_cancels: Arc<Mutex<HashMap<String, (String, watch::Sender<bool>)>>>,
     active_direct_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -724,6 +726,7 @@ impl SupervisorEngine {
                 warm_driver: Arc::new(Mutex::new(Some(warm))),
                 direct_driver: Arc::new(Mutex::new(Some(direct))),
                 conv_locks: Arc::new(TokioMutex::new(HashMap::new())),
+                wakeup_queues: Default::default(),
                 active_subagent_cancels: Default::default(),
                 active_brain_cancels: Default::default(),
                 active_direct_cancels: Default::default(),
@@ -1063,6 +1066,7 @@ impl SupervisorEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.wakeup_queues.lock().unwrap().clear();
         // 先广播取消所有活跃子代理/直连/委派任务，再等待主管热池关闭，避免 3s 停机预算内漏杀子任务。
         let sub_cancels: Vec<watch::Sender<bool>> = self
             .active_subagent_cancels
@@ -1109,13 +1113,28 @@ impl SupervisorEngine {
     }
 
     /// 异步触发一次主管唤醒（立即返回 `brain_run_id`）。
+    /// 同一会话的唤醒通过每会话 FIFO 队列严格按提交顺序串行执行，避免 `tokio::spawn` 调度乱序。
     pub fn trigger_wakeup(self: &Arc<Self>, req: WakeupRequest) -> String {
         let brain_run_id = Uuid::new_v4().to_string();
-        let eng = self.clone();
-        let rid = brain_run_id.clone();
-        tokio::spawn(async move {
-            let _ = eng.run_wakeup_with_id(rid, req).await;
-        });
+        let conv_id = req.conversation_id.clone();
+        let mut queues = self.wakeup_queues.lock().unwrap();
+        let needs_spawn = queues
+            .get(&conv_id)
+            .map(|tx| tx.is_closed())
+            .unwrap_or(true);
+        if needs_spawn {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, WakeupRequest)>();
+            let eng = self.clone();
+            tokio::spawn(async move {
+                while let Some((rid, wreq)) = rx.recv().await {
+                    let _ = eng.run_wakeup_with_id(rid, wreq).await;
+                }
+            });
+            queues.insert(conv_id.clone(), tx);
+        }
+        if let Some(tx) = queues.get(&conv_id) {
+            let _ = tx.send((brain_run_id.clone(), req));
+        }
         brain_run_id
     }
 

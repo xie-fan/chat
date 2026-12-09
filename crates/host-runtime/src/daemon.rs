@@ -289,10 +289,49 @@ impl Default for HostRuntimeOptions {
     }
 }
 
+struct PreparedInboxMessage {
+    msg_id: String,
+    seq: i64,
+    client_msg_id: Option<String>,
+    conv_type: String,
+    sender_id: String,
+    sender_name: String,
+    sender_host_role: Option<String>,
+    content: String,
+    reply_to_id: Option<String>,
+    reply_to_preview: Option<QuotedMessagePreview>,
+    staged_attachment: Option<StagedAttachment>,
+    created_at: String,
+}
+
+enum PreparedInboxItem {
+    EchoOrDedupe {
+        msg_id: String,
+        seq: i64,
+        client_msg_id: Option<String>,
+    },
+    Ready(PreparedInboxMessage),
+}
+
+impl PreparedInboxItem {
+    fn cleanup_staged_file(&self) {
+        if let Self::Ready(msg) = self {
+            if let Some(lp) = msg
+                .staged_attachment
+                .as_ref()
+                .and_then(|a| a.local_path.as_deref())
+            {
+                let _ = std::fs::remove_file(lp);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConvInboxPipeline {
     pending_seqs: std::collections::BTreeSet<i64>,
-    ready_acks: std::collections::BTreeSet<i64>,
+    ready_commits: std::collections::BTreeMap<i64, PreparedInboxItem>,
+    draining: bool,
 }
 
 #[derive(Default)]
@@ -300,12 +339,10 @@ struct InboxPipelineState {
     convs: std::collections::HashMap<String, ConvInboxPipeline>,
 }
 
-enum InboxAttemptOutcome {
-    Done {
-        ack: Option<(String, i64)>,
-        was_echo: bool,
-    },
+enum InboxPrepareOutcome {
+    Prepared(PreparedInboxItem),
     TransientFailure,
+    Invalid,
 }
 
 #[derive(Clone)]
@@ -928,11 +965,28 @@ impl HostRuntime {
         None
     }
 
+    fn is_inbox_echo_or_dedupe(&self, msg_id: &str, client_msg_id: Option<&str>) -> bool {
+        if let Some(cmid) = client_msg_id {
+            if let Ok(Some(_)) = self.store.get_processed_by_client_id(cmid) {
+                return true;
+            }
+        }
+        matches!(self.store.get_processed_by_server_id(msg_id), Ok(Some(_)))
+    }
+
     fn reset_inbox_pipeline(&self) {
         self.inbox_conn_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inbox_ack_blocked_convs.lock().unwrap().clear();
-        self.inbox_pipeline.lock().unwrap().convs.clear();
+        let drained: Vec<ConvInboxPipeline> = {
+            let mut pipe = self.inbox_pipeline.lock().unwrap();
+            pipe.convs.drain().map(|(_, v)| v).collect()
+        };
+        for conv in drained {
+            for (_, item) in conv.ready_commits {
+                item.cleanup_staged_file();
+            }
+        }
     }
 
     fn next_inbox_retry_delay_ms(&self, attempt: usize, default_delays: &[u64]) -> u64 {
@@ -950,7 +1004,7 @@ impl HostRuntime {
     }
 
     /// 异步派发 `supervisor_inbox_msg`：绝不阻塞 WS 读循环（保持 Ping/Pong 与并发 RPC 畅通），
-    /// 附件临时下载失败（如 503/超时）时在当前连接内指数退避重试，并在更早序号完成后按顺序推进 ACK 水位。
+    /// 允许同会话多条消息并发预取/重试附件，但严格按会话 `seq` 顺序提交上下文、唤起主管并推进 ACK 水位。
     pub fn dispatch_inbox_message(&self, v: Value, out: mpsc::Sender<Value>) {
         let conv_id = match v["conversation_id"].as_str() {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -977,59 +1031,125 @@ impl HostRuntime {
             const DEFAULT_RETRY_DELAYS_MS: &[u64] =
                 &[200, 500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
             let mut attempt = 0usize;
-            loop {
+            let prepared = loop {
                 if out.is_closed()
                     || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
                 {
                     return;
                 }
-                match rt.handle_inbox_message_attempt(&v, false).await {
-                    InboxAttemptOutcome::Done { .. } => {
-                        let ack_seq = {
-                            if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst)
-                                != conn_gen
-                            {
-                                return;
-                            }
+                match rt.prepare_inbox_message_attempt(&v, false).await {
+                    InboxPrepareOutcome::Prepared(item) => break item,
+                    InboxPrepareOutcome::Invalid => {
+                        if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) == conn_gen {
                             let mut pipe = rt.inbox_pipeline.lock().unwrap();
-                            let Some(entry) = pipe.convs.get_mut(&conv_id) else {
-                                return;
-                            };
-                            entry.pending_seqs.remove(&seq);
-                            entry.ready_acks.insert(seq);
-                            let min_pending = entry.pending_seqs.iter().next().copied();
-                            let to_remove: Vec<i64> = entry
-                                .ready_acks
-                                .iter()
-                                .copied()
-                                .take_while(|&s| min_pending.map_or(true, |p| s < p))
-                                .collect();
-                            let mut highest_safe: Option<i64> = None;
-                            for s in to_remove {
-                                entry.ready_acks.remove(&s);
-                                highest_safe = Some(s);
+                            if let Some(entry) = pipe.convs.get_mut(&conv_id) {
+                                entry.pending_seqs.remove(&seq);
+                                if entry.pending_seqs.is_empty()
+                                    && entry.ready_commits.is_empty()
+                                    && !entry.draining
+                                {
+                                    pipe.convs.remove(&conv_id);
+                                }
                             }
-                            if entry.pending_seqs.is_empty() && entry.ready_acks.is_empty() {
-                                pipe.convs.remove(&conv_id);
-                            }
-                            highest_safe
-                        };
-                        if let Some(s) = ack_seq {
-                            let _ = out
-                                .send(json!({
-                                    "type": "supervisor_inbox_ack",
-                                    "conversation_id": conv_id,
-                                    "seq": s,
-                                }))
-                                .await;
                         }
                         return;
                     }
-                    InboxAttemptOutcome::TransientFailure => {
+                    InboxPrepareOutcome::TransientFailure => {
                         let delay_ms = rt.next_inbox_retry_delay_ms(attempt, DEFAULT_RETRY_DELAYS_MS);
                         attempt = attempt.saturating_add(1);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
+                }
+            };
+
+            let should_drain = {
+                if out.is_closed()
+                    || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
+                {
+                    prepared.cleanup_staged_file();
+                    return;
+                }
+                let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                let Some(entry) = pipe.convs.get_mut(&conv_id) else {
+                    prepared.cleanup_staged_file();
+                    return;
+                };
+                entry.ready_commits.insert(seq, prepared);
+                let head_ready = entry
+                    .pending_seqs
+                    .iter()
+                    .next()
+                    .map(|head| entry.ready_commits.contains_key(head))
+                    .unwrap_or(false);
+                if !entry.draining && head_ready {
+                    entry.draining = true;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if !should_drain {
+                return;
+            }
+
+            let mut highest_acked: Option<i64> = None;
+            loop {
+                if out.is_closed()
+                    || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
+                {
+                    if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) == conn_gen {
+                        let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                        if let Some(entry) = pipe.convs.get_mut(&conv_id) {
+                            entry.draining = false;
+                        }
+                    }
+                    break;
+                }
+                let next_item = {
+                    let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                    let Some(entry) = pipe.convs.get_mut(&conv_id) else {
+                        break;
+                    };
+                    let head_seq = entry.pending_seqs.iter().next().copied();
+                    match head_seq {
+                        Some(s) if entry.ready_commits.contains_key(&s) => {
+                            entry.ready_commits.remove(&s).map(|item| (s, item))
+                        }
+                        _ => {
+                            entry.draining = false;
+                            if entry.pending_seqs.is_empty() && entry.ready_commits.is_empty() {
+                                pipe.convs.remove(&conv_id);
+                            }
+                            None
+                        }
+                    }
+                };
+                let Some((head_seq, item)) = next_item else {
+                    break;
+                };
+                let _ = rt.commit_prepared_inbox_item(&conv_id, item).await;
+                highest_acked = Some(head_seq);
+                if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen {
+                    break;
+                }
+                let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                if let Some(entry) = pipe.convs.get_mut(&conv_id) {
+                    entry.pending_seqs.remove(&head_seq);
+                }
+            }
+
+            if let Some(s) = highest_acked {
+                if !out.is_closed()
+                    && rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) == conn_gen
+                {
+                    let _ = out
+                        .send(json!({
+                            "type": "supervisor_inbox_ack",
+                            "conversation_id": conv_id,
+                            "seq": s,
+                        }))
+                        .await;
                 }
             }
         });
@@ -1038,34 +1158,37 @@ impl HostRuntime {
     /// 处理一条服务端投递的 `supervisor_inbox_msg`（独立公开方法，便于单测验证回声去重！）。
     /// 返回 `(should_ack_seq, was_echo_hit)`。
     pub async fn handle_inbox_message(&self, v: &Value) -> (Option<(String, i64)>, bool) {
-        match self.handle_inbox_message_attempt(v, true).await {
-            InboxAttemptOutcome::Done { ack, was_echo } => (ack, was_echo),
-            InboxAttemptOutcome::TransientFailure => (None, false),
+        let conv_id = match v["conversation_id"].as_str() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return (None, false),
+        };
+        let seq = v["seq"].as_i64().unwrap_or(0);
+        match self.prepare_inbox_message_attempt(v, true).await {
+            InboxPrepareOutcome::Prepared(item) => {
+                self.commit_prepared_inbox_item(&conv_id, item).await
+            }
+            InboxPrepareOutcome::TransientFailure => {
+                // 直接同步调用路径：不写入去重表也不 ACK，同时阻止同会话后续更大 seq 推进服务端水位
+                self.record_inbox_ack_block(&conv_id, seq);
+                (None, false)
+            }
+            InboxPrepareOutcome::Invalid => (None, false),
         }
     }
 
-    async fn handle_inbox_message_attempt(
+    async fn prepare_inbox_message_attempt(
         &self,
         v: &Value,
         allow_inner_retries: bool,
-    ) -> InboxAttemptOutcome {
+    ) -> InboxPrepareOutcome {
         let conv_id = match v["conversation_id"].as_str() {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => {
-                return InboxAttemptOutcome::Done {
-                    ack: None,
-                    was_echo: false,
-                }
-            }
+            Some(s) if !s.is_empty() => s,
+            _ => return InboxPrepareOutcome::Invalid,
         };
+        let _ = conv_id;
         let msg_id = match v["message_id"].as_str() {
             Some(s) if !s.is_empty() => s.to_string(),
-            _ => {
-                return InboxAttemptOutcome::Done {
-                    ack: None,
-                    was_echo: false,
-                }
-            }
+            _ => return InboxPrepareOutcome::Invalid,
         };
         let seq = v["seq"].as_i64().unwrap_or(0);
         let client_msg_id = v["client_msg_id"]
@@ -1074,14 +1197,15 @@ impl HostRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        if let Some((ack, was_echo)) = self
-            .try_handle_inbox_echo_or_dedupe(&conv_id, &msg_id, seq, client_msg_id.as_deref())
-            .await
-        {
-            return InboxAttemptOutcome::Done { ack, was_echo };
+        if self.is_inbox_echo_or_dedupe(&msg_id, client_msg_id.as_deref()) {
+            return InboxPrepareOutcome::Prepared(PreparedInboxItem::EchoOrDedupe {
+                msg_id,
+                seq,
+                client_msg_id,
+            });
         }
 
-        // 3. 全新远程消息（来自 Web / 手机 / 群聊其他成员）
+        // 全新远程消息（来自 Web / 手机 / 群聊其他成员）：并发预取附件，不提前写入上下文或唤起主管
         let now = Utc::now().to_rfc3339();
         let content = v["content"].as_str().unwrap_or("").to_string();
         let sender_id = v["sender_id"].as_str().unwrap_or("").to_string();
@@ -1131,11 +1255,7 @@ impl HostRuntime {
                         att.local_path = Some(path.to_string_lossy().into_owned());
                     }
                     AttachmentDownloadResult::TransientFailure => {
-                        if allow_inner_retries {
-                            // 直接同步调用路径：不写入去重表也不 ACK，同时阻止同会话后续更大 seq 推进服务端水位
-                            self.record_inbox_ack_block(&conv_id, seq);
-                        }
-                        return InboxAttemptOutcome::TransientFailure;
+                        return InboxPrepareOutcome::TransientFailure;
                     }
                     AttachmentDownloadResult::PermanentFailure => {
                         // 永久性失败（如 404/403/超限）：按无本地附件继续处理，避免阻塞后续消息
@@ -1144,58 +1264,103 @@ impl HostRuntime {
             }
         }
 
-        // 附件下载期间本机 IPC 可能已写入 client_msg_id 并唤醒主管：下载完成后再次复查去重，防止重复唤醒
-        if let Some((ack, was_echo)) = self
-            .try_handle_inbox_echo_or_dedupe(&conv_id, &msg_id, seq, client_msg_id.as_deref())
-            .await
-        {
-            if let Some(lp) = staged_attachment.as_ref().and_then(|a| a.local_path.as_deref()) {
-                let _ = std::fs::remove_file(lp);
-            }
-            return InboxAttemptOutcome::Done { ack, was_echo };
-        }
-
-        let _ = self.store.record_processed_message(&ProcessedMessage {
-            dedupe_key: format!("server:{msg_id}"),
-            conversation_id: conv_id.clone(),
-            client_msg_id: client_msg_id.clone(),
-            server_msg_id: Some(msg_id.clone()),
-            server_seq: Some(seq),
-            created_at: now.clone(),
-        });
-        let _ = self.store.record_cached_message(&CachedMessage {
-            id: msg_id.clone(),
-            conversation_id: conv_id.clone(),
+        InboxPrepareOutcome::Prepared(PreparedInboxItem::Ready(PreparedInboxMessage {
+            msg_id,
             seq,
-            sender_id: sender_id.clone(),
-            sender_name: sender_name.clone(),
-            content: content.clone(),
-            attachment: staged_attachment.clone(),
-            reply_to_preview: reply_to_preview.clone(),
+            client_msg_id,
+            conv_type: v["conv_type"].as_str().unwrap_or("dm").to_string(),
+            sender_id,
+            sender_name,
+            sender_host_role: v["sender_host_role"].as_str().map(str::to_owned),
+            content,
+            reply_to_id: v["reply_to_id"].as_str().map(str::to_owned),
+            reply_to_preview,
+            staged_attachment,
             created_at: v["created_at"]
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or(now),
-        });
+        }))
+    }
 
-        self.engine.trigger_wakeup(WakeupRequest {
-            conversation_id: conv_id.clone(),
-            conv_type: v["conv_type"].as_str().unwrap_or("dm").to_string(),
-            trigger_kind: "chat_message".into(),
-            source_client_msg_id: client_msg_id.unwrap_or_default(),
-            source_server_msg_id: Some(msg_id),
-            requester_user_id: sender_id,
-            requester_name: sender_name,
-            requester_host_role: v["sender_host_role"].as_str().map(str::to_owned),
-            content,
-            reply_to_id: v["reply_to_id"].as_str().map(str::to_owned),
-            reply_to_preview,
-            attachments: staged_attachment.into_iter().collect(),
-            extra_subagent_refs: Vec::new(),
-        });
-        InboxAttemptOutcome::Done {
-            ack: self.resolve_inbox_ack(&conv_id, seq),
-            was_echo: false,
+    async fn commit_prepared_inbox_item(
+        &self,
+        conv_id: &str,
+        item: PreparedInboxItem,
+    ) -> (Option<(String, i64)>, bool) {
+        match item {
+            PreparedInboxItem::EchoOrDedupe {
+                msg_id,
+                seq,
+                client_msg_id,
+            } => {
+                if let Some(res) = self
+                    .try_handle_inbox_echo_or_dedupe(conv_id, &msg_id, seq, client_msg_id.as_deref())
+                    .await
+                {
+                    return res;
+                }
+                (self.resolve_inbox_ack(conv_id, seq), false)
+            }
+            PreparedInboxItem::Ready(msg) => {
+                // 附件下载/排队等待期间本机 IPC 可能已写入 client_msg_id 并唤醒主管：提交前再次复查去重，防止重复唤醒
+                if let Some(res) = self
+                    .try_handle_inbox_echo_or_dedupe(
+                        conv_id,
+                        &msg.msg_id,
+                        msg.seq,
+                        msg.client_msg_id.as_deref(),
+                    )
+                    .await
+                {
+                    if let Some(lp) = msg
+                        .staged_attachment
+                        .as_ref()
+                        .and_then(|a| a.local_path.as_deref())
+                    {
+                        let _ = std::fs::remove_file(lp);
+                    }
+                    return res;
+                }
+
+                let now = Utc::now().to_rfc3339();
+                let _ = self.store.record_processed_message(&ProcessedMessage {
+                    dedupe_key: format!("server:{}", msg.msg_id),
+                    conversation_id: conv_id.to_string(),
+                    client_msg_id: msg.client_msg_id.clone(),
+                    server_msg_id: Some(msg.msg_id.clone()),
+                    server_seq: Some(msg.seq),
+                    created_at: now,
+                });
+                let _ = self.store.record_cached_message(&CachedMessage {
+                    id: msg.msg_id.clone(),
+                    conversation_id: conv_id.to_string(),
+                    seq: msg.seq,
+                    sender_id: msg.sender_id.clone(),
+                    sender_name: msg.sender_name.clone(),
+                    content: msg.content.clone(),
+                    attachment: msg.staged_attachment.clone(),
+                    reply_to_preview: msg.reply_to_preview.clone(),
+                    created_at: msg.created_at,
+                });
+
+                self.engine.trigger_wakeup(WakeupRequest {
+                    conversation_id: conv_id.to_string(),
+                    conv_type: msg.conv_type,
+                    trigger_kind: "chat_message".into(),
+                    source_client_msg_id: msg.client_msg_id.unwrap_or_default(),
+                    source_server_msg_id: Some(msg.msg_id),
+                    requester_user_id: msg.sender_id,
+                    requester_name: msg.sender_name,
+                    requester_host_role: msg.sender_host_role,
+                    content: msg.content,
+                    reply_to_id: msg.reply_to_id,
+                    reply_to_preview: msg.reply_to_preview,
+                    attachments: msg.staged_attachment.into_iter().collect(),
+                    extra_subagent_refs: Vec::new(),
+                });
+                (self.resolve_inbox_ack(conv_id, msg.seq), false)
+            }
         }
     }
 
@@ -5694,6 +5859,275 @@ mod tests {
         rt.reset_inbox_pipeline();
         let _ = hold_tx.send(());
         server_task.abort();
+        let _ = server_task.await;
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_inbox_message_prefetches_concurrently_but_commits_context_and_wakeups_in_seq_order()
+    {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        struct RecordingDriver {
+            turns: Arc<Mutex<Vec<(String, Vec<StagedAttachment>)>>>,
+            turn_tx: mpsc::UnboundedSender<String>,
+        }
+        impl SupervisorDriver for RecordingDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                self.turns
+                    .lock()
+                    .unwrap()
+                    .push((input.warm_prompt.clone(), input.attachments.clone()));
+                let _ = self.turn_tx.send(input.warm_prompt);
+                Box::pin(async {
+                    Ok(DriverTurnOutput {
+                        final_text: "ok".into(),
+                        resumed: false,
+                        model: String::new(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release_seq10_tx, release_seq10_rx) = oneshot::channel::<()>();
+        let (seq10_started_tx, seq10_started_rx) = oneshot::channel::<()>();
+        let (seq12_done_tx, seq12_done_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut release_seq10_rx = Some(release_seq10_rx);
+            let mut seq10_started_tx = Some(seq10_started_tx);
+            let mut seq12_done_tx = Some(seq12_done_tx);
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.contains("/att-slow-10") {
+                    if let Some(tx) = seq10_started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let gate = release_seq10_rx.take();
+                    handles.push(tokio::spawn(async move {
+                        if let Some(rx) = gate {
+                            let _ = rx.await;
+                        }
+                        let body = b"\x89PNG\r\n\x1a\nslow-attachment-10";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }));
+                } else if req.contains("/att-fast-12") {
+                    let done_tx = seq12_done_tx.take();
+                    handles.push(tokio::spawn(async move {
+                        let body = b"fast-log-payload-12";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        if let Some(tx) = done_tx {
+                            let _ = tx.send(());
+                        }
+                    }));
+                }
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-daemon-order-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-order".into(),
+                name: "OrderAgent".into(),
+                cmd: "echo".into(),
+                preset: "claude".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.agent_id = Some("ag-order".into());
+        rt.store.set_config(&cfg).unwrap();
+
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<String>();
+        rt.engine.set_custom_driver(Arc::new(RecordingDriver {
+            turns: turns.clone(),
+            turn_tx,
+        }));
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        });
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+
+        // seq=10: message with slow attachment
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": "conv-order",
+                "message_id": "sm-10",
+                "seq": 10,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "看这张报错截图",
+                "attachment": {
+                    "id": "att-slow-10",
+                    "file_name": "shot.png",
+                    "mime": "image/png",
+                    "size": 26
+                }
+            }),
+            out_tx.clone(),
+        );
+        // seq=11: immediate text follow-up while seq=10 is still downloading
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": "conv-order",
+                "message_id": "sm-11",
+                "seq": 11,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "这里为什么会超时？"
+            }),
+            out_tx.clone(),
+        );
+        // seq=12: later message with a fast attachment that should prefetch concurrently
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": "conv-order",
+                "message_id": "sm-12",
+                "seq": 12,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "顺便看下日志",
+                "attachment": {
+                    "id": "att-fast-12",
+                    "file_name": "trace.log",
+                    "mime": "text/plain",
+                    "size": 19
+                }
+            }),
+            out_tx.clone(),
+        );
+
+        // Confirm seq=10 started downloading AND seq=12 prefetched concurrently while seq=10 is blocked
+        tokio::time::timeout(Duration::from_secs(3), seq10_started_rx)
+            .await
+            .expect("seq=10 download must start")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), seq12_done_rx)
+            .await
+            .expect("seq=12 attachment must prefetch concurrently while seq=10 is downloading")
+            .unwrap();
+
+        // Give any misplaced background commit/wakeup a window to wrongly fire
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            rt.store
+                .list_cached_messages("conv-order", 10)
+                .unwrap()
+                .is_empty(),
+            "follow-up seq=11/12 must not enter cached_messages while earlier seq=10 is still downloading"
+        );
+        assert!(
+            turns.lock().unwrap().is_empty(),
+            "follow-up seq=11/12 must not wake supervisor ahead of earlier seq=10"
+        );
+        assert!(
+            out_rx.try_recv().is_err(),
+            "ACK must not advance while seq=10 is still downloading"
+        );
+
+        // Release seq=10 download
+        let _ = release_seq10_tx.send(());
+
+        // Expect ordered ACK advancing to seq=12
+        let ack = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("must receive ordered ACK once seq=10 completes")
+            .expect("channel open");
+        assert_eq!(ack["type"], "supervisor_inbox_ack");
+        assert_eq!(ack["conversation_id"], "conv-order");
+        assert_eq!(ack["seq"], 12);
+
+        // Expect all 3 supervisor turns in strict seq order: 10 -> 11 -> 12
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(5), turn_rx.recv())
+                .await
+                .expect("expected supervisor wakeup turn")
+                .expect("turn channel open");
+        }
+
+        let recorded = turns.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[0].0.contains("看这张报错截图"),
+            "first turn must be seq=10, got: {}",
+            recorded[0].0
+        );
+        assert_eq!(recorded[0].1.len(), 1);
+        assert_eq!(recorded[0].1[0].file_name, "shot.png");
+        assert!(recorded[0].1[0].local_path.is_some());
+
+        assert!(
+            recorded[1].0.contains("这里为什么会超时？"),
+            "second turn must be seq=11 follow-up, got: {}",
+            recorded[1].0
+        );
+        assert!(recorded[1].1.is_empty());
+
+        assert!(
+            recorded[2].0.contains("顺便看下日志"),
+            "third turn must be seq=12, got: {}",
+            recorded[2].0
+        );
+        assert_eq!(recorded[2].1.len(), 1);
+        assert_eq!(recorded[2].1[0].file_name, "trace.log");
+        assert!(recorded[2].1[0].local_path.is_some());
+
+        let cached = rt.store.list_cached_messages("conv-order", 10).unwrap();
+        let ids: Vec<&str> = cached.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["sm-10", "sm-11", "sm-12"]);
+
         let _ = server_task.await;
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
