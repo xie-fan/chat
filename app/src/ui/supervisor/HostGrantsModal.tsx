@@ -36,11 +36,13 @@ export default function HostGrantsModal({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [searchErr, setSearchErr] = useState("");
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<UserPublic[] | null>(null);
   const [newRole, setNewRole] = useState<HostRole>("operator");
   const errSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
   const opSeqRef = useRef(0);
 
   const showErr = useCallback((msg: string): number => {
@@ -83,22 +85,29 @@ export default function HostGrantsModal({
 
   const runSearch = async () => {
     const kw = q.trim();
+    const searchSeq = ++searchSeqRef.current;
     setCandidates(null);
-    if (!kw) return;
+    setSearchErr("");
+    if (!kw) {
+      setSearching(false);
+      return;
+    }
     setSearching(true);
-    const errSeq = showErr("");
     try {
       const rows = await auth.searchUser(kw);
+      if (searchSeq !== searchSeqRef.current) return;
       const existing = new Set(grants.map((g) => g.user.id));
       setCandidates(
         rows.filter((u) => !u.is_bot && u.account_kind !== "supervisor" && !existing.has(u.id)),
       );
     } catch (e) {
-      if (errSeq === errSeqRef.current) {
-        setErr(formatGrantError(e, "搜索用户失败"));
+      if (searchSeq === searchSeqRef.current) {
+        setSearchErr(formatGrantError(e, "搜索用户失败"));
       }
     } finally {
-      setSearching(false);
+      if (searchSeq === searchSeqRef.current) {
+        setSearching(false);
+      }
     }
   };
 
@@ -344,6 +353,8 @@ export default function HostGrantsModal({
                 {searching ? "搜索中…" : "搜索"}
               </button>
             </div>
+
+            {searchErr && <div className="auth-err">{searchErr}</div>}
 
             {candidates !== null && (
               <div className="sup-grant-results">
