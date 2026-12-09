@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { acp, ApiError, auth } from "../../api";
-import { setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import Avatar from "../Avatar";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
@@ -20,8 +21,13 @@ export default function HostGrantsModal({
   host: AcpHost;
   onClose: () => void;
 }) {
-  const s = useApp();
-  const grants: HostGrantView[] = s.hostGrants[host.id] ?? [];
+  const { hostGrants, meId } = useAppStore(
+    useShallow((s) => ({
+      hostGrants: s.hostGrants[host.id],
+      meId: s.me?.id,
+    })),
+  );
+  const grants: HostGrantView[] = hostGrants ?? [];
   const isOwner = hostRoleRank(host.my_role) >= 3;
 
   const [loading, setLoading] = useState(true);
@@ -241,7 +247,7 @@ export default function HostGrantsModal({
             <div className="muted sup-empty-pad">暂无授权记录</div>
           ) : (
             grants.map((g) => {
-              const isMe = g.user.id === s.me?.id;
+              const isMe = g.user.id === meId;
               const hideDelete = isMe || g.role === "owner";
               return (
                 <div key={g.user.id} className="sup-grant-row">

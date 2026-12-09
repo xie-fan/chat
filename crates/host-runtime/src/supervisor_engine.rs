@@ -2614,10 +2614,12 @@ impl SupervisorEngine {
             started_at: now.clone(),
             finished_at: None,
             updated_at: now,
+            status_rev: 0,
         };
+        let mut run = run;
         let initial_profile_id = run.profile_id.clone();
         let initial_profile_name = run.profile_name.clone();
-        self.store.upsert_subagent_run(&run)?;
+        self.store.upsert_subagent_run_monotone(&mut run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
         // 记录首条 user prompt turn
@@ -2885,7 +2887,7 @@ impl SupervisorEngine {
         run.error_text = None;
         run.finished_at = None;
         run.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_subagent_run(&run)?;
+        self.store.upsert_subagent_run_monotone(&mut run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
         let seq = self.store.next_subagent_turn_seq(run_id)?;
@@ -3039,7 +3041,7 @@ impl SupervisorEngine {
                 run.error_text = Some(reason.unwrap_or("已取消").to_string());
                 run.finished_at = Some(Utc::now().to_rfc3339());
                 run.updated_at = Utc::now().to_rfc3339();
-                let _ = self.store.upsert_subagent_run(&run);
+                let _ = self.store.upsert_subagent_run_monotone(&mut run);
                 self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                 self.push_remote_run_status(&run);
             }
@@ -3434,8 +3436,9 @@ impl SupervisorEngine {
             let (base_commit, base_dirty) = snapshot_git_baseline(&exec_dir);
             run.baseline_commit = base_commit;
             run.baseline_dirty_files = base_dirty.clone();
+            run.updated_at = Utc::now().to_rfc3339();
             sync_bound_source_server_id(&eng.store, &mut run);
-            let _ = eng.store.upsert_subagent_run(&run);
+            let _ = eng.store.upsert_subagent_run_monotone(&mut run);
 
             // `remote_seq` 跨 attempt 单调递增，避免远程 100ms 限频订阅端序号回退/丢帧。
             let mut remote_seq = 0i64;
@@ -3496,7 +3499,7 @@ impl SupervisorEngine {
                 });
                 run.updated_at = Utc::now().to_rfc3339();
                 sync_bound_source_server_id(&eng.store, &mut run);
-                let _ = eng.store.upsert_subagent_run(&run);
+                let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                 eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                 eng.push_remote_run_status(&run);
 
@@ -3823,13 +3826,15 @@ impl SupervisorEngine {
                         && pending_perms.lock().unwrap().is_empty()
                     {
                         run.status = "running".into();
+                        run.updated_at = Utc::now().to_rfc3339();
                     }
                     // 拦截真实生效 thinking_level
                     if kind == "thinking_applied" {
                         if let Some(act) = ev["actual"].as_str().filter(|s| !s.is_empty()) {
                             run.thinking_actual = act.to_string();
+                            run.updated_at = Utc::now().to_rfc3339();
                             sync_bound_source_server_id(&eng.store, &mut run);
-                            let _ = eng.store.upsert_subagent_run(&run);
+                            let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                             eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                             eng.push_remote_run_status(&run);
                         }
@@ -3902,7 +3907,8 @@ impl SupervisorEngine {
                             .insert(appr_id.clone(), wtx);
                         let _ = eng.store.upsert_approval(&appr);
                         run.status = "waiting_approval".into();
-                        let _ = eng.store.upsert_subagent_run(&run);
+                        run.updated_at = Utc::now().to_rfc3339();
+                        let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                         eng.push_remote_run_status(&run);
                         eng.notify_approval_created(appr).await;
@@ -3962,10 +3968,14 @@ impl SupervisorEngine {
                                     attempt_index,
                                     &Utc::now().to_rfc3339(),
                                 ) {
-                                    eng_wait.emit_local(
-                                        json!({ "type": "subagent_upserted", "run": r }),
-                                    );
-                                    eng_wait.push_remote_run_status(&r);
+                                    if !done_flag.load(Ordering::Acquire)
+                                        && active_ref.load(Ordering::Acquire) == attempt_index
+                                    {
+                                        eng_wait.emit_local(
+                                            json!({ "type": "subagent_upserted", "run": r }),
+                                        );
+                                        eng_wait.push_remote_run_status(&r);
+                                    }
                                 }
                             }
                         });
@@ -3981,8 +3991,9 @@ impl SupervisorEngine {
                         if let Some(act) = sr.thinking_actual.filter(|s| !s.is_empty()) {
                             run.thinking_actual = act;
                         }
+                        run.updated_at = Utc::now().to_rfc3339();
                         sync_bound_source_server_id(&eng.store, &mut run);
-                        let _ = eng.store.upsert_subagent_run(&run);
+                        let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                     }
                     for turn in delta.upserted_turns {
                         if turn.role == "tool_call" {
@@ -4225,7 +4236,7 @@ impl SupervisorEngine {
         run.finished_at = Some(now.clone());
         run.updated_at = now;
         sync_bound_source_server_id(&self.store, &mut run);
-        let _ = self.store.upsert_subagent_run(&run);
+        let _ = self.store.upsert_subagent_run_monotone(&mut run);
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
         if self.remote_stream_subs.lock().unwrap().contains(&run.id) {
             if let Some(f) = self.bridge.lock().unwrap().on_remote_stream.clone() {
@@ -6795,6 +6806,327 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
+    async fn sequential_permission_requests_advance_subagent_updated_at() {
+        use crate::auth::{ExecConfirmRequest, HostCallbacks};
+        use crate::store::IdentityProfileBinding;
+
+        if !node_available() {
+            return;
+        }
+
+        struct CaptureCallbacks {
+            upserts: Arc<Mutex<Vec<(String, String, u64)>>>,
+            approvals: Arc<Mutex<Vec<String>>>,
+        }
+        impl HostCallbacks for CaptureCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                match event["type"].as_str() {
+                    Some("subagent_upserted") => {
+                        if let (Some(st), Some(ts), Some(rev)) = (
+                            event["run"]["status"].as_str(),
+                            event["run"]["updated_at"].as_str(),
+                            event["run"]["status_rev"].as_u64(),
+                        ) {
+                            self.upserts
+                                .lock()
+                                .unwrap()
+                                .push((st.to_string(), ts.to_string(), rev));
+                        }
+                    }
+                    Some("approval_created") => {
+                        if let Some(id) = event["approval"]["id"].as_str() {
+                            self.approvals.lock().unwrap().push(id.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn confirm_exec(&self, _req: ExecConfirmRequest) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let (dir, eng) = temp_engine("seq-appr");
+        let work_dir = dir.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let upserts: Arc<Mutex<Vec<(String, String, u64)>>> = Default::default();
+        let approvals: Arc<Mutex<Vec<String>>> = Default::default();
+        *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureCallbacks {
+            upserts: upserts.clone(),
+            approvals: approvals.clone(),
+        }));
+
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+const curSession = 'sess-seq-appr-' + process.pid;
+let promptId = null;
+let step = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === 901 && step === 1) {
+    step = 2;
+    setTimeout(() => {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: 902, method: 'session/request_permission',
+        params: {
+          sessionId: curSession,
+          toolCall: { toolCallId: 'tc-perm-2', kind: 'execute', title: 'rm -rf demo-2', locations: [] },
+          options: [
+            { optionId: 'allow', kind: 'allow_once' },
+            { optionId: 'deny', kind: 'reject_once' }
+          ]
+        }
+      }));
+    }, 15);
+    return;
+  }
+  if (msg.id === 902 && step === 2) {
+    step = 3;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: curSession, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'both approved' } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }));
+    return;
+  }
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: curSession } }));
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    step = 1;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 901, method: 'session/request_permission',
+      params: {
+        sessionId: curSession,
+        toolCall: { toolCallId: 'tc-perm-1', kind: 'execute', title: 'rm -rf demo-1', locations: [] },
+        options: [
+          { optionId: 'allow', kind: 'allow_once' },
+          { optionId: 'deny', kind: 'reject_once' }
+        ]
+      }
+    }));
+  } else if (msg.id !== undefined) {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  }
+});
+"#;
+        let cmd = write_fake_acp_script(&dir, "fake_seq_appr.cjs", script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-seq-appr".into(),
+                preset: "codex".into(),
+                name: "SeqAppr".into(),
+                cmd,
+                supports_mcp: true,
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-seq-appr".into(),
+                name: "SeqApprProfile".into(),
+                agent_id: "ag-seq-appr".into(),
+                model: "gpt-test".into(),
+                thinking_level: "medium".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-seq-appr".into(),
+                name: "连续审批测试".into(),
+                mode: "read".into(),
+                permission_policy: "ask".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-seq-appr".into(),
+                    preference: "".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let now_proj = Utc::now().to_rfc3339();
+        eng.store
+            .upsert_project(&crate::store::Project {
+                id: "proj-seq-appr".into(),
+                name: "seq-appr-repo".into(),
+                path: work_dir.to_string_lossy().into_owned(),
+                description: "test".into(),
+                is_favorite: false,
+                created_at: now_proj.clone(),
+                updated_at: now_proj,
+            })
+            .unwrap();
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-seq-appr".into(),
+            conversation_id: "conv-seq-appr".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cmsg-seq-appr".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: eng.host_id(),
+            attachments: Vec::new(),
+        };
+
+        let resp = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({
+                    "prompt": "run two commands",
+                    "identity_name": "连续审批测试",
+                    "cwd": work_dir.to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = resp["run_id"].as_str().unwrap().to_string();
+
+        // Wait for approval #1
+        let deadline1 = Instant::now() + Duration::from_secs(10);
+        let appr1_id = loop {
+            if let Some(id) = approvals.lock().unwrap().first().cloned() {
+                break id;
+            }
+            if Instant::now() >= deadline1 {
+                let r = eng.store.get_subagent_run(&run_id).unwrap();
+                panic!(
+                    "timed out waiting for approval #1; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eng.apply_approval_decision(&appr1_id, "allow_once", Some("owner"))
+            .unwrap();
+
+        // Wait for approval #2
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        let appr2_id = loop {
+            if let Some(id) = approvals.lock().unwrap().get(1).cloned() {
+                break id;
+            }
+            if Instant::now() >= deadline2 {
+                let r = eng.store.get_subagent_run(&run_id).unwrap();
+                panic!(
+                    "timed out waiting for approval #2; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eng.apply_approval_decision(&appr2_id, "allow_once", Some("owner"))
+            .unwrap();
+
+        // Wait for completion
+        let deadline3 = Instant::now() + Duration::from_secs(10);
+        let final_run = loop {
+            let r = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+            if r.status == "completed" || r.status == "failed" {
+                break r;
+            }
+            if Instant::now() >= deadline3 {
+                panic!(
+                    "timed out waiting for completion; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_run.status, "completed");
+
+        let events = upserts.lock().unwrap().clone();
+        // Verify we observed: running -> waiting_approval -> running -> waiting_approval -> ... -> completed
+        // with strictly increasing status_rev on every transition.
+        let mut waiting_indices = Vec::new();
+        for (i, (st, _, _)) in events.iter().enumerate() {
+            if st == "waiting_approval" {
+                waiting_indices.push(i);
+            }
+        }
+        assert_eq!(
+            waiting_indices.len(),
+            2,
+            "expected 2 waiting_approval transitions, got events: {events:?}"
+        );
+        let first_wait_idx = waiting_indices[0];
+        let second_wait_idx = waiting_indices[1];
+        let resumed_running_idx = ((first_wait_idx + 1)..second_wait_idx)
+            .find(|&i| events[i].0 == "running")
+            .expect("expected a resumed running event between the two waiting_approval events");
+        let completed_idx = events
+            .iter()
+            .rposition(|(st, _, _)| st == "completed")
+            .expect("expected completed event");
+
+        let first_wait_ts = chrono::DateTime::parse_from_rfc3339(&events[first_wait_idx].1).unwrap();
+        let resumed_running_ts =
+            chrono::DateTime::parse_from_rfc3339(&events[resumed_running_idx].1).unwrap();
+        let second_wait_ts =
+            chrono::DateTime::parse_from_rfc3339(&events[second_wait_idx].1).unwrap();
+        let completed_ts = chrono::DateTime::parse_from_rfc3339(&events[completed_idx].1).unwrap();
+
+        assert!(
+            resumed_running_ts > first_wait_ts,
+            "resumed running updated_at ({}) must be > first waiting_approval ({})",
+            events[resumed_running_idx].1,
+            events[first_wait_idx].1
+        );
+        assert!(
+            second_wait_ts > resumed_running_ts,
+            "second waiting_approval updated_at ({}) must be > resumed running ({})",
+            events[second_wait_idx].1,
+            events[resumed_running_idx].1
+        );
+        assert!(
+            completed_ts > second_wait_ts,
+            "completed updated_at ({}) must be > second waiting_approval ({})",
+            events[completed_idx].1,
+            events[second_wait_idx].1
+        );
+        assert!(
+            events[first_wait_idx].2 < events[resumed_running_idx].2
+                && events[resumed_running_idx].2 < events[second_wait_idx].2
+                && events[second_wait_idx].2 < events[completed_idx].2,
+            "status_rev must advance strictly across sequential approvals and completion: {events:?}"
+        );
+        assert_eq!(final_run.status_rev, events[completed_idx].2);
+
+        // Verify follow-up advances status_rev and updated_at strictly past the prior completed revision
+        let pre_followup_rev = final_run.status_rev;
+        let _ = eng
+            .followup_subagent(&run_id, "continue after approvals", None, None, None)
+            .await
+            .unwrap();
+        let after_followup = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+        let after_followup_ts =
+            chrono::DateTime::parse_from_rfc3339(&after_followup.updated_at).unwrap();
+        assert!(
+            after_followup.status_rev > pre_followup_rev,
+            "follow-up status_rev ({}) must be > prior completed status_rev ({})",
+            after_followup.status_rev,
+            pre_followup_rev
+        );
+        assert!(
+            after_followup_ts > completed_ts,
+            "follow-up updated_at ({}) must be > prior completed updated_at ({})",
+            after_followup.updated_at,
+            events[completed_idx].1
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn supervisor_turn_timeout_defaults_to_600s_and_respects_driver_config() {
         let dir = std::env::temp_dir().join(format!("sup-timeout-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -7289,6 +7621,140 @@ rl.on('line', (line) => {
         let (_, no_atts) =
             eng.collect_subagent_media(&ctx, Some(&json!({ "forward_attachments": false })));
         assert!(no_atts.is_empty());
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finalize_subagent_run_preserves_concurrently_bound_source_server_msg_id() {
+        struct CaptureFinalCallbacks {
+            upserts: Arc<Mutex<Vec<Value>>>,
+        }
+        impl HostCallbacks for CaptureFinalCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                if event["type"].as_str() == Some("subagent_upserted") {
+                    self.upserts.lock().unwrap().push(event["run"].clone());
+                }
+            }
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let (dir, eng) = temp_engine("finalize-bind-race");
+        let upserts: Arc<Mutex<Vec<Value>>> = Default::default();
+        *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureFinalCallbacks {
+            upserts: upserts.clone(),
+        }));
+        let remote_done: Arc<Mutex<Vec<Value>>> = Default::default();
+        let remote_done_cb = remote_done.clone();
+        eng.set_bridge(EngineBridge {
+            on_remote_stream: Some(Arc::new(move |_run_id, _seq, payload| {
+                remote_done_cb.lock().unwrap().push(payload);
+            })),
+            ..Default::default()
+        });
+
+        let mut initial_run = SubagentRun {
+            id: "run-fin-race".into(),
+            conversation_id: "conv-fin-race".into(),
+            source_client_msg_id: Some("cm-fin-race".into()),
+            source_server_msg_id: None,
+            identity_name: "开发".into(),
+            project_name: "demo".into(),
+            status: "running".into(),
+            started_at: "2026-12-07T00:10:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+            ..Default::default()
+        };
+        eng.store
+            .upsert_subagent_run_monotone(&mut initial_run)
+            .unwrap();
+        eng.remote_stream_subs
+            .lock()
+            .unwrap()
+            .insert("run-fin-race".into());
+
+        // 1. 先读（收尾任务持有尚未绑定的旧 run 对象）
+        let stale_run = eng
+            .store
+            .get_subagent_run("run-fin-race")
+            .unwrap()
+            .unwrap();
+        assert!(stale_run.source_server_msg_id.is_none());
+
+        // 2. 并发 ACK 到达并绑定 source_server_msg_id
+        assert_eq!(
+            eng.store
+                .bind_subagent_source_server_msg_id(
+                    "conv-fin-race",
+                    "cm-fin-race",
+                    "srv-fin-race"
+                )
+                .unwrap(),
+            1
+        );
+
+        // 3. 再收尾（finalize_subagent_run 传入旧的 stale_run，其 source_server_msg_id 为 None）
+        let ctx = ToolCallContext {
+            brain_run_id: "br-fin-race".into(),
+            conversation_id: "conv-fin-race".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-fin-race".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: eng.host_id(),
+            attachments: Vec::new(),
+        };
+        eng.finalize_subagent_run(
+            stale_run,
+            "completed",
+            Some("all good".into()),
+            None,
+            false,
+            Instant::now(),
+            &ctx,
+        )
+        .await;
+
+        // 持久化记录、本地事件与远端完成事件都保留已绑定的 source_server_msg_id
+        let persisted = eng
+            .store
+            .get_subagent_run("run-fin-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, "completed");
+        assert_eq!(persisted.summary.as_deref(), Some("all good"));
+        assert_eq!(
+            persisted.source_server_msg_id.as_deref(),
+            Some("srv-fin-race")
+        );
+
+        let local_events = upserts.lock().unwrap().clone();
+        let last_local = local_events.last().expect("expected subagent_upserted event");
+        assert_eq!(last_local["status"].as_str(), Some("completed"));
+        assert_eq!(
+            last_local["source_server_msg_id"].as_str(),
+            Some("srv-fin-race")
+        );
+
+        let remote_events = remote_done.lock().unwrap().clone();
+        let last_remote = remote_events.last().expect("expected remote done event");
+        assert_eq!(last_remote["kind"].as_str(), Some("done"));
+        assert_eq!(
+            last_remote["run"]["source_server_msg_id"].as_str(),
+            Some("srv-fin-race")
+        );
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

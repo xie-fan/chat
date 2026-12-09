@@ -2,7 +2,15 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { isDesktopShell } from "../../api";
 import { getLocalAcpHostId } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import {
+  getActiveDirectSessionId,
+  nextDirectDetailRequestGen,
+  setActiveDirectSessionId,
+  setDirectTurnsDetail,
+  setState,
+  useAppStore,
+} from "../../store";
 import type { AcpPermissionPolicy, DirectSessionView } from "../../types";
 import {
   CpuIcon,
@@ -36,7 +44,16 @@ import {
  * - 日常协作推荐直接在聊天窗与机器主管对话，此处提供高级直连调试与身份/项目配置快捷入口。
  */
 export default function AcpWorkspaceView() {
-  const s = useApp();
+  const s = useAppStore(
+    useShallow((st) => ({
+      acpHosts: st.acpHosts,
+      acpSettings: st.acpSettings,
+      directSessions: st.directSessions,
+      directTurns: st.directTurns,
+      localAgents: st.localAgents,
+      localProjects: st.localProjects,
+    })),
+  );
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, "");
   const desktop = isDesktopShell();
@@ -114,18 +131,33 @@ export default function AcpWorkspaceView() {
   const grouped = useMemo(() => groupTurnsForDisplay(turns), [turns]);
 
   useEffect(() => {
+    const id = desktop ? (activeSession?.id ?? null) : null;
+    setActiveDirectSessionId(id);
+    return () => {
+      if (id && getActiveDirectSessionId() === id) {
+        setActiveDirectSessionId(null);
+      }
+    };
+  }, [desktop, activeSession?.id]);
+
+  useEffect(() => {
     if (!desktop || !activeSession) return;
+    const targetSessionId = activeSession.id;
+    const reqGen = nextDirectDetailRequestGen();
+    let cancelled = false;
     setModelOverride(activeSession.selected_model || activeAgent?.default_model || "");
     setThinkingLevel(activeSession.thinking_level || "high");
     setPermPolicy(activeSession.permission_policy || "auto_read");
     void hostBridge
-      .getDirectTurns(activeSession.id)
-      .then((rows) =>
-        setState((cur) => ({
-          directTurns: { ...cur.directTurns, [activeSession.id]: rows },
-        })),
-      )
+      .getDirectTurns(targetSessionId)
+      .then((rows) => {
+        if (cancelled) return;
+        setDirectTurnsDetail(targetSessionId, rows, { requestGen: reqGen });
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [desktop, activeSession?.id, activeAgent?.default_model]);
 
   useEffect(() => {

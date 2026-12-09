@@ -1,6 +1,7 @@
 import { newClientId } from "../../clientId";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
+import { useShallow } from "zustand/react/shallow";
 import {
   applyApprovalUpdated,
   applyLiveMessage,
@@ -12,6 +13,7 @@ import {
   fetchForward,
   isOwnMessage,
   isReadonlyDm,
+  mergeSubagentRuns,
   prependMessages,
   pushToast,
   replyPreview,
@@ -19,7 +21,7 @@ import {
   setDraftReuse,
   setState,
   upsertMessage,
-  useApp,
+  useAppStore,
 } from "../../store";
 import { isLocalAcpHost, isLocalSupervisorDm } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
@@ -287,7 +289,37 @@ function imgDim(att: AttachmentView): React.CSSProperties | undefined {
 }
 
 export default function ChatView() {
-  const s = useApp();
+  const s = useAppStore(
+    useShallow((st) => ({
+      me: st.me,
+      wsReady: st.wsReady,
+      activeConv: st.activeConv,
+      conversations: st.conversations,
+      messages: st.messages,
+      hasMore: st.hasMore,
+      replyingTo: st.replyingTo,
+      editingMessage: st.editingMessage,
+      reactionPending: st.reactionPending,
+      pendingJump: st.pendingJump,
+      drafts: st.drafts,
+      online: st.online,
+      activeTyping: st.activeConv ? st.typing[st.activeConv] : undefined,
+      friends: st.friends,
+      friendsLoaded: st.friendsLoaded,
+      acpHosts: st.acpHosts,
+      supervisors: st.supervisors,
+      localAgents: st.localAgents,
+      modelProfiles: st.modelProfiles,
+      subagentIdentities: st.subagentIdentities,
+      subagentRuns: st.subagentRuns,
+      brainRuns: st.brainRuns,
+      brainEvents: st.brainEvents,
+      supervisorActivity: st.supervisorActivity,
+      supervisorStepTrails: st.supervisorStepTrails,
+      localApprovals: st.localApprovals,
+      localPendingReplies: st.localPendingReplies,
+    })),
+  );
   // 输入框初值取当前会话草稿（组件重挂时不再闪空）
   const [text, setText] = useState(() => {
     const st = getState();
@@ -402,8 +434,6 @@ export default function ChatView() {
       ]).then(([runs, replies, approvals]) => {
         if (!alive) return;
         setState((cur) => {
-          const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-          for (const r of runs) byId.set(r.id, r);
           const serverMsgs = cur.messages[activeConvObj.id] ?? [];
           const seenIds = new Set(serverMsgs.filter((m) => !m.id.startsWith("client:")).map((m) => m.id));
           const seenCids = new Set(serverMsgs.map((m) => m.client_msg_id).filter(Boolean));
@@ -420,9 +450,7 @@ export default function ChatView() {
             (a) => !seenApprs.has(a.id) && !(a.server_approval_id && seenApprs.has(a.server_approval_id)),
           );
           return {
-            subagentRuns: Array.from(byId.values()).sort(
-              (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
-            ),
+            subagentRuns: mergeSubagentRuns(cur.subagentRuns, runs),
             localPendingReplies: { ...cur.localPendingReplies, [activeConvObj.id]: unsynced },
             localApprovals: { ...cur.localApprovals, [activeConvObj.id]: localOnlyApprs },
           };
@@ -436,15 +464,9 @@ export default function ChatView() {
         })
         .then((res) => {
           if (!alive || !res.runs?.length) return;
-          setState((cur) => {
-            const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-            for (const r of res.runs) byId.set(r.id, r);
-            return {
-              subagentRuns: Array.from(byId.values()).sort(
-                (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
-              ),
-            };
-          });
+          setState((cur) => ({
+            subagentRuns: mergeSubagentRuns(cur.subagentRuns, res.runs),
+          }));
         })
         .catch(() => {});
     }
@@ -1135,7 +1157,15 @@ export default function ChatView() {
   // 新消息 / 主管步骤条 / 审批条 / 输入态出现时滚到底（若本来就在底部）
   const activeStep = conv ? s.supervisorActivity[conv.id] : undefined;
   const localApprovalCount = conv ? (s.localApprovals[conv.id]?.length ?? 0) : 0;
-  const typingTs = conv ? s.typing[conv.id]?.ts : undefined;
+  const typingTs = conv ? s.activeTyping?.ts : undefined;
+  const [typingTick, setTypingTick] = useState(0);
+  useEffect(() => {
+    if (typingTs == null) return;
+    const remaining = typingTs + 5000 - Date.now();
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => setTypingTick((n) => n + 1), remaining);
+    return () => clearTimeout(timer);
+  }, [typingTs, typingTick]);
   useEffect(() => {
     if (stickBottom.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -1332,7 +1362,7 @@ export default function ChatView() {
 
   const title = convTitle(conv, s.me?.id);
   const peerOnline = conv.kind === "dm" && conv.peer ? !!s.online[conv.peer.id] : false;
-  const typing = s.typing[conv.id];
+  const typing = s.activeTyping;
   const typingFresh = typing && Date.now() - typing.ts < 5000;
 
   // 生命周期入口可见性（服务端在锁内二次校验；这里只做 UI 层收敛）

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { acp, supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { createHostControl } from "../../hostBridge";
-import { setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type {
   AcpHost,
   AcpPermissionPolicy,
@@ -96,7 +97,14 @@ export default function SupervisorConfigModal({
   initialTab = "general",
   onClose,
 }: SupervisorConfigModalProps) {
-  const s = useApp();
+  const s = useAppStore(
+    useShallow((st) => ({
+      supervisors: st.supervisors,
+      hostGrants: st.hostGrants,
+      friends: st.friends,
+      activeConv: st.activeConv,
+    })),
+  );
   const titleId = useId();
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, "");

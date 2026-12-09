@@ -13,13 +13,13 @@ import {
   skipAutoLoginOnce,
 } from "../../api";
 import type { ServerEntry } from "../../servers";
-import { flushDrafts, useApp } from "../../store";
+import { flushDrafts, useAppStore } from "../../store";
 import SetRow from "./SetRow";
 
 /** 「我」页通用：当前服务器 + 切换/添加/删除服务器。
  * 切换 = 写入目标服务器为本标签页当前 → 整页重载，复用正常启动/离线流程。 */
 export default function ServerSetting() {
-  const s = useApp();
+  const wsReady = useAppStore((s) => s.wsReady);
   const [open, setOpen] = useState(false);
   const [list, setList] = useState<ServerEntry[]>(() => listServers());
   const [addr, setAddr] = useState("");
@@ -75,8 +75,8 @@ export default function ServerSetting() {
         desc={serverLabel(cur, list.find((x) => x.url === cur))}
       >
         <span className="set-value">
-          <span className={`dot${s.wsReady ? " on" : ""}`} />
-          {s.wsReady ? "已连接" : "未连接"}
+          <span className={`dot${wsReady ? " on" : ""}`} />
+          {wsReady ? "已连接" : "未连接"}
         </span>
         <button onClick={() => setOpen((o) => !o)}>{open ? "收起" : "切换服务器"}</button>
       </SetRow>

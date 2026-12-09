@@ -13,7 +13,8 @@ import {
   unpairLocalHost,
 } from "../../acpHost";
 import { createHostControl, hostBridge } from "../../hostBridge";
-import { applyAcpBootstrap, setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { applyAcpBootstrap, setState, useAppStore } from "../../store";
 import type {
   AcpHost,
   AcpPermissionPolicy,
@@ -88,7 +89,16 @@ function formatEnvLines(env?: Record<string, string> | null): string {
 }
 
 export default function AgentSettingsSection() {
-  const s = useApp();
+  const s = useAppStore(
+    useShallow((st) => ({
+      acpHosts: st.acpHosts,
+      acpLoaded: st.acpLoaded,
+      acpSettings: st.acpSettings,
+      localAgents: st.localAgents,
+      localProjects: st.localProjects,
+      subagentIdentities: st.subagentIdentities,
+    })),
+  );
   const idPrefix = useId();
   const desktop = isDesktopShell();
 

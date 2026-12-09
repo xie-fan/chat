@@ -1,7 +1,8 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, msgs as msgsApi, session } from "../../api";
-import { applyLiveMessage, convTitle, getState, setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { applyLiveMessage, convTitle, setState, useAppStore } from "../../store";
 import type { MessageView } from "../../types";
 import { forwardTargets } from "./forwardTargets";
 import { Z } from "./layers";
@@ -58,7 +59,9 @@ export default function ForwardModal({
   submit?: { title: string; run: (targets: string[]) => Promise<void> };
   onClose: () => void;
 }) {
-  const s = useApp();
+  const { conversations, friends } = useAppStore(
+    useShallow((s) => ({ conversations: s.conversations, friends: s.friends })),
+  );
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [err, setErr] = useState("");
@@ -78,7 +81,7 @@ export default function ForwardModal({
     };
   }, [message?.id, gen]);
 
-  const list = forwardTargets(s.conversations, s.friends);
+  const list = forwardTargets(conversations, friends);
   const kw = q.trim().toLowerCase();
   const shown = kw
     ? list.filter((c) => convTitle(c).toLowerCase().includes(kw))
@@ -126,7 +129,7 @@ export default function ForwardModal({
           return cur;
         });
       }
-      const byId = new Map(s.conversations.map((c) => [c.id, c]));
+      const byId = new Map(conversations.map((c) => [c.id, c]));
       const fails = resp.results
         .filter((r) => !r.ok)
         .map((r) => ({

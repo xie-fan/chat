@@ -2365,17 +2365,74 @@ impl HostRuntime {
             Some("subagent_subscribe") => {
                 if let Some(run_id) = v["run_id"].as_str() {
                     let after = v["after_seq"].as_i64();
+                    // 先注册实时订阅，再推送当前 run 快照与历史 turns，避免快照与订阅之间丢失状态切换
+                    self.engine.subscribe_remote_stream(run_id);
+                    let mut pending_snapshot_fallback: Option<Value> = None;
+                    if let Ok(Some(run)) = self.store.get_subagent_run(run_id) {
+                        let frame = json!({
+                            "type": "subagent_stream",
+                            "run_id": run_id,
+                            "seq": 0,
+                            "event": redact_remote_stream_event(json!({
+                                "kind": "run_status",
+                                "status": run.status,
+                                "run": run,
+                            })),
+                        });
+                        if let Err(mpsc::error::TrySendError::Full(unsent)) = out.try_send(frame) {
+                            pending_snapshot_fallback = Some(unsent);
+                        }
+                    }
+                    let mut pending_turns: Vec<Value> = Vec::new();
                     if let Ok(turns) = self.store.list_subagent_turns(run_id, after, 200) {
                         for t in turns {
-                            let _ = out.try_send(json!({
+                            let frame = json!({
                                 "type": "subagent_stream",
                                 "run_id": run_id,
                                 "seq": t.seq,
                                 "event": { "kind": "turn", "turn": t },
-                            }));
+                            });
+                            if pending_snapshot_fallback.is_some() || !pending_turns.is_empty() {
+                                pending_turns.push(frame);
+                            } else if let Err(mpsc::error::TrySendError::Full(unsent)) =
+                                out.try_send(frame)
+                            {
+                                pending_turns.push(unsent);
+                            }
                         }
                     }
-                    self.engine.subscribe_remote_stream(run_id);
+                    if pending_snapshot_fallback.is_some() || !pending_turns.is_empty() {
+                        let rt = self.clone();
+                        let out_tx = out.clone();
+                        let run_id_owned = run_id.to_string();
+                        tokio::spawn(async move {
+                            if let Some(fallback_frame) = pending_snapshot_fallback {
+                                let Ok(permit) = out_tx.reserve().await else {
+                                    return;
+                                };
+                                // 队列腾出空位后重新读取最新权威状态，避免重发旧快照
+                                let fresh_frame = match rt.store.get_subagent_run(&run_id_owned) {
+                                    Ok(Some(run)) => json!({
+                                        "type": "subagent_stream",
+                                        "run_id": run_id_owned,
+                                        "seq": 0,
+                                        "event": redact_remote_stream_event(json!({
+                                            "kind": "run_status",
+                                            "status": run.status,
+                                            "run": run,
+                                        })),
+                                    }),
+                                    _ => fallback_frame,
+                                };
+                                permit.send(fresh_frame);
+                            }
+                            for turn_frame in pending_turns {
+                                if out_tx.send(turn_frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
                 }
             }
             Some("subagent_unsubscribe") => {
@@ -3698,7 +3755,7 @@ impl HostRuntime {
                                 }
                                 run.worktree_path = None;
                                 run.updated_at = Utc::now().to_rfc3339();
-                                let _ = self.store.upsert_subagent_run(&run);
+                                let _ = self.store.upsert_subagent_run_monotone(&mut run);
                                 cleaned = true;
                             }
                         }
@@ -3736,7 +3793,7 @@ impl HostRuntime {
                 if let Some(wt) = run.worktree_path.take() {
                     worktree::remove_worktree(Path::new(&run.cwd), Path::new(&wt))?;
                     run.updated_at = Utc::now().to_rfc3339();
-                    let _ = self.store.upsert_subagent_run(&run);
+                    let _ = self.store.upsert_subagent_run_monotone(&mut run);
                 }
                 Ok(json!({ "ok": true }))
             }
@@ -5146,7 +5203,7 @@ mod tests {
         assert_eq!(ready[0].reply_to_server_msg_id.as_deref(), Some("srv-msg-1"));
 
         // Echo ACK binding when a SubagentRun completed concurrently must bind only
-        // source_server_msg_id, preserve completed status/summary/finished_at/updated_at,
+        // source_server_msg_id, preserve completed status/summary/finished_at/updated_at/status_rev,
         // and NOT trigger a second supervisor wakeup.
         rt.store
             .record_processed_message(&crate::store::ProcessedMessage {
@@ -5158,7 +5215,7 @@ mod tests {
                 created_at: "2026-12-07T00:00:00Z".into(),
             })
             .unwrap();
-        let done_run = crate::store::SubagentRun {
+        let mut done_run = crate::store::SubagentRun {
             id: "run-echo-done".into(),
             conversation_id: "conv-1".into(),
             source_client_msg_id: Some("cm-echo-done".into()),
@@ -5169,7 +5226,9 @@ mod tests {
             updated_at: "2026-12-07T00:01:00Z".into(),
             ..Default::default()
         };
-        rt.store.upsert_subagent_run(&done_run).unwrap();
+        rt.store.upsert_subagent_run_monotone(&mut done_run).unwrap();
+        let rev_before = done_run.status_rev;
+        let updated_before = done_run.updated_at.clone();
         let calls_before = calls.load(Ordering::SeqCst);
 
         let (ack2, is_echo2) = rt
@@ -5206,7 +5265,282 @@ mod tests {
             stored_done.finished_at.as_deref(),
             Some("2026-12-07T00:01:00Z")
         );
-        assert_eq!(stored_done.updated_at, "2026-12-07T00:01:00Z");
+        assert_eq!(stored_done.updated_at, updated_before);
+        assert_eq!(stored_done.status_rev, rev_before);
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_subscribe_pushes_redacted_run_snapshot_and_turns() {
+        let (dir, rt) = temp_rt("subagent_subscribe_snapshot", false);
+        let mut run = crate::store::SubagentRun {
+            id: "run-sub-snap".into(),
+            conversation_id: "conv-sub".into(),
+            status: "waiting_approval".into(),
+            cwd: "/secret/local/repo".into(),
+            worktree_path: Some("/secret/local/wt".into()),
+            updated_at: "2026-12-08T00:00:02Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t1".into(),
+                session_id: "run-sub-snap".into(),
+                seq: 1,
+                role: "assistant".into(),
+                status: "completed".into(),
+                payload: json!({ "text": "step 1" }),
+                created_at: "2026-12-08T00:00:01Z".into(),
+                updated_at: "2026-12-08T00:00:01Z".into(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t2".into(),
+                session_id: "run-sub-snap".into(),
+                seq: 2,
+                role: "assistant".into(),
+                status: "streaming".into(),
+                payload: json!({ "text": "step 2" }),
+                created_at: "2026-12-08T00:00:02Z".into(),
+                updated_at: "2026-12-08T00:00:02Z".into(),
+            })
+            .unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:1".into(),
+            host_id: Some("host-test".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: None,
+        };
+        let raw = json!({
+            "type": "subagent_subscribe",
+            "run_id": "run-sub-snap",
+            "after_seq": 1,
+        })
+        .to_string();
+        assert!(!rt.handle_frame(&raw, &auth, &out_tx).await);
+
+        let first = out_rx
+            .try_recv()
+            .expect("expected initial run_status snapshot frame");
+        assert_eq!(first["type"], "subagent_stream");
+        assert_eq!(first["run_id"], "run-sub-snap");
+        assert_eq!(first["event"]["kind"], "run_status");
+        assert_eq!(first["event"]["status"], "waiting_approval");
+        assert_eq!(first["event"]["run"]["status_rev"], run.status_rev);
+        assert_eq!(first["event"]["run"]["cwd"], "");
+        assert!(first["event"]["run"]["worktree_path"].is_null());
+
+        let second = out_rx
+            .try_recv()
+            .expect("expected replayed turn frame after after_seq=1");
+        assert_eq!(second["type"], "subagent_stream");
+        assert_eq!(second["seq"], 2);
+        assert_eq!(second["event"]["kind"], "turn");
+        assert_eq!(second["event"]["turn"]["id"], "t2");
+        assert!(out_rx.try_recv().is_err());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_subscribe_returns_terminal_status_after_detail_read_window() {
+        let (dir, rt) = temp_rt("subagent_subscribe_terminal_window", false);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:1".into(),
+            host_id: Some("host-test".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: None,
+        };
+
+        for (run_id, terminal_status, summary) in [
+            ("run-window-completed", "completed", Some("finished work")),
+            ("run-window-cancelled", "cancelled", Some("cancelled by user")),
+        ] {
+            let mut run = crate::store::SubagentRun {
+                id: run_id.into(),
+                conversation_id: "conv-sub".into(),
+                status: "running".into(),
+                cwd: "/secret/local/repo".into(),
+                worktree_path: Some("/secret/local/wt".into()),
+                updated_at: "2026-12-08T00:00:01Z".into(),
+                ..Default::default()
+            };
+            rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+            rt.store
+                .upsert_subagent_turn(&crate::store::SubagentTurn {
+                    id: format!("{run_id}-t1"),
+                    session_id: run_id.into(),
+                    seq: 1,
+                    role: "assistant".into(),
+                    status: "completed".into(),
+                    payload: json!({ "text": "step 1" }),
+                    created_at: "2026-12-08T00:00:01Z".into(),
+                    updated_at: "2026-12-08T00:00:01Z".into(),
+                })
+                .unwrap();
+
+            // 1. Remote drawer reads detail while run is still running.
+            let detail = rt
+                .handle_rpc("subagent_detail", json!({ "run_id": run_id }))
+                .await
+                .expect("subagent_detail should succeed");
+            assert_eq!(detail["run"]["status"], "running");
+            assert_eq!(detail["run"]["status_rev"], 1);
+
+            // 2. Run transitions to terminal status (completed / cancelled) before subagent_subscribe arrives.
+            run.status = terminal_status.into();
+            run.summary = summary.map(str::to_string);
+            run.finished_at = Some("2026-12-08T00:00:03Z".into());
+            run.updated_at = "2026-12-08T00:00:03Z".into();
+            rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+            assert_eq!(run.status_rev, 2);
+
+            // 3. subagent_subscribe arrives after the terminal transition and must immediately return
+            //    the redacted authoritative terminal status alongside any new turns.
+            let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+            let raw = json!({
+                "type": "subagent_subscribe",
+                "run_id": run_id,
+                "after_seq": 1,
+            })
+            .to_string();
+            assert!(!rt.handle_frame(&raw, &auth, &out_tx).await);
+
+            let snap = out_rx
+                .try_recv()
+                .expect("expected authoritative terminal run_status frame on subscribe");
+            assert_eq!(snap["type"], "subagent_stream");
+            assert_eq!(snap["run_id"], run_id);
+            assert_eq!(snap["event"]["kind"], "run_status");
+            assert_eq!(snap["event"]["status"], terminal_status);
+            assert_eq!(snap["event"]["run"]["status"], terminal_status);
+            assert_eq!(snap["event"]["run"]["status_rev"], 2);
+            assert_eq!(snap["event"]["run"]["finished_at"], "2026-12-08T00:00:03Z");
+            assert_eq!(snap["event"]["run"]["cwd"], "");
+            assert!(snap["event"]["run"]["worktree_path"].is_null());
+            assert!(out_rx.try_recv().is_err());
+        }
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_subscribe_resends_authoritative_status_when_out_queue_is_full() {
+        let (dir, rt) = temp_rt("subagent_subscribe_queue_full", false);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:1".into(),
+            host_id: Some("host-test".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: None,
+        };
+
+        let run_id = "run-queue-full";
+        let mut run = crate::store::SubagentRun {
+            id: run_id.into(),
+            conversation_id: "conv-sub".into(),
+            status: "running".into(),
+            cwd: "/secret/local/repo".into(),
+            worktree_path: Some("/secret/local/wt".into()),
+            updated_at: "2026-12-08T00:00:01Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t1".into(),
+                session_id: run_id.into(),
+                seq: 1,
+                role: "assistant".into(),
+                status: "completed".into(),
+                payload: json!({ "text": "step 1" }),
+                created_at: "2026-12-08T00:00:01Z".into(),
+                updated_at: "2026-12-08T00:00:01Z".into(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t2".into(),
+                session_id: run_id.into(),
+                seq: 2,
+                role: "assistant".into(),
+                status: "completed".into(),
+                payload: json!({ "text": "step 2" }),
+                created_at: "2026-12-08T00:00:02Z".into(),
+                updated_at: "2026-12-08T00:00:02Z".into(),
+            })
+            .unwrap();
+
+        // Fill the bounded outbound queue completely before subagent_subscribe arrives.
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(2);
+        out_tx.try_send(json!({ "type": "filler", "idx": 1 })).unwrap();
+        out_tx.try_send(json!({ "type": "filler", "idx": 2 })).unwrap();
+
+        let raw = json!({
+            "type": "subagent_subscribe",
+            "run_id": run_id,
+            "after_seq": 1,
+        })
+        .to_string();
+
+        // handle_frame must NOT block the connection select! write loop even when out_tx is full.
+        let should_stop = tokio::time::timeout(
+            Duration::from_millis(500),
+            rt.handle_frame(&raw, &auth, &out_tx),
+        )
+        .await
+        .expect("handle_frame must not block when outbound queue is full");
+        assert!(!should_stop);
+
+        // Run reaches terminal status while the resent snapshot is waiting for queue capacity.
+        run.status = "completed".into();
+        run.summary = Some("done while queued".into());
+        run.finished_at = Some("2026-12-08T00:00:03Z".into());
+        run.updated_at = "2026-12-08T00:00:03Z".into();
+        rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+        assert_eq!(run.status_rev, 2);
+
+        // Drain the two filler frames to simulate the write loop freeing capacity.
+        assert_eq!(out_rx.recv().await.unwrap()["idx"], 1);
+        assert_eq!(out_rx.recv().await.unwrap()["idx"], 2);
+
+        // The spawned resend task must deliver the fresh redacted authoritative terminal status
+        // first, followed by the replayed turn frame.
+        let snap = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for resent run_status frame")
+            .expect("expected resent run_status frame");
+        assert_eq!(snap["type"], "subagent_stream");
+        assert_eq!(snap["run_id"], run_id);
+        assert_eq!(snap["event"]["kind"], "run_status");
+        assert_eq!(snap["event"]["status"], "completed");
+        assert_eq!(snap["event"]["run"]["status"], "completed");
+        assert_eq!(snap["event"]["run"]["status_rev"], 2);
+        assert_eq!(snap["event"]["run"]["cwd"], "");
+        assert!(snap["event"]["run"]["worktree_path"].is_null());
+
+        let turn = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for resent turn frame")
+            .expect("expected resent turn frame");
+        assert_eq!(turn["type"], "subagent_stream");
+        assert_eq!(turn["run_id"], run_id);
+        assert_eq!(turn["seq"], 2);
+        assert_eq!(turn["event"]["kind"], "turn");
+        assert_eq!(turn["event"]["turn"]["id"], "t2");
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -9360,6 +9694,190 @@ mod tests {
         );
         assert_eq!(pending[0].id, wakeup_id);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn combined_pr53_pr48_echo_dedupe_ordered_ack_and_both_subagent_binding_orderings() {
+        let (dir, rt) = temp_rt("combined_pr53_pr48_invariants", false);
+        let conv_id = "conv-combined-53-48";
+        let calls = Arc::new(AtomicUsize::new(0));
+        rt.engine
+            .set_custom_driver(Arc::new(CountingDriver(calls.clone())));
+        rt.store
+            .upsert_agent(&crate::store::LocalAgent {
+                id: "ag-combined".into(),
+                preset: "custom".into(),
+                name: "Test".into(),
+                cmd: "echo".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = crate::store::SupervisorLocalConfig::default();
+        cfg.agent_id = Some("ag-combined".into());
+        rt.store.set_config(&cfg).unwrap();
+        security::record_trusted_agent_config(&rt.store, "echo", &HashMap::new()).unwrap();
+
+        // Seed two locally-processed client messages:
+        // - cm-task-first (seq 11): subagent completes BEFORE echo arrives
+        // - cm-echo-first (seq 12): echo arrives BEFORE subagent finalizes from stale snapshot
+        for cmid in ["cm-task-first", "cm-echo-first"] {
+            rt.store
+                .record_processed_message(&crate::store::ProcessedMessage {
+                    dedupe_key: format!("client:{cmid}"),
+                    conversation_id: conv_id.into(),
+                    client_msg_id: Some(cmid.into()),
+                    server_msg_id: None,
+                    server_seq: None,
+                    created_at: "2026-12-09T00:00:00Z".into(),
+                })
+                .unwrap();
+        }
+
+        // Ordering A ("task completes first"): run completes before echo arrives
+        let mut run_a = crate::store::SubagentRun {
+            id: "run-task-first".into(),
+            conversation_id: conv_id.into(),
+            source_client_msg_id: Some("cm-task-first".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            summary: Some("task-first output".into()),
+            finished_at: Some("2026-12-09T00:01:00Z".into()),
+            updated_at: "2026-12-09T00:01:00Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut run_a).unwrap();
+        let rev_a_before = run_a.status_rev;
+        let updated_a_before = run_a.updated_at.clone();
+
+        // Ordering B ("echo arrives first"): run is running and caller holds stale pre-echo snapshot
+        let mut run_b = crate::store::SubagentRun {
+            id: "run-echo-first".into(),
+            conversation_id: conv_id.into(),
+            source_client_msg_id: Some("cm-echo-first".into()),
+            source_server_msg_id: None,
+            status: "running".into(),
+            updated_at: "2026-12-09T00:01:00Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut run_b).unwrap();
+        let mut stale_run_b = rt.store.get_subagent_run("run-echo-first").unwrap().unwrap();
+        assert!(stale_run_b.source_server_msg_id.is_none());
+
+        // Block seq 10 in SQLite commit so seq 11 & 12 echo ACKs MUST wait and never skip seq 10
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(32);
+        let lock_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+        lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": conv_id,
+                "message_id": "srv-msg-10",
+                "seq": 10,
+                "sender_id": "u-remote",
+                "sender_name": "Remote",
+                "content": "unpersisted earlier message",
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": conv_id,
+                "message_id": "srv-msg-11",
+                "seq": 11,
+                "client_msg_id": "cm-task-first",
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "echo task-first",
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": conv_id,
+                "message_id": "srv-msg-12",
+                "seq": 12,
+                "client_msg_id": "cm-echo-first",
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "echo echo-first",
+            }),
+            out_tx.clone(),
+        );
+
+        // While seq 10 is still unpersisted under SQLite lock, NO ACK may be emitted (cannot skip seq 10)
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            out_rx.try_recv().is_err(),
+            "ordered ACK must not skip unpersisted earlier seq 10"
+        );
+
+        // Release SQLite lock so seq 10 persists and seq 10 -> 11 -> 12 ACKs drain in strict order
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        drop(lock_conn);
+
+        let mut ack_seqs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while ack_seqs.last().copied().unwrap_or(0) < 12 && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+                if frame["type"] == "supervisor_inbox_ack" && frame["conversation_id"] == conv_id {
+                    if let Some(seq) = frame["seq"].as_i64() {
+                        ack_seqs.push(seq);
+                    }
+                }
+            }
+        }
+        assert!(
+            !ack_seqs.is_empty() && ack_seqs.windows(2).all(|w| w[0] <= w[1]) && *ack_seqs.last().unwrap() == 12,
+            "ACKs must advance monotonically up to 12 after seq 10 persists; got {ack_seqs:?}"
+        );
+
+        // Duplicate echo of seq 11 must NOT trigger any extra wakeup
+        rt.dispatch_inbox_message(
+            json!({
+                "conversation_id": conv_id,
+                "message_id": "srv-msg-11",
+                "seq": 11,
+                "client_msg_id": "cm-task-first",
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "duplicate echo task-first",
+            }),
+            out_tx.clone(),
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only the remote seq 10 message may wake the supervisor; echoes & duplicates must not"
+        );
+
+        // Verify Ordering A ("task completes first"): source_server_msg_id bound, completed data & status_rev untouched
+        let stored_a = rt.store.get_subagent_run("run-task-first").unwrap().unwrap();
+        assert_eq!(stored_a.source_server_msg_id.as_deref(), Some("srv-msg-11"));
+        assert_eq!(stored_a.status, "completed");
+        assert_eq!(stored_a.summary.as_deref(), Some("task-first output"));
+        assert_eq!(stored_a.finished_at.as_deref(), Some("2026-12-09T00:01:00Z"));
+        assert_eq!(stored_a.updated_at, updated_a_before);
+        assert_eq!(stored_a.status_rev, rev_a_before);
+
+        // Verify Ordering B ("echo arrives first"): stale pre-echo run finalizes without losing source_server_msg_id
+        stale_run_b.status = "completed".into();
+        stale_run_b.summary = Some("echo-first output".into());
+        stale_run_b.finished_at = Some("2026-12-09T00:02:00Z".into());
+        stale_run_b.updated_at = "2026-12-09T00:02:00Z".into();
+        rt.store.upsert_subagent_run_monotone(&mut stale_run_b).unwrap();
+        assert_eq!(stale_run_b.source_server_msg_id.as_deref(), Some("srv-msg-12"));
+
+        let stored_b = rt.store.get_subagent_run("run-echo-first").unwrap().unwrap();
+        assert_eq!(stored_b.source_server_msg_id.as_deref(), Some("srv-msg-12"));
+        assert_eq!(stored_b.status, "completed");
+        assert_eq!(stored_b.summary.as_deref(), Some("echo-first output"));
+        assert_eq!(stored_b.status_rev, 2);
+
+        rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

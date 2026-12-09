@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { auth } from "../../api";
 import { clearRecent } from "../../localCache";
-import { pushToast, setState, useApp } from "../../store";
+import { pushToast, setState, useAppStore } from "../../store";
 import { stopWs } from "../../ws";
 import SettingsShell from "../SettingsShell";
 import { BellIcon, BotIcon, CpuIcon, SlidersIcon, UserIcon } from "../icons";
@@ -60,14 +60,14 @@ export default function MePanel() {
 }
 
 function AccountSection() {
-  const s = useApp();
-  const [name, setName] = useState(s.me?.display_name ?? "");
+  const me = useAppStore((s) => s.me);
+  const [name, setName] = useState(me?.display_name ?? "");
   const [hint, setHint] = useState("");
 
   const save = async () => {
     try {
-      const me = await auth.updateMe(name.trim());
-      setState({ me });
+      const updated = await auth.updateMe(name.trim());
+      setState({ me: updated });
       setHint("已保存");
     } catch (e) {
       setHint(e instanceof Error ? e.message : "保存失败");
@@ -85,8 +85,8 @@ function AccountSection() {
       <section className="card me-profile">
         <AvatarSetting />
         <div className="grow">
-          <div className="me-name">{s.me?.display_name}</div>
-          <div className="muted">@{s.me?.username}</div>
+          <div className="me-name">{me?.display_name}</div>
+          <div className="muted">@{me?.username}</div>
           <div className="row">
             <input
               value={name}
@@ -96,7 +96,7 @@ function AccountSection() {
             />
             <button
               className="primary"
-              disabled={!name.trim() || name.trim() === s.me?.display_name}
+              disabled={!name.trim() || name.trim() === me?.display_name}
               onClick={save}
             >
               保存昵称

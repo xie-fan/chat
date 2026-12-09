@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { admin } from "../../api";
-import { useApp } from "../../store";
+import { useAppStore } from "../../store";
 import type { AdminOverview, AdminUserView } from "../../types";
 import AdminSettings from "./AdminSettings";
 import Avatar from "../Avatar";
@@ -23,7 +23,7 @@ function fmtTime(s: string | null) {
 }
 
 export default function AdminPanel() {
-  const s = useApp();
+  const me = useAppStore((s) => s.me);
   const [ov, setOv] = useState<AdminOverview | null>(null);
   const [q, setQ] = useState("");
   const [offset, setOffset] = useState(0);
@@ -132,7 +132,7 @@ export default function AdminPanel() {
               {/* V2 P2-1：该用户附件已用存储（按 storage_path 去重） */}
               <span className="muted">{fmtBytes(u.storage_bytes ?? 0)}</span>
               <span className="ad-actions">
-                {u.id !== s.me?.id && (
+                {u.id !== me?.id && (
                   <>
                     {u.role === "user" ? (
                       <button onClick={() => void act(() => admin.setRole(u.id, "admin"))}>

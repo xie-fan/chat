@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { convs } from "../../api";
-import { setState, useApp } from "../../store";
+import { setState, useAppStore } from "../../store";
 import Avatar from "../Avatar";
 
 export default function NewGroupModal({ onClose }: { onClose: () => void }) {
-  const s = useApp();
+  const friends = useAppStore((s) => s.friends);
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [err, setErr] = useState("");
@@ -45,8 +45,8 @@ export default function NewGroupModal({ onClose }: { onClose: () => void }) {
           onChange={(e) => setName(e.target.value)}
         />
         <div className="pick-list">
-          {s.friends.length === 0 && <div className="muted">还没有好友，先去联系人页添加</div>}
-          {s.friends.map((f) => (
+          {friends.length === 0 && <div className="muted">还没有好友，先去联系人页添加</div>}
+          {friends.map((f) => (
             <label className="row pick" key={f.user.id}>
               <input
                 type="checkbox"

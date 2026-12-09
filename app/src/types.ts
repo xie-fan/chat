@@ -1190,6 +1190,8 @@ export interface SubagentRunView {
   started_at: string;
   finished_at?: string | null;
   updated_at: string;
+  /** 宿主侧单调递增的状态修订号，用于拒绝同一次执行的过期/乱序状态事件 */
+  status_rev?: number;
 }
 
 export interface SubagentDetailView {
