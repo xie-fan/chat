@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, auth } from "../../api";
-import { resetSessionState, setState } from "../../store";
+import { applyAcpEvent, resetSessionState, setState } from "../../store";
 import type { AcpHost, HostGrantView, UserPublic } from "../../types";
 import * as ws from "../../ws";
 import HostGrantsModal from "./HostGrantsModal";
@@ -715,5 +715,77 @@ describe("HostGrantsModal", () => {
     expect(errText).toContain("write 500");
     expect(errText).toContain("同步最新授权列表失败");
     expect(errText).toContain("sync 500");
+  });
+
+  it("keeps HostGrantsModal read-only after v4 Viewer demotion and supervisor_deleted even when acpHosts still caches v3 Owner", async () => {
+    const hostV3Owner: AcpHost = {
+      ...sampleHost,
+      id: "h-demote-grants",
+      my_role: "owner",
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-demote-grants",
+        username: "sup_demote_grants",
+        display_name: "Demote Grants 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV4Viewer = {
+      bot_user_id: "bot-demote-grants",
+      username: "sup_demote_grants",
+      display_name: "Demote Grants 主管",
+      host_id: "h-demote-grants",
+      host_name: hostV3Owner.name,
+      host_online: true,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      max_hop_depth: 3,
+      max_parallel_workers: 3,
+      profile_md: "",
+      profile_version: 1,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+      my_role: "viewer" as const,
+      grant_version: 4,
+    };
+
+    vi.spyOn(acp, "listGrantsWithVersion").mockRejectedValue(new Error("offline"));
+
+    setState({
+      ...resetSessionState(),
+      me,
+      acpHosts: [hostV3Owner],
+      supervisors: [supV4Viewer],
+    });
+    setState((cur) =>
+      applyAcpEvent(cur, "supervisor_deleted", {
+        bot_user_id: "bot-demote-grants",
+        host_id: "h-demote-grants",
+      }),
+    );
+
+    const el = await mount(<HostGrantsModal host={hostV3Owner} onClose={() => {}} />);
+    // Must not render Owner-only member search/add controls
+    expect(el.querySelector("input.search")).toBeNull();
+
+    // Promoting to v5 Owner restores Owner controls
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_upserted", {
+          host: {
+            ...hostV3Owner,
+            supervisor: null,
+            my_role: "owner",
+            grant_version: 5,
+          },
+        }),
+      );
+    });
+    expect(el.querySelector("input.search")).not.toBeNull();
   });
 });

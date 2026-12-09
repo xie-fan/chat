@@ -3,7 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, setServer, supervisors } from "../../api";
-import { resetSessionState, setState } from "../../store";
+import { applyAcpEvent, resetSessionState, setState } from "../../store";
+import type { AcpHost, SupervisorView } from "../../types";
 import AgentSettingsSection from "./AgentSettingsSection";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -116,5 +117,99 @@ describe("AgentSettingsSection (Host-First)", () => {
     const el = await mount(<AgentSettingsSection />);
     expect(el.textContent).not.toContain("本机 ACP / CLI Agent（SQLite）");
     expect(el.textContent).not.toContain("配对本机");
+  });
+
+  it("keeps demoted Viewer role in host card after supervisor_deleted instead of falling back to stale Owner cache", async () => {
+    setDesktop(false);
+    const hostV3Owner: AcpHost = {
+      id: "host-settings-demote",
+      name: "SettingsHost",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/workspace"],
+      online: true,
+      latency_ms: 15,
+      last_seen: "2026-12-05T10:00:00Z",
+      my_role: "owner",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-settings-demote",
+        username: "sup_settings",
+        display_name: "Settings 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV4Viewer: SupervisorView = {
+      bot_user_id: "bot-settings-demote",
+      username: "sup_settings",
+      display_name: "Settings 主管",
+      host_id: "host-settings-demote",
+      host_name: "SettingsHost",
+      host_online: true,
+      driver_kind: "acp_cli",
+      driver_config: {},
+      trigger_policy: "owner_only",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      max_hop_depth: 3,
+      max_parallel_workers: 3,
+      profile_md: "",
+      profile_version: 1,
+      disabled_at: null,
+      created_at: "2026-12-05T10:00:00Z",
+      updated_at: "2026-12-05T10:00:00Z",
+      my_role: "viewer",
+      grant_version: 4,
+    };
+
+    // Mock mount-time refreshes to preserve the seeded state
+    vi.spyOn(acp, "bootstrap").mockRejectedValue(new Error("skip"));
+    vi.spyOn(supervisors, "list").mockRejectedValue(new Error("skip"));
+
+    setState({
+      ...resetSessionState(),
+      acpHosts: [hostV3Owner],
+      supervisors: [supV4Viewer],
+    });
+
+    const el = await mount(<AgentSettingsSection />);
+    expect(el.textContent).toContain("Viewer");
+    expect(el.textContent).not.toContain("重命名");
+
+    // Delete supervisor -> acpHosts still caches v3 owner, but hostConfirmedRoles keeps v4 viewer
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "supervisor_deleted", {
+          bot_user_id: "bot-settings-demote",
+          host_id: "host-settings-demote",
+        }),
+      );
+    });
+    expect(el.textContent).toContain("Viewer");
+    expect(el.textContent).not.toContain("Owner");
+    expect(el.textContent).not.toContain("开启主管");
+    expect(el.textContent).not.toContain("重命名");
+    expect(el.querySelector('button[aria-label="轮换宿主凭据"]')).toBeNull();
+    expect(el.querySelector('button[aria-label="解绑节点"]')).toBeNull();
+
+    // Subsequent v5 Owner promotion restores Owner badge & actions
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_upserted", {
+          host: {
+            ...hostV3Owner,
+            supervisor: null,
+            my_role: "owner",
+            grant_version: 5,
+          },
+        }),
+      );
+    });
+    expect(el.textContent).toContain("Owner");
+    expect(el.textContent).toContain("开启主管");
+    expect(el.textContent).toContain("重命名");
   });
 });

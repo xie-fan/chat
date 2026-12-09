@@ -13,7 +13,7 @@ import {
   unpairLocalHost,
 } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { setState, useApp } from "../../store";
+import { resolveEffectiveHostRole, setState, useApp } from "../../store";
 import type {
   AcpHost,
   AcpPermissionPolicy,
@@ -1069,7 +1069,8 @@ export default function AgentSettingsSection() {
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {s.acpHosts.map((h) => {
               const open = !collapsedHosts.has(h.id);
-              const isOwner = hostRoleRank(h.my_role) >= 3;
+              const effectiveRole = resolveEffectiveHostRole(s, h);
+              const isOwner = hostRoleRank(effectiveRole) >= 3;
               const isLocal = isLocalAcpHost(h.id);
               return (
                 <div key={h.id} className="host-group-card">
@@ -1117,9 +1118,9 @@ export default function AgentSettingsSection() {
                       <span className="acp-chip">
                         {h.online ? `${h.latency_ms}ms` : "离线"}
                       </span>
-                      {h.my_role && (
-                        <span className={`acp-chip sup-role-${h.my_role}`}>
-                          {hostRoleLabel(h.my_role)}
+                      {effectiveRole && (
+                        <span className={`acp-chip sup-role-${effectiveRole}`}>
+                          {hostRoleLabel(effectiveRole)}
                         </span>
                       )}
                       {h.is_team && <span className="acp-chip">团队</span>}

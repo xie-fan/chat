@@ -1679,5 +1679,32 @@ describe("echo-driven store reducers & preview helpers", () => {
     });
     expect(elReopen.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
     expect(elReopen.textContent).toContain("创建主管");
+
+    // 5. host_deleted prunes hostConfirmedRoles, hostGrants, and hostGrantVersions so later updates to other hosts cannot resurrect it
+    const ownerUser = {
+      id: "u-demote-owner",
+      username: "owner",
+      display_name: "Owner",
+      bio: "",
+      status: "active" as const,
+      created_at: "2026-12-05T10:00:00Z",
+    };
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_grants_updated", {
+          host_id: "host-demote-del",
+          version: 5,
+          grants: [{ host_id: "host-demote-del", user: ownerUser, role: "owner", created_at: "2026-12-05T10:00:00Z" }],
+        }),
+      );
+    });
+    expect(getState().hostGrants["host-demote-del"]).toBeDefined();
+    expect(getState().hostGrantVersions?.["host-demote-del"]).toBe(5);
+    await act(async () => {
+      setState((cur) => applyAcpEvent(cur, "host_deleted", { host_id: "host-demote-del" }));
+    });
+    expect(getState().hostConfirmedRoles?.["host-demote-del"]).toBeUndefined();
+    expect(getState().hostGrants["host-demote-del"]).toBeUndefined();
+    expect(getState().hostGrantVersions?.["host-demote-del"]).toBeUndefined();
   });
 });

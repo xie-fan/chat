@@ -137,6 +137,45 @@ function validGrantVersion(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
+/**
+ * 解析当前用户在指定宿主上的最新已确认角色：
+ * 在 hostGrants（配对 hostGrantVersions）、acpHosts、supervisors 与 hostConfirmedRoles 之间
+ * 取 grant_version 最高者（同版本按 grants > host > supervisor > confirmed 决胜），
+ * 无版本号旧协议回退到 liveHost.my_role ?? existing?.my_role。
+ */
+export function resolveEffectiveHostRole(s: AppState, host: AcpHost): HostRole | undefined {
+  const liveHost = s.acpHosts.find((x) => x.id === host.id) ?? host;
+  const existing = (s.supervisors ?? []).find((x) => x.host_id === host.id) ?? null;
+  const liveGrants = s.hostGrants[host.id];
+  const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[host.id]);
+  const hostGrantVer = validGrantVersion(liveHost.grant_version);
+  const supGrantVer = validGrantVersion(existing?.grant_version);
+  const confirmedEntry = s.hostConfirmedRoles?.[host.id];
+  const confirmedGrantVer = validGrantVersion(confirmedEntry?.version);
+  const grantsKnown = Boolean(s.me?.id && Array.isArray(liveGrants));
+  const myGrantRole: HostRole | undefined = grantsKnown
+    ? liveGrants!.find((g) => g.user.id === s.me!.id)?.role
+    : undefined;
+
+  let bestVersioned: { version: number; role: HostRole | undefined } | null = null;
+  if (grantsKnown && pairedGrantsVer !== null) {
+    bestVersioned = { version: pairedGrantsVer, role: myGrantRole };
+  }
+  if (hostGrantVer !== null && (!bestVersioned || hostGrantVer > bestVersioned.version)) {
+    bestVersioned = { version: hostGrantVer, role: liveHost.my_role };
+  }
+  if (supGrantVer !== null && (!bestVersioned || supGrantVer > bestVersioned.version)) {
+    bestVersioned = { version: supGrantVer, role: existing?.my_role };
+  }
+  if (
+    confirmedGrantVer !== null &&
+    (!bestVersioned || confirmedGrantVer > bestVersioned.version)
+  ) {
+    bestVersioned = { version: confirmedGrantVer, role: confirmedEntry?.role };
+  }
+  return bestVersioned ? bestVersioned.role : (liveHost.my_role ?? existing?.my_role);
+}
+
 const emptySessionData = () => ({
   me: null as UserPublic | null,
   conversations: [] as ConversationView[],
@@ -229,7 +268,8 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
     p.supervisors !== undefined ||
     p.acpHosts !== undefined ||
     p.hostGrants !== undefined ||
-    p.hostGrantVersions !== undefined
+    p.hostGrantVersions !== undefined ||
+    p.me !== undefined
   ) {
     const absorbRole = (
       hostId: string,
@@ -257,7 +297,10 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
         absorbRole(h.id, h.grant_version, h.my_role, true);
       }
     }
-    if ((p.hostGrants !== undefined || p.hostGrantVersions !== undefined) && me?.id) {
+    if (
+      (p.hostGrants !== undefined || p.hostGrantVersions !== undefined || p.me !== undefined) &&
+      me?.id
+    ) {
       for (const [hostId, ver] of Object.entries(nextHostGrantVersions)) {
         const list = nextHostGrants[hostId];
         if (!Array.isArray(list)) continue;
@@ -1380,6 +1423,18 @@ export function applyAcpEvent(
         delete next[hostId];
         hostConfirmedRolesPatch = { hostConfirmedRoles: next };
       }
+      let hostGrantsPatch: { hostGrants: Record<string, HostGrantView[]> } | undefined;
+      if (hostId && hostId in s.hostGrants) {
+        const next = { ...s.hostGrants };
+        delete next[hostId];
+        hostGrantsPatch = { hostGrants: next };
+      }
+      let hostGrantVersionsPatch: { hostGrantVersions: Record<string, number> } | undefined;
+      if (hostId && s.hostGrantVersions && hostId in s.hostGrantVersions) {
+        const next = { ...s.hostGrantVersions };
+        delete next[hostId];
+        hostGrantVersionsPatch = { hostGrantVersions: next };
+      }
       return {
         acpHosts,
         acpAgents,
@@ -1387,6 +1442,8 @@ export function applyAcpEvent(
         acpSessions,
         ...(acpActivity !== s.acpActivity ? { acpActivity } : {}),
         ...(hostConfirmedRolesPatch ?? {}),
+        ...(hostGrantsPatch ?? {}),
+        ...(hostGrantVersionsPatch ?? {}),
         ...reconcileAcpSelection({
           ...s,
           acpHosts,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { acp, ApiError, auth, session } from "../../api";
-import { getState, useApp } from "../../store";
+import { getState, resolveEffectiveHostRole, useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import {
   applyLocalHostGrantsPatch,
@@ -31,7 +31,8 @@ export default function HostGrantsModal({
   const s = useApp();
   const rawGrants: HostGrantView[] | undefined = s.hostGrants[host.id];
   const grants: HostGrantView[] = rawGrants ?? [];
-  const isOwner = hostRoleRank(host.my_role) >= 3;
+  const effectiveRole = resolveEffectiveHostRole(s, host);
+  const isOwner = hostRoleRank(effectiveRole) >= 3;
 
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
