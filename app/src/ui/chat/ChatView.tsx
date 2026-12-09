@@ -13,10 +13,13 @@ import {
   fetchForward,
   isOwnMessage,
   isReadonlyDm,
+  mergeBrainEventSnapshot,
   mergeSubagentRuns,
   prependMessages,
   pushToast,
   replyPreview,
+  setActiveBrainRunIds,
+  setBrainEventsDetail,
   setDraft,
   setDraftReuse,
   setState,
@@ -41,7 +44,9 @@ import {
 import type {
   ApprovalDecision,
   AttachmentView,
+  BrainEventView,
   BrainRunDetailView,
+  BrainRunView,
   ChatRecord,
   ConversationView,
   MemberView,
@@ -231,6 +236,78 @@ export function ownsEditResult(
 /** 服务端明确拒绝的编辑结果：下一次提交必须是新 op；其余错误按“结果未确认”保留原 clientOpId 供幂等重试 */
 export function editRejected(e: unknown): boolean {
   return e instanceof ApiError && [400, 403, 404, 409, 422].includes(e.status);
+}
+
+/** 识别迟到 brain_event 在缺少缓存时生成的 unknown 占位记录。 */
+export function isPlaceholderBrainRun(
+  run: Pick<BrainRunView, "status" | "trigger_kind">,
+): boolean {
+  return run.status === "unknown" && run.trigger_kind === "unknown";
+}
+
+/**
+ * 合并当前会话已拉取的 brain run 历史与 store 实时缓存：
+ * - 迟到事件生成的 unknown 占位记录仅补空缺，绝不覆盖已加载的真实状态、触发类型、模型、思考档位与起止时间；
+ * - 始终通过 `mergeBrainEventSnapshot` 合并历史事件与后续实时增量，避免裁剪后的缓存遮盖已拉取的完整步骤历史。
+ */
+export function mergeBrainRunsForConversation(params: {
+  convId: string;
+  convRuns: BrainRunDetailView[];
+  storeRuns: BrainRunView[];
+  brainEvents: Record<string, BrainEventView[]>;
+  localSupervisorBotId?: string | null;
+}): BrainRunDetailView[] {
+  const { convId, convRuns, storeRuns, brainEvents, localSupervisorBotId } = params;
+  const map = new Map<string, BrainRunDetailView>();
+  for (const r of convRuns) {
+    if (r.conversation_id !== convId) continue;
+    const liveEvents = brainEvents[r.id];
+    map.set(r.id, {
+      ...r,
+      events:
+        liveEvents?.length || r.events?.length
+          ? mergeBrainEventSnapshot(liveEvents ?? [], r.events ?? [])
+          : [],
+    });
+  }
+  for (const r of storeRuns) {
+    if (r.conversation_id !== convId) continue;
+    const prev = map.get(r.id);
+    const liveEvents = brainEvents[r.id];
+    const mergedEvents =
+      liveEvents?.length || prev?.events?.length
+        ? mergeBrainEventSnapshot(liveEvents ?? [], prev?.events ?? [])
+        : [];
+    if (prev && isPlaceholderBrainRun(r)) {
+      map.set(r.id, {
+        ...r,
+        ...prev,
+        status: prev.status && prev.status !== "unknown" ? prev.status : r.status,
+        trigger_kind:
+          prev.trigger_kind && prev.trigger_kind !== "unknown"
+            ? prev.trigger_kind
+            : r.trigger_kind,
+        model: prev.model || r.model,
+        thinking_requested: prev.thinking_requested || r.thinking_requested,
+        thinking_actual: prev.thinking_actual || r.thinking_actual,
+        started_at: prev.started_at || r.started_at,
+        supervisor_bot_id:
+          prev.supervisor_bot_id ?? r.supervisor_bot_id ?? localSupervisorBotId ?? undefined,
+        events: mergedEvents,
+      });
+    } else {
+      map.set(r.id, {
+        ...prev,
+        ...r,
+        supervisor_bot_id:
+          r.supervisor_bot_id ?? prev?.supervisor_bot_id ?? localSupervisorBotId ?? undefined,
+        events: mergedEvents,
+      });
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
+  );
 }
 
 /** 快捷 emoji 表态集合 */
@@ -517,10 +594,30 @@ export default function ChatView() {
   >({});
   const [brainRunsLoading, setBrainRunsLoading] = useState(false);
   const brainRunsReqSeqRef = useRef<Record<string, number>>({});
+  const expandedBrainRunIdsRef = useRef<Set<string>>(new Set());
   const activeConvIdRef = useRef<string | null>(activeConvObj?.id ?? null);
   activeConvIdRef.current = activeConvObj?.id ?? null;
   const prevActiveRunIdRef = useRef<string | null>(null);
   const activeConvMsgCount = activeConvObj ? (s.messages[activeConvObj.id]?.length ?? 0) : 0;
+
+  const handleBrainRunExpandedChange = useCallback((expanded: boolean, runId: string) => {
+    if (!runId) return;
+    if (expanded) {
+      expandedBrainRunIdsRef.current.add(runId);
+    } else {
+      expandedBrainRunIdsRef.current.delete(runId);
+    }
+    setActiveBrainRunIds(expandedBrainRunIdsRef.current);
+  }, []);
+
+  useEffect(() => {
+    expandedBrainRunIdsRef.current.clear();
+    setActiveBrainRunIds([]);
+    return () => {
+      expandedBrainRunIdsRef.current.clear();
+      setActiveBrainRunIds([]);
+    };
+  }, [activeConvObj?.id]);
 
   const convSupervisors = useMemo(() => {
     if (!activeConvObj) return [] as SupervisorView[];
@@ -622,6 +719,11 @@ export default function ChatView() {
           ...prev,
           [convId]: Array.from(dedup.values()),
         }));
+        for (const r of dedup.values()) {
+          if (expandedBrainRunIdsRef.current.has(r.id) && r.events?.length) {
+            setBrainEventsDetail(r.id, r.events);
+          }
+        }
       }
     } finally {
       if (
@@ -663,25 +765,13 @@ export default function ChatView() {
 
   const mergedBrainRuns = useMemo(() => {
     if (!activeConvObj) return [] as BrainRunDetailView[];
-    const convRuns = convBrainRunsByConv[activeConvObj.id] ?? [];
-    const map = new Map<string, BrainRunDetailView>();
-    for (const r of convRuns) {
-      if (r.conversation_id === activeConvObj.id) map.set(r.id, r);
-    }
-    for (const r of s.brainRuns) {
-      if (r.conversation_id !== activeConvObj.id) continue;
-      const prev = map.get(r.id);
-      map.set(r.id, {
-        ...prev,
-        ...r,
-        supervisor_bot_id:
-          r.supervisor_bot_id ?? prev?.supervisor_bot_id ?? localSupervisorBotId ?? undefined,
-        events: s.brainEvents[r.id] ?? prev?.events ?? [],
-      });
-    }
-    return Array.from(map.values()).sort(
-      (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
-    );
+    return mergeBrainRunsForConversation({
+      convId: activeConvObj.id,
+      convRuns: convBrainRunsByConv[activeConvObj.id] ?? [],
+      storeRuns: s.brainRuns,
+      brainEvents: s.brainEvents,
+      localSupervisorBotId,
+    });
   }, [
     activeConvObj?.id,
     convBrainRunsByConv,
@@ -2732,12 +2822,13 @@ export default function ChatView() {
                       key={`${prefix}-${run.id}`}
                       supervisorName={runSupName}
                       run={run}
-                      events={s.brainEvents[run.id] ?? run.events}
+                      events={run.events}
                       liveTrail={s.supervisorStepTrails[run.id]}
                       inline
                       hasReplyMessage={hasReplyMessage}
                       loadingSteps={brainRunsLoading && !(run.events?.length)}
                       onExpand={() => void refreshConvBrainRuns()}
+                      onExpandedChange={handleBrainRunExpandedChange}
                     />
                   );
                 })
@@ -3280,11 +3371,12 @@ export default function ChatView() {
                     key={`brain-trailing-${run.id}`}
                     supervisorName={runSupName}
                     run={run}
-                    events={s.brainEvents[run.id] ?? run.events}
+                    events={run.events}
                     liveTrail={s.supervisorStepTrails[run.id]}
                     hasReplyMessage={false}
                     loadingSteps={brainRunsLoading && !(run.events?.length)}
                     onExpand={() => void refreshConvBrainRuns()}
+                    onExpandedChange={handleBrainRunExpandedChange}
                   />
                 );
               })}
@@ -3293,7 +3385,7 @@ export default function ChatView() {
                   supervisorName={supervisorDisplayName}
                   activity={act}
                   run={activeRunDetail}
-                  events={s.brainEvents[act.run_id] ?? activeRunDetail?.events}
+                  events={activeRunDetail?.events ?? s.brainEvents[act.run_id]}
                   liveTrail={s.supervisorStepTrails[act.run_id]}
                   compactError={dupInBubble}
                   loadingSteps={brainRunsLoading}
@@ -3303,6 +3395,7 @@ export default function ChatView() {
                   }
                   onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
                   onExpand={() => void refreshConvBrainRuns()}
+                  onExpandedChange={handleBrainRunExpandedChange}
                 />
               )}
             </>

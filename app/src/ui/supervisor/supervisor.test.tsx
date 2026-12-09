@@ -9,8 +9,12 @@ import {
   applyLocalHostEvent,
   applySubagentStreamEvent,
   applySupervisorActivity,
+  getActiveBrainRunIds,
   getState,
+  MAX_EVENTS_PER_BRAIN_RUN,
   resetSessionState,
+  setActiveBrainRunIds,
+  setBrainEventsDetail,
   setState,
 } from "../../store";
 import type {
@@ -769,6 +773,93 @@ describe("SupervisorStepBar cancel button", () => {
       />,
     );
     expect(errEl.querySelector('[data-testid="supervisor-step-cancel"]')).toBeNull();
+  });
+
+  it("registers expanded inline run for truncation protection (>400 events) and unregisters on collapse/unmount", async () => {
+    const expanded = new Set<string>();
+    const onExpandedChange = (open: boolean, runId: string) => {
+      if (open) expanded.add(runId);
+      else expanded.delete(runId);
+      setActiveBrainRunIds(expanded);
+    };
+
+    const runId = "brain-long-inline";
+    const makeEv = (seq: number) => ({
+      id: seq,
+      run_id: runId,
+      conversation_id: "conv-1",
+      seq,
+      kind: "tool_call",
+      payload: { tool: `tool-${seq}` },
+      created_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+    });
+
+    const el = await mount(
+      <SupervisorStepBar
+        supervisorName="Local 主管"
+        run={{
+          id: runId,
+          conversation_id: "conv-1",
+          trigger_kind: "chat_message",
+          status: "running",
+          resumed: false,
+          model: "claude-sonnet",
+          thinking_requested: "medium",
+          thinking_actual: "medium",
+          started_at: "2026-01-01T00:00:00.000Z",
+        }}
+        inline
+        onExpandedChange={onExpandedChange}
+      />,
+    );
+
+    const trigger = el.querySelector(".sup-step-trigger") as HTMLButtonElement;
+    expect(trigger).toBeTruthy();
+    expect(getActiveBrainRunIds().has(runId)).toBe(false);
+
+    // Expand: registers runId as active so store skips 400-event truncation.
+    await act(async () => {
+      trigger.click();
+    });
+    expect(getActiveBrainRunIds().has(runId)).toBe(true);
+
+    // Fetch 420 historical events + receive 30 subsequent live events (> MAX_EVENTS_PER_BRAIN_RUN = 400).
+    const history = Array.from({ length: MAX_EVENTS_PER_BRAIN_RUN + 20 }, (_, i) => makeEv(i + 1));
+    setBrainEventsDetail(runId, history);
+    for (let i = 1; i <= 30; i++) {
+      setState((s) =>
+        applyLocalHostEvent(s, {
+          type: "brain_event",
+          run_id: runId,
+          conversation_id: "conv-1",
+          event: makeEv(MAX_EVENTS_PER_BRAIN_RUN + 20 + i),
+        }),
+      );
+    }
+    expect(getState().brainEvents[runId]).toHaveLength(MAX_EVENTS_PER_BRAIN_RUN + 50);
+    expect(getState().brainEvents[runId][0].seq).toBe(1);
+    expect(getState().brainEvents[runId][MAX_EVENTS_PER_BRAIN_RUN + 49].seq).toBe(
+      MAX_EVENTS_PER_BRAIN_RUN + 50,
+    );
+
+    // Collapse: unregisters runId so normal cap enforcement can resume.
+    await act(async () => {
+      trigger.click();
+    });
+    expect(getActiveBrainRunIds().has(runId)).toBe(false);
+
+    // Re-expand and unmount: cleanup must also unregister runId.
+    await act(async () => {
+      trigger.click();
+    });
+    expect(getActiveBrainRunIds().has(runId)).toBe(true);
+
+    const entry = mounted.pop()!;
+    await act(async () => {
+      entry.root.unmount();
+    });
+    entry.host.remove();
+    expect(getActiveBrainRunIds().has(runId)).toBe(false);
   });
 });
 

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type {
   BrainEventView,
   BrainRunDetailView,
@@ -34,6 +34,7 @@ export interface SupervisorStepBarProps {
   onCancel?: () => void;
   onDismissError?: () => void;
   onExpand?: () => void;
+  onExpandedChange?: (expanded: boolean, runId: string) => void;
 }
 
 /**
@@ -56,8 +57,11 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
   onCancel,
   onDismissError,
   onExpand,
+  onExpandedChange,
 }: SupervisorStepBarProps) {
   const [expanded, setExpanded] = useState(false);
+  const onExpandedChangeRef = useRef(onExpandedChange);
+  onExpandedChangeRef.current = onExpandedChange;
 
   const isLive = Boolean(
     activity && activity.phase !== "idle" && activity.phase !== "done",
@@ -151,12 +155,19 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
       ),
   );
 
+  useEffect(() => {
+    if (!expanded || !runKey) return;
+    onExpandedChangeRef.current?.(true, runKey);
+    return () => {
+      onExpandedChangeRef.current?.(false, runKey);
+    };
+  }, [expanded, runKey]);
+
   const toggleExpand = () => {
-    setExpanded((prev) => {
-      const next = !prev;
-      if (next) onExpand?.();
-      return next;
-    });
+    const next = !expanded;
+    setExpanded(next);
+    if (runKey) onExpandedChangeRef.current?.(next, runKey);
+    if (next) onExpand?.();
   };
 
   const triggerHint = expanded ? "收起执行步骤" : "展开执行步骤";
