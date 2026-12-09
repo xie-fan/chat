@@ -320,10 +320,42 @@ export default function SupervisorConfigModal({
   };
 
   const handleSaveGeneral = async () => {
-    setBusy(true);
     setErr("");
     setNotice("");
+    const trimmedBaseUrl = (localCfg.api_base_url ?? "").trim();
+    if (isLocal && driverKind === "builtin_api" && trimmedBaseUrl) {
+      let validUrl = false;
+      try {
+        const parsed = new URL(trimmedBaseUrl);
+        validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        validUrl = false;
+      }
+      if (!validUrl) {
+        setErr("模型 API Base URL 必须以 http:// 或 https:// 开头");
+        return;
+      }
+    }
+    setBusy(true);
     try {
+      if (isLocal) {
+        const prefixes = mcpPrefixInput
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const nextLocal: SupervisorLocalConfig = {
+          ...localCfg,
+          driver_kind: driverKind,
+          profile_md: profileMd,
+          allowed_global_mcp_prefixes: prefixes,
+          api_base_url: trimmedBaseUrl,
+          api_key: (localCfg.api_key ?? "").trim(),
+          api_timeout_secs: Math.min(600, Math.max(10, Number(localCfg.api_timeout_secs) || 120)),
+          api_max_steps: Math.min(64, Math.max(1, Number(localCfg.api_max_steps) || 16)),
+        };
+        const saved = await hostBridge.setSupervisorConfig(nextLocal);
+        setLocalCfg(saved);
+      }
       let savedSup: SupervisorView | null = existing;
       if (isOwner) {
         if (!existing) {
@@ -348,24 +380,6 @@ export default function SupervisorConfigModal({
           });
           upsertSupInStore(savedSup);
         }
-      }
-      if (isLocal) {
-        const prefixes = mcpPrefixInput
-          .split(",")
-          .map((x) => x.trim())
-          .filter(Boolean);
-        const nextLocal: SupervisorLocalConfig = {
-          ...localCfg,
-          driver_kind: driverKind,
-          profile_md: profileMd,
-          allowed_global_mcp_prefixes: prefixes,
-          api_base_url: (localCfg.api_base_url ?? "").trim(),
-          api_key: (localCfg.api_key ?? "").trim(),
-          api_timeout_secs: Math.min(600, Math.max(10, Number(localCfg.api_timeout_secs) || 120)),
-          api_max_steps: Math.min(64, Math.max(1, Number(localCfg.api_max_steps) || 16)),
-        };
-        const saved = await hostBridge.setSupervisorConfig(nextLocal);
-        setLocalCfg(saved);
       }
       setNotice("主管配置已保存");
     } catch (e) {

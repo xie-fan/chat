@@ -287,14 +287,22 @@ impl SupervisorDriver for DirectApiDriver {
                     } else {
                         Some(llm_resp.text.clone())
                     };
-                    context_store.append_message(
-                        &conversation_id,
-                        epoch.epoch,
-                        turn_index,
-                        LlmMessage::assistant(assistant_content, llm_resp.tool_calls.clone()),
-                    )?;
+                    let assistant_reasoning = if llm_resp.reasoning.is_empty() {
+                        None
+                    } else {
+                        Some(llm_resp.reasoning.clone())
+                    };
+                    let assistant_msg =
+                        LlmMessage::assistant(assistant_content, llm_resp.tool_calls.clone())
+                            .with_reasoning(assistant_reasoning);
 
                     if llm_resp.tool_calls.is_empty() {
+                        context_store.append_message(
+                            &conversation_id,
+                            epoch.epoch,
+                            turn_index,
+                            assistant_msg,
+                        )?;
                         if let Ok(snap) = context_store.snapshot(&conversation_id, epoch.epoch) {
                             let _action = compaction_policy.evaluate(&snap);
                         }
@@ -309,9 +317,35 @@ impl SupervisorDriver for DirectApiDriver {
                         });
                     }
 
+                    // Defer persisting `assistant(tool_calls)` + `tool` results until the batch is
+                    // complete (or finalized on cancel) so neither cancellation nor `turn_timeout`
+                    // can ever leave orphaned `tool_calls` without matching `tool` results in SQLite.
+                    let mut batch_msgs = Vec::with_capacity(1 + llm_resp.tool_calls.len());
+                    batch_msgs.push(assistant_msg);
+
                     // Execute each requested tool call in-memory via `LocalToolExecutor`.
-                    for tc in &llm_resp.tool_calls {
+                    for (tc_idx, tc) in llm_resp.tool_calls.iter().enumerate() {
                         if *cancel.borrow() {
+                            if tc_idx > 0 {
+                                for rem_tc in &llm_resp.tool_calls[tc_idx..] {
+                                    let rem_canonical = canonical_name(&rem_tc.name);
+                                    batch_msgs.push(LlmMessage::tool(
+                                        &rem_tc.id,
+                                        Some(rem_canonical.to_string()),
+                                        json!({
+                                            "cancelled": true,
+                                            "error": "本轮已取消，未执行此工具调用"
+                                        })
+                                        .to_string(),
+                                    ));
+                                }
+                                context_store.append_messages(
+                                    &conversation_id,
+                                    epoch.epoch,
+                                    turn_index,
+                                    batch_msgs,
+                                )?;
+                            }
                             return Ok(DriverTurnOutput {
                                 final_text: String::new(),
                                 resumed,
@@ -371,15 +405,19 @@ impl SupervisorDriver for DirectApiDriver {
                             }
                         };
 
-                        context_store.append_tool_output(
-                            &conversation_id,
-                            epoch.epoch,
-                            turn_index,
+                        batch_msgs.push(LlmMessage::tool(
                             &tc.id,
-                            canonical,
-                            &raw_output,
-                        )?;
+                            Some(canonical.to_string()),
+                            raw_output,
+                        ));
                     }
+
+                    context_store.append_messages(
+                        &conversation_id,
+                        epoch.epoch,
+                        turn_index,
+                        batch_msgs,
+                    )?;
 
                     // Continue to next ReAct step (guarded by `max_steps`).
                     let _ = step;
@@ -629,7 +667,7 @@ mod tests {
         let mut cfg = SupervisorLocalConfig::default();
         cfg.driver_kind = "builtin_api".into();
         cfg.model = "gpt-4o-mini".into();
-        cfg.api_max_steps = 2;
+        cfg.api_max_steps = Some(2);
         store.set_config(&cfg).unwrap();
 
         let engine = SupervisorEngine::new(store.clone());
@@ -758,5 +796,240 @@ mod tests {
             .await
             .unwrap();
         assert!(out.cancelled);
+    }
+
+    /// Verifies that every persisted `assistant.tool_calls` entry has a matching `tool` result
+    /// message immediately following it in `messages`.
+    fn assert_tool_call_sequence_valid(messages: &[LlmMessage]) {
+        let mut i = 0;
+        while i < messages.len() {
+            if messages[i].role == crate::llm_provider::LlmRole::Assistant
+                && !messages[i].tool_calls.is_empty()
+            {
+                let expected_ids: Vec<&str> = messages[i]
+                    .tool_calls
+                    .iter()
+                    .map(|tc| tc.id.as_str())
+                    .collect();
+                let mut seen_ids = Vec::new();
+                let mut j = i + 1;
+                while j < messages.len()
+                    && messages[j].role == crate::llm_provider::LlmRole::Tool
+                {
+                    if let Some(id) = messages[j].tool_call_id.as_deref() {
+                        seen_ids.push(id);
+                    }
+                    j += 1;
+                }
+                for exp in &expected_ids {
+                    assert!(
+                        seen_ids.contains(exp),
+                        "missing tool result for tool_call_id={exp}; seen={seen_ids:?}, messages={messages:?}"
+                    );
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_preserves_tool_call_integrity_on_mid_batch_cancel() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+
+        // Turn 1 returns three tool calls [call_a, call_b, call_c].
+        // Using a bounded channel of capacity 1 guarantees `execute_turn` blocks on `call_b`'s
+        // `tool_blocked` send until `cancel_task` receives `call_a`'s `tool_blocked` and sets
+        // `cancel_tx = true` — deterministically cancelling mid-batch before `call_c` executes.
+        // Turn 2 then sends a normal reply.
+        let mock = Arc::new(MockLlmProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![
+                    LlmToolCall {
+                        id: "call_a".into(),
+                        name: "nonexistent_blocked_tool_a".into(),
+                        arguments: "{}".into(),
+                    },
+                    LlmToolCall {
+                        id: "call_b".into(),
+                        name: "nonexistent_blocked_tool_b".into(),
+                        arguments: "{}".into(),
+                    },
+                    LlmToolCall {
+                        id: "call_c".into(),
+                        name: "list_capabilities".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "第二轮恢复正常".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+
+        let direct = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store.clone()).with_provider(mock.clone()),
+        );
+
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        // Cancel as soon as tool #1 emits `tool_blocked`, while tool #2 waits on the 1-slot channel.
+        let cancel_task = tokio::spawn(async move {
+            while let Some(ev) = sink_rx.recv().await {
+                if ev.get("kind").and_then(Value::as_str) == Some("tool_blocked") {
+                    let _ = cancel_tx.send(true);
+                }
+            }
+        });
+
+        let make_input = |run_id: &str, prompt: &str| DriverTurnInput {
+            brain_run_id: run_id.into(),
+            conversation_id: "conv-mid-cancel".into(),
+            cold_prompt: String::new(),
+            warm_prompt: prompt.into(),
+            initial_context: None,
+            agent: Default::default(),
+            config: cfg.clone(),
+            tool_ctx: crate::tools::ToolCallContext {
+                brain_run_id: run_id.into(),
+                conversation_id: "conv-mid-cancel".into(),
+                conv_type: "dm".into(),
+                source_client_msg_id: format!("cm-{run_id}"),
+                source_server_msg_id: None,
+                requester_user_id: "u1".into(),
+                requester_host_role: Some("owner".into()),
+                trigger_kind: "chat_message".into(),
+                host_id: "local".into(),
+            },
+            turn_timeout: std::time::Duration::from_secs(30),
+        };
+
+        let out1 = direct
+            .execute_turn(make_input("br-1", "第一轮"), sink_tx, cancel_rx)
+            .await
+            .unwrap();
+        let _ = cancel_task.await;
+        assert!(out1.cancelled, "first turn should be cancelled mid-batch");
+
+        // ContextStore must have a valid sequence with a matching tool result for every tool_call_id
+        let persisted_after_cancel = ctx_store.load_messages("conv-mid-cancel", 1).unwrap();
+        assert_tool_call_sequence_valid(&persisted_after_cancel);
+        assert!(
+            persisted_after_cancel
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some("call_a")),
+            "executed tool call_a should be preserved"
+        );
+        assert!(
+            persisted_after_cancel
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some("call_c")
+                    && m.content.as_deref().unwrap_or("").contains("cancelled")),
+            "unexecuted tool call_c must have a synthetic cancelled tool result"
+        );
+
+        // Turn 2 succeeds and sends a valid message sequence to the provider
+        let (sink_tx2, _sink_rx2) = mpsc::channel(32);
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let out2 = direct
+            .execute_turn(make_input("br-2", "第二轮"), sink_tx2, cancel_rx2)
+            .await
+            .unwrap();
+        assert!(!out2.cancelled);
+        assert_eq!(out2.final_text, "第二轮恢复正常");
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_tool_call_sequence_valid(&reqs[1].messages);
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_persists_and_echoes_reasoning_content_in_tool_loop() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "deepseek-reasoner".into();
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+        let mock = Arc::new(MockLlmProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: "先调用 list_capabilities 检查主机能力".into(),
+                tool_calls: vec![LlmToolCall {
+                    id: "call_ds_1".into(),
+                    name: "list_capabilities".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "检查完成".into(),
+                reasoning: "已经拿到主机能力列表".into(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+
+        let direct = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store.clone()).with_provider(mock.clone()),
+        );
+        engine.set_direct_driver(direct);
+
+        let run = engine
+            .run_wakeup(make_wakeup("conv-deepseek", "检查一下能力"))
+            .await
+            .unwrap();
+        assert_eq!(run.status, "completed");
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 2);
+        // Step 2 request must echo reasoning_content on the step-1 assistant message
+        let assistant_msg = &reqs[1].messages[2];
+        assert_eq!(assistant_msg.role, crate::llm_provider::LlmRole::Assistant);
+        assert_eq!(
+            assistant_msg.reasoning_content.as_deref(),
+            Some("先调用 list_capabilities 检查主机能力")
+        );
+
+        // OpenAI-compatible JSON payload must include `"reasoning_content"`
+        let body = OpenAiCompatibleProvider::build_request_body(&reqs[1]);
+        assert_eq!(
+            body["messages"][2]["reasoning_content"],
+            json!("先调用 list_capabilities 检查主机能力")
+        );
+
+        // Persisted ContextStore must retain reasoning_content for both assistant messages
+        let persisted = ctx_store.load_messages("conv-deepseek", 1).unwrap();
+        assert_eq!(
+            persisted[2].reasoning_content.as_deref(),
+            Some("先调用 list_capabilities 检查主机能力")
+        );
+        assert_eq!(
+            persisted[4].reasoning_content.as_deref(),
+            Some("已经拿到主机能力列表")
+        );
     }
 }

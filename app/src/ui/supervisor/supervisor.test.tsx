@@ -1306,4 +1306,74 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(serverPayload).not.toContain("sk-super-secret-local");
     expect(serverPayload).not.toContain("api_key");
   });
+
+  it("blocks invalid builtin_api api_base_url before calling server update", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const savedLocalCalls: unknown[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: null,
+          model: "",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          api_base_url: "",
+          api_key: "",
+          api_timeout_secs: 120,
+          api_max_steps: 16,
+        };
+      }
+      if (cmd === "host_set_supervisor_config") {
+        savedLocalCalls.push(args?.config);
+        return args?.config;
+      }
+      return [];
+    });
+    const updateSpy = vi
+      .spyOn(supervisors, "update")
+      .mockResolvedValue({ ...baseSup, driver_kind: "builtin_api" });
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const driverSelect = el.querySelector('select[id$="-driver"]') as HTMLSelectElement;
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setSelect.call(driverSelect, "builtin_api");
+      driverSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const urlInput = el.querySelector('input[id$="-api-url"]') as HTMLInputElement;
+    const setInput = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setInput.call(urlInput, "api.example.com/v1");
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(el.textContent).toContain("模型 API Base URL 必须以 http:// 或 https:// 开头");
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(savedLocalCalls.length).toBe(0);
+  });
 });

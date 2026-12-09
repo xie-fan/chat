@@ -109,7 +109,8 @@ pub fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
 }
 
 fn estimate_tokens(msg: &LlmMessage) -> i64 {
-    let mut chars = msg.content.as_deref().map(str::len).unwrap_or(0);
+    let mut chars = msg.content.as_deref().map(str::len).unwrap_or(0)
+        + msg.reasoning_content.as_deref().map(str::len).unwrap_or(0);
     for tc in &msg.tool_calls {
         chars += tc.name.len() + tc.arguments.len() + tc.id.len();
     }
@@ -253,57 +254,80 @@ impl ContextStore {
         Ok(max_turn + 1)
     }
 
-    /// Appends a message to `(conversation_id, epoch)`.
+    /// Appends a single message to `(conversation_id, epoch)`.
     /// If `msg.role == LlmRole::Tool`, applies single-pass truncation before persisting.
     pub fn append_message(
         &self,
         conversation_id: &str,
         epoch: i64,
         turn_index: i64,
-        mut msg: LlmMessage,
+        msg: LlmMessage,
     ) -> Result<i64, String> {
-        if msg.role == LlmRole::Tool {
-            if let Some(content) = msg.content.as_deref() {
-                msg.content = Some(truncate_tool_output(content, self.max_tool_output_chars));
-            }
+        self.append_messages(conversation_id, epoch, turn_index, vec![msg])
+    }
+
+    /// Atomically appends a batch of messages to `(conversation_id, epoch)` in a single transaction.
+    /// Ensures an `assistant(tool_calls)` message and all its matching `tool` results are either
+    /// committed together or not at all.
+    pub fn append_messages(
+        &self,
+        conversation_id: &str,
+        epoch: i64,
+        turn_index: i64,
+        msgs: Vec<LlmMessage>,
+    ) -> Result<i64, String> {
+        if msgs.is_empty() {
+            return Ok(0);
         }
-        let approx_tokens = estimate_tokens(&msg);
-        let tool_calls_json = if msg.tool_calls.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&msg.tool_calls).map_err(|e| e.to_string())?)
-        };
         let now = Utc::now().to_rfc3339();
         let conn = self.store.conn.lock().expect("host store mutex poisoned");
-        let next_seq: i64 = conn
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut next_seq: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1
+                "SELECT COALESCE(MAX(seq), 0)
                  FROM supervisor_context_messages
                  WHERE conversation_id = ?1 AND epoch = ?2",
                 params![conversation_id, epoch],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO supervisor_context_messages(
-                conversation_id, epoch, seq, turn_index, role, content,
-                tool_calls_json, tool_call_id, tool_name, approx_tokens, created_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                conversation_id,
-                epoch,
-                next_seq,
-                turn_index,
-                msg.role.as_str(),
-                msg.content,
-                tool_calls_json,
-                msg.tool_call_id,
-                msg.name,
-                approx_tokens,
-                now,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        for mut msg in msgs {
+            if msg.role == LlmRole::Tool {
+                if let Some(content) = msg.content.as_deref() {
+                    msg.content = Some(truncate_tool_output(content, self.max_tool_output_chars));
+                }
+            }
+            let approx_tokens = estimate_tokens(&msg);
+            let tool_calls_json = if msg.tool_calls.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.tool_calls).map_err(|e| e.to_string())?)
+            };
+            let reasoning_content = msg.reasoning_content.filter(|s| !s.is_empty());
+            next_seq += 1;
+            tx.execute(
+                "INSERT INTO supervisor_context_messages(
+                    conversation_id, epoch, seq, turn_index, role, content, reasoning_content,
+                    tool_calls_json, tool_call_id, tool_name, approx_tokens, created_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    conversation_id,
+                    epoch,
+                    next_seq,
+                    turn_index,
+                    msg.role.as_str(),
+                    msg.content,
+                    reasoning_content,
+                    tool_calls_json,
+                    msg.tool_call_id,
+                    msg.name,
+                    approx_tokens,
+                    now,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(next_seq)
     }
 
@@ -349,7 +373,7 @@ impl ContextStore {
 
         let mut stmt = conn
             .prepare(
-                "SELECT role, content, tool_calls_json, tool_call_id, tool_name
+                "SELECT role, content, reasoning_content, tool_calls_json, tool_call_id, tool_name
                  FROM supervisor_context_messages
                  WHERE conversation_id = ?1 AND epoch = ?2
                  ORDER BY seq ASC",
@@ -359,9 +383,10 @@ impl ContextStore {
             .query_map(params![conversation_id, epoch], |r| {
                 let role_str: String = r.get(0)?;
                 let content: Option<String> = r.get(1)?;
-                let tc_json: Option<String> = r.get(2)?;
-                let tool_call_id: Option<String> = r.get(3)?;
-                let name: Option<String> = r.get(4)?;
+                let reasoning_content: Option<String> = r.get(2)?;
+                let tc_json: Option<String> = r.get(3)?;
+                let tool_call_id: Option<String> = r.get(4)?;
+                let name: Option<String> = r.get(5)?;
                 let tool_calls: Vec<LlmToolCall> = tc_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok())
@@ -369,6 +394,7 @@ impl ContextStore {
                 Ok(LlmMessage {
                     role: LlmRole::parse(&role_str),
                     content,
+                    reasoning_content,
                     tool_calls,
                     tool_call_id,
                     name,

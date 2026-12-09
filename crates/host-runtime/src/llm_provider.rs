@@ -50,6 +50,8 @@ pub struct LlmMessage {
     pub role: LlmRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<LlmToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +65,7 @@ impl LlmMessage {
         Self {
             role: LlmRole::System,
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -73,6 +76,7 @@ impl LlmMessage {
         Self {
             role: LlmRole::User,
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
@@ -83,10 +87,16 @@ impl LlmMessage {
         Self {
             role: LlmRole::Assistant,
             content,
+            reasoning_content: None,
             tool_calls,
             tool_call_id: None,
             name: None,
         }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning.filter(|s| !s.is_empty());
+        self
     }
 
     pub fn tool(
@@ -97,6 +107,7 @@ impl LlmMessage {
         Self {
             role: LlmRole::Tool,
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             name,
@@ -288,6 +299,9 @@ fn message_to_openai_json(msg: &LlmMessage) -> Value {
                     obj.insert("content".into(), Value::Null);
                 }
             }
+            if let Some(rc) = msg.reasoning_content.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("reasoning_content".into(), json!(rc));
+            }
             if !msg.tool_calls.is_empty() {
                 let tcs: Vec<Value> = msg
                     .tool_calls
@@ -477,6 +491,7 @@ struct PartialToolCall {
 #[derive(Debug, Default)]
 pub struct SseStreamParser {
     byte_buf: Vec<u8>,
+    data_lines: Vec<String>,
     text: String,
     reasoning: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
@@ -511,6 +526,9 @@ impl SseStreamParser {
             let line = String::from_utf8_lossy(&rem);
             self.process_line(line.trim_end_matches(&['\r', '\n'][..]), &mut out)?;
         }
+        if !self.data_lines.is_empty() && !self.done {
+            self.dispatch_event(&mut out)?;
+        }
         Ok(out)
     }
 
@@ -540,21 +558,36 @@ impl SseStreamParser {
     }
 
     fn process_line(&mut self, raw_line: &str, out: &mut Vec<LlmStreamEvent>) -> Result<(), String> {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(':') {
+        // Per SSE spec, a blank line dispatches the buffered event.
+        if raw_line.trim().is_empty() {
+            return self.dispatch_event(out);
+        }
+        if raw_line.starts_with(':') {
             return Ok(());
         }
-        // Handle non-data SSE fields (`event:`, `id:`, `retry:`)
-        let Some(data) = line.strip_prefix("data:") else {
-            // If server sent a raw JSON error line without `data:` prefix
-            if line.starts_with('{') {
-                if let Some(msg) = extract_error_message(line) {
-                    return Err(format!("模型 API 流式错误：{msg}"));
-                }
-            }
+        if let Some(data) = raw_line.strip_prefix("data:") {
+            // Per SSE spec, strip at most one leading U+0020 space after `data:`.
+            let value = data.strip_prefix(' ').unwrap_or(data);
+            self.data_lines.push(value.to_string());
             return Ok(());
-        };
-        let payload = data.trim();
+        }
+        // Handle non-data SSE fields (`event:`, `id:`, `retry:`) or raw JSON error lines.
+        let trimmed = raw_line.trim();
+        if self.data_lines.is_empty() && trimmed.starts_with('{') {
+            if let Some(msg) = extract_error_message(trimmed) {
+                return Err(format!("模型 API 流式错误：{msg}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_event(&mut self, out: &mut Vec<LlmStreamEvent>) -> Result<(), String> {
+        if self.data_lines.is_empty() || self.done {
+            return Ok(());
+        }
+        let joined = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let payload = joined.trim();
         if payload.is_empty() {
             return Ok(());
         }
@@ -813,7 +846,7 @@ mod tests {
         ];
         let mut delta_count = 0usize;
         for l in lines {
-            let evs = parser.feed_bytes(format!("{l}\n").as_bytes()).unwrap();
+            let evs = parser.feed_bytes(format!("{l}\n\n").as_bytes()).unwrap();
             delta_count += evs
                 .iter()
                 .filter(|e| matches!(e, LlmStreamEvent::ToolCallDelta { .. }))
@@ -832,16 +865,80 @@ mod tests {
     }
 
     #[test]
+    fn sse_parses_multiline_data_events_and_eof_flush() {
+        let mut parser = SseStreamParser::new();
+        let stream = concat!(
+            "event: message\n",
+            "data: {\n",
+            "data:   \"choices\": [\n",
+            "data:     {\"delta\": {\"reasoning_content\": \"多行思考\", \"content\": \"第一段\"}}\n",
+            "data:   ]\n",
+            "data: }\n",
+            "\n",
+            // Event at EOF without trailing blank line (dispatched by flush())
+            "data: {\n",
+            "data:   \"choices\": [{\"delta\": {\"content\": \"第二段\"}, \"finish_reason\": \"stop\"}]\n",
+            "data: }"
+        );
+        let mut events = parser.feed_bytes(stream.as_bytes()).unwrap();
+        events.extend(parser.flush().unwrap());
+
+        let resp = parser.finish();
+        assert_eq!(resp.reasoning, "多行思考");
+        assert_eq!(resp.text, "第一段第二段");
+        assert_eq!(resp.finish_reason, Some(LlmFinishReason::Stop));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, LlmStreamEvent::TextDelta(t) if t == "第一段")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, LlmStreamEvent::TextDelta(t) if t == "第二段")));
+    }
+
+    #[test]
     fn sse_returns_error_on_stream_error_payload_and_invalid_json() {
         let mut p1 = SseStreamParser::new();
         let err = p1
-            .feed_bytes(b"data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n")
+            .feed_bytes(b"data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n\n")
             .unwrap_err();
         assert!(err.contains("rate limit exceeded"), "got: {err}");
 
         let mut p2 = SseStreamParser::new();
-        let err2 = p2.feed_bytes(b"data: {not-json\n").unwrap_err();
+        let err2 = p2.feed_bytes(b"data: {not-json\n\n").unwrap_err();
         assert!(err2.contains("解析模型 SSE 数据失败"), "got: {err2}");
+
+        // Raw JSON error line without `data:` prefix still surfaces immediately
+        let mut p3 = SseStreamParser::new();
+        let err3 = p3
+            .feed_bytes(b"{\"error\":{\"message\":\"upstream gateway error\"}}\n")
+            .unwrap_err();
+        assert!(err3.contains("upstream gateway error"), "got: {err3}");
+    }
+
+    #[test]
+    fn build_request_body_includes_reasoning_content_on_assistant_when_present() {
+        let req = LlmRequest {
+            model: "deepseek-reasoner".into(),
+            messages: vec![
+                LlmMessage::user("check"),
+                LlmMessage::assistant(
+                    None,
+                    vec![LlmToolCall {
+                        id: "call_1".into(),
+                        name: "list_capabilities".into(),
+                        arguments: "{}".into(),
+                    }],
+                )
+                .with_reasoning(Some("先查看能力".into())),
+                LlmMessage::assistant(Some("ok".into()), vec![]),
+            ],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        };
+        let body = OpenAiCompatibleProvider::build_request_body(&req);
+        assert_eq!(body["messages"][1]["reasoning_content"], json!("先查看能力"));
+        assert!(body["messages"][2].get("reasoning_content").is_none());
     }
 
     #[test]

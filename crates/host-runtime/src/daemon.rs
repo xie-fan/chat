@@ -2900,10 +2900,10 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 cfg.api_key = key;
             }
             if let Some(secs) = api_timeout_secs {
-                cfg.api_timeout_secs = secs.clamp(10, 600);
+                cfg.api_timeout_secs = Some(secs.clamp(10, 600));
             }
             if let Some(steps) = api_max_steps {
-                cfg.api_max_steps = steps.clamp(1, 64);
+                cfg.api_max_steps = Some(steps.clamp(1, 64));
             }
             store.set_config(&cfg)?;
             println!("已更新主管本地配置。");
@@ -3522,8 +3522,8 @@ mod tests {
         assert_eq!(cfg.api_base_url, "https://api.example.com/v1");
         assert_eq!(cfg.api_key, "sk-local-only-999");
         assert_eq!(cfg.model, "gpt-4o");
-        assert_eq!(cfg.api_timeout_secs, 90);
-        assert_eq!(cfg.api_max_steps, 12);
+        assert_eq!(cfg.api_timeout_secs, Some(90));
+        assert_eq!(cfg.api_max_steps, Some(12));
 
         let summary = rt.handle_rpc("supervisor_summary", json!({})).await.unwrap();
         let summary_str = summary.to_string();

@@ -756,8 +756,8 @@ pub async fn host_set_supervisor_config(
     if !matches!(config.driver_kind.as_str(), "acp_cli" | "builtin_api") {
         return Err("仅支持 acp_cli / builtin_api 驱动".into());
     }
-    config.api_timeout_secs = config.api_timeout_secs.clamp(10, 600);
-    config.api_max_steps = config.api_max_steps.clamp(1, 64);
+    config.api_timeout_secs = config.api_timeout_secs.map(|s| s.clamp(10, 600));
+    config.api_max_steps = config.api_max_steps.map(|s| s.clamp(1, 64));
     if config.driver_kind == "builtin_api" && !config.api_base_url.trim().is_empty() {
         let base = config.api_base_url.trim();
         if !base.starts_with("http://") && !base.starts_with("https://") {
