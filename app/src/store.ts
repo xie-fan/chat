@@ -11,6 +11,7 @@ import {
   type DraftAiPatch,
   type DraftEntry,
   type DraftReuse,
+  type DraftTextEditRange,
   type SentAiReplyRef,
 } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
@@ -503,9 +504,9 @@ export function updateDrafts(fn: (d: Record<string, DraftEntry>) => Record<strin
   draftTimer = setTimeout(flushDrafts, 300);
 }
 
-/** 更新某会话草稿文本；空串清文本但保留复用附件 chip 与 AI 结构化选择（若开头自动 @提及已不在正文头部则同步清理） */
-export function setDraft(convId: string, text: string) {
-  updateDrafts((d) => setDraftText(d, convId, text));
+/** 更新某会话草稿文本；空串清文本但保留复用附件 chip 与 AI 结构化选择（编辑时同步跟踪自动 @提及位置） */
+export function setDraft(convId: string, text: string, editRange?: DraftTextEditRange) {
+  updateDrafts((d) => setDraftText(d, convId, text, editRange));
 }
 
 /** 挂上/摘掉某会话的「复用附件」chip；chip 独立存在（文字可为空） */

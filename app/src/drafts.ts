@@ -80,6 +80,83 @@ export interface DraftAutoMention {
   start: number;
 }
 
+/** 单次连续文本编辑的实际变更区间（`prevText[start..oldEnd]` 替换为 `nextText[start..newEnd]`） */
+export interface DraftTextEditRange {
+  start: number;
+  oldEnd: number;
+  newEnd: number;
+}
+
+function isValidTextEditRange(
+  prevText: string,
+  nextText: string,
+  range: DraftTextEditRange | undefined,
+): range is DraftTextEditRange {
+  if (!range) return false;
+  const { start, oldEnd, newEnd } = range;
+  return (
+    Number.isInteger(start) &&
+    Number.isInteger(oldEnd) &&
+    Number.isInteger(newEnd) &&
+    start >= 0 &&
+    start <= oldEnd &&
+    oldEnd <= prevText.length &&
+    start <= newEnd &&
+    newEnd <= nextText.length &&
+    prevText.slice(0, start) === nextText.slice(0, start) &&
+    prevText.slice(oldEnd) === nextText.slice(newEnd)
+  );
+}
+
+/**
+ * 结合编辑前选区（`prevSelection`）与编辑后单点光标位置（`nextCaret`）推导本次实际编辑区间；
+ * 若与 `(prevText, nextText)` 不精确吻合（如撤销/重做、多区间替换或浏览器拼写替换），返回 undefined。
+ */
+export function resolveTextEditRange(
+  prevText: string,
+  nextText: string,
+  prevSelection?: { start: number; end: number } | null,
+  nextCaret?: number | null,
+): DraftTextEditRange | undefined {
+  if (prevText === nextText) return undefined;
+  if (
+    typeof nextCaret !== "number" ||
+    !Number.isInteger(nextCaret) ||
+    nextCaret < 0 ||
+    nextCaret > nextText.length
+  ) {
+    return undefined;
+  }
+  const delta = nextText.length - prevText.length;
+  const oldEnd = nextCaret - delta;
+  if (oldEnd < 0 || oldEnd > prevText.length) return undefined;
+
+  if (
+    prevSelection &&
+    Number.isInteger(prevSelection.start) &&
+    Number.isInteger(prevSelection.end) &&
+    prevSelection.start >= 0 &&
+    prevSelection.start <= prevSelection.end &&
+    prevSelection.end <= prevText.length &&
+    prevSelection.end === oldEnd &&
+    prevSelection.start <= Math.min(oldEnd, nextCaret)
+  ) {
+    const candidate: DraftTextEditRange = {
+      start: prevSelection.start,
+      oldEnd,
+      newEnd: nextCaret,
+    };
+    if (isValidTextEditRange(prevText, nextText, candidate)) return candidate;
+  }
+
+  const fallback: DraftTextEditRange = {
+    start: Math.min(oldEnd, nextCaret),
+    oldEnd,
+    newEnd: nextCaret,
+  };
+  return isValidTextEditRange(prevText, nextText, fallback) ? fallback : undefined;
+}
+
 /**
  * 判断草稿指定偏移 `start` 处是否正好是完整的 `@username`（按 `[A-Za-z0-9_]+` 完整账号匹配，
  * 与服务端 `parse_mentions` 口径一致，避免 `@qa2` / `@qa_v2` 误判为 `@qa`）。
@@ -140,15 +217,16 @@ export function getDraftAutoMention(
 
 /**
  * 在草稿文本从 `prevText` 编辑为 `nextText` 时跟踪自动提及 `@username` 的位置：
- * - 编辑严格发生在自动提及之后：保持原位置不变（同时校验 `@username` 未被拼接成 `@username2` 等其他账号）；
- * - 编辑严格发生在自动提及之前（如在 `@qa 请核对` 前补写「补充：」）：按文本长度差平移偏移量；
- * - 编辑与自动提及本身重叠，或无法确认位置（如跨区间批量替换、删改该提及）：返回 undefined，由上层清除自动标记并在切换主管时提示用户选择。
+ * - 若调用方提供了与新旧文本精确吻合的实际编辑区间 `editRange`，直接按该区间判断编辑是否严格位于自动提及之后或之前；
+ * - 无可靠编辑区间时，独立计算最大公共前缀与最大公共后缀：仅当所有可能的单次连续编辑都严格位于自动提及之后或之前时才保留/平移；
+ * - 若编辑与自动提及本身重叠，或单凭新旧文本存在歧义（如相邻同名 `@qa @qa 说明` 删掉其中一个变为 `@qa 说明`），返回 undefined，由上层清除自动标记并在切换主管时提示用户选择。
  */
 export function trackAutoMentionOnEdit(
   prevText: string,
   nextText: string,
   username?: string | null,
   prevStart?: number,
+  editRange?: DraftTextEditRange,
 ): number | undefined {
   const target = username?.trim() || "";
   if (!target) return undefined;
@@ -162,27 +240,44 @@ export function trackAutoMentionOnEdit(
   if (prevText === nextText) return oldStart;
 
   const oldEnd = oldStart + 1 + target.length;
-  const minLen = Math.min(prevText.length, nextText.length);
-  let prefixLen = 0;
-  while (prefixLen < minLen && prevText[prefixLen] === nextText[prefixLen]) {
-    prefixLen++;
-  }
-  let suffixLen = 0;
-  const maxSuffix = minLen - prefixLen;
-  while (
-    suffixLen < maxSuffix &&
-    prevText[prevText.length - 1 - suffixLen] === nextText[nextText.length - 1 - suffixLen]
-  ) {
-    suffixLen++;
+  const delta = nextText.length - prevText.length;
+
+  if (isValidTextEditRange(prevText, nextText, editRange)) {
+    let newStart: number | undefined;
+    if (editRange.start >= oldEnd) {
+      newStart = oldStart;
+    } else if (editRange.oldEnd <= oldStart) {
+      newStart = oldStart + delta;
+    } else {
+      return undefined;
+    }
+    return hasExactMentionAt(nextText, newStart, target) ? newStart : undefined;
   }
 
-  const editStart = prefixLen;
-  const editOldEnd = prevText.length - suffixLen;
+  const minLen = Math.min(prevText.length, nextText.length);
+  let commonPrefix = 0;
+  while (commonPrefix < minLen && prevText[commonPrefix] === nextText[commonPrefix]) {
+    commonPrefix++;
+  }
+  let commonSuffix = 0;
+  while (
+    commonSuffix < minLen &&
+    prevText[prevText.length - 1 - commonSuffix] === nextText[nextText.length - 1 - commonSuffix]
+  ) {
+    commonSuffix++;
+  }
+
+  const minEditStart = Math.min(commonPrefix, minLen - commonSuffix);
+  const maxEditOldEnd = Math.max(
+    prevText.length - commonSuffix,
+    delta < 0 ? commonPrefix - delta : commonPrefix,
+  );
+
   let newStart: number | undefined;
-  if (editStart >= oldEnd) {
+  if (minEditStart >= oldEnd) {
     newStart = oldStart;
-  } else if (editOldEnd <= oldStart) {
-    newStart = oldStart + (nextText.length - prevText.length);
+  } else if (maxEditOldEnd <= oldStart) {
+    newStart = oldStart + delta;
   } else {
     return undefined;
   }
@@ -490,6 +585,7 @@ export function setDraftText(
   drafts: Record<string, DraftEntry>,
   convId: string,
   text: string,
+  editRange?: DraftTextEditRange,
 ): Record<string, DraftEntry> {
   const next = { ...drafts };
   const cur = next[convId];
@@ -500,6 +596,7 @@ export function setDraftText(
       text,
       nextAi.auto_mention_username,
       nextAi.auto_mention_start,
+      editRange,
     );
     if (trackedStart === undefined) {
       const { auto_mention_username: _droppedUser, auto_mention_start: _droppedStart, ...rest } =

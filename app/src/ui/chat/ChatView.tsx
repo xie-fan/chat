@@ -29,6 +29,7 @@ import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
 import {
   getDraftAutoMention,
+  resolveTextEditRange,
   unsentRefMsgs,
   unsentText,
   type DraftAiPatch,
@@ -36,6 +37,7 @@ import {
   type DraftAiRefMsg,
   type DraftAiReplyTarget,
   type DraftReuse,
+  type DraftTextEditRange,
   type SentAiReplyRef,
 } from "../../drafts";
 import { isLinuxDesktop, isManagedFileDrag, listenForNativeDrops, readNativeDropFile, takeNativeDropLink } from "../../fileDrop";
@@ -350,6 +352,15 @@ export default function ChatView() {
   const chatView = useRef<HTMLElement>(null);
   const imgInput = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const taSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const syncTextareaSelection = (el?: HTMLTextAreaElement | null) => {
+    const target = el ?? taRef.current;
+    if (!target) return;
+    taSelectionRef.current = {
+      start: target.selectionStart ?? 0,
+      end: target.selectionEnd ?? 0,
+    };
+  };
   const [showEmoji, setShowEmoji] = useState(false);
   const [showCode, setShowCode] = useState(false);
   const [codeLang, setCodeLang] = useState("ts");
@@ -2345,8 +2356,21 @@ export default function ChatView() {
       : text.trim()
         ? `${text.trimEnd()}\n${rendered}`
         : rendered;
+    const editRange: DraftTextEditRange | undefined = replaceSlashRange
+      ? {
+          start: replaceSlashRange.start,
+          oldEnd: replaceSlashRange.end,
+          newEnd: replaceSlashRange.start + rendered.length,
+        }
+      : text.trim()
+        ? {
+            start: text.trimEnd().length,
+            oldEnd: text.length,
+            newEnd: next.length,
+          }
+        : undefined;
     setText(next);
-    if (!s.editingMessage) setDraft(conv.id, next);
+    if (!s.editingMessage) setDraft(conv.id, next, editRange);
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
@@ -2530,9 +2554,16 @@ export default function ChatView() {
   const pickAc = (item: MemberView) => {
     if (!ac) return;
     const caret = taRef.current?.selectionStart ?? text.length;
-    const next = text.slice(0, ac.start) + "@" + item.user.username + " " + text.slice(caret);
+    const inserted = `@${item.user.username} `;
+    const next = text.slice(0, ac.start) + inserted + text.slice(caret);
     setText(next);
-    if (!s.editingMessage) setDraft(conv.id, next);
+    if (!s.editingMessage) {
+      setDraft(conv.id, next, {
+        start: ac.start,
+        oldEnd: caret,
+        newEnd: ac.start + inserted.length,
+      });
+    }
     setAc(null);
     taRef.current?.focus();
   };
@@ -2683,10 +2714,10 @@ export default function ChatView() {
     }
   };
 
-  const onInput = (v: string) => {
+  const onInput = (v: string, editRange?: DraftTextEditRange) => {
     setText(v);
     // V2 P1-3：编辑态下输入框是被编辑消息内容，不能当草稿存
-    if (!s.editingMessage) setDraft(conv.id, v);
+    if (!s.editingMessage) setDraft(conv.id, v, editRange);
     // @补全：光标前最近的 @ 前缀（Unicode 感知，支持中文昵称），只在群里
     const caret = taRef.current?.selectionStart ?? v.length;
     const mention = conv.kind === "group" ? extractMentionPrefix(v, caret) : null;
@@ -3669,7 +3700,11 @@ export default function ChatView() {
                       type="button"
                       className="emoji-btn"
                       onClick={() => {
-                        onInput(text + em);
+                        onInput(text + em, {
+                          start: text.length,
+                          oldEnd: text.length,
+                          newEnd: text.length + em.length,
+                        });
                         setShowEmoji(false);
                         taRef.current?.focus();
                       }}
@@ -4311,9 +4346,28 @@ export default function ChatView() {
                     ? "输入消息或 / 唤起快捷指令，Enter 发送，Shift+Enter 换行"
                     : "输入消息，Enter 发送，Shift+Enter 换行"
                 }
-                onChange={(e) => onInput(e.target.value)}
+                onBeforeInput={(e) => syncTextareaSelection(e.currentTarget)}
+                onFocus={(e) => syncTextareaSelection(e.currentTarget)}
+                onMouseUp={(e) => syncTextareaSelection(e.currentTarget)}
+                onKeyUp={(e) => syncTextareaSelection(e.currentTarget)}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  const selStart = e.target.selectionStart;
+                  const selEnd = e.target.selectionEnd;
+                  const nextCaret =
+                    typeof selStart === "number" && selStart === selEnd ? selStart : null;
+                  const editRange = resolveTextEditRange(
+                    text,
+                    nextVal,
+                    taSelectionRef.current,
+                    nextCaret,
+                  );
+                  syncTextareaSelection(e.target);
+                  onInput(nextVal, editRange);
+                }}
                 onPaste={onPaste}
                 onSelect={(e) => {
+                  syncTextareaSelection(e.currentTarget);
                   if (slash) {
                     const caret = e.currentTarget.selectionStart ?? text.length;
                     const sq = extractSlashQuery(text, caret);

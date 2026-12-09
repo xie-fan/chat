@@ -7,6 +7,7 @@ import {
   getDraftAutoMention,
   mergeDraftAi,
   readDrafts,
+  resolveTextEditRange,
   setDraftText,
   trackAutoMentionOnEdit,
   unsentRefMsgs,
@@ -399,5 +400,53 @@ describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
     expect(cleared).toEqual({});
     const handTyped = setDraftText(cleared, "g1", "@qa 帮我看下");
     expect(handTyped.g1?.ai?.auto_mention_username).toBeUndefined();
+  });
+
+  it("相邻同名提及（@qa @qa 说明）按实际编辑范围区分删掉哪一个，无法确认时清除自动标记", () => {
+    let base = setDraftText({}, "g1", "@qa @qa 说明");
+    base = mergeDraftAi(base, "g1", { auto_mention_username: "qa", auto_mention_start: 0 });
+
+    // 1. 选区删除第一个（系统添加的 @qa ）-> 按实际编辑范围确认被删的是自动提及，立即清除自动标记
+    const delFirstRange = resolveTextEditRange("@qa @qa 说明", "@qa 说明", { start: 0, end: 4 }, 0);
+    expect(delFirstRange).toEqual({ start: 0, oldEnd: 4, newEnd: 0 });
+    const afterDelFirst = setDraftText(base, "g1", "@qa 说明", delFirstRange);
+    expect(afterDelFirst.g1?.ai?.auto_mention_username).toBeUndefined();
+    expect(afterDelFirst.g1?.ai?.auto_mention_start).toBeUndefined();
+
+    // 2. 选区删除第二个（用户手写的 @qa ）-> 确认编辑严格在自动提及之后，保留第一个自动提及
+    const delSecondRange = resolveTextEditRange("@qa @qa 说明", "@qa 说明", { start: 4, end: 8 }, 4);
+    expect(delSecondRange).toEqual({ start: 4, oldEnd: 8, newEnd: 4 });
+    const afterDelSecond = setDraftText(base, "g1", "@qa 说明", delSecondRange);
+    expect(afterDelSecond.g1?.ai).toEqual({
+      auto_mention_username: "qa",
+      auto_mention_start: 0,
+    });
+
+    // 3. 单凭新旧文本无法确认删的是哪一个（未传 editRange，例如撤销/程序改写）-> 保守清除自动标记，绝不误标手写提及
+    const ambiguousDel = setDraftText(base, "g1", "@qa 说明");
+    expect(ambiguousDel.g1?.ai?.auto_mention_username).toBeUndefined();
+    expect(ambiguousDel.g1?.ai?.auto_mention_start).toBeUndefined();
+
+    // 4. 在自动提及前/后插入同名 `@qa `：有实际编辑范围时精确平移/保留；无范围时保守清除
+    let single = setDraftText({}, "g2", "@qa 说明");
+    single = mergeDraftAi(single, "g2", { auto_mention_username: "qa", auto_mention_start: 0 });
+    const insertBeforeRange = resolveTextEditRange("@qa 说明", "@qa @qa 说明", { start: 0, end: 0 }, 4);
+    expect(insertBeforeRange).toEqual({ start: 0, oldEnd: 0, newEnd: 4 });
+    const afterInsertBefore = setDraftText(single, "g2", "@qa @qa 说明", insertBeforeRange);
+    expect(afterInsertBefore.g2?.ai).toEqual({ auto_mention_username: "qa", auto_mention_start: 4 });
+
+    const insertAfterRange = resolveTextEditRange("@qa 说明", "@qa @qa 说明", { start: 4, end: 4 }, 8);
+    expect(insertAfterRange).toEqual({ start: 4, oldEnd: 4, newEnd: 8 });
+    const afterInsertAfter = setDraftText(single, "g2", "@qa @qa 说明", insertAfterRange);
+    expect(afterInsertAfter.g2?.ai).toEqual({ auto_mention_username: "qa", auto_mention_start: 0 });
+
+    const ambiguousInsert = setDraftText(single, "g2", "@qa @qa 说明");
+    expect(ambiguousInsert.g2?.ai?.auto_mention_username).toBeUndefined();
+
+    // 5. 普通重复字符编辑（如在 `@qa ` 后增删空格）无歧义，仍正确保留自动提及
+    const addedSpace = setDraftText(single, "g2", "@qa  说明");
+    expect(addedSpace.g2?.ai).toEqual({ auto_mention_username: "qa", auto_mention_start: 0 });
+    const removedSpace = setDraftText(addedSpace, "g2", "@qa 说明");
+    expect(removedSpace.g2?.ai).toEqual({ auto_mention_username: "qa", auto_mention_start: 0 });
   });
 });

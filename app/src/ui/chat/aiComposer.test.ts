@@ -36,6 +36,7 @@ import {
   getDraftAutoMention,
   mergeDraftAi,
   readDrafts,
+  resolveTextEditRange,
   setDraftText,
   writeDrafts,
 } from "../../drafts";
@@ -1008,5 +1009,74 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       autoMentionStart: 0,
       conflictingHandwrittenMentions: ["qa"],
     });
+  });
+
+  it("相邻同名提及（@qa @qa 说明）删掉第一个后切换主管不静默改写手写提及，删掉第二个则正常替换", () => {
+    const groupSups = ["qa", "dev", "ops"];
+
+    // 初始草稿：「@qa @qa 说明」，第一个 @qa 由系统添加，第二个 @qa 为用户手写
+    let drafts = setDraftText({}, "g1", "@qa @qa 说明");
+    drafts = mergeDraftAi(drafts, "g1", { auto_mention_username: "qa", auto_mention_start: 0 });
+
+    // 1. 用户删掉第一个 @qa （带实际编辑范围 [0, 4) -> [0, 0)），剩下手写的「@qa 说明」
+    const delFirstRange = resolveTextEditRange("@qa @qa 说明", "@qa 说明", { start: 0, end: 4 }, 0);
+    const afterDelFirst = setDraftText(drafts, "g1", "@qa 说明", delFirstRange);
+    expect(getDraftAutoMention(afterDelFirst.g1?.ai, afterDelFirst.g1!.text)).toBeUndefined();
+    const switchAfterDelFirst = planAskSupervisorDraft(
+      afterDelFirst.g1!.text,
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      getDraftAutoMention(afterDelFirst.g1?.ai, afterDelFirst.g1!.text),
+      groupSups,
+    );
+    // 绝不静默改写幸存的手写 @qa，保留内容并触发冲突提示由用户选择
+    expect(switchAfterDelFirst).toEqual({
+      text: "@dev @qa 说明",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+      autoMentionStart: 0,
+      conflictingHandwrittenMentions: ["qa"],
+    });
+
+    // 2. 单凭新旧文本无法确认删的是哪一个（无 editRange）-> 同样不静默改写，保留内容并提示选择
+    const afterAmbiguousDel = setDraftText(drafts, "g1", "@qa 说明");
+    expect(getDraftAutoMention(afterAmbiguousDel.g1?.ai, afterAmbiguousDel.g1!.text)).toBeUndefined();
+    const switchAfterAmbiguous = planAskSupervisorDraft(
+      afterAmbiguousDel.g1!.text,
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      getDraftAutoMention(afterAmbiguousDel.g1?.ai, afterAmbiguousDel.g1!.text),
+      groupSups,
+    );
+    expect(switchAfterAmbiguous).toEqual({
+      text: "@dev @qa 说明",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+      autoMentionStart: 0,
+      conflictingHandwrittenMentions: ["qa"],
+    });
+
+    // 3. 用户明确删掉第二个手写 @qa （带实际编辑范围 [4, 8) -> [4, 4)）-> 确认第一个自动提及幸存，切换时直接替换为 @dev
+    const delSecondRange = resolveTextEditRange("@qa @qa 说明", "@qa 说明", { start: 4, end: 8 }, 4);
+    const afterDelSecond = setDraftText(drafts, "g1", "@qa 说明", delSecondRange);
+    const trackedSecond = getDraftAutoMention(afterDelSecond.g1?.ai, afterDelSecond.g1!.text);
+    expect(trackedSecond).toEqual({ username: "qa", start: 0 });
+    const switchAfterDelSecond = planAskSupervisorDraft(
+      afterDelSecond.g1!.text,
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      trackedSecond,
+      groupSups,
+    );
+    expect(switchAfterDelSecond).toEqual({
+      text: "@dev 说明",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+      autoMentionStart: 0,
+    });
+    expect(switchAfterDelSecond.conflictingHandwrittenMentions).toBeUndefined();
   });
 });
