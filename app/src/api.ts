@@ -1397,8 +1397,29 @@ export const acp = {
   },
   upsertGrant: (hostId: string, userId: string, role: HostRole) =>
     put<HostGrantView>(`/acp/hosts/${hostId}/grants/${userId}`, { role }),
+  upsertGrantWithVersion: async (
+    hostId: string,
+    userId: string,
+    role: HostRole,
+  ): Promise<{ grant: HostGrantView; version: number | null }> => {
+    const { data, res } = await callWithResponse<HostGrantView>(
+      `/acp/hosts/${hostId}/grants/${userId}`,
+      { method: "PUT", body: JSON.stringify({ role }) },
+    );
+    return { grant: data, version: parseGrantVersionHeader(res) };
+  },
   deleteGrant: (hostId: string, userId: string) =>
     del<void>(`/acp/hosts/${hostId}/grants/${userId}`),
+  deleteGrantWithVersion: async (
+    hostId: string,
+    userId: string,
+  ): Promise<{ version: number | null }> => {
+    const { res } = await callWithResponse<void>(
+      `/acp/hosts/${hostId}/grants/${userId}`,
+      { method: "DELETE" },
+    );
+    return { version: parseGrantVersionHeader(res) };
+  },
   renameHost: (id: string, name: string) => patch<AcpHost>(`/acp/hosts/${id}`, { name }),
   deleteHost: (id: string) => del<void>(`/acp/hosts/${id}`),
   listDirs: (hostId: string, path = "") =>

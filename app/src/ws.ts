@@ -843,14 +843,46 @@ export function getHostGrantEventGen(hostId: string): number {
   return acpHostGrantEventGenById.get(hostId) ?? 0;
 }
 
+export function getHostGrantFetchGen(hostId: string): number {
+  return hostGrantsFetchGenById.get(hostId) ?? 0;
+}
+
 export function applyLocalHostGrantsPatch(
   hostId: string,
   beforeGrantEvGen: number,
   beforeSession: number,
   updater: (prev: HostGrantView[]) => HostGrantView[],
+  opts?: { version?: number | null; beforeFetchGen?: number },
 ): boolean {
   if (beforeSession !== session()) return false;
-  if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) return false;
+  const version = validGrantVersion(opts?.version);
+  if (version !== null) {
+    const currentListVer = acpHostGrantListVersionById.get(hostId) ?? 0;
+    const currentSummaryVer = acpHostGrantSummaryVersionById.get(hostId) ?? 0;
+    // 若已应用相同或更新版本的完整权威列表（来自 WS 或较新 GET），丢弃较旧/已涵盖的本地写回执
+    if (version <= currentListVer) return false;
+    // 若已知服务端摘要版本更高，丢弃过期写回执并补拉最新权威列表以收敛
+    if (version < currentSummaryVer) {
+      void refreshHostGrants(hostId).catch(() => {});
+      return false;
+    }
+    // 记录摘要版本水位（不推进完整列表水位，确保同版本完整 WS/GET 仍可覆盖本地局部补丁），
+    // 同时推进本地写代次以作废已在途的旧 GET
+    recordHostGrantSummaryVersion(hostId, version);
+  } else {
+    if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) return false;
+    if (
+      opts?.beforeFetchGen !== undefined &&
+      (hostGrantsFetchGenById.get(hostId) ?? 0) > opts.beforeFetchGen
+    ) {
+      // 无版本号旧服务端：写入在途期间已有较新 GET/写入落地，不能盲目用旧写回执改写，触发重拉收敛
+      void refreshHostGrants(hostId).catch(() => {});
+      return false;
+    }
+  }
+  const writeGen = ++hostGrantsFetchGen;
+  hostGrantsFetchGenById.set(hostId, writeGen);
+  hostGrantsLatestReqGenById.set(hostId, writeGen);
   setState((cur) => {
     const prev = cur.hostGrants[hostId] ?? [];
     const next = updater(prev);

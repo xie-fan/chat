@@ -2,7 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { acp, ApiError, auth, session } from "../../api";
 import { useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
-import { applyLocalHostGrantsPatch, getHostGrantEventGen, refreshHostGrants } from "../../ws";
+import {
+  applyLocalHostGrantsPatch,
+  getHostGrantEventGen,
+  getHostGrantFetchGen,
+  refreshHostGrants,
+} from "../../ws";
 import Avatar from "../Avatar";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
 import { hostRoleLabel, hostRoleRank } from "./supervisorMeta";
@@ -83,13 +88,17 @@ export default function HostGrantsModal({
     setBusyId(user.id);
     setErr("");
     const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
     try {
-      const added = await acp.upsertGrant(host.id, user.id, newRole);
-      applyLocalHostGrantsPatch(host.id, beforeEvGen, beforeSess, (prev) => [
-        ...prev.filter((g) => g.user.id !== user.id),
-        added,
-      ]);
+      const { grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole);
+      applyLocalHostGrantsPatch(
+        host.id,
+        beforeEvGen,
+        beforeSess,
+        (prev) => [...prev.filter((g) => g.user.id !== user.id), added],
+        { version, beforeFetchGen },
+      );
       setCandidates((prev) => prev?.filter((u) => u.id !== user.id) ?? null);
     } catch (e) {
       setErr(formatGrantError(e, "添加授权失败"));
@@ -102,11 +111,16 @@ export default function HostGrantsModal({
     setBusyId(userId);
     setErr("");
     const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
     try {
-      const updated = await acp.upsertGrant(host.id, userId, role);
-      applyLocalHostGrantsPatch(host.id, beforeEvGen, beforeSess, (prev) =>
-        prev.map((g) => (g.user.id === userId ? updated : g)),
+      const { grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role);
+      applyLocalHostGrantsPatch(
+        host.id,
+        beforeEvGen,
+        beforeSess,
+        (prev) => prev.map((g) => (g.user.id === userId ? updated : g)),
+        { version, beforeFetchGen },
       );
     } catch (e) {
       setErr(formatGrantError(e, "修改角色失败"));
@@ -119,11 +133,16 @@ export default function HostGrantsModal({
     setBusyId(userId);
     setErr("");
     const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
     try {
-      await acp.deleteGrant(host.id, userId);
-      applyLocalHostGrantsPatch(host.id, beforeEvGen, beforeSess, (prev) =>
-        prev.filter((g) => g.user.id !== userId),
+      const { version } = await acp.deleteGrantWithVersion(host.id, userId);
+      applyLocalHostGrantsPatch(
+        host.id,
+        beforeEvGen,
+        beforeSess,
+        (prev) => prev.filter((g) => g.user.id !== userId),
+        { version, beforeFetchGen },
       );
     } catch (e) {
       setErr(formatGrantError(e, "移除授权失败"));

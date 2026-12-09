@@ -176,6 +176,12 @@ async fn list_host_grants_returns_x_grant_version_matching_db() {
         .await
         .unwrap();
     assert_eq!(up1.status(), StatusCode::OK);
+    assert_eq!(
+        up1.headers()
+            .get("x-grant-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
 
     let res1 = http()
         .get(format!("{base}/v1/acp/hosts/{host_id}/grants"))
@@ -202,6 +208,12 @@ async fn list_host_grants_returns_x_grant_version_matching_db() {
         .await
         .unwrap();
     assert_eq!(up2.status(), StatusCode::OK);
+    assert_eq!(
+        up2.headers()
+            .get("x-grant-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
 
     let res2 = http()
         .get(format!("{base}/v1/acp/hosts/{host_id}/grants"))
@@ -243,6 +255,12 @@ async fn list_host_grants_returns_x_grant_version_matching_db() {
         .await
         .unwrap();
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        del.headers()
+            .get("x-grant-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("3")
+    );
 
     let res3 = http()
         .get(format!("{base}/v1/acp/hosts/{host_id}/grants"))

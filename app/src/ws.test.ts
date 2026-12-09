@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, resetBootstrapFallback, saveSession, session } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
-import type { ConversationView, MessageView } from "./types";
-import { applyLocalHostGrantsPatch, discardSend, getHostGrantEventGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
+import type { ConversationView, HostGrantView, MessageView } from "./types";
+import { applyLocalHostGrantsPatch, discardSend, getHostGrantEventGen, getHostGrantFetchGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -3307,5 +3307,198 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts).toHaveLength(1);
     expect(getState().acpHosts[0]?.my_role).toBe("operator");
     expect(getState().acpHosts[0]?.grant_version).toBe(5);
+  });
+
+  it("prevents an earlier in-flight GET /grants from overwriting a successful local grant mutation before WS arrives (#7540086597)", async () => {
+    const bob = { id: "u2", username: "bob", display_name: "Bob", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const bobGrant: HostGrantView = { host_id: "h1", user: bob, role: "operator", created_at: "2026-01-01T00:01:00Z" };
+    const v2FullGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      bobGrant,
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01T00:01:00Z" },
+    ];
+
+    let resolveVersionedGet!: (res: Response) => void;
+    let resolveLegacyGet!: (res: Response) => void;
+    let getCount = 0;
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getCount === 1) {
+          return new Promise<Response>((r) => { resolveVersionedGet = r; });
+        }
+        return new Promise<Response>((r) => { resolveLegacyGet = r; });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    setState({ hostGrants: { h1: v1Grants }, hostGrantVersions: { h1: 1 } });
+
+    // --- Part A: Versioned server ---
+    // 1. Earlier GET(v1) is in flight
+    const staleGetP = refreshHostGrants("h1");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 2. Local mutation succeeds (X-Grant-Version: 2) before WS arrives
+    const applied = applyLocalHostGrantsPatch(
+      "h1",
+      getHostGrantEventGen("h1"),
+      session(),
+      (prev) => [...prev, bobGrant],
+      { version: 2, beforeFetchGen: getHostGrantFetchGen("h1") },
+    );
+    expect(applied).toBe(true);
+    expect(getState().hostGrants.h1?.map((g) => g.user.id)).toEqual(["me", "u2"]);
+
+    // 3. Earlier GET(v1) resolves later -> MUST be discarded and NOT overwrite the local write
+    resolveVersionedGet(new Response(JSON.stringify(v1Grants), {
+      status: 200,
+      headers: { "content-type": "application/json", "x-grant-version": "1" },
+    }));
+    const staleRes = await staleGetP;
+    expect(staleRes).toBeNull();
+    expect(getState().hostGrants.h1?.map((g) => g.user.id)).toEqual(["me", "u2"]);
+
+    // 4. Same-version full WS host_grants_updated(v2) still applies (including concurrent member Carol)
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: { host_id: "h1", version: 2, grants: v2FullGrants },
+    });
+    expect(getState().hostGrants.h1?.map((g) => g.user.id)).toEqual(["me", "u2", "u3"]);
+    expect(getState().hostGrantVersions?.h1).toBe(2);
+
+    // --- Part B: Legacy unversioned server ---
+    const legacyGetP = refreshHostGrants("h1");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const legacyApplied = applyLocalHostGrantsPatch(
+      "h1",
+      getHostGrantEventGen("h1"),
+      session(),
+      (prev) => prev.filter((g) => g.user.id !== "u3"),
+      { version: null, beforeFetchGen: getHostGrantFetchGen("h1") },
+    );
+    expect(legacyApplied).toBe(true);
+    expect(getState().hostGrants.h1?.map((g) => g.user.id)).toEqual(["me", "u2"]);
+
+    resolveLegacyGet(Response.json(v2FullGrants));
+    const legacyRes = await legacyGetP;
+    expect(legacyRes).toBeNull();
+    expect(getState().hostGrants.h1?.map((g) => g.user.id)).toEqual(["me", "u2"]);
+  });
+
+  it("prevents a delayed local grant mutation receipt from overwriting a newer applied GET /grants (#7540086597)", async () => {
+    const bob = { id: "u2", username: "bob", display_name: "Bob", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const bobViewer: HostGrantView = { host_id: "h1", user: bob, role: "viewer", created_at: "2026-01-01T00:01:00Z" };
+    const v3Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: bob, role: "operator", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01T00:02:00Z" },
+    ];
+    const legacyLatestGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01T00:03:00Z" },
+    ];
+
+    let getCount = 0;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getCount === 1) {
+          return Promise.resolve(new Response(JSON.stringify(v3Grants), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-grant-version": "3" },
+          }));
+        }
+        return Promise.resolve(Response.json(legacyLatestGrants));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    await open();
+    setState({ hostGrants: { h1: v1Grants }, hostGrantVersions: { h1: 1 } });
+
+    // --- Part A: Versioned server ---
+    // 1. Local mutation starts before GET(v3)
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+
+    // 2. Newer GET(v3) resolves and applies (bob=operator, carol=viewer)
+    const appliedV3 = await refreshHostGrants("h1");
+    expect(appliedV3).toEqual(v3Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+
+    // 3. Delayed local mutation receipt (X-Grant-Version: 2, bob=viewer) arrives -> MUST be discarded
+    const appliedStaleWrite = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === "u2" ? bobViewer : g)),
+      { version: 2, beforeFetchGen },
+    );
+    expect(appliedStaleWrite).toBe(false);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === "u2")?.role).toBe("operator");
+    expect(getState().hostGrants.h1?.map((g) => g.user.id)).toEqual(["me", "u2", "u3"]);
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+
+    // --- Part B: Legacy unversioned server ---
+    stopWs();
+    getCount = 1; // next GET returns unversioned legacyLatestGrants
+    await open();
+    setState({ hostGrants: { h1: v1Grants } });
+
+    const legacyBeforeEvGen = getHostGrantEventGen("h1");
+    const legacyBeforeFetchGen = getHostGrantFetchGen("h1");
+    const legacyBeforeSess = session();
+
+    // Newer unversioned GET resolves and applies
+    const appliedLegacyGet = await refreshHostGrants("h1");
+    expect(appliedLegacyGet).toEqual(legacyLatestGrants);
+    const getsBeforeStaleReceipt = getCount;
+
+    // Delayed unversioned local write receipt arrives -> MUST be discarded and trigger convergence re-fetch
+    const appliedStaleLegacy = applyLocalHostGrantsPatch(
+      "h1",
+      legacyBeforeEvGen,
+      legacyBeforeSess,
+      () => [v1Grants[0]!, bobViewer],
+      { version: null, beforeFetchGen: legacyBeforeFetchGen },
+    );
+    expect(appliedStaleLegacy).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getCount).toBe(getsBeforeStaleReceipt + 1);
+    expect(getState().hostGrants.h1).toEqual(legacyLatestGrants);
   });
 });

@@ -426,6 +426,16 @@ where
         .collect())
 }
 
+fn grant_version_headers(version: Option<i64>) -> HeaderMap {
+    let mut resp_headers = HeaderMap::new();
+    if let Some(v) = version {
+        if let Ok(val) = HeaderValue::from_str(&v.to_string()) {
+            resp_headers.insert(HeaderName::from_static("x-grant-version"), val);
+        }
+    }
+    resp_headers
+}
+
 async fn list_host_grants(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -444,13 +454,7 @@ async fn list_host_grants(
             .await?;
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
     tx.commit().await?;
-    let mut resp_headers = HeaderMap::new();
-    if let Some(v) = version {
-        if let Ok(val) = HeaderValue::from_str(&v.to_string()) {
-            resp_headers.insert(HeaderName::from_static("x-grant-version"), val);
-        }
-    }
-    Ok((resp_headers, Json(grants)))
+    Ok((grant_version_headers(version), Json(grants)))
 }
 
 #[derive(Deserialize)]
@@ -462,7 +466,7 @@ async fn upsert_host_grant(
     headers: HeaderMap,
     Path((host_id, user_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<GrantReq>,
-) -> AppResult<Json<HostGrantView>> {
+) -> AppResult<impl IntoResponse> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let role =
@@ -484,13 +488,13 @@ async fn upsert_host_grant(
         .find(|g| g.user.id == user_id)
         .ok_or_else(|| AppError::not_found("user not found"))?;
     crate::supervisor::relay::push_host_grants_sync(&st, host_id, true).await;
-    Ok(Json(target))
+    Ok((grant_version_headers(Some(version)), Json(target)))
 }
 async fn delete_host_grant(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path((host_id, user_id)): Path<(Uuid, Uuid)>,
-) -> AppResult<StatusCode> {
+) -> AppResult<impl IntoResponse> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let mut tx = st.pool.begin().await?;
@@ -510,7 +514,7 @@ async fn delete_host_grant(
         json!({"host_id":host_id,"grants":payload,"version":version}),
     );
     crate::supervisor::relay::push_host_grants_sync(&st, host_id, true).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((grant_version_headers(Some(version)), StatusCode::NO_CONTENT))
 }
 
 fn cancel_sessions_on_hosts(st: &SharedState, _uid: Uuid, sessions: &[(Uuid, Uuid)]) {
