@@ -159,8 +159,19 @@ pub(super) async fn list_conversations(
         if last_msg_ids.is_empty() {
             std::collections::HashMap::new()
         } else {
+            // 显式列出 MsgViewRow 所需列，避免 SELECT * 在 #60 为兼容旧版保留完整 record 列时
+            // 隐式拉回完整聊天记录（抵消 record_preview 预览优化）；
+            // 合入 #60 时请保留外层 REPEATABLE READ READ ONLY 事务，并将此处切换为合并版显式投影
+            // （仅选 record_preview，不选 record），后续合入 #51 时同步包含 ai_context。
             sqlx::query_as::<_, domain::MsgViewRow>(
-                "SELECT * FROM message_views WHERE id = ANY($1)",
+                "SELECT id, conversation_id, seq, sender_id, sender_username, sender_name,
+                        content, kind, att_id, att_name, att_mime, att_size, mentions,
+                        created_at, reply_to_id, reply_to, edited_at, edit_version,
+                        deleted_at, reactions, poll, att_width, att_height, att_has_thumb,
+                        att_duration_ms, sender_avatar_version, sender_has_avatar,
+                        forwarded_from, recalled_by, recalled_by_name, record
+                   FROM message_views
+                  WHERE id = ANY($1)",
             )
             .bind(&last_msg_ids)
             .fetch_all(&mut *tx)
