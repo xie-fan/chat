@@ -84,6 +84,10 @@ const acpHostKnownRoleById = new Map<string, { role: AcpHost["my_role"]; version
 const acpHostDeletedVersionById = new Map<string, number | null>();
 const acpHostGrantListVersionById = new Map<string, number>();
 const hostGrantMemberVersionByHostId = new Map<string, Map<string, number>>();
+const hostGrantLocalPatchVersionsByHostId = new Map<string, Set<number>>();
+const hostGrantBaseListVersionByHostId = new Map<string, number>();
+const hostGrantInflightMutationsByHostId = new Map<string, number>();
+let hostGrantMutationResetGen = 0;
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
 const hostGrantsLatestReqGenById = new Map<string, number>();
@@ -250,6 +254,10 @@ export function stopWs() {
   acpHostDeletedVersionById.clear();
   acpHostGrantListVersionById.clear();
   hostGrantMemberVersionByHostId.clear();
+  hostGrantLocalPatchVersionsByHostId.clear();
+  hostGrantBaseListVersionByHostId.clear();
+  hostGrantInflightMutationsByHostId.clear();
+  hostGrantMutationResetGen++;
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
   hostGrantsLatestReqGenById.clear();
@@ -868,6 +876,24 @@ export function getHostGrantFetchGen(hostId: string): number {
   return hostGrantsFetchGenById.get(hostId) ?? 0;
 }
 
+export function beginHostGrantMutation(hostId: string): () => void {
+  const sess = session();
+  const resetGen = hostGrantMutationResetGen;
+  hostGrantInflightMutationsByHostId.set(
+    hostId,
+    (hostGrantInflightMutationsByHostId.get(hostId) ?? 0) + 1,
+  );
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    if (sess !== session() || resetGen !== hostGrantMutationResetGen) return;
+    const prev = hostGrantInflightMutationsByHostId.get(hostId) ?? 0;
+    if (prev <= 1) hostGrantInflightMutationsByHostId.delete(hostId);
+    else hostGrantInflightMutationsByHostId.set(hostId, prev - 1);
+  };
+}
+
 export function hasCurrentFullHostGrants(hostId: string): boolean {
   const state = getState();
   if (state.hostGrants[hostId] === undefined) return false;
@@ -903,6 +929,37 @@ export function applyLocalHostGrantsPatch(
     const currentExternalSummaryVer = acpHostGrantExternalSummaryVersionById.get(hostId) ?? 0;
     // 若已应用相同或更新版本的完整权威列表（来自 WS 或较新 GET），丢弃较旧/已涵盖的本地写回执
     if (version <= currentListVer) return false;
+    const stateListVer = validGrantVersion(getState().hostGrantVersions?.[hostId]);
+    const trackedBaseListVer = hostGrantBaseListVersionByHostId.get(hostId);
+    const knownFullListVer = acpHostGrantListVersionById.get(hostId);
+    const baseListVer = Math.max(
+      knownFullListVer ?? -1,
+      stateListVer ?? -1,
+      trackedBaseListVer ?? -1,
+    );
+    if (baseListVer >= 0) {
+      hostGrantBaseListVersionByHostId.set(hostId, baseListVer);
+    }
+    let hasUnexplainedGap = false;
+    let maxLocalVer = version;
+    if (baseListVer >= 0) {
+      let localVersions = hostGrantLocalPatchVersionsByHostId.get(hostId);
+      if (!localVersions) {
+        localVersions = new Set<number>();
+        hostGrantLocalPatchVersionsByHostId.set(hostId, localVersions);
+      }
+      localVersions.add(version);
+      for (const v of localVersions) {
+        if (v > baseListVer && v > maxLocalVer) maxLocalVer = v;
+      }
+      let coveredCount = 0;
+      for (const v of localVersions) {
+        if (v > baseListVer && v <= maxLocalVer) coveredCount++;
+      }
+      const missingCount = maxLocalVer - baseListVer - coveredCount;
+      const inflight = hostGrantInflightMutationsByHostId.get(hostId) ?? 0;
+      hasUnexplainedGap = missingCount > inflight;
+    }
     if (opts?.targetUserId) {
       const memberVersions = hostGrantMemberVersionByHostId.get(hostId);
       const prevMemberVer = memberVersions?.get(opts.targetUserId) ?? 0;
@@ -910,6 +967,13 @@ export function applyLocalHostGrantsPatch(
       if (version <= prevMemberVer) return false;
       // 仅当存在更高的外部摘要版本（非并发本地修改其他成员推高）时，无法确认该成员是否被外部改动，触发补拉
       if (version < currentExternalSummaryVer) {
+        triggerRefresh();
+        return false;
+      }
+      // 存在未被在途本地写解释的版本缺口（说明缺口内发生过外部修改）：
+      // 若本次回执还严格早于已观测到的最高本地版本，不能盲目覆写该成员（缺口内可能已改过同一成员），直接补拉收敛
+      if (hasUnexplainedGap && version < maxLocalVer) {
+        recordHostGrantSummaryVersion(hostId, version, undefined, { localPatch: true });
         triggerRefresh();
         return false;
       }
@@ -927,6 +991,24 @@ export function applyLocalHostGrantsPatch(
     // 记录摘要版本水位（不推进完整列表水位与外部摘要水位，确保同版本完整 WS/GET 仍可覆盖本地局部补丁，
     // 且并发修改不同成员的写回执不会互相阻塞），同时推进本地写代次以作废已在途的旧 GET
     recordHostGrantSummaryVersion(hostId, version, undefined, { localPatch: true });
+    const writeGen = ++hostGrantsFetchGen;
+    hostGrantsFetchGenById.set(hostId, writeGen);
+    hostGrantsLatestReqGenById.set(hostId, writeGen);
+    setState((cur) => {
+      const prev = cur.hostGrants[hostId] ?? [];
+      const next = updater(prev);
+      const nextVersions = { ...(cur.hostGrantVersions ?? {}) };
+      delete nextVersions[hostId];
+      return {
+        hostGrants: { ...cur.hostGrants, [hostId]: next },
+        hostGrantVersions: nextVersions,
+      };
+    });
+    // 若 (baseListVer, maxLocalVer] 存在未被在途本地写解释的缺口，仍须补拉完整权威列表以同步缺口内的外部变更
+    if (hasUnexplainedGap) {
+      triggerRefresh();
+    }
+    return true;
   } else {
     if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) return false;
     if (
@@ -999,6 +1081,8 @@ export async function refreshHostGrants(
     }
     acpHostGrantListVersionById.set(hostId, version);
     hostGrantMemberVersionByHostId.delete(hostId);
+    hostGrantLocalPatchVersionsByHostId.delete(hostId);
+    hostGrantBaseListVersionByHostId.delete(hostId);
     const derived = deriveHostGrantFields(list, getState().me?.id);
     recordHostGrantSummaryVersion(hostId, version, derived.my_role);
     hostGrantsFetchGenById.set(hostId, reqGen);
@@ -1050,6 +1134,9 @@ export async function refreshHostGrants(
     return null;
   }
   hostGrantsFetchGenById.set(hostId, reqGen);
+  hostGrantMemberVersionByHostId.delete(hostId);
+  hostGrantLocalPatchVersionsByHostId.delete(hostId);
+  hostGrantBaseListVersionByHostId.delete(hostId);
   setState((cur) => {
     const nextVersions = { ...(cur.hostGrantVersions ?? {}) };
     delete nextVersions[hostId];
@@ -1373,6 +1460,8 @@ function dispatch(f: WsOut) {
           if (version <= prevListVer || version < prevSummaryVer) break;
           acpHostGrantListVersionById.set(hostId, version);
           hostGrantMemberVersionByHostId.delete(hostId);
+          hostGrantLocalPatchVersionsByHostId.delete(hostId);
+          hostGrantBaseListVersionByHostId.delete(hostId);
           const grants = (f.data as { grants?: HostGrantView[] } | null)?.grants;
           const derivedRole = Array.isArray(grants)
             ? deriveHostGrantFields(grants, getState().me?.id).my_role
@@ -1457,6 +1546,8 @@ function dispatch(f: WsOut) {
           if (f.event === "host_deleted" && hostId) {
             acpHostKnownRoleById.delete(hostId);
             hostGrantMemberVersionByHostId.delete(hostId);
+            hostGrantLocalPatchVersionsByHostId.delete(hostId);
+            hostGrantBaseListVersionByHostId.delete(hostId);
             if (rawDeletedVer !== null) {
               recordHostGrantSummaryVersion(hostId, rawDeletedVer);
               const prevDeleted = acpHostDeletedVersionById.get(hostId);

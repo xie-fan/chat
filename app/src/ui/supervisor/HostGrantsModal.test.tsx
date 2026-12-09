@@ -246,4 +246,66 @@ describe("HostGrantsModal", () => {
     expect(el.textContent).toContain("Mate");
     expect(el.querySelector(".auth-err")).toBeNull();
   });
+
+  it("detects an unexplained v3 gap between local Mate (v2) and Carol (v4) writes and converges to authoritative v4 list (#4852876917)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const carol: UserPublic = { ...me, id: "u3", username: "carol", display_name: "Carol" };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+    ];
+    const v4AuthoritativeGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+    let getCount = 0;
+    vi.spyOn(acp, "listGrantsWithVersion").mockImplementation(async () => {
+      getCount++;
+      if (getCount === 1) return { grants: v1Grants, version: 1 };
+      return { grants: v4AuthoritativeGrants, version: 4 };
+    });
+
+    let resolveMate!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let resolveCarol!: (v: { grant: HostGrantView; version: number | null }) => void;
+    vi.spyOn(acp, "upsertGrantWithVersion").mockImplementation((_hostId, userId) => {
+      if (userId === mate.id) return new Promise((r) => { resolveMate = r; });
+      return new Promise((r) => { resolveCarol = r; });
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    const carolSelect = el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement;
+
+    // Start both edits concurrently while WS is disconnected
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(carolSelect, "operator");
+      carolSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // Carol (v4, leaving unexplained v3 external edit to Mate->owner) resolves first, then Mate (v2) resolves second
+    await act(async () => {
+      resolveCarol({
+        grant: { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+        version: 4,
+      });
+    });
+    await act(async () => {
+      resolveMate({
+        grant: { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+        version: 2,
+      });
+    });
+
+    expect(getCount).toBeGreaterThanOrEqual(2);
+    expect((el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement).value).toBe("owner");
+    expect((el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect(el.querySelector(".auth-err")).toBeNull();
+  });
 });

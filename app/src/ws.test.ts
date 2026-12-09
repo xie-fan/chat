@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, resetBootstrapFallback, saveSession, session } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, HostGrantView, MessageView } from "./types";
-import { applyLocalHostGrantsPatch, discardSend, getHostGrantEventGen, getHostGrantFetchGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
+import { applyLocalHostGrantsPatch, beginHostGrantMutation, discardSend, getHostGrantEventGen, getHostGrantFetchGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -3832,7 +3832,12 @@ describe("unified bootstrap in ws.afterOpen", () => {
     const beforeFetchGen = getHostGrantFetchGen("h1");
     const beforeSess = session();
 
-    // Carol's v3 response arrives first
+    // Start two concurrent local mutations (Mate v2 and Carol v3)
+    const endMateMutation = beginHostGrantMutation("h1");
+    const endCarolMutation = beginHostGrantMutation("h1");
+
+    // Carol's v3 response arrives first (Mate is still in flight -> missing v2 is explained)
+    endCarolMutation();
     let carolRefresh: Promise<HostGrantView[] | null> | null = null;
     const carolApplied = applyLocalHostGrantsPatch(
       "h1",
@@ -3850,6 +3855,7 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(carolRefresh).toBeNull();
 
     // Mate's concurrent v2 response arrives second -> MUST still apply (different member!) without needing fallback GET
+    endMateMutation();
     let mateRefresh: Promise<HostGrantView[] | null> | null = null;
     const mateApplied = applyLocalHostGrantsPatch(
       "h1",
@@ -4083,5 +4089,110 @@ describe("unified bootstrap in ws.afterOpen", () => {
     const result = await refreshP;
     expect(result).toEqual(grantV3);
     expect(getState().hostGrants.h1).toEqual(grantV3);
+  });
+
+  it("detects unexplained version gaps between local single-member patches during WS disconnect and converges via refreshHostGrants (#4852876917)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01T00:02:00Z" },
+    ];
+    const v4AuthoritativeGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01T00:02:00Z" },
+    ];
+
+    let getCount = 0;
+    let getMode: "v1" | "fail" | "v4" = "v1";
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getMode === "fail") {
+          return Promise.resolve(new Response(JSON.stringify({ code: "internal", message: "db error" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }));
+        }
+        const body = getMode === "v4" ? v4AuthoritativeGrants : v1Grants;
+        const ver = getMode === "v4" ? "4" : "1";
+        return Promise.resolve(new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": ver },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(await refreshHostGrants("h1")).toEqual(v1Grants);
+    expect(getCount).toBe(1);
+
+    // WS disconnects; local Mate (v2) + external Mate->owner (v3) + local Carol (v4)
+    sock.close();
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+
+    const endMate = beginHostGrantMutation("h1");
+    const endCarol = beginHostGrantMutation("h1");
+
+    // Carol v4 arrives first while first refresh fails 500 -> gap (v2,v3 missing > 1 inflight) triggers refresh
+    getMode = "fail";
+    endCarol();
+    let carolRefresh: Promise<HostGrantView[] | null> | null = null;
+    const carolApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 4,
+        beforeFetchGen,
+        targetUserId: carol.id,
+        onRefresh: (p) => { carolRefresh = p; },
+      },
+    );
+    expect(carolApplied).toBe(true);
+    expect(carolRefresh).not.toBeNull();
+    await expect(carolRefresh!).rejects.toThrow();
+
+    // Mate's delayed v2 receipt arrives next -> v3 is still unexplained (missingCount=1 > inflight=0)
+    // and version 2 < maxLocalVer 4 -> MUST NOT overwrite Mate with stale operator, MUST refresh and converge to v4
+    getMode = "v4";
+    endMate();
+    let mateRefresh: Promise<HostGrantView[] | null> | null = null;
+    const mateApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 2,
+        beforeFetchGen,
+        targetUserId: mate.id,
+        onRefresh: (p) => { mateRefresh = p; },
+      },
+    );
+    expect(mateApplied).toBe(false);
+    expect(mateRefresh).not.toBeNull();
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("viewer");
+
+    const refreshed = await mateRefresh!;
+    expect(refreshed).toEqual(v4AuthoritativeGrants);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
   });
 });

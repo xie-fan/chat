@@ -4,6 +4,7 @@ import { getState, useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import {
   applyLocalHostGrantsPatch,
+  beginHostGrantMutation,
   getHostGrantEventGen,
   getHostGrantFetchGen,
   hasCurrentFullHostGrants,
@@ -112,8 +113,15 @@ export default function HostGrantsModal({
     const beforeEvGen = getHostGrantEventGen(host.id);
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
+    const endMutation = beginHostGrantMutation(host.id);
     try {
-      const { grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole);
+      let added: HostGrantView;
+      let version: number | null;
+      try {
+        ({ grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole));
+      } finally {
+        endMutation();
+      }
       let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
@@ -144,8 +152,15 @@ export default function HostGrantsModal({
     const beforeEvGen = getHostGrantEventGen(host.id);
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
+    const endMutation = beginHostGrantMutation(host.id);
     try {
-      const { grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role);
+      let updated: HostGrantView;
+      let version: number | null;
+      try {
+        ({ grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role));
+      } finally {
+        endMutation();
+      }
       let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
@@ -175,8 +190,14 @@ export default function HostGrantsModal({
     const beforeEvGen = getHostGrantEventGen(host.id);
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
+    const endMutation = beginHostGrantMutation(host.id);
     try {
-      const { version } = await acp.deleteGrantWithVersion(host.id, userId);
+      let version: number | null;
+      try {
+        ({ version } = await acp.deleteGrantWithVersion(host.id, userId));
+      } finally {
+        endMutation();
+      }
       let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
