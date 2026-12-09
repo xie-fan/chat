@@ -953,6 +953,7 @@ button.danger-fill { background: var(--danger); border-color: var(--danger); col
   padding: 2px 0;
 }
 .voice-play {
+  display: inline-flex; align-items: center; justify-content: center;
   height: 28px; padding: 0 8px; border-radius: 14px; border: none; cursor: pointer;
   background: var(--green); color: var(--on-accent); flex: none; font-size: 12px;
 }

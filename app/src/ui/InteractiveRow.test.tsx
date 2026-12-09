@@ -455,14 +455,27 @@ describe("ChatView accessibility", () => {
     expect(confirmedActions.querySelector('button[aria-label="更多"]')).not.toBeNull();
   });
 
-  it("makes the checkbox the sole focusable action per row in multi-select mode with distinguishable labels", async () => {
+  it("renders nested message actions as non-interactive previews in multi-select mode with distinguishable checkbox labels", async () => {
     setState({
       me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
       conversations: [sampleConv],
       activeConv: "c1",
       messages: {
         c1: [
-          sampleMsg({ id: "m-ms-1", content: "普通文本消息" }),
+          sampleMsg({
+            id: "m-ms-1",
+            content: "普通文本消息 https://example.com/docs\n```ts\nconst x = 1;\n```",
+            reply_to_id: "m0",
+            reply_to_preview: {
+              message_id: "m0",
+              seq: 0,
+              sender_name: "Bob",
+              excerpt: "被引用的原文",
+              kind: "text",
+              deleted: false,
+            },
+            reactions: [{ emoji: "👍", count: 2, reacted_by_me: true }],
+          }),
           sampleMsg({
             id: "m-ms-2",
             seq: 2,
@@ -475,6 +488,36 @@ describe("ChatView accessibility", () => {
               size: 1024,
             },
           }),
+          sampleMsg({
+            id: "m-ms-3",
+            seq: 3,
+            kind: "chat_record",
+            content: "项目讨论记录",
+            record_preview: {
+              title: "项目讨论记录",
+              count: 1,
+              items: [{ sender_name: "Alice", text: "第一条摘要", kind: "text" }],
+            },
+          }),
+          sampleMsg({
+            id: "m-ms-4",
+            seq: 4,
+            kind: "meeting",
+            content: "https://meet.example.com/room-1",
+          }),
+          sampleMsg({
+            id: "m-ms-5",
+            seq: 5,
+            kind: "audio",
+            content: "[语音]",
+            attachment: {
+              id: "att-voice-1",
+              file_name: "voice.ogg",
+              mime: "audio/ogg",
+              size: 512,
+              duration_ms: 5000,
+            },
+          }),
         ],
       },
       hasMore: { c1: false },
@@ -482,8 +525,15 @@ describe("ChatView accessibility", () => {
     });
 
     const el = await mount(<ChatView />);
-    const fileBtnBefore = el.querySelector<HTMLButtonElement>("button.msg-file")!;
-    expect(fileBtnBefore.getAttribute("tabindex")).toBeNull();
+    expect(el.querySelector("a.rt-link")).not.toBeNull();
+    expect(el.querySelector("button.rt-copy")).not.toBeNull();
+    expect(el.querySelector("button.reply-quote")).not.toBeNull();
+    expect(el.querySelector("button.rx-chip")).not.toBeNull();
+    expect(el.querySelector("button.msg-file")).not.toBeNull();
+    expect(el.querySelector("button.record-card-trigger")).not.toBeNull();
+    expect(el.querySelector("button.record-more")).not.toBeNull();
+    expect(el.querySelector('[data-testid="meeting-join"]')).not.toBeNull();
+    expect(el.querySelector("button.voice-play")).not.toBeNull();
 
     const moreBtn = el.querySelector<HTMLButtonElement>(
       '[data-testid="msg-hover-actions"] button[aria-label="更多"]',
@@ -496,18 +546,22 @@ describe("ChatView accessibility", () => {
     });
 
     // Multi-select mode active: hover actions hidden, msg-row NOT inert (content stays in a11y tree),
-    // nested interactive controls removed from Tab order, checkboxes have distinguishable labels + aria-describedby
+    // zero interactive elements remain inside any .msg-row, checkboxes have distinguishable labels + aria-describedby
+    const NESTED_INTERACTIVE =
+      'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [tabindex]';
     expect(el.querySelector('[data-testid="msg-hover-actions"]')).toBeNull();
     const wraps = [...el.querySelectorAll<HTMLElement>(".ms-wrap.on")];
-    expect(wraps.length).toBe(2);
-    for (const wrap of wraps) {
+    expect(wraps.length).toBe(5);
+    for (const [idx, wrap] of wraps.entries()) {
       const cb = wrap.querySelector<HTMLInputElement>('[data-testid="ms-checkbox"]')!;
       expect(cb).not.toBeNull();
       expect(cb.getAttribute("tabindex")).toBeNull();
-      expect(cb.disabled).toBe(false);
+      // meeting 消息（idx === 3）不可多选转发，其余均可选
+      expect(cb.disabled).toBe(idx === 3);
       expect(cb.readOnly).toBe(false);
       const row = wrap.querySelector<HTMLElement>(".msg-row")!;
       expect(row.hasAttribute("inert")).toBe(false);
+      expect(row.querySelectorAll(NESTED_INTERACTIVE).length).toBe(0);
       const describedId = cb.getAttribute("aria-describedby")!;
       expect(describedId).toBeTruthy();
       expect(wrap.querySelector(`#${CSS.escape(describedId)}`)).toBe(
@@ -515,8 +569,18 @@ describe("ChatView accessibility", () => {
       );
     }
 
-    const fileBtnDuring = el.querySelector<HTMLButtonElement>("button.msg-file")!;
-    expect(fileBtnDuring.getAttribute("tabindex")).toBe("-1");
+    // Content previews remain visible in DOM / accessibility tree as non-interactive elements
+    expect(el.querySelector("span.rt-link")?.textContent).toContain("https://example.com/docs");
+    expect(el.querySelector("div.reply-quote")?.textContent).toContain("被引用的原文");
+    expect(el.querySelector("span.rx-chip")?.textContent).toContain("👍");
+    const filePreviewDuring = el.querySelector<HTMLElement>("div.msg-file")!;
+    expect(filePreviewDuring).not.toBeNull();
+    expect(filePreviewDuring.textContent).toContain("spec.pdf");
+    expect(el.querySelector('[data-testid="record-card"]')?.textContent).toContain("项目讨论记录");
+    expect(el.querySelector('[data-testid="meeting-card"]')?.textContent).toContain(
+      "https://meet.example.com/room-1",
+    );
+    expect(el.querySelector("span.voice-play")?.textContent).toBe("语音");
 
     const cbs = [...el.querySelectorAll<HTMLInputElement>('[data-testid="ms-checkbox"]')];
     expect(cbs[0].getAttribute("aria-label")).toContain("Alice");
@@ -550,20 +614,23 @@ describe("ChatView accessibility", () => {
     expect(cbs[1].checked).toBe(false);
     expect(countEl()).toBe("已选 1 条");
 
-    // Clicking the row body (nested file button) still toggles selection via capture
+    // Clicking the row body (non-interactive file preview) still toggles selection via capture
     await act(async () => {
-      fileBtnDuring.click();
+      filePreviewDuring.click();
     });
     expect(cbs[1].checked).toBe(true);
     expect(countEl()).toBe("已选 2 条");
 
-    // Exiting multi-select restores nested button's original tabindex
+    // Exiting multi-select restores interactive controls
     const cancelBtn = el.querySelector<HTMLButtonElement>('[data-testid="ms-cancel"]')!;
     await act(async () => {
       cancelBtn.click();
     });
     expect(el.querySelector('[data-testid="ms-bar"]')).toBeNull();
-    expect(el.querySelector<HTMLButtonElement>("button.msg-file")!.getAttribute("tabindex")).toBeNull();
+    expect(el.querySelector("a.rt-link")).not.toBeNull();
+    expect(el.querySelector("button.msg-file")).not.toBeNull();
+    expect(el.querySelector("button.record-card-trigger")).not.toBeNull();
+    expect(el.querySelector("button.voice-play")).not.toBeNull();
   });
 
   it("targets outgoing bubble focus-visible styles to focusable buttons rather than .record-card shell", async () => {

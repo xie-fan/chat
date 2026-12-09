@@ -28,6 +28,7 @@ export default function PollCard({
   busy,
   setBusy,
   onErr,
+  interactive = true,
 }: {
   m: MessageView;
   conv: ConversationView;
@@ -35,6 +36,7 @@ export default function PollCard({
   busy: boolean;
   setBusy: (v: boolean) => void;
   onErr: (msg: string | null) => void;
+  interactive?: boolean;
 }) {
   const s = useApp();
   const p = m.poll;
@@ -142,18 +144,12 @@ export default function PollCard({
         const mine = mySet.has(o.id);
         const pct =
           p.total_voters > 0 ? Math.round((o.count / p.total_voters) * 100) : 0;
-        return (
-          <button
-            key={o.id}
-            className={`poll-opt ${mine ? "mine" : ""}`}
-            disabled={busy || closed}
-            title={
-              !p.anonymous && o.voters.length > 0
-                ? o.voters.map(nameOf).join("、")
-                : undefined
-            }
-            onClick={() => toggle(o.id)}
-          >
+        const optTitle =
+          !p.anonymous && o.voters.length > 0
+            ? o.voters.map(nameOf).join("、")
+            : undefined;
+        const optContent = (
+          <>
             <span className="poll-fill" style={{ width: `${pct}%` }} />
             <span className="poll-label">
               {p.allow_multiple ? (mine ? "☑" : "☐") : mine ? "●" : "○"} {o.label}
@@ -161,6 +157,25 @@ export default function PollCard({
             <span className="poll-count">
               {o.count} 票{p.total_voters > 0 ? ` ${pct}%` : ""}
             </span>
+          </>
+        );
+        if (!interactive) {
+          return (
+            <div key={o.id} className={`poll-opt ${mine ? "mine" : ""}`} title={optTitle}>
+              {optContent}
+            </div>
+          );
+        }
+        return (
+          <button
+            key={o.id}
+            type="button"
+            className={`poll-opt ${mine ? "mine" : ""}`}
+            disabled={busy || closed}
+            title={optTitle}
+            onClick={() => toggle(o.id)}
+          >
+            {optContent}
           </button>
         );
       })}
@@ -170,10 +185,11 @@ export default function PollCard({
           <span className="muted">已关闭</span>
         ) : expired ? (
           <span className="muted">已截止</span>
-        ) : (
+        ) : interactive ? (
           <>
             {mySet.size > 0 && (
               <button
+                type="button"
                 className="poll-act"
                 disabled={busy}
                 onClick={() => void submit([])}
@@ -183,6 +199,7 @@ export default function PollCard({
             )}
             {canClose && (
               <button
+                type="button"
                 className="poll-act"
                 disabled={busy}
                 onClick={() => void close()}
@@ -191,7 +208,7 @@ export default function PollCard({
               </button>
             )}
           </>
-        )}
+        ) : null}
       </div>
     </div>
   );

@@ -12,7 +12,15 @@ function pauseOthers(mine: HTMLAudioElement) {
   current = mine;
 }
 
-export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView; recalledUrl?: string }) {
+export default function AudioBubble({
+  att,
+  recalledUrl,
+  interactive = true,
+}: {
+  att: AttachmentView;
+  recalledUrl?: string;
+  interactive?: boolean;
+}) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const acquiring = useRef(false);
   const access = useAttachmentAccess(att.recalled ? undefined : att.id);
@@ -81,15 +89,19 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
 
   return (
     <div className="voice-bubble" style={{ width: audioBubbleWidth(duration) }} data-voice="1">
-      <button
-        type="button"
-        className="voice-play"
-        aria-label={playing ? "暂停语音" : "播放语音"}
-        title={error ? "语音暂时无法播放，请重试" : undefined}
-        onClick={() => void toggle()}
-      >
-        {playing ? "暂停" : "播放"}
-      </button>
+      {interactive ? (
+        <button
+          type="button"
+          className="voice-play"
+          aria-label={playing ? "暂停语音" : "播放语音"}
+          title={error ? "语音暂时无法播放，请重试" : undefined}
+          onClick={() => void toggle()}
+        >
+          {playing ? "暂停" : "播放"}
+        </button>
+      ) : (
+        <span className="voice-play">语音</span>
+      )}
       <span className="voice-track" aria-hidden>
         <i style={{ width: `${Math.min(100, progress * 100)}%` }} />
       </span>

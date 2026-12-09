@@ -11,6 +11,7 @@ export interface SubagentRefPillsProps {
   refs: SubagentRefView[];
   liveRuns?: SubagentRunView[];
   onOpenSubagent: (ref: SubagentRefView) => void;
+  interactive?: boolean;
 }
 
 /** 紧贴主管最终回复下方的极简紧凑小标签（替代占屏大卡片） */
@@ -18,6 +19,7 @@ export const SubagentRefPills = memo(function SubagentRefPills({
   refs,
   liveRuns,
   onOpenSubagent,
+  interactive = true,
 }: SubagentRefPillsProps) {
   if (!refs || refs.length === 0) return null;
 
@@ -50,12 +52,16 @@ export const SubagentRefPills = memo(function SubagentRefPills({
         const headLabel = headParts.join(" · ");
         const tailLabel = elapsed || meta.label;
 
-        if (!item.can_drill_down) {
+        if (!item.can_drill_down || !interactive) {
           return (
             <span
               key={item.run_id}
-              className={`sup-ref-pill is-locked tone-${meta.tone}`}
-              title="需获得该主机 Viewer 及以上授权方可查看详情"
+              className={`sup-ref-pill${!item.can_drill_down ? " is-locked" : ""} tone-${meta.tone}`}
+              title={
+                !item.can_drill_down
+                  ? "需获得该主机 Viewer 及以上授权方可查看详情"
+                  : undefined
+              }
             >
               <i
                 className={`sup-ref-dot${active ? " is-pulse" : ""}`}

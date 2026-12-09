@@ -160,7 +160,15 @@ export function openExternal(url: string) {
     .catch(() => window.open(url, "_blank", "noopener,noreferrer"));
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  interactive = true,
+}: {
+  lang: string;
+  code: string;
+  interactive?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const copy = async () => {
@@ -189,12 +197,16 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
   return (
     <div className="rt-block">
-      <div className="rt-block-head">
-        {lang && <span className="rt-lang">{lang}</span>}
-        <button type="button" className="rt-copy" onClick={() => void copy()}>
-          {copied ? "已复制" : "复制"}
-        </button>
-      </div>
+      {(lang || interactive) && (
+        <div className="rt-block-head">
+          {lang && <span className="rt-lang">{lang}</span>}
+          {interactive && (
+            <button type="button" className="rt-copy" onClick={() => void copy()}>
+              {copied ? "已复制" : "复制"}
+            </button>
+          )}
+        </div>
+      )}
       <pre>
         <code>{code}</code>
       </pre>
@@ -202,13 +214,21 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export default function RichText({ text, mentions = false }: { text: string; mentions?: MentionNames }) {
+export default function RichText({
+  text,
+  mentions = false,
+  interactive = true,
+}: {
+  text: string;
+  mentions?: MentionNames;
+  interactive?: boolean;
+}) {
   return (
     <>
       {tokenize(text, { mentions }).map((tok, i) => {
         switch (tok.t) {
           case "link":
-            return (
+            return interactive ? (
               <a
                 key={i}
                 className="rt-link"
@@ -224,6 +244,10 @@ export default function RichText({ text, mentions = false }: { text: string; men
               >
                 {shortUrl(tok.url)}
               </a>
+            ) : (
+              <span key={i} className="rt-link" title={tok.url}>
+                {shortUrl(tok.url)}
+              </span>
             );
           case "code":
             return (
@@ -232,7 +256,7 @@ export default function RichText({ text, mentions = false }: { text: string; men
               </code>
             );
           case "block":
-            return <CodeBlock key={i} lang={tok.lang} code={tok.code} />;
+            return <CodeBlock key={i} lang={tok.lang} code={tok.code} interactive={interactive} />;
           case "mention":
             return (
               <span key={i} className="mt">

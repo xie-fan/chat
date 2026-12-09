@@ -7,6 +7,7 @@ export interface ApprovalInlineBarProps {
   canOperate: boolean;
   onResolve: (approval: SupervisorApprovalView, decision: ApprovalDecision) => Promise<void>;
   onOpenSubagent?: (runId: string, approval: SupervisorApprovalView) => void;
+  interactive?: boolean;
 }
 
 const LONG_CMD_THRESHOLD = 56;
@@ -40,6 +41,7 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
   canOperate,
   onResolve,
   onOpenSubagent,
+  interactive = true,
 }: ApprovalInlineBarProps) {
   const [busy, setBusy] = useState<ApprovalDecision | null>(null);
   const [err, setErr] = useState("");
@@ -93,7 +95,7 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
           {approval.decided_by_name && (
             <span className="sup-appr-by">（由 {approval.decided_by_name} 处理）</span>
           )}
-          {isLongCmd && (
+          {interactive && isLongCmd && (
             <button
               type="button"
               className="sup-step-link"
@@ -102,12 +104,12 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
               {expanded ? "收起" : "展开全文"}
             </button>
           )}
-          {cmdText && (
+          {interactive && cmdText && (
             <button type="button" className="sup-step-link" onClick={triggerCopy}>
               {copied ? "已复制" : "复制"}
             </button>
           )}
-          {approval.subagent_run_id && onOpenSubagent && allowButtons && (
+          {interactive && approval.subagent_run_id && onOpenSubagent && allowButtons && (
             <button
               type="button"
               className="sup-step-link"
@@ -161,36 +163,40 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
             {cmdText}
           </code>
         )}
-        <span className="sup-appr-tools">
-          {isLongCmd && (
-            <button
-              type="button"
-              className="sup-step-link"
-              onClick={() => setExpanded((v) => !v)}
-            >
-              {expanded ? "收起" : "展开全文"}
-            </button>
-          )}
-          {cmdText && (
-            <button type="button" className="sup-step-link" onClick={triggerCopy}>
-              {copied ? "已复制" : "复制"}
-            </button>
-          )}
-          {approval.subagent_run_id && onOpenSubagent && allowButtons && (
-            <button
-              type="button"
-              className="sup-step-link"
-              onClick={() => onOpenSubagent(approval.subagent_run_id!, approval)}
-            >
-              查看↗
-            </button>
-          )}
-        </span>
+        {interactive && (
+          <span className="sup-appr-tools">
+            {isLongCmd && (
+              <button
+                type="button"
+                className="sup-step-link"
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? "收起" : "展开全文"}
+              </button>
+            )}
+            {cmdText && (
+              <button type="button" className="sup-step-link" onClick={triggerCopy}>
+                {copied ? "已复制" : "复制"}
+              </button>
+            )}
+            {approval.subagent_run_id && onOpenSubagent && allowButtons && (
+              <button
+                type="button"
+                className="sup-step-link"
+                onClick={() => onOpenSubagent(approval.subagent_run_id!, approval)}
+              >
+                查看↗
+              </button>
+            )}
+          </span>
+        )}
       </div>
 
       {expanded && cmdText && <pre className="sup-appr-cmd-full">{cmdText}</pre>}
 
-      {allowButtons ? (
+      {!interactive ? (
+        <span className="sup-appr-readonly">待审批</span>
+      ) : allowButtons ? (
         <div className="sup-appr-btns">
           <button
             type="button"

@@ -1,5 +1,5 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
   applyApprovalUpdated,
@@ -660,40 +660,6 @@ export default function ChatView() {
   const msMode = !!ms && !!conv && ms.convId === conv.id;
   const readonly = !!conv && isReadonlyDm(conv, s);
   const fileDropBlocked = !!(readonly || msMode || s.editingMessage);
-
-  // 多选态仅禁用 .msg-row 内嵌套交互控件的 Tab 焦点，不设 inert，避免把消息正文与附件名移出无障碍树
-  useLayoutEffect(() => {
-    const container = scrollRef.current;
-    if (!msMode || !container) return;
-    const INTERACTIVE =
-      "a[href], button, input, select, textarea, summary, audio[controls], video[controls], [tabindex]";
-    const PREV_ATTR = "data-ms-prev-tabindex";
-    const NONE = "__none__";
-    const disableNested = () => {
-      for (const row of container.querySelectorAll<HTMLElement>(".msg-row")) {
-        for (const el of row.querySelectorAll<HTMLElement>(INTERACTIVE)) {
-          if (!el.hasAttribute(PREV_ATTR)) {
-            el.setAttribute(PREV_ATTR, el.getAttribute("tabindex") ?? NONE);
-          }
-          if (el.getAttribute("tabindex") !== "-1") {
-            el.setAttribute("tabindex", "-1");
-          }
-        }
-      }
-    };
-    disableNested();
-    const obs = new MutationObserver(disableNested);
-    obs.observe(container, { childList: true, subtree: true });
-    return () => {
-      obs.disconnect();
-      for (const el of container.querySelectorAll<HTMLElement>(`[${PREV_ATTR}]`)) {
-        const prev = el.getAttribute(PREV_ATTR);
-        el.removeAttribute(PREV_ATTR);
-        if (!prev || prev === NONE) el.removeAttribute("tabindex");
-        else el.setAttribute("tabindex", prev);
-      }
-    };
-  }, [msMode, msgs]);
   const recordDead = (outerId: string) => !!msgs.find((x) => x.id === outerId)?.deleted_at;
   const current = (token: object | null) => token != null && token === viewOwner.current && gen === session() && getState().activeConv === conv?.id;
 
@@ -2642,7 +2608,7 @@ export default function ChatView() {
                         data-testid="msg-tombstone"
                       >
                         {tombstoneText(m, { meId: s.me?.id, convType: conv.kind })}
-                        {(() => {
+                        {!msMode && (() => {
                           // MM2：本地留有原文且在 15 分钟窗口内 → 「重新编辑」
                           const entry = reedits.find(
                             (e) => e.message_id === m.id && reeditFresh(e),
@@ -2676,25 +2642,34 @@ export default function ChatView() {
                         {m.forwarded_from && (
                           <div className="fwd-from">转发自 {m.forwarded_from}</div>
                         )}
-                        {(m.reply_to_preview || m.reply_to_id) && (
-                          <button
-                            type="button"
-                            className="reply-quote"
-                            onClick={() => m.reply_to_preview && jumpPreview(m.reply_to_preview)}
-                          >
-                            <span className="rq-name">
-                              {m.reply_to_preview?.sender_name || "回复"}
-                            </span>
-                            <span className="rq-text">
-                              {quoteBodyText(m.reply_to_preview, {
-                                forwarded: !!m.forwarded_from,
-                                kindFallback: m.reply_to_preview
-                                  ? kindLabel(m.reply_to_preview.kind)
-                                  : undefined,
-                              })}
-                            </span>
-                          </button>
-                        )}
+                        {(m.reply_to_preview || m.reply_to_id) && (() => {
+                          const quoteInner = (
+                            <>
+                              <span className="rq-name">
+                                {m.reply_to_preview?.sender_name || "回复"}
+                              </span>
+                              <span className="rq-text">
+                                {quoteBodyText(m.reply_to_preview, {
+                                  forwarded: !!m.forwarded_from,
+                                  kindFallback: m.reply_to_preview
+                                    ? kindLabel(m.reply_to_preview.kind)
+                                    : undefined,
+                                })}
+                              </span>
+                            </>
+                          );
+                          return msMode ? (
+                            <div className="reply-quote">{quoteInner}</div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="reply-quote"
+                              onClick={() => m.reply_to_preview && jumpPreview(m.reply_to_preview)}
+                            >
+                              {quoteInner}
+                            </button>
+                          );
+                        })()}
                         {m.attachment &&
                           m.kind === "image" &&
                           (() => {
@@ -2708,18 +2683,22 @@ export default function ChatView() {
                                 recalledUrl={reuseUrls[att.id]}
                                 style={style}
                                 data-own-action
-                                onClick={() => openPreview(att, m)}
+                                onClick={msMode ? undefined : () => openPreview(att, m)}
                                 fallback={<div className="msg-img-ph" style={style} aria-label={att.file_name}>🖼</div>}
                               />
                             );
                           })()}
                         {m.attachment && m.kind === "audio" && (
-                          <AudioBubble att={m.attachment} recalledUrl={reuseUrls[m.attachment.id]} />
+                          <AudioBubble
+                            att={m.attachment}
+                            recalledUrl={reuseUrls[m.attachment.id]}
+                            interactive={!msMode}
+                          />
                         )}
                         {m.attachment &&
                           m.kind === "file" &&
-                          (m.attachment.recalled ? (
-                            // 复用在途的撤回件继续通过原草稿的预览入口查看，撤回气泡本身不可交互
+                          (m.attachment.recalled || msMode ? (
+                            // 复用在途的撤回件与多选态均渲染为非交互预览，不向读屏暴露失效按钮
                             <div className="msg-file" data-own-action>
                               <span className="file-ic">📄</span>
                               <span className="file-meta">
@@ -2742,11 +2721,12 @@ export default function ChatView() {
                             </button>
                           ))}
                         {m.kind === "chat_record" ? (
-                          // MF2 聊天记录卡片：点按/回车开查看页；⋯ 开动作面板（无长按菜单）
+                          // MF2 聊天记录卡片：点按/回车开查看页；⋯ 开动作面板（多选态降级为非交互预览）
                           <ChatRecordCard
                             m={m}
                             onOpen={() => openRecord(m)}
                             onMore={() => openSheet(m)}
+                            interactive={!msMode}
                           />
                         ) : m.kind === "meeting" ? (
                           <div className="meeting-card" data-testid="meeting-card">
@@ -2754,30 +2734,33 @@ export default function ChatView() {
                             <div className="meeting-card-link" title={m.content}>
                               {parseMeetingUrl(m.content) ?? m.content}
                             </div>
-                            <div className="meeting-card-actions">
-                              <button
-                                type="button"
-                                className="primary"
-                                data-testid="meeting-join"
-                                onClick={() => {
-                                  const u = parseMeetingUrl(m.content);
-                                  if (u) openExternal(u);
-                                }}
-                              >
-                                加入
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="meeting-copy"
-                                onClick={() => void copyPlainText(m.content)}
-                              >
-                                复制链接
-                              </button>
-                            </div>
+                            {!msMode && (
+                              <div className="meeting-card-actions">
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  data-testid="meeting-join"
+                                  onClick={() => {
+                                    const u = parseMeetingUrl(m.content);
+                                    if (u) openExternal(u);
+                                  }}
+                                >
+                                  加入
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="meeting-copy"
+                                  onClick={() => void copyPlainText(m.content)}
+                                >
+                                  复制链接
+                                </button>
+                              </div>
+                            )}
                           </div>
                         ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
                           <ApprovalInlineBar
                             approval={m.supervisor_approval}
+                            interactive={!msMode}
                             canOperate={
                               isLocalAcpHost(
                                 m.supervisor_approval.host_id ??
@@ -2810,14 +2793,16 @@ export default function ChatView() {
                               setPollBusy((b) => ({ ...b, [m.id]: v }))
                             }
                             onErr={setMutErr}
+                            interactive={!msMode}
                           />
                         ) : (
                           showText(m) &&
                             (isSupervisorMsg && !m.forwarded_from && m.mentions.length === 0 ? (
-                              <AcpMarkdown text={m.content} />
+                              <AcpMarkdown text={m.content} interactive={!msMode} />
                             ) : (
                               <RichText
                                 text={m.content}
+                                interactive={!msMode}
                                 mentions={m.forwarded_from || !m.mentions.length ? false : new Set(
                                   members.filter(({ user }) => m.mentions.includes(user.id)).map(({ user }) => user.username),
                                 )}
@@ -2843,6 +2828,7 @@ export default function ChatView() {
                       <SubagentRefPills
                         refs={visibleSubagentRefs}
                         liveRuns={s.subagentRuns}
+                        interactive={!msMode}
                         onOpenSubagent={(ref) =>
                           setSupDrawer({
                             open: true,
@@ -2856,29 +2842,44 @@ export default function ChatView() {
                     )}
                     {(m.reactions?.length ?? 0) > 0 && (
                       <div className="reactions">
-                        {m.reactions!.map((r) => (
-                          <button
-                            key={r.emoji}
-                            className={`rx-chip ${r.reacted_by_me ? "me" : ""}`}
-                            disabled={!!s.reactionPending[`${m.id}:${r.emoji}`]}
-                            title={r.reacted_by_me ? "取消表态" : "表态"}
-                            onClick={() => void toggleReaction(m, r.emoji)}
-                          >
-                            {r.emoji}
-                            <span className="rx-count">{r.count}</span>
-                          </button>
-                        ))}
+                        {m.reactions!.map((r) =>
+                          msMode ? (
+                            <span
+                              key={r.emoji}
+                              className={`rx-chip ${r.reacted_by_me ? "me" : ""}`}
+                            >
+                              {r.emoji}
+                              <span className="rx-count">{r.count}</span>
+                            </span>
+                          ) : (
+                            <button
+                              key={r.emoji}
+                              type="button"
+                              className={`rx-chip ${r.reacted_by_me ? "me" : ""}`}
+                              disabled={!!s.reactionPending[`${m.id}:${r.emoji}`]}
+                              title={r.reacted_by_me ? "取消表态" : "表态"}
+                              onClick={() => void toggleReaction(m, r.emoji)}
+                            >
+                              {r.emoji}
+                              <span className="rx-count">{r.count}</span>
+                            </button>
+                          ),
+                        )}
                       </div>
                     )}
                     {pending && m.send_error && (
                       <div className="send-fail">
                         <span>发送失败：{m.send_error}</span>
-                        <button type="button" onClick={() => retrySend(m.id.slice("client:".length))}>
-                          重试
-                        </button>
-                        <button type="button" onClick={() => discardSend(m.id.slice("client:".length))}>
-                          删除
-                        </button>
+                        {!msMode && (
+                          <>
+                            <button type="button" onClick={() => retrySend(m.id.slice("client:".length))}>
+                              重试
+                            </button>
+                            <button type="button" onClick={() => discardSend(m.id.slice("client:".length))}>
+                              删除
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>

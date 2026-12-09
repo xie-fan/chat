@@ -27,13 +27,42 @@ export function ChatRecordCard({
   m,
   onOpen,
   onMore,
+  interactive = true,
 }: {
   m: MessageView;
   onOpen: () => void;
   onMore: () => void;
+  interactive?: boolean;
 }) {
   const title = recordTitle(m);
   const lines = recordCardLines(m.record_preview);
+  const body = (
+    <>
+      <div className="rc-title" title={title}>
+        {title}
+      </div>
+      <div className="rc-lines">
+        {lines.map((l, i) => (
+          <div key={i} className="rc-line">
+            <span className="rc-sender">{l.sender}</span>
+            <span className="rc-sep">：</span>
+            <span className="rc-text">{l.text}</span>
+          </div>
+        ))}
+      </div>
+      <div className="rc-divider" />
+      <div className="rc-foot">
+        <span className="rc-tag">聊天记录</span>
+      </div>
+    </>
+  );
+  if (!interactive) {
+    return (
+      <div className="record-card" data-testid="record-card" data-own-action="">
+        {body}
+      </div>
+    );
+  }
   return (
     <InteractiveRow
       className="record-card"
@@ -60,22 +89,7 @@ export function ChatRecordCard({
         </button>
       }
     >
-      <div className="rc-title" title={title}>
-        {title}
-      </div>
-      <div className="rc-lines">
-        {lines.map((l, i) => (
-          <div key={i} className="rc-line">
-            <span className="rc-sender">{l.sender}</span>
-            <span className="rc-sep">：</span>
-            <span className="rc-text">{l.text}</span>
-          </div>
-        ))}
-      </div>
-      <div className="rc-divider" />
-      <div className="rc-foot">
-        <span className="rc-tag">聊天记录</span>
-      </div>
+      {body}
     </InteractiveRow>
   );
 }
