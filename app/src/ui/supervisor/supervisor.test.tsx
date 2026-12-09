@@ -1376,4 +1376,113 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(updateSpy).not.toHaveBeenCalled();
     expect(savedLocalCalls.length).toBe(0);
   });
+
+  it("rolls back local SQLite config when server supervisor update fails", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const savedLocalCalls: Record<string, unknown>[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: null,
+          model: "",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          api_base_url: "",
+          api_key: "",
+        };
+      }
+      if (cmd === "host_set_supervisor_config") {
+        const cfg = (args?.config ?? {}) as Record<string, unknown>;
+        savedLocalCalls.push(cfg);
+        return cfg;
+      }
+      return [];
+    });
+    const updateSpy = vi
+      .spyOn(supervisors, "update")
+      .mockRejectedValue(new Error("server rejected driver update"));
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const driverSelect = el.querySelector('select[id$="-driver"]') as HTMLSelectElement;
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setSelect.call(driverSelect, "builtin_api");
+      driverSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(el.textContent).toContain("server rejected driver update");
+    expect(savedLocalCalls.length).toBe(2);
+    expect(savedLocalCalls[0].driver_kind).toBe("builtin_api");
+    expect(savedLocalCalls[1].driver_kind).toBe("acp_cli");
+  });
+
+  it("preserves unset api_timeout_secs and api_max_steps when saving in acp_cli mode", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const savedLocalCalls: Record<string, unknown>[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: null,
+          model: "",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          api_base_url: "",
+          api_key: "",
+        };
+      }
+      if (cmd === "host_set_supervisor_config") {
+        const cfg = (args?.config ?? {}) as Record<string, unknown>;
+        savedLocalCalls.push(cfg);
+        return cfg;
+      }
+      return [];
+    });
+    vi.spyOn(supervisors, "update").mockResolvedValue({ ...baseSup, driver_kind: "acp_cli" });
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(savedLocalCalls.length).toBe(1);
+    expect(savedLocalCalls[0].driver_kind).toBe("acp_cli");
+    expect(savedLocalCalls[0].api_timeout_secs).toBeUndefined();
+    expect(savedLocalCalls[0].api_max_steps).toBeUndefined();
+  });
 });

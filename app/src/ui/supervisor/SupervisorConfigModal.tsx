@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { acp, supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
@@ -59,8 +59,6 @@ const DEFAULT_LOCAL_CFG: SupervisorLocalConfig = {
   approval_timeout_secs: 600,
   api_base_url: "",
   api_key: "",
-  api_timeout_secs: 120,
-  api_max_steps: 16,
 };
 
 interface IdentityDraft {
@@ -146,6 +144,7 @@ export default function SupervisorConfigModal({
 
   // ---- Local SQLite states (desktop local host only) ----
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
+  const persistedLocalCfgRef = useRef<SupervisorLocalConfig | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
   const [mcpPrefixInput, setMcpPrefixInput] = useState("");
   const [agents, setAgents] = useState<LocalAgent[]>([]);
@@ -230,7 +229,9 @@ export default function SupervisorConfigModal({
     const perms = pick<PermissionRuleView[]>(7, []);
 
     if (results[0].status === "fulfilled") {
-      setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
+      const mergedLocal = { ...DEFAULT_LOCAL_CFG, ...cfg };
+      persistedLocalCfgRef.current = mergedLocal;
+      setLocalCfg(mergedLocal);
       setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
     }
     if (results[1].status === "fulfilled") setAgents(ags);
@@ -338,11 +339,21 @@ export default function SupervisorConfigModal({
     }
     setBusy(true);
     try {
+      const prevPersistedLocal = persistedLocalCfgRef.current;
+      let savedLocal: SupervisorLocalConfig | null = null;
       if (isLocal) {
         const prefixes = mcpPrefixInput
           .split(",")
           .map((x) => x.trim())
           .filter(Boolean);
+        const normalizedApiTimeout =
+          typeof localCfg.api_timeout_secs === "number" && Number.isFinite(localCfg.api_timeout_secs)
+            ? Math.min(600, Math.max(10, Math.round(localCfg.api_timeout_secs)))
+            : undefined;
+        const normalizedApiMaxSteps =
+          typeof localCfg.api_max_steps === "number" && Number.isFinite(localCfg.api_max_steps)
+            ? Math.min(64, Math.max(1, Math.round(localCfg.api_max_steps)))
+            : undefined;
         const nextLocal: SupervisorLocalConfig = {
           ...localCfg,
           driver_kind: driverKind,
@@ -350,36 +361,50 @@ export default function SupervisorConfigModal({
           allowed_global_mcp_prefixes: prefixes,
           api_base_url: trimmedBaseUrl,
           api_key: (localCfg.api_key ?? "").trim(),
-          api_timeout_secs: Math.min(600, Math.max(10, Number(localCfg.api_timeout_secs) || 120)),
-          api_max_steps: Math.min(64, Math.max(1, Number(localCfg.api_max_steps) || 16)),
+          api_timeout_secs: normalizedApiTimeout,
+          api_max_steps: normalizedApiMaxSteps,
         };
-        const saved = await hostBridge.setSupervisorConfig(nextLocal);
-        setLocalCfg(saved);
+        savedLocal = await hostBridge.setSupervisorConfig(nextLocal);
       }
       let savedSup: SupervisorView | null = existing;
       if (isOwner) {
-        if (!existing) {
-          savedSup = await supervisorsApi.create(host.id, {
-            username: username.trim(),
-            display_name: displayName.trim() || `${host.name} 主管`,
-            driver_kind: driverKind,
-            trigger_policy: triggerPolicy,
-            profile_md: profileMd,
-            billing_mode: billingMode,
-          });
-          upsertSupInStore(savedSup);
-        } else {
-          savedSup = await supervisorsApi.update(existing.bot_user_id, {
-            display_name: displayName.trim() || existing.display_name,
-            driver_kind: driverKind,
-            trigger_policy: triggerPolicy,
-            allowed_sender_ids: allowedSenders,
-            max_hop_depth: maxHopDepth,
-            profile_md: profileMd,
-            disabled,
-          });
-          upsertSupInStore(savedSup);
+        try {
+          if (!existing) {
+            savedSup = await supervisorsApi.create(host.id, {
+              username: username.trim(),
+              display_name: displayName.trim() || `${host.name} 主管`,
+              driver_kind: driverKind,
+              trigger_policy: triggerPolicy,
+              profile_md: profileMd,
+              billing_mode: billingMode,
+            });
+            upsertSupInStore(savedSup);
+          } else {
+            savedSup = await supervisorsApi.update(existing.bot_user_id, {
+              display_name: displayName.trim() || existing.display_name,
+              driver_kind: driverKind,
+              trigger_policy: triggerPolicy,
+              allowed_sender_ids: allowedSenders,
+              max_hop_depth: maxHopDepth,
+              profile_md: profileMd,
+              disabled,
+            });
+            upsertSupInStore(savedSup);
+          }
+        } catch (serverErr) {
+          if (savedLocal && prevPersistedLocal) {
+            try {
+              await hostBridge.setSupervisorConfig(prevPersistedLocal);
+            } catch {
+              // Best-effort rollback; still surface the original server error.
+            }
+          }
+          throw serverErr;
         }
+      }
+      if (savedLocal) {
+        persistedLocalCfgRef.current = savedLocal;
+        setLocalCfg(savedLocal);
       }
       setNotice("主管配置已保存");
     } catch (e) {
@@ -1051,13 +1076,15 @@ export default function SupervisorConfigModal({
                             type="number"
                             min={10}
                             max={600}
-                            value={localCfg.api_timeout_secs ?? 120}
-                            onChange={(e) =>
+                            placeholder="120（留空读环境变量）"
+                            value={localCfg.api_timeout_secs ?? ""}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
                               setLocalCfg({
                                 ...localCfg,
-                                api_timeout_secs: Number(e.target.value) || 120,
-                              })
-                            }
+                                api_timeout_secs: raw === "" ? undefined : Number(raw),
+                              });
+                            }}
                           />
                         </div>
                       </div>
@@ -1069,13 +1096,15 @@ export default function SupervisorConfigModal({
                             type="number"
                             min={1}
                             max={64}
-                            value={localCfg.api_max_steps ?? 16}
-                            onChange={(e) =>
+                            placeholder="16（留空读环境变量）"
+                            value={localCfg.api_max_steps ?? ""}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
                               setLocalCfg({
                                 ...localCfg,
-                                api_max_steps: Number(e.target.value) || 16,
-                              })
-                            }
+                                api_max_steps: raw === "" ? undefined : Number(raw),
+                              });
+                            }}
                           />
                         </div>
                         <div className="sup-field">
