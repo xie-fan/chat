@@ -363,6 +363,17 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
       ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
     });
 
+    it("meets >= 3:1 (WCAG 2.2 SC 1.4.11) for --pending-outline against --bg-canvas and --bg-app", () => {
+      const pendingOutline = color("--pending-outline");
+      expect(pendingOutline.a, `${theme}/${accent}: --pending-outline must be opaque`).toBe(1);
+      for (const surface of ["--bg-canvas", "--bg-app"] as const) {
+        expect(
+          contrastRatio(pendingOutline, color(surface)),
+          `${theme}/${accent}: --pending-outline on ${surface}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      }
+    });
+
     it("meets >= 4.5:1 for outgoing bubble secondary text (--bubble-out-muted composited on --bubble-out)", () => {
       const bubbleOut = color("--bubble-out");
       expect(
@@ -466,6 +477,11 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
     const mineMention = findRule(".msg-row.mine .mt");
     expect(mineMention?.declarations["color"]).toBe("var(--mention-mine-fg)");
     expect(mineMention?.declarations["background"]).toBe("var(--mention-mine-bg)");
+
+    const pendingBubble = findRule(".bubble.pending");
+    expect(pendingBubble?.declarations["outline"]).toContain("dashed");
+    expect(pendingBubble?.declarations["outline"]).toContain("var(--pending-outline)");
+    expect(pendingBubble?.declarations["outline"]).not.toContain("--accent-ring");
   });
 
   it("meets >= 4.5:1 for .rail-btn .badge.amber", () => {

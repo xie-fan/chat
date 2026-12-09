@@ -528,11 +528,18 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       }
     });
 
-    it("meets >= 4.5:1 for .bubble.pending meeting card text, link, and interactive Join button composited over --bg-app", () => {
+    it("keeps .bubble.pending visually distinguishable from sent bubbles (>= 3:1 dashed outline on real .msg-scroll canvas) while maintaining >= 4.5:1 text and button contrast", () => {
       setTheme(theme, accent);
 
       document.body.innerHTML = `
-        <div class="msg-scroll" style="background: var(--bg-app)">
+        <div class="msg-scroll" data-testid="msg-canvas">
+          <div class="msg-row mine">
+            <div class="msg-body">
+              <div class="bubble-wrap">
+                <div class="bubble" data-testid="sent-bubble">已发送消息</div>
+              </div>
+            </div>
+          </div>
           <div class="msg-row mine">
             <div class="msg-body">
               <div class="bubble-wrap">
@@ -551,20 +558,58 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
         </div>
       `;
 
-      const canvasBg = parseColor(resolveCssValue("var(--bg-app)"));
-      const pendingBubble = document.querySelector('[data-testid="pending-bubble"]')!;
-      const bubbleOpacity = computedOpacity(pendingBubble);
-      const pendingOutlineColor = applyOpacityOver(
-        computedColor(pendingBubble, "outlineColor"),
+      const msgCanvas = document.querySelector('[data-testid="msg-canvas"]')!;
+      const canvasBg = computedColor(msgCanvas, "backgroundColor");
+      const appBg = parseColor(resolveCssValue("var(--bg-app)"));
+      expect(
         canvasBg,
-        bubbleOpacity,
-      );
+        `${theme}/${accent}: .msg-scroll canvas must resolve to --bg-canvas`,
+      ).toEqual(parseColor(resolveCssValue("var(--bg-canvas)")));
+
+      const sentBubble = document.querySelector('[data-testid="sent-bubble"]')!;
+      const pendingBubble = document.querySelector('[data-testid="pending-bubble"]')!;
+      const sentStyle = getComputedStyle(sentBubble);
+      const pendingStyle = getComputedStyle(pendingBubble);
+
+      // Sent vs pending must be visually distinguishable (dashed high-contrast outline vs no outline)
+      expect(
+        ["", "none"],
+        `${theme}/${accent}: sent .bubble should not have a dashed pending outline`,
+      ).toContain(sentStyle.outlineStyle);
+      expect(
+        pendingStyle.outlineStyle,
+        `${theme}/${accent}: .bubble.pending must use a dashed outline`,
+      ).toBe("dashed");
+      expect(
+        pendingStyle.outlineStyle,
+        `${theme}/${accent}: .bubble.pending outlineStyle must differ from sent .bubble`,
+      ).not.toBe(sentStyle.outlineStyle);
+      expect(
+        Number.parseFloat(pendingStyle.outlineWidth),
+        `${theme}/${accent}: .bubble.pending outlineWidth must be >= 2px for crisp visibility`,
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        Number.parseFloat(pendingStyle.outlineOffset),
+        `${theme}/${accent}: .bubble.pending outlineOffset must separate outline from bubble fill`,
+      ).toBeGreaterThan(0);
+
+      const bubbleOpacity = computedOpacity(pendingBubble);
+      const pendingOutlineRaw = computedColor(pendingBubble, "outlineColor");
+      expect(
+        pendingOutlineRaw.a,
+        `${theme}/${accent}: .bubble.pending outlineColor must be opaque`,
+      ).toBe(1);
+      const pendingOutlineColor = applyOpacityOver(pendingOutlineRaw, canvasBg, bubbleOpacity);
       expect(
         pendingOutlineColor,
-        `${theme}/${accent}: .bubble.pending outlineColor must resolve to --accent-fg`,
-      ).toEqual(parseColor(resolveCssValue("var(--accent-fg)")));
+        `${theme}/${accent}: .bubble.pending outlineColor must resolve to --pending-outline`,
+      ).toEqual(parseColor(resolveCssValue("var(--pending-outline)")));
       expect(
         contrastRatio(pendingOutlineColor, canvasBg),
+        `${theme}/${accent}: .bubble.pending dashed outline vs .msg-scroll (--bg-canvas)`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      expect(
+        contrastRatio(pendingOutlineColor, appBg),
         `${theme}/${accent}: .bubble.pending dashed outline vs --bg-app`,
       ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
       const bubbleBg = applyOpacityOver(
