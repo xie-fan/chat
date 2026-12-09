@@ -61,6 +61,76 @@ const DEFAULT_LOCAL_CFG: SupervisorLocalConfig = {
   api_key: "",
 };
 
+function normalizeLocalConfig(cfg: Partial<SupervisorLocalConfig>): SupervisorLocalConfig {
+  return {
+    driver_kind: cfg.driver_kind === "builtin_api" ? "builtin_api" : "acp_cli",
+    agent_id: cfg.agent_id ?? null,
+    model: cfg.model ?? "",
+    thinking_level: cfg.thinking_level ?? DEFAULT_LOCAL_CFG.thinking_level,
+    profile_md: cfg.profile_md ?? "",
+    allowed_global_mcp_prefixes: Array.isArray(cfg.allowed_global_mcp_prefixes)
+      ? [...cfg.allowed_global_mcp_prefixes]
+      : [],
+    isolate_default_customizations:
+      cfg.isolate_default_customizations ?? DEFAULT_LOCAL_CFG.isolate_default_customizations,
+    warm_ttl_secs: cfg.warm_ttl_secs ?? DEFAULT_LOCAL_CFG.warm_ttl_secs,
+    warm_max_turns: cfg.warm_max_turns ?? DEFAULT_LOCAL_CFG.warm_max_turns,
+    max_parallel_subagents:
+      cfg.max_parallel_subagents ?? DEFAULT_LOCAL_CFG.max_parallel_subagents,
+    max_blocked_tool_calls:
+      cfg.max_blocked_tool_calls ?? DEFAULT_LOCAL_CFG.max_blocked_tool_calls,
+    approval_timeout_secs:
+      cfg.approval_timeout_secs ?? DEFAULT_LOCAL_CFG.approval_timeout_secs,
+    api_base_url: cfg.api_base_url ?? "",
+    api_key: cfg.api_key ?? "",
+    api_timeout_secs:
+      typeof cfg.api_timeout_secs === "number" && Number.isFinite(cfg.api_timeout_secs)
+        ? cfg.api_timeout_secs
+        : undefined,
+    api_max_steps:
+      typeof cfg.api_max_steps === "number" && Number.isFinite(cfg.api_max_steps)
+        ? cfg.api_max_steps
+        : undefined,
+  };
+}
+
+function areLocalConfigsEqual(a: SupervisorLocalConfig, b: SupervisorLocalConfig): boolean {
+  const na = normalizeLocalConfig(a);
+  const nb = normalizeLocalConfig(b);
+  return (
+    na.driver_kind === nb.driver_kind &&
+    na.agent_id === nb.agent_id &&
+    na.model === nb.model &&
+    na.thinking_level === nb.thinking_level &&
+    na.profile_md === nb.profile_md &&
+    na.allowed_global_mcp_prefixes.length === nb.allowed_global_mcp_prefixes.length &&
+    na.allowed_global_mcp_prefixes.every((v, i) => v === nb.allowed_global_mcp_prefixes[i]) &&
+    na.isolate_default_customizations === nb.isolate_default_customizations &&
+    na.warm_ttl_secs === nb.warm_ttl_secs &&
+    na.warm_max_turns === nb.warm_max_turns &&
+    na.max_parallel_subagents === nb.max_parallel_subagents &&
+    na.max_blocked_tool_calls === nb.max_blocked_tool_calls &&
+    na.approval_timeout_secs === nb.approval_timeout_secs &&
+    na.api_base_url === nb.api_base_url &&
+    na.api_key === nb.api_key &&
+    na.api_timeout_secs === nb.api_timeout_secs &&
+    na.api_max_steps === nb.api_max_steps
+  );
+}
+
+function formatLocalConfigSummary(cfg: SupervisorLocalConfig): string {
+  const parts = [`驱动=${driverKindLabel(cfg.driver_kind)}`, `模型=${cfg.model?.trim() || "默认"}`];
+  if (cfg.driver_kind === "builtin_api" && cfg.api_base_url?.trim()) {
+    parts.push(`API=${cfg.api_base_url.trim()}`);
+  }
+  return parts.join("，");
+}
+
+function formatServerConfigSummary(sup: SupervisorView | null): string {
+  if (!sup) return "尚未创建主管";
+  return `驱动=${driverKindLabel(sup.driver_kind)}，名称=${sup.display_name}`;
+}
+
 interface IdentityDraft {
   id?: string;
   name: string;
@@ -144,6 +214,7 @@ export default function SupervisorConfigModal({
 
   // ---- Local SQLite states (desktop local host only) ----
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
+  const [localCfgLoaded, setLocalCfgLoaded] = useState(false);
   const persistedLocalCfgRef = useRef<SupervisorLocalConfig | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
   const [mcpPrefixInput, setMcpPrefixInput] = useState("");
@@ -229,9 +300,10 @@ export default function SupervisorConfigModal({
     const perms = pick<PermissionRuleView[]>(7, []);
 
     if (results[0].status === "fulfilled") {
-      const mergedLocal = { ...DEFAULT_LOCAL_CFG, ...cfg };
+      const mergedLocal = normalizeLocalConfig(cfg);
       persistedLocalCfgRef.current = mergedLocal;
       setLocalCfg(mergedLocal);
+      setLocalCfgLoaded(true);
       setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
     }
     if (results[1].status === "fulfilled") setAgents(ags);
@@ -323,6 +395,10 @@ export default function SupervisorConfigModal({
   const handleSaveGeneral = async () => {
     setErr("");
     setNotice("");
+    if (isLocal && (!localCfgLoaded || !persistedLocalCfgRef.current)) {
+      setErr("尚未成功读取本机主管配置快照，已禁止写入本机配置，请先点击「重试」重新加载。");
+      return;
+    }
     const trimmedBaseUrl = (localCfg.api_base_url ?? "").trim();
     if (isLocal && driverKind === "builtin_api" && trimmedBaseUrl) {
       let validUrl = false;
@@ -339,9 +415,10 @@ export default function SupervisorConfigModal({
     }
     setBusy(true);
     try {
-      const prevPersistedLocal = persistedLocalCfgRef.current;
+      let prevPersistedLocal: SupervisorLocalConfig | null = null;
       let savedLocal: SupervisorLocalConfig | null = null;
       if (isLocal) {
+        prevPersistedLocal = normalizeLocalConfig(await hostBridge.getSupervisorConfig());
         const prefixes = mcpPrefixInput
           .split(",")
           .map((x) => x.trim())
@@ -364,7 +441,7 @@ export default function SupervisorConfigModal({
           api_timeout_secs: normalizedApiTimeout,
           api_max_steps: normalizedApiMaxSteps,
         };
-        savedLocal = await hostBridge.setSupervisorConfig(nextLocal);
+        savedLocal = normalizeLocalConfig(await hostBridge.setSupervisorConfig(nextLocal));
       }
       let savedSup: SupervisorView | null = existing;
       if (isOwner) {
@@ -392,11 +469,43 @@ export default function SupervisorConfigModal({
             upsertSupInStore(savedSup);
           }
         } catch (serverErr) {
+          const serverMsg = serverErr instanceof Error ? serverErr.message : String(serverErr ?? "保存失败");
           if (savedLocal && prevPersistedLocal) {
+            let currentLocal: SupervisorLocalConfig | null = null;
+            let readErrMsg = "";
             try {
-              await hostBridge.setSupervisorConfig(prevPersistedLocal);
-            } catch {
-              // Best-effort rollback; still surface the original server error.
+              currentLocal = normalizeLocalConfig(await hostBridge.getSupervisorConfig());
+            } catch (readErr) {
+              readErrMsg = readErr instanceof Error ? readErr.message : String(readErr ?? "未知错误");
+            }
+            if (!currentLocal) {
+              throw new Error(
+                `${serverMsg}。无法校验本机 SQLite 当前状态（${readErrMsg}），已跳过回滚以避免覆盖；` +
+                  `本机上次写入：${formatLocalConfigSummary(savedLocal)}；` +
+                  `服务端当前：${formatServerConfigSummary(existing)}。请刷新后核对。`,
+              );
+            }
+            if (!areLocalConfigsEqual(currentLocal, savedLocal)) {
+              persistedLocalCfgRef.current = currentLocal;
+              throw new Error(
+                `${serverMsg}。检测到本机配置在等待期间已被其他窗口修改，已跳过自动回滚以避免覆盖；` +
+                  `本机当前：${formatLocalConfigSummary(currentLocal)}；` +
+                  `服务端当前：${formatServerConfigSummary(existing)}。请刷新后核对。`,
+              );
+            }
+            try {
+              const rolledBack = normalizeLocalConfig(
+                await hostBridge.setSupervisorConfig(prevPersistedLocal),
+              );
+              persistedLocalCfgRef.current = rolledBack;
+            } catch (rollbackErr) {
+              const rollbackMsg =
+                rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr ?? "未知错误");
+              throw new Error(
+                `${serverMsg}。本机配置回滚失败（${rollbackMsg}）；` +
+                  `本机当前：${formatLocalConfigSummary(savedLocal)}；` +
+                  `服务端当前：${formatServerConfigSummary(existing)}。请刷新后核对。`,
+              );
             }
           }
           throw serverErr;
@@ -2293,7 +2402,12 @@ export default function SupervisorConfigModal({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={busy}
+                disabled={busy || (isLocal && !localCfgLoaded)}
+                title={
+                  isLocal && !localCfgLoaded
+                    ? "尚未成功读取本机主管配置快照，请先重试加载后再保存"
+                    : undefined
+                }
                 data-testid="sup-cfg-save"
                 onClick={() => void handleSaveGeneral()}
               >

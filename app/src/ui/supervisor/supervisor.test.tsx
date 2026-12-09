@@ -1383,30 +1383,32 @@ describe("echo-driven store reducers & preview helpers", () => {
       `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
       "host-1",
     );
+    let storedLocalCfg: Record<string, unknown> = {
+      driver_kind: "acp_cli",
+      agent_id: null,
+      model: "",
+      thinking_level: "high",
+      profile_md: "",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "",
+      api_key: "",
+    };
     const savedLocalCalls: Record<string, unknown>[] = [];
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "host_get_supervisor_config") {
-        return {
-          driver_kind: "acp_cli",
-          agent_id: null,
-          model: "",
-          thinking_level: "high",
-          profile_md: "",
-          allowed_global_mcp_prefixes: [],
-          isolate_default_customizations: true,
-          warm_ttl_secs: 900,
-          warm_max_turns: 20,
-          max_parallel_subagents: 3,
-          max_blocked_tool_calls: 5,
-          approval_timeout_secs: 600,
-          api_base_url: "",
-          api_key: "",
-        };
+        return { ...storedLocalCfg };
       }
       if (cmd === "host_set_supervisor_config") {
-        const cfg = (args?.config ?? {}) as Record<string, unknown>;
+        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
         savedLocalCalls.push(cfg);
-        return cfg;
+        storedLocalCfg = cfg;
+        return { ...storedLocalCfg };
       }
       return [];
     });
@@ -1436,6 +1438,227 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(savedLocalCalls.length).toBe(2);
     expect(savedLocalCalls[0].driver_kind).toBe("builtin_api");
     expect(savedLocalCalls[1].driver_kind).toBe("acp_cli");
+    expect(storedLocalCfg.driver_kind).toBe("acp_cli");
+  });
+
+  it("disables saving and blocks local write when initial host_get_supervisor_config fails", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    let failGet = true;
+    const savedLocalCalls: Record<string, unknown>[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        if (failGet) throw new Error("sqlite busy");
+        return {
+          driver_kind: "acp_cli",
+          agent_id: null,
+          model: "claude-sonnet-4",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          api_base_url: "",
+          api_key: "",
+        };
+      }
+      if (cmd === "host_set_supervisor_config") {
+        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
+        savedLocalCalls.push(cfg);
+        return cfg;
+      }
+      return [];
+    });
+    const updateSpy = vi
+      .spyOn(supervisors, "update")
+      .mockResolvedValue({ ...baseSup, driver_kind: "acp_cli" });
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    expect(el.textContent).toContain("sqlite busy");
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(savedLocalCalls.length).toBe(0);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Retry loading succeeds -> save button becomes enabled
+    failGet = false;
+    const retryBtn = Array.from(el.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "重试",
+    ) as HTMLButtonElement;
+    expect(retryBtn).toBeTruthy();
+    await act(async () => {
+      retryBtn.click();
+    });
+
+    expect(saveBtn.disabled).toBe(false);
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(savedLocalCalls.length).toBe(1);
+    expect(savedLocalCalls[0].model).toBe("claude-sonnet-4");
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips rollback and shows both local and server states when another window updates local config during save", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    let storedLocalCfg: Record<string, unknown> = {
+      driver_kind: "acp_cli",
+      agent_id: null,
+      model: "claude-old",
+      thinking_level: "high",
+      profile_md: "",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "",
+      api_key: "",
+    };
+    const savedLocalCalls: Record<string, unknown>[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return { ...storedLocalCfg };
+      }
+      if (cmd === "host_set_supervisor_config") {
+        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
+        savedLocalCalls.push(cfg);
+        storedLocalCfg = cfg;
+        return { ...storedLocalCfg };
+      }
+      return [];
+    });
+
+    let rejectServer!: (e: Error) => void;
+    const updateSpy = vi.spyOn(supervisors, "update").mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectServer = reject;
+        }),
+    );
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const driverSelect = el.querySelector('select[id$="-driver"]') as HTMLSelectElement;
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setSelect.call(driverSelect, "builtin_api");
+      driverSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(savedLocalCalls.length).toBe(1);
+
+    // Simulate another window saving a newer config to SQLite while server request is in-flight.
+    storedLocalCfg = {
+      ...storedLocalCfg,
+      driver_kind: "builtin_api",
+      model: "deepseek-reasoner-from-other-window",
+      api_base_url: "https://other.example.com/v1",
+    };
+
+    await act(async () => {
+      rejectServer(new Error("server network timeout"));
+    });
+
+    // Must NOT unconditionally overwrite SQLite with the old snapshot.
+    expect(savedLocalCalls.length).toBe(1);
+    expect(storedLocalCfg.model).toBe("deepseek-reasoner-from-other-window");
+    expect(el.textContent).toContain("server network timeout");
+    expect(el.textContent).toContain("已被其他窗口修改");
+    expect(el.textContent).toContain(
+      "本机当前：驱动=直连模型 API，模型=deepseek-reasoner-from-other-window，API=https://other.example.com/v1",
+    );
+    expect(el.textContent).toContain("服务端当前：驱动=本地 CLI 常驻热会话，名称=14X 主管");
+  });
+
+  it("displays both local and server states when conditional rollback write fails", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    let storedLocalCfg: Record<string, unknown> = {
+      driver_kind: "acp_cli",
+      agent_id: null,
+      model: "claude-old",
+      thinking_level: "high",
+      profile_md: "",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "",
+      api_key: "",
+    };
+    let setCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return { ...storedLocalCfg };
+      }
+      if (cmd === "host_set_supervisor_config") {
+        setCalls += 1;
+        if (setCalls === 2) {
+          throw new Error("disk full on rollback");
+        }
+        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
+        storedLocalCfg = cfg;
+        return { ...storedLocalCfg };
+      }
+      return [];
+    });
+    vi.spyOn(supervisors, "update").mockRejectedValue(new Error("server rejected update"));
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const driverSelect = el.querySelector('select[id$="-driver"]') as HTMLSelectElement;
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setSelect.call(driverSelect, "builtin_api");
+      driverSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(setCalls).toBe(2);
+    expect(el.textContent).toContain("server rejected update");
+    expect(el.textContent).toContain("disk full on rollback");
+    expect(el.textContent).toContain("本机当前");
+    expect(el.textContent).toContain("服务端当前");
   });
 
   it("preserves unset api_timeout_secs and api_max_steps when saving in acp_cli mode", async () => {
