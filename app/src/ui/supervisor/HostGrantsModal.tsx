@@ -119,9 +119,11 @@ export default function HostGrantsModal({
       let version: number | null;
       try {
         ({ grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole));
-      } finally {
-        endMutation();
+      } catch (e) {
+        endMutation({ reconcile: true });
+        throw e;
       }
+      endMutation({ reconcile: false });
       let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
@@ -142,6 +144,7 @@ export default function HostGrantsModal({
     } catch (e) {
       setErr(formatGrantError(e, "添加授权失败"));
     } finally {
+      endMutation({ reconcile: true });
       setBusyId(null);
     }
   };
@@ -158,9 +161,11 @@ export default function HostGrantsModal({
       let version: number | null;
       try {
         ({ grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role));
-      } finally {
-        endMutation();
+      } catch (e) {
+        endMutation({ reconcile: true });
+        throw e;
       }
+      endMutation({ reconcile: false });
       let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
@@ -180,6 +185,7 @@ export default function HostGrantsModal({
     } catch (e) {
       setErr(formatGrantError(e, "修改角色失败"));
     } finally {
+      endMutation({ reconcile: true });
       setBusyId(null);
     }
   };
@@ -195,9 +201,11 @@ export default function HostGrantsModal({
       let version: number | null;
       try {
         ({ version } = await acp.deleteGrantWithVersion(host.id, userId));
-      } finally {
-        endMutation();
+      } catch (e) {
+        endMutation({ reconcile: true });
+        throw e;
       }
+      endMutation({ reconcile: false });
       let syncPromise: Promise<HostGrantView[] | null> | null = null;
       applyLocalHostGrantsPatch(
         host.id,
@@ -217,6 +225,7 @@ export default function HostGrantsModal({
     } catch (e) {
       setErr(formatGrantError(e, "移除授权失败"));
     } finally {
+      endMutation({ reconcile: true });
       setBusyId(null);
     }
   };

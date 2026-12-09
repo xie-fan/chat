@@ -308,4 +308,66 @@ describe("HostGrantsModal", () => {
     expect((el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement).value).toBe("operator");
     expect(el.querySelector(".auth-err")).toBeNull();
   });
+
+  it("refetches authoritative grants when a concurrent edit fails and uncovers another admin's update (#7540086597)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const carol: UserPublic = { ...me, id: "u3", username: "carol", display_name: "Carol" };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+    ];
+    const v3AuthoritativeGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+    let getCount = 0;
+    vi.spyOn(acp, "listGrantsWithVersion").mockImplementation(async () => {
+      getCount++;
+      if (getCount === 1) return { grants: v1Grants, version: 1 };
+      return { grants: v3AuthoritativeGrants, version: 3 };
+    });
+
+    let rejectMate!: (err: unknown) => void;
+    let resolveCarol!: (v: { grant: HostGrantView; version: number | null }) => void;
+    vi.spyOn(acp, "upsertGrantWithVersion").mockImplementation((_hostId, userId) => {
+      if (userId === mate.id) return new Promise((_r, reject) => { rejectMate = reject; });
+      return new Promise((r) => { resolveCarol = r; });
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    const carolSelect = el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement;
+
+    // Start both edits concurrently while WS is disconnected
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(carolSelect, "operator");
+      carolSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // Carol succeeds with v3 (v2 was another admin setting Mate->owner, temporarily explained by in-flight Mate edit)
+    await act(async () => {
+      resolveCarol({
+        grant: { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+        version: 3,
+      });
+    });
+    expect(getCount).toBe(1);
+
+    // Mate's edit fails -> must recheck gap and refetch authoritative v3 list so Mate shows "owner"
+    await act(async () => {
+      rejectMate(new Error("HTTP 500"));
+    });
+
+    expect(getCount).toBe(2);
+    expect((el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement).value).toBe("owner");
+    expect((el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect(el.querySelector(".auth-err")?.textContent).toContain("HTTP 500");
+  });
 });

@@ -87,6 +87,7 @@ const hostGrantMemberVersionByHostId = new Map<string, Map<string, number>>();
 const hostGrantLocalPatchVersionsByHostId = new Map<string, Set<number>>();
 const hostGrantBaseListVersionByHostId = new Map<string, number>();
 const hostGrantInflightMutationsByHostId = new Map<string, number>();
+const hostGrantGapRecheckScheduled = new Set<string>();
 let hostGrantMutationResetGen = 0;
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
@@ -257,6 +258,7 @@ export function stopWs() {
   hostGrantLocalPatchVersionsByHostId.clear();
   hostGrantBaseListVersionByHostId.clear();
   hostGrantInflightMutationsByHostId.clear();
+  hostGrantGapRecheckScheduled.clear();
   hostGrantMutationResetGen++;
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
@@ -881,7 +883,41 @@ export function getHostGrantFetchGen(hostId: string): number {
   return hostGrantsFetchGenById.get(hostId) ?? 0;
 }
 
-export function beginHostGrantMutation(hostId: string): () => void {
+function evaluateHostGrantGap(hostId: string): {
+  hasUnexplainedGap: boolean;
+  maxLocalVer: number;
+} {
+  const baseListVer = hostGrantBaseListVersionByHostId.get(hostId);
+  if (baseListVer === undefined || baseListVer < 0) {
+    return { hasUnexplainedGap: false, maxLocalVer: -1 };
+  }
+  const localVersions = hostGrantLocalPatchVersionsByHostId.get(hostId);
+  if (!localVersions || localVersions.size === 0) {
+    return { hasUnexplainedGap: false, maxLocalVer: baseListVer };
+  }
+  let maxLocalVer = baseListVer;
+  for (const v of localVersions) {
+    if (v > maxLocalVer) maxLocalVer = v;
+  }
+  const currentListVer = acpHostGrantListVersionById.get(hostId) ?? -1;
+  if (maxLocalVer <= baseListVer || currentListVer >= maxLocalVer) {
+    return { hasUnexplainedGap: false, maxLocalVer };
+  }
+  let coveredCount = 0;
+  for (const v of localVersions) {
+    if (v > baseListVer && v <= maxLocalVer) coveredCount++;
+  }
+  const missingCount = maxLocalVer - baseListVer - coveredCount;
+  const inflight = hostGrantInflightMutationsByHostId.get(hostId) ?? 0;
+  return { hasUnexplainedGap: missingCount > inflight, maxLocalVer };
+}
+
+export function beginHostGrantMutation(
+  hostId: string,
+): (opts?: {
+  reconcile?: boolean;
+  onRefresh?: (refreshPromise: Promise<HostGrantView[] | null>) => void;
+}) => void {
   const sess = session();
   const resetGen = hostGrantMutationResetGen;
   hostGrantInflightMutationsByHostId.set(
@@ -889,13 +925,31 @@ export function beginHostGrantMutation(hostId: string): () => void {
     (hostGrantInflightMutationsByHostId.get(hostId) ?? 0) + 1,
   );
   let ended = false;
-  return () => {
+  return (opts) => {
     if (ended) return;
     ended = true;
     if (sess !== session() || resetGen !== hostGrantMutationResetGen) return;
     const prev = hostGrantInflightMutationsByHostId.get(hostId) ?? 0;
     if (prev <= 1) hostGrantInflightMutationsByHostId.delete(hostId);
     else hostGrantInflightMutationsByHostId.set(hostId, prev - 1);
+
+    const reconcileIfNeeded = () => {
+      if (sess !== session() || resetGen !== hostGrantMutationResetGen) return;
+      if (!evaluateHostGrantGap(hostId).hasUnexplainedGap) return;
+      const refreshP = refreshHostGrants(hostId);
+      if (opts?.onRefresh) opts.onRefresh(refreshP);
+      else void refreshP.catch(() => {});
+    };
+
+    if (opts?.reconcile === true) {
+      reconcileIfNeeded();
+    } else if (opts?.reconcile === undefined && !hostGrantGapRecheckScheduled.has(hostId)) {
+      hostGrantGapRecheckScheduled.add(hostId);
+      queueMicrotask(() => {
+        hostGrantGapRecheckScheduled.delete(hostId);
+        reconcileIfNeeded();
+      });
+    }
   };
 }
 
@@ -954,22 +1008,18 @@ export function applyLocalHostGrantsPatch(
         hostGrantLocalPatchVersionsByHostId.set(hostId, localVersions);
       }
       localVersions.add(version);
-      for (const v of localVersions) {
-        if (v > baseListVer && v > maxLocalVer) maxLocalVer = v;
-      }
-      let coveredCount = 0;
-      for (const v of localVersions) {
-        if (v > baseListVer && v <= maxLocalVer) coveredCount++;
-      }
-      const missingCount = maxLocalVer - baseListVer - coveredCount;
-      const inflight = hostGrantInflightMutationsByHostId.get(hostId) ?? 0;
-      hasUnexplainedGap = missingCount > inflight;
+      const gap = evaluateHostGrantGap(hostId);
+      hasUnexplainedGap = gap.hasUnexplainedGap;
+      maxLocalVer = Math.max(version, gap.maxLocalVer);
     }
     if (opts?.targetUserId) {
       const memberVersions = hostGrantMemberVersionByHostId.get(hostId);
       const prevMemberVer = memberVersions?.get(opts.targetUserId) ?? 0;
       // 同一成员已应用更新的本地写回执时，丢弃较旧回执
-      if (version <= prevMemberVer) return false;
+      if (version <= prevMemberVer) {
+        if (hasUnexplainedGap) triggerRefresh();
+        return false;
+      }
       // 仅当存在更高的外部摘要版本（非并发本地修改其他成员推高）时，无法确认该成员是否被外部改动，触发补拉
       if (version < currentExternalSummaryVer) {
         triggerRefresh();
@@ -1015,7 +1065,10 @@ export function applyLocalHostGrantsPatch(
     }
     return true;
   } else {
-    if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) return false;
+    if ((acpHostGrantEventGenById.get(hostId) ?? 0) > beforeGrantEvGen) {
+      if (evaluateHostGrantGap(hostId).hasUnexplainedGap) triggerRefresh();
+      return false;
+    }
     if (
       opts?.beforeFetchGen !== undefined &&
       (hostGrantsFetchGenById.get(hostId) ?? 0) > opts.beforeFetchGen
@@ -1038,6 +1091,9 @@ export function applyLocalHostGrantsPatch(
       hostGrantVersions: nextVersions,
     };
   });
+  if (evaluateHostGrantGap(hostId).hasUnexplainedGap) {
+    triggerRefresh();
+  }
   return true;
 }
 

@@ -4334,4 +4334,160 @@ describe("unified bootstrap in ws.afterOpen", () => {
       "h1:v5:operator",
     ]);
   });
+
+  it("reconciles unexplained grant version gap via refreshHostGrants when a concurrent in-flight mutation fails (#7540086597)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer" as const, created_at: "2026-01-01" },
+    ];
+    const v3AuthoritativeGrants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator" as const, created_at: "2026-01-01" },
+    ];
+    let getCount = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/ws/ticket")) {
+        return Promise.resolve(Response.json({ ticket: "t1" }));
+      }
+      if (url.includes("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getCount === 1) {
+          return Promise.resolve(new Response(JSON.stringify(v1Grants), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-grant-version": "1" },
+          }));
+        }
+        return Promise.resolve(new Response(JSON.stringify(v3AuthoritativeGrants), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": "3" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(await refreshHostGrants("h1")).toEqual(v1Grants);
+    expect(getCount).toBe(1);
+
+    // WS disconnects; two concurrent local edits start (Mate + Carol), external admin updates Mate->owner (v2)
+    sock.close();
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+
+    const endMate = beginHostGrantMutation("h1");
+    const endCarol = beginHostGrantMutation("h1");
+
+    // Carol succeeds with v3; missing v2 is temporarily explained by in-flight Mate mutation
+    endCarol({ reconcile: false });
+    let carolRefresh: Promise<HostGrantView[] | null> | null = null;
+    const carolApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 3,
+        beforeFetchGen,
+        targetUserId: carol.id,
+        onRefresh: (p) => { carolRefresh = p; },
+      },
+    );
+    expect(carolApplied).toBe(true);
+    expect(carolRefresh).toBeNull();
+    expect(getCount).toBe(1);
+
+    // Mate's mutation now FAILS -> endMate({ reconcile: true }) rechecks gap (v2 missing, inflight=0) and refreshes
+    let failRefresh: Promise<HostGrantView[] | null> | null = null;
+    endMate({
+      reconcile: true,
+      onRefresh: (p) => { failRefresh = p; },
+    });
+    expect(failRefresh).not.toBeNull();
+    expect(await failRefresh!).toEqual(v3AuthoritativeGrants);
+    expect(getCount).toBe(2);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+  });
+
+  it("auto-reconciles unexplained gap on microtask when endMutation() is called without args on failure (#7540086597)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer" as const, created_at: "2026-01-01" },
+    ];
+    const v3AuthoritativeGrants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator" as const, created_at: "2026-01-01" },
+    ];
+    let getCount = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/ws/ticket")) {
+        return Promise.resolve(Response.json({ ticket: "t1" }));
+      }
+      if (url.includes("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        return Promise.resolve(new Response(JSON.stringify(getCount === 1 ? v1Grants : v3AuthoritativeGrants), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": getCount === 1 ? "1" : "3" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(await refreshHostGrants("h1")).toEqual(v1Grants);
+    sock.close();
+
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+    const endMate = beginHostGrantMutation("h1");
+    const endCarol = beginHostGrantMutation("h1");
+
+    endCarol();
+    applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      { version: 3, beforeFetchGen, targetUserId: carol.id },
+    );
+    expect(getCount).toBe(1);
+
+    // Mate fails and calls endMate() without explicit options -> microtask detects gap and refreshes
+    endMate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getCount).toBe(2);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+  });
 });
