@@ -404,10 +404,10 @@ export default function SubagentDrawer({
         return;
       }
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
-      const reqGen = getSubagentDetailGen();
+      const startGen = getSubagentDetailGen();
       const isCurrent = () =>
         mountedRef.current &&
-        getSubagentDetailGen() === reqGen &&
+        getSubagentDetailGen() === startGen &&
         selectedRunIdRef.current === runId;
       reconcileInflightRef.current = runId;
       try {
@@ -423,14 +423,16 @@ export default function SubagentDrawer({
           (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
           currentUpdatedAt === observedUpdatedAt
         ) {
+          const commitGen = nextSubagentDetailRequestGen();
           noteLiveSubagentTimestamp(runId, observedUpdatedAt);
           setState((cur) => ({
             subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
           }));
+          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: commitGen });
         } else {
           upsertRuns([detail.run]);
+          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
         }
-        setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
       } catch {
         // 静默补拉失败不影响当前界面展示
       } finally {

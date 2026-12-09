@@ -2802,6 +2802,127 @@ describe("bounded eviction caps", () => {
       expect(host.textContent).toContain("已完成");
       expect(host.textContent).toContain("manual refresh final output");
       expect(race503RefreshBtn!.disabled).toBe(false);
+
+      // 13. Devin #4852792548 — Manual refresh (loadRunDetail) is in-flight with a stale
+      //     running(t2) snapshot from a legacy host (no status_rev). A genuine second
+      //     waiting_approval(t1) (t1 < t2) arrives over WS and triggers reconcileLegacyApproval,
+      //     which finishes FIRST and confirms waiting_approval(t1). The delayed manual refresh
+      //     resolving with running(t2) must NOT overwrite waiting_approval(t1) back to running(t2),
+      //     while still re-enabling the "刷新" button via foregroundLoadGenRef.
+      const raceStaleRefreshRunId = "run-legacy-confirmed-approval-beats-stale-refresh";
+      const staleRefreshRunningT2 = makeLegacyRun(raceStaleRefreshRunId, "running", t2);
+      const staleRefreshWaitingT1 = makeLegacyRun(raceStaleRefreshRunId, "waiting_approval", t1);
+      const staleRefreshTurn1: AcpTurn = {
+        ...makeTurn(raceStaleRefreshRunId, 1),
+        updated_at: t1,
+      };
+      const staleRefreshApprovalTurn: AcpTurn = {
+        ...makeTurn(raceStaleRefreshRunId, 2),
+        role: "permission",
+        status: "pending",
+        payload: { text: "awaiting second approval" },
+        updated_at: t1,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [staleRefreshRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: staleRefreshRunningT2,
+        turns: [staleRefreshTurn1],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={raceStaleRefreshRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceStaleRefreshRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+
+      const staleRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(staleRefreshBtn).not.toBeNull();
+      expect(staleRefreshBtn!.disabled).toBe(false);
+
+      // Prepare controlled HTTP responses in call order:
+      // 1) Foreground manual refresh loadRunDetail (in-flight, will resolve LATE with stale running(t2))
+      // 2) Background reconcileLegacyApproval (resolves FIRST with confirmed waiting_approval(t1))
+      let resolveDelayedManualRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      let resolveConfirmedReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const delayedManualRefreshPromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolveDelayedManualRefresh = resolve;
+      });
+      const confirmedReconcilePromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolveConfirmedReconcile = resolve;
+      });
+      detailSpy
+        .mockReturnValueOnce(delayedManualRefreshPromise)
+        .mockReturnValueOnce(confirmedReconcilePromise);
+
+      // Step 1: User clicks "刷新" -> starts foreground loadRunDetail (in-flight)
+      await act(async () => {
+        staleRefreshBtn!.click();
+        await Promise.resolve();
+      });
+      expect(staleRefreshBtn!.disabled).toBe(true);
+
+      // Step 2: Legacy WS delivers genuine second waiting_approval(t1) -> triggers reconcileLegacyApproval
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, raceStaleRefreshRunId, {
+            kind: "run_status",
+            run: staleRefreshWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 3: reconcileLegacyApproval resolves FIRST and confirms waiting_approval(t1)
+      await act(async () => {
+        resolveConfirmedReconcile({
+          run: staleRefreshWaitingT1,
+          turns: [staleRefreshTurn1, staleRefreshApprovalTurn],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceStaleRefreshRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Step 4: Delayed foreground manual refresh resolves with stale running(t2)
+      await act(async () => {
+        resolveDelayedManualRefresh({
+          run: staleRefreshRunningT2,
+          turns: [staleRefreshTurn1],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Step 5: Drawer must stay "待审批" (not rolled back to "运行中") and "刷新" must be re-enabled
+      expect(getState().subagentRuns.find((r) => r.id === raceStaleRefreshRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+      expect(host.textContent).not.toContain("运行中");
+      expect(staleRefreshBtn!.disabled).toBe(false);
     } finally {
       await act(async () => {
         root.unmount();
