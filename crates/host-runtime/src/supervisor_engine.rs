@@ -628,14 +628,14 @@ impl SubagentRuntimeHooks for EngineHooks {
 
     fn cancel_subagent(
         &self,
-        _ctx: ToolCallContext,
+        ctx: ToolCallContext,
         run_id: String,
         reason: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>> {
         let eng = self.upgrade();
         Box::pin(async move {
             let e = eng.ok_or_else(|| "supervisor engine shut down".to_string())?;
-            e.cancel_subagent(&run_id, reason.as_deref())?;
+            e.cancel_subagent_scoped(&run_id, reason.as_deref(), Some(&ctx))?;
             Ok(json!({ "run_id": run_id, "status": "cancelled" }))
         })
     }
@@ -1961,10 +1961,11 @@ impl SupervisorEngine {
         thinking_override: Option<String>,
         ctx_opt: Option<ToolCallContext>,
     ) -> Result<Value, String> {
-        let mut run = self
-            .store
-            .get_subagent_run(run_id)?
-            .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
+        let mut run = match ctx_opt.as_ref() {
+            Some(ctx) => crate::guardrails::load_scoped_subagent_run(&self.store, ctx, run_id)?,
+            None => self.store.get_subagent_run(run_id)?,
+        }
+        .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
         if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
             return Err("该子代理仍在运行中，请等待完成或先取消后再追问".into());
         }
@@ -2232,10 +2233,30 @@ impl SupervisorEngine {
     }
 
     pub fn cancel_subagent(&self, run_id: &str, reason: Option<&str>) -> Result<(), String> {
+        self.cancel_subagent_scoped(run_id, reason, None)
+    }
+
+    pub fn cancel_subagent_scoped(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+        ctx_opt: Option<&ToolCallContext>,
+    ) -> Result<(), String> {
+        let run_opt = match ctx_opt {
+            Some(ctx) => {
+                let Some(run) =
+                    crate::guardrails::load_scoped_subagent_run(&self.store, ctx, run_id)?
+                else {
+                    return Err(format!("未找到子代理：{run_id}"));
+                };
+                Some(run)
+            }
+            None => self.store.get_subagent_run(run_id)?,
+        };
         if let Some(tx) = self.active_subagent_cancels.lock().unwrap().get(run_id) {
             let _ = tx.send(true);
         }
-        if let Some(mut run) = self.store.get_subagent_run(run_id)? {
+        if let Some(mut run) = run_opt {
             if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
                 run.status = "cancelled".into();
                 run.error_text = Some(reason.unwrap_or("已取消").to_string());
@@ -5754,6 +5775,133 @@ rl.on('line', (line) => {
         assert!(
             delta_secs >= 59,
             "interval advancement must be clamped to >= 60s, got {delta_secs}s"
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn followup_and_cancel_subagent_enforce_conversation_scope() {
+        let dir = std::env::temp_dir().join(format!("sup-subagent-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-conv-b-done".into(),
+                conversation_id: "conv-b".into(),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-conv-b-active".into(),
+                conversation_id: "conv-b".into(),
+                status: "running".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        eng.active_subagent_cancels
+            .lock()
+            .unwrap()
+            .insert("run-conv-b-active".into(), cancel_tx);
+
+        let ctx_a = ToolCallContext {
+            brain_run_id: "br-a".into(),
+            conversation_id: "conv-a".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-a".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u-a".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h-1".into(),
+        };
+        let ctx_b = ToolCallContext {
+            brain_run_id: "br-b".into(),
+            conversation_id: "conv-b".into(),
+            ..ctx_a.clone()
+        };
+
+        // 1) Cross-conversation followup via SupervisorEngine must be rejected
+        let fu_err = eng
+            .followup_subagent_with_options(
+                "run-conv-b-done",
+                "hijack",
+                None,
+                None,
+                false,
+                None,
+                None,
+                Some(ctx_a.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            fu_err.contains("未找到子代理"),
+            "unexpected followup error: {fu_err}"
+        );
+
+        // 2) Cross-conversation cancel via both cancel_subagent_scoped and runtime hook must be rejected
+        //    and must not signal active_subagent_cancels or mutate conv-b's run
+        let cancel_err = eng
+            .cancel_subagent_scoped("run-conv-b-active", Some("hijack"), Some(&ctx_a))
+            .unwrap_err();
+        assert!(
+            cancel_err.contains("未找到子代理"),
+            "unexpected cancel error: {cancel_err}"
+        );
+
+        let hooks = EngineHooks {
+            engine: Arc::downgrade(&eng),
+        };
+        let hook_err = hooks
+            .cancel_subagent(
+                ctx_a.clone(),
+                "run-conv-b-active".into(),
+                Some("hijack".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            hook_err.contains("未找到子代理"),
+            "unexpected hook cancel error: {hook_err}"
+        );
+        assert!(
+            !*cancel_rx.borrow(),
+            "cross-conversation cancel must not trigger cancel watch channel"
+        );
+        assert_eq!(
+            store
+                .get_subagent_run("run-conv-b-active")
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+
+        // 3) Same-conversation cancel via runtime hook succeeds and cancels the run
+        let ok = hooks
+            .cancel_subagent(ctx_b, "run-conv-b-active".into(), Some("done".into()))
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "cancelled");
+        assert!(
+            *cancel_rx.borrow(),
+            "same-conversation cancel must trigger cancel watch channel"
+        );
+        assert_eq!(
+            store
+                .get_subagent_run("run-conv-b-active")
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
         );
 
         eng.shutdown().await;
