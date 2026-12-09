@@ -4662,4 +4662,86 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("operator");
     expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
   });
+
+  it("does not treat role-less merged host record as confirming access in delayed v4 host_deleted (#4853081648)", async () => {
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {} });
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const hostV3 = {
+      id: "h1",
+      name: "Host 1",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/repo"],
+      online: true,
+      latency_ms: 5,
+      last_seen: "2026-01-01T00:00:00Z",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+    };
+    const grantsV5WithoutMe: HostGrantView[] = [
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+    ];
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap")) {
+        return Promise.resolve(Response.json({
+          hosts: [hostV3],
+          agents: [],
+          workspaces: [],
+          sessions: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        return Promise.resolve(new Response(JSON.stringify(grantsV5WithoutMe), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": "5" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    const boot = await refreshAcpBootstrap();
+    expect(boot.applied).toBe(true);
+    expect(getState().acpHosts.map((h) => `${h.id}:v${h.grant_version}:${h.my_role}`)).toEqual(["h1:v3:owner"]);
+
+    // 1. In-flight GET /grants resolves at v5 omitting current user
+    expect(await refreshHostGrants("h1")).toEqual(grantsV5WithoutMe);
+    expect(getState().hostGrantVersions?.h1).toBe(5);
+
+    // 2. Queued v3 host_upserted (rename with stale my_role: "owner") arrives before v4 host_deleted
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...hostV3,
+          name: "Host 1 Renamed",
+        },
+      },
+    });
+    const merged = getState().acpHosts.find((h) => h.id === "h1");
+    expect(merged?.name).toBe("Host 1 Renamed");
+    expect(merged?.my_role).toBeUndefined();
+
+    // 3. Delayed v4 host_deleted arrives -> role-less merged host record must NOT confirm v5 access; host must be removed
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1", grant_version: 4 },
+    });
+    expect(getState().acpHosts).toEqual([]);
+  });
 });

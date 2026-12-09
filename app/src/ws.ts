@@ -487,8 +487,8 @@ function findAuthoritativeHostGrant(
   }
   if (bestHost) {
     return {
-      ...(bestHost.host.my_role !== undefined ? { my_role: bestHost.host.my_role } : {}),
-      hasMyRole: bestHost.host.my_role !== undefined,
+      my_role: bestHost.host.my_role,
+      hasMyRole: true,
       ...(bestHost.host.owner_count !== undefined ? { owner_count: bestHost.host.owner_count } : {}),
       ...(bestHost.host.is_team !== undefined ? { is_team: bestHost.host.is_team } : {}),
       grant_version: bestHost.ver,
@@ -632,7 +632,7 @@ function applyHostGrantOverlay(
   if (other && baseVer !== null && otherVer !== null && otherVer > baseVer) {
     result = {
       ...result,
-      ...(other.my_role !== undefined ? { my_role: other.my_role } : {}),
+      my_role: other.my_role,
       ...(other.owner_count !== undefined ? { owner_count: other.owner_count } : {}),
       ...(other.is_team !== undefined ? { is_team: other.is_team } : {}),
       grant_version: otherVer,
@@ -1588,11 +1588,12 @@ function dispatch(f: WsOut) {
                 : null;
             if (rawDeletedVer !== null) {
               const state = getState();
-              const prevHostVer = validGrantVersion(
-                state.acpHosts.find((h) => h.id === hostId)?.grant_version,
-              );
+              const prevHost = state.acpHosts.find((h) => h.id === hostId);
+              const prevHostVer = prevHost?.my_role
+                ? validGrantVersion(prevHost.grant_version)
+                : null;
               const prevSupVer = state.supervisors.reduce<number | null>((best, sup) => {
-                if (sup.host_id !== hostId) return best;
+                if (sup.host_id !== hostId || !sup.my_role) return best;
                 const v = validGrantVersion(sup.grant_version);
                 return v !== null && (best === null || v > best) ? v : best;
               }, null);

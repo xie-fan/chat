@@ -1289,7 +1289,7 @@ export function applyAcpEvent(
       ) {
         mergedHost = {
           ...host,
-          ...(prev.my_role !== undefined ? { my_role: prev.my_role } : {}),
+          my_role: prev.my_role,
           ...(prev.owner_count !== undefined ? { owner_count: prev.owner_count } : {}),
           ...(prev.is_team !== undefined ? { is_team: prev.is_team } : {}),
           grant_version: prev.grant_version,
