@@ -117,19 +117,38 @@ describe("In-app Modal（替代 window.confirm/alert）", () => {
     expect(ok.className).toContain("danger-fill");
   });
 
-  it("排队：前一个未关闭时后一个等待", async () => {
-    let p1!: Promise<boolean>;
-    let p2!: Promise<boolean>;
-    act(() => {
-      p1 = confirmDialog("第一条");
-      p2 = confirmDialog("第二条");
-    });
-    expect($('[data-testid="modal-message"]')!.textContent).toBe("第一条");
-    click($('[data-testid="modal-ok"]'));
-    await expect(p1).resolves.toBe(true);
-    expect($('[data-testid="modal-message"]')!.textContent).toBe("第二条");
-    click($('[data-testid="modal-cancel"]'));
-    await expect(p2).resolves.toBe(false);
-    expect($('[data-testid="modal"]')).toBeNull();
+  it("排队：前一个未关闭时后一个等待，连续点「确定」清空队列后焦点归还到最初触发按钮", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "打开队列";
+    document.body.appendChild(trigger);
+    try {
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+
+      let p1!: Promise<boolean>;
+      let p2!: Promise<boolean>;
+      act(() => {
+        p1 = confirmDialog("第一条");
+        p2 = confirmDialog("第二条");
+      });
+      expect($('[data-testid="modal-message"]')!.textContent).toBe("第一条");
+      const ok1 = $<HTMLButtonElement>('[data-testid="modal-ok"]')!;
+      act(() => ok1.focus());
+      expect(document.activeElement).toBe(ok1);
+      click(ok1);
+      await expect(p1).resolves.toBe(true);
+
+      expect($('[data-testid="modal-message"]')!.textContent).toBe("第二条");
+      const ok2 = $<HTMLButtonElement>('[data-testid="modal-ok"]')!;
+      act(() => ok2.focus());
+      expect(document.activeElement).toBe(ok2);
+      click(ok2);
+      await expect(p2).resolves.toBe(true);
+
+      expect($('[data-testid="modal"]')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
   });
 });

@@ -240,7 +240,7 @@ export default function ConvList() {
       {showNewGroup && <NewGroupModal onClose={() => setShowNewGroup(false)} />}
 
       {menu && (
-        <CtxMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
+        <CtxMenu x={menu.x} y={menu.y} label="会话操作" onClose={() => setMenu(null)}>
           <button
             type="button"
             role="menuitem"

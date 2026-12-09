@@ -376,7 +376,14 @@ describe("ModalDialog primitive and migrated modals", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 390 });
     Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 844 });
     const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, "showModal");
-    const showSpy = vi.spyOn(HTMLDialogElement.prototype, "show");
+    let inertWhenShowCalled: boolean | null = null;
+    const origShow = HTMLDialogElement.prototype.show;
+    const showSpy = vi.spyOn(HTMLDialogElement.prototype, "show").mockImplementation(function (
+      this: HTMLDialogElement,
+    ) {
+      inertWhenShowCalled = this.inert || this.hasAttribute("inert");
+      return origShow.call(this);
+    });
     const onClose = vi.fn();
 
     await act(async () => {
@@ -410,6 +417,7 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(drawer.inert).toBe(true);
     expect(drawer.getAttribute("aria-hidden")).toBe("true");
     expect(showSpy).toHaveBeenCalled();
+    expect(inertWhenShowCalled).toBe(true);
 
     const pill = host.querySelector<HTMLButtonElement>('[data-testid="pv-edge-pill"]')!;
     expect(document.activeElement).toBe(pill);
@@ -460,7 +468,7 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(drawer.open).toBe(true);
     expect(mobileOnClose).not.toHaveBeenCalled();
 
-    // Cancelable native cancel event is prevented BEFORE closing
+    // Cancelable native cancel event is prevented BEFORE closing during ghost-click window
     const cancelEv = new Event("cancel", { cancelable: true });
     act(() => {
       drawer.dispatchEvent(cancelEv);
@@ -469,20 +477,13 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(drawer.open).toBe(true);
     expect(mobileOnClose).not.toHaveBeenCalled();
 
-    // Escape fallback is also blocked BEFORE closing while shouldIgnoreClick() is true
+    // Pressing Escape immediately after touch-open (within 350ms ghost-click window) MUST NOT be blocked
     pressEsc();
-    expect(drawer.open).toBe(true);
-    expect(mobileOnClose).not.toHaveBeenCalled();
-
-    // Once native <dialog> actually closes, onClose MUST run even while shouldIgnoreClick() is true
-    act(() => {
-      drawer.close();
-    });
     expect(drawer.open).toBe(false);
     expect(mobileOnClose).toHaveBeenCalledTimes(1);
 
     // 2. Desktop modal: backdrop light-dismiss is intercepted before closing,
-    //    while native close still cleans up React state
+    //    while Escape immediately after touch-open and native close still work unconditionally
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1280 });
     Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 800 });
     act(() => {
@@ -516,10 +517,8 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(modal.open).toBe(true);
     expect(desktopOnClose).not.toHaveBeenCalled();
 
-    // Native close still invokes onClose unconditionally
-    act(() => {
-      modal.close();
-    });
+    // Escape within ghost-click window MUST close the modal and invoke onClose
+    pressEsc();
     expect(modal.open).toBe(false);
     expect(desktopOnClose).toHaveBeenCalledTimes(1);
     ignoreClicks = false;

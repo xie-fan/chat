@@ -31,11 +31,12 @@ export default function CtxMenu(props: {
   x: number;
   y: number;
   onClose: () => void;
-  label?: string;
+  label: string;
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x: props.x, y: props.y });
+  const skipRestoreFocusRef = useRef(false);
 
   const prevFocusRef = useRef<HTMLElement | null | undefined>(undefined);
   if (prevFocusRef.current === undefined && typeof document !== "undefined") {
@@ -56,8 +57,13 @@ export default function CtxMenu(props: {
       }
     }
     return () => {
+      if (skipRestoreFocusRef.current) return;
+      const active = document.activeElement;
+      const focusInMenuOrLost =
+        active === null || active === document.body || Boolean(menuEl?.contains(active));
       const prev = prevFocusRef.current;
       if (
+        focusInMenuOrLost &&
         prev &&
         prev.isConnected &&
         !menuEl?.contains(prev) &&
@@ -94,6 +100,12 @@ export default function CtxMenu(props: {
   });
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Tab") {
+      // Tab / Shift+Tab 离开菜单时关闭菜单，保留浏览器默认焦点移动，卸载时不拉回触发器
+      skipRestoreFocusRef.current = true;
+      props.onClose();
+      return;
+    }
     const menuEl = ref.current;
     if (!menuEl) return;
     const items = getEnabledMenuItems(menuEl);

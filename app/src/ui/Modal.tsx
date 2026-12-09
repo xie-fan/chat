@@ -1,4 +1,4 @@
-import { useId, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useSyncExternalStore } from "react";
 import ModalDialog from "./ModalDialog";
 
 /**
@@ -89,11 +89,27 @@ export function DialogHost() {
   const d = useSyncExternalStore(subscribeDialogs, getDialogSnapshot, () => null);
   const titleId = useId();
 
+  // 队列从空闲进入激活时捕获原始触发元素，跨连续排队项保留，直到队列清空后归还焦点
+  const queueTriggerRef = useRef<HTMLElement | null>(null);
+  const prevDialogIdRef = useRef<number | null>(null);
+  if (d && prevDialogIdRef.current === null && typeof document !== "undefined") {
+    const active = document.activeElement;
+    queueTriggerRef.current = active instanceof HTMLElement ? active : null;
+  }
+  prevDialogIdRef.current = d ? d.id : null;
+
+  useEffect(() => {
+    if (!d) {
+      queueTriggerRef.current = null;
+    }
+  }, [d]);
+
   if (!d) return null;
   return (
     <ModalDialog
       key={d.id}
       labelledBy={titleId}
+      restoreFocusTo={queueTriggerRef.current}
       onClose={() => resolveDialog(false)}
       data-testid="modal"
     >

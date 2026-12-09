@@ -3393,6 +3393,7 @@ export default function ChatView() {
         <CtxMenu
           x={msgMenu.x}
           y={msgMenu.y}
+          label="消息操作"
           onClose={() => {
             if (!isGhostClick(menuAt.current)) setMsgMenu(null);
           }}

@@ -7,8 +7,10 @@ export interface DialogBehaviorOptions {
   enabled?: boolean;
   /** 为 false 时非模态下不响应 Escape 关闭（如移动端已收起的抽屉），默认 true */
   escapeDismiss?: boolean;
-  /** 关闭前的防误触拦截器（仅拦截轻触/原生 cancel 关窗，不阻止原生 dialog 已关闭后的 onClose 状态清理） */
+  /** 关闭前的防误触拦截器（仅拦截指针/点击轻触关窗，不阻止 Escape 或原生 dialog 已关闭后的 onClose 状态清理） */
   shouldIgnoreLightDismiss?: () => boolean;
+  /** 指定关闭/卸载时归还焦点的目标元素（如排队弹窗跨项保留初始触发器） */
+  restoreFocusTo?: HTMLElement | null;
 }
 
 /**
@@ -66,12 +68,15 @@ export function useLightDismissDialog(
     enabled = true,
     escapeDismiss = true,
     shouldIgnoreLightDismiss,
+    restoreFocusTo,
   } = options;
   const ref = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const shouldIgnoreLightDismissRef = useRef(shouldIgnoreLightDismiss);
   shouldIgnoreLightDismissRef.current = shouldIgnoreLightDismiss;
+  const restoreFocusToRef = useRef(restoreFocusTo);
+  restoreFocusToRef.current = restoreFocusTo;
 
   // 在首次渲染挂载前捕获触发元素，避免 StrictMode 双挂载覆盖原始焦点
   const prevFocusRef = useRef<HTMLElement | null | undefined>(undefined);
@@ -100,7 +105,11 @@ export function useLightDismissDialog(
     const restoreOnce = () => {
       if (focusRestored) return;
       focusRestored = true;
-      restoreFocusIfSafe(prevFocusRef.current ?? null, dialog);
+      const target =
+        restoreFocusToRef.current !== undefined
+          ? restoreFocusToRef.current
+          : (prevFocusRef.current ?? null);
+      restoreFocusIfSafe(target, dialog);
     };
 
     const handleClose = () => {
@@ -176,9 +185,9 @@ export function useLightDismissDialog(
       );
     };
 
-    const dismiss = () => {
+    const dismiss = (fromPointerDismiss: boolean) => {
       if (closedEmitted) return;
-      if (shouldIgnoreLightDismissRef.current?.()) return;
+      if (fromPointerDismiss && shouldIgnoreLightDismissRef.current?.()) return;
       if (typeof dialog.close === "function" && dialog.open) {
         dialog.close();
       } else {
@@ -196,7 +205,7 @@ export function useLightDismissDialog(
     const handlePointerUp = (event: PointerEvent) => {
       if (pressedOutside !== true || !isOutside(event)) return;
       pressedOutside = null;
-      dismiss();
+      dismiss(true);
     };
     const handleClick = (event: MouseEvent) => {
       if (pressedOutside === false) {
@@ -206,7 +215,7 @@ export function useLightDismissDialog(
       const outside = isOutside(event);
       pressedOutside = null;
       if (!outside) return;
-      dismiss();
+      dismiss(true);
     };
 
     const handleKeyFallback = (event: KeyboardEvent) => {
@@ -218,7 +227,7 @@ export function useLightDismissDialog(
       }
       event.preventDefault();
       event.stopPropagation();
-      dismiss();
+      dismiss(false);
     };
 
     const needBackdropFallback = !nonModal && !supportsClosedBy;
