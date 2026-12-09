@@ -604,7 +604,7 @@ function applyHostGrantOverlay(
         ...(auth.hasMyRole ? { my_role: auth.my_role } : {}),
         ...(auth.owner_count !== undefined ? { owner_count: auth.owner_count } : {}),
         ...(auth.is_team !== undefined ? { is_team: auth.is_team } : {}),
-        grant_version: auth.grant_version,
+        ...(auth.hasFullHostFields ? { grant_version: auth.grant_version } : {}),
       };
     }
   }
@@ -1144,16 +1144,30 @@ function dispatch(f: WsOut) {
               const knownSummaryVer = acpHostGrantSummaryVersionById.get(host.id);
               if (incomingVer !== null) {
                 if (knownSummaryVer !== undefined && incomingVer < knownSummaryVer) {
-                  const auth = findAuthoritativeHostGrant(getState(), host.id, knownSummaryVer);
+                  const state = getState();
+                  const auth = findAuthoritativeHostGrant(state, host.id, knownSummaryVer);
                   if (auth) {
+                    let mergedHost: AcpHost = host;
+                    if (!auth.hasFullHostFields) {
+                      const prev = state.acpHosts.find((h) => h.id === host.id);
+                      const prevVer = validGrantVersion(prev?.grant_version);
+                      if (prev && prevVer !== null && prevVer > incomingVer) {
+                        mergedHost = {
+                          ...host,
+                          ...(prev.owner_count !== undefined ? { owner_count: prev.owner_count } : {}),
+                          ...(prev.is_team !== undefined ? { is_team: prev.is_team } : {}),
+                          grant_version: prevVer,
+                        };
+                      }
+                    }
                     eventData = {
                       ...(f.data as Record<string, unknown>),
                       host: {
-                        ...host,
+                        ...mergedHost,
                         ...(auth.hasMyRole ? { my_role: auth.my_role } : {}),
                         ...(auth.owner_count !== undefined ? { owner_count: auth.owner_count } : {}),
                         ...(auth.is_team !== undefined ? { is_team: auth.is_team } : {}),
-                        grant_version: auth.grant_version,
+                        ...(auth.hasFullHostFields ? { grant_version: auth.grant_version } : {}),
                       },
                     };
                   }

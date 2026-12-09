@@ -2398,10 +2398,10 @@ describe("unified bootstrap in ws.afterOpen", () => {
       },
     });
 
-    // Must keep the rename, MUST NOT regress to owner (keeps v3 viewer), and must trigger acp.bootstrap
+    // Must keep the rename, MUST NOT regress to owner (keeps v3 viewer), keep full-host grant_version at 2 until acp.bootstrap resolves, and trigger acp.bootstrap
     expect(getState().acpHosts[0]?.name).toBe("Renamed Host");
     expect(getState().acpHosts[0]?.my_role).toBe("viewer");
-    expect(getState().acpHosts[0]?.grant_version).toBe(3);
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
     expect(acpBootstrapCalls).toBe(1);
 
     // 3. acp.bootstrap resolves with full v3 host fields (my_role=viewer, owner_count=1, is_team=true)
@@ -2425,6 +2425,149 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.my_role).toBe("viewer");
     expect(getState().acpHosts[0]?.owner_count).toBe(1);
     expect(getState().acpHosts[0]?.is_team).toBe(true);
+    expect(getState().acpHosts[0]?.grant_version).toBe(3);
+  });
+
+  it("fills in v3 is_team and owner_count from acp.bootstrap even when two delayed v2 host_upserted renames arrive before and during the refresh", async () => {
+    delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const cachedHostV1 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "operator" as const,
+      owner_count: 1,
+      is_team: true,
+      grant_version: 1,
+    };
+    const cachedV1Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "operator" as const, created_at: "2026-01-01" },
+    ];
+    const supSummaryV3 = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "viewer" as const,
+      grant_version: 3,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+
+    setState({
+      acpHosts: [cachedHostV1],
+      supervisors: [{ ...supSummaryV3, my_role: "operator", grant_version: 1 }],
+      hostGrants: { h1: cachedV1Grants },
+      acpLoaded: true,
+    });
+
+    const acpResolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [supSummaryV3],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap")) {
+        return new Promise<Response>((resolve) => {
+          acpResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. Web reconnect receives v3 supervisor summary (viewer) without acp payload
+    const sock = await open();
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+    expect(getState().supervisors[0]?.grant_version).toBe(3);
+    expect(acpResolvers).toHaveLength(0);
+
+    // 2. First delayed v2 host_upserted arrives (owner, is_team: true, owner_count: 2) -> triggers acp.bootstrap #1
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...cachedHostV1,
+          name: "Renamed Once",
+          my_role: "owner",
+          owner_count: 2,
+          is_team: true,
+          grant_version: 2,
+        },
+      },
+    });
+
+    expect(getState().acpHosts[0]?.name).toBe("Renamed Once");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+    expect(acpResolvers).toHaveLength(1);
+
+    // 3. Second delayed v2 host_upserted arrives while acp.bootstrap #1 is still in flight
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: {
+        host: {
+          ...cachedHostV1,
+          name: "Renamed Twice",
+          my_role: "owner",
+          owner_count: 2,
+          is_team: true,
+          grant_version: 2,
+        },
+      },
+    });
+
+    expect(getState().acpHosts[0]?.name).toBe("Renamed Twice");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+
+    // 4. acp.bootstrap #1 resolves with full v3 host fields (viewer, is_team: false, owner_count: 1)
+    acpResolvers[0](Response.json({
+      settings: { default_permission: "ask" },
+      hosts: [{
+        ...cachedHostV1,
+        name: "Renamed Once",
+        my_role: "viewer",
+        owner_count: 1,
+        is_team: false,
+        grant_version: 3,
+      }],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Must keep the latest rename AND converge to full v3 grant fields (is_team: false, owner_count: 1)
+    expect(getState().acpHosts[0]?.name).toBe("Renamed Twice");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.is_team).toBe(false);
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
     expect(getState().acpHosts[0]?.grant_version).toBe(3);
   });
 });
