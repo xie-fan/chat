@@ -54,6 +54,7 @@ import Avatar from "../ui/Avatar";
 import ChatView from "../ui/chat/ChatView";
 import ConvList from "../ui/chat/ConvList";
 import { brainStatusMeta, brainTriggerLabel } from "../ui/supervisor/supervisorMeta";
+import { compareRfc3339 } from "./supervisorSlice";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1425,6 +1426,107 @@ describe("bounded eviction caps", () => {
       }),
     ).toBe(false);
     expect(getState().brainEvents["brain-live"].map((e) => e.seq)).toEqual([1, 2, 3]);
+  });
+
+  it("compares updated_at with full sub-millisecond precision without using text length", () => {
+    // Direct helper checks: sub-millisecond ordering and timezone offset equivalence.
+    expect(
+      compareRfc3339("2026-01-01T00:00:00.100900Z", "2026-01-01T00:00:00.100100Z"),
+    ).toBe(1);
+    expect(
+      compareRfc3339("2026-01-01T00:00:00.100100Z", "2026-01-01T00:00:00.100900Z"),
+    ).toBe(-1);
+    expect(
+      compareRfc3339("2026-01-01T08:00:00.100900+08:00", "2026-01-01T00:00:00.100100Z"),
+    ).toBe(1);
+    expect(
+      compareRfc3339("2026-01-01T00:00:00.100Z", "2026-01-01T00:00:00.100000000Z"),
+    ).toBe(0);
+    expect(compareRfc3339("not-a-date", "2026-01-01T00:00:00.100Z")).toBeNull();
+
+    // 1. Cached streaming turn at .100100Z with longer stale text vs detail snapshot
+    //    streaming turn at .100900Z with shorter complete text -> snapshot wins.
+    setActiveDirectSessionId("ds-subms");
+    const gen1 = nextDirectDetailRequestGen();
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "direct_turn",
+        session_id: "ds-subms",
+        turn: {
+          ...makeTurn("ds-subms", 1),
+          status: "streaming",
+          payload: { text: "stale longer streaming text before text_end replacement" },
+          updated_at: "2026-01-01T00:00:00.100100Z",
+        },
+      }),
+    );
+
+    const applied1 = setDirectTurnsDetail(
+      "ds-subms",
+      [
+        {
+          ...makeTurn("ds-subms", 1),
+          status: "streaming",
+          payload: { text: "short final text" },
+          updated_at: "2026-01-01T00:00:00.100900Z",
+        },
+      ],
+      { requestGen: gen1 },
+    );
+    expect(applied1).toBe(true);
+    expect(getState().directTurns["ds-subms"][0].payload.text).toBe("short final text");
+    expect(getState().directTurns["ds-subms"][0].updated_at).toBe("2026-01-01T00:00:00.100900Z");
+
+    // 2. Newer live streaming turn at .100900Z (with shorter text) beats an older
+    //    snapshot at .100100Z (with longer text).
+    setActiveSubagentRunId("run-subms");
+    const subGen = nextSubagentDetailRequestGen();
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_turn",
+        run_id: "run-subms",
+        turn: {
+          ...makeTurn("run-subms", 1),
+          status: "streaming",
+          payload: { text: "newer shorter live text" },
+          updated_at: "2026-01-01T00:00:00.100900Z",
+        },
+      }),
+    );
+
+    const applied2 = setSubagentTurnsDetail(
+      "run-subms",
+      [
+        {
+          ...makeTurn("run-subms", 1),
+          status: "streaming",
+          payload: { text: "older snapshot turn with much longer stale streaming text" },
+          updated_at: "2026-01-01T00:00:00.100100Z",
+        },
+      ],
+      { requestGen: subGen },
+    );
+    expect(applied2).toBe(true);
+    expect(getState().subagentTurns["run-subms"][0].payload.text).toBe("newer shorter live text");
+    expect(getState().subagentTurns["run-subms"][0].updated_at).toBe("2026-01-01T00:00:00.100900Z");
+
+    // 3. Identical full-precision timestamps + identical status: prefers incoming snapshot
+    //    deterministically without comparing text length.
+    const gen2 = nextDirectDetailRequestGen();
+    const applied3 = setDirectTurnsDetail(
+      "ds-subms",
+      [
+        {
+          ...makeTurn("ds-subms", 1),
+          status: "streaming",
+          payload: { text: "tie" },
+          updated_at: "2026-01-01T00:00:00.100900Z",
+        },
+      ],
+      { requestGen: gen2 },
+    );
+    expect(applied3).toBe(true);
+    expect(getState().directTurns["ds-subms"][0].payload.text).toBe("tie");
   });
 });
 

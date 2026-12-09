@@ -295,25 +295,30 @@ const TERMINAL_TURN_STATUSES = new Set([
   "denied",
 ]);
 
+/**
+ * Compare two RFC 3339 timestamps preserving full sub-millisecond precision (up to 9 fractional digits).
+ * Returns `1` if `a > b`, `-1` if `a < b`, `0` if equal, or `null` if either timestamp is unparseable.
+ */
+export function compareRfc3339(a: string, b: string): number | null {
+  const msA = Date.parse(a);
+  const msB = Date.parse(b);
+  if (!Number.isFinite(msA) || !Number.isFinite(msB)) return null;
+  if (msA !== msB) return msA > msB ? 1 : -1;
+  const fracA = (a.match(/\d{2}:\d{2}:\d{2}\.(\d+)/)?.[1] ?? "").padEnd(9, "0").slice(0, 9);
+  const fracB = (b.match(/\d{2}:\d{2}:\d{2}\.(\d+)/)?.[1] ?? "").padEnd(9, "0").slice(0, 9);
+  if (fracA !== fracB) return fracA > fracB ? 1 : -1;
+  return 0;
+}
+
 function pickFresherTurn(existing: AcpTurn, incoming: AcpTurn): AcpTurn {
-  const existingTs = Date.parse(existing.updated_at);
-  const incomingTs = Date.parse(incoming.updated_at);
-  if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && existingTs !== incomingTs) {
-    return existingTs > incomingTs ? existing : incoming;
+  const tsCmp = compareRfc3339(existing.updated_at, incoming.updated_at);
+  if (tsCmp !== null && tsCmp !== 0) {
+    return tsCmp > 0 ? existing : incoming;
   }
   const existingTerminal = TERMINAL_TURN_STATUSES.has(existing.status);
   const incomingTerminal = TERMINAL_TURN_STATUSES.has(incoming.status);
   if (existingTerminal !== incomingTerminal) {
     return existingTerminal ? existing : incoming;
-  }
-  const existingText = typeof existing.payload?.text === "string" ? existing.payload.text : null;
-  const incomingText = typeof incoming.payload?.text === "string" ? incoming.payload.text : null;
-  if (
-    existingText !== null &&
-    incomingText !== null &&
-    existingText.length !== incomingText.length
-  ) {
-    return existingText.length > incomingText.length ? existing : incoming;
   }
   return incoming;
 }
