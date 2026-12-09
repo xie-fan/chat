@@ -1216,23 +1216,23 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
 
 /// 使用真实三份迁移脚本按真实 SQLx 顺序联合验收：
 /// 0055（本 PR #60 `0055_record_preview.sql`）
-/// -> 0056（#62 `0056_friendships_user_b_index.sql`）
-/// -> 0057（#51 `0057_message_ai_context.sql`）。
+/// -> 0057（#51 `0057_message_ai_context.sql`）
+/// -> 0058（#62 `0058_friendships_user_b_index.sql`）。
 /// 验证空库初始化与 v0.13.0（0001..0053）升级均无号段/视图列冲突，`idx_friendships_user_b` 存在，
 /// 最终 `message_views` 末尾三列依次为 `record, record_preview, ai_context`，三列均满足撤回掩码，
-/// 且 `domain::messages_after` 显式投影正常工作。
+/// 且 `domain::messages_after`、后台分批回填与 `REPEATABLE READ` 会话快照读路径均正常工作。
 #[tokio::test]
-async fn sqlx_migrator_combined_0055_0056_0057() {
+async fn sqlx_migrator_combined_0055_0057_0058() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
 
-    // #62（4d84bdb）实际 0056_friendships_user_b_index.sql
-    let mig_0056_friendships_idx = "\
+    // #62（7a5e600）实际 0058_friendships_user_b_index.sql
+    let mig_0058_friendships_idx = "\
 -- Index on friendships(user_b, user_a) so lookups filtering by user_b = $1
 -- can use index / index-only scans instead of sequential scans.
 CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);
 ";
 
-    // #51（7003180）实际 0057_message_ai_context.sql
+    // #51（552d32d）实际 0057_message_ai_context.sql
     let mig_0057_ai_context = r#"
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS ai_context jsonb;
 
@@ -1448,9 +1448,9 @@ $mig0057$;
 "#;
 
     let combined_dir =
-        std::env::temp_dir().join(format!("chat-combined-55-56-57-{}", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("chat-combined-55-57-58-{}", Uuid::new_v4().simple()));
     let v013_dir =
-        std::env::temp_dir().join(format!("chat-v013-55-56-57-{}", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("chat-v013-55-57-58-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&combined_dir).unwrap();
     std::fs::create_dir_all(&v013_dir).unwrap();
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
@@ -1464,13 +1464,13 @@ $mig0057$;
         }
     }
     std::fs::write(
-        combined_dir.join("0056_friendships_user_b_index.sql"),
-        mig_0056_friendships_idx,
+        combined_dir.join("0057_message_ai_context.sql"),
+        mig_0057_ai_context,
     )
     .unwrap();
     std::fs::write(
-        combined_dir.join("0057_message_ai_context.sql"),
-        mig_0057_ai_context,
+        combined_dir.join("0058_friendships_user_b_index.sql"),
+        mig_0058_friendships_idx,
     )
     .unwrap();
 
@@ -1481,7 +1481,7 @@ $mig0057$;
         .await
         .unwrap();
 
-    // 1. 合并后空库初始化：0001..0053 + 0055(#60) + 0056(#62) + 0057(#51)
+    // 1. 合并后空库初始化：0001..0053 + 0055(#60) + 0057(#51) + 0058(#62)
     let empty_db =
         testdb::TempDb::create(&format!("chat_t_comb_empty_{}", Uuid::new_v4().simple())).await;
     let empty_pool = PgPoolOptions::new()
@@ -1492,17 +1492,17 @@ $mig0057$;
     combined_migrator
         .run(&empty_pool)
         .await
-        .expect("combined 0055+0056+0057 empty DB migration should succeed");
+        .expect("combined 0055+0057+0058 empty DB migration should succeed");
 
     let (ok_count, comb_failed): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE version IN (55, 56, 57) AND success),
+        "SELECT count(*) FILTER (WHERE version IN (55, 57, 58) AND success),
                 count(*) FILTER (WHERE NOT success)
            FROM _sqlx_migrations",
     )
     .fetch_one(&empty_pool)
     .await
     .unwrap();
-    assert_eq!(ok_count, 3, "versions 55, 56, 57 must all succeed");
+    assert_eq!(ok_count, 3, "versions 55, 57, 58 must all succeed");
     assert_eq!(comb_failed, 0);
 
     let has_friendships_idx: bool = sqlx::query_scalar(
@@ -1512,7 +1512,7 @@ $mig0057$;
     .fetch_one(&empty_pool)
     .await
     .unwrap();
-    assert!(has_friendships_idx, "0056(#62) 应创建 idx_friendships_user_b");
+    assert!(has_friendships_idx, "0058(#62) 应创建 idx_friendships_user_b");
 
     let tail_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
@@ -1529,11 +1529,11 @@ $mig0057$;
             "record_preview".to_string(),
             "record".to_string(),
         ],
-        "按 0055(#60)->0056(#62)->0057(#51) 合并后 message_views 末尾三列应依次为 record, record_preview, ai_context"
+        "按 0055(#60)->0057(#51)->0058(#62) 合并后 message_views 末尾三列应依次为 record, record_preview, ai_context"
     );
     empty_pool.close().await;
 
-    // 2. 合并后 v0.13.0（0001..0053）升级到 0055 + 0056 + 0057，验证三列、撤回掩码与新版显式读路径
+    // 2. 合并后 v0.13.0（0001..0053）升级到 0055 + 0057 + 0058，验证三列、撤回掩码、后台回填与会话快照读路径
     let upg_db =
         testdb::TempDb::create(&format!("chat_t_comb_upg_{}", Uuid::new_v4().simple())).await;
     let upg_pool = PgPoolOptions::new()
@@ -1568,7 +1568,18 @@ $mig0057$;
     combined_migrator
         .run(&upg_pool)
         .await
-        .expect("v0.13.0 -> 0055+0056+0057 upgrade should succeed");
+        .expect("v0.13.0 -> 0055+0057+0058 upgrade should succeed");
+
+    let (upg_ok_count, upg_comb_failed): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE version IN (55, 57, 58) AND success),
+                count(*) FILTER (WHERE NOT success)
+           FROM _sqlx_migrations",
+    )
+    .fetch_one(&upg_pool)
+    .await
+    .unwrap();
+    assert_eq!(upg_ok_count, 3, "v0.13.0 upgrade must record 55, 57, 58");
+    assert_eq!(upg_comb_failed, 0);
 
     // 写入 ai_context，验证活跃消息保留三列、撤回消息全部掩 NULL
     sqlx::query("UPDATE messages SET ai_context = $1 WHERE conversation_id = $2")
@@ -1608,13 +1619,52 @@ $mig0057$;
     assert!(rp2.is_none(), "撤回消息的 record_preview 必须掩 NULL");
     assert!(ai2.is_none(), "撤回消息的 ai_context 必须掩 NULL");
 
-    // 新版显式列投影（domain::messages_after）在三 PR 合并后的视图上应正常读取
+    // 后台分批回填收敛后，新版显式列投影与 REPEATABLE READ 会话快照查询均保住 record_preview 与 ai_context
+    {
+        let mut conn = upg_pool.acquire().await.unwrap();
+        let batch = domain::backfill_record_previews_batch(&mut conn, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(batch.updated, 2);
+    }
+
     let views = domain::messages_after(&upg_pool, conv, u, 0, 10)
         .await
         .unwrap();
     assert_eq!(views.len(), 2);
     assert_eq!(views[0].record_preview, domain::record_preview(&rec));
     assert!(views[1].record_preview.is_none());
+
+    // 在单一 REPEATABLE READ READ ONLY 事务中验证会话快照与 message_views（保住 record_preview 与 ai_context）
+    let mut tx = upg_pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (snap_last_seq, snap_msg_id): (i64, Uuid) = sqlx::query_as(
+        "SELECT c.last_seq, m.id
+         FROM conversations c
+         JOIN messages m ON m.conversation_id = c.id AND m.seq = 1
+         WHERE c.id = $1",
+    )
+    .bind(conv)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(snap_last_seq, 2);
+    let (snap_rp, snap_ai): (
+        Option<sqlx::types::Json<chat_server::model::RecordPreview>>,
+        Option<serde_json::Value>,
+    ) = sqlx::query_as(
+        "SELECT record_preview, ai_context FROM message_views WHERE id = ANY($1)",
+    )
+    .bind(&[snap_msg_id][..])
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(snap_rp.map(|j| j.0), domain::record_preview(&rec));
+    assert_eq!(snap_ai, Some(ai_ctx.clone()));
+    tx.commit().await.unwrap();
 
     upg_pool.close().await;
     let _ = std::fs::remove_dir_all(&combined_dir);
