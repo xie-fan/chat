@@ -179,22 +179,21 @@ pub async fn host_has_active_owner(pool: &PgPool, host_id: Uuid) -> AppResult<bo
     .await?)
 }
 
-pub async fn set_grant(
-    pool: &PgPool,
+pub async fn set_grant_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     host_id: Uuid,
     user_id: Uuid,
     role: HostRole,
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(host_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let exists = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND account_kind = 'human')",
     )
     .bind(user_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if !exists {
         return Err(AppError::bad_request("bots cannot receive host grants"));
@@ -204,14 +203,14 @@ pub async fn set_grant(
     )
     .bind(host_id)
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if current.as_deref() == Some("owner") && role != HostRole::Owner {
         let owners = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM acp_host_grants g JOIN users u ON u.id = g.user_id WHERE g.host_id = $1 AND g.role = 'owner' AND u.disabled_at IS NULL",
         )
         .bind(host_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if owners <= 1 {
             return Err(AppError::coded(StatusCode::CONFLICT, "last_owner", "cannot remove the last owner"));
@@ -224,31 +223,45 @@ pub async fn set_grant(
     .bind(host_id)
     .bind(user_id)
     .bind(role.as_str())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+pub async fn set_grant(
+    pool: &PgPool,
+    host_id: Uuid,
+    user_id: Uuid,
+    role: HostRole,
+) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    set_grant_tx(&mut tx, host_id, user_id, role).await?;
     tx.commit().await?;
     Ok(())
 }
 
-pub async fn remove_grant(pool: &PgPool, host_id: Uuid, user_id: Uuid) -> AppResult<()> {
-    let mut tx = pool.begin().await?;
+pub async fn remove_grant_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    host_id: Uuid,
+    user_id: Uuid,
+) -> AppResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(host_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let role = sqlx::query_scalar::<_, String>(
         "SELECT role FROM acp_host_grants WHERE host_id = $1 AND user_id = $2",
     )
     .bind(host_id)
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if role.as_deref() == Some("owner") {
         let owners = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM acp_host_grants g JOIN users u ON u.id = g.user_id WHERE g.host_id = $1 AND g.role = 'owner' AND u.disabled_at IS NULL",
         )
         .bind(host_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if owners <= 1 {
             return Err(AppError::coded(axum::http::StatusCode::CONFLICT, "last_owner", "cannot remove the last owner"));
@@ -257,8 +270,14 @@ pub async fn remove_grant(pool: &PgPool, host_id: Uuid, user_id: Uuid) -> AppRes
     sqlx::query("DELETE FROM acp_host_grants WHERE host_id = $1 AND user_id = $2")
         .bind(host_id)
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+pub async fn remove_grant(pool: &PgPool, host_id: Uuid, user_id: Uuid) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    remove_grant_tx(&mut tx, host_id, user_id).await?;
     tx.commit().await?;
     Ok(())
 }

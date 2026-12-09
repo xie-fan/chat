@@ -398,9 +398,12 @@ struct HostGrantView {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
-async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<HostGrantView>> {
+async fn query_host_grants_with<'e, E>(exec: E, host_id: Uuid) -> AppResult<Vec<HostGrantView>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let rows = sqlx::query("SELECT g.host_id,g.role,g.created_at,u.id,u.username,u.display_name,u.role AS user_role,u.last_seen_at,u.avatar_version,u.avatar_path IS NOT NULL AS has_avatar,(u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,u.account_kind FROM acp_host_grants g JOIN users u ON u.id=g.user_id WHERE g.host_id=$1 ORDER BY CASE g.role WHEN 'owner' THEN 3 WHEN 'operator' THEN 2 ELSE 1 END DESC,g.created_at ASC")
-        .bind(host_id).fetch_all(pool).await?;
+        .bind(host_id).fetch_all(exec).await?;
     Ok(rows
         .into_iter()
         .map(|r| HostGrantView {
@@ -420,6 +423,10 @@ async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<
             },
         })
         .collect())
+}
+
+async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<HostGrantView>> {
+    query_host_grants_with(pool, host_id).await
 }
 
 async fn list_host_grants(
@@ -446,15 +453,18 @@ async fn upsert_host_grant(
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let role =
         HostRole::from_str(req.role.trim()).ok_or_else(|| AppError::bad_request("invalid role"))?;
-    authz::set_grant(&st.pool, host_id, user_id, role).await?;
-    let grants = query_host_grants(&st.pool, host_id).await?;
+    let mut tx = st.pool.begin().await?;
+    authz::set_grant_tx(&mut tx, host_id, user_id, role).await?;
+    let grants = query_host_grants_with(&mut *tx, host_id).await?;
+    let version = st.next_host_grant_version();
+    tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     authz::broadcast_host_acp(
         &st,
         host_id,
         HostRole::Viewer,
         "host_grants_updated",
-        json!({"host_id":host_id,"grants":payload}),
+        json!({"host_id":host_id,"grants":payload,"version":version}),
     );
     let target = grants
         .into_iter()
@@ -470,8 +480,11 @@ async fn delete_host_grant(
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
-    authz::remove_grant(&st.pool, host_id, user_id).await?;
-    let grants = query_host_grants(&st.pool, host_id).await?;
+    let mut tx = st.pool.begin().await?;
+    authz::remove_grant_tx(&mut tx, host_id, user_id).await?;
+    let grants = query_host_grants_with(&mut *tx, host_id).await?;
+    let version = st.next_host_grant_version();
+    tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     st.send_to_user(
         user_id,
@@ -482,7 +495,7 @@ async fn delete_host_grant(
         host_id,
         HostRole::Viewer,
         "host_grants_updated",
-        json!({"host_id":host_id,"grants":payload}),
+        json!({"host_id":host_id,"grants":payload,"version":version}),
     );
     crate::supervisor::relay::push_host_grants_sync(&st, host_id, true).await;
     Ok(StatusCode::NO_CONTENT)

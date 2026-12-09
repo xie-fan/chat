@@ -74,6 +74,7 @@ let acpHostGlobalEventGen = 0;
 const acpHostEventGenById = new Map<string, number>();
 let acpHostGrantEventGen = 0;
 const acpHostGrantEventGenById = new Map<string, number>();
+const acpHostGrantVersionById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
@@ -231,6 +232,7 @@ export function stopWs() {
   acpHostEventGenById.clear();
   acpHostGrantEventGen++;
   acpHostGrantEventGenById.clear();
+  acpHostGrantVersionById.clear();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -348,6 +350,7 @@ async function connect() {
   sock.onopen = () => {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
     attempts = 0;
+    acpHostGrantVersionById.clear();
     setState({ wsReady: true });
     scheduleHeartbeat(sock);
     flushAcpSubscriptions(sock);
@@ -387,18 +390,12 @@ function supervisorEventId(data: unknown): string | null {
 function applySupervisorGrantOverlay(
   current: AppState,
   sup: SupervisorView,
-  incoming: SupervisorView | undefined,
   hostGrantEvGen: number,
-  fromLiveUpsert: boolean,
 ): SupervisorView {
   if ((acpHostGrantEventGenById.get(sup.host_id) ?? 0) > hostGrantEvGen) {
     const liveGrants = current.hostGrants[sup.host_id];
     const role = liveGrants ? deriveHostGrantFields(liveGrants, current.me?.id).my_role : undefined;
     if (role) return { ...sup, my_role: role };
-    return sup;
-  }
-  if (fromLiveUpsert && incoming) {
-    return { ...sup, my_role: incoming.my_role };
   }
   return sup;
 }
@@ -409,10 +406,9 @@ function mergeSupervisorsSnapshot(
   supEvGen: number,
   hostGrantEvGen: number,
 ): SupervisorView[] {
-  const incomingById = new Map(incoming.map((x) => [x.bot_user_id, x]));
   if (supervisorGlobalEventGen > supEvGen) {
     return current.supervisors.map((cur) =>
-      applySupervisorGrantOverlay(current, cur, incomingById.get(cur.bot_user_id), hostGrantEvGen, true),
+      applySupervisorGrantOverlay(current, cur, hostGrantEvGen),
     );
   }
   if (supervisorEventGenById.size === 0 && acpHostGrantEventGenById.size === 0) {
@@ -426,15 +422,15 @@ function mergeSupervisorsSnapshot(
     seen.add(id);
     if ((supervisorEventGenById.get(id) ?? 0) > supEvGen) {
       const live = currentById.get(id);
-      if (live) result.push(applySupervisorGrantOverlay(current, live, sup, hostGrantEvGen, true));
+      if (live) result.push(applySupervisorGrantOverlay(current, live, hostGrantEvGen));
     } else {
-      result.push(applySupervisorGrantOverlay(current, sup, undefined, hostGrantEvGen, false));
+      result.push(applySupervisorGrantOverlay(current, sup, hostGrantEvGen));
     }
   }
   for (const cur of current.supervisors) {
     const id = cur.bot_user_id;
     if (!seen.has(id) && (supervisorEventGenById.get(id) ?? 0) > supEvGen) {
-      result.push(applySupervisorGrantOverlay(current, cur, undefined, hostGrantEvGen, true));
+      result.push(applySupervisorGrantOverlay(current, cur, hostGrantEvGen));
     }
   }
   return result;
@@ -451,27 +447,22 @@ function acpHostEventId(data: unknown): string | null {
   return null;
 }
 
+function acpHostGrantVersion(data: unknown): number | null {
+  if (!data || typeof data !== "object") return null;
+  const v = (data as Record<string, unknown>).version;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+}
+
 function applyHostGrantOverlay(
   current: AppState,
   host: AcpHost,
-  incoming: AcpHost | undefined,
   hostGrantEvGen: number,
-  fromLiveUpsert: boolean,
 ): AcpHost {
   if ((acpHostGrantEventGenById.get(host.id) ?? 0) > hostGrantEvGen) {
     const liveGrants = current.hostGrants[host.id];
     if (liveGrants) {
       return { ...host, ...deriveHostGrantFields(liveGrants, current.me?.id) };
     }
-    return host;
-  }
-  if (fromLiveUpsert && incoming) {
-    return {
-      ...host,
-      ...(incoming.my_role !== undefined ? { my_role: incoming.my_role } : {}),
-      ...(incoming.owner_count !== undefined ? { owner_count: incoming.owner_count } : {}),
-      ...(incoming.is_team !== undefined ? { is_team: incoming.is_team } : {}),
-    };
   }
   return host;
 }
@@ -482,10 +473,9 @@ function mergeAcpBootstrapSnapshot(
   hostEvGen: number,
   hostGrantEvGen: number,
 ): AcpBootstrap {
-  const incomingById = new Map(incoming.hosts.map((h) => [h.id, h]));
   if (acpHostGlobalEventGen > hostEvGen) {
     const hosts = current.acpHosts.map((cur) =>
-      applyHostGrantOverlay(current, cur, incomingById.get(cur.id), hostGrantEvGen, true),
+      applyHostGrantOverlay(current, cur, hostGrantEvGen),
     );
     const liveHostIds = new Set(hosts.map((h) => h.id));
     const workspaces = incoming.workspaces.filter((w) => liveHostIds.has(w.host_id));
@@ -515,15 +505,15 @@ function mergeAcpBootstrapSnapshot(
     seen.add(id);
     if ((acpHostEventGenById.get(id) ?? 0) > hostEvGen) {
       const live = currentById.get(id);
-      if (live) mergedHosts.push(applyHostGrantOverlay(current, live, host, hostGrantEvGen, true));
+      if (live) mergedHosts.push(applyHostGrantOverlay(current, live, hostGrantEvGen));
     } else {
-      mergedHosts.push(applyHostGrantOverlay(current, host, undefined, hostGrantEvGen, false));
+      mergedHosts.push(applyHostGrantOverlay(current, host, hostGrantEvGen));
     }
   }
   for (const cur of current.acpHosts) {
     const id = cur.id;
     if (!seen.has(id) && (acpHostEventGenById.get(id) ?? 0) > hostEvGen) {
-      mergedHosts.push(applyHostGrantOverlay(current, cur, undefined, hostGrantEvGen, true));
+      mergedHosts.push(applyHostGrantOverlay(current, cur, hostGrantEvGen));
     }
   }
   if (deletedHostIds.size === 0) {
@@ -630,13 +620,15 @@ function applyBootstrapResult(
   if (applyConvs) flushNotificationRead();
 }
 
-export async function refreshSupervisors(): Promise<boolean> {
+export async function refreshSupervisors(opts?: {
+  isStale?: () => boolean;
+}): Promise<boolean> {
   const sess = session();
   const gen = ++domainGen;
   const supEvGen = supervisorEventGen;
   const hostGrantEvGen = acpHostGrantEventGen;
   const list = await supervisors.list();
-  if (sess !== session() || gen < appliedGen.supervisors) {
+  if (sess !== session() || gen < appliedGen.supervisors || opts?.isStale?.()) {
     return false;
   }
   appliedGen.supervisors = gen;
@@ -967,16 +959,34 @@ function dispatch(f: WsOut) {
         void refreshAcpBootstrap({
           isStale: () => stopped || connGen !== wsGen,
         }).catch(() => {});
+      } else if (f.event === "host_grants_updated") {
+        const hostId = acpHostEventId(f.data);
+        const version = acpHostGrantVersion(f.data);
+        if (hostId && version !== null) {
+          const prev = acpHostGrantVersionById.get(hostId) ?? 0;
+          if (version <= prev) break;
+          acpHostGrantVersionById.set(hostId, version);
+        }
+        if (hostId) acpHostGrantEventGenById.set(hostId, ++acpHostGrantEventGen);
+        setState((cur) => applyAcpEvent(cur, f.event, f.data));
+        if (version === null) {
+          // 旧服务端未携带单调版本号时，WS 事件可能乱序到达；拉取权威 HTTP 快照以最终收敛
+          const connGen = wsGen;
+          void refreshSupervisors({
+            isStale: () => stopped || connGen !== wsGen,
+          }).catch(() => {});
+          if (isDesktopShell() || getState().acpLoaded || getState().acpHosts.length > 0) {
+            void refreshAcpBootstrap({
+              isStale: () => stopped || connGen !== wsGen,
+            }).catch(() => {});
+          }
+        }
       } else {
         if (f.event === "host_upserted" || f.event === "host_deleted") {
           const evGen = ++acpHostEventGen;
           const hostId = acpHostEventId(f.data);
           if (hostId) acpHostEventGenById.set(hostId, evGen);
           else acpHostGlobalEventGen = evGen;
-        }
-        if (f.event === "host_grants_updated") {
-          const hostId = acpHostEventId(f.data);
-          if (hostId) acpHostGrantEventGenById.set(hostId, ++acpHostGrantEventGen);
         }
         if (f.event.startsWith("supervisor_")) {
           const evGen = ++supervisorEventGen;
