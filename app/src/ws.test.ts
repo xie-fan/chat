@@ -2165,4 +2165,138 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.my_role).toBe("viewer");
     expect(getState().acpHosts[0]?.grant_version).toBe(2);
   });
+
+  it("allows unapplied same-version host_grants_updated(v2) full member list after HTTP bootstrap summary(v2) while still dropping stale v1 and duplicate v2", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const newMember = { ...me, id: "u-member", username: "member", display_name: "Member" };
+    const hostSummaryV2 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "viewer" as const,
+      owner_count: 1,
+      is_team: true,
+      grant_version: 2,
+    };
+    const supSummaryV2 = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "viewer" as const,
+      grant_version: 2,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+
+    // Pre-existing cached v1 member list (e.g. from previously opening HostGrantsModal)
+    const cachedV1Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+    ];
+    setState({
+      acpHosts: [{ ...hostSummaryV2, my_role: "owner", owner_count: 2, grant_version: 1 }],
+      supervisors: [{ ...supSummaryV2, my_role: "owner", grant_version: 1 }],
+      hostGrants: { h1: cachedV1Grants },
+    });
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [supSummaryV2],
+          acp: {
+            settings: { default_permission: "ask" },
+            hosts: [hostSummaryV2],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. WS opens and HTTP bootstrap resolves with v2 summary only (my_role=viewer, owner_count=1)
+    const sock = await open();
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+    // Cached member list is still the old v1 list until full host_grants_updated(v2) arrives
+    expect(getState().hostGrants.h1).toEqual(cachedV1Grants);
+
+    // 2. A delayed stale v1 full list must still be dropped (version 1 < summary version 2)
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 1,
+        grants: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "operator", created_at: "2026-01-01" },
+        ],
+      },
+    });
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+    expect(getState().hostGrants.h1).toEqual(cachedV1Grants);
+
+    // 3. Same-version v2 full member list arrives -> MUST be applied to refresh hostGrants cache
+    const v2Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: newMember, role: "operator" as const, created_at: "2026-01-02" },
+    ];
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 2,
+        grants: v2Grants,
+      },
+    });
+    expect(getState().hostGrants.h1).toEqual(v2Grants);
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+
+    // 4. Duplicate v2 full member list after v2 was already applied -> MUST be dropped
+    const duplicateV2Marker = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+    ];
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 2,
+        grants: duplicateV2Marker,
+      },
+    });
+    expect(getState().hostGrants.h1).toEqual(v2Grants);
+  });
 });
