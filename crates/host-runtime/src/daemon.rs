@@ -4,7 +4,6 @@ use crate::acp_client;
 use crate::adapters;
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::command;
-use crate::cron::CronExpr;
 use crate::dirs;
 use crate::job_object::{PidRegistry, ProcessJobGuard};
 use crate::permission;
@@ -2180,7 +2179,20 @@ impl HostRuntime {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                let existing = self.store.get_agent(&id)?;
+                let existing_snap = self.store.get_agent_snapshot(&id)?;
+                let expected_snapshot: Option<String> =
+                    existing_snap.as_ref().map(|(_, raw)| raw.clone());
+                let existing = existing_snap.map(|(agent, _)| agent);
+                if let Some(exp_updated) = obj
+                    .get("expected_updated_at")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if existing.as_ref().map(|e| e.updated_at.as_str()) != Some(exp_updated) {
+                        return Err("Agent 配置已被其他窗口修改，请重新加载后再保存".into());
+                    }
+                }
 
                 // Write-only secret handling: omitting `env` or passing `null` preserves existing env.
                 let next_env: HashMap<String, String> = match obj.get("env") {
@@ -2301,19 +2313,21 @@ impl HostRuntime {
                         .await
                         {
                             Ok(()) => {
-                                let _ = security::record_trusted_agent_config(
-                                    &store,
-                                    &rec.cmd,
-                                    &rec.env,
-                                );
-                                match store.upsert_agent(&rec) {
-                                    Ok(()) => Self::finish_pending_op(
-                                        &ops,
-                                        &op_id_bg,
-                                        "completed",
-                                        Some(redact_remote_agent(&rec)),
-                                        None,
-                                    ),
+                                match store.upsert_agent_checked(&rec, expected_snapshot.as_deref()) {
+                                    Ok(()) => {
+                                        let _ = security::record_trusted_agent_config(
+                                            &store,
+                                            &rec.cmd,
+                                            &rec.env,
+                                        );
+                                        Self::finish_pending_op(
+                                            &ops,
+                                            &op_id_bg,
+                                            "completed",
+                                            Some(redact_remote_agent(&rec)),
+                                            None,
+                                        );
+                                    }
                                     Err(e) => Self::finish_pending_op(
                                         &ops,
                                         &op_id_bg,
@@ -2339,7 +2353,8 @@ impl HostRuntime {
                         "message": "等待宿主机桌面端安全确认…"
                     }));
                 }
-                self.store.upsert_agent(&rec)?;
+                self.store
+                    .upsert_agent_checked(&rec, expected_snapshot.as_deref())?;
                 Ok(redact_remote_agent(&rec))
             }
             "host_delete_agent" => {
@@ -2445,6 +2460,8 @@ impl HostRuntime {
                     builtin_tools: Vec<String>,
                     #[serde(default)]
                     custom_mcp_servers: Vec<CustomMcpServer>,
+                    #[serde(default)]
+                    expected_updated_at: Option<String>,
                 }
                 let mut input: UpsertIdentityInput = serde_json::from_value(raw)
                     .map_err(|e| format!("子代理身份参数无效：{e}"))?;
@@ -2456,7 +2473,21 @@ impl HostRuntime {
                     .id
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                let existing = self.store.get_identity(&id)?;
+                let expected_updated_at = input
+                    .expected_updated_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let existing_snap = self.store.get_identity_snapshot(&id)?;
+                let expected_snapshot: Option<String> =
+                    existing_snap.as_ref().map(|(_, raw)| raw.clone());
+                let existing = existing_snap.map(|(ident, _)| ident);
+                if let Some(exp_updated) = expected_updated_at.as_deref() {
+                    if existing.as_ref().map(|e| e.updated_at.as_str()) != Some(exp_updated) {
+                        return Err("子代理身份配置已被其他窗口修改，请重新加载后再保存".into());
+                    }
+                }
 
                 // Preserve write-only MCP secrets (env/headers) ONLY when the connection target
                 // (name, transport, command, args, url) has not changed, preventing credential
@@ -2574,7 +2605,9 @@ impl HostRuntime {
                         )
                         .await
                         {
-                            Ok(()) => match store.upsert_identity(&rec) {
+                            Ok(()) => match store
+                                .upsert_identity_checked(&rec, expected_snapshot.as_deref())
+                            {
                                 Ok(()) => {
                                     let saved = store.get_identity(&id_clone).ok().flatten().unwrap_or(rec);
                                     Self::finish_pending_op(
@@ -2609,7 +2642,8 @@ impl HostRuntime {
                         "message": "等待宿主机桌面端安全确认…"
                     }));
                 }
-                self.store.upsert_identity(&rec)?;
+                self.store
+                    .upsert_identity_checked(&rec, expected_snapshot.as_deref())?;
                 let saved = self.store.get_identity(&id_clone)?.unwrap_or(rec);
                 Ok(redact_remote_identity(&saved))
             }
@@ -2774,27 +2808,14 @@ impl HostRuntime {
                 let input: UpsertScheduleInput = serde_json::from_value(raw)
                     .map_err(|e| format!("定时任务参数无效：{e}"))?;
                 let now = Utc::now();
-                let next_run_at = match input.schedule_kind.as_str() {
-                    "cron" => {
-                        let expr = input
-                            .cron_expr
-                            .as_deref()
-                            .ok_or("cron 模式需要 cron_expr")?;
-                        CronExpr::parse(expr)?
-                            .next_after(now)
-                            .ok_or("无法计算下次触发时间")?
-                            .to_rfc3339()
-                    }
-                    "interval" => {
-                        let secs = input.interval_secs.unwrap_or(300).max(30);
-                        (now + chrono::Duration::seconds(secs)).to_rfc3339()
-                    }
-                    "once" => input
-                        .next_run_at
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| (now + chrono::Duration::minutes(5)).to_rfc3339()),
-                    _ => return Err("schedule_kind 仅支持 once / interval / cron".into()),
-                };
+                let (interval_secs, cron_expr, next_run_at) =
+                    crate::cron::normalize_schedule_input(
+                        input.schedule_kind.as_str(),
+                        input.interval_secs,
+                        input.cron_expr.as_deref(),
+                        input.next_run_at.as_deref(),
+                        now,
+                    )?;
                 let now_iso = now.to_rfc3339();
                 let rec = Schedule {
                     id: input
@@ -2804,8 +2825,8 @@ impl HostRuntime {
                     conversation_id: input.conversation_id,
                     name: input.name.trim().to_string(),
                     schedule_kind: input.schedule_kind,
-                    interval_secs: input.interval_secs,
-                    cron_expr: input.cron_expr,
+                    interval_secs,
+                    cron_expr,
                     prompt: input.prompt.trim().to_string(),
                     enabled: input.enabled.unwrap_or(true),
                     max_runs: input.max_runs,
@@ -5358,6 +5379,357 @@ mod tests {
         assert!(cfg_obj.contains_key("config_version"));
         assert!(!cfg_obj.contains_key("api_key"));
         assert_eq!(cfg_obj.len(), 13);
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_async_confirm_rejects_stale_overwrite_on_concurrent_update() {
+        struct GateConfirmCallbacks {
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl HostCallbacks for GateConfirmCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, _event: Value) {}
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> futures_util::future::BoxFuture<'static, bool> {
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    notify.notified().await;
+                    true
+                })
+            }
+            fn request_legacy_ticket(
+                &self,
+            ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-confirm-cas-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let agent_notify = Arc::new(tokio::sync::Notify::new());
+        rt.set_callbacks(Arc::new(GateConfirmCallbacks {
+            notify: agent_notify.clone(),
+        }));
+
+        // Seed existing agent
+        let now = Utc::now().to_rfc3339();
+        rt.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-cas".into(),
+                preset: "claude".into(),
+                name: "Initial Agent".into(),
+                cmd: "claude".into(),
+                env: HashMap::new(),
+                default_model: Some("sonnet".into()),
+                model_options: vec!["sonnet".into()],
+                supports_mcp: true,
+                supports_supervisor: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        // Window A starts a custom cmd change requiring desktop confirmation
+        let pending = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-cas",
+                        "preset": "custom",
+                        "name": "Stale Window A",
+                        "cmd": "/usr/local/bin/stale-agent",
+                        "env": { "TOKEN": "window-a" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending["status"], "pending_confirmation");
+        let op_id = pending["op_id"].as_str().unwrap().to_string();
+
+        // While Window A awaits confirmation, Window B saves a newer version of the same agent
+        let mut newer_agent = rt.store.get_agent("ag-cas").unwrap().unwrap();
+        newer_agent.name = "Newer Window B".into();
+        newer_agent.default_model = Some("opus".into());
+        newer_agent.updated_at = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        rt.store.upsert_agent(&newer_agent).unwrap();
+
+        // Now approve Window A's confirmation
+        agent_notify.notify_one();
+
+        let mut final_op = json!({});
+        for _ in 0..40 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": op_id }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_op = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(final_op["status"], "failed");
+        assert!(
+            final_op["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新加载"),
+            "expected reload conflict error, got: {final_op}"
+        );
+        // Newer config from Window B must remain intact
+        let stored_agent = rt.store.get_agent("ag-cas").unwrap().unwrap();
+        assert_eq!(stored_agent.name, "Newer Window B");
+        assert_eq!(stored_agent.default_model.as_deref(), Some("opus"));
+        assert_eq!(stored_agent.cmd, "claude");
+
+        // Same atomic version check for host_upsert_identity
+        rt.store
+            .upsert_model_profile(&ModelProfile {
+                id: "prof-cas".into(),
+                name: "Primary".into(),
+                description: String::new(),
+                agent_id: "ag-cas".into(),
+                model: "opus".into(),
+                thinking_level: "medium".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-cas".into(),
+                name: "Initial Identity".into(),
+                description: "v1".into(),
+                agent_id: Some("ag-cas".into()),
+                model: "opus".into(),
+                thinking_level: "medium".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "prof-cas".into(),
+                    preference: String::new(),
+                }],
+                permission_policy: "auto_read".into(),
+                mode: "read".into(),
+                use_worktree: false,
+                system_prompt: String::new(),
+                builtin_tools: vec![],
+                custom_mcp_servers: vec![],
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        let id_notify = Arc::new(tokio::sync::Notify::new());
+        rt.set_callbacks(Arc::new(GateConfirmCallbacks {
+            notify: id_notify.clone(),
+        }));
+
+        let pending_id = rt
+            .handle_rpc(
+                "host_upsert_identity",
+                json!({
+                    "identity": {
+                        "id": "id-cas",
+                        "name": "Stale Identity A",
+                        "description": "from-a",
+                        "profiles": [{ "profile_id": "prof-cas", "preference": "" }],
+                        "custom_mcp_servers": [{
+                            "name": "mcp-a",
+                            "transport": "stdio",
+                            "command": "npx",
+                            "args": ["-y", "demo-mcp"]
+                        }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_id["status"], "pending_confirmation");
+        let id_op_id = pending_id["op_id"].as_str().unwrap().to_string();
+
+        // Concurrent update from Window B
+        let mut newer_ident = rt.store.get_identity("id-cas").unwrap().unwrap();
+        newer_ident.name = "Newer Identity B".into();
+        newer_ident.description = "from-b".into();
+        newer_ident.updated_at = (Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        rt.store.upsert_identity(&newer_ident).unwrap();
+
+        id_notify.notify_one();
+
+        let mut final_id_op = json!({});
+        for _ in 0..40 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": id_op_id }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_id_op = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(final_id_op["status"], "failed");
+        assert!(
+            final_id_op["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新加载"),
+            "expected identity reload conflict error, got: {final_id_op}"
+        );
+        let stored_ident = rt.store.get_identity("id-cas").unwrap().unwrap();
+        assert_eq!(stored_ident.name, "Newer Identity B");
+        assert_eq!(stored_ident.description, "from-b");
+        assert!(stored_ident.custom_mcp_servers.is_empty());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_schedule_matches_local_60s_to_30d_normalization() {
+        let dir = std::env::temp_dir().join(format!("chat-sched-norm-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let now = Utc::now();
+
+        // Out-of-range intervals (including 30..59s and >30d) must be rejected identically
+        // by both local normalize_schedule_input and remote host_upsert_schedule RPC.
+        for bad in [
+            0_i64,
+            29,
+            30,
+            45,
+            59,
+            crate::cron::MAX_SCHEDULE_INTERVAL_SECS + 1,
+        ] {
+            let local_err =
+                crate::cron::normalize_schedule_input("interval", Some(bad), None, None, now)
+                    .expect_err("local normalizer must reject out-of-range interval");
+            let remote_err = rt
+                .handle_rpc(
+                    "host_upsert_schedule",
+                    json!({
+                        "schedule": {
+                            "conversation_id": "conv-1",
+                            "name": "Bad Interval",
+                            "schedule_kind": "interval",
+                            "interval_secs": bad,
+                            "prompt": "ping"
+                        }
+                    }),
+                )
+                .await
+                .expect_err("remote RPC must reject out-of-range interval");
+            assert!(local_err.contains("60"), "local_err={local_err}");
+            assert_eq!(remote_err, local_err);
+        }
+
+        // Valid lower bound (60s), default None (300s), and upper bound (30d) succeed and persist normalized interval_secs
+        let min_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Min 60s",
+                        "schedule_kind": "interval",
+                        "interval_secs": 60,
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(min_sched["interval_secs"], 60);
+        assert!(min_sched["cron_expr"].is_null());
+
+        let def_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Default 300s",
+                        "schedule_kind": "interval",
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(def_sched["interval_secs"], 300);
+
+        let max_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Max 30d",
+                        "schedule_kind": "interval",
+                        "interval_secs": crate::cron::MAX_SCHEDULE_INTERVAL_SECS,
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            max_sched["interval_secs"],
+            crate::cron::MAX_SCHEDULE_INTERVAL_SECS
+        );
+
+        // Non-interval schedules clear stray interval_secs
+        let cron_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Cron Clean",
+                        "schedule_kind": "cron",
+                        "interval_secs": 45,
+                        "cron_expr": "  */5 * * * *  ",
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(cron_sched["interval_secs"].is_null());
+        assert_eq!(cron_sched["cron_expr"], "*/5 * * * *");
+
+        let once_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Once Clean",
+                        "schedule_kind": "once",
+                        "interval_secs": 45,
+                        "cron_expr": "*/5 * * * *",
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(once_sched["interval_secs"].is_null());
+        assert!(once_sched["cron_expr"].is_null());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

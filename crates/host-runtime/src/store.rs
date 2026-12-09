@@ -917,9 +917,45 @@ impl HostStore {
     pub fn get_agent(&self, id: &str) -> Result<Option<LocalAgent>, String> {
         self.get_entity("agent", id)
     }
+    pub fn get_agent_snapshot(&self, id: &str) -> Result<Option<(LocalAgent, String)>, String> {
+        let db = self.db();
+        let raw = get_entity_raw_conn(&db, "agent", id)?;
+        match raw {
+            Some(payload) => Ok(Some((decode(&payload)?, payload))),
+            None => Ok(None),
+        }
+    }
     pub fn upsert_agent(&self, a: &LocalAgent) -> Result<(), String> {
+        self.upsert_agent_checked_inner(a, None)
+    }
+    pub fn upsert_agent_checked(
+        &self,
+        a: &LocalAgent,
+        expected_snapshot: Option<&str>,
+    ) -> Result<(), String> {
+        self.upsert_agent_checked_inner(a, Some(expected_snapshot))
+    }
+    fn upsert_agent_checked_inner(
+        &self,
+        a: &LocalAgent,
+        expected_snapshot: Option<Option<&str>>,
+    ) -> Result<(), String> {
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(expected) = expected_snapshot {
+            let current = get_entity_raw_conn(&tx, "agent", &a.id)?;
+            if current.as_deref() != expected {
+                return Err(match (expected, current) {
+                    (Some(_), None) => {
+                        "Agent 配置在等待确认期间已被删除，请重新加载后再试".into()
+                    }
+                    (None, Some(_)) => {
+                        "Agent 配置在等待确认期间已被其他窗口创建，请重新加载后再试".into()
+                    }
+                    _ => "Agent 配置在等待确认期间已被其他窗口修改，请重新加载后再保存".into(),
+                });
+            }
+        }
         put_entity_conn(&tx, "agent", &a.id, a)?;
         let ver = bump_config_version_conn(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -1080,6 +1116,17 @@ impl HostStore {
     pub fn get_identity(&self, id: &str) -> Result<Option<SubagentIdentity>, String> {
         self.get_entity("identity", id)
     }
+    pub fn get_identity_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<Option<(SubagentIdentity, String)>, String> {
+        let db = self.db();
+        let raw = get_entity_raw_conn(&db, "identity", id)?;
+        match raw {
+            Some(payload) => Ok(Some((decode(&payload)?, payload))),
+            None => Ok(None),
+        }
+    }
     pub fn find_identity_by_name(&self, name: &str) -> Result<Option<SubagentIdentity>, String> {
         Ok(self
             .list_identities()?
@@ -1087,13 +1134,28 @@ impl HostStore {
             .find(|x| x.name.trim().eq_ignore_ascii_case(name.trim())))
     }
     pub fn upsert_identity(&self, x: &SubagentIdentity) -> Result<(), String> {
-        self.upsert_identity_with_profile(None, x)
+        self.upsert_identity_with_profile_checked(None, x, None)
+    }
+    pub fn upsert_identity_checked(
+        &self,
+        x: &SubagentIdentity,
+        expected_snapshot: Option<&str>,
+    ) -> Result<(), String> {
+        self.upsert_identity_with_profile_checked(None, x, Some(expected_snapshot))
     }
     /// 在同一 SQLite 事务内可选新建模型档位并保存子代理身份，防止身份校验失败时残留孤立档位。
     pub fn upsert_identity_with_profile(
         &self,
         new_profile: Option<&ModelProfile>,
         x: &SubagentIdentity,
+    ) -> Result<(), String> {
+        self.upsert_identity_with_profile_checked(new_profile, x, None)
+    }
+    fn upsert_identity_with_profile_checked(
+        &self,
+        new_profile: Option<&ModelProfile>,
+        x: &SubagentIdentity,
+        expected_snapshot: Option<Option<&str>>,
     ) -> Result<(), String> {
         let name = x.name.trim();
         if name.is_empty() {
@@ -1104,6 +1166,20 @@ impl HostStore {
         }
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(expected) = expected_snapshot {
+            let current = get_entity_raw_conn(&tx, "identity", &x.id)?;
+            if current.as_deref() != expected {
+                return Err(match (expected, current) {
+                    (Some(_), None) => {
+                        "子代理身份配置在等待确认期间已被删除，请重新加载后再试".into()
+                    }
+                    (None, Some(_)) => {
+                        "子代理身份配置在等待确认期间已被其他窗口创建，请重新加载后再试".into()
+                    }
+                    _ => "子代理身份配置在等待确认期间已被其他窗口修改，请重新加载后再保存".into(),
+                });
+            }
+        }
         if let Some(p) = new_profile {
             upsert_model_profile_conn(&tx, p)?;
         }
@@ -1834,11 +1910,11 @@ fn put_entity_conn<T: Serialize>(
     .map_err(|e| e.to_string())
 }
 
-fn get_entity_conn<T: DeserializeOwned>(
+fn get_entity_raw_conn(
     conn: &Connection,
     kind: &str,
     id: &str,
-) -> Result<Option<T>, String> {
+) -> Result<Option<String>, String> {
     conn.query_row(
         "SELECT payload FROM entity_json WHERE kind=?1 AND id=?2",
         params![kind, id],
@@ -1846,7 +1922,14 @@ fn get_entity_conn<T: DeserializeOwned>(
     )
     .optional()
     .map_err(|e| e.to_string())
-    .and_then(|v| v.map(|s| decode(&s)).transpose())
+}
+
+fn get_entity_conn<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+) -> Result<Option<T>, String> {
+    get_entity_raw_conn(conn, kind, id)?.map(|s| decode(&s)).transpose()
 }
 
 fn list_entities_conn<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<Vec<T>, String> {
