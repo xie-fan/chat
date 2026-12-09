@@ -107,6 +107,8 @@ export function brainTriggerLabel(kind?: string | null): string {
       return "定时巡检";
     case "delegation":
       return "跨机委派";
+    case "unknown":
+      return "未知触发";
     default:
       return kind || "唤醒";
   }
@@ -128,6 +130,8 @@ export function brainStatusMeta(status?: string | null): {
       return { label: "失败", tone: "err" };
     case "cancelled":
       return { label: "已取消", tone: "muted" };
+    case "unknown":
+      return { label: "状态未知", tone: "muted" };
     default:
       return { label: status || "未知", tone: "muted" };
   }

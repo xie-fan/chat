@@ -158,8 +158,9 @@ export function resetTurnRecency(): void {
 
 /**
  * Enforce deterministic size bounds on a `Record<string, T[]>`:
- * - Caps inactive entries to the latest `maxPerKey` items (preserving any `protectedIds`).
- * - Evicts least-recently-accessed non-protected keys when total keys exceed `maxKeys`.
+ * - Caps entries to the latest `maxPerKey` items (skipping truncation only for `protectedIds`).
+ * - Evicts least-recently-accessed keys when total keys exceed `maxKeys`
+ *   (skipping eviction for both `protectedIds` and `evictionProtectedIds`).
  */
 export function enforceTurnMapCap<T = AcpTurn>(
   map: Record<string, T[]>,
@@ -167,6 +168,7 @@ export function enforceTurnMapCap<T = AcpTurn>(
   maxPerKey: number,
   recency?: string[],
   protectedIds?: ReadonlySet<string>,
+  evictionProtectedIds?: ReadonlySet<string>,
 ): Record<string, T[]> {
   let next = map;
   const keys = Object.keys(map);
@@ -188,7 +190,7 @@ export function enforceTurnMapCap<T = AcpTurn>(
     let overflow = currentKeys.length - maxKeys;
     for (let i = 0; i < filteredOrder.length && overflow > 0; i++) {
       const id = filteredOrder[i];
-      if (protectedIds?.has(id)) continue;
+      if (protectedIds?.has(id) || evictionProtectedIds?.has(id)) continue;
       if (id in next) {
         if (next === map) next = { ...map };
         delete next[id];

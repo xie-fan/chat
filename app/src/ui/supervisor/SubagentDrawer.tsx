@@ -473,7 +473,10 @@ export default function SubagentDrawer({
     for (const r of s.brainRuns) {
       if (conversationId && r.conversation_id !== conversationId) continue;
       const prev = map.get(r.id);
-      const isFallback = !r.model && !r.thinking_requested && !r.thinking_actual && !r.finished_at;
+      const isFallback =
+        r.status === "unknown" ||
+        r.trigger_kind === "unknown" ||
+        (!r.model && !r.thinking_requested && !r.thinking_actual && !r.finished_at);
       map.set(r.id, {
         ...(isFallback && prev ? { ...r, ...prev } : { ...prev, ...r }),
         events: mergeEvents(prev?.events, s.brainEvents[r.id]),
@@ -1554,7 +1557,11 @@ export default function SubagentDrawer({
                       <div className="row between" style={{ gap: 6 }}>
                         <span className="sup-brain-head">
                           {brainTriggerLabel(run.trigger_kind)}
-                          {run.resumed ? " · 热复用" : " · 冷启动"}
+                          {run.status === "unknown" && run.trigger_kind === "unknown"
+                            ? ""
+                            : run.resumed
+                              ? " · 热复用"
+                              : " · 冷启动"}
                         </span>
                         <span className={`sup-state-pill tone-${isErr ? "err" : stMeta.tone}`}>
                           {stMeta.label}

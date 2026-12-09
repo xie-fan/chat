@@ -311,17 +311,20 @@ function transformPatch(
     }
   }
 
-  // 5. Enforce bounded eviction caps on `brainEvents` & `brainRuns` in tandem
-  //    (preserving active/viewed/explicitly-fetched runs and parent runs with active
-  //    child subagentRuns so UI never loses live subagent progress or shows a stale
-  //    run row whose "执行步骤" events were evicted).
+  // 5. Enforce bounded eviction caps on `brainEvents` & `brainRuns` in tandem:
+  //    - `untruncatedIds`: expanded/viewed runs and explicit detail fetches (skip both
+  //      eviction and per-run 400-event truncation).
+  //    - `evictionProtectedIds`: also includes parent runs with active child `subagentRuns`
+  //      so they are not evicted while live subagents run, while still enforcing the
+  //      per-run 400-event cap unless expanded/fetched.
   if (nextPatch.brainEvents !== undefined || nextPatch.brainRuns !== undefined) {
-    const protectedIds = new Set<string>(getActiveBrainRunIds());
-    if (opts?.preserveBrainRunId) protectedIds.add(opts.preserveBrainRunId);
+    const untruncatedIds = new Set<string>(getActiveBrainRunIds());
+    if (opts?.preserveBrainRunId) untruncatedIds.add(opts.preserveBrainRunId);
+    const evictionProtectedIds = new Set<string>(untruncatedIds);
     const currentSubagentRuns = nextPatch.subagentRuns ?? prev.subagentRuns;
     for (const sr of currentSubagentRuns) {
       if (sr.brain_run_id && isActiveSubagentStatus(sr.status)) {
-        protectedIds.add(sr.brain_run_id);
+        evictionProtectedIds.add(sr.brain_run_id);
       }
     }
 
@@ -353,7 +356,8 @@ function transformPatch(
         MAX_BRAIN_EVENT_RUNS,
         MAX_EVENTS_PER_BRAIN_RUN,
         brainEventRecency,
-        protectedIds.size > 0 ? protectedIds : undefined,
+        untruncatedIds.size > 0 ? untruncatedIds : undefined,
+        evictionProtectedIds.size > 0 ? evictionProtectedIds : undefined,
       );
       if (capped !== nextPatch.brainEvents) {
         for (const id of Object.keys(nextPatch.brainEvents)) {
@@ -377,7 +381,7 @@ function transformPatch(
         nextBrainRuns,
         MAX_BRAIN_EVENT_RUNS,
         brainEventRecency,
-        protectedIds.size > 0 ? protectedIds : undefined,
+        evictionProtectedIds.size > 0 ? evictionProtectedIds : undefined,
       );
       if (cappedRuns !== nextBrainRuns) {
         const keptRunIds = new Set(cappedRuns.map((r) => r.id));
@@ -1075,8 +1079,8 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
         const runRow: BrainRunView = restored ?? {
           id: ev.run_id,
           conversation_id: ev.conversation_id || ev.event.conversation_id,
-          trigger_kind: "subagent_done",
-          status: "completed",
+          trigger_kind: "unknown",
+          status: "unknown",
           resumed: false,
           model: "",
           thinking_requested: "",
