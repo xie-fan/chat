@@ -86,6 +86,9 @@ export const brainEventRecency: string[] = [];
 let activeSubagentRunId: string | null = null;
 let activeDirectSessionId: string | null = null;
 let activeBrainRunIds: Set<string> = new Set();
+let subagentDetailGen = 0;
+let directDetailGen = 0;
+let brainDetailGen = 0;
 const evictedBrainRunMeta = new Map<string, BrainRunView>();
 
 export function cacheEvictedBrainRun(run: BrainRunView): void {
@@ -109,6 +112,9 @@ export function dropEvictedBrainRun(runId: string): void {
 }
 
 export function setActiveSubagentRunId(runId: string | null): void {
+  if (activeSubagentRunId !== runId) {
+    subagentDetailGen += 1;
+  }
   activeSubagentRunId = runId;
   if (runId) touchTurnRecency(subagentTurnRecency, runId);
 }
@@ -117,13 +123,34 @@ export function getActiveSubagentRunId(): string | null {
   return activeSubagentRunId;
 }
 
+export function nextSubagentDetailRequestGen(): number {
+  subagentDetailGen += 1;
+  return subagentDetailGen;
+}
+
+export function getSubagentDetailGen(): number {
+  return subagentDetailGen;
+}
+
 export function setActiveDirectSessionId(sessionId: string | null): void {
+  if (activeDirectSessionId !== sessionId) {
+    directDetailGen += 1;
+  }
   activeDirectSessionId = sessionId;
   if (sessionId) touchTurnRecency(directTurnRecency, sessionId);
 }
 
 export function getActiveDirectSessionId(): string | null {
   return activeDirectSessionId;
+}
+
+export function nextDirectDetailRequestGen(): number {
+  directDetailGen += 1;
+  return directDetailGen;
+}
+
+export function getDirectDetailGen(): number {
+  return directDetailGen;
 }
 
 export function setActiveBrainRunIds(runIds: Iterable<string>): void {
@@ -140,6 +167,15 @@ export function getActiveBrainRunIds(): ReadonlySet<string> {
   return activeBrainRunIds;
 }
 
+export function nextBrainDetailRequestGen(): number {
+  brainDetailGen += 1;
+  return brainDetailGen;
+}
+
+export function getBrainDetailGen(): number {
+  return brainDetailGen;
+}
+
 export function touchTurnRecency(order: string[], key: string): void {
   const idx = order.indexOf(key);
   if (idx >= 0) order.splice(idx, 1);
@@ -153,6 +189,9 @@ export function resetTurnRecency(): void {
   activeSubagentRunId = null;
   activeDirectSessionId = null;
   activeBrainRunIds = new Set();
+  subagentDetailGen = 0;
+  directDetailGen = 0;
+  brainDetailGen = 0;
   evictedBrainRunMeta.clear();
 }
 
@@ -247,6 +286,74 @@ export function enforceBrainRunsCap(
 }
 
 // ---------- Supervisor 领域纯函数 ----------
+
+const TERMINAL_TURN_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "approved",
+  "denied",
+]);
+
+function pickFresherTurn(existing: AcpTurn, incoming: AcpTurn): AcpTurn {
+  const existingTs = Date.parse(existing.updated_at);
+  const incomingTs = Date.parse(incoming.updated_at);
+  if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && existingTs !== incomingTs) {
+    return existingTs > incomingTs ? existing : incoming;
+  }
+  const existingTerminal = TERMINAL_TURN_STATUSES.has(existing.status);
+  const incomingTerminal = TERMINAL_TURN_STATUSES.has(incoming.status);
+  if (existingTerminal !== incomingTerminal) {
+    return existingTerminal ? existing : incoming;
+  }
+  const existingText = typeof existing.payload?.text === "string" ? existing.payload.text : null;
+  const incomingText = typeof incoming.payload?.text === "string" ? incoming.payload.text : null;
+  if (
+    existingText !== null &&
+    incomingText !== null &&
+    existingText.length !== incomingText.length
+  ) {
+    return existingText.length > incomingText.length ? existing : incoming;
+  }
+  return incoming;
+}
+
+/**
+ * Merge a fetched detail snapshot with live turns already in the store by `id`,
+ * keeping the fresher version on collision and sorting ascending by `seq`.
+ */
+export function mergeTurnSnapshot(existing: AcpTurn[], snapshot: AcpTurn[]): AcpTurn[] {
+  const byId = new Map<string, AcpTurn>();
+  for (const t of snapshot) {
+    byId.set(t.id, t);
+  }
+  for (const t of existing) {
+    const prev = byId.get(t.id);
+    byId.set(t.id, prev ? pickFresherTurn(t, prev) : t);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
+}
+
+/**
+ * Merge a fetched brain-event snapshot with live events already in the store by `id` + `seq`,
+ * sorted ascending by `seq`.
+ */
+export function mergeBrainEventSnapshot(
+  existing: BrainEventView[],
+  snapshot: BrainEventView[],
+): BrainEventView[] {
+  const byKey = new Map<string, BrainEventView>();
+  for (const ev of snapshot) {
+    byKey.set(`${ev.id}:${ev.seq}`, ev);
+  }
+  for (const ev of existing) {
+    const key = `${ev.id}:${ev.seq}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, ev);
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.seq - b.seq || a.id - b.id);
+}
 
 export function upsertById<T extends { id: string }>(list: T[], item: T, append = true): T[] {
   const idx = list.findIndex((x) => x.id === item.id);

@@ -5,6 +5,8 @@ import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
   getActiveSubagentRunId,
+  getSubagentDetailGen,
+  nextSubagentDetailRequestGen,
   setActiveBrainRunIds,
   setActiveSubagentRunId,
   setState,
@@ -371,30 +373,40 @@ export default function SubagentDrawer({
     }
   }, [resolvedSup]);
 
+  const selectedRunIdRef = useRef<string | null>(selectedRunId);
+  selectedRunIdRef.current = selectedRunId;
+
   const loadRunDetail = useCallback(
     async (runId: string) => {
+      if (selectedRunIdRef.current !== runId) return;
+      const reqGen = nextSubagentDetailRequestGen();
+      const isCurrent = () =>
+        getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
       setLoading(true);
       setErr("");
       try {
         if (isLocal) {
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
+          if (!isCurrent()) return;
           upsertRuns([detail.run]);
-          setSubagentTurnsDetail(runId, detail.turns ?? []);
+          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
         } else if (resolvedSup) {
           if (!resolvedSup.host_online) {
-            setRemoteOffline(true);
+            if (isCurrent()) setRemoteOffline(true);
             return;
           }
           const detail = await supervisorsApi.getSubagentDetail(
             resolvedSup.bot_user_id,
             runId,
           );
+          if (!isCurrent()) return;
           setRemoteOffline(false);
           upsertRuns([detail.run]);
-          setSubagentTurnsDetail(runId, detail.turns ?? []);
+          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
         }
       } catch (e) {
+        if (!isCurrent()) return;
         const msg = e instanceof Error ? e.message : "加载子代理详情失败";
         if (msg.includes("离线") || msg.includes("offline") || msg.includes("503")) {
           setRemoteOffline(true);
@@ -402,7 +414,7 @@ export default function SubagentDrawer({
           setErr(msg);
         }
       } finally {
-        setLoading(false);
+        if (isCurrent()) setLoading(false);
       }
     },
     [isLocal, resolvedSup, upsertRuns],
@@ -435,7 +447,10 @@ export default function SubagentDrawer({
   }, []);
 
   useEffect(() => {
-    if (!selectedRunId) return;
+    if (!selectedRunId) {
+      setLoading(false);
+      return;
+    }
     void loadRunDetail(selectedRunId);
     if (!isLocal && resolvedHostId && hostOnline) {
       const existing = s.subagentTurns[selectedRunId] ?? [];

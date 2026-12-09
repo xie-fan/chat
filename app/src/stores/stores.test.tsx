@@ -24,6 +24,9 @@ import {
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
+  nextBrainDetailRequestGen,
+  nextDirectDetailRequestGen,
+  nextSubagentDetailRequestGen,
   pushToast,
   resetSessionState,
   setActiveBrainRunIds,
@@ -1273,6 +1276,155 @@ describe("bounded eviction caps", () => {
     expect(getState().brainRuns.some((r) => r.id === "brain-0")).toBe(true);
     expect(getState().brainEvents["brain-0"]).toHaveLength(MAX_EVENTS_PER_BRAIN_RUN);
     expect(getState().brainEvents["brain-0"][0].seq).toBe(201);
+  });
+
+  it("merges detail snapshots with live turns/events by ID/seq and drops stale request-generation write-backs", () => {
+    // --- 1. Subagent detail snapshot merges with live turns received while request was in flight ---
+    setActiveSubagentRunId("run-live");
+    const subGen1 = nextSubagentDetailRequestGen();
+
+    // Live turn seq 3 updates an existing streaming turn id (newer updated_at + settled status),
+    // and live turn seq 4 arrives while getSubagentDetail is still in flight.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_turn",
+        run_id: "run-live",
+        turn: {
+          ...makeTurn("run-live", 3),
+          status: "completed",
+          payload: { text: "final live answer" },
+          updated_at: "2026-01-01T00:00:10.000Z",
+        },
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_turn",
+        run_id: "run-live",
+        turn: {
+          ...makeTurn("run-live", 4),
+          payload: { text: "brand new live turn" },
+          updated_at: "2026-01-01T00:00:11.000Z",
+        },
+      }),
+    );
+
+    // Snapshot returns older turns 1..3 (where turn 3 was still streaming in snapshot).
+    const appliedSub = setSubagentTurnsDetail(
+      "run-live",
+      [
+        makeTurn("run-live", 1),
+        makeTurn("run-live", 2),
+        {
+          ...makeTurn("run-live", 3),
+          status: "streaming",
+          payload: { text: "partial" },
+          updated_at: "2026-01-01T00:00:05.000Z",
+        },
+      ],
+      { requestGen: subGen1 },
+    );
+    expect(appliedSub).toBe(true);
+    const mergedSub = getState().subagentTurns["run-live"];
+    expect(mergedSub.map((t) => t.seq)).toEqual([1, 2, 3, 4]);
+    expect(mergedSub[2].status).toBe("completed");
+    expect(mergedSub[2].payload.text).toBe("final live answer");
+    expect(mergedSub[3].payload.text).toBe("brand new live turn");
+
+    // Switching away to run-other invalidates subGen1; a late response for run-live must be ignored.
+    setActiveSubagentRunId("run-other");
+    const staleSub = setSubagentTurnsDetail(
+      "run-live",
+      [makeTurn("run-live", 99)],
+      { requestGen: subGen1 },
+    );
+    expect(staleSub).toBe(false);
+    expect(getState().subagentTurns["run-live"].map((t) => t.seq)).toEqual([1, 2, 3, 4]);
+
+    // --- 2. Direct-session detail snapshot merges with live turns and rejects switched-away / superseded requests ---
+    setActiveDirectSessionId("ds-a");
+    const dsGen1 = nextDirectDetailRequestGen();
+
+    // Live turn seq 2 arrives while getDirectTurns("ds-a") is in flight.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "direct_turn",
+        session_id: "ds-a",
+        turn: {
+          ...makeTurn("ds-a", 2),
+          payload: { text: "live direct turn" },
+          updated_at: "2026-01-01T00:00:12.000Z",
+        },
+      }),
+    );
+
+    const appliedDs = setDirectTurnsDetail("ds-a", [makeTurn("ds-a", 1)], { requestGen: dsGen1 });
+    expect(appliedDs).toBe(true);
+    expect(getState().directTurns["ds-a"].map((t) => t.seq)).toEqual([1, 2]);
+
+    // Start a newer request for ds-a, then switch away to ds-b and delete ds-a's cache:
+    const dsGen2 = nextDirectDetailRequestGen();
+    setActiveDirectSessionId("ds-b");
+    setState((cur) => {
+      const next = { ...cur.directTurns };
+      delete next["ds-a"];
+      return { directTurns: next };
+    });
+
+    // Late response for ds-a (dsGen2) must NOT resurrect ds-a in directTurns.
+    const staleDs = setDirectTurnsDetail("ds-a", [makeTurn("ds-a", 1)], { requestGen: dsGen2 });
+    expect(staleDs).toBe(false);
+    expect(getState().directTurns["ds-a"]).toBeUndefined();
+
+    // Even when still on ds-b, an older generation for ds-b is rejected once a newer generation starts.
+    const dsBGenOld = nextDirectDetailRequestGen();
+    const dsBGenNew = nextDirectDetailRequestGen();
+    expect(setDirectTurnsDetail("ds-b", [makeTurn("ds-b", 1)], { requestGen: dsBGenOld })).toBe(
+      false,
+    );
+    expect(getState().directTurns["ds-b"]).toBeUndefined();
+    expect(setDirectTurnsDetail("ds-b", [makeTurn("ds-b", 1)], { requestGen: dsBGenNew })).toBe(
+      true,
+    );
+    expect(getState().directTurns["ds-b"].map((t) => t.seq)).toEqual([1]);
+
+    // --- 3. Brain-events detail snapshot merges with live events and respects requestGen ---
+    const makeBrainEv = (runId: string, seq: number): BrainEventView => ({
+      id: seq,
+      run_id: runId,
+      conversation_id: "c1",
+      seq,
+      kind: "thought",
+      payload: { text: `step-${seq}` },
+      created_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+    });
+    setActiveBrainRunIds(["brain-live"]);
+    const brainGen = nextBrainDetailRequestGen();
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-live",
+        conversation_id: "c1",
+        event: makeBrainEv("brain-live", 3),
+      }),
+    );
+    expect(
+      setBrainEventsDetail(
+        "brain-live",
+        [makeBrainEv("brain-live", 1), makeBrainEv("brain-live", 2)],
+        { requestGen: brainGen },
+      ),
+    ).toBe(true);
+    expect(getState().brainEvents["brain-live"].map((e) => e.seq)).toEqual([1, 2, 3]);
+
+    // Collapsing brain-live rejects stale brain detail write-back.
+    setActiveBrainRunIds([]);
+    expect(
+      setBrainEventsDetail("brain-live", [makeBrainEv("brain-live", 99)], {
+        requestGen: brainGen,
+      }),
+    ).toBe(false);
+    expect(getState().brainEvents["brain-live"].map((e) => e.seq)).toEqual([1, 2, 3]);
   });
 });
 

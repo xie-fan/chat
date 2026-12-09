@@ -92,7 +92,10 @@ import {
   getActiveBrainRunIds,
   getActiveDirectSessionId,
   getActiveSubagentRunId,
+  getBrainDetailGen,
+  getDirectDetailGen,
   getEvictedBrainRun,
+  getSubagentDetailGen,
   initialSupervisorState,
   isActiveSubagentStatus,
   MAX_BRAIN_EVENT_RUNS,
@@ -101,6 +104,11 @@ import {
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
+  mergeBrainEventSnapshot,
+  mergeTurnSnapshot,
+  nextBrainDetailRequestGen,
+  nextDirectDetailRequestGen,
+  nextSubagentDetailRequestGen,
   resetTurnRecency,
   setActiveBrainRunIds,
   setActiveDirectSessionId,
@@ -152,10 +160,18 @@ export {
   enforceTurnMapCap,
   setActiveSubagentRunId,
   getActiveSubagentRunId,
+  nextSubagentDetailRequestGen,
+  getSubagentDetailGen,
   setActiveDirectSessionId,
   getActiveDirectSessionId,
+  nextDirectDetailRequestGen,
+  getDirectDetailGen,
   setActiveBrainRunIds,
   getActiveBrainRunIds,
+  nextBrainDetailRequestGen,
+  getBrainDetailGen,
+  mergeTurnSnapshot,
+  mergeBrainEventSnapshot,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_SUBAGENT,
   MAX_DIRECT_TURN_SESSIONS,
@@ -449,34 +465,85 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
   setStateWithOptions(patch);
 }
 
-/** Explicitly load full subagent turn detail without truncation/eviction for `runId`. */
-export function setSubagentTurnsDetail(runId: string, turns: AcpTurn[]): void {
+/**
+ * Explicitly merge full subagent turn detail into the store without truncation/eviction for `runId`.
+ * When `opts.requestGen` is supplied, stale responses (generation mismatch or switched-away run) are dropped.
+ */
+export function setSubagentTurnsDetail(
+  runId: string,
+  turns: AcpTurn[],
+  opts?: { requestGen?: number },
+): boolean {
+  if (
+    opts?.requestGen !== undefined &&
+    (opts.requestGen !== getSubagentDetailGen() || getActiveSubagentRunId() !== runId)
+  ) {
+    return false;
+  }
   setStateWithOptions(
     (cur) => ({
-      subagentTurns: { ...cur.subagentTurns, [runId]: turns },
+      subagentTurns: {
+        ...cur.subagentTurns,
+        [runId]: mergeTurnSnapshot(cur.subagentTurns[runId] ?? [], turns),
+      },
     }),
     { preserveSubagentRunId: runId },
   );
+  return true;
 }
 
-/** Explicitly load full direct-session turn detail without truncation/eviction for `sessionId`. */
-export function setDirectTurnsDetail(sessionId: string, turns: AcpTurn[]): void {
+/**
+ * Explicitly merge full direct-session turn detail into the store without truncation/eviction for `sessionId`.
+ * When `opts.requestGen` is supplied, stale responses (generation mismatch or switched-away session) are dropped.
+ */
+export function setDirectTurnsDetail(
+  sessionId: string,
+  turns: AcpTurn[],
+  opts?: { requestGen?: number },
+): boolean {
+  if (
+    opts?.requestGen !== undefined &&
+    (opts.requestGen !== getDirectDetailGen() || getActiveDirectSessionId() !== sessionId)
+  ) {
+    return false;
+  }
   setStateWithOptions(
     (cur) => ({
-      directTurns: { ...cur.directTurns, [sessionId]: turns },
+      directTurns: {
+        ...cur.directTurns,
+        [sessionId]: mergeTurnSnapshot(cur.directTurns[sessionId] ?? [], turns),
+      },
     }),
     { preserveDirectSessionId: sessionId },
   );
+  return true;
 }
 
-/** Explicitly load full brain-run event detail without truncation/eviction for `runId`. */
-export function setBrainEventsDetail(runId: string, events: BrainEventView[]): void {
+/**
+ * Explicitly merge full brain-run event detail into the store without truncation/eviction for `runId`.
+ * When `opts.requestGen` is supplied, stale responses (generation mismatch or collapsed run) are dropped.
+ */
+export function setBrainEventsDetail(
+  runId: string,
+  events: BrainEventView[],
+  opts?: { requestGen?: number },
+): boolean {
+  if (
+    opts?.requestGen !== undefined &&
+    (opts.requestGen !== getBrainDetailGen() || !getActiveBrainRunIds().has(runId))
+  ) {
+    return false;
+  }
   setStateWithOptions(
     (cur) => ({
-      brainEvents: { ...cur.brainEvents, [runId]: events },
+      brainEvents: {
+        ...cur.brainEvents,
+        [runId]: mergeBrainEventSnapshot(cur.brainEvents[runId] ?? [], events),
+      },
     }),
     { preserveBrainRunId: runId },
   );
+  return true;
 }
 
 // ---------- Avatar & Toast actions ----------

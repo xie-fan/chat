@@ -5,6 +5,7 @@ import { hostBridge } from "../../hostBridge";
 import { useShallow } from "zustand/react/shallow";
 import {
   getActiveDirectSessionId,
+  nextDirectDetailRequestGen,
   setActiveDirectSessionId,
   setDirectTurnsDetail,
   setState,
@@ -141,13 +142,22 @@ export default function AcpWorkspaceView() {
 
   useEffect(() => {
     if (!desktop || !activeSession) return;
+    const targetSessionId = activeSession.id;
+    const reqGen = nextDirectDetailRequestGen();
+    let cancelled = false;
     setModelOverride(activeSession.selected_model || activeAgent?.default_model || "");
     setThinkingLevel(activeSession.thinking_level || "high");
     setPermPolicy(activeSession.permission_policy || "auto_read");
     void hostBridge
-      .getDirectTurns(activeSession.id)
-      .then((rows) => setDirectTurnsDetail(activeSession.id, rows))
+      .getDirectTurns(targetSessionId)
+      .then((rows) => {
+        if (cancelled) return;
+        setDirectTurnsDetail(targetSessionId, rows, { requestGen: reqGen });
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [desktop, activeSession?.id, activeAgent?.default_model]);
 
   useEffect(() => {
