@@ -443,6 +443,7 @@ export default function SubagentDrawer({
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
         if (!isCurrent()) return;
         reconcileRetryCountRef.current = 0;
+        setRemoteOffline(false);
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
         if (
@@ -460,10 +461,7 @@ export default function SubagentDrawer({
             subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
           }));
         } else {
-          upsertRuns(
-            [detail.run],
-            observedStatus === "waiting_approval" ? { legacyApprovalEpoch } : undefined,
-          );
+          upsertRuns([detail.run], { legacyApprovalEpoch });
         }
         setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
       } catch {
@@ -505,7 +503,6 @@ export default function SubagentDrawer({
   const loadRunDetail = useCallback(
     async (runId: string): Promise<SubagentRunView | null> => {
       if (selectedRunIdRef.current !== runId) return null;
-      clearReconcileRetryTimer();
       const fgGen = ++foregroundLoadGenRef.current;
       const reqGen = nextSubagentDetailRequestGen();
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
@@ -520,6 +517,7 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (!isCurrent()) return null;
+          clearReconcileRetryTimer();
           reconcileRetryCountRef.current = 0;
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
@@ -534,6 +532,7 @@ export default function SubagentDrawer({
             runId,
           );
           if (!isCurrent()) return null;
+          clearReconcileRetryTimer();
           reconcileRetryCountRef.current = 0;
           setRemoteOffline(false);
           upsertRuns([detail.run], { legacyApprovalEpoch });

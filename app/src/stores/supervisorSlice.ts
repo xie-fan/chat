@@ -489,12 +489,8 @@ export function pickFresherSubagentRun(
     if (TERMINAL_SUBAGENT_STATUSES.has(incoming.status)) {
       return incoming;
     }
-    if (
-      !opts?.live &&
-      opts?.legacyApprovalEpoch !== undefined &&
-      opts.legacyApprovalEpoch >= floorEntry.epoch
-    ) {
-      return incoming;
+    if (!opts?.live && opts?.legacyApprovalEpoch !== undefined) {
+      return opts.legacyApprovalEpoch >= floorEntry.epoch ? incoming : existing;
     }
     const existingTs = existing.updated_at || existing.started_at;
     const incomingTs = incoming.updated_at || incoming.started_at;
