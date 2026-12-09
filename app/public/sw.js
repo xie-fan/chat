@@ -34,6 +34,49 @@ function isHtmlResponse(res) {
   return typeof ct === "string" && ct.toLowerCase().includes("text/html");
 }
 
+function isHtmlAppShell(res, html) {
+  const ct = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "";
+  const hasCt = typeof ct === "string" && ct.length > 0;
+  if (hasCt && !ct.toLowerCase().includes("text/html") && !ct.toLowerCase().startsWith("text/plain")) {
+    return false;
+  }
+  const trimmed = typeof html === "string" ? html.trimStart() : "";
+  if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("[")) return false;
+  return /<(!doctype\s+html|html\b|head\b|body\b|script\b)|id=["']root["']/i.test(trimmed);
+}
+
+async function evictStaleCaches(activeCacheName) {
+  if (typeof caches.keys !== "function" || typeof caches.delete !== "function") return;
+  const windowClients =
+    self.clients && typeof self.clients.matchAll === "function"
+      ? await self.clients.matchAll({ type: "window" })
+      : [];
+  if (windowClients.length > 1) return;
+  const allCacheKeys = await caches.keys();
+  await Promise.allSettled(
+    allCacheKeys
+      .filter((k) => k !== META_CACHE && k !== activeCacheName)
+      .map((k) => caches.delete(k)),
+  );
+}
+
+async function matchCachedAsset(request, pathname) {
+  const activeCache = await openActiveCache();
+  const activeHit = activeCache ? await activeCache.match(request) : null;
+  if (activeHit) return activeHit;
+  if (!pathname.startsWith("/assets/") || typeof caches.keys !== "function") {
+    return null;
+  }
+  const keys = await caches.keys();
+  for (const key of keys) {
+    if (!key.startsWith(VERSION_CACHE_PREFIX)) continue;
+    const cache = await caches.open(key);
+    const hit = cache && typeof cache.match === "function" ? await cache.match(request) : null;
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function hashString(str) {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -214,6 +257,7 @@ async function runSyncPrecache() {
   if (active && active.version === targetVersion) {
     const activeCache = await caches.open(active.cacheName);
     if (await hasCompleteShell(activeCache, requiredBaseUrls)) {
+      await evictStaleCaches(active.cacheName);
       return false;
     }
   }
@@ -225,6 +269,9 @@ async function runSyncPrecache() {
   const canReconstructResponse = typeof Response === "function" && res instanceof Response;
   const indexClone = !canReconstructResponse ? cloneResponse(res) : null;
   const html = await res.text();
+  if (!isHtmlAppShell(res, html)) {
+    throw new Error("Precache index.html is not a valid HTML app shell");
+  }
   const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
   if (manifestAssets.length > 0 && assets.some((a) => !manifestAssets.includes(a))) {
     throw new Error("Precache manifest does not match index.html");
@@ -308,15 +355,9 @@ async function runSyncPrecache() {
     throw err;
   }
 
-  // 4. 活动版本已切换后，再清理旧版本与遗留缓存
-  if (typeof caches.keys === "function" && typeof caches.delete === "function") {
-    const allCacheKeys = await caches.keys();
-    await Promise.allSettled(
-      allCacheKeys
-        .filter((k) => k !== META_CACHE && k !== stageCacheName)
-        .map((k) => caches.delete(k)),
-    );
-  }
+  // 4. 活动版本已切换后，仅在无多标签页并存（window clients <= 1）时清理旧版本与遗留缓存，
+  //    避免仍在运行旧版壳的标签页在断网后无法加载旧版带哈希懒载分块
+  await evictStaleCaches(stageCacheName);
   return true;
 }
 
@@ -377,9 +418,9 @@ self.addEventListener("fetch", (e) => {
               .then((c) => (c ? c.put(e.request, copy) : undefined))
               .catch(() => {});
             if (typeof e.waitUntil === "function") e.waitUntil(putPromise);
-          } else if (e.request.mode === "navigate") {
+          } else if (e.request.mode === "navigate" && isHtmlResponse(res)) {
             // 普通发布仅更新资源、Critical CSS 或清单（/sw.js 字节未变）时，由清单摘要驱动后台原子更新；
-            // 失败时不覆盖旧壳，下次在线导航自动重试。
+            // 仅在确认是 HTML 导航响应时触发，避免访问 /sw-precache.json 等非 HTML 路径触发或污染外壳缓存。
             const syncPromise = syncPrecache().catch(() => {});
             if (typeof e.waitUntil === "function") e.waitUntil(syncPromise);
           }
@@ -391,8 +432,7 @@ self.addEventListener("fetch", (e) => {
       })
       .catch(async () => {
         if (e.request.mode === "navigate") return (await cachedShell()) ?? Response.error();
-        const cache = await openActiveCache();
-        const hit = cache ? await cache.match(e.request) : null;
+        const hit = await matchCachedAsset(e.request, url.pathname);
         if (hit) return hit;
         return Response.error();
       }),

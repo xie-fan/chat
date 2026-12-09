@@ -500,7 +500,23 @@ it("collects /sw-precache.json manifest with web-usable lazy chunks while exclud
     },
     { extraInputs: ["startup-v2"] },
   );
+  const withCriticalV1Again = collectWebPrecacheManifest(
+    {
+      "assets/index-aaa.js": { type: "chunk", fileName: "assets/index-aaa.js", isEntry: true },
+      "index.html": { type: "asset", fileName: "index.html", source: "<style>:root{--bg:#fff}</style>" },
+    },
+    { extraInputs: ["startup-v1"] },
+  );
+  const withAssetHashV2 = collectWebPrecacheManifest(
+    {
+      "assets/index-bbb.js": { type: "chunk", fileName: "assets/index-bbb.js", isEntry: true },
+      "index.html": { type: "asset", fileName: "index.html", source: "<style>:root{--bg:#fff}</style>" },
+    },
+    { extraInputs: ["startup-v1"] },
+  );
   expect(withCriticalV1.version).toMatch(/^[0-9a-f]{16}$/);
+  expect(withCriticalV1Again.version).toBe(withCriticalV1.version);
+  expect(withAssetHashV2.version).not.toBe(withCriticalV1.version);
   expect(withCriticalV2.version).not.toBe(withCriticalV1.version);
   expect(withStartupV2.version).not.toBe(withCriticalV2.version);
 });
@@ -815,4 +831,211 @@ it("syncs updated /sw-precache.json by version digest on online navigation with 
   const cssRes = await offlineCssRes;
   expect(cssRes?.status).toBe(200);
   expect(await cssRes?.text()).toBe("body:/assets/ContactsPanel-v2.css");
+});
+
+it("does not overwrite cached / or /index.html when navigating to non-HTML paths like /sw-precache.json", async () => {
+  const manifest = {
+    version: "aaaa1111bbbb2222",
+    precache: ["/assets/index-aaa.js", "/assets/index-aaa.css"],
+    assets: ["/assets/index-aaa.js", "/assets/index-aaa.css"],
+  };
+  const shellHtml =
+    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-aaa.js"></script><link rel="stylesheet" href="/assets/index-aaa.css"></body></html>';
+
+  let online = true;
+  const { fakeCaches } = createMultiCacheStorage();
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn().mockResolvedValue(undefined),
+      matchAll: vi.fn().mockResolvedValue([{ id: "tab-1" }]),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(shellHtml, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(manifest), {
+        status: 200,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+
+  // User navigates directly to /sw-precache.json in the address bar (mode === "navigate")
+  const jsonNavReq = new Request("https://chat.test/sw-precache.json");
+  Object.defineProperty(jsonNavReq, "mode", { value: "navigate" });
+  let jsonNavRes: Promise<Response> | undefined;
+  const waitUntilPromises: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: jsonNavReq,
+    respondWith: (p: Promise<Response>) => {
+      jsonNavRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilPromises.push(p);
+    },
+  });
+  const liveJsonRes = await jsonNavRes;
+  expect(liveJsonRes?.status).toBe(200);
+  expect(await liveJsonRes?.text()).toContain("aaaa1111bbbb2222");
+  await Promise.all(waitUntilPromises);
+
+  // Go offline and navigate to / and /index.html -> both MUST remain valid HTML, never raw JSON
+  online = false;
+  for (const path of ["/", "/index.html"]) {
+    const req = new Request(`https://chat.test${path}`);
+    Object.defineProperty(req, "mode", { value: "navigate" });
+    let offlineRes: Promise<Response> | undefined;
+    listeners.get("fetch")?.({
+      request: req,
+      respondWith: (p: Promise<Response>) => {
+        offlineRes = p;
+      },
+    });
+    const res = await offlineRes;
+    expect(res?.status).toBe(200);
+    const body = await res?.text();
+    expect(body).toContain('id="root"');
+    expect(body).not.toContain("aaaa1111bbbb2222");
+  }
+});
+
+it("preserves previous-version cached assets while multiple window clients are open during v1 -> v2 sync, and evicts once only 1 client remains", async () => {
+  const v1Manifest = {
+    version: "1111aaaa1111aaaa",
+    precache: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+    assets: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+  };
+  const v2Manifest = {
+    version: "2222bbbb2222bbbb",
+    precache: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+    assets: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+  };
+
+  let version: "v1" | "v2" = "v1";
+  let online = true;
+  let openClients = [{ id: "tab-1" }];
+
+  const { buckets, fakeCaches } = createMultiCacheStorage();
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn().mockResolvedValue(undefined),
+      matchAll: vi.fn(async () => openClients),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(
+        `<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-${version}.js"></script></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(version === "v1" ? v1Manifest : v2Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Install v1
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+  expect(buckets.has("chat-shell-release-1111aaaa1111aaaa")).toBe(true);
+
+  // 2. Deploy v2 while 2 window tabs are open (Tab 1 still on v1, Tab 2 navigates online)
+  version = "v2";
+  openClients = [{ id: "tab-1" }, { id: "tab-2" }];
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  let navRes: Promise<Response> | undefined;
+  const waitUntilMulti: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilMulti.push(p);
+    },
+  });
+  await navRes;
+  await Promise.all(waitUntilMulti);
+
+  // Both v2 AND v1 caches are retained while 2 tabs are open
+  expect(buckets.get("chat-shell-release-2222bbbb2222bbbb")?.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(true);
+  expect(buckets.get("chat-shell-release-1111aaaa1111aaaa")?.has("https://chat.test/assets/ContactsPanel-v1.css")).toBe(true);
+
+  // 3. Go offline: BOTH Tab 2 (v2) and Tab 1 (v1) can load their lazy CSS offline
+  online = false;
+  for (const cssPath of ["/assets/ContactsPanel-v2.css", "/assets/ContactsPanel-v1.css"]) {
+    let resPromise: Promise<Response> | undefined;
+    listeners.get("fetch")?.({
+      request: new Request(`https://chat.test${cssPath}`),
+      respondWith: (p: Promise<Response>) => {
+        resPromise = p;
+      },
+    });
+    const res = await resPromise;
+    expect(res?.status).toBe(200);
+    expect(await res?.text()).toBe(`body:${cssPath}`);
+  }
+
+  // 4. Close Tab 1 (only 1 window client remains) and navigate online -> v1 cache is now evicted
+  online = true;
+  openClients = [{ id: "tab-2" }];
+  const waitUntilSingle: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilSingle.push(p);
+    },
+  });
+  await navRes;
+  await Promise.all(waitUntilSingle);
+
+  expect(buckets.has("chat-shell-release-1111aaaa1111aaaa")).toBe(false);
+  expect(buckets.get("chat-shell-release-2222bbbb2222bbbb")?.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(true);
 });

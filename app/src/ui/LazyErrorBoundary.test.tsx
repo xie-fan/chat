@@ -286,12 +286,10 @@ describe("LazyErrorBoundary", () => {
     const failedShellLink = document.createElement("link");
     failedShellLink.rel = "stylesheet";
     failedShellLink.href = shellCss;
-    document.head.appendChild(failedShellLink);
 
     const failedMeLink = document.createElement("link");
     failedMeLink.rel = "stylesheet";
     failedMeLink.href = meCss;
-    document.head.appendChild(failedMeLink);
 
     // Unrelated module's CSS is still downloading (no error event fired)
     const inflightContactsLink = document.createElement("link");
@@ -316,6 +314,9 @@ describe("LazyErrorBoundary", () => {
     // Vite only puts the first failed CSS URL in the thrown error message
     const LazySettings = retryableLazy(async () => {
       if (shouldFail) {
+        origAppend(failedShellLink);
+        origAppend(failedMeLink);
+        resetConfirmedFailedCss();
         failedShellLink.dispatchEvent(new Event("error"));
         throw new Error(`Unable to preload CSS for ${shellCss}`);
       }
@@ -379,6 +380,113 @@ describe("LazyErrorBoundary", () => {
       failedShellLink.remove();
       failedMeLink.remove();
       inflightContactsLink.remove();
+    }
+  });
+
+  it("scopes failed CSS tracking per retryableLazy loader so recovering ContactsPanel is not blocked when MePanel CSS still 404s", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const contactsCss = "/assets/ContactsPanel-isolated-404.css";
+    const meCss = "/assets/MePanel-isolated-404.css";
+    let contactsShouldFail = true;
+    const meShouldFail = true;
+
+    const failedContactsLink = document.createElement("link");
+    failedContactsLink.rel = "stylesheet";
+    failedContactsLink.href = contactsCss;
+
+    const failedMeLink = document.createElement("link");
+    failedMeLink.rel = "stylesheet";
+    failedMeLink.href = meCss;
+
+    const appendedLinks: HTMLLinkElement[] = [];
+    const origAppend = document.head.appendChild.bind(document.head);
+    vi.spyOn(document.head, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+      if (node instanceof HTMLLinkElement && node.rel === "stylesheet") {
+        appendedLinks.push(node);
+        return node;
+      }
+      return origAppend(node);
+    });
+
+    const LazyContacts = retryableLazy(async () => {
+      if (contactsShouldFail) {
+        origAppend(failedContactsLink);
+        failedContactsLink.dispatchEvent(new Event("error"));
+        throw new Error(`Unable to preload CSS for ${contactsCss}`);
+      }
+      return {
+        default: () => <div data-testid="contacts-isolated-ok">联系人已恢复</div>,
+      };
+    });
+
+    const LazyMe = retryableLazy(async () => {
+      if (meShouldFail) {
+        origAppend(failedMeLink);
+        failedMeLink.dispatchEvent(new Event("error"));
+        throw new Error(`Unable to preload CSS for ${meCss}`);
+      }
+      return {
+        default: () => <div data-testid="me-isolated-ok">设置已恢复</div>,
+      };
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <div>
+            <div data-testid="contacts-slot">
+              <LazyErrorBoundary label="联系人" resetKey="contacts">
+                <Suspense fallback={null}>
+                  <LazyContacts />
+                </Suspense>
+              </LazyErrorBoundary>
+            </div>
+            <div data-testid="me-slot">
+              <LazyErrorBoundary label="设置" resetKey="me">
+                <Suspense fallback={null}>
+                  <LazyMe />
+                </Suspense>
+              </LazyErrorBoundary>
+            </div>
+          </div>,
+        );
+      });
+      await flush();
+
+      const contactsSlot = host.querySelector('[data-testid="contacts-slot"]')!;
+      const meSlot = host.querySelector('[data-testid="me-slot"]')!;
+      expect(contactsSlot.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
+      expect(meSlot.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
+
+      // Recover ONLY ContactsPanel CSS while MePanel CSS still 404s
+      contactsShouldFail = false;
+      const contactsRetryBtn = Array.from(contactsSlot.querySelectorAll("button")).find(
+        (b) => b.textContent === "重试",
+      );
+      expect(contactsRetryBtn).toBeTruthy();
+      await act(async () => {
+        contactsRetryBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      await flush();
+
+      // ONLY ContactsPanel CSS must be reloaded; MePanel's failed CSS must NOT be reloaded or block ContactsPanel
+      expect(appendedLinks.map((l) => l.getAttribute("href"))).toEqual([contactsCss]);
+      expect(failedContactsLink.isConnected).toBe(false);
+      expect(failedMeLink.isConnected).toBe(true);
+
+      await act(async () => {
+        appendedLinks[0].dispatchEvent(new Event("load"));
+      });
+      await flush();
+
+      expect(contactsSlot.querySelector('[data-testid="contacts-isolated-ok"]')?.textContent).toBe(
+        "联系人已恢复",
+      );
+      expect(meSlot.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
+    } finally {
+      failedContactsLink.remove();
+      failedMeLink.remove();
     }
   });
 

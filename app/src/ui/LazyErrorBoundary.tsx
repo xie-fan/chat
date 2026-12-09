@@ -14,6 +14,7 @@ const LazyRetryContext = createContext(0);
 const VITE_CSS_PRELOAD_RE = /^Unable to preload CSS for (.+)$/;
 
 const confirmedFailedCss = new Set<string>();
+const claimedLinks = new WeakSet<HTMLLinkElement>();
 let cssTrackerInstalled = false;
 
 /** @internal Clears tracked failed CSS URLs between unit tests. */
@@ -80,11 +81,16 @@ function matchesLinkHref(link: HTMLLinkElement, href: string): boolean {
   );
 }
 
-function extractFailedCssUrls(err: unknown): string[] {
+function getTrackedStylesheetLinks(doc: Document): HTMLLinkElement[] {
+  return Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).filter(
+    (link) => !link.hasAttribute("data-async-css"),
+  );
+}
+
+function extractFailedCssUrl(err: unknown): string | null {
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const match = VITE_CSS_PRELOAD_RE.exec(msg);
-  if (!match?.[1]) return [];
-  return Array.from(new Set([normalizeCssHref(match[1]), ...confirmedFailedCss]));
+  return match?.[1] ? normalizeCssHref(match[1]) : null;
 }
 
 function reloadStylesheet(href: string, doc: Document): Promise<void> {
@@ -133,10 +139,44 @@ export function retryableLazy<T extends ComponentType<any>>(
   let failedCssUrls: string[] = [];
   const make = () =>
     lazy(async () => {
+      const addFailedCss = (href: string) => {
+        if (!failedCssUrls.includes(href)) {
+          failedCssUrls = [...failedCssUrls, href];
+        }
+      };
+
+      let existingLinks: Set<HTMLLinkElement> | null = null;
+
+      const trackNewLinks = () => {
+        if (!existingLinks || typeof document === "undefined") return;
+        for (const link of getTrackedStylesheetLinks(document)) {
+          if (existingLinks.has(link) || claimedLinks.has(link)) continue;
+          claimedLinks.add(link);
+          const href = getTrackedStylesheetHref(link);
+          if (!href) continue;
+          if (confirmedFailedCss.has(href)) {
+            addFailedCss(href);
+          }
+          link.addEventListener(
+            "error",
+            () => {
+              addFailedCss(href);
+            },
+            { once: true },
+          );
+          link.addEventListener(
+            "load",
+            () => {
+              failedCssUrls = failedCssUrls.filter((u) => u !== href);
+            },
+            { once: true },
+          );
+        }
+      };
+
       try {
         if (failedCssUrls.length > 0 && typeof document !== "undefined") {
-          const toReload = Array.from(new Set([...failedCssUrls, ...confirmedFailedCss]));
-          failedCssUrls = toReload;
+          const toReload = [...failedCssUrls];
           await Promise.all(
             toReload.map(async (href) => {
               await reloadStylesheet(href, document);
@@ -145,13 +185,18 @@ export function retryableLazy<T extends ComponentType<any>>(
             }),
           );
         }
-        return await loader();
+        existingLinks =
+          typeof document !== "undefined" ? new Set(getTrackedStylesheetLinks(document)) : null;
+        const loadPromise = loader();
+        trackNewLinks();
+        return await loadPromise;
       } catch (err) {
         failed = true;
         if (typeof document !== "undefined") {
-          const urls = extractFailedCssUrls(err);
-          if (urls.length > 0) {
-            failedCssUrls = Array.from(new Set([...failedCssUrls, ...urls]));
+          trackNewLinks();
+          const url = extractFailedCssUrl(err);
+          if (url) {
+            addFailedCss(url);
           }
         }
         throw err;
