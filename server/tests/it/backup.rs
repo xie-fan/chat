@@ -240,14 +240,14 @@ fn files_listing(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// 从 COPY 格式 CSV 删掉一列（按表头列名定位；引号感知，字段保留原始文本。
-/// 夹具数据字段内没有内嵌换行——逐行处理足够）。
+/// 从 COPY 格式 CSV 删掉一列（按表头列名定位；引号感知，支持引号内嵌换行，字段保留原始文本）。
 fn csv_drop_column(csv: &str, col: &str) -> String {
-    fn split_fields(line: &str) -> Vec<String> {
-        let mut out = Vec::new();
+    fn split_records(csv: &str) -> Vec<Vec<String>> {
+        let mut records = Vec::new();
+        let mut row = Vec::new();
         let mut cur = String::new();
         let mut in_q = false;
-        let mut ch = line.chars().peekable();
+        let mut ch = csv.chars().peekable();
         while let Some(c) = ch.next() {
             if in_q {
                 cur.push(c);
@@ -262,34 +262,45 @@ fn csv_drop_column(csv: &str, col: &str) -> String {
                 in_q = true;
                 cur.push(c);
             } else if c == ',' {
-                out.push(std::mem::take(&mut cur));
+                row.push(std::mem::take(&mut cur));
+            } else if c == '\r' {
+                if ch.peek() == Some(&'\n') {
+                    ch.next();
+                }
+                row.push(std::mem::take(&mut cur));
+                records.push(std::mem::take(&mut row));
+            } else if c == '\n' {
+                row.push(std::mem::take(&mut cur));
+                records.push(std::mem::take(&mut row));
             } else {
                 cur.push(c);
             }
         }
-        out.push(cur);
-        out
+        if !row.is_empty() || !cur.is_empty() {
+            row.push(cur);
+            records.push(row);
+        }
+        records
     }
-    let mut lines = csv.lines();
-    let header = lines.next().expect("csv header");
-    let cols = split_fields(header);
-    let idx = cols
+    let records = split_records(csv);
+    let header = records.first().expect("csv header");
+    let idx = header
         .iter()
         .position(|c| c.trim_matches('"') == col)
-        .unwrap_or_else(|| panic!("column {col} not in csv header {header}"));
-    let drop_col = |line: &str| {
-        split_fields(line)
+        .unwrap_or_else(|| panic!("column {col} not in csv header {header:?}"));
+    let mut out = String::new();
+    for (r_i, row) in records.into_iter().enumerate() {
+        if r_i > 0 {
+            out.push('\n');
+        }
+        let line = row
             .into_iter()
             .enumerate()
             .filter(|(i, _)| *i != idx)
             .map(|(_, c)| c)
             .collect::<Vec<_>>()
-            .join(",")
-    };
-    let mut out = drop_col(header);
-    for line in lines {
-        out.push('\n');
-        out.push_str(&drop_col(line));
+            .join(",");
+        out.push_str(&line);
     }
     out.push('\n');
     out
@@ -1487,4 +1498,168 @@ async fn restore_accepts_v52_backup_after_0053_upgrade() {
         .unwrap();
     assert_eq!(del_cnt, 0);
     assert_eq!(appr_cnt, 0);
+}
+
+/// 从 0053 或更早的备份（messages.csv 缺 record_preview 列）恢复后，
+/// 历史 chat_record 消息的 record_preview 应在恢复事务内从 record 回填，
+/// 消息列表、会话列表最后一条预览与 /record 均保持完整一致。
+#[tokio::test]
+async fn restore_backfills_record_preview_from_pre_0054_backup() {
+    let (_guard, base, st, _files_dir) = spawn_backup_env("pre54").await;
+    let admin = register(&base, &format!("p54a_{}", uniq())).await;
+    let bob = register(&base, &format!("p54b_{}", uniq())).await;
+    befriend(&base, &admin, &bob).await;
+    let dm = dm_conv(&base, &admin).await;
+    let selfc = self_conv(&base, &admin).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // bob 发文本与图片 → admin 合并转发到 self，产生带 record 与 record_preview 的 chat_record
+    let (scode, att) = upload_att(
+        &base,
+        &dm,
+        &bob.access,
+        "shot.png",
+        "image/png",
+        png_bytes(),
+    )
+    .await;
+    assert_eq!(scode, 200);
+    let mut sb = tokio_tungstenite::connect_async(ws_url(&base, &bob).await)
+        .await
+        .unwrap()
+        .0;
+    next_of(&mut sb, "presence_init").await;
+    let txt = ws_send(
+        &mut sb,
+        &dm,
+        json!({"client_msg_id": "p54-txt", "content": "pre-0054 record item"}),
+    )
+    .await;
+    let img = ws_send(
+        &mut sb,
+        &dm,
+        json!({"client_msg_id": "p54-img", "content": "", "attachment_id": att["id"]}),
+    )
+    .await;
+    let r = forward_batch::post_batch(
+        &base,
+        &admin,
+        &dm,
+        &[
+            txt["id"].as_str().unwrap().to_string(),
+            img["id"].as_str().unwrap().to_string(),
+        ],
+        std::slice::from_ref(&selfc),
+        "merged",
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let rid = r.json::<Value>().await.unwrap()["results"][0]["message_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rid_u = uuid::Uuid::parse_str(&rid).unwrap();
+
+    // 记录备份前由写入路径物化的 record_preview
+    let expected_preview: Value =
+        sqlx::query_scalar("SELECT record_preview FROM messages WHERE id = $1")
+            .bind(rid_u)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(expected_preview["count"], 2);
+    assert_eq!(expected_preview["items"][0]["text"], "pre-0054 record item");
+    assert_eq!(expected_preview["items"][1]["text"], "[图片]");
+
+    let name = create_and_wait_backup(&base, &admin.access).await;
+    let bytes = download_backup(&base, &admin.access, &name).await;
+
+    // 模拟 0053 备份：manifest.migration_version 拨回 53，并从 messages.csv 删掉 record_preview 列
+    let mut entries = read_backup(&bytes);
+    let mut manifest: Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    assert!(manifest["migration_version"].as_i64().unwrap() >= 54);
+    manifest["migration_version"] = json!(53);
+    entries.insert(
+        "manifest.json".into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let mcsv = String::from_utf8(entries["db/messages.csv"].clone()).unwrap();
+    assert!(mcsv.lines().next().unwrap().contains("record_preview"));
+    let stripped_mcsv = csv_drop_column(&mcsv, "record_preview");
+    let stripped_header = stripped_mcsv.lines().next().unwrap();
+    assert!(stripped_header.contains("record"));
+    assert!(!stripped_header.contains("record_preview"));
+    entries.insert("db/messages.csv".into(), stripped_mcsv.into_bytes());
+    let pre54_backup = write_backup(&entries);
+
+    let r = restore_upload(&base, &admin.access, pre54_backup, Some("RESTORE")).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+
+    // 1) 库内 record_preview 已回填并与原预览完全一致；普通消息仍为 NULL
+    let restored_preview: Option<Value> =
+        sqlx::query_scalar("SELECT record_preview FROM messages WHERE id = $1")
+            .bind(rid_u)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        restored_preview.as_ref(),
+        Some(&expected_preview),
+        "恢复 pre-0054 备份后应回填 messages.record_preview"
+    );
+    let non_record_previews: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE record IS NULL AND record_preview IS NOT NULL",
+    )
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(non_record_previews, 0);
+
+    // 2) 重登录后通过消息列表、会话列表与 /record 接口验证读取路径
+    let admin2 = login_again(&base, &admin.username).await;
+    let page: Value = http()
+        .get(format!("{base}/v1/conversations/{selfc}/messages"))
+        .header("authorization", authz(&admin2.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == rid)
+        .expect("restored chat_record message");
+    assert_eq!(msg["record_preview"], expected_preview);
+
+    let convs: Value = http()
+        .get(format!("{base}/v1/conversations"))
+        .header("authorization", authz(&admin2.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let self_entry = convs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == selfc)
+        .expect("self conversation");
+    assert_eq!(self_entry["last_message"]["record_preview"], expected_preview);
+
+    let rec = http()
+        .get(format!("{base}/v1/messages/{rid}/record"))
+        .header("authorization", authz(&admin2.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec.status(), 200);
+    assert_eq!(rec.json::<Value>().await.unwrap()["count"], 2);
 }
