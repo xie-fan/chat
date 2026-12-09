@@ -201,6 +201,7 @@ import {
   renderTemplateBody,
   resolveDraftReplyTarget,
   resolveSlashReplacementRange,
+  shouldClearReplyAfterSend,
   shouldClearSavedAiReplyForTarget,
   THINKING_OPTIONS,
   toDraftAiReplyTarget,
@@ -2005,8 +2006,7 @@ export default function ChatView() {
         replyTo: toDraftAiReplyTarget(m),
         pendingAction: null,
       });
-      // 使用新对象引用，避免在途发送持有同一消息对象引用 rt0 时误清刚重新选中的回复目标
-      setState({ replyingTo: { ...m }, editingMessage: null });
+      setState({ replyingTo: m, editingMessage: null });
     } else {
       const clearSavedReply =
         conv.kind === "group" && clearConflictingSavedAiReply(activeSupervisorTarget);
@@ -2307,6 +2307,13 @@ export default function ChatView() {
         };
         sendChat(conv.id, t, attView, rt0 ?? undefined, true, { aiContext: aiCtx });
         setDraft(conv.id, "");
+        const clearReply = shouldClearReplyAfterSend({
+          convId: conv.id,
+          sentReplyingTo: rt0,
+          sentReply,
+          curReplyingTo: getState().replyingTo,
+          curSavedReply: getState().drafts[conv.id]?.ai?.reply_to,
+        });
         clearDraftAiSentRefs(conv.id, sentRefIds, sentReply);
         if (still()) {
           setText("");
@@ -2320,7 +2327,7 @@ export default function ChatView() {
           );
           stickBottom.current = true;
         }
-        if (getState().replyingTo === rt0) setState({ replyingTo: null });
+        if (clearReply) setState({ replyingTo: null });
         return;
       }
       // 先上传待发附件，文字随最后一个附件消息一起发
@@ -2357,8 +2364,15 @@ export default function ChatView() {
       if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, { aiContext: aiCtx });
       const draft = getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
+      const clearReply = shouldClearReplyAfterSend({
+        convId: conv.id,
+        sentReplyingTo: rt0,
+        sentReply,
+        curReplyingTo: getState().replyingTo,
+        curSavedReply: getState().drafts[conv.id]?.ai?.reply_to,
+      });
       clearDraftAiSentRefs(conv.id, sentRefIds, sentReply);
-      if (getState().replyingTo === rt0) setState({ replyingTo: null });
+      if (clearReply) setState({ replyingTo: null });
       if (still()) {
         setText((cur) => unsentText(cur, sentText));
         setPendingFiles((p) => p.filter((f) => !sentFiles.includes(f)));

@@ -23,10 +23,12 @@ import {
   renderTemplateBody,
   resolveDraftReplyTarget,
   resolveSlashReplacementRange,
+  shouldClearReplyAfterSend,
   shouldClearSavedAiReplyForTarget,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
 } from "./aiComposer";
+import { clearSentAiRefs, mergeDraftAi } from "../../drafts";
 import { memStorage } from "../../testStorage";
 
 function makeMsg(id: string, patch: Partial<MessageView> = {}): MessageView {
@@ -477,5 +479,134 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       { forMultiSelect: true },
     );
     expect(allRecalled).toEqual([]);
+  });
+
+  it("shouldClearReplyAfterSend clears both draft.ai.reply_to and UI replyingTo after switch-away and switch-back during async send", () => {
+    const supMsgInList = makeMsg("sup-m1", {
+      conversation_id: "g1",
+      seq: 18,
+      sender_id: "sup-1",
+      sender_username: "supervisor_bot",
+      sender_name: "架构主管",
+      content: "请核对并发锁",
+    });
+    // 1. 用户点「问主管」并开始异步附件发送（假设发送开始时 rt0 与后续恢复的列表对象不是同一个引用）
+    const savedAtSend = toDraftAiReplyTarget(supMsgInList);
+    let drafts = mergeDraftAi({}, "g1", {
+      reply_to: savedAtSend,
+      referenced_messages: [{ id: supMsgInList.id, sender_name: supMsgInList.sender_name, content: supMsgInList.content }],
+    });
+    const rt0: MessageView = { ...supMsgInList };
+    const sentReply = { id: savedAtSend.id, selection_id: savedAtSend.selection_id };
+
+    // 2. 上传结束前用户切到其他会话再切回 g1（未重新选择回复）：从 msgs 恢复出不同的 MessageView 引用，但 draft.ai.reply_to 仍是同一次 selection_id
+    const refreshedList = [supMsgInList];
+    const restoredReplyingTo = resolveDraftReplyTarget(drafts.g1!.ai!.reply_to!, refreshedList);
+    expect(restoredReplyingTo).toBe(supMsgInList);
+    expect(restoredReplyingTo).not.toBe(rt0);
+
+    // 3. 异步发送完成：先按 selection_id 判断是否清理 UI replyingTo，再清理草稿中的本次引用与 reply_to
+    const clearUi = shouldClearReplyAfterSend({
+      convId: "g1",
+      sentReplyingTo: rt0,
+      sentReply,
+      curReplyingTo: restoredReplyingTo,
+      curSavedReply: drafts.g1?.ai?.reply_to,
+    });
+    drafts = clearSentAiRefs(drafts, "g1", [supMsgInList.id], sentReply);
+    const nextReplyingTo = clearUi ? null : restoredReplyingTo;
+
+    expect(clearUi).toBe(true);
+    expect(nextReplyingTo).toBeNull();
+    expect(drafts.g1?.ai?.reply_to).toBeUndefined();
+  });
+
+  it("shouldClearReplyAfterSend preserves both draft.ai.reply_to and UI replyingTo when user re-clicks 问主管 on the same message during upload", () => {
+    const supMsg = makeMsg("sup-m1", {
+      conversation_id: "g1",
+      seq: 18,
+      sender_id: "sup-1",
+      sender_username: "supervisor_bot",
+      sender_name: "架构主管",
+      content: "请核对并发锁",
+    });
+    // 1. 第一次点「问主管」并开始异步附件发送（UI replyingTo 直接持有 supMsg，不依赖对象拷贝技巧）
+    const firstSaved = toDraftAiReplyTarget(supMsg);
+    let drafts = mergeDraftAi({}, "g1", {
+      reply_to: firstSaved,
+      referenced_messages: [{ id: supMsg.id, sender_name: supMsg.sender_name, content: supMsg.content }],
+    });
+    const rt0 = supMsg;
+    const sentReply = { id: firstSaved.id, selection_id: firstSaved.selection_id };
+
+    // 2. 上传期间用户再次对同一条主管消息点「问主管」：产生新的 selection_id，UI replyingTo 仍是同一个 supMsg 对象引用
+    const secondSaved = toDraftAiReplyTarget(supMsg);
+    expect(secondSaved.selection_id).not.toBe(firstSaved.selection_id);
+    drafts = mergeDraftAi(drafts, "g1", { reply_to: secondSaved });
+    const curReplyingTo = supMsg;
+    expect(curReplyingTo).toBe(rt0);
+
+    // 3. 上一条在途发送完成：草稿 reply_to 与 UI replyingTo 都必须保留
+    const clearUi = shouldClearReplyAfterSend({
+      convId: "g1",
+      sentReplyingTo: rt0,
+      sentReply,
+      curReplyingTo,
+      curSavedReply: drafts.g1?.ai?.reply_to,
+    });
+    drafts = clearSentAiRefs(drafts, "g1", [supMsg.id], sentReply);
+    const nextReplyingTo = clearUi ? null : curReplyingTo;
+
+    expect(clearUi).toBe(false);
+    expect(nextReplyingTo).toBe(supMsg);
+    expect(drafts.g1?.ai?.reply_to).toEqual(secondSaved);
+  });
+
+  it("shouldClearReplyAfterSend preserves normal non-AI reply semantics and protects against mid-upload reply mode switches", () => {
+    const m1 = makeMsg("m1", { conversation_id: "g1" });
+    const m2 = makeMsg("m2", { conversation_id: "g1" });
+
+    // 普通非 AI 回复（无 sentReply）：沿用 curReplyingTo === sentReplyingTo
+    expect(
+      shouldClearReplyAfterSend({
+        convId: "g1",
+        sentReplyingTo: m1,
+        sentReply: undefined,
+        curReplyingTo: m1,
+        curSavedReply: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      shouldClearReplyAfterSend({
+        convId: "g1",
+        sentReplyingTo: m1,
+        sentReply: undefined,
+        curReplyingTo: m2,
+        curSavedReply: undefined,
+      }),
+    ).toBe(false);
+
+    // 普通非 AI 回复发送期间，用户对同一条消息点「问主管」产生新 savedReply -> 不误清
+    const newAiSaved = toDraftAiReplyTarget(m1);
+    expect(
+      shouldClearReplyAfterSend({
+        convId: "g1",
+        sentReplyingTo: m1,
+        sentReply: undefined,
+        curReplyingTo: m1,
+        curSavedReply: newAiSaved,
+      }),
+    ).toBe(false);
+
+    // AI 回复发送期间，用户改为普通「回复」同一条消息（清掉了 draft.ai.reply_to）-> 不误清
+    expect(
+      shouldClearReplyAfterSend({
+        convId: "g1",
+        sentReplyingTo: m1,
+        sentReply: { id: m1.id, selection_id: newAiSaved.selection_id },
+        curReplyingTo: m1,
+        curSavedReply: undefined,
+      }),
+    ).toBe(false);
   });
 });

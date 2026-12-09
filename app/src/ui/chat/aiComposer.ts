@@ -1,5 +1,10 @@
 import type { AiContext, MessageView } from "../../types";
-import type { DraftAiPendingAction, DraftAiRefMsg, DraftAiReplyTarget } from "../../drafts";
+import type {
+  DraftAiPendingAction,
+  DraftAiRefMsg,
+  DraftAiReplyTarget,
+  SentAiReplyRef,
+} from "../../drafts";
 import { selectable } from "./multiSelect";
 
 export const MAX_AI_REFERENCED_MESSAGES = 20;
@@ -611,4 +616,36 @@ export function planPendingAiAction(
     action.mention_username,
     maxChars,
   );
+}
+
+/**
+ * 判断发送完成后是否应清理当前输入框的 UI `replyingTo` 状态：
+ * - 若本次发送的回复目标来自持久化 AI 回复（`sentReply` 存在）：
+ *   按同一次回复选择（`id` + `selection_id`）匹配当前草稿中的 `curSavedReply`
+ *   以及当前 UI `curReplyingTo`（同一会话且消息 ID 一致），不依赖 `MessageView` 对象引用相等：
+ *   - 上传期间切换会话再切回，从消息列表恢复出不同对象引用但仍是同一次 `selection_id` 时返回 true（正确清理）；
+ *   - 上传期间用户重新点「问主管」（即使是同一条消息，也会生成新的 `selection_id`）或改选普通回复时返回 false（保留新选择）。
+ * - 若本次发送是普通非 AI 回复（`sentReply` 为空）：
+ *   沿用原有的对象引用比较 `curReplyingTo === sentReplyingTo`（若上传期间被新的持久化 AI 回复覆盖则不误清）。
+ */
+export function shouldClearReplyAfterSend(params: {
+  convId: string;
+  sentReplyingTo: MessageView | null;
+  sentReply?: SentAiReplyRef;
+  curReplyingTo: MessageView | null;
+  curSavedReply?: DraftAiReplyTarget;
+}): boolean {
+  const { convId, sentReplyingTo, sentReply, curReplyingTo, curSavedReply } = params;
+  if (!sentReplyingTo || !curReplyingTo) return false;
+  if (sentReply) {
+    if (curReplyingTo.conversation_id !== convId) return false;
+    if (curReplyingTo.id !== sentReply.id) return false;
+    if (!curSavedReply) return false;
+    return (
+      curSavedReply.id === sentReply.id &&
+      curSavedReply.selection_id === sentReply.selection_id
+    );
+  }
+  if (curSavedReply && curSavedReply.id === curReplyingTo.id) return false;
+  return curReplyingTo === sentReplyingTo;
 }
