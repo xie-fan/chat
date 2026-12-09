@@ -6588,6 +6588,7 @@ rl.on('line', (line) => {
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: "h-1".into(),
+            attachments: Vec::new(),
         };
         let ctx_b = ToolCallContext {
             brain_run_id: "br-b".into(),
@@ -6670,6 +6671,168 @@ rl.on('line', (line) => {
                 .status,
             "cancelled"
         );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn driver_turn_input_preserves_initial_context_and_attachments_and_subagent_media_modes() {
+        struct CaptureDriver {
+            captured: Mutex<Option<DriverTurnInput>>,
+        }
+        impl SupervisorDriver for CaptureDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                *self.captured.lock().unwrap() = Some(input);
+                Box::pin(async {
+                    Ok(DriverTurnOutput {
+                        final_text: "已收到附件与上下文".into(),
+                        resumed: false,
+                        model: String::new(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("sup-dual-input-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        store
+            .upsert_agent(&LocalAgent {
+                id: "ag-cap".into(),
+                name: "CapAgent".into(),
+                cmd: "echo".into(),
+                preset: "claude".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.agent_id = Some("ag-cap".into());
+        store.set_config(&cfg).unwrap();
+        let eng = SupervisorEngine::new(store.clone());
+        eng.set_bridge(EngineBridge {
+            fetch_recent: Some(Arc::new(|_conv_id, _limit| {
+                Box::pin(async {
+                    Some(vec![json!({
+                        "sender_name": "Bob",
+                        "content": "之前的历史上下文消息",
+                        "created_at": "2026-01-01T00:00:00Z"
+                    })])
+                })
+            })),
+            ..Default::default()
+        });
+        let driver = Arc::new(CaptureDriver {
+            captured: Mutex::new(None),
+        });
+        eng.set_custom_driver(driver.clone());
+
+        let att1_path = crate::media::stage_bytes(&dir, "a.png", b"png-1").unwrap();
+        let att2_path = crate::media::stage_bytes(&dir, "b.log", b"log-2").unwrap();
+        let att1 = crate::store::StagedAttachment {
+            attachment_id: Some("att-1".into()),
+            file_name: "a.png".into(),
+            mime: "image/png".into(),
+            size: 5,
+            width: Some(10),
+            height: Some(10),
+            duration_ms: None,
+            local_path: Some(att1_path.to_string_lossy().into_owned()),
+        };
+        let att2 = crate::store::StagedAttachment {
+            attachment_id: Some("att-2".into()),
+            file_name: "b.log".into(),
+            mime: "text/plain".into(),
+            size: 5,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(att2_path.to_string_lossy().into_owned()),
+        };
+
+        let req = WakeupRequest {
+            conversation_id: "conv-dual".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-dual-1".into(),
+            source_server_msg_id: Some("sm-dual-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            content: "请分析附件".into(),
+            attachments: vec![att1.clone(), att2.clone()],
+            reply_to_id: None,
+            reply_to_preview: None,
+            extra_subagent_refs: Vec::new(),
+        };
+        let run = eng.run_wakeup(req).await.unwrap();
+        assert_eq!(run.status, "completed");
+
+        let captured = driver
+            .captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("driver should have received DriverTurnInput");
+        assert!(
+            captured.initial_context.is_some(),
+            "DriverTurnInput must retain initial_context from #46"
+        );
+        assert_eq!(
+            captured.attachments.len(),
+            2,
+            "DriverTurnInput must retain attachments from #53"
+        );
+        assert_eq!(captured.attachments[0].file_name, "a.png");
+        assert_eq!(captured.attachments[1].file_name, "b.log");
+
+        // Verify followup/dispatch subagent attachment forwarding modes
+        let ctx = ToolCallContext {
+            brain_run_id: run.id.clone(),
+            conversation_id: "conv-dual".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-dual-1".into(),
+            source_server_msg_id: Some("sm-dual-1".into()),
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h-1".into(),
+            attachments: vec![att1, att2],
+        };
+
+        // 1) forward_attachments = true -> forwards all attachments
+        let (_, all_atts) =
+            eng.collect_subagent_media(&ctx, Some(&json!({ "forward_attachments": true })));
+        assert_eq!(all_atts.len(), 2);
+
+        // 2) attachments = ["att-2"] -> selects only requested attachment
+        let (_, picked_atts) =
+            eng.collect_subagent_media(&ctx, Some(&json!({ "attachments": ["att-2"] })));
+        assert_eq!(picked_atts.len(), 1);
+        assert_eq!(picked_atts[0].file_name, "b.log");
+
+        // 3) forward_attachments = false -> forwards no attachments
+        let (_, no_atts) =
+            eng.collect_subagent_media(&ctx, Some(&json!({ "forward_attachments": false })));
+        assert!(no_atts.is_empty());
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

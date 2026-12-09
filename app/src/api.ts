@@ -1131,14 +1131,18 @@ export const files = {
   upload: async (
     conversationId: string,
     file: File,
-    opts?: { durationMs?: number; clientUploadId?: string },
+    opts?: { durationMs?: number; clientUploadId?: string; timeoutMs?: number },
   ): Promise<AttachmentView> => {
     const fd = new FormData();
     fd.append("conversation_id", conversationId);
     fd.append("file", file, file.name);
     if (opts?.durationMs != null) fd.append("duration_ms", String(opts.durationMs));
     if (opts?.clientUploadId) fd.append("client_upload_id", opts.clientUploadId);
-    return call<AttachmentView>("/files", { method: "POST", body: fd }, { timeoutMs: 0 });
+    return call<AttachmentView>(
+      "/files",
+      { method: "POST", body: fd },
+      { timeoutMs: opts?.timeoutMs ?? 0 },
+    );
   },
   removeUnsent: (id: string) => del<void>(`/files/${encodeURIComponent(id)}`),
   /**

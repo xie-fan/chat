@@ -807,4 +807,57 @@ describe("offline staged attachment outbox", () => {
       revokeSpy.mockRestore();
     }
   });
+
+  it("times out hanging staged uploads and unblocks subsequent messages in the same conversation", async () => {
+    const baseFetch = globalThis.fetch;
+    let uploadAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/files") && init?.method === "POST") {
+          uploadAttempts += 1;
+          // Simulate a hanging HTTP upload that never resolves
+          return new Promise<Response>(() => {});
+        }
+        return (baseFetch as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+      }),
+    );
+
+    const first = await open();
+    first.close(); // offline
+
+    const file = new File([new Uint8Array([9, 8, 7])], "hang.png", { type: "image/png" });
+    sendChat(
+      "c",
+      "",
+      { id: "local:hang", file_name: "hang.png", mime: "image/png", size: 3, width: null, height: null, duration_ms: null },
+      undefined,
+      false,
+      { file, staged: { file_name: "hang.png", mime: "image/png", size: 3, local_path: "/tmp/staged/hang.png" } },
+    );
+    sendChat("c", "after hanging upload");
+
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+
+    // Initially blocked by the hanging upload
+    await vi.waitFor(() => expect(uploadAttempts).toBe(1));
+    expect(second.sent.filter((f) => f.type === "send_message")).toHaveLength(0);
+
+    // Advance through initial timeout (60s) + 4 retries ([1s, 2s, 4s, 8s] each timing out at 60s)
+    for (const retryDelay of [1_000, 2_000, 4_000, 8_000]) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(retryDelay);
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await vi.waitFor(() => {
+      expect(uploadAttempts).toBe(5);
+      expect(getState().messages.c[0].send_error).toContain("超时");
+      const sent = second.sent.filter((f) => f.type === "send_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].content).toBe("after hanging upload");
+    });
+  });
 });

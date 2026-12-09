@@ -134,6 +134,7 @@ const pendingLocalFiles = new Map<string, File>();
 const pendingLocalPreviewUrls = new Map<string, string>();
 const uploadingOutboxIds = new Set<string>();
 const UPLOAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
+const STAGED_UPLOAD_TIMEOUT_MS = 60_000;
 const uploadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const uploadRetryAttempts = new Map<string, number>();
 
@@ -938,8 +939,19 @@ async function uploadStagedOutboxItem(item: Outgoing) {
         item.stagedMime || item.attachment?.mime || "application/octet-stream",
       );
     }
-    const uploaded = await files.upload(item.convId, file, {
-      clientUploadId: item.clientUploadId,
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const uploaded = await Promise.race([
+      files.upload(item.convId, file, {
+        clientUploadId: item.clientUploadId,
+        timeoutMs: STAGED_UPLOAD_TIMEOUT_MS,
+      }),
+      new Promise<never>((_, reject) => {
+        timeoutTimer = setTimeout(() => {
+          reject(new ApiError(408, "附件上传超时，请稍后重试"));
+        }, STAGED_UPLOAD_TIMEOUT_MS);
+      }),
+    ]).finally(() => {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     });
     if (stopped || gen !== wsGen || gen !== session() || !outbox.includes(item)) return;
     uploadRetryAttempts.delete(item.clientMsgId);

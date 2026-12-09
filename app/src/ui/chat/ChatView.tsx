@@ -991,6 +991,29 @@ export default function ChatView() {
     if (preview?.m && becameTombstone(preview.m.id)) {
       setPreview(null);
       showHint("该消息已被撤回");
+    } else if (preview?.m) {
+      const live = msgs.find(
+        (m) =>
+          (preview.m!.client_msg_id && m.client_msg_id === preview.m!.client_msg_id) ||
+          m.id === preview.m!.id,
+      );
+      if (live) {
+        const wasLocalAtt = isLocalAttachmentId(preview.att.id);
+        const hasConfirmedAtt = !!live.attachment && !isLocalAttachmentId(live.attachment.id);
+        if (wasLocalAtt && hasConfirmedAtt) {
+          setPreview((cur) =>
+            cur && isLocalAttachmentId(cur.att.id)
+              ? { ...cur, att: live.attachment!, m: live, localFile: undefined }
+              : cur,
+          );
+        } else if (live.id !== preview.m.id) {
+          setPreview((cur) =>
+            cur && cur.m && cur.m.id === preview.m!.id
+              ? { ...cur, att: live.attachment ?? cur.att, m: live }
+              : cur,
+          );
+        }
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [msgs]);

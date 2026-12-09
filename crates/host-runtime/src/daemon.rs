@@ -303,6 +303,7 @@ pub struct HostRuntime {
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     bg_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     grants_awaiting_sync: Arc<std::sync::atomic::AtomicBool>,
+    inbox_ack_blocked_convs: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     options: HostRuntimeOptions,
 }
 
@@ -364,6 +365,7 @@ impl HostRuntime {
             task: Arc::new(Mutex::new(None)),
             bg_stop: Arc::new(Mutex::new(None)),
             grants_awaiting_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            inbox_ack_blocked_convs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             options,
         })
     }
@@ -833,6 +835,74 @@ impl HostRuntime {
         ))
     }
 
+    fn record_inbox_ack_block(&self, conv_id: &str, seq: i64) {
+        let mut map = self.inbox_ack_blocked_convs.lock().unwrap();
+        map.entry(conv_id.to_string())
+            .and_modify(|cur| *cur = (*cur).min(seq))
+            .or_insert(seq);
+    }
+
+    fn resolve_inbox_ack(&self, conv_id: &str, seq: i64) -> Option<(String, i64)> {
+        let mut map = self.inbox_ack_blocked_convs.lock().unwrap();
+        if let Some(&blocked_seq) = map.get(conv_id) {
+            if seq > blocked_seq {
+                // 保底游标：前面有临时下载失败的消息未 ACK，不能用更大的 seq 把服务端 delivered_seq 推过去
+                return None;
+            }
+            if seq == blocked_seq {
+                map.remove(conv_id);
+            }
+        }
+        Some((conv_id.to_string(), seq))
+    }
+
+    async fn try_handle_inbox_echo_or_dedupe(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        seq: i64,
+        client_msg_id: Option<&str>,
+    ) -> Option<(Option<(String, i64)>, bool)> {
+        // 1. 回声命中：桌面端已零延迟本机执行 -> 仅绑定 server_msg_id 并放行 pending_replies，绝不二次唤醒！
+        if let Some(cmid) = client_msg_id {
+            if let Ok(Some(_)) = self.store.get_processed_by_client_id(cmid) {
+                let _ = self.store.bind_processed_server_id(cmid, msg_id, seq);
+                self.engine.emit_local(json!({
+                    "type": "message_id_bound",
+                    "conversation_id": conv_id,
+                    "client_msg_id": cmid,
+                    "server_msg_id": msg_id,
+                    "server_seq": seq,
+                }));
+                // 同步绑定活跃子代理的 source_server_msg_id，便于完成后准确引用
+                if let Ok(runs) = self.store.list_active_subagent_runs(Some(conv_id)) {
+                    for mut r in runs {
+                        if r.source_client_msg_id.as_deref() == Some(cmid)
+                            && r.source_server_msg_id.is_none()
+                        {
+                            r.source_server_msg_id = Some(msg_id.to_string());
+                            let _ = self.store.upsert_subagent_run(&r);
+                        }
+                    }
+                }
+                if let Ok(ready) = self.store.mark_replies_ready_for_source(cmid, msg_id) {
+                    for reply in ready {
+                        self.emit_reply_status(&reply);
+                        self.sync_pending_reply(reply).await;
+                    }
+                }
+                return Some((self.resolve_inbox_ack(conv_id, seq), true));
+            }
+        }
+
+        // 2. 服务端 ID 幂等去重
+        if let Ok(Some(_)) = self.store.get_processed_by_server_id(msg_id) {
+            return Some((self.resolve_inbox_ack(conv_id, seq), false));
+        }
+
+        None
+    }
+
     /// 处理一条服务端投递的 `supervisor_inbox_msg`（独立公开方法，便于单测验证回声去重！）。
     /// 返回 `(should_ack_seq, was_echo_hit)`。
     pub async fn handle_inbox_message(&self, v: &Value) -> (Option<(String, i64)>, bool) {
@@ -851,41 +921,11 @@ impl HostRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        // 1. 回声命中：桌面端已零延迟本机执行 -> 仅绑定 server_msg_id 并放行 pending_replies，绝不二次唤醒！
-        if let Some(ref cmid) = client_msg_id {
-            if let Ok(Some(_)) = self.store.get_processed_by_client_id(cmid) {
-                let _ = self.store.bind_processed_server_id(cmid, &msg_id, seq);
-                self.engine.emit_local(json!({
-                    "type": "message_id_bound",
-                    "conversation_id": conv_id,
-                    "client_msg_id": cmid,
-                    "server_msg_id": msg_id,
-                    "server_seq": seq,
-                }));
-                // 同步绑定活跃子代理的 source_server_msg_id，便于完成后准确引用
-                if let Ok(runs) = self.store.list_active_subagent_runs(Some(&conv_id)) {
-                    for mut r in runs {
-                        if r.source_client_msg_id.as_deref() == Some(cmid.as_str())
-                            && r.source_server_msg_id.is_none()
-                        {
-                            r.source_server_msg_id = Some(msg_id.clone());
-                            let _ = self.store.upsert_subagent_run(&r);
-                        }
-                    }
-                }
-                if let Ok(ready) = self.store.mark_replies_ready_for_source(cmid, &msg_id) {
-                    for reply in ready {
-                        self.emit_reply_status(&reply);
-                        self.sync_pending_reply(reply).await;
-                    }
-                }
-                return (Some((conv_id, seq)), true);
-            }
-        }
-
-        // 2. 服务端 ID 幂等去重
-        if let Ok(Some(_)) = self.store.get_processed_by_server_id(&msg_id) {
-            return (Some((conv_id, seq)), false);
+        if let Some(res) = self
+            .try_handle_inbox_echo_or_dedupe(&conv_id, &msg_id, seq, client_msg_id.as_deref())
+            .await
+        {
+            return res;
         }
 
         // 3. 全新远程消息（来自 Web / 手机 / 群聊其他成员）
@@ -934,7 +974,8 @@ impl HostRuntime {
                         att.local_path = Some(path.to_string_lossy().into_owned());
                     }
                     AttachmentDownloadResult::TransientFailure => {
-                        // 临时下载失败（如 503/网络抖动）：不写入去重表也不 ACK，留待重投/补拉重试
+                        // 临时下载失败（重试后仍失败）：不写入去重表也不 ACK，同时阻止同会话后续更大 seq 推进服务端水位
+                        self.record_inbox_ack_block(&conv_id, seq);
                         return (None, false);
                     }
                     AttachmentDownloadResult::PermanentFailure => {
@@ -943,6 +984,18 @@ impl HostRuntime {
                 }
             }
         }
+
+        // 附件下载期间本机 IPC 可能已写入 client_msg_id 并唤醒主管：下载完成后再次复查去重，防止重复唤醒
+        if let Some(res) = self
+            .try_handle_inbox_echo_or_dedupe(&conv_id, &msg_id, seq, client_msg_id.as_deref())
+            .await
+        {
+            if let Some(lp) = staged_attachment.as_ref().and_then(|a| a.local_path.as_deref()) {
+                let _ = std::fs::remove_file(lp);
+            }
+            return res;
+        }
+
         let _ = self.store.record_processed_message(&ProcessedMessage {
             dedupe_key: format!("server:{msg_id}"),
             conversation_id: conv_id.clone(),
@@ -981,10 +1034,31 @@ impl HostRuntime {
             attachments: staged_attachment.into_iter().collect(),
             extra_subagent_refs: Vec::new(),
         });
-        (Some((conv_id, seq)), false)
+        (self.resolve_inbox_ack(&conv_id, seq), false)
     }
 
     async fn download_and_stage_attachment(
+        &self,
+        attachment_id: &str,
+        file_name: &str,
+    ) -> AttachmentDownloadResult {
+        const RETRY_DELAYS_MS: &[u64] = &[150, 400, 800];
+        let mut attempt = 0usize;
+        loop {
+            match self
+                .download_and_stage_attachment_once(attachment_id, file_name)
+                .await
+            {
+                AttachmentDownloadResult::TransientFailure if attempt < RETRY_DELAYS_MS.len() => {
+                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt])).await;
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn download_and_stage_attachment_once(
         &self,
         attachment_id: &str,
         file_name: &str,
@@ -1640,6 +1714,7 @@ impl HostRuntime {
                 if let Some(cb) = self.callbacks() {
                     cb.on_status(true, hid);
                 }
+                self.inbox_ack_blocked_convs.lock().unwrap().clear();
                 let rt = self.clone();
                 tokio::spawn(async move {
                     rt.flush_ready_replies().await;
@@ -2381,7 +2456,7 @@ impl HostRuntime {
                                 let n = v
                                     .as_u64()
                                     .ok_or_else(|| "api_max_steps 必须为正整数".to_string())?;
-                                cfg.api_max_steps = Some(n.clamp(1, 64) as usize);
+                                cfg.api_max_steps = Some(n.clamp(1, 64) as u32);
                             }
                         }
                     }
@@ -5025,11 +5100,16 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let flaky_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let flaky_hits_clone = flaky_hits.clone();
+        let blip_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blip_hits_clone = blip_hits.clone();
+        let down_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let down_hits_clone = down_hits.clone();
 
         let server_task = tokio::spawn(async move {
-            for _ in 0..3 {
+            // 2 hits for att-blip (503 then 200 via in-place retry)
+            // + 4 hits for att-down first delivery (all 503) + 1 hit for att-down redelivery (200)
+            // + 1 hit for att-missing (404)
+            for _ in 0..8 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -5037,9 +5117,23 @@ mod tests {
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /v1/host-runtime/files/att-flaky") {
-                    let hit = flaky_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if first_line.starts_with("GET /v1/host-runtime/files/att-blip") {
+                    let hit = blip_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if hit == 0 {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = b"\x89PNG\r\n\x1a\nok";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                } else if first_line.starts_with("GET /v1/host-runtime/files/att-down") {
+                    let hit = down_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if hit < 4 {
                         let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = sock.write_all(resp.as_bytes()).await;
                     } else {
@@ -5069,49 +5163,86 @@ mod tests {
             host_name: Some("TestHost".into()),
         });
 
-        let msg_flaky = json!({
-            "conversation_id": "conv-retry",
-            "message_id": "sm-flaky-1",
-            "client_msg_id": "cm-flaky-1",
+        // 1) Single 503 blip recovers automatically via bounded in-place retry on the same delivery
+        let msg_blip = json!({
+            "conversation_id": "conv-blip",
+            "message_id": "sm-blip-1",
+            "client_msg_id": "cm-blip-1",
             "seq": 1,
             "sender_id": "u1",
             "sender_name": "Alice",
             "content": "",
             "attachment": {
-                "id": "att-flaky",
+                "id": "att-blip",
                 "file_name": "diagram.png",
                 "mime": "image/png",
                 "size": 10
             }
         });
-
-        // First delivery hits 503 -> must NOT ack, must NOT record processed or cached message
-        let (ack1, echo1) = rt.handle_inbox_message(&msg_flaky).await;
-        assert_eq!(ack1, None);
-        assert!(!echo1);
-        assert!(rt.store.get_processed_by_server_id("sm-flaky-1").unwrap().is_none());
-        assert!(rt.store.list_cached_messages("conv-retry", 10).unwrap().is_empty());
-
-        // Redelivery hits 200 -> stages attachment, records processed/cached, and ACKs
-        let (ack2, echo2) = rt.handle_inbox_message(&msg_flaky).await;
-        assert_eq!(ack2, Some(("conv-retry".to_string(), 1)));
-        assert!(!echo2);
-        assert!(rt.store.get_processed_by_server_id("sm-flaky-1").unwrap().is_some());
-        let cached = rt.store.list_cached_messages("conv-retry", 10).unwrap();
-        assert_eq!(cached.len(), 1);
-        let lp = cached[0]
+        let (ack_blip, echo_blip) = rt.handle_inbox_message(&msg_blip).await;
+        assert_eq!(ack_blip, Some(("conv-blip".to_string(), 1)));
+        assert!(!echo_blip);
+        assert_eq!(blip_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let blip_cached = rt.store.list_cached_messages("conv-blip", 10).unwrap();
+        assert_eq!(blip_cached.len(), 1);
+        assert!(blip_cached[0]
             .attachment
             .as_ref()
             .and_then(|a| a.local_path.as_deref())
-            .expect("staged local_path after redelivery");
-        assert!(std::path::Path::new(lp).exists());
+            .is_some_and(|p| std::path::Path::new(p).exists()));
 
-        // Permanent 404 -> still ACKs and records message without local_path so inbox doesn't stall
+        // 2) Persistent 503 exhausting all in-place retries must NOT ack, must NOT dedupe,
+        //    AND must hold back ACKs for later seqs in the same conversation so server delivered_seq
+        //    never advances past seq=1.
+        let msg_down = json!({
+            "conversation_id": "conv-retry",
+            "message_id": "sm-down-1",
+            "client_msg_id": "cm-down-1",
+            "seq": 1,
+            "sender_id": "u1",
+            "sender_name": "Alice",
+            "content": "",
+            "attachment": {
+                "id": "att-down",
+                "file_name": "outage.png",
+                "mime": "image/png",
+                "size": 10
+            }
+        });
+        let (ack1, echo1) = rt.handle_inbox_message(&msg_down).await;
+        assert_eq!(ack1, None);
+        assert!(!echo1);
+        assert!(rt.store.get_processed_by_server_id("sm-down-1").unwrap().is_none());
+        assert!(rt.store.list_cached_messages("conv-retry", 10).unwrap().is_empty());
+
+        // Subsequent message (seq=2) in the same conversation must NOT emit ACK while seq=1 is blocked
+        let msg_later = json!({
+            "conversation_id": "conv-retry",
+            "message_id": "sm-later-2",
+            "client_msg_id": "cm-later-2",
+            "seq": 2,
+            "sender_id": "u1",
+            "sender_name": "Alice",
+            "content": "later text"
+        });
+        let (ack_later, _) = rt.handle_inbox_message(&msg_later).await;
+        assert_eq!(
+            ack_later, None,
+            "must hold back ACK for seq=2 while seq=1 is unacked so GREATEST(delivered_seq) cannot skip seq=1"
+        );
+
+        // Redelivery of seq=1 succeeds -> stages attachment, clears block, and ACKs seq=1
+        let (ack2, echo2) = rt.handle_inbox_message(&msg_down).await;
+        assert_eq!(ack2, Some(("conv-retry".to_string(), 1)));
+        assert!(!echo2);
+        assert!(rt.store.get_processed_by_server_id("sm-down-1").unwrap().is_some());
+
+        // Permanent 404 (seq=3) -> ACKs and records message without local_path so inbox doesn't stall
         let msg_missing = json!({
             "conversation_id": "conv-retry",
-            "message_id": "sm-missing-2",
-            "client_msg_id": "cm-missing-2",
-            "seq": 2,
+            "message_id": "sm-missing-3",
+            "client_msg_id": "cm-missing-3",
+            "seq": 3,
             "sender_id": "u1",
             "sender_name": "Alice",
             "content": "missing file",
@@ -5123,10 +5254,108 @@ mod tests {
             }
         });
         let (ack3, _) = rt.handle_inbox_message(&msg_missing).await;
-        assert_eq!(ack3, Some(("conv-retry".to_string(), 2)));
+        assert_eq!(ack3, Some(("conv-retry".to_string(), 3)));
         let cached_all = rt.store.list_cached_messages("conv-retry", 10).unwrap();
-        let m2 = cached_all.iter().find(|m| m.id == "sm-missing-2").expect("m2 cached");
-        assert!(m2.attachment.as_ref().unwrap().local_path.is_none());
+        let m3 = cached_all.iter().find(|m| m.id == "sm-missing-3").expect("m3 cached");
+        assert!(m3.attachment.as_ref().unwrap().local_path.is_none());
+
+        let _ = server_task.await;
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_download_rechecks_local_ipc_echo_to_prevent_double_wakeup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (req_arrived_tx, req_arrived_rx) = oneshot::channel::<()>();
+        let (release_resp_tx, release_resp_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = req_arrived_tx.send(());
+                let _ = release_resp_rx.await;
+                let body = b"\x89PNG\r\n\x1a\nok";
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-daemon-echo-race-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        });
+
+        let inbox_frame = json!({
+            "conversation_id": "conv-race",
+            "message_id": "sm-race-1",
+            "client_msg_id": "cm-race-1",
+            "seq": 7,
+            "sender_id": "u1",
+            "sender_name": "Alice",
+            "content": "hello",
+            "attachment": {
+                "id": "att-race",
+                "file_name": "race.png",
+                "mime": "image/png",
+                "size": 10
+            }
+        });
+
+        let rt_inbox = rt.clone();
+        let inbox_task = tokio::spawn(async move { rt_inbox.handle_inbox_message(&inbox_frame).await });
+
+        // Wait until inbox handler is actively paused inside the HTTP attachment GET
+        req_arrived_rx.await.unwrap();
+
+        // While attachment download is in-flight, local IPC records the same client_msg_id
+        rt.store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-race-1".into(),
+                conversation_id: "conv-race".into(),
+                client_msg_id: Some("cm-race-1".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        // Release HTTP response
+        let _ = release_resp_tx.send(());
+
+        let (ack, was_echo_hit) = inbox_task.await.unwrap();
+        assert_eq!(ack, Some(("conv-race".to_string(), 7)));
+        assert!(
+            was_echo_hit,
+            "post-download re-check must detect local IPC client_msg_id and treat as echo hit"
+        );
+        // Must NOT have inserted a duplicate server:sm-race-1 row or triggered a second wakeup
+        let bound = rt
+            .store
+            .get_processed_by_client_id("cm-race-1")
+            .unwrap()
+            .expect("client processed row bound");
+        assert_eq!(bound.server_msg_id.as_deref(), Some("sm-race-1"));
+        assert!(
+            rt.store.list_cached_messages("conv-race", 10).unwrap().is_empty(),
+            "echo hit after download must not duplicate cached message or trigger second wakeup"
+        );
 
         let _ = server_task.await;
         rt.shutdown_all().await;
@@ -5771,6 +6000,64 @@ mod tests {
         assert!(!wt.path.exists());
         let updated_run = rt.store.get_subagent_run("run-wt-1").unwrap().unwrap();
         assert!(updated_run.worktree_path.is_none());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_supervisor_config_redacts_api_key_and_preserves_it_on_patch() {
+        let dir = std::env::temp_dir().join(format!("chat-sup-cfg-redact-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.join("host-data"),
+            HostRuntimeOptions::default(),
+        )
+        .unwrap();
+
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.api_base_url = "https://initial.example.com/v1".into();
+        cfg.api_key = "sk-local-secret-999".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let got = rt
+            .handle_rpc("host_get_supervisor_config", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            got.get("api_key").is_none(),
+            "remote host_get_supervisor_config must not return api_key: {got}"
+        );
+        assert_eq!(got["has_api_key"], true);
+        assert_eq!(got["api_base_url"], "https://initial.example.com/v1");
+
+        let updated = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "api_base_url": "https://updated.example.com/v1",
+                    "api_timeout_secs": 90,
+                    "api_max_steps": 12,
+                    "api_key": "sk-should-be-ignored-remotely"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            updated.get("api_key").is_none(),
+            "remote host_set_supervisor_config must not return api_key: {updated}"
+        );
+        assert_eq!(updated["has_api_key"], true);
+        assert_eq!(updated["api_base_url"], "https://updated.example.com/v1");
+        assert_eq!(updated["api_timeout_secs"], 90);
+        assert_eq!(updated["api_max_steps"], 12);
+
+        let persisted = rt.store.config().unwrap();
+        assert_eq!(
+            persisted.api_key, "sk-local-secret-999",
+            "remote patch must preserve local api_key"
+        );
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

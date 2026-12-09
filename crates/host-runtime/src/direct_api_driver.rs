@@ -148,6 +148,27 @@ impl SupervisorDriver for DirectApiDriver {
         let provider_override = self.provider_override.clone();
 
         Box::pin(async move {
+            if !input.attachments.is_empty() {
+                let names: Vec<String> = input
+                    .attachments
+                    .iter()
+                    .map(|a| {
+                        let fname = a.file_name.trim();
+                        let mime = a.mime.trim();
+                        match (fname.is_empty(), mime.is_empty()) {
+                            (false, false) => format!("{fname} ({mime})"),
+                            (false, true) => fname.to_string(),
+                            (true, false) => mime.to_string(),
+                            (true, true) => "未命名附件".to_string(),
+                        }
+                    })
+                    .collect();
+                return Err(format!(
+                    "当前直连 API 主管驱动（builtin_api）暂不支持多模态附件输入，已拒绝静默忽略附件：{}。请切换至支持多模态的 ACP CLI 主管驱动，或以纯文本描述后重试。",
+                    names.join("、")
+                ));
+            }
+
             let resolved = input.config.resolve_builtin_api();
             let model = if !resolved.model.is_empty() {
                 resolved.model.clone()
@@ -563,6 +584,8 @@ mod tests {
             requester_host_role: Some("owner".into()),
             content: content.into(),
             reply_to_id: None,
+            reply_to_preview: None,
+            attachments: vec![],
             extra_subagent_refs: vec![],
         }
     }
@@ -797,6 +820,7 @@ mod tests {
                     conversation_id: "conv-cancel".into(),
                     cold_prompt: String::new(),
                     warm_prompt: "cancel me".into(),
+                    attachments: vec![],
                     initial_context: None,
                     agent: Default::default(),
                     config: cfg,
@@ -810,6 +834,7 @@ mod tests {
                         requester_host_role: Some("owner".into()),
                         trigger_kind: "chat_message".into(),
                         host_id: "local".into(),
+                        attachments: vec![],
                     },
                     turn_timeout: std::time::Duration::from_secs(30),
                 },
@@ -928,6 +953,7 @@ mod tests {
             conversation_id: "conv-mid-cancel".into(),
             cold_prompt: String::new(),
             warm_prompt: prompt.into(),
+            attachments: vec![],
             initial_context: None,
             agent: Default::default(),
             config: cfg.clone(),
@@ -941,6 +967,7 @@ mod tests {
                 requester_host_role: Some("owner".into()),
                 trigger_kind: "chat_message".into(),
                 host_id: "local".into(),
+                attachments: vec![],
             },
             turn_timeout: std::time::Duration::from_secs(30),
         };
@@ -1242,5 +1269,69 @@ mod tests {
         assert_eq!(replies[0].content, "明确的完整回复");
         let persisted = ctx_store.load_messages("conv-ok-stop", 1).unwrap();
         assert_eq!(persisted.last().and_then(|m| m.content.as_deref()), Some("明确的完整回复"));
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_explicitly_rejects_attachments_without_calling_llm() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        cfg.api_base_url = "https://mock.example.com/v1".into();
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+        let provider = Arc::new(MockLlmProvider::new(vec![Ok(LlmResponse {
+            text: "不应该被调用".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: Some(LlmFinishReason::Stop),
+            usage: None,
+        })]));
+        let driver = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store.clone()).with_provider(provider.clone()),
+        );
+        engine.set_direct_driver(driver);
+
+        let mut req = make_wakeup("conv-att-reject", "请帮我看下这张图");
+        req.attachments = vec![crate::store::StagedAttachment {
+            attachment_id: Some("att-1".into()),
+            file_name: "error.png".into(),
+            mime: "image/png".into(),
+            size: 128,
+            width: Some(100),
+            height: Some(80),
+            duration_ms: None,
+            local_path: None,
+        }];
+        let err_text = engine.run_wakeup(req).await.unwrap_err();
+        assert!(
+            err_text.contains("error.png") && err_text.contains("附件"),
+            "expected explicit attachment rejection error, got: {err_text}"
+        );
+        let runs = store.list_brain_runs(Some("conv-att-reject"), 5).unwrap();
+        assert_eq!(runs[0].status, "failed");
+        assert!(
+            provider.captured_requests.lock().unwrap().is_empty(),
+            "LLM provider must not be called when attachments are unsupported"
+        );
+        assert!(
+            ctx_store
+                .load_messages("conv-att-reject", 10)
+                .unwrap_or_default()
+                .is_empty(),
+            "ContextStore must not be polluted on rejected attachment turn"
+        );
+        let replies = store
+            .list_pending_replies(Some("conv-att-reject"), None)
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            replies[0].content.contains("error.png"),
+            "visible error reply should inform user about unsupported attachment: {}",
+            replies[0].content
+        );
     }
 }

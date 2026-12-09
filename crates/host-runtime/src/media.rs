@@ -159,6 +159,87 @@ pub fn stage_bytes(
     stage_bytes_preserving(data_dir, file_name, bytes, &HashSet::new())
 }
 
+fn build_protected_norm(protected: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    let mut protected_norm: HashSet<PathBuf> = HashSet::with_capacity(protected.len() * 2);
+    for p in protected {
+        protected_norm.insert(p.clone());
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            protected_norm.insert(canon);
+        }
+    }
+    protected_norm
+}
+
+fn is_path_protected(path: &Path, protected_norm: &HashSet<PathBuf>) -> bool {
+    if protected_norm.is_empty() {
+        return false;
+    }
+    if protected_norm.contains(path) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .map(|c| protected_norm.contains(&c))
+        .unwrap_or(false)
+}
+
+/// Ensure there is room for at least 1 new file in `staged_media` without exceeding
+/// `MAX_STAGED_FILES` (counting both protected and unprotected files). Evicts expired and
+/// oldest unprotected files first; rejects the write if protected files alone fill the cap.
+fn ensure_staging_capacity(
+    data_dir: &Path,
+    ttl: Duration,
+    protected: &HashSet<PathBuf>,
+) -> Result<(), String> {
+    cleanup_expired_staged_files_preserving(data_dir, ttl, protected);
+    let dir = data_dir.join("staged_media");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    let protected_norm = build_protected_norm(protected);
+    let mut protected_count = 0usize;
+    let mut unprotected: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if is_path_protected(&path, &protected_norm) {
+            protected_count += 1;
+        } else {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            unprotected.push((mtime, path));
+        }
+    }
+    let total = protected_count + unprotected.len();
+    if total < MAX_STAGED_FILES {
+        return Ok(());
+    }
+    if protected_count >= MAX_STAGED_FILES {
+        return Err(format!(
+            "暂存目录已达上限（{} 个待上传附件），请等待同步完成或取消部分待发附件后重试",
+            MAX_STAGED_FILES
+        ));
+    }
+    let need_free = total - (MAX_STAGED_FILES - 1);
+    unprotected.sort_by_key(|(t, _)| *t);
+    let mut freed = 0usize;
+    for (_, path) in unprotected.into_iter().take(need_free) {
+        if std::fs::remove_file(&path).is_ok() {
+            freed += 1;
+        }
+    }
+    if total.saturating_sub(freed) >= MAX_STAGED_FILES {
+        return Err(format!(
+            "暂存目录已达上限（{} 个文件），请稍后重试",
+            MAX_STAGED_FILES
+        ));
+    }
+    Ok(())
+}
+
 /// Write bytes into `<data_dir>/staged_media/` with `0600` permissions while preserving
 /// any unuploaded staged files listed in `protected` during cleanup.
 pub fn stage_bytes_preserving(
@@ -174,6 +255,7 @@ pub fn stage_bytes_preserving(
         ));
     }
     let dir = staged_media_dir(data_dir);
+    ensure_staging_capacity(data_dir, Duration::from_secs(STAGED_FILE_TTL_SECS), protected)?;
     let safe = sanitize_file_name(file_name);
     let dest = dir.join(format!("{}_{safe}", Uuid::new_v4().simple()));
     std::fs::write(&dest, bytes).map_err(|e| format!("写入暂存附件失败: {e}"))?;
@@ -216,6 +298,7 @@ pub fn stage_file_copy_preserving(
         ));
     }
     let dir = staged_media_dir(data_dir);
+    ensure_staging_capacity(data_dir, Duration::from_secs(STAGED_FILE_TTL_SECS), protected)?;
     let safe = sanitize_file_name(file_name);
     let dest = dir.join(format!("{}_{safe}", Uuid::new_v4().simple()));
     std::fs::copy(source, &dest).map_err(|e| format!("复制暂存文件失败: {e}"))?;
@@ -246,30 +329,18 @@ pub fn cleanup_expired_staged_files_preserving(
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return 0;
     };
-    let mut protected_norm: HashSet<PathBuf> = HashSet::with_capacity(protected.len() * 2);
-    for p in protected {
-        protected_norm.insert(p.clone());
-        if let Ok(canon) = std::fs::canonicalize(p) {
-            protected_norm.insert(canon);
-        }
-    }
-    let is_protected = |path: &Path| -> bool {
-        if protected_norm.is_empty() {
-            return false;
-        }
-        if protected_norm.contains(path) {
-            return true;
-        }
-        std::fs::canonicalize(path)
-            .map(|c| protected_norm.contains(&c))
-            .unwrap_or(false)
-    };
+    let protected_norm = build_protected_norm(protected);
     let now = SystemTime::now();
     let mut removed = 0usize;
+    let mut protected_count = 0usize;
     let mut survivors: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if !path.is_file() || is_protected(&path) {
+        if !path.is_file() {
+            continue;
+        }
+        if is_path_protected(&path, &protected_norm) {
+            protected_count += 1;
             continue;
         }
         let mtime = entry
@@ -285,9 +356,10 @@ pub fn cleanup_expired_staged_files_preserving(
             survivors.push((mtime, path));
         }
     }
-    if survivors.len() > MAX_STAGED_FILES {
+    let allowed_unprotected = MAX_STAGED_FILES.saturating_sub(protected_count);
+    if survivors.len() > allowed_unprotected {
         survivors.sort_by_key(|(t, _)| *t);
-        let excess = survivors.len() - MAX_STAGED_FILES;
+        let excess = survivors.len() - allowed_unprotected;
         for (_, path) in survivors.into_iter().take(excess) {
             if std::fs::remove_file(&path).is_ok() {
                 removed += 1;
@@ -655,8 +727,14 @@ mod tests {
 
     #[test]
     fn file_uri_percent_encodes_special_characters() {
+        #[cfg(windows)]
+        let p = Path::new(r"C:\tmp\dir\report#draft?v=1 100%.pdf");
+        #[cfg(not(windows))]
         let p = Path::new("/tmp/dir/report#draft?v=1 100%.pdf");
         let uri = file_uri(p);
+        #[cfg(windows)]
+        assert!(uri.starts_with("file:///C:/tmp/dir/"), "uri={uri}");
+        #[cfg(not(windows))]
         assert!(uri.starts_with("file:///tmp/dir/"), "uri={uri}");
         assert!(uri.contains("%23"), "must escape #: {uri}");
         assert!(uri.contains("%3F"), "must escape ?: {uri}");
@@ -764,5 +842,63 @@ mod tests {
         assert_eq!(removed_after, 2);
         assert!(!pending_reply_file.exists());
         assert!(!offline_user_file.exists());
+    }
+
+    #[test]
+    fn staging_enforces_capacity_cap_including_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut protected = HashSet::new();
+        let mut staged_paths = Vec::new();
+        for i in 0..MAX_STAGED_FILES {
+            let p = stage_bytes_preserving(
+                dir.path(),
+                &format!("keep_{i}.bin"),
+                b"data",
+                &protected,
+            )
+            .unwrap();
+            protected.insert(p.clone());
+            staged_paths.push(p);
+        }
+
+        // All MAX_STAGED_FILES slots are occupied by protected files: new writes must fail
+        let err = stage_bytes_preserving(dir.path(), "overflow.bin", b"more", &protected)
+            .unwrap_err();
+        assert!(
+            err.contains("上限") || err.contains("200"),
+            "unexpected capacity error: {err}"
+        );
+
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, b"copy").unwrap();
+        let copy_err =
+            stage_file_copy_preserving(dir.path(), &src, "overflow_copy.bin", &protected)
+                .unwrap_err();
+        assert!(
+            copy_err.contains("上限") || copy_err.contains("200"),
+            "unexpected copy capacity error: {copy_err}"
+        );
+
+        // Existing protected files must all remain intact and directory count == MAX_STAGED_FILES
+        assert!(staged_paths.iter().all(|p| p.exists()));
+        let count = std::fs::read_dir(staged_media_dir(dir.path()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .count();
+        assert_eq!(count, MAX_STAGED_FILES);
+
+        // Once one file is unprotected, staging a new file evicts it and succeeds at cap
+        protected.remove(&staged_paths[0]);
+        let replacement =
+            stage_bytes_preserving(dir.path(), "replacement.bin", b"ok", &protected).unwrap();
+        assert!(replacement.exists());
+        assert!(!staged_paths[0].exists());
+        let count_after = std::fs::read_dir(staged_media_dir(dir.path()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .count();
+        assert_eq!(count_after, MAX_STAGED_FILES);
     }
 }

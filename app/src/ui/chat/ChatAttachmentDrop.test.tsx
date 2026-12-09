@@ -156,3 +156,114 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
     vi.restoreAllMocks();
   }
 });
+
+it("updates open offline attachment preview from 待发送 to confirmed attachment on message ACK", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.endsWith("/pins")) return Response.json([]);
+      if (s.endsWith("/ticket")) return Response.json({ ticket: "tok-1", expires_in: 60 });
+      return new Response(new Uint8Array([104, 105]), {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    }),
+  );
+  const conv: ConversationView = {
+    id: "self-ack",
+    kind: "self",
+    name: "文件传输助手",
+    owner_id: null,
+    peer: null,
+    member_count: 1,
+    last_seq: 1,
+    unread_count: 0,
+    has_mention: false,
+    last_message: null,
+    created_at: "",
+  };
+  const optimisticMsg = {
+    id: "tmp:cm-ack-1",
+    conversation_id: conv.id,
+    seq: 1,
+    client_msg_id: "cm-ack-1",
+    sender_id: "me",
+    sender_name: "Me",
+    sender_username: "me",
+    kind: "file" as const,
+    content: "",
+    mentions: [],
+    attachment: {
+      id: "local:att-1",
+      file_name: "note.txt",
+      mime: "text/plain",
+      size: 2,
+      width: null,
+      height: null,
+      duration_ms: null,
+    },
+    reply_to: null,
+    reactions: [],
+    created_at: "2026-01-01T00:00:00Z",
+    recalled_at: null,
+  };
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      setState({
+        me: { id: "me", username: "me", display_name: "Me", role: "user", last_seen_at: null },
+        activeConv: conv.id,
+        conversations: [conv],
+        historyLoaded: { [conv.id]: true },
+        messages: { [conv.id]: [optimisticMsg] },
+      });
+      root.render(<ChatView />);
+    });
+
+    // Click the file attachment card to open preview
+    const fileCard = host.querySelector(".file-meta") as HTMLElement | null;
+    expect(fileCard).not.toBeNull();
+    await act(async () => {
+      fileCard!.click();
+    });
+
+    // Preview is open with 待发送 badge and without download button
+    expect(document.body.textContent).toContain("待发送");
+    expect(document.querySelector('[data-testid="viewer-download"]')).toBeNull();
+
+    // Simulate WS message_ack replacing optimistic message with confirmed server message
+    await act(async () => {
+      setState((s) => ({
+        messages: {
+          ...s.messages,
+          [conv.id]: [
+            {
+              ...optimisticMsg,
+              id: "srv-msg-1",
+              attachment: {
+                ...optimisticMsg.attachment,
+                id: "srv-att-1",
+              },
+            },
+          ],
+        },
+      }));
+    });
+
+    // Open preview must immediately drop 待发送 badge and restore download action
+    await vi.waitFor(() => {
+      expect(document.body.textContent).not.toContain("待发送");
+      expect(document.querySelector('[data-testid="viewer-download"]')).not.toBeNull();
+    });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    setState(resetSessionState());
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  }
+});

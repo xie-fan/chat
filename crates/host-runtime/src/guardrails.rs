@@ -341,6 +341,7 @@ mod tests {
             requester_host_role: role.map(str::to_owned),
             trigger_kind: trigger_kind.into(),
             host_id: "host-1".into(),
+            attachments: Vec::new(),
         }
     }
 
