@@ -109,6 +109,7 @@ pub async fn run() {
 
     let state = AppState::new_with_fcm(pool.clone(), cfg.clone(), fcm::FcmFile::from_env());
     supervisor::spawn_background_loops(state.clone());
+    spawn_record_preview_backfill(state.clone());
     let app = build_router(state.clone(), &cfg);
 
     // 撤回附件 & 未关联的过期 ACP 附件定时清扫（默认每小时）：
@@ -164,4 +165,71 @@ pub async fn run() {
     })
     .await
     .expect("server error");
+}
+
+/// 启动后异步分批回填历史 `messages.record_preview`，避免在 0054 迁移事务里长时间持锁或阻塞启动。
+/// 回填完成前 `message_views` 对未回填行从 `m.record` 兼容计算；每批只持有短时行锁，
+/// 遇到备份恢复维护窗口会自动让出，全部扫描完成后退出。
+fn spawn_record_preview_backfill(state: SharedState) {
+    tokio::spawn(async move {
+        const BATCH_SIZE: i64 = 100;
+        const MAX_CONSECUTIVE_ERRORS: usize = 10;
+
+        let mut last_id = None;
+        let mut total_updated = 0usize;
+        let mut consecutive_errors = 0usize;
+
+        loop {
+            let batch_res = {
+                let Some(_storage) = backup::storage_operation(&state) else {
+                    // 维护模式（备份恢复）进行中：让出锁并稍后重试
+                    last_id = None;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                };
+                match state.pool.acquire().await {
+                    Ok(mut conn) => {
+                        domain::backfill_record_previews_batch(&mut conn, last_id, BATCH_SIZE).await
+                    }
+                    Err(e) => Err(error::AppError::from(e)),
+                }
+            };
+
+            match batch_res {
+                Ok(batch) => {
+                    consecutive_errors = 0;
+                    total_updated += batch.updated;
+                    if (batch.scanned as i64) < BATCH_SIZE {
+                        if total_updated > 0 {
+                            tracing::info!(
+                                updated = total_updated,
+                                "record_preview background backfill completed"
+                            );
+                        } else {
+                            tracing::debug!("record_preview background backfill: nothing to update");
+                        }
+                        break;
+                    }
+                    last_id = batch.last_id;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => {
+                    consecutive_errors += 1;
+                    tracing::warn!(
+                        error = ?e,
+                        attempt = consecutive_errors,
+                        "record_preview background backfill batch failed"
+                    );
+                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        tracing::error!(
+                            updated = total_updated,
+                            "record_preview background backfill stopped after repeated errors; message_views fallback remains active"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
+        }
+    });
 }

@@ -1091,52 +1091,7 @@ async fn backfill_record_previews(
     if !has_record_preview {
         return Ok(());
     }
-
-    const BATCH_SIZE: i64 = 100;
-    let mut last_id: Option<Uuid> = None;
-    loop {
-        let rows: Vec<(Uuid, sqlx::types::Json<Value>)> = sqlx::query_as(
-            "SELECT id, record FROM messages
-              WHERE record_preview IS NULL
-                AND record IS NOT NULL
-                AND ($1::uuid IS NULL OR id > $1)
-              ORDER BY id
-              LIMIT $2",
-        )
-        .bind(last_id)
-        .bind(BATCH_SIZE)
-        .fetch_all(&mut **tx)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-        let fetched = rows.len() as i64;
-        last_id = rows.last().map(|(id, _)| *id);
-
-        let mut ids = Vec::with_capacity(rows.len());
-        let mut previews = Vec::with_capacity(rows.len());
-        for (id, record) in rows {
-            if let Some(preview) = crate::domain::record_preview(&record.0) {
-                ids.push(id);
-                previews.push(serde_json::to_value(preview).map_err(AppError::internal)?);
-            }
-        }
-        if !ids.is_empty() {
-            sqlx::query(
-                "UPDATE messages AS m
-                    SET record_preview = v.preview
-                   FROM UNNEST($1::uuid[], $2::jsonb[]) AS v(id, preview)
-                  WHERE m.id = v.id",
-            )
-            .bind(&ids)
-            .bind(&previews)
-            .execute(&mut **tx)
-            .await?;
-        }
-        if fetched < BATCH_SIZE {
-            break;
-        }
-    }
+    crate::domain::backfill_record_previews_in_tx(tx).await?;
     Ok(())
 }
 

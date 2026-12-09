@@ -2,93 +2,19 @@
 -- 并重建 message_views 投影 record_preview 而非完整 messages.record（最大 1 MiB）。
 -- 避免列表、历史、WS sync、搜索、Bot 拉取等所有读路径触发 TOAST 解压与全量 JSON 解析。
 --
+-- 升级与锁说明：
+-- 1. 本迁移仅包含元数据级 DDL（加可空列 + 重建视图），不在迁移事务内执行全表 UPDATE 回填，
+--    避免 ALTER TABLE 的 ACCESS EXCLUSIVE 锁持有至回填结束，也避免服务启动阻塞在历史回填上。
+-- 2. 历史 chat_record 行由服务启动后的后台分批回填任务逐步补齐 messages.record_preview；
+--    回填完成前，message_views 通过 CASE 短路对未回填行从 m.record 兼容计算预览，
+--    回填完成后直接返回 m.record_preview，不再触发 m.record 的 TOAST 读取。
+-- 3. 因 message_views 末列由 record 切换为 record_preview（沿用 0035 模式），升级前应先停止
+--    <=0053 的旧版服务实例，再启动新版服务执行瞬时元数据迁移（停机窗口仅毫秒级 DDL + 重启）。
+--
 -- 不变量：messages.record 仅在 write_message 写入一次且永不修改；
--- 若未来调整预览格式，必须通过新迁移从 messages.record 回填 messages.record_preview。
+-- 若未来调整预览格式，必须通过新迁移/后台任务从 messages.record 回填 messages.record_preview。
 
 ALTER TABLE messages ADD COLUMN record_preview jsonb;
-
--- 回填历史 chat_record 行：与 server/src/domain/record.rs 中的 record_preview / item_excerpt
--- 保持完全一致（title 必为字符串、count 缺省 0、最多前 4 条、text 截 60 字符、中文占位标签）。
-UPDATE messages
-SET record_preview = CASE
-    WHEN jsonb_typeof(record) = 'object' AND jsonb_typeof(record->'title') = 'string' THEN
-        jsonb_build_object(
-            'title', record->>'title',
-            'count', CASE
-                WHEN jsonb_typeof(record->'count') = 'number'
-                     AND (record->>'count') ~ '^-?[0-9]{1,18}$'
-                THEN (record->>'count')::bigint
-                ELSE 0::bigint
-            END,
-            'items', CASE
-                WHEN jsonb_typeof(record->'items') = 'array' THEN
-                    COALESCE(
-                        (
-                            SELECT jsonb_agg(
-                                jsonb_build_object(
-                                    'sender_name', CASE
-                                        WHEN jsonb_typeof(elem.it->'sender_name') = 'string'
-                                        THEN elem.it->>'sender_name'
-                                        ELSE ''
-                                    END,
-                                    'kind', CASE
-                                        WHEN jsonb_typeof(elem.it->'kind') = 'string'
-                                        THEN elem.it->>'kind'
-                                        ELSE ''
-                                    END,
-                                    'text', left(
-                                        CASE
-                                            WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'chat_record' THEN
-                                                '[聊天记录] ' || CASE
-                                                    WHEN jsonb_typeof(elem.it->'record') = 'object'
-                                                         AND jsonb_typeof(elem.it->'record'->'title') = 'string'
-                                                    THEN elem.it->'record'->>'title'
-                                                    ELSE ''
-                                                END
-                                            WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'image'
-                                                 AND elem.it->'attachment' IS NOT NULL
-                                                 AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
-                                                '[图片]'
-                                            WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'audio'
-                                                 AND elem.it->'attachment' IS NOT NULL
-                                                 AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
-                                                '[语音]'
-                                            WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'file'
-                                                 AND elem.it->'attachment' IS NOT NULL
-                                                 AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
-                                                '[文件] ' || CASE
-                                                    WHEN jsonb_typeof(elem.it->'attachment') = 'object'
-                                                         AND jsonb_typeof(elem.it->'attachment'->'file_name') = 'string'
-                                                    THEN elem.it->'attachment'->>'file_name'
-                                                    ELSE ''
-                                                END
-                                            ELSE
-                                                CASE
-                                                    WHEN jsonb_typeof(elem.it->'content') = 'string'
-                                                    THEN elem.it->>'content'
-                                                    ELSE ''
-                                                END
-                                        END,
-                                        60
-                                    )
-                                )
-                                ORDER BY elem.ord
-                            )
-                            FROM (
-                                SELECT it, ord
-                                FROM jsonb_array_elements(record->'items') WITH ORDINALITY AS t(it, ord)
-                                ORDER BY ord
-                                LIMIT 4
-                            ) elem
-                        ),
-                        '[]'::jsonb
-                    )
-                ELSE '[]'::jsonb
-            END
-        )
-    ELSE NULL
-END
-WHERE record IS NOT NULL;
 
 -- 重建 message_views（沿用 0035 的 DROP VIEW / CREATE VIEW 模式）：
 -- 末尾列由 record 改为 record_preview（墓碑消息同样掩去为 NULL）。
@@ -138,8 +64,92 @@ SELECT
     -- 撤回（0039）：recalled = deleted_at IS NOT NULL 由读模型派生；撤回者与展示名
     m.deleted_by AS recalled_by,
     du.display_name AS recalled_by_name,
-    -- 聊天记录（0054）：物化的卡片预览（墓碑掩 NULL）；完整快照仅直读 messages.record
-    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record_preview END AS record_preview
+    -- 聊天记录（0054）：优先读物化的卡片预览（墓碑掩 NULL）；未完成后台回填的历史行
+    -- 兼容从 m.record 现算（与 server/src/domain/record.rs 保持完全一致），回填后短路不触碰 TOAST。
+    CASE
+        WHEN m.deleted_at IS NOT NULL THEN NULL
+        WHEN m.record_preview IS NOT NULL THEN m.record_preview
+        WHEN m.record IS NOT NULL THEN
+            CASE
+                WHEN jsonb_typeof(m.record) = 'object' AND jsonb_typeof(m.record->'title') = 'string' THEN
+                    jsonb_build_object(
+                        'title', m.record->>'title',
+                        'count', CASE
+                            WHEN jsonb_typeof(m.record->'count') = 'number'
+                                 AND (m.record->>'count') ~ '^-?[0-9]{1,18}$'
+                            THEN (m.record->>'count')::bigint
+                            ELSE 0::bigint
+                        END,
+                        'items', CASE
+                            WHEN jsonb_typeof(m.record->'items') = 'array' THEN
+                                COALESCE(
+                                    (
+                                        SELECT jsonb_agg(
+                                            jsonb_build_object(
+                                                'sender_name', CASE
+                                                    WHEN jsonb_typeof(elem.it->'sender_name') = 'string'
+                                                    THEN elem.it->>'sender_name'
+                                                    ELSE ''
+                                                END,
+                                                'kind', CASE
+                                                    WHEN jsonb_typeof(elem.it->'kind') = 'string'
+                                                    THEN elem.it->>'kind'
+                                                    ELSE ''
+                                                END,
+                                                'text', left(
+                                                    CASE
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'chat_record' THEN
+                                                            '[聊天记录] ' || CASE
+                                                                WHEN jsonb_typeof(elem.it->'record') = 'object'
+                                                                     AND jsonb_typeof(elem.it->'record'->'title') = 'string'
+                                                                THEN elem.it->'record'->>'title'
+                                                                ELSE ''
+                                                            END
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'image'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[图片]'
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'audio'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[语音]'
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'file'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[文件] ' || CASE
+                                                                WHEN jsonb_typeof(elem.it->'attachment') = 'object'
+                                                                     AND jsonb_typeof(elem.it->'attachment'->'file_name') = 'string'
+                                                                THEN elem.it->'attachment'->>'file_name'
+                                                                ELSE ''
+                                                            END
+                                                        ELSE
+                                                            CASE
+                                                                WHEN jsonb_typeof(elem.it->'content') = 'string'
+                                                                THEN elem.it->>'content'
+                                                                ELSE ''
+                                                            END
+                                                    END,
+                                                    60
+                                                )
+                                            )
+                                            ORDER BY elem.ord
+                                        )
+                                        FROM (
+                                            SELECT it, ord
+                                            FROM jsonb_array_elements(m.record->'items') WITH ORDINALITY AS t(it, ord)
+                                            ORDER BY ord
+                                            LIMIT 4
+                                        ) elem
+                                    ),
+                                    '[]'::jsonb
+                                )
+                            ELSE '[]'::jsonb
+                        END
+                    )
+                ELSE NULL
+            END
+        ELSE NULL
+    END AS record_preview
 FROM messages m
 JOIN users u ON u.id = m.sender_id
 LEFT JOIN attachments a ON a.id = m.attachment_id AND m.deleted_at IS NULL

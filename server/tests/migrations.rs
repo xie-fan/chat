@@ -930,7 +930,64 @@ async fn upgrade_0054_record_preview() {
     .unwrap();
     assert!(!has_record_col, "message_views 不得再投影 messages.record");
 
-    // 逐条验证 SQL 回填结果与 Rust domain::record_preview 100% 一致，且墓碑在视图中被掩去
+    // 0054 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
+    // 但 message_views 通过兼容分支已能实时返回与 Rust domain::record_preview 完全一致的摘要，且墓碑掩 NULL。
+    for (seq, rec, deleted) in &cases {
+        let stored_before: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
+            sqlx::query_scalar(
+                "SELECT record_preview FROM messages WHERE conversation_id = $1 AND seq = $2",
+            )
+            .bind(conv)
+            .bind(seq)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            stored_before.is_none(),
+            "seq={seq} 0054 迁移不应同步全表回填 messages.record_preview"
+        );
+
+        let expected = rec.as_ref().and_then(domain::record_preview);
+        let view_before: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
+            sqlx::query_scalar(
+                "SELECT record_preview FROM message_views WHERE conversation_id = $1 AND seq = $2",
+            )
+            .bind(conv)
+            .bind(seq)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let expected_view = if *deleted { None } else { expected };
+        assert_eq!(
+            view_before.map(|j| j.0),
+            expected_view,
+            "seq={seq} 回填前 message_views 兼容计算与 Rust domain::record_preview 不一致"
+        );
+    }
+
+    // 模拟后台分批回填（batch_size=2 覆盖多批分页、损坏快照跳过与幂等收敛）
+    let mut last_id = None;
+    let mut batches = 0usize;
+    let mut total_updated = 0usize;
+    loop {
+        let mut conn = pool.acquire().await.unwrap();
+        let batch = domain::backfill_record_previews_batch(&mut conn, last_id, 2)
+            .await
+            .unwrap();
+        batches += 1;
+        total_updated += batch.updated;
+        if batch.scanned < 2 {
+            break;
+        }
+        last_id = batch.last_id;
+    }
+    assert!(batches >= 3, "5 条历史 record 按 batch_size=2 应分多批回填");
+    assert_eq!(
+        total_updated, 4,
+        "4 条合法历史 chat_record 应被回填（损坏快照 seq=4 与普通文本 seq=6 保持 NULL）"
+    );
+
+    // 逐条验证分批回填后的落库值与视图结果 100% 一致，且墓碑在视图中被掩去
     for (seq, rec, deleted) in &cases {
         let expected = rec.as_ref().and_then(domain::record_preview);
         let stored: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
@@ -945,7 +1002,7 @@ async fn upgrade_0054_record_preview() {
         assert_eq!(
             stored.map(|j| j.0),
             expected,
-            "seq={seq} SQL 回填与 Rust domain::record_preview 不一致"
+            "seq={seq} 分批回填与 Rust domain::record_preview 不一致"
         );
 
         let view_preview: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
@@ -961,8 +1018,18 @@ async fn upgrade_0054_record_preview() {
         assert_eq!(
             view_preview.map(|j| j.0),
             expected_view,
-            "seq={seq} message_views.record_preview 不一致"
+            "seq={seq} 回填后 message_views.record_preview 不一致"
         );
+    }
+
+    // 幂等性：再次扫描不会重复更新，也不会在损坏快照上死循环
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        let second = domain::backfill_record_previews_batch(&mut conn, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(second.scanned, 1, "仅剩 1 条损坏快照 record_preview IS NULL");
+        assert_eq!(second.updated, 0, "重复回填不应产生任何更新");
     }
 
     pool.close().await;
