@@ -1919,6 +1919,224 @@ describe("bounded eviction caps", () => {
       detailSpy.mockRestore();
     }
   });
+
+  it("handles legacy-host subagent frames without status_rev across sequential approvals while keeping completed runs sticky", async () => {
+    const makeLegacyRun = (
+      id: string,
+      status: SubagentRunView["status"],
+      updatedAt: string,
+      extra: Partial<SubagentRunView> = {},
+    ): SubagentRunView => ({
+      id,
+      conversation_id: "conv-legacy",
+      identity_id: "id-1",
+      identity_name: "coder",
+      agent_name: "Codex",
+      preset: "codex",
+      project_name: "chat",
+      cwd: "/tmp/chat",
+      mode: "read",
+      use_worktree: false,
+      title: `task-${id}`,
+      prompt: "run sequential tools",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      status,
+      started_at: "2026-01-01T00:00:01.000000Z",
+      updated_at: updatedAt,
+      ...extra,
+    });
+
+    const t1 = "2026-01-01T00:00:01.000000Z";
+    const t2 = "2026-01-01T00:00:02.000000Z";
+    const t3 = "2026-01-01T00:00:03.000000Z";
+
+    // 1. Non-live async HTTP merge still rejects older waiting_approval (t1) against running (t2).
+    const httpRunningT2 = makeLegacyRun("run-legacy-http", "running", t2);
+    const httpStaleWaitingT1 = makeLegacyRun("run-legacy-http", "waiting_approval", t1);
+    expect(mergeSubagentRuns([httpRunningT2], [httpStaleWaitingT1])[0].status).toBe("running");
+
+    // 2. Upgraded host with status_rev keeps strict status_rev ordering even on live events.
+    const revRunning = makeLegacyRun("run-upgraded", "running", t2, { status_rev: 3 });
+    const revStaleWaiting = makeLegacyRun("run-upgraded", "waiting_approval", t1, {
+      status_rev: 2,
+    });
+    expect(
+      mergeSubagentRuns([revRunning], [revStaleWaiting], { live: true })[0].status,
+    ).toBe("running");
+
+    // 3. Mounted SubagentDrawer + live WS (applySubagentStreamEvent) + local host event
+    //    (applyLocalHostEvent): sequential approvals on a legacy host without status_rev
+    //    (running t1 -> waiting_approval t1 -> running t2 -> waiting_approval t1)
+    //    must display waiting_approval ("待审批") on the second approval.
+    const runId = "run-legacy-drawer";
+    const runningT1 = makeLegacyRun(runId, "running", t1);
+    const waiting1T1 = makeLegacyRun(runId, "waiting_approval", t1);
+    const runningT2 = makeLegacyRun(runId, "running", t2);
+    const waiting2T1 = makeLegacyRun(runId, "waiting_approval", t1);
+
+    setState({ subagentRuns: [runningT1] });
+
+    const listSpy = vi
+      .spyOn(supervisorsApi, "listSubagents")
+      .mockResolvedValue({ host_online: true, runs: [runningT1] });
+    const detailSpy = vi
+      .spyOn(supervisorsApi, "getSubagentDetail")
+      .mockResolvedValue({ run: runningT1, turns: [makeTurn(runId, 1)] });
+
+    const supervisorProp = {
+      bot_user_id: "bot-sup-legacy",
+      username: "sup_legacy",
+      display_name: "Legacy Supervisor",
+      host_id: "host-legacy-1",
+      host_name: "Legacy Host",
+      host_online: true,
+      my_role: "owner" as const,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={runId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 1st approval via live WS stream
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, runId, { kind: "run_status", run: waiting1T1 }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === runId)?.status).toBe("waiting_approval");
+      expect(host.textContent).toContain("待审批");
+
+      // Resume running after 1st approval with newer updated_at (t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, runId, { kind: "run_status", run: runningT2 }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === runId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // 2nd approval from legacy host carries stale updated_at (t1 < t2) via WS stream
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, runId, { kind: "run_status", run: waiting2T1 }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === runId)?.status).toBe("waiting_approval");
+      expect(host.textContent).toContain("待审批");
+
+      // Also verify the same legacy transition via applyLocalHostEvent (subagent_upserted)
+      const localRunId = "run-legacy-local";
+      await act(async () => {
+        setState((s) =>
+          applyLocalHostEvent(s, {
+            type: "subagent_upserted",
+            run: makeLegacyRun(localRunId, "running", t2),
+          }),
+        );
+        setState((s) =>
+          applyLocalHostEvent(s, {
+            type: "subagent_upserted",
+            run: makeLegacyRun(localRunId, "waiting_approval", t1),
+          }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === localRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      // 4. HTTP completed (t3) followed by stale queued legacy WS waiting_approval (t1) or
+      //    running (t2) must remain completed ("已完成").
+      const completedRunId = "run-legacy-completed";
+      const completedT3 = makeLegacyRun(completedRunId, "completed", t3, {
+        finished_at: t3,
+        summary: "done on legacy host",
+      });
+      listSpy.mockResolvedValue({ host_online: true, runs: [completedT3] });
+      detailSpy.mockResolvedValue({
+        run: completedT3,
+        turns: [makeTurn(completedRunId, 1)],
+      });
+
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={completedRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === completedRunId)?.status).toBe(
+        "completed",
+      );
+      expect(host.textContent).toContain("已完成");
+
+      // Stale queued legacy WS waiting_approval (t1) & running (t2) arrive after HTTP completed (t3)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, completedRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(completedRunId, "waiting_approval", t1),
+          }),
+        );
+        setState((s) =>
+          applyLocalHostEvent(s, {
+            type: "subagent_upserted",
+            run: makeLegacyRun(completedRunId, "waiting_approval", t1),
+          }),
+        );
+        setState((s) =>
+          applySubagentStreamEvent(s, completedRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(completedRunId, "running", t2),
+          }),
+        );
+      });
+      const afterStaleLegacyWs = getState().subagentRuns.find((r) => r.id === completedRunId);
+      expect(afterStaleLegacyWs?.status).toBe("completed");
+      expect(afterStaleLegacyWs?.updated_at).toBe(t3);
+      expect(host.textContent).toContain("已完成");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      listSpy.mockRestore();
+      detailSpy.mockRestore();
+    }
+  });
 });
 
 describe("cross-domain reducers and session reset", () => {

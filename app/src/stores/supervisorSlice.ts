@@ -360,13 +360,18 @@ function latestSubagentAttemptIndex(run: SubagentRunView): number | null {
 /**
  * Pick the fresher `SubagentRunView` on `id` collision:
  * 1. Compare host-assigned monotonic `status_rev` when present on both.
- * 2. Fall back to full-precision RFC 3339 `updated_at` (or `started_at`).
- * 3. Fall back to latest `attempt_index` (so a newer follow-up / fallback attempt wins even on equal timestamps).
- * 4. Break remaining same-attempt ties in favor of terminal status / `finished_at`.
+ * 2. Legacy-host live compatibility: when `status_rev` is absent and `opts?.live` is true,
+ *    allow a same-attempt `running` -> `waiting_approval` transition even if the legacy host
+ *    did not bump `updated_at` on the second permission request (terminal `existing` runs
+ *    still reject older/equal-timestamp non-terminal frames).
+ * 3. Fall back to full-precision RFC 3339 `updated_at` (or `started_at`).
+ * 4. Fall back to latest `attempt_index` (so a newer follow-up / fallback attempt wins even on equal timestamps).
+ * 5. Break remaining same-attempt ties in favor of terminal status / `finished_at`.
  */
 export function pickFresherSubagentRun(
   existing: SubagentRunView,
   incoming: SubagentRunView,
+  opts?: { live?: boolean },
 ): SubagentRunView {
   const existingRev =
     typeof existing.status_rev === "number" && Number.isFinite(existing.status_rev)
@@ -376,8 +381,20 @@ export function pickFresherSubagentRun(
     typeof incoming.status_rev === "number" && Number.isFinite(incoming.status_rev)
       ? incoming.status_rev
       : undefined;
-  if (existingRev !== undefined && incomingRev !== undefined && existingRev !== incomingRev) {
+  const hasBothRevs = existingRev !== undefined && incomingRev !== undefined;
+  if (hasBothRevs && existingRev !== incomingRev) {
     return existingRev > incomingRev ? existing : incoming;
+  }
+  const existingAttempt = latestSubagentAttemptIndex(existing);
+  const incomingAttempt = latestSubagentAttemptIndex(incoming);
+  if (
+    !hasBothRevs &&
+    opts?.live &&
+    existing.status === "running" &&
+    incoming.status === "waiting_approval" &&
+    (existingAttempt === null || incomingAttempt === null || existingAttempt === incomingAttempt)
+  ) {
+    return incoming;
   }
   const tsCmp = compareRfc3339(
     existing.updated_at || existing.started_at,
@@ -386,8 +403,6 @@ export function pickFresherSubagentRun(
   if (tsCmp !== null && tsCmp !== 0) {
     return tsCmp > 0 ? existing : incoming;
   }
-  const existingAttempt = latestSubagentAttemptIndex(existing);
-  const incomingAttempt = latestSubagentAttemptIndex(incoming);
   if (existingAttempt !== null && incomingAttempt !== null && existingAttempt !== incomingAttempt) {
     return existingAttempt > incomingAttempt ? existing : incoming;
   }
@@ -404,19 +419,20 @@ export function pickFresherSubagentRun(
 
 /**
  * Merge incoming `SubagentRunView` metadata into `existing` by `id`, keeping the fresher
- * version (by `updated_at`) on collision and sorting descending by `updated_at` / `started_at`.
+ * version (by `status_rev` / `updated_at`) on collision and sorting descending by `updated_at` / `started_at`.
  * Returns `existing` unchanged if no run is added or updated.
  */
 export function mergeSubagentRuns(
   existing: SubagentRunView[],
   incoming: SubagentRunView[],
+  opts?: { live?: boolean },
 ): SubagentRunView[] {
   if (incoming.length === 0) return existing;
   const byId = new Map<string, SubagentRunView>(existing.map((r) => [r.id, r]));
   let changed = false;
   for (const run of incoming) {
     const cur = byId.get(run.id);
-    const chosen = cur ? pickFresherSubagentRun(cur, run) : run;
+    const chosen = cur ? pickFresherSubagentRun(cur, run, opts) : run;
     if (!cur || chosen !== cur) {
       byId.set(run.id, chosen);
       changed = true;
@@ -529,7 +545,7 @@ export function applySubagentStreamEvent(
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {
-      const nextRuns = mergeSubagentRuns(curRuns, [run]);
+      const nextRuns = mergeSubagentRuns(curRuns, [run], { live: true });
       if (nextRuns !== curRuns) {
         curRuns = nextRuns;
         runsChanged = true;
