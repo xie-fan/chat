@@ -69,6 +69,6 @@ jobs:
             crates/host-runtime
             crates/host-cli
       - name: Windows Host Runtime 单测（含 Job Object 进程树回收）
-        run: |
-          cargo test --manifest-path crates/host-runtime/Cargo.toml
-          cargo check --manifest-path crates/host-cli/Cargo.toml
+        run: cargo test --manifest-path crates/host-runtime/Cargo.toml
+      - name: Windows Headless CLI 检查
+        run: cargo check --manifest-path crates/host-cli/Cargo.toml

@@ -5230,15 +5230,25 @@ mod tests {
 
         rt.send_local_supervisor_message("conv-1", "cm-echo-1", "hi", "u1", "Alice", None, None, None)
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            rt.store
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let waiting = loop {
+            let rows = rt
+                .store
                 .list_pending_replies(Some("conv-1"), Some("waiting_echo"))
-                .unwrap()
-                .len(),
-            1
-        );
+                .unwrap();
+            if !rows.is_empty() && rt.store.list_pending_wakeups().unwrap().is_empty() {
+                break rows;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for waiting_echo reply to be persisted (calls={}, pending_wakeups={})",
+                calls.load(Ordering::SeqCst),
+                rt.store.list_pending_wakeups().unwrap().len(),
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(waiting.len(), 1);
 
         // Server echoes back the exact client_msg_id -> binds server_msg_id, promotes to ready, NO 2nd wakeup!
         let (ack, is_echo) = rt
