@@ -530,6 +530,36 @@ export function resolveDraftReplyTarget(
   };
 }
 
+export interface SupervisorReplyTargetRef {
+  bot_user_id?: string | null;
+  username?: string | null;
+}
+
+/**
+ * 判断草稿中由旧 AI 快捷动作保存的回复目标是否与新目标主管冲突，需要清理：
+ * - 仅当 `savedAiReply` 存在（说明回复来自旧 AI 快捷动作，而非用户主动设置的普通回复）时才可能返回 true；
+ * - 若新目标主管未提供，不误清；
+ * - 优先按 `sender_id` 与 `newTarget.bot_user_id` 比较；缺失任一 ID 时退回按 `sender_username` 与 `newTarget.username` 比较（忽略首尾空白与大小写）；
+ * - 仅当两者明确指向不同主管时返回 true；同一主管返回 false。
+ */
+export function shouldClearSavedAiReplyForTarget(
+  savedAiReply: DraftAiReplyTarget | null | undefined,
+  newTarget: SupervisorReplyTargetRef | null | undefined,
+): boolean {
+  if (!savedAiReply || !newTarget) return false;
+  const targetId = newTarget.bot_user_id?.trim() || "";
+  const savedId = savedAiReply.sender_id?.trim() || "";
+  if (targetId && savedId) {
+    return savedId !== targetId;
+  }
+  const targetUser = newTarget.username?.trim().toLowerCase() || "";
+  const savedUser = savedAiReply.sender_username?.trim().toLowerCase() || "";
+  if (targetUser && savedUser) {
+    return savedUser !== targetUser;
+  }
+  return false;
+}
+
 /**
  * 针对因字数上限暂存的群聊 AI 入口（单条「问主管」/ 批量「AI 总结」），
  * 按当前草稿实时重新评估是否已腾出 `@主管 ` 空间。

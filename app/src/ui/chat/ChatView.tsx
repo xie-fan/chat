@@ -199,11 +199,13 @@ import {
   renderTemplateBody,
   resolveDraftReplyTarget,
   resolveSlashReplacementRange,
+  shouldClearSavedAiReplyForTarget,
   THINKING_OPTIONS,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
   type PromptTemplate,
   type SlashCommandItem,
+  type SupervisorReplyTargetRef,
 } from "./aiComposer";
 
 function fmtSize(n: number): string {
@@ -1932,6 +1934,17 @@ export default function ChatView() {
     });
   };
 
+  const clearConflictingSavedAiReply = (
+    newTarget: SupervisorReplyTargetRef | null | undefined,
+  ): boolean => {
+    const savedReply = getState().drafts[conv.id]?.ai?.reply_to;
+    if (!shouldClearSavedAiReplyForTarget(savedReply, newTarget)) return false;
+    if (getState().replyingTo?.id === savedReply!.id) {
+      setState({ replyingTo: null });
+    }
+    return true;
+  };
+
   const askSupervisorAbout = (m: MessageView) => {
     if (!activeConvHasSupervisor || readonly) return;
     const { items } = capReferencedMessages([m]);
@@ -1992,7 +2005,13 @@ export default function ChatView() {
       });
       setState({ replyingTo: m, editingMessage: null });
     } else {
-      syncAiDraft({ refMsgs: refItems, pendingAction: null });
+      const clearSavedReply =
+        conv.kind === "group" && clearConflictingSavedAiReply(activeSupervisorTarget);
+      syncAiDraft({
+        refMsgs: refItems,
+        pendingAction: null,
+        ...(clearSavedReply ? { replyTo: null } : {}),
+      });
       if (wasEditing) {
         setState({ editingMessage: null });
       }
@@ -2052,7 +2071,13 @@ export default function ChatView() {
     }
     setPendingAiAction(null);
     setAiRefMsgs(refItems);
-    syncAiDraft({ refMsgs: refItems, pendingAction: null });
+    const clearSavedReply =
+      conv.kind === "group" && clearConflictingSavedAiReply(activeSupervisorTarget);
+    syncAiDraft({
+      refMsgs: refItems,
+      pendingAction: null,
+      ...(clearSavedReply ? { replyTo: null } : {}),
+    });
     const preservedDraft = Boolean(base.trim());
     setText(planned.text);
     setDraft(conv.id, planned.text);
@@ -2082,9 +2107,21 @@ export default function ChatView() {
     }
     const items = pendingAiAction.items;
     const preservedDraft = Boolean(text.trim());
+    const targetUser = pendingAiAction.mention_username;
+    const targetBotId =
+      activeSupervisorTarget?.username.toLowerCase() === targetUser.toLowerCase()
+        ? activeSupervisorTarget.bot_user_id
+        : members.find((mem) => mem.user.username.toLowerCase() === targetUser.toLowerCase())?.user.id;
+    const clearSavedReply =
+      conv.kind === "group" &&
+      clearConflictingSavedAiReply({ bot_user_id: targetBotId, username: targetUser });
     setAiRefMsgs(items);
     setPendingAiAction(null);
-    syncAiDraft({ refMsgs: items, pendingAction: null });
+    syncAiDraft({
+      refMsgs: items,
+      pendingAction: null,
+      ...(clearSavedReply ? { replyTo: null } : {}),
+    });
     setText(planned.text);
     setDraft(conv.id, planned.text);
     if (pendingAiAction.kind === "summarize_selected") {

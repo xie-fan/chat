@@ -22,6 +22,7 @@ import {
   renderTemplateBody,
   resolveDraftReplyTarget,
   resolveSlashReplacementRange,
+  shouldClearSavedAiReplyForTarget,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
 } from "./aiComposer";
@@ -393,5 +394,39 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
     });
+  });
+
+  it("shouldClearSavedAiReplyForTarget only clears AI-saved replies targeting a different supervisor", () => {
+    const savedSupA = toDraftAiReplyTarget(
+      makeMsg("sup-a-m1", {
+        conversation_id: "g1",
+        seq: 10,
+        sender_id: "sup-a",
+        sender_username: "sup_a",
+        sender_name: "主管 A",
+        content: "A 的回复",
+      }),
+    );
+    // 多主管群切换：旧 AI 快捷动作保存了主管 A 的回复，随后批量改选主管 B -> 必须清理
+    expect(
+      shouldClearSavedAiReplyForTarget(savedSupA, { bot_user_id: "sup-b", username: "sup_b" }),
+    ).toBe(true);
+    // 仅知新目标用户名（如 pending_action 恢复）且与主管 A 不同 -> 必须清理
+    expect(shouldClearSavedAiReplyForTarget(savedSupA, { username: "sup_b" })).toBe(true);
+    // 同一主管（按 ID 或按忽略大小写的用户名匹配）-> 保留，不误清
+    expect(
+      shouldClearSavedAiReplyForTarget(savedSupA, { bot_user_id: "sup-a", username: "sup_a" }),
+    ).toBe(false);
+    expect(shouldClearSavedAiReplyForTarget(savedSupA, { username: "SUP_A" })).toBe(false);
+    // 用户主动设置的普通回复（draft.ai.reply_to 为空）-> 绝不清理
+    expect(
+      shouldClearSavedAiReplyForTarget(undefined, { bot_user_id: "sup-b", username: "sup_b" }),
+    ).toBe(false);
+    expect(
+      shouldClearSavedAiReplyForTarget(null, { bot_user_id: "sup-b", username: "sup_b" }),
+    ).toBe(false);
+    // 未提供新目标主管 -> 不误清
+    expect(shouldClearSavedAiReplyForTarget(savedSupA, null)).toBe(false);
+    expect(shouldClearSavedAiReplyForTarget(savedSupA, {})).toBe(false);
   });
 });
