@@ -65,6 +65,26 @@ fn normalize_display_name(raw: &str) -> AppResult<String> {
     Ok(s.to_string())
 }
 
+fn is_valid_timeout_secs(v: &Value) -> bool {
+    v.as_i64().is_some_and(|t| (10..=3600).contains(&t))
+}
+
+/// 清理历史库中遗留的非整数/越界 `timeout_secs`（如旧版保存的字符串或 `null`），
+/// 避免未提交该字段的无关 PATCH（如改名、改策略、停用）被新校验阻断。
+fn strip_legacy_invalid_timeout_secs(cfg: &Value) -> Value {
+    let Some(obj) = cfg.as_object() else {
+        return cfg.clone();
+    };
+    if let Some(raw) = obj.get("timeout_secs") {
+        if !is_valid_timeout_secs(raw) {
+            let mut cleaned = obj.clone();
+            cleaned.remove("timeout_secs");
+            return Value::Object(cleaned);
+        }
+    }
+    cfg.clone()
+}
+
 fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -> AppResult<()> {
     if !cfg.is_object() {
         return Err(AppError::bad_request("driver_config must be a JSON object"));
@@ -75,12 +95,7 @@ fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -
         }
     }
     if let Some(raw_timeout) = cfg.get("timeout_secs") {
-        let Some(t) = raw_timeout.as_i64() else {
-            return Err(AppError::bad_request(
-                "driver_config.timeout_secs must be an integer in 10..=3600",
-            ));
-        };
-        if !(10..=3600).contains(&t) {
+        if !is_valid_timeout_secs(raw_timeout) {
             return Err(AppError::bad_request(
                 "driver_config.timeout_secs must be an integer in 10..=3600",
             ));
@@ -398,13 +413,18 @@ async fn update_supervisor(
         .load(std::sync::atomic::Ordering::Relaxed);
     let driver_config = match req.driver_config {
         Some(patch) => {
-            let merged = merge_driver_config(&cur.driver_config, &patch);
+            if !patch.is_object() {
+                return Err(AppError::bad_request("driver_config must be a JSON object"));
+            }
+            let base = strip_legacy_invalid_timeout_secs(&cur.driver_config);
+            let merged = merge_driver_config(&base, &patch);
             validate_driver_config(&driver_kind, &merged, allow_private)?;
             merged
         }
         None => {
-            validate_driver_config(&driver_kind, &cur.driver_config, allow_private)?;
-            cur.driver_config.clone()
+            let cleaned = strip_legacy_invalid_timeout_secs(&cur.driver_config);
+            validate_driver_config(&driver_kind, &cleaned, allow_private)?;
+            cleaned
         }
     };
     let trigger_policy = match req.trigger_policy {
@@ -1034,6 +1054,21 @@ mod tests {
                 "expected non-integer {bad} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn strip_legacy_invalid_timeout_secs_heals_old_values_without_touching_valid_ones() {
+        let legacy_str = json!({ "model": "gpt-4o", "timeout_secs": "300" });
+        let cleaned = strip_legacy_invalid_timeout_secs(&legacy_str);
+        assert_eq!(cleaned, json!({ "model": "gpt-4o" }));
+        assert!(validate_driver_config("acp_cli", &cleaned, false).is_ok());
+
+        let legacy_null = json!({ "model": "gpt-4o", "timeout_secs": null });
+        let cleaned_null = strip_legacy_invalid_timeout_secs(&legacy_null);
+        assert_eq!(cleaned_null, json!({ "model": "gpt-4o" }));
+
+        let valid = json!({ "model": "gpt-4o", "timeout_secs": 420 });
+        assert_eq!(strip_legacy_invalid_timeout_secs(&valid), valid);
     }
 }
 

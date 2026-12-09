@@ -1,10 +1,12 @@
 import type {
+  AcpHost,
   BrainEventView,
   BrainRunDetailView,
   MessageView,
   SupervisorActivityState,
+  SupervisorView,
 } from "../../types";
-import { brainEventKindLabel, fmtElapsedMs } from "./supervisorMeta";
+import { brainEventKindLabel, fmtElapsedMs, hostRoleRank } from "./supervisorMeta";
 
 export interface NormalizedExecutionStep {
   key: string;
@@ -346,3 +348,118 @@ export function matchBrainRunsToMessages(
 
   return { beforeMessage, afterMessage, trailing };
 }
+
+/**
+ * 确认紧邻匹配的聊天气泡确实展示了该轮的 `final_text` 结论，
+ * 避免主管先用 `post_message` 发「正在检查」进度消息、最终另有结论时把结论误去重。
+ */
+export function replyDisplaysFinalText(
+  replyMsg: Pick<MessageView, "content" | "deleted_at"> | null | undefined,
+  finalText?: string | null,
+): boolean {
+  const trimmedFinal = (finalText ?? "").trim();
+  if (!trimmedFinal || !replyMsg || replyMsg.deleted_at) return false;
+  const content = (replyMsg.content ?? "").trim();
+  if (!content) return false;
+  return content === trimmedFinal || content.includes(trimmedFinal);
+}
+
+/**
+ * 按主管维度增量合并刷新到的脑轮次历史：
+ * 只替换本次成功拉取的主管（`refreshedBotIds`）对应的缓存，
+ * 离线或请求失败的主管已缓存的历史步骤卡保持不变。
+ */
+export function mergeRefreshedBrainRuns(
+  existing: BrainRunDetailView[],
+  fetched: BrainRunDetailView[],
+  refreshedBotIds: Set<string>,
+  convId: string,
+): BrainRunDetailView[] {
+  if (refreshedBotIds.size === 0) return existing;
+  const dedup = new Map<string, BrainRunDetailView>();
+  for (const r of existing) {
+    if (r.conversation_id !== convId) continue;
+    if (!r.supervisor_bot_id || !refreshedBotIds.has(r.supervisor_bot_id)) {
+      dedup.set(r.id, r);
+    }
+  }
+  for (const r of fetched) {
+    if (r.conversation_id === convId) {
+      dedup.set(r.id, r);
+    }
+  }
+  return Array.from(dedup.values());
+}
+
+export interface ResolvedLiveRunSupervisor {
+  botUserId: string | null;
+  supervisor: SupervisorView | null;
+  hostId: string | null;
+  displayName: string;
+  canCancel: boolean;
+}
+
+/**
+ * 为实时步骤条和停止操作解析当前 run 所属的主管：
+ * 在多主管群聊中优先按 `activity.supervisor_bot_id` / `run.supervisor_bot_id` 定位，
+ * 仅在完全缺少 bot 标识时才回退到群内默认主管。
+ */
+export function resolveLiveRunSupervisor(opts: {
+  activity?: SupervisorActivityState | null;
+  activeRun?: BrainRunDetailView | null;
+  convSupervisors: SupervisorView[];
+  allSupervisors: SupervisorView[];
+  acpHosts: AcpHost[];
+  members?: Array<{ user: { id: string; display_name: string } }>;
+  fallbackSupervisor?: SupervisorView | null;
+  fallbackHostId?: string | null;
+  fallbackDisplayName: string;
+  isLocalHost: (hostId: string | null | undefined) => boolean;
+}): ResolvedLiveRunSupervisor {
+  const explicitBotId =
+    opts.activity?.supervisor_bot_id?.trim() ||
+    opts.activeRun?.supervisor_bot_id?.trim() ||
+    null;
+
+  if (explicitBotId) {
+    const sup =
+      opts.convSupervisors.find((x) => x.bot_user_id === explicitBotId) ??
+      opts.allSupervisors.find((x) => x.bot_user_id === explicitBotId) ??
+      null;
+    const hostId =
+      sup?.host_id ??
+      opts.acpHosts.find((h) => h.supervisor?.bot_user_id === explicitBotId)?.id ??
+      null;
+    const displayName =
+      sup?.display_name ??
+      opts.members?.find((m) => m.user.id === explicitBotId)?.user.display_name ??
+      opts.fallbackDisplayName;
+    const canCancel = Boolean(
+      (hostId && opts.isLocalHost(hostId)) ||
+        (sup && sup.host_online && hostRoleRank(sup.my_role) >= 2),
+    );
+    return {
+      botUserId: explicitBotId,
+      supervisor: sup,
+      hostId,
+      displayName,
+      canCancel,
+    };
+  }
+
+  const fallbackSup = opts.fallbackSupervisor ?? null;
+  const fallbackHostId = fallbackSup?.host_id ?? opts.fallbackHostId ?? null;
+  const canCancel = Boolean(
+    fallbackSup &&
+      (opts.isLocalHost(fallbackHostId) ||
+        (fallbackSup.host_online && hostRoleRank(fallbackSup.my_role) >= 2)),
+  );
+  return {
+    botUserId: fallbackSup?.bot_user_id ?? null,
+    supervisor: fallbackSup,
+    hostId: fallbackHostId,
+    displayName: fallbackSup?.display_name ?? opts.fallbackDisplayName,
+    canCancel,
+  };
+}
+

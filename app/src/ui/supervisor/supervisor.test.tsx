@@ -29,7 +29,13 @@ import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
 import SubagentRefPills from "./SubagentRefPills";
 import SupervisorConfigModal from "./SupervisorConfigModal";
 import SupervisorStepBar from "./SupervisorStepBar";
-import { buildNormalizedSteps, matchBrainRunsToMessages } from "./supervisorSteps";
+import {
+  buildNormalizedSteps,
+  matchBrainRunsToMessages,
+  mergeRefreshedBrainRuns,
+  replyDisplaysFinalText,
+  resolveLiveRunSupervisor,
+} from "./supervisorSteps";
 import { useLightDismissDialog } from "./useLightDismissDialog";
 import {
   formatThinkingBadge,
@@ -650,6 +656,208 @@ describe("SupervisorStepBar", () => {
       new Set(["sup-1"]),
     );
     expect(matchedSched.trailing.map((r) => r.id)).toEqual(["br-patrol-1", "br-patrol-2"]);
+  });
+
+  it("replyDisplaysFinalText only deduplicates when the matched bubble actually contains final_text", () => {
+    const progressMsg = { content: "正在检查", deleted_at: null };
+    const finalText = "检查完毕：所有服务均正常。";
+    expect(replyDisplaysFinalText(progressMsg, finalText)).toBe(false);
+
+    // 进度消息之后另有结论时，展开步骤必须能看到最终结论
+    const stepsWithProgressReply = buildNormalizedSteps({
+      run: {
+        id: "br-progress",
+        conversation_id: "conv-1",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        final_text: finalText,
+        started_at: "2026-12-06T08:00:00Z",
+        finished_at: "2026-12-06T08:00:05Z",
+        events: [
+          {
+            id: 1,
+            run_id: "br-progress",
+            conversation_id: "conv-1",
+            seq: 1,
+            kind: "tool_call",
+            payload: { label: "post_message", detail: "正在检查" },
+            created_at: "2026-12-06T08:00:01Z",
+          },
+          {
+            id: 2,
+            run_id: "br-progress",
+            conversation_id: "conv-1",
+            seq: 2,
+            kind: "final_text",
+            payload: { text: finalText },
+            created_at: "2026-12-06T08:00:05Z",
+          },
+        ],
+      },
+      hasReplyMessage: replyDisplaysFinalText(progressMsg, finalText),
+    });
+    expect(stepsWithProgressReply.some((s) => s.kind === "final_text" && s.label === finalText)).toBe(
+      true,
+    );
+
+    // 仅当聊天气泡正文确实展示了该结论时才去重
+    const exactReplyMsg = { content: finalText, deleted_at: null };
+    expect(replyDisplaysFinalText(exactReplyMsg, finalText)).toBe(true);
+    const stepsWithExactReply = buildNormalizedSteps({
+      run: {
+        id: "br-exact",
+        conversation_id: "conv-1",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        final_text: finalText,
+        started_at: "2026-12-06T08:00:00Z",
+        finished_at: "2026-12-06T08:00:05Z",
+        events: [
+          {
+            id: 1,
+            run_id: "br-exact",
+            conversation_id: "conv-1",
+            seq: 1,
+            kind: "final_text",
+            payload: { text: finalText },
+            created_at: "2026-12-06T08:00:05Z",
+          },
+        ],
+      },
+      hasReplyMessage: replyDisplaysFinalText(exactReplyMsg, finalText),
+    });
+    expect(stepsWithExactReply.some((s) => s.kind === "final_text")).toBe(false);
+  });
+
+  it("mergeRefreshedBrainRuns preserves cached runs for offline supervisors in multi-supervisor groups", () => {
+    const existing = [
+      {
+        id: "br-a-old",
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-a",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        started_at: "2026-12-06T08:00:00Z",
+      },
+      {
+        id: "br-b-cached",
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-b",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        started_at: "2026-12-06T08:01:00Z",
+      },
+    ];
+    const fetchedFromA = [
+      {
+        id: "br-a-new",
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-a",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: true,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        started_at: "2026-12-06T08:05:00Z",
+      },
+    ];
+    // 宿主 B 离线，仅成功刷新宿主 A：应替换 A 的缓存并完整保留 B 的缓存
+    const merged = mergeRefreshedBrainRuns(existing, fetchedFromA, new Set(["sup-a"]), "conv-grp");
+    expect(merged.map((r) => r.id).sort()).toEqual(["br-a-new", "br-b-cached"]);
+  });
+
+  it("resolveLiveRunSupervisor picks the supervisor owning the current run in multi-supervisor groups", () => {
+    const supA: SupervisorView = {
+      bot_user_id: "sup-a",
+      username: "sup_a",
+      display_name: "主管 A",
+      host_id: "host-a",
+      host_name: "Host A",
+      host_online: true,
+      my_role: "owner",
+      driver_kind: "acp_cli",
+      driver_config: {},
+      trigger_policy: "group_any",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-12-06T08:00:00Z",
+      updated_at: "2026-12-06T08:00:00Z",
+    };
+    const supB: SupervisorView = {
+      ...supA,
+      bot_user_id: "sup-b",
+      username: "sup_b",
+      display_name: "主管 B",
+      host_id: "host-b",
+      host_name: "Host B",
+      my_role: "operator",
+    };
+    const supBViewerOnly: SupervisorView = { ...supB, my_role: "viewer" };
+
+    // 群内第一个主管是 A，但当前 live activity 属于 B -> 必须返回 B 作为展示名和停止目标
+    const resolvedB = resolveLiveRunSupervisor({
+      activity: {
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-b",
+        run_id: "run-b-1",
+        phase: "thinking",
+        label: "正在分析",
+        ts: 1000,
+      },
+      convSupervisors: [supA, supB],
+      allSupervisors: [supA, supB],
+      acpHosts: [],
+      fallbackSupervisor: supA,
+      fallbackDisplayName: "主管 A",
+      isLocalHost: () => false,
+    });
+    expect(resolvedB.botUserId).toBe("sup-b");
+    expect(resolvedB.displayName).toBe("主管 B");
+    expect(resolvedB.hostId).toBe("host-b");
+    expect(resolvedB.canCancel).toBe(true);
+
+    // 若当前用户对 B 仅 viewer 权限（即使对 A 是 owner），不得误用 A 的权限放行停止操作
+    const resolvedBViewer = resolveLiveRunSupervisor({
+      activity: {
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-b",
+        run_id: "run-b-2",
+        phase: "thinking",
+        label: "正在分析",
+        ts: 2000,
+      },
+      convSupervisors: [supA, supBViewerOnly],
+      allSupervisors: [supA, supBViewerOnly],
+      acpHosts: [],
+      fallbackSupervisor: supA,
+      fallbackDisplayName: "主管 A",
+      isLocalHost: () => false,
+    });
+    expect(resolvedBViewer.botUserId).toBe("sup-b");
+    expect(resolvedBViewer.displayName).toBe("主管 B");
+    expect(resolvedBViewer.canCancel).toBe(false);
   });
 });
 

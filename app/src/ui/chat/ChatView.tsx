@@ -167,7 +167,12 @@ import SubagentDrawer from "../supervisor/SubagentDrawer";
 import SubagentRefPills from "../supervisor/SubagentRefPills";
 import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
 import SupervisorStepBar from "../supervisor/SupervisorStepBar";
-import { matchBrainRunsToMessages } from "../supervisor/supervisorSteps";
+import {
+  matchBrainRunsToMessages,
+  mergeRefreshedBrainRuns,
+  replyDisplaysFinalText,
+  resolveLiveRunSupervisor,
+} from "../supervisor/supervisorSteps";
 import {
   hostRoleRank,
   isSubagentActive,
@@ -532,56 +537,83 @@ export default function ChatView() {
     try {
       const targets = convSupervisors;
       const fetched: BrainRunDetailView[] = [];
-      let hadSource = false;
+      const refreshedBotIds = new Set<string>();
 
       if (targets.length > 0) {
         const results = await Promise.all(
           targets.map(async (sup) => {
             if (isLocalAcpHost(sup.host_id)) {
-              hadSource = true;
-              const rows = await hostBridge.listBrainRuns(convId, 40).catch(() => []);
-              return rows.map((r) => ({
-                ...r,
-                supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
-              }));
+              try {
+                const rows = await hostBridge.listBrainRuns(convId, 40);
+                return {
+                  ok: true as const,
+                  botId: sup.bot_user_id,
+                  runs: rows.map((r) => ({
+                    ...r,
+                    supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
+                  })),
+                };
+              } catch {
+                return { ok: false as const, botId: sup.bot_user_id, runs: [] as BrainRunDetailView[] };
+              }
             }
             if (sup.host_online) {
-              hadSource = true;
               const res = await supervisors
                 .getBrainHistory(sup.bot_user_id, {
                   conversationId: convId,
                   limit: 40,
                 })
                 .catch(() => null);
-              return (res?.runs ?? []).map((r) => ({
-                ...r,
-                supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
-              }));
+              if (res?.runs) {
+                return {
+                  ok: true as const,
+                  botId: sup.bot_user_id,
+                  runs: res.runs.map((r) => ({
+                    ...r,
+                    supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
+                  })),
+                };
+              }
+              return { ok: false as const, botId: sup.bot_user_id, runs: [] as BrainRunDetailView[] };
             }
-            return [] as BrainRunDetailView[];
+            return { ok: false as const, botId: sup.bot_user_id, runs: [] as BrainRunDetailView[] };
           }),
         );
-        for (const list of results) fetched.push(...list);
+        for (const res of results) {
+          if (res.ok) {
+            refreshedBotIds.add(res.botId);
+            fetched.push(...res.runs);
+          }
+        }
       } else {
         const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
         if (hostId && isLocalAcpHost(hostId)) {
-          hadSource = true;
           const fallbackBotId =
             activeSupervisor?.bot_user_id ??
             activeSupervisorHost?.supervisor?.bot_user_id ??
             (activeConvObj.kind === "dm" ? activeConvObj.peer?.id ?? null : null);
-          const rows = await hostBridge.listBrainRuns(convId, 40).catch(() => []);
-          fetched.push(
-            ...rows.map((r) => ({
-              ...r,
-              supervisor_bot_id: r.supervisor_bot_id ?? fallbackBotId,
-            })),
-          );
+          try {
+            const rows = await hostBridge.listBrainRuns(convId, 40);
+            if (fallbackBotId) refreshedBotIds.add(fallbackBotId);
+            fetched.push(
+              ...rows.map((r) => ({
+                ...r,
+                supervisor_bot_id: r.supervisor_bot_id ?? fallbackBotId ?? undefined,
+              })),
+            );
+          } catch {
+            // 保持已有缓存不变
+          }
         }
       }
 
       if (brainRunsReqSeqRef.current[convId] !== reqSeq) return;
-      if (hadSource) {
+      if (refreshedBotIds.size > 0) {
+        setConvBrainRunsByConv((prev) => ({
+          ...prev,
+          [convId]: mergeRefreshedBrainRuns(prev[convId] ?? [], fetched, refreshedBotIds, convId),
+        }));
+      } else if (fetched.length > 0) {
         const dedup = new Map<string, BrainRunDetailView>();
         for (const r of fetched) {
           if (r.conversation_id === convId) dedup.set(r.id, r);
@@ -755,11 +787,25 @@ export default function ChatView() {
     s.subagentIdentities,
   ]);
 
-  const handleCancelBrainRun = async (convId: string, runId?: string) => {
+  const handleCancelBrainRun = async (
+    convId: string,
+    runId?: string,
+    targetBotId?: string | null,
+  ) => {
     if (cancellingBrain) return;
     setCancellingBrain(true);
     try {
-      const localHost = isLocalAcpHost(activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+      const targetSup = targetBotId
+        ? convSupervisors.find((x) => x.bot_user_id === targetBotId) ??
+          s.supervisors.find((x) => x.bot_user_id === targetBotId) ??
+          null
+        : activeSupervisor ?? null;
+      const targetHostId =
+        targetSup?.host_id ??
+        (targetBotId
+          ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === targetBotId)?.id ?? null
+          : activeSupervisorHost?.id ?? null);
+      const localHost = isLocalAcpHost(targetHostId);
       if (localHost) {
         await hostBridge.cancelBrainRun({
           runId: runId ?? null,
@@ -767,13 +813,22 @@ export default function ChatView() {
           cancelSubagents: false,
           reason: "用户手动停止",
         });
-      } else if (activeSupervisor) {
-        await supervisors.cancelBrainRun(activeSupervisor.bot_user_id, {
+      } else if (targetSup) {
+        await supervisors.cancelBrainRun(targetSup.bot_user_id, {
           runId,
           conversationId: convId,
           cancelSubagents: false,
           reason: "用户手动停止",
         });
+      } else if (targetBotId) {
+        await supervisors.cancelBrainRun(targetBotId, {
+          runId,
+          conversationId: convId,
+          cancelSubagents: false,
+          reason: "用户手动停止",
+        });
+      } else {
+        throw new Error("未找到当前执行轮次所属的主管");
       }
       const runningSubs = s.subagentRuns.filter(
         (r) => r.conversation_id === convId && isSubagentActive(r.status),
@@ -2556,14 +2611,16 @@ export default function ChatView() {
           const renderSettledRuns = (
             runs: BrainRunDetailView[],
             prefix: string,
-            hasReplyMessage: boolean,
+            replyMsg?: MessageView | null,
           ) =>
             !msMode && runs.length > 0
               ? runs.map((run) => {
                   const runSupName =
                     (run.supervisor_bot_id
                       ? s.supervisors.find((x) => x.bot_user_id === run.supervisor_bot_id)
-                          ?.display_name
+                          ?.display_name ??
+                        members.find((mm) => mm.user.id === run.supervisor_bot_id)?.user
+                          .display_name
                       : undefined) ?? supervisorDisplayName;
                   return (
                     <SupervisorStepBar
@@ -2573,7 +2630,7 @@ export default function ChatView() {
                       events={s.brainEvents[run.id] ?? run.events}
                       liveTrail={s.supervisorStepTrails[run.id]}
                       inline
-                      hasReplyMessage={hasReplyMessage}
+                      hasReplyMessage={replyDisplaysFinalText(replyMsg, run.final_text)}
                       loadingSteps={brainRunsLoading && !(run.events?.length)}
                       onExpand={() => void refreshConvBrainRuns()}
                     />
@@ -2618,7 +2675,7 @@ export default function ChatView() {
               {showTime && (
                 <div className="msg-sys">{new Date(m.created_at).toLocaleString()}</div>
               )}
-              {renderSettledRuns(matchedRuns.beforeMessage[m.id] ?? [], "brain-before", true)}
+              {renderSettledRuns(matchedRuns.beforeMessage[m.id] ?? [], "brain-before", m)}
               {/* MF2 多选：整行任意位置点击切换勾选——捕获阶段拦掉内层所有动作
                   （卡片/⋯/链接/附件预览/语音播放），只剩勾选切换。日期分隔条在行外不带勾选 */}
               <div
@@ -3040,7 +3097,7 @@ export default function ChatView() {
                 </div>
                 </div>
               </div>
-              {renderSettledRuns(matchedRuns.afterMessage[m.id] ?? [], "brain-after", false)}
+              {renderSettledRuns(matchedRuns.afterMessage[m.id] ?? [], "brain-after", null)}
             </div>
           );
           });
@@ -3100,18 +3157,26 @@ export default function ChatView() {
               lastContent.includes("主管执行失败") &&
               (!detailText || lastContent.includes(detailText)),
           );
-          const canCancelBrain = Boolean(
-            activeSupervisor &&
-              (isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id) ||
-                (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
-          );
+          const liveRunSup = resolveLiveRunSupervisor({
+            activity: act,
+            activeRun: activeRunDetail,
+            convSupervisors,
+            allSupervisors: s.supervisors,
+            acpHosts: s.acpHosts,
+            members,
+            fallbackSupervisor: activeSupervisor,
+            fallbackHostId: activeSupervisorHost?.id ?? null,
+            fallbackDisplayName: supervisorDisplayName,
+            isLocalHost: isLocalAcpHost,
+          });
           return (
             <>
               {trailingRuns.map((run) => {
                 const runSupName =
                   (run.supervisor_bot_id
                     ? s.supervisors.find((x) => x.bot_user_id === run.supervisor_bot_id)
-                        ?.display_name
+                        ?.display_name ??
+                      members.find((mm) => mm.user.id === run.supervisor_bot_id)?.user.display_name
                     : undefined) ?? supervisorDisplayName;
                 return (
                   <SupervisorStepBar
@@ -3128,7 +3193,7 @@ export default function ChatView() {
               })}
               {act && (
                 <SupervisorStepBar
-                  supervisorName={supervisorDisplayName}
+                  supervisorName={liveRunSup.displayName}
                   activity={act}
                   run={activeRunDetail}
                   events={s.brainEvents[act.run_id] ?? activeRunDetail?.events}
@@ -3137,7 +3202,9 @@ export default function ChatView() {
                   loadingSteps={brainRunsLoading}
                   cancelling={cancellingBrain}
                   onCancel={
-                    canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
+                    liveRunSup.canCancel
+                      ? () => void handleCancelBrainRun(conv.id, act.run_id, liveRunSup.botUserId)
+                      : undefined
                   }
                   onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
                   onExpand={() => void refreshConvBrainRuns()}
