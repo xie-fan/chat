@@ -2928,4 +2928,232 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.grant_version).toBe(2);
     expect(acpBootstrapCalls).toBe(2);
   });
+
+  it("applies newer versioned HTTP listGrants(v3, operator) over delayed WS host_grants_updated(v2, viewer) after reconnect while still rejecting stale v1 (#4852461484)", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const member = { ...me, id: "u-member", username: "member", display_name: "Member" };
+    const hostV1 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+      grant_version: 1,
+    };
+    const supV1 = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "owner" as const,
+      grant_version: 1,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "allowlist" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+
+    const pendingGrantsResolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [supV1],
+          acp: {
+            settings: { default_permission: "ask" },
+            hosts: [hostV1],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          },
+        }));
+      }
+      if (url.endsWith("/acp/hosts/h1/grants")) {
+        return new Promise<Response>((resolve) => {
+          pendingGrantsResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock1 = await open();
+    expect(getState().acpHosts[0]?.grant_version).toBe(1);
+
+    // 1. WS disconnects; user opens 「团队授权」 -> GET reads server v3 (member is operator)
+    sock1.close();
+    expect(getState().wsReady).toBe(false);
+    const pendingV3Get = refreshHostGrants("h1");
+    expect(pendingGrantsResolvers).toHaveLength(1);
+
+    // 2. WS reconnects and delivers delayed v2 host_grants_updated (member is viewer) before HTTP response arrives
+    await vi.advanceTimersByTimeAsync(1_500);
+    const sock2 = Socket.all[Socket.all.length - 1]!;
+    expect(sock2).not.toBe(sock1);
+    sock2.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const v2Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: member, role: "viewer" as const, created_at: "2026-01-02" },
+    ];
+    sock2.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: { host_id: "h1", version: 2, grants: v2Grants },
+    });
+    expect(getState().hostGrants.h1).toEqual(v2Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(2);
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+
+    // 3. HTTP GET resolves with v3 (X-Grant-Version: 3, member & me promoted to operator) -> v3 must WIN
+    const v3Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "operator" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: member, role: "operator" as const, created_at: "2026-01-02" },
+    ];
+    pendingGrantsResolvers[0]!(
+      Response.json(v3Grants, { headers: { "X-Grant-Version": "3" } }),
+    );
+    const appliedV3 = await pendingV3Get;
+    expect(appliedV3).toEqual(v3Grants);
+    expect(getState().hostGrants.h1).toEqual(v3Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+    expect(getState().acpHosts[0]?.my_role).toBe("operator");
+    expect(getState().acpHosts[0]?.grant_version).toBe(3);
+    expect(getState().supervisors[0]?.my_role).toBe("operator");
+    expect(getState().supervisors[0]?.grant_version).toBe(3);
+
+    // 4. A genuinely older v1 HTTP response arriving later is still discarded
+    const pendingV1Get = refreshHostGrants("h1");
+    expect(pendingGrantsResolvers).toHaveLength(2);
+    const staleV1Grants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+    ];
+    pendingGrantsResolvers[1]!(
+      Response.json(staleV1Grants, { headers: { "X-Grant-Version": "1" } }),
+    );
+    const appliedV1 = await pendingV1Get;
+    expect(appliedV1).toBeNull();
+    expect(getState().hostGrants.h1).toEqual(v3Grants);
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+  });
+
+  it("triggers a bounded follow-up re-fetch when an unversioned legacy HTTP listGrants straddles a WS host_grants_updated (#4852461484)", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const member = { ...me, id: "u-member", username: "member", display_name: "Member" };
+    const hostV1 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+    };
+
+    const pendingGrantsResolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+          acp: {
+            settings: { default_permission: "ask" },
+            hosts: [hostV1],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          },
+        }));
+      }
+      if (url.endsWith("/v1/supervisors")) {
+        return Promise.resolve(Response.json([]));
+      }
+      if (url.endsWith("/v1/acp/bootstrap?include_turns=0")) {
+        return Promise.resolve(Response.json({
+          settings: { default_permission: "ask" },
+          hosts: [hostV1],
+          agents: [],
+          workspaces: [],
+          sessions: [],
+        }));
+      }
+      if (url.endsWith("/acp/hosts/h1/grants")) {
+        return new Promise<Response>((resolve) => {
+          pendingGrantsResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+
+    // 1. Start unversioned GET /acp/hosts/h1/grants (legacy server, no X-Grant-Version header)
+    const pendingGet = refreshHostGrants("h1");
+    expect(pendingGrantsResolvers).toHaveLength(1);
+
+    // 2. While GET is in flight, delayed unversioned WS host_grants_updated (member = viewer) arrives
+    const delayedWsGrants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: member, role: "viewer" as const, created_at: "2026-01-02" },
+    ];
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: { host_id: "h1", grants: delayedWsGrants },
+    });
+    expect(getState().hostGrants.h1).toEqual(delayedWsGrants);
+
+    // 3. First unversioned HTTP response arrives -> discarded, and triggers 1 bounded follow-up re-fetch
+    const latestGrants = [
+      { host_id: "h1", user: coOwner, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: member, role: "operator" as const, created_at: "2026-01-02" },
+    ];
+    pendingGrantsResolvers[0]!(Response.json(latestGrants));
+    expect(await pendingGet).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pendingGrantsResolvers).toHaveLength(2);
+
+    // 4. Follow-up re-fetch resolves with latest server list (operator) -> store converges!
+    pendingGrantsResolvers[1]!(Response.json(latestGrants));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().hostGrants.h1).toEqual(latestGrants);
+    expect(pendingGrantsResolvers).toHaveLength(2);
+  });
 });

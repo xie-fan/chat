@@ -81,6 +81,7 @@ const acpHostKnownRoleById = new Map<string, { role: AcpHost["my_role"]; version
 const acpHostGrantListVersionById = new Map<string, number>();
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
+const hostGrantsLatestReqGenById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
@@ -243,6 +244,7 @@ export function stopWs() {
   acpHostGrantListVersionById.clear();
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
+  hostGrantsLatestReqGenById.clear();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -856,20 +858,76 @@ export function applyLocalHostGrantsPatch(
 
 export async function refreshHostGrants(
   hostId: string,
-  opts?: { isStale?: () => boolean },
+  opts?: { isStale?: () => boolean; retriesLeft?: number },
 ): Promise<HostGrantView[] | null> {
   const sess = session();
   const reqGen = ++hostGrantsFetchGen;
+  hostGrantsLatestReqGenById.set(hostId, reqGen);
   const grantEvGen = acpHostGrantEventGenById.get(hostId) ?? 0;
   const listVer = acpHostGrantListVersionById.get(hostId) ?? 0;
-  const list = await acp.listGrants(hostId);
+  const retriesLeft = opts?.retriesLeft ?? 1;
+  const { grants: list, version: rawVersion } = await acp.listGrantsWithVersion(hostId);
   if (sess !== session() || opts?.isStale?.()) return null;
-  // 拒绝跨过较新 WS host_grants_updated 或较新 HTTP 查询的旧无版本列表
-  if (
-    (acpHostGrantEventGenById.get(hostId) ?? 0) > grantEvGen ||
-    (acpHostGrantListVersionById.get(hostId) ?? 0) > listVer ||
-    (hostGrantsFetchGenById.get(hostId) ?? 0) > reqGen
-  ) {
+
+  const version = validGrantVersion(rawVersion);
+  if (version !== null) {
+    const currentListVer = acpHostGrantListVersionById.get(hostId) ?? 0;
+    const currentSummaryVer = acpHostGrantSummaryVersionById.get(hostId) ?? 0;
+    if (version < currentListVer || version < currentSummaryVer) {
+      return null;
+    }
+    if (version === currentListVer && (hostGrantsFetchGenById.get(hostId) ?? 0) > reqGen) {
+      return null;
+    }
+    acpHostGrantListVersionById.set(hostId, version);
+    const derived = deriveHostGrantFields(list, getState().me?.id);
+    recordHostGrantSummaryVersion(hostId, version, derived.my_role);
+    hostGrantsFetchGenById.set(hostId, reqGen);
+    setState((cur) => {
+      const grantFields = {
+        ...deriveHostGrantFields(list, cur.me?.id),
+        grant_version: version,
+      };
+      const acpHosts = cur.acpHosts.some(
+        (h) => h.id === hostId && (validGrantVersion(h.grant_version) ?? 0) <= version,
+      )
+        ? cur.acpHosts.map((h) =>
+            h.id === hostId && (validGrantVersion(h.grant_version) ?? 0) <= version
+              ? { ...h, ...grantFields }
+              : h,
+          )
+        : cur.acpHosts;
+      const supervisors =
+        grantFields.my_role &&
+        (cur.supervisors ?? []).some(
+          (sup) => sup.host_id === hostId && (validGrantVersion(sup.grant_version) ?? 0) <= version,
+        )
+          ? cur.supervisors.map((sup) =>
+              sup.host_id === hostId && (validGrantVersion(sup.grant_version) ?? 0) <= version
+                ? { ...sup, my_role: grantFields.my_role!, grant_version: version }
+                : sup,
+            )
+          : cur.supervisors;
+      return {
+        hostGrants: { ...cur.hostGrants, [hostId]: list },
+        hostGrantVersions: { ...(cur.hostGrantVersions ?? {}), [hostId]: version },
+        ...(acpHosts !== cur.acpHosts ? { acpHosts } : {}),
+        ...(supervisors !== cur.supervisors ? { supervisors } : {}),
+      };
+    });
+    return list;
+  }
+
+  // 旧服务端未返回 X-Grant-Version：若请求期间到达了 WS host_grants_updated，无法直接判断新旧，
+  // 丢弃本次响应并在未被更新请求取代时做有限次重拉以收敛到服务端最新列表
+  const wsEvArrived = (acpHostGrantEventGenById.get(hostId) ?? 0) > grantEvGen;
+  const listVerAdvanced = (acpHostGrantListVersionById.get(hostId) ?? 0) > listVer;
+  const newerApplied = (hostGrantsFetchGenById.get(hostId) ?? 0) > reqGen;
+  if (wsEvArrived || listVerAdvanced || newerApplied) {
+    const superseded = (hostGrantsLatestReqGenById.get(hostId) ?? 0) > reqGen || newerApplied;
+    if (wsEvArrived && !superseded && retriesLeft > 0) {
+      void refreshHostGrants(hostId, { ...opts, retriesLeft: retriesLeft - 1 }).catch(() => {});
+    }
     return null;
   }
   hostGrantsFetchGenById.set(hostId, reqGen);

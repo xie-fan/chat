@@ -16,7 +16,8 @@ use crate::model::UserPublic;
 use crate::state::{ConnMsg, SharedState};
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::IntoResponse,
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -425,18 +426,31 @@ where
         .collect())
 }
 
-async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<HostGrantView>> {
-    query_host_grants_with(pool, host_id).await
-}
-
 async fn list_host_grants(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
-) -> AppResult<Json<Vec<HostGrantView>>> {
+) -> AppResult<impl IntoResponse> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Viewer).await?;
-    Ok(Json(query_host_grants(&st.pool, host_id).await?))
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let version: Option<i64> =
+        sqlx::query_scalar("SELECT grant_version FROM acp_hosts WHERE id = $1")
+            .bind(host_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let grants = query_host_grants_with(&mut *tx, host_id).await?;
+    tx.commit().await?;
+    let mut resp_headers = HeaderMap::new();
+    if let Some(v) = version {
+        if let Ok(val) = HeaderValue::from_str(&v.to_string()) {
+            resp_headers.insert(HeaderName::from_static("x-grant-version"), val);
+        }
+    }
+    Ok((resp_headers, Json(grants)))
 }
 
 #[derive(Deserialize)]

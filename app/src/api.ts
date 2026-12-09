@@ -696,7 +696,11 @@ async function raw(srv: string, path: string, init?: RequestInit, timeoutMs?: nu
 // 登录/注册的 401 是业务错误（密码错/邀请码无效），与会话凭据无关：不触发刷新、不登出
 const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/register"]);
 
-async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: number }): Promise<T> {
+async function callWithResponse<T>(
+  path: string,
+  init?: RequestInit,
+  opts?: { timeoutMs?: number },
+): Promise<{ data: T; res: Response }> {
   const gen = session();
   const srv = getServer();
   let res = await raw(srv, path, init, opts?.timeoutMs);
@@ -720,7 +724,7 @@ async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: nu
     if (reason) denySession(401, reason, srv);
     if (res.status === 401) throw new ApiError(503, "暂时连不上服务器，请稍后再试");
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return { data: undefined as T, res };
   const text = await res.text();
   requireSession(gen);
   if (!res.ok) {
@@ -753,7 +757,20 @@ async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: nu
     }
     throw new ApiError(res.status, msg, { code, hasErrorField });
   }
-  return JSON.parse(text) as T;
+  return { data: JSON.parse(text) as T, res };
+}
+
+async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: number }): Promise<T> {
+  return (await callWithResponse<T>(path, init, opts)).data;
+}
+
+function parseGrantVersionHeader(res: Response): number | null {
+  const rawVer = res.headers?.get?.("x-grant-version");
+  if (!rawVer) return null;
+  const trimmed = rawVer.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 const post = <T>(p: string, body?: unknown) =>
@@ -1372,6 +1389,12 @@ export const acp = {
   rotateHostToken: (hostId: string) =>
     post<HostTokenBundle>(`/acp/hosts/${hostId}/rotate-token`, {}),
   listGrants: (hostId: string) => get<HostGrantView[]>(`/acp/hosts/${hostId}/grants`),
+  listGrantsWithVersion: async (
+    hostId: string,
+  ): Promise<{ grants: HostGrantView[]; version: number | null }> => {
+    const { data, res } = await callWithResponse<HostGrantView[]>(`/acp/hosts/${hostId}/grants`);
+    return { grants: data, version: parseGrantVersionHeader(res) };
+  },
   upsertGrant: (hostId: string, userId: string, role: HostRole) =>
     put<HostGrantView>(`/acp/hosts/${hostId}/grants/${userId}`, { role }),
   deleteGrant: (hostId: string, userId: string) =>
