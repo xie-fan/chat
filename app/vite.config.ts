@@ -2,6 +2,8 @@ import { defineConfig, type PluginOption } from "vite";
 import react from "@vitejs/plugin-react";
 import { swPrecacheManifestPlugin } from "./vite/swPrecacheManifestPlugin";
 
+export { collectWebPrecacheManifest, swPrecacheManifestPlugin } from "./vite/swPrecacheManifestPlugin";
+
 const devApiTarget = process.env.CHAT_API ?? "http://localhost:28080";
 
 // dev 下把 /v1 代理到本机后端；Tauri/生产走登录页填写的服务器地址
