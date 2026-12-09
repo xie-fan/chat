@@ -8933,4 +8933,377 @@ mod tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn shutdown_during_hanging_history_fetch_cancels_promptly_and_runs_driver_shutdown() {
+        use crate::supervisor_engine::{
+            DriverTurnInput, DriverTurnOutput, EngineBridge, SupervisorDriver,
+        };
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ShutdownSpyDriver {
+            execute_calls: Arc<AtomicUsize>,
+            shutdown_called: Arc<AtomicBool>,
+        }
+        impl SupervisorDriver for ShutdownSpyDriver {
+            fn execute_turn(
+                &self,
+                _input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let calls = self.execute_calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(DriverTurnOutput {
+                        final_text: "should-not-run".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+            fn invalidate_session(&self, _conv_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                let flag = self.shutdown_called.clone();
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        struct EventRecorder {
+            events: Arc<Mutex<Vec<Value>>>,
+        }
+        impl HostCallbacks for EventRecorder {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-shutdown-hist-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        rt.set_callbacks(Arc::new(EventRecorder {
+            events: events.clone(),
+        }));
+
+        let fetch_entered = Arc::new(tokio::sync::Notify::new());
+        let fetch_entered_cb = fetch_entered.clone();
+        rt.engine.set_bridge(EngineBridge {
+            fetch_recent: Some(Arc::new(move |_conv_id, _limit| {
+                let notify = fetch_entered_cb.clone();
+                Box::pin(async move {
+                    notify.notify_one();
+                    // Simulate a hanging 5s+ HTTP history request
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    None
+                })
+            })),
+            ..Default::default()
+        });
+
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        rt.engine.set_custom_driver(Arc::new(ShutdownSpyDriver {
+            execute_calls: execute_calls.clone(),
+            shutdown_called: shutdown_called.clone(),
+        }));
+
+        let wakeup_id = "wakeup-hanging-history".to_string();
+        let now = Utc::now().to_rfc3339();
+        let req = WakeupRequest {
+            conversation_id: "conv-hang-hist".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: String::new(),
+            source_server_msg_id: Some("srv-hist-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: None,
+            content: "hello".into(),
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: Vec::new(),
+            extra_subagent_refs: Vec::new(),
+        };
+        rt.store
+            .commit_inbox_message_with_wakeup(
+                &ProcessedMessage {
+                    dedupe_key: "server:srv-hist-1".into(),
+                    conversation_id: "conv-hang-hist".into(),
+                    client_msg_id: None,
+                    server_msg_id: Some("srv-hist-1".into()),
+                    server_seq: Some(1),
+                    created_at: now.clone(),
+                },
+                &CachedMessage {
+                    id: "srv-hist-1".into(),
+                    conversation_id: "conv-hang-hist".into(),
+                    seq: 1,
+                    sender_id: "u1".into(),
+                    sender_name: "Alice".into(),
+                    content: req.content.clone(),
+                    attachment: None,
+                    reply_to_preview: None,
+                    created_at: now.clone(),
+                },
+                &PendingWakeup {
+                    id: wakeup_id.clone(),
+                    conversation_id: "conv-hang-hist".into(),
+                    seq: 1,
+                    request_json: serde_json::to_string(&req).unwrap(),
+                    created_at: now.clone(),
+                },
+            )
+            .unwrap();
+
+        rt.engine
+            .trigger_persisted_wakeup(wakeup_id.clone(), req.clone());
+        tokio::time::timeout(Duration::from_secs(2), fetch_entered.notified())
+            .await
+            .expect("worker must enter fetch_recent");
+
+        // Shutdown must cancel the hanging history fetch promptly (well under the 3s desktop budget)
+        // and execute driver shutdown().
+        tokio::time::timeout(Duration::from_secs(1), rt.shutdown_all())
+            .await
+            .expect("shutdown_all must not block on hanging history fetch");
+
+        assert!(
+            shutdown_called.load(Ordering::SeqCst),
+            "driver shutdown() must run within the shutdown budget"
+        );
+        assert_eq!(
+            execute_calls.load(Ordering::SeqCst),
+            0,
+            "driver execute_turn must not start after shutdown cancels history fetch"
+        );
+        let saw_terminal = events.lock().unwrap().iter().any(|ev| {
+            ev["type"] == "brain_run_upserted"
+                && matches!(
+                    ev["run"]["status"].as_str(),
+                    Some("completed") | Some("failed") | Some("cancelled")
+                )
+        });
+        assert!(
+            !saw_terminal,
+            "shutdown during history fetch must not emit terminal brain_run_upserted"
+        );
+        let pending = rt.store.list_pending_wakeups().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "uncommitted wakeup must remain in pending_wakeups for restart recovery"
+        );
+        assert_eq!(pending[0].id, wakeup_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_in_flight_sqlite_busy_timeout_runs_driver_shutdown_and_preserves_pending_wakeup()
+    {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct GatedShutdownDriver {
+            entered: Arc<tokio::sync::Notify>,
+            proceed: Arc<tokio::sync::Notify>,
+            shutdown_called: Arc<AtomicBool>,
+        }
+        impl SupervisorDriver for GatedShutdownDriver {
+            fn execute_turn(
+                &self,
+                _input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let entered = self.entered.clone();
+                let proceed = self.proceed.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    proceed.notified().await;
+                    Ok(DriverTurnOutput {
+                        final_text: "computed-before-lock".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+            fn invalidate_session(&self, _conv_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                let flag = self.shutdown_called.clone();
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        struct EventRecorder {
+            events: Arc<Mutex<Vec<Value>>>,
+        }
+        impl HostCallbacks for EventRecorder {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        // Deliberately keep production SQLite PRAGMA busy_timeout = 5000 (> 3s desktop shutdown budget)
+        let dir = std::env::temp_dir().join(format!("chat-shutdown-busy5s-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        rt.set_callbacks(Arc::new(EventRecorder {
+            events: events.clone(),
+        }));
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        rt.engine.set_custom_driver(Arc::new(GatedShutdownDriver {
+            entered: entered.clone(),
+            proceed: proceed.clone(),
+            shutdown_called: shutdown_called.clone(),
+        }));
+
+        let wakeup_id = "wakeup-busy-5s-shutdown".to_string();
+        let now = Utc::now().to_rfc3339();
+        let req = WakeupRequest {
+            conversation_id: "conv-busy-5s".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: String::new(),
+            source_server_msg_id: Some("srv-busy-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: None,
+            content: "trigger-busy-5s".into(),
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: Vec::new(),
+            extra_subagent_refs: Vec::new(),
+        };
+        rt.store
+            .commit_inbox_message_with_wakeup(
+                &ProcessedMessage {
+                    dedupe_key: "server:srv-busy-1".into(),
+                    conversation_id: "conv-busy-5s".into(),
+                    client_msg_id: None,
+                    server_msg_id: Some("srv-busy-1".into()),
+                    server_seq: Some(1),
+                    created_at: now.clone(),
+                },
+                &CachedMessage {
+                    id: "srv-busy-1".into(),
+                    conversation_id: "conv-busy-5s".into(),
+                    seq: 1,
+                    sender_id: "u1".into(),
+                    sender_name: "Alice".into(),
+                    content: req.content.clone(),
+                    attachment: None,
+                    reply_to_preview: None,
+                    created_at: now.clone(),
+                },
+                &PendingWakeup {
+                    id: wakeup_id.clone(),
+                    conversation_id: "conv-busy-5s".into(),
+                    seq: 1,
+                    request_json: serde_json::to_string(&req).unwrap(),
+                    created_at: now.clone(),
+                },
+            )
+            .unwrap();
+
+        rt.engine
+            .trigger_persisted_wakeup(wakeup_id.clone(), req.clone());
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("driver should start");
+
+        // Hold an external SQLite write lock so the in-flight spawn_blocking finalization blocks
+        // inside SQLite's production 5s busy_timeout.
+        let lock_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        proceed.notify_one();
+        // Give the worker time to enter spawn_blocking and block inside SQLite's 5s busy_timeout
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Shutdown while spawn_blocking is blocked in 5s busy_timeout must complete well under 3s
+        // and invoke driver shutdown().
+        tokio::time::timeout(Duration::from_secs(1), rt.shutdown_all())
+            .await
+            .expect("shutdown_all must not block on 5s SQLite busy_timeout");
+
+        assert!(
+            shutdown_called.load(Ordering::SeqCst),
+            "driver shutdown() must run even while SQLite busy_timeout is in flight"
+        );
+
+        // Release the external lock; even when the detached spawn_blocking wakes up, it must
+        // observe shutting_down and roll back without committing or deleting pending_wakeups.
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        drop(lock_conn);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let saw_terminal = events.lock().unwrap().iter().any(|ev| {
+            ev["type"] == "brain_run_upserted"
+                && matches!(
+                    ev["run"]["status"].as_str(),
+                    Some("completed") | Some("failed") | Some("cancelled")
+                )
+        });
+        assert!(
+            !saw_terminal,
+            "shutdown interrupting an uncommitted finalization must not emit terminal events"
+        );
+        let run = rt.store.get_brain_run(&wakeup_id).unwrap().unwrap();
+        assert_eq!(
+            run.status, "running",
+            "detached spawn_blocking must roll back instead of committing completed after shutdown"
+        );
+        let pending = rt.store.list_pending_wakeups().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "pending_wakeups must remain intact when shutdown interrupts an uncommitted retry"
+        );
+        assert_eq!(pending[0].id, wakeup_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

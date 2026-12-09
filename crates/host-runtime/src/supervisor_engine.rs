@@ -808,22 +808,38 @@ impl SupervisorEngine {
                 return Err("supervisor engine shutting down".into());
             }
             let store = self.store.clone();
+            let shutting_down = self.shutting_down.clone();
             let run_clone = run.clone();
             let final_text_owned = final_text_event.map(str::to_owned);
             let mut attempt_replies = replies.clone();
             let delete_flag = delete_pending_wakeup && !self.is_shutting_down();
-            let res = tokio::task::spawn_blocking(move || {
-                let inserted = store.finalize_brain_run_with_replies(
+            let mut handle = tokio::task::spawn_blocking(move || {
+                let inserted = store.finalize_brain_run_with_replies_cancellable(
                     &run_clone,
                     final_text_owned.as_deref(),
                     &mut attempt_replies,
                     delete_flag,
+                    Some(shutting_down.as_ref()),
                 )?;
                 Ok::<(Vec<usize>, Vec<PendingReply>), String>((inserted, attempt_replies))
-            })
-            .await
-            .map_err(|e| format!("finalize task join error: {e}"))
-            .and_then(|inner| inner);
+            });
+            let res = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                        return Err("supervisor engine shutting down".into());
+                    }
+                    handle
+                        .await
+                        .map_err(|e| format!("finalize task join error: {e}"))
+                        .and_then(|inner| inner)
+                }
+                join_res = &mut handle => {
+                    join_res
+                        .map_err(|e| format!("finalize task join error: {e}"))
+                        .and_then(|inner| inner)
+                }
+            };
 
             match res {
                 Ok((inserted, committed_replies)) => {
@@ -1218,9 +1234,11 @@ impl SupervisorEngine {
         for tx in del_cancels {
             let _ = tx.send(true);
         }
-        for handle in worker_handles {
-            let _ = handle.await;
-        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            futures_util::future::join_all(worker_handles),
+        )
+        .await;
         self.pending_wakeup_ids.lock().unwrap().clear();
         let custom = { self.custom_driver.lock().unwrap().clone() };
         if let Some(drv) = custom {
@@ -1491,7 +1509,57 @@ impl SupervisorEngine {
             a
         };
 
-        let recent_lines = self.fetch_recent_lines(&req.conversation_id, 16).await;
+        struct ActiveCancelGuard {
+            engine: Arc<SupervisorEngine>,
+            brain_run_id: String,
+            delegation_id: Option<String>,
+        }
+        impl Drop for ActiveCancelGuard {
+            fn drop(&mut self) {
+                self.engine
+                    .active_brain_cancels
+                    .lock()
+                    .unwrap()
+                    .remove(&self.brain_run_id);
+                if let Some(ref did) = self.delegation_id {
+                    self.engine
+                        .active_delegation_cancels
+                        .lock()
+                        .unwrap()
+                        .remove(did);
+                }
+            }
+        }
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.active_brain_cancels.lock().unwrap().insert(
+            brain_run_id.clone(),
+            (req.conversation_id.clone(), cancel_tx.clone()),
+        );
+        let active_del_id = (req.trigger_kind == "delegation"
+            && !req.source_client_msg_id.trim().is_empty())
+        .then(|| req.source_client_msg_id.trim().to_string());
+        if let Some(ref did) = active_del_id {
+            self.active_delegation_cancels
+                .lock()
+                .unwrap()
+                .insert(did.clone(), cancel_tx.clone());
+        }
+        let cancel_guard = ActiveCancelGuard {
+            engine: self.clone(),
+            brain_run_id: brain_run_id.clone(),
+            delegation_id: active_del_id.clone(),
+        };
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
+
+        let recent_lines = self
+            .fetch_recent_lines_cancellable(&req.conversation_id, 16, Some(&mut cancel_rx))
+            .await;
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
         let cold_prompt = self.build_cold_prompt(&cfg, &req, &recent_lines);
         let warm_prompt = self.build_warm_prompt(&req);
         let initial_context = if is_builtin_api {
@@ -1513,20 +1581,6 @@ impl SupervisorEngine {
         };
 
         let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_brain_cancels.lock().unwrap().insert(
-            brain_run_id.clone(),
-            (req.conversation_id.clone(), cancel_tx.clone()),
-        );
-        let active_del_id = (req.trigger_kind == "delegation"
-            && !req.source_client_msg_id.trim().is_empty())
-        .then(|| req.source_client_msg_id.trim().to_string());
-        if let Some(ref did) = active_del_id {
-            self.active_delegation_cancels
-                .lock()
-                .unwrap()
-                .insert(did.clone(), cancel_tx.clone());
-        }
         let eng_ev = self.clone();
         let ev_conv = req.conversation_id.clone();
         let ev_run = brain_run_id.clone();
@@ -1730,14 +1784,29 @@ impl SupervisorEngine {
             saw_resumed
         });
 
-        let drv = self.select_driver(&cfg)?;
-        let turn_timeout = if is_builtin_api {
-            Duration::from_secs(cfg.resolve_builtin_api().timeout_secs)
+        let driver_res = if self.is_shutting_down() {
+            drop(sink_tx);
+            let _ = ev_task.await;
+            return Err("supervisor engine shutting down".into());
+        } else if *cancel_rx.borrow() {
+            drop(sink_tx);
+            Ok(DriverTurnOutput {
+                final_text: String::new(),
+                resumed: false,
+                model: run.model.clone(),
+                thinking_requested: run.thinking_requested.clone(),
+                thinking_actual: String::new(),
+                blocked_tools: Vec::new(),
+                cancelled: true,
+            })
         } else {
-            self.resolved_turn_timeout()
-        };
-        let driver_res = drv
-            .execute_turn(
+            let drv = self.select_driver(&cfg)?;
+            let turn_timeout = if is_builtin_api {
+                Duration::from_secs(cfg.resolve_builtin_api().timeout_secs)
+            } else {
+                self.resolved_turn_timeout()
+            };
+            drv.execute_turn(
                 DriverTurnInput {
                     brain_run_id: brain_run_id.clone(),
                     conversation_id: req.conversation_id.clone(),
@@ -1753,15 +1822,10 @@ impl SupervisorEngine {
                 sink_tx,
                 cancel_rx,
             )
-            .await;
+            .await
+        };
         let ev_resumed = ev_task.await.unwrap_or(false);
-        self.active_brain_cancels
-            .lock()
-            .unwrap()
-            .remove(&brain_run_id);
-        if let Some(ref did) = active_del_id {
-            self.active_delegation_cancels.lock().unwrap().remove(did);
-        }
+        drop(cancel_guard);
 
         match driver_res {
             Ok(out) => {
@@ -1985,10 +2049,63 @@ impl SupervisorEngine {
             .ok_or_else(|| "尚未配置支持 MCP 的主管 Agent，请先在「主管设置」中配置".into())
     }
 
+    #[cfg(test)]
     async fn fetch_recent_lines(&self, conv_id: &str, limit: usize) -> Vec<String> {
+        self.fetch_recent_lines_cancellable(conv_id, limit, None)
+            .await
+    }
+
+    async fn fetch_recent_lines_cancellable(
+        &self,
+        conv_id: &str,
+        limit: usize,
+        mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    ) -> Vec<String> {
+        if self.is_shutting_down() {
+            return Vec::new();
+        }
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Vec::new();
+        }
         let fetch_fn = { self.bridge.lock().unwrap().fetch_recent.clone() };
         if let Some(f) = fetch_fn {
-            if let Some(items) = f(conv_id.to_string(), limit).await {
+            let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+            if self.is_shutting_down() || *shutdown_rx.borrow() {
+                return Vec::new();
+            }
+            let fetched = match cancel_rx.as_deref_mut() {
+                Some(crx) => {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                                return Vec::new();
+                            }
+                            None
+                        }
+                        res = crx.changed() => {
+                            if res.is_err() || *crx.borrow() {
+                                return Vec::new();
+                            }
+                            None
+                        }
+                        items = f(conv_id.to_string(), limit) => items,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                                return Vec::new();
+                            }
+                            None
+                        }
+                        items = f(conv_id.to_string(), limit) => items,
+                    }
+                }
+            };
+            if let Some(items) = fetched {
                 return items
                     .into_iter()
                     .filter_map(|m| {
@@ -2037,6 +2154,9 @@ impl SupervisorEngine {
                     })
                     .collect();
             }
+        }
+        if self.is_shutting_down() || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Vec::new();
         }
         self.store
             .list_cached_messages(conv_id, limit)

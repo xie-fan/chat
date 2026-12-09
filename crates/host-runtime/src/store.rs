@@ -8,7 +8,7 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -1872,9 +1872,35 @@ impl HostStore {
         replies: &mut [PendingReply],
         delete_pending_wakeup: bool,
     ) -> Result<Vec<usize>, String> {
+        self.finalize_brain_run_with_replies_cancellable(
+            run,
+            final_text_event,
+            replies,
+            delete_pending_wakeup,
+            None,
+        )
+    }
+
+    pub fn finalize_brain_run_with_replies_cancellable(
+        &self,
+        run: &BrainRun,
+        final_text_event: Option<&str>,
+        replies: &mut [PendingReply],
+        delete_pending_wakeup: bool,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Vec<usize>, String> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
         let mut db = self.db();
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
         let tx = db.transaction().map_err(|e| e.to_string())?;
         put_entity_conn(&tx, "brain_run", &run.id, run)?;
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
         if let Some(text) = final_text_event.filter(|t| !t.trim().is_empty()) {
             let ts = now();
             let seq = tx
@@ -1906,6 +1932,9 @@ impl HostStore {
         if delete_pending_wakeup {
             tx.execute("DELETE FROM pending_wakeups WHERE id=?1", [&run.id])
                 .map_err(|e| e.to_string())?;
+        }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(inserted_indices)
