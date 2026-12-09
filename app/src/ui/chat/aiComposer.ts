@@ -135,11 +135,31 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
   },
 ];
 
-const TEMPLATES_STORAGE_KEY = "chat_ai_prompt_templates_v1";
+const LEGACY_TEMPLATES_STORAGE_KEY = "chat_ai_prompt_templates_v1";
 
-export function loadPromptTemplates(): PromptTemplate[] {
+export function promptTemplatesKey(scope: string, userId: string): string {
+  return `chat_ai_templates:${scope}:${userId}`;
+}
+
+export interface TemplateScope {
+  scope?: string;
+  userId?: string;
+  storage?: { getItem(k: string): string | null; setItem(k: string, v: string): void };
+}
+
+function resolveTemplateStorage(opts?: TemplateScope) {
+  const storage = opts?.storage ?? (typeof localStorage !== "undefined" ? localStorage : undefined);
+  const key =
+    opts?.scope && opts?.userId
+      ? promptTemplatesKey(opts.scope, opts.userId)
+      : LEGACY_TEMPLATES_STORAGE_KEY;
+  return { storage, key };
+}
+
+export function loadPromptTemplates(opts?: TemplateScope): PromptTemplate[] {
   try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(TEMPLATES_STORAGE_KEY) : null;
+    const { storage, key } = resolveTemplateStorage(opts);
+    const raw = storage ? storage.getItem(key) : null;
     if (!raw) return DEFAULT_PROMPT_TEMPLATES.map((t) => ({ ...t }));
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) {
@@ -159,10 +179,11 @@ export function loadPromptTemplates(): PromptTemplate[] {
   }
 }
 
-export function savePromptTemplates(list: PromptTemplate[]): void {
+export function savePromptTemplates(list: PromptTemplate[], opts?: TemplateScope): void {
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(list));
+    const { storage, key } = resolveTemplateStorage(opts);
+    if (storage) {
+      storage.setItem(key, JSON.stringify(list));
     }
   } catch {}
 }
@@ -170,6 +191,7 @@ export function savePromptTemplates(list: PromptTemplate[]): void {
 export function upsertPromptTemplate(
   list: PromptTemplate[],
   draft: { id?: string; title: string; command?: string; description?: string; body: string },
+  opts?: TemplateScope,
 ): PromptTemplate[] {
   const title = draft.title.trim();
   const body = draft.body.trim();
@@ -182,19 +204,23 @@ export function upsertPromptTemplate(
       const next = list.map((t) =>
         t.id === draft.id ? { ...t, title, command, description, body } : t,
       );
-      savePromptTemplates(next);
+      savePromptTemplates(next, opts);
       return next;
     }
   }
   const id = draft.id || `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const next = [...list, { id, title, command, description, body }];
-  savePromptTemplates(next);
+  savePromptTemplates(next, opts);
   return next;
 }
 
-export function deletePromptTemplate(list: PromptTemplate[], id: string): PromptTemplate[] {
+export function deletePromptTemplate(
+  list: PromptTemplate[],
+  id: string,
+  opts?: TemplateScope,
+): PromptTemplate[] {
   const next = list.filter((t) => t.id !== id);
-  savePromptTemplates(next);
+  savePromptTemplates(next, opts);
   return next;
 }
 
@@ -222,6 +248,20 @@ export function extractSlashQuery(
   const mm = /(^|[\s\n])\/([\p{L}\p{N}_-]*)$/u.exec(slice);
   if (!mm) return null;
   return { start: caret - mm[2].length - 1, query: mm[2] };
+}
+
+/**
+ * Recompute the active slash command replacement range at the current caret position.
+ * Returns null if the caret is no longer inside a valid `/` trigger (e.g. after pressing Home).
+ */
+export function resolveSlashReplacementRange(
+  text: string,
+  caret: number,
+): { start: number; end: number } | null {
+  const clamped = Math.max(0, Math.min(caret, text.length));
+  const active = extractSlashQuery(text, clamped);
+  if (!active) return null;
+  return { start: active.start, end: clamped };
 }
 
 export function renderTemplateBody(

@@ -1157,6 +1157,8 @@ impl HostRuntime {
         let rt_appr = self.clone();
         let base_url = auth.server_url.trim_end_matches('/').to_string();
         let host_token = auth.host_token.clone();
+        let base_msgs = base_url.clone();
+        let tok_msgs = host_token.clone();
         let base_del = base_url.clone();
         let tok_del = host_token.clone();
 
@@ -1192,6 +1194,39 @@ impl HostRuntime {
                     let resp = http_client()
                         .get(format!(
                             "{base}/v1/host-runtime/conversations/{conv_id}/recent?limit={limit}"
+                        ))
+                        .bearer_auth(tok)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.json::<Vec<Value>>().await.ok()
+                })
+            })),
+            fetch_messages_by_ids: Some(Arc::new(move |conv_id, ids| {
+                let base = base_msgs.clone();
+                let tok = tok_msgs.clone();
+                Box::pin(async move {
+                    let tok = tok?;
+                    if ids.is_empty() {
+                        return Some(Vec::new());
+                    }
+                    let joined = ids
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .take(20)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if joined.is_empty() {
+                        return Some(Vec::new());
+                    }
+                    let resp = http_client()
+                        .get(format!(
+                            "{base}/v1/host-runtime/conversations/{conv_id}/messages?ids={joined}"
                         ))
                         .bearer_auth(tok)
                         .timeout(Duration::from_secs(5))

@@ -27,9 +27,25 @@ export interface DraftReuse {
   expired?: boolean;
 }
 
+export interface DraftAiRefMsg {
+  id: string;
+  sender_name: string;
+  content: string;
+}
+
+export interface DraftAiContext {
+  project_id?: string;
+  identity_id?: string;
+  model_override?: string;
+  thinking_level?: string;
+  permission_policy?: "ask" | "auto_read" | "allow_all";
+  referenced_messages?: DraftAiRefMsg[];
+}
+
 export interface DraftEntry {
   text: string;
   reuse?: DraftReuse;
+  ai?: DraftAiContext;
 }
 
 export function draftsKey(scope: string, userId: string): string {
@@ -64,14 +80,59 @@ function parseReuse(v: unknown): DraftReuse | undefined {
   };
 }
 
+function parseDraftAi(v: unknown): DraftAiContext | undefined {
+  const o = v as Partial<DraftAiContext> | null;
+  if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
+  const project_id = typeof o.project_id === "string" && o.project_id.trim() ? o.project_id.trim() : undefined;
+  const identity_id = typeof o.identity_id === "string" && o.identity_id.trim() ? o.identity_id.trim() : undefined;
+  const model_override = typeof o.model_override === "string" && o.model_override.trim() ? o.model_override.trim() : undefined;
+  const thinking_level = typeof o.thinking_level === "string" && o.thinking_level.trim() ? o.thinking_level.trim() : undefined;
+  const permission_policy =
+    o.permission_policy === "ask" ||
+    o.permission_policy === "auto_read" ||
+    o.permission_policy === "allow_all"
+      ? o.permission_policy
+      : undefined;
+  const seen = new Set<string>();
+  const referenced_messages = Array.isArray(o.referenced_messages)
+    ? o.referenced_messages
+        .filter(
+          (m): m is DraftAiRefMsg =>
+            Boolean(m) &&
+            typeof m === "object" &&
+            typeof (m as DraftAiRefMsg).id === "string" &&
+            (m as DraftAiRefMsg).id.trim().length > 0 &&
+            !seen.has((m as DraftAiRefMsg).id.trim()) &&
+            (seen.add((m as DraftAiRefMsg).id.trim()), true),
+        )
+        .slice(0, 20)
+        .map((m) => ({
+          id: m.id.trim(),
+          sender_name: typeof m.sender_name === "string" ? m.sender_name : "",
+          content: typeof m.content === "string" ? m.content.slice(0, 400) : "",
+        }))
+    : undefined;
+  const out: DraftAiContext = {};
+  if (project_id) out.project_id = project_id;
+  if (identity_id) out.identity_id = identity_id;
+  if (model_override) out.model_override = model_override;
+  if (thinking_level) out.thinking_level = thinking_level;
+  if (permission_policy) out.permission_policy = permission_policy;
+  if (referenced_messages && referenced_messages.length > 0) {
+    out.referenced_messages = referenced_messages;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function parseEntry(v: unknown): DraftEntry | null {
   if (typeof v === "string" && v) return { text: v }; // 旧格式：convId → 纯文本
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const o = v as Partial<DraftEntry>;
   const text = typeof o.text === "string" ? o.text : "";
   const reuse = parseReuse(o.reuse);
-  if (!text && !reuse) return null;
-  return { text, ...(reuse ? { reuse } : {}) };
+  const ai = parseDraftAi(o.ai);
+  if (!text && !reuse && !ai) return null;
+  return { text, ...(reuse ? { reuse } : {}), ...(ai ? { ai } : {}) };
 }
 
 /** 读取某用户在某服务器上的草稿表；缺失/损坏/类型不对一律返回 {} */
@@ -96,7 +157,7 @@ export function readDrafts(
   }
 }
 
-/** 覆写某用户在某服务器上的草稿表（失败静默，不阻塞输入）。无 reuse 的条目写回旧格式纯文本。 */
+/** 覆写某用户在某服务器上的草稿表（失败静默，不阻塞输入）。无 reuse/ai 的条目写回旧格式纯文本。 */
 export function writeDrafts(
   storage: DraftStorage,
   scope: string,
@@ -105,7 +166,7 @@ export function writeDrafts(
 ): void {
   try {
     const obj = Object.fromEntries(
-      Object.entries(drafts).map(([k, e]) => [k, e.reuse ? e : e.text]),
+      Object.entries(drafts).map(([k, e]) => [k, e.reuse || e.ai ? e : e.text]),
     );
     storage.setItem(draftsKey(scope, userId), JSON.stringify(obj));
   } catch {}
@@ -131,7 +192,8 @@ export function failReuseSend(
   } else if (cur?.reuse) {
     next.reuse = cur.reuse;
   }
-  if (!next.text && !next.reuse) {
+  if (cur?.ai) next.ai = cur.ai;
+  if (!next.text && !next.reuse && !next.ai) {
     const out = { ...drafts };
     delete out[convId];
     return out;
@@ -139,7 +201,7 @@ export function failReuseSend(
   return { ...drafts, [convId]: next };
 }
 
-/** 复用发送被 ack：清掉对应 chip（文字草稿不动）；chip 已被用户摘掉时不动作 */
+/** 复用发送被 ack：清掉对应 chip（文字草稿与 AI 结构化选择不动）；chip 已被用户摘掉时不动作 */
 export function clearReuseOnAck(
   drafts: Record<string, DraftEntry>,
   convId: string,
@@ -148,7 +210,7 @@ export function clearReuseOnAck(
   const cur = drafts[convId];
   if (!cur?.reuse || cur.reuse.attachment_id !== attachmentId) return drafts;
   const next = { ...drafts };
-  if (cur.text) next[convId] = { text: cur.text };
+  if (cur.text || cur.ai) next[convId] = { text: cur.text, ...(cur.ai ? { ai: cur.ai } : {}) };
   else delete next[convId];
   return next;
 }

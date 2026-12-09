@@ -1,7 +1,7 @@
 import { newClientId } from "./clientId";
 import { useSyncExternalStore } from "react";
 import { loadSession, serverScope } from "./api";
-import { writeDrafts, type DraftEntry, type DraftReuse } from "./drafts";
+import { writeDrafts, type DraftAiContext, type DraftEntry, type DraftReuse } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
 import { recordLabel } from "./ui/chat/chatRecord";
@@ -492,14 +492,20 @@ export function updateDrafts(fn: (d: Record<string, DraftEntry>) => Record<strin
   draftTimer = setTimeout(flushDrafts, 300);
 }
 
-/** 更新某会话草稿文本；空串清文本但保留复用附件 chip（MM2：清文字不摘 chip） */
+/** 更新某会话草稿文本；空串清文本但保留复用附件 chip 与 AI 结构化选择 */
 export function setDraft(convId: string, text: string) {
   updateDrafts((d) => {
     const next = { ...d };
     const cur = next[convId];
-    if (text) next[convId] = { text, ...(cur?.reuse ? { reuse: cur.reuse } : {}) };
-    else if (cur?.reuse) next[convId] = { text: "", reuse: cur.reuse };
-    else delete next[convId];
+    if (text || cur?.reuse || cur?.ai) {
+      next[convId] = {
+        text,
+        ...(cur?.reuse ? { reuse: cur.reuse } : {}),
+        ...(cur?.ai ? { ai: cur.ai } : {}),
+      };
+    } else {
+      delete next[convId];
+    }
     return next;
   });
 }
@@ -510,8 +516,33 @@ export function setDraftReuse(convId: string, reuse: DraftReuse | null) {
     const next = { ...d };
     const cur = next[convId] ?? { text: "" };
     if (reuse) next[convId] = { ...cur, reuse };
-    else if (cur.text) next[convId] = { text: cur.text };
+    else if (cur.text || cur.ai) next[convId] = { text: cur.text, ...(cur.ai ? { ai: cur.ai } : {}) };
     else delete next[convId];
+    return next;
+  });
+}
+
+/** 更新某会话草稿中的 AI 结构化选择（项目/身份/模型/思考/权限/引用消息） */
+export function setDraftAi(convId: string, ai: DraftAiContext | null) {
+  updateDrafts((d) => {
+    const next = { ...d };
+    const cur = next[convId] ?? { text: "" };
+    const hasAi = Boolean(
+      ai &&
+        (ai.project_id ||
+          ai.identity_id ||
+          ai.model_override ||
+          ai.thinking_level ||
+          ai.permission_policy ||
+          (ai.referenced_messages && ai.referenced_messages.length > 0)),
+    );
+    if (hasAi && ai) {
+      next[convId] = { ...cur, ai };
+    } else if (cur.text || cur.reuse) {
+      next[convId] = { text: cur.text, ...(cur.reuse ? { reuse: cur.reuse } : {}) };
+    } else {
+      delete next[convId];
+    }
     return next;
   });
 }

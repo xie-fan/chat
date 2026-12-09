@@ -47,6 +47,8 @@ pub type SyncReplyTriggerFn = Arc<dyn Fn(PendingReply) -> BoxFuture<'static, ()>
 pub type SyncApprovalTriggerFn =
     Arc<dyn Fn(ApprovalRequest) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type FetchRecentFn = Arc<dyn Fn(String, usize) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
+pub type FetchMessagesByIdsFn =
+    Arc<dyn Fn(String, Vec<String>) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
 pub type DelegateFn =
     Arc<dyn Fn(ToolCallContext, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
 pub type DelegationDoneFn = Arc<
@@ -61,6 +63,7 @@ pub struct EngineBridge {
     pub on_sync_reply: Option<SyncReplyTriggerFn>,
     pub on_sync_approval: Option<SyncApprovalTriggerFn>,
     pub fetch_recent: Option<FetchRecentFn>,
+    pub fetch_messages_by_ids: Option<FetchMessagesByIdsFn>,
     pub delegate_supervisor: Option<DelegateFn>,
     pub on_delegation_done: Option<DelegationDoneFn>,
 }
@@ -1129,8 +1132,16 @@ impl SupervisorEngine {
         }
 
         let recent_lines = self.fetch_recent_lines(&req.conversation_id, 16).await;
-        let cold_prompt = self.build_cold_prompt(&cfg, &req, &recent_lines);
-        let warm_prompt = self.build_warm_prompt(&req);
+        let resolved_refs = match req.ai_context.as_ref() {
+            Some(ctx) if !ctx.referenced_message_ids.is_empty() => {
+                self.resolve_referenced_messages(&req.conversation_id, &ctx.referenced_message_ids)
+                    .await
+            }
+            _ => HashMap::new(),
+        };
+        let cold_prompt =
+            self.build_cold_prompt_with_refs(&cfg, &req, &recent_lines, &resolved_refs);
+        let warm_prompt = self.build_warm_prompt_with_refs(&req, &resolved_refs);
         let tool_ctx = ToolCallContext {
             brain_run_id: brain_run_id.clone(),
             conversation_id: req.conversation_id.clone(),
@@ -1547,11 +1558,67 @@ impl SupervisorEngine {
             .collect()
     }
 
+    async fn resolve_referenced_messages(
+        &self,
+        conv_id: &str,
+        ids: &[String],
+    ) -> HashMap<String, (String, String)> {
+        let mut out: HashMap<String, (String, String)> = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let fetch_fn = { self.bridge.lock().unwrap().fetch_messages_by_ids.clone() };
+        if let Some(f) = fetch_fn {
+            if let Some(items) = f(conv_id.to_string(), ids.to_vec()).await {
+                for m in items {
+                    if !m["deleted_at"].is_null() {
+                        continue;
+                    }
+                    let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let sender = m["sender_name"]
+                        .as_str()
+                        .or_else(|| m["sender_username"].as_str())
+                        .unwrap_or("用户")
+                        .to_string();
+                    let content = m["content"].as_str().unwrap_or("").trim().to_string();
+                    if !content.is_empty() {
+                        out.insert(id.to_string(), (sender, content));
+                    }
+                }
+            }
+        }
+        if ids.iter().any(|id| !out.contains_key(id)) {
+            let cached = self
+                .store
+                .list_cached_messages(conv_id, 200)
+                .unwrap_or_default();
+            for cm in cached {
+                if !out.contains_key(&cm.id) && !cm.content.trim().is_empty() {
+                    out.insert(cm.id, (cm.sender_name, cm.content));
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
     fn build_cold_prompt(
         &self,
         cfg: &SupervisorLocalConfig,
         req: &WakeupRequest,
         recent_lines: &[String],
+    ) -> String {
+        self.build_cold_prompt_with_refs(cfg, req, recent_lines, &HashMap::new())
+    }
+
+    fn build_cold_prompt_with_refs(
+        &self,
+        cfg: &SupervisorLocalConfig,
+        req: &WakeupRequest,
+        recent_lines: &[String],
+        resolved_refs: &HashMap<String, (String, String)>,
     ) -> String {
         let mut s = String::new();
         s.push_str("你是本机「机器主管 (Machine Supervisor)」，运行在用户的宿主机上，通过 `chat-supervisor` MCP 工具协调本地子代理完成任务并向用户简洁汇报。\n");
@@ -1605,11 +1672,20 @@ impl SupervisorEngine {
             }
             s.push('\n');
         }
-        s.push_str(&self.build_warm_prompt(req));
+        s.push_str(&self.build_warm_prompt_with_refs(req, resolved_refs));
         s
     }
 
+    #[allow(dead_code)]
     fn build_warm_prompt(&self, req: &WakeupRequest) -> String {
+        self.build_warm_prompt_with_refs(req, &HashMap::new())
+    }
+
+    fn build_warm_prompt_with_refs(
+        &self,
+        req: &WakeupRequest,
+        resolved_refs: &HashMap<String, (String, String)>,
+    ) -> String {
         let mut base = match req.trigger_kind.as_str() {
             "subagent_done" => format!("## 子代理完成事件\n{}\n请整理简洁准确的中文结论回复用户（带上相关 `subagent_run_ids`）。", req.content),
             "approval_resolved" => format!("## 审批结果事件\n{}", req.content),
@@ -1660,10 +1736,17 @@ impl SupervisorEngine {
                 ctx_lines.push(format!("- 权限策略: {pp}"));
             }
             if !ai_ctx.referenced_message_ids.is_empty() {
-                let cached = self
-                    .store
-                    .list_cached_messages(&req.conversation_id, 200)
-                    .unwrap_or_default();
+                let need_cache = ai_ctx
+                    .referenced_message_ids
+                    .iter()
+                    .any(|mid| !resolved_refs.contains_key(mid));
+                let cached = if need_cache {
+                    self.store
+                        .list_cached_messages(&req.conversation_id, 200)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let by_id: HashMap<&str, _> =
                     cached.iter().map(|m| (m.id.as_str(), m)).collect();
                 ctx_lines.push(format!(
@@ -1671,7 +1754,10 @@ impl SupervisorEngine {
                     ai_ctx.referenced_message_ids.len()
                 ));
                 for mid in &ai_ctx.referenced_message_ids {
-                    if let Some(cm) = by_id.get(mid.as_str()) {
+                    if let Some((sender_name, content)) = resolved_refs.get(mid.as_str()) {
+                        let snippet: String = content.chars().take(400).collect();
+                        ctx_lines.push(format!("  * [{}] {}: {}", mid, sender_name, snippet));
+                    } else if let Some(cm) = by_id.get(mid.as_str()) {
                         let snippet: String = cm.content.chars().take(400).collect();
                         ctx_lines.push(format!("  * [{}] {}: {}", mid, cm.sender_name, snippet));
                     } else {
@@ -1702,29 +1788,36 @@ impl SupervisorEngine {
             .ok_or_else(|| "缺少 prompt".to_string())?
             .to_string();
 
-        // 1. 解析身份（按 identity_id 或 identity_name；缺省时回退到用户勾选的 ai_context）
-        let req_identity_id = args["identity_id"]
+        // 1. 解析身份（按 identity_id 或 identity_name；仅当两者都未显式传入时回退到用户勾选的 ai_context）
+        let explicit_identity_id = args["identity_id"]
             .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                ctx.ai_context
+            .filter(|s| !s.is_empty());
+        let explicit_identity_name = args["identity_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (req_identity_id, req_identity_name) =
+            if explicit_identity_id.is_some() || explicit_identity_name.is_some() {
+                (explicit_identity_id, explicit_identity_name)
+            } else {
+                let ctx_id = ctx
+                    .ai_context
                     .as_ref()
                     .and_then(|c| c.identity_id.as_deref())
-            });
-        let req_identity_name = args["identity_name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if req_identity_id.is_some() {
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ctx_name = if ctx_id.is_some() {
                     None
                 } else {
                     ctx.ai_context
                         .as_ref()
                         .and_then(|c| c.identity_name.as_deref())
-                }
-            });
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                (ctx_id, ctx_name)
+            };
         let identity: Option<SubagentIdentity> = if let Some(iid) = req_identity_id {
             match self.store.get_identity(iid)? {
                 Some(it) => {
@@ -1908,21 +2001,23 @@ impl SupervisorEngine {
             .map(|i| i.permission_policy.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto_read".into());
-        let requested_policy = args["permission_policy"]
+        let user_turn_policy = ctx
+            .ai_context
+            .as_ref()
+            .and_then(|c| c.permission_policy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tool_requested_policy = args["permission_policy"]
             .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                ctx.ai_context
-                    .as_ref()
-                    .and_then(|c| c.permission_policy.as_deref())
-            });
-        // 权限策略只能收紧、绝不允许模型放宽超过身份配置（ask < auto_read < allow_all）。
-        let mut perm_policy = clamp_permission_policy(requested_policy, &identity_policy);
-        // 安全降级：仅当本地 allow_all_local 开启时允许 allow_all
-        if perm_policy == "allow_all" && !local_policy.allow_all_local {
-            perm_policy = "auto_read".into();
-        }
+            .filter(|s| !s.is_empty());
+        // 合并本地策略、身份策略、用户本轮选择（硬上限）与工具请求，取最严格的一项（ask < auto_read < allow_all）。
+        let perm_policy = resolve_effective_permission_policy(
+            local_policy.allow_all_local,
+            &identity_policy,
+            user_turn_policy,
+            tool_requested_policy,
+        );
         let identity_name = identity
             .as_ref()
             .map(|i| i.name.clone())
@@ -2246,14 +2341,23 @@ impl SupervisorEngine {
         self.emit_local(json!({ "type": "subagent_turn", "run_id": run_id, "turn": turn }));
 
         let local_policy = self.store.local_policy().unwrap_or_default();
-        let mut perm_policy = identity
+        let identity_policy = identity
             .as_ref()
-            .map(|i| i.permission_policy.clone())
+            .map(|i| i.permission_policy.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto_read".into());
-        if perm_policy == "allow_all" && !local_policy.allow_all_local {
-            perm_policy = "auto_read".into();
-        }
+        let user_turn_policy = ctx_opt
+            .as_ref()
+            .and_then(|c| c.ai_context.as_ref())
+            .and_then(|a| a.permission_policy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let perm_policy = resolve_effective_permission_policy(
+            local_policy.allow_all_local,
+            &identity_policy,
+            user_turn_policy,
+            None,
+        );
         let custom_mcp = identity
             .map(|i| i.custom_mcp_servers)
             .unwrap_or_default();
@@ -3795,7 +3899,14 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
     }
 }
 
-fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> String {
+/// 合并本地策略、身份策略、用户本轮选择与工具显式请求，取最严格的一项（ask < auto_read < allow_all）。
+/// 任何未知或空值都会被忽略，绝不允许借未知值放宽权限。
+fn resolve_effective_permission_policy(
+    allow_all_local: bool,
+    identity_policy: &str,
+    user_turn_policy: Option<&str>,
+    tool_requested_policy: Option<&str>,
+) -> String {
     fn rank(p: &str) -> u8 {
         match p {
             "ask" => 0,
@@ -3804,22 +3915,29 @@ fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> St
             _ => 1,
         }
     }
-    let id_norm = match identity_policy {
-        "ask" | "auto_read" | "allow_all" => identity_policy,
-        _ => "auto_read",
-    };
-    let Some(req) = requested else {
-        return id_norm.to_string();
-    };
-    let req_norm = match req {
-        "ask" | "auto_read" | "allow_all" => req,
-        _ => return id_norm.to_string(),
-    };
-    if rank(req_norm) <= rank(id_norm) {
-        req_norm.to_string()
-    } else {
-        id_norm.to_string()
+    fn parse_valid(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "ask" => Some("ask"),
+            "auto_read" => Some("auto_read"),
+            "allow_all" => Some("allow_all"),
+            _ => None,
+        }
     }
+    let mut effective = parse_valid(identity_policy).unwrap_or("auto_read");
+    if !allow_all_local && rank(effective) > rank("auto_read") {
+        effective = "auto_read";
+    }
+    if let Some(u) = user_turn_policy.and_then(parse_valid) {
+        if rank(u) < rank(effective) {
+            effective = u;
+        }
+    }
+    if let Some(t) = tool_requested_policy.and_then(parse_valid) {
+        if rank(t) < rank(effective) {
+            effective = t;
+        }
+    }
+    effective.to_string()
 }
 
 fn sync_bound_source_server_id(store: &HostStore, run: &mut SubagentRun) {
@@ -5877,6 +5995,250 @@ rl.on('line', (line) => {
         assert!(prompt.contains("林薇"));
         assert!(prompt.contains("并发竞态"));
         assert!(prompt.contains("msg-missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_effective_permission_policy_enforces_strictest_ceiling() {
+        // 1. 本地关闭 allow_all_local 时，即使身份/本轮/工具全选 allow_all，也会被压到 auto_read
+        assert_eq!(
+            resolve_effective_permission_policy(
+                false,
+                "allow_all",
+                Some("allow_all"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 2. 用户本轮选 ask 是硬上限：即使本地开启 allow_all、身份 allow_all、工具请求 allow_all，仍必须为 ask
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("ask"),
+                Some("allow_all"),
+            ),
+            "ask"
+        );
+        // 3. 用户本轮选 auto_read，工具请求 allow_all，仍被用户本轮上限压到 auto_read
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("auto_read"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 4. 用户本轮选 allow_all，但身份仅允许 auto_read：不得放宽超过身份策略
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "auto_read",
+                Some("allow_all"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 5. 身份为 ask 时，无论本轮和工具怎么请求都必须是 ask
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "ask",
+                Some("allow_all"),
+                Some("auto_read"),
+            ),
+            "ask"
+        );
+        // 6. 工具可以在本地/身份/本轮允许范围内进一步收紧
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("auto_read"),
+                Some("ask"),
+            ),
+            "ask"
+        );
+        // 7. 全部允许且本地开启 allow_all_local 时才允许 allow_all
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("allow_all"),
+                None,
+            ),
+            "allow_all"
+        );
+        // 8. 非法策略字符串不能放宽权限，被忽略
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "auto_read",
+                Some("yolo"),
+                Some("admin"),
+            ),
+            "auto_read"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_referenced_messages_prefers_server_and_falls_back_to_cache() {
+        let dir = std::env::temp_dir().join(format!("chat-ref-msg-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store);
+
+        // 本地缓存里只有 msg-cached（例如离线或曾进过收件箱的消息）
+        eng.store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "msg-cached".into(),
+                conversation_id: "c-group".into(),
+                seq: 10,
+                sender_id: "u1".into(),
+                sender_name: "本地缓存发送者".into(),
+                content: "本地缓存正文".into(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        // 服务端返回普通群消息 msg-server（从未进过主管收件箱，缓存里没有）
+        eng.set_bridge(EngineBridge {
+            fetch_messages_by_ids: Some(Arc::new(|_conv_id, _ids| {
+                Box::pin(async move {
+                    Some(vec![json!({
+                        "id": "msg-server",
+                        "sender_name": "普通群成员",
+                        "content": "这是从未 @ 主管的普通群消息正文",
+                        "deleted_at": null
+                    })])
+                })
+            })),
+            ..Default::default()
+        });
+
+        let ids = vec![
+            "msg-server".to_string(),
+            "msg-cached".to_string(),
+            "msg-gone".to_string(),
+        ];
+        let resolved = eng.resolve_referenced_messages("c-group", &ids).await;
+        assert_eq!(
+            resolved.get("msg-server").map(|(s, c)| (s.as_str(), c.as_str())),
+            Some(("普通群成员", "这是从未 @ 主管的普通群消息正文"))
+        );
+        assert_eq!(
+            resolved.get("msg-cached").map(|(s, c)| (s.as_str(), c.as_str())),
+            Some(("本地缓存发送者", "本地缓存正文"))
+        );
+        assert!(!resolved.contains_key("msg-gone"));
+
+        let req = WakeupRequest {
+            conversation_id: "c-group".into(),
+            conv_type: "group".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-ref".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "请总结引用消息".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+            ai_context: Some(crate::tools::AiContext {
+                referenced_message_ids: ids,
+                ..Default::default()
+            }),
+        };
+        let prompt = eng.build_warm_prompt_with_refs(&req, &resolved);
+        assert!(prompt.contains("普通群成员"));
+        assert!(prompt.contains("从未 @ 主管的普通群消息正文"));
+        assert!(prompt.contains("本地缓存正文"));
+        assert!(prompt.contains("message_id=msg-gone"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_explicit_identity_name_overrides_ai_context_identity_id() {
+        let dir = std::env::temp_dir().join(format!("chat-id-override-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store);
+
+        eng.store
+            .upsert_agent(&crate::store::LocalAgent {
+                id: "ag-ovr".into(),
+                name: "TestAgent".into(),
+                cmd: "echo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&crate::store::ModelProfile {
+                id: "prof-ovr".into(),
+                name: "Default".into(),
+                agent_id: "ag-ovr".into(),
+                model: "test-model".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-a".into(),
+                name: "Coder".into(),
+                mode: "write".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-ovr".into(),
+                    preference: "code".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-b".into(),
+                name: "Reviewer".into(),
+                mode: "read".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-ovr".into(),
+                    preference: "review".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-1".into(),
+            conversation_id: "c-1".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "host-id-ovr".into(),
+            ai_context: Some(crate::tools::AiContext {
+                identity_id: Some("id-a".into()),
+                identity_name: Some("Coder".into()),
+                ..Default::default()
+            }),
+        };
+
+        // 工具显式传 identity_name="Reviewer"，不得被 ai_context 中的 identity_id="id-a" 污染成冲突错误
+        let err = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({
+                    "prompt": "review",
+                    "identity_name": "Reviewer"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("不一致"),
+            "explicit identity_name should not conflict with ai_context.identity_id, got: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

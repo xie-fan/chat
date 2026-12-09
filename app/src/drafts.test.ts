@@ -130,3 +130,68 @@ describe("unsentText：发送完成只清已发出的部分", () => {
   it("改过已发内容 → 原样保留", () => expect(unsentText("hell0", "hello")).toBe("hell0"));
   it("只发附件（无文字）→ 不动输入框", () => expect(unsentText("typing", "")).toBe("typing"));
 });
+
+describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
+  it("保存与恢复项目/身份/模型/思考/权限/引用消息，换会话不丢失", () => {
+    const st = memStorage();
+    writeDrafts(st, A, "u1", {
+      c1: {
+        text: "请帮我检查",
+        ai: {
+          project_id: "p-chat",
+          identity_id: "id-rev",
+          model_override: "claude-3.7-sonnet",
+          thinking_level: "high",
+          permission_policy: "ask",
+          referenced_messages: [{ id: "m1", sender_name: "林薇", content: "并发锁粒度" }],
+        },
+      },
+      c2: { text: "纯文本仍兼容旧格式" },
+    });
+    const raw = JSON.parse(st.raw.get(draftsKey(A, "u1"))!);
+    expect(raw.c2).toBe("纯文本仍兼容旧格式");
+    expect(readDrafts(st, A, "u1").c1).toEqual({
+      text: "请帮我检查",
+      ai: {
+        project_id: "p-chat",
+        identity_id: "id-rev",
+        model_override: "claude-3.7-sonnet",
+        thinking_level: "high",
+        permission_policy: "ask",
+        referenced_messages: [{ id: "m1", sender_name: "林薇", content: "并发锁粒度" }],
+      },
+    });
+  });
+
+  it("仅选了引用或模型（无文字）也能保留草稿条目，并过滤非法权限策略", () => {
+    const st = memStorage({
+      [draftsKey(A, "u1")]: JSON.stringify({
+        c1: {
+          text: "",
+          ai: {
+            model_override: "gpt-5",
+            permission_policy: "invalid",
+            referenced_messages: [
+              { id: "m1", sender_name: "A", content: "hi" },
+              { id: "m1", sender_name: "A", content: "dup" },
+            ],
+          },
+        },
+      }),
+    });
+    expect(readDrafts(st, A, "u1").c1).toEqual({
+      text: "",
+      ai: {
+        model_override: "gpt-5",
+        referenced_messages: [{ id: "m1", sender_name: "A", content: "hi" }],
+      },
+    });
+  });
+
+  it("clearReuseOnAck 与 failReuseSend 均保留草稿中的 ai 选择", () => {
+    const ai = { model_override: "claude-3.7-sonnet", permission_policy: "ask" as const };
+    const d0 = { c1: { text: "", reuse: reuse(), ai } };
+    expect(clearReuseOnAck(d0, "c1", "att1").c1).toEqual({ text: "", ai });
+    expect(failReuseSend(d0, "c1", "att1", "重试").c1.ai).toEqual(ai);
+  });
+});

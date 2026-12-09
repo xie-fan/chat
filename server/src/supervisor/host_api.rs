@@ -37,6 +37,10 @@ struct RecentQuery {
     limit: Option<i64>,
 }
 #[derive(Deserialize)]
+struct MessagesByIdsQuery {
+    ids: Option<String>,
+}
+#[derive(Deserialize)]
 struct ApprovalReq {
     id: Option<Uuid>,
     conversation_id: Uuid,
@@ -219,6 +223,39 @@ async fn recent_messages(
             q.limit.unwrap_or(16).clamp(1, 50),
         )
         .await?,
+    ))
+}
+
+async fn messages_by_ids_for_host(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<MessagesByIdsQuery>,
+) -> AppResult<Json<Vec<crate::model::MessageView>>> {
+    let (_, sup) = require_active_host_supervisor(&st, &headers).await?;
+    if domain::membership(&st.pool, id, sup.bot_user_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::forbidden("supervisor is not a member"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let uuids: Vec<Uuid> = q
+        .ids
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| Uuid::parse_str(s).ok())
+        .filter(|u| seen.insert(*u))
+        .take(20)
+        .collect();
+    if uuids.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    Ok(Json(
+        domain::messages_by_ids(&st.pool, id, sup.bot_user_id, &uuids).await?,
     ))
 }
 
@@ -656,6 +693,10 @@ pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/messages", post(post_host_message))
         .route("/conversations/{id}/recent", get(recent_messages))
+        .route(
+            "/conversations/{id}/messages",
+            get(messages_by_ids_for_host),
+        )
         .route("/approvals", post(create_approval))
         .route("/approvals/{id}/resolve", post(resolve_approval_from_host))
         .route("/delegations", post(create_delegation))

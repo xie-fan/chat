@@ -16,6 +16,7 @@ import {
   pushToast,
   replyPreview,
   setDraft,
+  setDraftAi,
   setDraftReuse,
   setState,
   upsertMessage,
@@ -25,7 +26,7 @@ import { isLocalAcpHost, isLocalSupervisorDm } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
-import { unsentText, type DraftReuse } from "../../drafts";
+import { unsentText, type DraftAiRefMsg, type DraftReuse } from "../../drafts";
 import { isLinuxDesktop, isManagedFileDrag, listenForNativeDrops, readNativeDropFile, takeNativeDropLink } from "../../fileDrop";
 import {
   REEDIT_WINDOW_MS,
@@ -183,6 +184,7 @@ import {
   MAX_AI_REFERENCED_MESSAGES,
   PERMISSION_OPTIONS,
   renderTemplateBody,
+  resolveSlashReplacementRange,
   THINKING_OPTIONS,
   upsertPromptTemplate,
   type PromptTemplate,
@@ -386,6 +388,14 @@ export default function ChatView() {
       ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
       : null;
   const isLocalSupDm = Boolean(activeConvObj && isLocalSupervisorDm(activeConvObj.id));
+  const activeSupervisorTarget: { bot_user_id: string; username: string } | null = activeSupervisor
+    ? { bot_user_id: activeSupervisor.bot_user_id, username: activeSupervisor.username }
+    : activeConvObj?.kind === "dm" && activeConvObj.peer && isSupervisorUser(activeConvObj.peer)
+      ? { bot_user_id: activeConvObj.peer.id, username: activeConvObj.peer.username }
+      : (() => {
+          const supMember = members.find((m) => isSupervisorUser(m.user))?.user;
+          return supMember ? { bot_user_id: supMember.id, username: supMember.username } : null;
+        })();
   const activeConvHasSupervisor = Boolean(
     activeConvObj &&
       (activeSupervisor ||
@@ -496,20 +506,42 @@ export default function ChatView() {
   };
 
   const [cancellingBrain, setCancellingBrain] = useState(false);
-  const [starterSummary, setStarterSummary] = useState<SupervisorSummaryView | null>(null);
-  // 内联 AI 上下文条状态（按会话切换重置，仅主管会话可见与随消息发送）
-  const [aiProjectId, setAiProjectId] = useState("");
-  const [aiIdentityId, setAiIdentityId] = useState("");
-  const [aiModelOverride, setAiModelOverride] = useState("");
-  const [aiThinkingLevel, setAiThinkingLevel] = useState("");
-  const [aiPermissionPolicy, setAiPermissionPolicy] = useState<"" | "ask" | "auto_read" | "allow_all">("");
-  const [aiRefMsgs, setAiRefMsgs] = useState<MessageView[]>([]);
+  // 按主管 bot_user_id 隔离项目与身份候选，切换主管/离线时不串数据
+  const [starterSummaryBySup, setStarterSummaryBySup] = useState<
+    Record<string, SupervisorSummaryView | null>
+  >({});
+  const activeSupervisorKey = activeSupervisor?.bot_user_id ?? null;
+  const starterSummary = activeSupervisorKey ? (starterSummaryBySup[activeSupervisorKey] ?? null) : null;
+  // 内联 AI 上下文条状态（随会话草稿持久化，切换会话自动保存/恢复）
+  const [aiProjectId, setAiProjectId] = useState(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.project_id ?? "") : "",
+  );
+  const [aiIdentityId, setAiIdentityId] = useState(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.identity_id ?? "") : "",
+  );
+  const [aiModelOverride, setAiModelOverride] = useState(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.model_override ?? "") : "",
+  );
+  const [aiThinkingLevel, setAiThinkingLevel] = useState(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.thinking_level ?? "") : "",
+  );
+  const [aiPermissionPolicy, setAiPermissionPolicy] = useState<
+    "" | "ask" | "auto_read" | "allow_all"
+  >(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.permission_policy ?? "") : "",
+  );
+  const [aiRefMsgs, setAiRefMsgs] = useState<DraftAiRefMsg[]>(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.referenced_messages ?? []) : [],
+  );
   // `/` 斜杠指令与模板库面板状态
   const [slash, setSlash] = useState<{ start: number; query: string } | null>(null);
   const [slashTab, setSlashTab] = useState<"templates" | "commands">("templates");
   const [slashIdx, setSlashIdx] = useState(0);
   const [showTemplates, setShowTemplates] = useState(false);
-  const [templates, setTemplates] = useState<PromptTemplate[]>(() => loadPromptTemplates());
+  const tplScope = { scope: serverScope(), userId: s.me?.id };
+  const [templates, setTemplates] = useState<PromptTemplate[]>(() =>
+    loadPromptTemplates({ scope: serverScope(), userId: getState().me?.id }),
+  );
   const [editingTpl, setEditingTpl] = useState<{
     id?: string;
     title: string;
@@ -520,13 +552,20 @@ export default function ChatView() {
   const aiProjectRef = useRef<HTMLSelectElement>(null);
   const aiModelRef = useRef<HTMLInputElement>(null);
 
+  // 按服务器和账号隔离自定义模板：切换账号或服务器后重新加载
   useEffect(() => {
-    setAiProjectId("");
-    setAiIdentityId("");
-    setAiModelOverride("");
-    setAiThinkingLevel("");
-    setAiPermissionPolicy("");
-    setAiRefMsgs([]);
+    setTemplates(loadPromptTemplates({ scope: serverScope(), userId: s.me?.id }));
+  }, [s.me?.id]);
+
+  // 切换会话时从草稿恢复结构化 AI 选择（项目/身份/模型/思考/权限/引用消息）
+  useEffect(() => {
+    const saved = s.activeConv ? getState().drafts[s.activeConv]?.ai : undefined;
+    setAiProjectId(saved?.project_id ?? "");
+    setAiIdentityId(saved?.identity_id ?? "");
+    setAiModelOverride(saved?.model_override ?? "");
+    setAiThinkingLevel(saved?.thinking_level ?? "");
+    setAiPermissionPolicy(saved?.permission_policy ?? "");
+    setAiRefMsgs(saved?.referenced_messages ?? []);
     setSlash(null);
     setShowTemplates(false);
     setEditingTpl(null);
@@ -538,10 +577,10 @@ export default function ChatView() {
 
   useEffect(() => {
     if (!activeConvObj || !activeSupervisor) {
-      setStarterSummary(null);
       return;
     }
     let cancelled = false;
+    const supKey = activeSupervisor.bot_user_id;
     const localHost = isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
     if (localHost) {
       void Promise.all([
@@ -556,62 +595,69 @@ export default function ChatView() {
           if (cancelled) return;
           const profMap = new Map((profRes.list ?? []).map((p) => [p.id, p]));
           const agMap = new Map(s.localAgents.map((a) => [a.id, a]));
-          setStarterSummary({
-            host_online: true,
-            identities: ids.map((it) => {
-              const bound = (it.profiles ?? []).map((b, idx) => {
-                const p = profMap.get(b.profile_id);
-                const ag = p ? agMap.get(p.agent_id) : undefined;
+          setStarterSummaryBySup((cur) => ({
+            ...cur,
+            [supKey]: {
+              host_online: true,
+              identities: ids.map((it) => {
+                const bound = (it.profiles ?? []).map((b, idx) => {
+                  const p = profMap.get(b.profile_id);
+                  const ag = p ? agMap.get(p.agent_id) : undefined;
+                  return {
+                    order: idx + 1,
+                    profile_id: b.profile_id,
+                    profile_name: p?.name ?? b.profile_id,
+                    agent_name: ag?.name ?? null,
+                    agent_preset: ag?.preset ?? null,
+                    supports_mcp: ag?.supports_mcp,
+                    model: p ? p.model || ag?.default_model || "" : "",
+                    thinking_level: p?.thinking_level || "",
+                    preference: b.preference,
+                  };
+                });
+                const primary = bound[0];
+                const primaryResolved = Boolean(primary && profRes.ok && profMap.has(primary.profile_id));
+                const legacyAg = !primaryResolved && it.agent_id ? agMap.get(it.agent_id) : undefined;
                 return {
-                  order: idx + 1,
-                  profile_id: b.profile_id,
-                  profile_name: p?.name ?? b.profile_id,
-                  agent_name: ag?.name ?? null,
-                  agent_preset: ag?.preset ?? null,
-                  supports_mcp: ag?.supports_mcp,
-                  model: p ? p.model || ag?.default_model || "" : "",
-                  thinking_level: p?.thinking_level || "",
-                  preference: b.preference,
+                  id: it.id,
+                  name: it.name,
+                  description: it.description,
+                  agent_name: primaryResolved ? primary.agent_name : (legacyAg?.name ?? primary?.agent_name ?? null),
+                  agent_preset: primaryResolved ? primary.agent_preset : (legacyAg?.preset ?? primary?.agent_preset ?? null),
+                  model: (primaryResolved ? primary.model : "") || it.model || legacyAg?.default_model || "",
+                  thinking_level: (primaryResolved ? primary.thinking_level : "") || it.thinking_level,
+                  profiles: bound,
+                  mode: it.mode,
+                  permission_policy: it.permission_policy,
+                  use_worktree: it.use_worktree,
+                  mcp_count: it.custom_mcp_servers?.length ?? 0,
                 };
-              });
-              const primary = bound[0];
-              const primaryResolved = Boolean(primary && profRes.ok && profMap.has(primary.profile_id));
-              const legacyAg = !primaryResolved && it.agent_id ? agMap.get(it.agent_id) : undefined;
-              return {
-                id: it.id,
-                name: it.name,
-                description: it.description,
-                agent_name: primaryResolved ? primary.agent_name : (legacyAg?.name ?? primary?.agent_name ?? null),
-                agent_preset: primaryResolved ? primary.agent_preset : (legacyAg?.preset ?? primary?.agent_preset ?? null),
-                model: (primaryResolved ? primary.model : "") || it.model || legacyAg?.default_model || "",
-                thinking_level: (primaryResolved ? primary.thinking_level : "") || it.thinking_level,
-                profiles: bound,
-                mode: it.mode,
-                permission_policy: it.permission_policy,
-                use_worktree: it.use_worktree,
-                mcp_count: it.custom_mcp_servers?.length ?? 0,
-              };
-            }),
-            projects: projs.map((p) => ({
-              id: p.id,
-              name: p.name,
-              description: p.description,
-              is_favorite: p.is_favorite,
-            })),
-            scan_roots_count: 0,
-            schedules: [],
-            permission_rules: [],
-            agent_count: s.localAgents.length,
-          });
+              }),
+              projects: projs.map((p) => ({
+                id: p.id,
+                name: p.name,
+                description: p.description,
+                is_favorite: p.is_favorite,
+              })),
+              scan_roots_count: 0,
+              schedules: [],
+              permission_rules: [],
+              agent_count: s.localAgents.length,
+            },
+          }));
         })
         .catch(() => {});
     } else if (activeSupervisor.host_online) {
       void supervisors
         .summary(activeSupervisor.bot_user_id)
         .then((sum) => {
-          if (!cancelled) setStarterSummary(sum);
+          if (!cancelled) {
+            setStarterSummaryBySup((cur) => ({ ...cur, [supKey]: sum }));
+          }
         })
         .catch(() => {});
+    } else {
+      setStarterSummaryBySup((cur) => ({ ...cur, [supKey]: null }));
     }
     return () => {
       cancelled = true;
@@ -1781,19 +1827,51 @@ export default function ChatView() {
     }
   };
 
+  const isActiveSupervisorLocal = Boolean(
+    activeSupervisor && isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id),
+  );
   const aiProjects = starterSummary?.projects ?? [];
   const aiIdentities = starterSummary?.identities ?? [];
   const aiModelOptions = Array.from(
     new Set([
       ...aiIdentities.map((it) => it.model).filter(Boolean),
       ...aiIdentities.flatMap((it) => (it.profiles ?? []).map((p) => p.model).filter(Boolean)),
-      ...s.modelProfiles.map((p) => p.model).filter(Boolean),
-      ...s.localAgents.map((a) => a.default_model ?? "").filter(Boolean),
+      ...(isActiveSupervisorLocal
+        ? [
+            ...s.modelProfiles.map((p) => p.model).filter(Boolean),
+            ...s.localAgents.map((a) => a.default_model ?? "").filter(Boolean),
+          ]
+        : []),
     ]),
   );
 
   const selectedAiProject = aiProjects.find((p) => p.id === aiProjectId) ?? null;
   const selectedAiIdentity = aiIdentities.find((it) => it.id === aiIdentityId) ?? null;
+
+  const syncAiDraft = (patch: {
+    projectId?: string;
+    identityId?: string;
+    modelOverride?: string;
+    thinkingLevel?: string;
+    permissionPolicy?: "" | "ask" | "auto_read" | "allow_all";
+    refMsgs?: DraftAiRefMsg[];
+  }) => {
+    const project_id = (patch.projectId ?? aiProjectId).trim() || undefined;
+    const identity_id = (patch.identityId ?? aiIdentityId).trim() || undefined;
+    const model_override = (patch.modelOverride ?? aiModelOverride).trim() || undefined;
+    const thinking_level = (patch.thinkingLevel ?? aiThinkingLevel).trim() || undefined;
+    const pp = patch.permissionPolicy ?? aiPermissionPolicy;
+    const permission_policy = pp || undefined;
+    const referenced_messages = patch.refMsgs ?? aiRefMsgs;
+    setDraftAi(conv.id, {
+      ...(project_id ? { project_id } : {}),
+      ...(identity_id ? { identity_id } : {}),
+      ...(model_override ? { model_override } : {}),
+      ...(thinking_level ? { thinking_level } : {}),
+      ...(permission_policy ? { permission_policy } : {}),
+      ...(referenced_messages.length > 0 ? { referenced_messages } : {}),
+    });
+  };
 
   const buildCurrentAiContext = (): AiContext | null => {
     if (!activeConvHasSupervisor) return null;
@@ -1812,23 +1890,39 @@ export default function ChatView() {
   const askSupervisorAbout = (m: MessageView) => {
     if (!activeConvHasSupervisor || readonly) return;
     const { items } = capReferencedMessages([m]);
-    setAiRefMsgs(items);
-    const supIsAuthor = activeSupervisor?.bot_user_id === m.sender_id;
+    const refItems: DraftAiRefMsg[] = items.map((x) => ({
+      id: x.id,
+      sender_name: x.sender_name,
+      content: x.content.slice(0, 400),
+    }));
+    setAiRefMsgs(refItems);
+    syncAiDraft({ refMsgs: refItems });
+    const supIsAuthor = activeSupervisorTarget?.bot_user_id === m.sender_id;
+    const wasEditing = Boolean(getState().editingMessage);
+    let restoredBase: string | null = null;
+    if (wasEditing) {
+      draftRevision.current++;
+      restoredBase = draftBeforeEdit.current;
+      draftBeforeEdit.current = "";
+    }
     if (conv.kind === "group" && supIsAuthor) {
       setState({ replyingTo: m, editingMessage: null });
+    } else if (wasEditing) {
+      setState({ editingMessage: null });
     }
     const mentionPrefix =
-      conv.kind === "group" && !supIsAuthor && activeSupervisor?.username
-        ? `@${activeSupervisor.username} `
+      conv.kind === "group" && !supIsAuthor && activeSupervisorTarget?.username
+        ? `@${activeSupervisorTarget.username} `
         : "";
     setText((cur) => {
-      const trimmed = cur.trim();
+      const base = restoredBase ?? cur;
+      const trimmed = base.trim();
       const next = trimmed
         ? mentionPrefix && !trimmed.includes(mentionPrefix.trim())
-          ? `${mentionPrefix}${cur}`
-          : cur
+          ? `${mentionPrefix}${base}`
+          : base
         : `${mentionPrefix}请结合这条消息帮我分析/说明：`;
-      if (!s.editingMessage) setDraft(conv.id, next);
+      setDraft(conv.id, next);
       return next;
     });
     setSlash(null);
@@ -1848,15 +1942,26 @@ export default function ChatView() {
     if (capped) {
       showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
     }
+    if (getState().editingMessage) {
+      draftRevision.current++;
+      draftBeforeEdit.current = "";
+      setState({ editingMessage: null });
+    }
     setMs(null);
-    setAiRefMsgs(items);
+    const refItems: DraftAiRefMsg[] = items.map((x) => ({
+      id: x.id,
+      sender_name: x.sender_name,
+      content: x.content.slice(0, 400),
+    }));
+    setAiRefMsgs(refItems);
+    syncAiDraft({ refMsgs: refItems });
     const mentionPrefix =
-      conv.kind === "group" && activeSupervisor?.username
-        ? `@${activeSupervisor.username} `
+      conv.kind === "group" && activeSupervisorTarget?.username
+        ? `@${activeSupervisorTarget.username} `
         : "";
     const prompt = `${mentionPrefix}请总结以上 ${items.length} 条消息的核心结论、关键风险与后续待办。`;
     setText(prompt);
-    if (!s.editingMessage) setDraft(conv.id, prompt);
+    setDraft(conv.id, prompt);
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
@@ -1877,12 +1982,21 @@ export default function ChatView() {
       coder: coderName,
       reviewer: reviewerName,
     });
+    let nextPerm = aiPermissionPolicy;
+    let nextIdentity = aiIdentityId;
     if (tpl.defaultPermission && !aiPermissionPolicy) {
-      setAiPermissionPolicy(tpl.defaultPermission);
+      nextPerm = tpl.defaultPermission;
+      setAiPermissionPolicy(nextPerm);
     }
     if (tpl.preferReadIdentity && !aiIdentityId) {
       const readId = aiIdentities.find((x) => x.mode === "read");
-      if (readId) setAiIdentityId(readId.id);
+      if (readId) {
+        nextIdentity = readId.id;
+        setAiIdentityId(nextIdentity);
+      }
+    }
+    if (nextPerm !== aiPermissionPolicy || nextIdentity !== aiIdentityId) {
+      syncAiDraft({ permissionPolicy: nextPerm, identityId: nextIdentity });
     }
     const next = replaceSlashRange
       ? text.slice(0, replaceSlashRange.start) + rendered + text.slice(replaceSlashRange.end)
@@ -1903,23 +2017,23 @@ export default function ChatView() {
 
   const applySlashItem = (item: SlashCommandItem) => {
     const caret = taRef.current?.selectionStart ?? text.length;
-    const range = slash ? { start: slash.start, end: caret } : undefined;
+    const range = resolveSlashReplacementRange(text, caret);
+    if (!range) {
+      setSlash(null);
+      return;
+    }
     if (item.action === "focus_project") {
-      if (range) {
-        const cleaned = (text.slice(0, range.start) + text.slice(range.end)).trimStart();
-        setText(cleaned);
-        if (!s.editingMessage) setDraft(conv.id, cleaned);
-      }
+      const cleaned = (text.slice(0, range.start) + text.slice(range.end)).trimStart();
+      setText(cleaned);
+      if (!s.editingMessage) setDraft(conv.id, cleaned);
       setSlash(null);
       window.requestAnimationFrame(() => aiProjectRef.current?.focus());
       return;
     }
     if (item.action === "focus_model") {
-      if (range) {
-        const cleaned = (text.slice(0, range.start) + text.slice(range.end)).trimStart();
-        setText(cleaned);
-        if (!s.editingMessage) setDraft(conv.id, cleaned);
-      }
+      const cleaned = (text.slice(0, range.start) + text.slice(range.end)).trimStart();
+      setText(cleaned);
+      if (!s.editingMessage) setDraft(conv.id, cleaned);
       setSlash(null);
       window.requestAnimationFrame(() => aiModelRef.current?.focus());
       return;
@@ -1971,6 +2085,7 @@ export default function ChatView() {
           setAc(null);
           setSlash(null);
           setAiRefMsgs([]);
+          syncAiDraft({ refMsgs: [] });
           setStagedPreview((cur) =>
             cur?.kind === "reuse" && cur.reuse.attachment_id === chip.attachment_id
               ? null
@@ -2025,6 +2140,7 @@ export default function ChatView() {
         setAc(null);
         setSlash(null);
         setAiRefMsgs([]);
+        syncAiDraft({ refMsgs: [] });
         stickBottom.current = true;
       }
     } catch (err) {
@@ -3550,7 +3666,7 @@ export default function ChatView() {
                         className="primary"
                         disabled={!editingTpl.title.trim() || !editingTpl.body.trim()}
                         onClick={() => {
-                          setTemplates((cur) => upsertPromptTemplate(cur, editingTpl));
+                          setTemplates((cur) => upsertPromptTemplate(cur, editingTpl, tplScope));
                           setEditingTpl(null);
                         }}
                       >
@@ -3596,7 +3712,7 @@ export default function ChatView() {
                               className="btn-xs danger"
                               title="删除模板"
                               onClick={() =>
-                                setTemplates((cur) => deletePromptTemplate(cur, tpl.id))
+                                setTemplates((cur) => deletePromptTemplate(cur, tpl.id, tplScope))
                               }
                             >
                               删
@@ -3621,7 +3737,10 @@ export default function ChatView() {
                   type="button"
                   className="icon-btn"
                   aria-label="清除引用消息"
-                  onClick={() => setAiRefMsgs([])}
+                  onClick={() => {
+                    setAiRefMsgs([]);
+                    syncAiDraft({ refMsgs: [] });
+                  }}
                 >
                   ✕
                 </button>
@@ -3638,7 +3757,10 @@ export default function ChatView() {
                       aria-label="项目"
                       data-testid="ai-ctx-project"
                       value={aiProjectId}
-                      onChange={(e) => setAiProjectId(e.target.value)}
+                      onChange={(e) => {
+                        setAiProjectId(e.target.value);
+                        syncAiDraft({ projectId: e.target.value });
+                      }}
                     >
                       <option value="">自动</option>
                       {aiProjects.map((p) => (
@@ -3654,7 +3776,10 @@ export default function ChatView() {
                       aria-label="身份"
                       data-testid="ai-ctx-identity"
                       value={aiIdentityId}
-                      onChange={(e) => setAiIdentityId(e.target.value)}
+                      onChange={(e) => {
+                        setAiIdentityId(e.target.value);
+                        syncAiDraft({ identityId: e.target.value });
+                      }}
                     >
                       <option value="">主管自动派发</option>
                       {aiIdentities.map((it) => (
@@ -3672,7 +3797,10 @@ export default function ChatView() {
                       data-testid="ai-ctx-model"
                       list={`ai-models-${conv.id}`}
                       value={aiModelOverride}
-                      onChange={(e) => setAiModelOverride(e.target.value)}
+                      onChange={(e) => {
+                        setAiModelOverride(e.target.value);
+                        syncAiDraft({ modelOverride: e.target.value });
+                      }}
                       placeholder="默认"
                     />
                     <datalist id={`ai-models-${conv.id}`}>
@@ -3687,7 +3815,10 @@ export default function ChatView() {
                       aria-label="思考档位"
                       data-testid="ai-ctx-thinking"
                       value={aiThinkingLevel}
-                      onChange={(e) => setAiThinkingLevel(e.target.value)}
+                      onChange={(e) => {
+                        setAiThinkingLevel(e.target.value);
+                        syncAiDraft({ thinkingLevel: e.target.value });
+                      }}
                     >
                       {THINKING_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -3702,11 +3833,11 @@ export default function ChatView() {
                       aria-label="权限策略"
                       data-testid="ai-ctx-permission"
                       value={aiPermissionPolicy}
-                      onChange={(e) =>
-                        setAiPermissionPolicy(
-                          e.target.value as "" | "ask" | "auto_read" | "allow_all",
-                        )
-                      }
+                      onChange={(e) => {
+                        const v = e.target.value as "" | "ask" | "auto_read" | "allow_all";
+                        setAiPermissionPolicy(v);
+                        syncAiDraft({ permissionPolicy: v });
+                      }}
                     >
                       {PERMISSION_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -3727,22 +3858,36 @@ export default function ChatView() {
                 }
                 onChange={(e) => onInput(e.target.value)}
                 onPaste={onPaste}
+                onSelect={(e) => {
+                  if (slash) {
+                    const caret = e.currentTarget.selectionStart ?? text.length;
+                    const sq = extractSlashQuery(text, caret);
+                    setSlash(sq);
+                    if (!sq) setSlashIdx(0);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (activeConvHasSupervisor && slash && slashItems.length > 0) {
-                    if (e.key === "ArrowDown") {
-                      e.preventDefault();
-                      setSlashIdx((i) => (i + 1) % slashItems.length);
-                      return;
-                    }
-                    if (e.key === "ArrowUp") {
-                      e.preventDefault();
-                      setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
-                      return;
-                    }
-                    if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
-                      e.preventDefault();
-                      applySlashItem(slashItems[slashIdx] ?? slashItems[0]);
-                      return;
+                    const curCaret = e.currentTarget.selectionStart ?? text.length;
+                    const validSlash = resolveSlashReplacementRange(text, curCaret);
+                    if (!validSlash) {
+                      setSlash(null);
+                    } else {
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setSlashIdx((i) => (i + 1) % slashItems.length);
+                        return;
+                      }
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setSlashIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
+                        return;
+                      }
+                      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                        e.preventDefault();
+                        applySlashItem(slashItems[slashIdx] ?? slashItems[0]);
+                        return;
+                      }
                     }
                   }
                   if (e.key === "Enter" && !e.shiftKey) {

@@ -10,9 +10,13 @@ import {
   extractMentionPrefix,
   extractSlashQuery,
   filterSlashItems,
+  loadPromptTemplates,
+  promptTemplatesKey,
   renderTemplateBody,
+  resolveSlashReplacementRange,
   upsertPromptTemplate,
 } from "./aiComposer";
+import { memStorage } from "../../testStorage";
 
 function makeMsg(id: string, patch: Partial<MessageView> = {}): MessageView {
   return {
@@ -166,5 +170,35 @@ describe("cleanAiContext, capReferencedMessages & aiContextChips", () => {
       "权限: 自动允许只读",
       "引用 2 条消息",
     ]);
+  });
+});
+
+describe("resolveSlashReplacementRange & scoped prompt template storage", () => {
+  it("recomputes slash trigger range at current caret and rejects caret outside trigger", () => {
+    const text = "备注 /review";
+    // 光标在 /review 末尾 → 返回 [3, 10]
+    expect(resolveSlashReplacementRange(text, text.length)).toEqual({ start: 3, end: 10 });
+    // 按 Home 移到行首（caret=0）或移到指令前（caret=2）→ 返回 null，不得应用旧选项
+    expect(resolveSlashReplacementRange(text, 0)).toBeNull();
+    expect(resolveSlashReplacementRange(text, 2)).toBeNull();
+  });
+
+  it("isolates custom templates by server scope and userId", () => {
+    const storage = memStorage();
+    const scopeA_u1 = { scope: "srv-a", userId: "u1", storage };
+    const scopeA_u2 = { scope: "srv-a", userId: "u2", storage };
+    const scopeB_u1 = { scope: "srv-b", userId: "u1", storage };
+
+    const init = loadPromptTemplates(scopeA_u1);
+    const updated = upsertPromptTemplate(
+      init,
+      { title: "仅 A服 u1 可见", command: "onlya", body: "test body" },
+      scopeA_u1,
+    );
+    expect(storage.raw.has(promptTemplatesKey("srv-a", "u1"))).toBe(true);
+    expect(loadPromptTemplates(scopeA_u1).length).toBe(updated.length);
+    // 同服不同账号、同账号不同服都互不可见
+    expect(loadPromptTemplates(scopeA_u2).length).toBe(DEFAULT_PROMPT_TEMPLATES.length);
+    expect(loadPromptTemplates(scopeB_u1).length).toBe(DEFAULT_PROMPT_TEMPLATES.length);
   });
 });
