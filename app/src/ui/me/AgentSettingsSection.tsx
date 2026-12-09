@@ -107,6 +107,20 @@ export default function AgentSettingsSection() {
   const [pairBusy, setPairBusy] = useState(false);
   const [grantsHost, setGrantsHost] = useState<AcpHost | null>(null);
   const [supHost, setSupHost] = useState<AcpHost | null>(null);
+  const liveGrantsHost = grantsHost
+    ? (s.acpHosts.find((x) => x.id === grantsHost.id) ?? null)
+    : null;
+  const liveSupHost = supHost
+    ? (s.acpHosts.find((x) => x.id === supHost.id) ?? null)
+    : null;
+
+  useEffect(() => {
+    if (grantsHost && !liveGrantsHost) setGrantsHost(null);
+  }, [grantsHost, liveGrantsHost]);
+
+  useEffect(() => {
+    if (supHost && !liveSupHost) setSupHost(null);
+  }, [supHost, liveSupHost]);
 
   // 本机添加/编辑 Agent 表单（直写本机 SQLite）
   const [showAddAgent, setShowAddAgent] = useState(false);
@@ -1219,15 +1233,15 @@ export default function AgentSettingsSection() {
         )}
       </section>
 
-      {grantsHost && (
+      {liveGrantsHost && (
         <HostGrantsModal
-          host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
+          host={liveGrantsHost}
           onClose={() => setGrantsHost(null)}
         />
       )}
-      {supHost && (
+      {liveSupHost && (
         <SupervisorConfigModal
-          host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
+          host={liveSupHost}
           onClose={() => setSupHost(null)}
         />
       )}

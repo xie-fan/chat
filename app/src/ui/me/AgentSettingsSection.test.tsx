@@ -284,4 +284,81 @@ describe("AgentSettingsSection (Host-First)", () => {
     expect(el.querySelector('button[aria-label="轮换宿主凭据"]')).not.toBeNull();
     expect(el.querySelector('button[aria-label="解绑节点"]')).not.toBeNull();
   });
+
+  it("closes opened HostGrantsModal immediately when host_deleted removes the host instead of falling back to stale open-time host", async () => {
+    setDesktop(false);
+    const ownerHost: AcpHost = {
+      id: "host-settings-revoke-modal",
+      name: "RevokeModalHost",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/workspace"],
+      online: true,
+      latency_ms: 10,
+      last_seen: "2026-12-05T10:00:00Z",
+      my_role: "owner",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+      supervisor: null,
+    };
+
+    const ownerGrant = {
+      host_id: ownerHost.id,
+      user: {
+        id: "u-owner",
+        username: "owner",
+        display_name: "Owner",
+        role: "user" as const,
+        last_seen_at: null,
+      },
+      role: "owner" as const,
+      created_at: "2026-12-05T10:00:00Z",
+    };
+
+    vi.spyOn(acp, "bootstrap").mockRejectedValue(new Error("skip"));
+    vi.spyOn(supervisors, "list").mockRejectedValue(new Error("skip"));
+    vi.spyOn(acp, "listGrantsWithVersion").mockResolvedValue({
+      grants: [ownerGrant],
+      version: 3,
+    });
+
+    setState({
+      ...resetSessionState(),
+      me: ownerGrant.user,
+      acpHosts: [ownerHost],
+      hostGrants: {
+        [ownerHost.id]: [ownerGrant],
+      },
+      hostGrantVersions: { [ownerHost.id]: 3 },
+    });
+
+    const el = await mount(<AgentSettingsSection />);
+    const grantsBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("团队授权"),
+    );
+    expect(grantsBtn).toBeDefined();
+    await act(async () => {
+      grantsBtn!.click();
+    });
+    expect(el.querySelector("input.search")).not.toBeNull();
+
+    // Host removed from list -> modal must immediately unmount rather than render stale open-time ownerHost
+    await act(async () => {
+      setState((cur) => applyAcpEvent(cur, "host_deleted", { host_id: ownerHost.id }));
+    });
+    expect(el.querySelector("input.search")).toBeNull();
+    expect(el.textContent).not.toContain("团队授权 ·");
+
+    // Re-adding the host later must not spuriously reopen the closed modal
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_upserted", {
+          host: { ...ownerHost, my_role: "viewer", grant_version: 5 },
+        }),
+      );
+    });
+    expect(el.querySelector("input.search")).toBeNull();
+    expect(el.textContent).not.toContain("团队授权 ·");
+  });
 });

@@ -169,7 +169,10 @@ export function resolveEffectiveHostRoleInfo(
     };
   }
   const liveHost = s.acpHosts.find((x) => x.id === hostId) ?? fallbackHost;
-  const existing = (s.supervisors ?? []).find((x) => x.host_id === hostId) ?? fallbackSup ?? null;
+  const matchingFallbackSup =
+    fallbackSup && fallbackSup.host_id === hostId ? fallbackSup : null;
+  const existing =
+    (s.supervisors ?? []).find((x) => x.host_id === hostId) ?? matchingFallbackSup;
   const liveGrants = s.hostGrants[hostId];
   const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[hostId]);
   const hostGrantVer = validGrantVersion(liveHost?.grant_version);

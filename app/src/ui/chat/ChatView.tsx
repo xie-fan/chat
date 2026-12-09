@@ -2793,7 +2793,10 @@ export default function ChatView() {
                                   m.supervisor_approval.host_id ??
                                     activeSupervisor?.host_id ??
                                     activeSupervisorHost?.id,
-                                  activeSupervisor,
+                                  !m.supervisor_approval.host_id ||
+                                    activeSupervisor?.host_id === m.supervisor_approval.host_id
+                                    ? activeSupervisor
+                                    : null,
                                 ),
                               ) >= 2
                             }
@@ -2913,7 +2916,9 @@ export default function ChatView() {
                   resolveEffectiveHostRole(
                     s,
                     appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-                    activeSupervisor,
+                    !appr.host_id || activeSupervisor?.host_id === appr.host_id
+                      ? activeSupervisor
+                      : null,
                   ),
                 ) >= 2
               }

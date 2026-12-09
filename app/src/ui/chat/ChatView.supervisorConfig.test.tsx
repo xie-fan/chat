@@ -3,8 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, convs, saveSession, supervisors } from "../../api";
-import { getState, resetSessionState, setState } from "../../store";
-import type { AcpHost, ConversationView, SupervisorView, UserPublic } from "../../types";
+import { getState, resetSessionState, resolveEffectiveHostRole, setState } from "../../store";
+import type { AcpHost, ConversationView, MessageView, SupervisorView, UserPublic } from "../../types";
 import { refreshAcpBootstrap } from "../../ws";
 import ChatView from "./ChatView";
 
@@ -696,5 +696,201 @@ describe("ChatView supervisor DM config button on Web/Android", () => {
     const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
     expect(btn).not.toBeNull();
     expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
+  });
+
+  it("does not bleed selected supervisor role onto another host's approval cards in a multi-supervisor group chat", async () => {
+    const supBotA: UserPublic = {
+      id: "sup-bot-a",
+      username: "sup_a",
+      display_name: "Host A 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const supBotB: UserPublic = {
+      id: "sup-bot-b",
+      username: "sup_b",
+      display_name: "Host B 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const groupConv: ConversationView = {
+      id: "conv-multi-sup-group",
+      kind: "group",
+      peer: null,
+      name: "多主管群聊",
+      owner_id: me.id,
+      member_count: 3,
+      last_seq: 2,
+      unread_count: 0,
+      has_mention: false,
+      last_message: null,
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const hostAViewer: AcpHost = {
+      ...authorizedHost,
+      id: "host-a",
+      name: "Host A",
+      my_role: "viewer",
+      grant_version: 3,
+      supervisor: null,
+    };
+    const hostBOwner: AcpHost = {
+      ...authorizedHost,
+      id: "host-b",
+      name: "Host B",
+      my_role: "owner",
+      grant_version: 5,
+      supervisor: {
+        bot_user_id: supBotB.id,
+        username: supBotB.username,
+        display_name: supBotB.display_name,
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supViewB: SupervisorView = {
+      ...supView,
+      bot_user_id: supBotB.id,
+      username: supBotB.username,
+      display_name: supBotB.display_name,
+      host_id: "host-b",
+      host_name: "Host B",
+      my_role: "owner",
+      grant_version: 5,
+    };
+
+    const approvalMsgA: MessageView = {
+      id: "msg-appr-a",
+      conversation_id: groupConv.id,
+      seq: 1,
+      sender_id: supBotA.id,
+      sender_username: supBotA.username,
+      sender_name: supBotA.display_name,
+      kind: "supervisor_approval",
+      content: "Host A 审批",
+      attachment: null,
+      mentions: [],
+      created_at: "2026-01-01T00:00:01Z",
+      supervisor_approval: {
+        id: "appr-host-a",
+        host_id: "host-a",
+        conversation_id: groupConv.id,
+        identity_name: "Host A 主管",
+        project_name: "demo",
+        tool_kind: "exec",
+        tool_title: "rm -rf /tmp/demo",
+        command_preview: "rm -rf /tmp/demo",
+        status: "pending",
+        created_at: "2026-01-01T00:00:01Z",
+      },
+    };
+    const approvalMsgB: MessageView = {
+      id: "msg-appr-b",
+      conversation_id: groupConv.id,
+      seq: 2,
+      sender_id: supBotB.id,
+      sender_username: supBotB.username,
+      sender_name: supBotB.display_name,
+      kind: "supervisor_approval",
+      content: "Host B 审批",
+      attachment: null,
+      mentions: [],
+      created_at: "2026-01-01T00:00:02Z",
+      supervisor_approval: {
+        id: "appr-host-b",
+        host_id: "host-b",
+        conversation_id: groupConv.id,
+        identity_name: "Host B 主管",
+        project_name: "demo",
+        tool_kind: "exec",
+        tool_title: "ls -la",
+        command_preview: "ls -la",
+        status: "pending",
+        created_at: "2026-01-01T00:00:02Z",
+      },
+    };
+
+    vi.spyOn(convs, "detail").mockResolvedValue({
+      ...groupConv,
+      members: [
+        {
+          user: me,
+          role: "owner",
+          joined_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          user: supBotA,
+          role: "member",
+          joined_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          user: supBotB,
+          role: "member",
+          joined_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    });
+
+    setState({
+      me,
+      conversations: [groupConv],
+      activeConv: groupConv.id,
+      // Only Host B's supervisor is present (and selected as activeSupervisor in the group);
+      // Host A is Viewer (v3) in acpHosts without a supervisor entry.
+      supervisors: [supViewB],
+      acpHosts: [hostAViewer, hostBOwner],
+      acpLoaded: true,
+      wsReady: true,
+      historyLoaded: { [groupConv.id]: true },
+      messages: { [groupConv.id]: [approvalMsgA, approvalMsgB] },
+      localApprovals: {
+        [groupConv.id]: [
+          {
+            id: "appr-local-host-a",
+            host_id: "host-a",
+            conversation_id: groupConv.id,
+            identity_name: "Host A 主管",
+            project_name: "demo",
+            tool_kind: "exec",
+            tool_title: "cat /etc/hosts",
+            command_preview: "cat /etc/hosts",
+            status: "pending",
+            created_at: "2026-01-01T00:00:03Z",
+          },
+        ],
+      },
+    });
+
+    // Direct resolver check: fallbackSup belonging to host-b must never be used for host-a or an unknown host
+    expect(resolveEffectiveHostRole(getState(), "host-a", supViewB)).toBe("viewer");
+    expect(resolveEffectiveHostRole(getState(), "host-unknown", supViewB)).toBeUndefined();
+    expect(resolveEffectiveHostRole(getState(), "host-b", supViewB)).toBe("owner");
+
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const cardA = container!.querySelector('[data-testid="approval-pending-appr-host-a"]');
+    const localCardA = container!.querySelector('[data-testid="approval-pending-appr-local-host-a"]');
+    const cardB = container!.querySelector('[data-testid="approval-pending-appr-host-b"]');
+
+    expect(cardA).not.toBeNull();
+    expect(cardA!.querySelector(".sup-appr-btns")).toBeNull();
+    expect(cardA!.textContent).toContain("等待主机 Operator 确认");
+
+    expect(localCardA).not.toBeNull();
+    expect(localCardA!.querySelector(".sup-appr-btns")).toBeNull();
+    expect(localCardA!.textContent).toContain("等待主机 Operator 确认");
+
+    expect(cardB).not.toBeNull();
+    expect(cardB!.querySelector(".sup-appr-btns")).not.toBeNull();
+    expect(cardB!.textContent).toContain("允许一次");
   });
 });
