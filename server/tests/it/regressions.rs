@@ -1487,26 +1487,29 @@ async fn ws_full_conn_queue_marks_stalled_and_closes_socket() {
         .unwrap();
     next_of(&mut sa, "presence_init").await;
 
-    // Fill the outbound queue to capacity via Conn::tx without marking stalled yet,
-    // then trigger a direct control reply (Ping -> Pong) to verify try_send_direct
-    // marks stalled and closes the session.
-    let stalled_flag = {
+    // Reserve all outbound queue capacity via Conn::tx without pushing messages into rx
+    // or marking stalled yet. Because rx has no queued frames to drain in select!, the
+    // channel deterministically remains at zero capacity when handle_session processes
+    // the incoming Ping frame and calls try_send_direct.
+    let (tx, stalled_flag) = {
         let user_conns = st.conns.get(&uid).expect("user connection registered");
         let entry = user_conns.iter().next().expect("conn entry");
-        let tx = entry.value().tx.clone();
-        let stalled = entry.value().stalled.clone();
-        for _ in 0..chat_server::state::CONN_QUEUE {
-            let _ = tx.try_send(chat_server::state::ConnMsg::Frame(
-                r#"{"type":"pong"}"#.to_string(),
-            ));
-        }
-        stalled
+        (entry.value().tx.clone(), entry.value().stalled.clone())
     };
+    let mut permits = Vec::with_capacity(chat_server::state::CONN_QUEUE);
+    while let Ok(permit) = tx.try_reserve() {
+        permits.push(permit);
+    }
+    assert_eq!(tx.capacity(), 0, "outbound queue should be full");
+    assert!(
+        !stalled_flag.load(std::sync::atomic::Ordering::Relaxed),
+        "stalled should not be set before direct reply fails"
+    );
 
-    // Send a direct control request while outbound queue is saturated
-    let _ = sa
-        .send(WsMsg::Text(json!({"type": "ping"}).to_string().into()))
-        .await;
+    // Send a direct control request while outbound queue is deterministically saturated
+    sa.send(WsMsg::Text(json!({"type": "ping"}).to_string().into()))
+        .await
+        .unwrap();
 
     // Connection should be marked stalled and unregistered promptly
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1519,4 +1522,6 @@ async fn ws_full_conn_queue_marks_stalled_and_closes_socket() {
     })
     .await
     .expect("stalled connection should close and unregister");
+
+    drop(permits);
 }
