@@ -743,9 +743,9 @@ async fn upgrade_0042_acp_workspace() {
     pool.close().await;
 }
 
-/// 0055：friendships(user_b, user_a) 复合索引，避免 user_b = $1 退化为全表扫描。
+/// 0056：friendships(user_b, user_a) 复合索引，避免 user_b = $1 退化为全表扫描。
 #[tokio::test]
-async fn upgrade_0055_friendships_user_b_index() {
+async fn upgrade_0056_friendships_user_b_index() {
     let db = testdb::TempDb::create(&format!("chat_t_mig_{}", Uuid::new_v4().simple())).await;
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
     let pool = PgPoolOptions::new()
@@ -764,7 +764,7 @@ async fn upgrade_0055_friendships_user_b_index() {
     .fetch_optional(&pool)
     .await
     .unwrap();
-    let def = indexdef.expect("0055 必须创建 idx_friendships_user_b");
+    let def = indexdef.expect("0056 必须创建 idx_friendships_user_b");
     assert!(
         def.contains("(user_b, user_a)"),
         "索引列顺序必须为 (user_b, user_a)，实际: {def}"
