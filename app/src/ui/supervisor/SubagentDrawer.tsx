@@ -266,6 +266,11 @@ export default function SubagentDrawer({
   const [loading, setLoading] = useState(false);
   const [remoteOffline, setRemoteOffline] = useState(false);
   const [err, setErr] = useState("");
+  const errSourceRef = useRef<"detail" | "action" | null>(null);
+  const setErrWithSource = useCallback((msg: string, source: "detail" | "action" | null) => {
+    errSourceRef.current = msg ? source : null;
+    setErr(msg);
+  }, []);
   const [brainRuns, setBrainRuns] = useState<BrainRunDetailView[]>([]);
   const [delegations, setDelegations] = useState<SupervisorDelegationView[]>([]);
   const [followupText, setFollowupText] = useState("");
@@ -322,7 +327,7 @@ export default function SubagentDrawer({
 
   const refreshSubagents = useCallback(async () => {
     setLoading(true);
-    setErr("");
+    setErrWithSource("", null);
     try {
       if (isLocal) {
         setRemoteOffline(false);
@@ -337,15 +342,15 @@ export default function SubagentDrawer({
         upsertRuns(res.runs ?? []);
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "加载子代理列表失败");
+      setErrWithSource(e instanceof Error ? e.message : "加载子代理列表失败", "detail");
     } finally {
       setLoading(false);
     }
-  }, [isLocal, resolvedSup, conversationId, upsertRuns]);
+  }, [isLocal, resolvedSup, conversationId, upsertRuns, setErrWithSource]);
 
   const refreshBrain = useCallback(async () => {
     setLoading(true);
-    setErr("");
+    setErrWithSource("", null);
     try {
       if (isLocal) {
         setRemoteOffline(false);
@@ -360,61 +365,71 @@ export default function SubagentDrawer({
         setBrainRuns(res.runs ?? []);
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "加载主管推理记录失败");
+      setErrWithSource(e instanceof Error ? e.message : "加载主管推理记录失败", "detail");
     } finally {
       setLoading(false);
     }
-  }, [isLocal, resolvedSup, conversationId]);
+  }, [isLocal, resolvedSup, conversationId, setErrWithSource]);
 
   const refreshDelegations = useCallback(async () => {
     if (!resolvedSup) return;
     setLoading(true);
-    setErr("");
+    setErrWithSource("", null);
     try {
       const rows = await supervisorsApi.listDelegations(resolvedSup.bot_user_id);
       setDelegations(rows);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "加载跨机委派记录失败");
+      setErrWithSource(e instanceof Error ? e.message : "加载跨机委派记录失败", "detail");
     } finally {
       setLoading(false);
     }
-  }, [resolvedSup]);
+  }, [resolvedSup, setErrWithSource]);
 
   const selectedRunIdRef = useRef<string | null>(selectedRunId);
   selectedRunIdRef.current = selectedRunId;
   const foregroundLoadGenRef = useRef(0);
-  const reconcileInflightRef = useRef<string | null>(null);
-  const reconcilePendingRef = useRef<string | null>(null);
-  const reconcileRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const reconcileRetryCountRef = useRef<number>(0);
+  const reconcileInflightRef = useRef<Set<string>>(new Set());
+  const reconcilePendingRef = useRef<Set<string>>(new Set());
+  const reconcileRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const reconcileRetryCountsRef = useRef<Map<string, number>>(new Map());
   const reconcileSuccessSeqRef = useRef<number>(0);
+  const detailSuccessSeqByRunRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
 
-  const clearReconcileRetryTimer = useCallback(() => {
-    if (reconcileRetryTimerRef.current !== null) {
-      clearTimeout(reconcileRetryTimerRef.current);
-      reconcileRetryTimerRef.current = null;
+  const clearReconcileRetryTimer = useCallback((runId?: string) => {
+    if (runId !== undefined) {
+      const timer = reconcileRetryTimersRef.current.get(runId);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        reconcileRetryTimersRef.current.delete(runId);
+      }
+      return;
     }
+    for (const timer of reconcileRetryTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    reconcileRetryTimersRef.current.clear();
   }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      reconcilePendingRef.current = null;
+      reconcilePendingRef.current.clear();
       clearReconcileRetryTimer();
-      reconcileRetryCountRef.current = 0;
+      reconcileRetryCountsRef.current.clear();
       reconcileSuccessSeqRef.current = 0;
+      detailSuccessSeqByRunRef.current.clear();
+      errSourceRef.current = null;
     };
   }, [clearReconcileRetryTimer]);
 
   const reconcileLegacyApproval = useCallback(
     async (runId: string): Promise<void> => {
       if (isLocal || !resolvedSup || !resolvedSup.host_online) return;
-      if (selectedRunIdRef.current !== runId) return;
-      clearReconcileRetryTimer();
-      if (reconcileInflightRef.current === runId) {
-        reconcilePendingRef.current = runId;
+      clearReconcileRetryTimer(runId);
+      if (reconcileInflightRef.current.has(runId)) {
+        reconcilePendingRef.current.add(runId);
         return;
       }
       const beforeRun = getState().subagentRuns.find((r) => r.id === runId);
@@ -422,7 +437,7 @@ export default function SubagentDrawer({
         !beforeRun ||
         (beforeRun.status_rev != null && Number.isFinite(beforeRun.status_rev))
       ) {
-        reconcileRetryCountRef.current = 0;
+        reconcileRetryCountsRef.current.delete(runId);
         return;
       }
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
@@ -430,24 +445,27 @@ export default function SubagentDrawer({
       const isAmbiguousLegacyResume =
         beforeRun.status === "waiting_approval" && legacyApprovalEpoch > 0;
       if (!isAmbiguousWaitingApproval && !isAmbiguousLegacyResume) {
-        reconcileRetryCountRef.current = 0;
+        reconcileRetryCountsRef.current.delete(runId);
         return;
       }
       const observedStatus = beforeRun.status;
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
-      const startGen = getSubagentDetailGen();
-      const isCurrent = () =>
-        mountedRef.current &&
-        getSubagentDetailGen() === startGen &&
-        selectedRunIdRef.current === runId;
-      reconcileInflightRef.current = runId;
+      const startDetailSuccessSeq = detailSuccessSeqByRunRef.current.get(runId) ?? 0;
+      const isInvalidatedByDetailSuccess = () =>
+        (detailSuccessSeqByRunRef.current.get(runId) ?? 0) !== startDetailSuccessSeq;
+      reconcileInflightRef.current.add(runId);
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
-        if (!isCurrent()) return;
-        reconcileSuccessSeqRef.current += 1;
-        reconcileRetryCountRef.current = 0;
-        setRemoteOffline(false);
-        setErr("");
+        if (!mountedRef.current || isInvalidatedByDetailSuccess()) return;
+        const isSelectedNow = selectedRunIdRef.current === runId;
+        reconcileRetryCountsRef.current.delete(runId);
+        if (isSelectedNow) {
+          reconcileSuccessSeqRef.current += 1;
+          setRemoteOffline(false);
+          if (errSourceRef.current === "detail") {
+            setErrWithSource("", null);
+          }
+        }
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
         if (
@@ -467,41 +485,40 @@ export default function SubagentDrawer({
         } else {
           upsertRuns([detail.run], { legacyApprovalEpoch });
         }
-        setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
+        if (isSelectedNow) {
+          setSubagentTurnsDetail(runId, detail.turns ?? [], {
+            requestGen: getSubagentDetailGen(),
+          });
+        }
       } catch {
         // 静默补拉遇瞬时错误（如 503）时有界退避重试，避免状态滞留在待审批
+        const retryCount = reconcileRetryCountsRef.current.get(runId) ?? 0;
         if (
           mountedRef.current &&
-          selectedRunIdRef.current === runId &&
-          getSubagentDetailGen() === startGen &&
-          reconcilePendingRef.current !== runId &&
-          reconcileRetryCountRef.current < MAX_LEGACY_RECONCILE_RETRIES
+          !isInvalidatedByDetailSuccess() &&
+          !reconcilePendingRef.current.has(runId) &&
+          retryCount < MAX_LEGACY_RECONCILE_RETRIES
         ) {
           const delayMs =
-            LEGACY_RECONCILE_RETRY_DELAYS_MS[reconcileRetryCountRef.current] ??
+            LEGACY_RECONCILE_RETRY_DELAYS_MS[retryCount] ??
             LEGACY_RECONCILE_RETRY_DELAYS_MS[LEGACY_RECONCILE_RETRY_DELAYS_MS.length - 1];
-          reconcileRetryCountRef.current += 1;
-          clearReconcileRetryTimer();
-          reconcileRetryTimerRef.current = setTimeout(() => {
-            reconcileRetryTimerRef.current = null;
+          reconcileRetryCountsRef.current.set(runId, retryCount + 1);
+          clearReconcileRetryTimer(runId);
+          const timer = setTimeout(() => {
+            reconcileRetryTimersRef.current.delete(runId);
             void reconcileLegacyApproval(runId);
           }, delayMs);
+          reconcileRetryTimersRef.current.set(runId, timer);
         }
       } finally {
-        if (reconcileInflightRef.current === runId) {
-          reconcileInflightRef.current = null;
-        }
-        if (
-          reconcilePendingRef.current === runId &&
-          mountedRef.current &&
-          selectedRunIdRef.current === runId
-        ) {
-          reconcilePendingRef.current = null;
+        reconcileInflightRef.current.delete(runId);
+        if (reconcilePendingRef.current.has(runId) && mountedRef.current) {
+          reconcilePendingRef.current.delete(runId);
           void reconcileLegacyApproval(runId);
         }
       }
     },
-    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer],
+    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer, setErrWithSource],
   );
 
   const loadRunDetail = useCallback(
@@ -516,14 +533,18 @@ export default function SubagentDrawer({
       const isLatestForeground = () =>
         foregroundLoadGenRef.current === fgGen && selectedRunIdRef.current === runId;
       setLoading(true);
-      setErr("");
+      setErrWithSource("", null);
       try {
         if (isLocal) {
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (!isCurrent()) return null;
-          clearReconcileRetryTimer();
-          reconcileRetryCountRef.current = 0;
+          detailSuccessSeqByRunRef.current.set(
+            runId,
+            (detailSuccessSeqByRunRef.current.get(runId) ?? 0) + 1,
+          );
+          clearReconcileRetryTimer(runId);
+          reconcileRetryCountsRef.current.delete(runId);
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
           return detail.run;
@@ -537,8 +558,12 @@ export default function SubagentDrawer({
             runId,
           );
           if (!isCurrent()) return null;
-          clearReconcileRetryTimer();
-          reconcileRetryCountRef.current = 0;
+          detailSuccessSeqByRunRef.current.set(
+            runId,
+            (detailSuccessSeqByRunRef.current.get(runId) ?? 0) + 1,
+          );
+          clearReconcileRetryTimer(runId);
+          reconcileRetryCountsRef.current.delete(runId);
           setRemoteOffline(false);
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
@@ -552,14 +577,14 @@ export default function SubagentDrawer({
         if (msg.includes("离线") || msg.includes("offline") || msg.includes("503")) {
           setRemoteOffline(true);
         } else {
-          setErr(msg);
+          setErrWithSource(msg, "detail");
         }
         return null;
       } finally {
         if (isLatestForeground()) setLoading(false);
       }
     },
-    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer],
+    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer, setErrWithSource],
   );
 
   useEffect(() => {
@@ -567,6 +592,16 @@ export default function SubagentDrawer({
     else if (topTab === "brain") void refreshBrain();
     else if (topTab === "delegations") void refreshDelegations();
   }, [topTab, refreshSubagents, refreshBrain, refreshDelegations]);
+
+  useEffect(() => {
+    const shouldReconcile = !isLocal && Boolean(resolvedSup) && hostOnline;
+    if (!shouldReconcile) return;
+    return onLegacyApprovalReconcile((runId) => {
+      clearReconcileRetryTimer(runId);
+      reconcileRetryCountsRef.current.delete(runId);
+      void reconcileLegacyApproval(runId);
+    });
+  }, [isLocal, resolvedSup, hostOnline, clearReconcileRetryTimer, reconcileLegacyApproval]);
 
   useEffect(() => {
     setActiveSubagentRunId(selectedRunId);
@@ -594,28 +629,14 @@ export default function SubagentDrawer({
       return;
     }
     const shouldSubscribe = !isLocal && Boolean(resolvedHostId) && hostOnline;
-    let offLegacyReconcile: (() => void) | undefined;
     if (shouldSubscribe && resolvedHostId) {
       const existing = getState().subagentTurns[selectedRunId] ?? [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
       subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
-      offLegacyReconcile = onLegacyApprovalReconcile((runId) => {
-        if (runId === selectedRunId) {
-          clearReconcileRetryTimer();
-          reconcileRetryCountRef.current = 0;
-          void reconcileLegacyApproval(runId);
-        }
-      });
     }
     void loadRunDetail(selectedRunId);
     return () => {
-      offLegacyReconcile?.();
-      clearReconcileRetryTimer();
-      reconcileRetryCountRef.current = 0;
       reconcileSuccessSeqRef.current = 0;
-      if (reconcilePendingRef.current === selectedRunId) {
-        reconcilePendingRef.current = null;
-      }
       if (shouldSubscribe && resolvedHostId) {
         unsubscribeSubagentRun(resolvedHostId, selectedRunId);
       }
@@ -854,7 +875,7 @@ export default function SubagentDrawer({
       return;
     }
     setActing(true);
-    setErr("");
+    setErrWithSource("", null);
     try {
       if (isLocal) {
         await hostBridge.cancelSubagent(run.id, "用户手动取消");
@@ -863,7 +884,7 @@ export default function SubagentDrawer({
       }
       await loadRunDetail(run.id);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "取消失败");
+      setErrWithSource(e instanceof Error ? e.message : "取消失败", "action");
     } finally {
       setActing(false);
     }
@@ -873,7 +894,7 @@ export default function SubagentDrawer({
     const text = followupText.trim();
     if (!text) return;
     setActing(true);
-    setErr("");
+    setErrWithSource("", null);
     try {
       if (isLocal) {
         await hostBridge.followupSubagent(run.id, text);
@@ -883,7 +904,7 @@ export default function SubagentDrawer({
       setFollowupText("");
       await loadRunDetail(run.id);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "追问失败");
+      setErrWithSource(e instanceof Error ? e.message : "追问失败", "action");
     } finally {
       setActing(false);
     }
@@ -894,17 +915,17 @@ export default function SubagentDrawer({
       return;
     }
     setActing(true);
-    setErr("");
+    setErrWithSource("", null);
     setWorktreeMsg("");
     try {
       const res = await hostBridge.mergeWorktree(run.id);
       if (!res.ok) {
-        setErr(res.message || "合回失败");
+        setErrWithSource(res.message || "合回失败", "action");
       } else {
         setWorktreeMsg(res.message || "已合回主工作区");
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "合回失败");
+      setErrWithSource(e instanceof Error ? e.message : "合回失败", "action");
     } finally {
       setActing(false);
     }
@@ -915,13 +936,13 @@ export default function SubagentDrawer({
       return;
     }
     setActing(true);
-    setErr("");
+    setErrWithSource("", null);
     try {
       await hostBridge.cleanupWorktree(run.id);
       setWorktreeMsg("worktree 已清理");
       await loadRunDetail(run.id);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "清理失败");
+      setErrWithSource(e instanceof Error ? e.message : "清理失败", "action");
     } finally {
       setActing(false);
     }
@@ -978,7 +999,7 @@ export default function SubagentDrawer({
                 aria-label="返回子代理列表"
                 onClick={() => {
                   setSelectedRunId(null);
-                  setErr("");
+                  setErrWithSource("", null);
                   setWorktreeMsg("");
                 }}
               >

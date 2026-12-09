@@ -495,7 +495,6 @@ export function pickFresherSubagentRun(
     if (
       opts?.live &&
       legacyApprovalReconcileListeners.size > 0 &&
-      activeSubagentRunId === existing.id &&
       incoming.status !== "waiting_approval"
     ) {
       return existing;

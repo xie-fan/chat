@@ -54,6 +54,7 @@ import type {
 import Avatar from "../ui/Avatar";
 import ChatView from "../ui/chat/ChatView";
 import ConvList from "../ui/chat/ConvList";
+import * as modalModule from "../ui/Modal";
 import SubagentDrawer from "../ui/supervisor/SubagentDrawer";
 import { brainStatusMeta, brainTriggerLabel } from "../ui/supervisor/supervisorMeta";
 import * as wsModule from "../ws";
@@ -4218,6 +4219,333 @@ describe("bounded eviction caps", () => {
         "running",
       );
       expect(host.textContent).toContain("运行中");
+
+      // 25. Devin #4853492043 — Silent reconcileLegacyApproval succeeding must NOT wipe out an
+      //     unrelated action error (e.g., user confirms cancel while reconcile is in-flight,
+      //     cancel fails with 503, then reconcile resolves -> cancel error must stay visible).
+      const cancelErrRunId = "run-legacy-reconcile-preserves-cancel-err";
+      const cancelErrRunningT2 = makeLegacyRun(cancelErrRunId, "running", t2);
+      const cancelErrWaitingT1 = makeLegacyRun(cancelErrRunId, "waiting_approval", t1);
+      const cancelErrRunningT4 = makeLegacyRun(cancelErrRunId, "running", t4);
+      const cancelErrMsg = "HTTP 503: 取消执行失败";
+      listSpy.mockResolvedValue({ host_online: true, runs: [cancelErrRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: cancelErrRunningT2,
+        turns: [{ ...makeTurn(cancelErrRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={cancelErrRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Confirm waiting_approval(t1) with floor t2
+      detailSpy.mockResolvedValueOnce({
+        run: cancelErrWaitingT1,
+        turns: [{ ...makeTurn(cancelErrRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, cancelErrRunId, {
+            kind: "run_status",
+            run: cancelErrWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === cancelErrRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      let resolveCancelRaceReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const cancelRaceReconcilePromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolveCancelRaceReconcile = resolve;
+      });
+      detailSpy.mockReturnValueOnce(cancelRaceReconcilePromise);
+
+      const confirmSpy = vi.spyOn(modalModule, "confirmDialog").mockResolvedValue(true);
+      const cancelSpy = vi
+        .spyOn(supervisorsApi, "cancelSubagent")
+        .mockRejectedValueOnce(new Error(cancelErrMsg));
+      try {
+        // Trigger silent reconcile via live WS running(t4) (stays in-flight)
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, cancelErrRunId, {
+              kind: "run_status",
+              run: cancelErrRunningT4,
+            }),
+          );
+          await Promise.resolve();
+        });
+
+        // While silent reconcile is in-flight, user clicks "取消" and confirms -> cancel fails 503
+        const cancelBtn = host.querySelector(
+          "button.danger.sup-mini-btn",
+        ) as HTMLButtonElement | null;
+        expect(cancelBtn).not.toBeNull();
+        await act(async () => {
+          cancelBtn!.click();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(cancelSpy).toHaveBeenCalledTimes(1);
+        expect(host.textContent).toContain(cancelErrMsg);
+
+        // Silent reconcile now succeeds with running(t4) -> status updates, cancel error stays!
+        await act(async () => {
+          resolveCancelRaceReconcile({
+            run: cancelErrRunningT4,
+            turns: [{ ...makeTurn(cancelErrRunId, 1), updated_at: t1 }],
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === cancelErrRunId)?.status).toBe(
+          "running",
+        );
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).toContain(cancelErrMsg);
+      } finally {
+        confirmSpy.mockRestore();
+        cancelSpy.mockRestore();
+      }
+
+      // 26. Devin #4853492032 — Failed manual refresh (503) while reconcileLegacyApproval is
+      //     in-flight must NOT invalidate the in-flight reconcile (or its turn commit):
+      //     live WS running(t4 > floorTs) triggers reconcile -> user clicks "刷新" -> manual
+      //     refresh fails with 503 -> reconcile resolves with running(t4) -> drawer updates
+      //     to "运行中" and clears the stale detail error.
+      const manualFailRunId = "run-legacy-failed-manual-refresh-keeps-inflight-reconcile";
+      const mfRunningT2 = makeLegacyRun(manualFailRunId, "running", t2);
+      const mfWaitingT1 = makeLegacyRun(manualFailRunId, "waiting_approval", t1);
+      const mfRunningT4 = makeLegacyRun(manualFailRunId, "running", t4);
+      const mfNewTurn: AcpTurn = {
+        ...makeTurn(manualFailRunId, 2),
+        payload: { text: "reconcile output after failed manual refresh" },
+        updated_at: t4,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [mfRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: mfRunningT2,
+        turns: [{ ...makeTurn(manualFailRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={manualFailRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Confirm waiting_approval(t1) with floor t2
+      detailSpy.mockResolvedValueOnce({
+        run: mfWaitingT1,
+        turns: [{ ...makeTurn(manualFailRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, manualFailRunId, {
+            kind: "run_status",
+            run: mfWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === manualFailRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      let resolveInflightReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const inflightReconcilePromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolveInflightReconcile = resolve;
+      });
+      detailSpy
+        .mockReturnValueOnce(inflightReconcilePromise)
+        .mockRejectedValueOnce(new Error(busyMsg));
+
+      // Step 1: Live WS running(t4 > floorTs) triggers reconcileLegacyApproval (in-flight)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, manualFailRunId, {
+            kind: "run_status",
+            run: mfRunningT4,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 2: While reconcile is in-flight, user clicks "刷新" -> bumps detailGen and fails 503
+      const mfRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(mfRefreshBtn).not.toBeNull();
+      await act(async () => {
+        mfRefreshBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(host.textContent).toContain(busyMsg);
+      expect(mfRefreshBtn!.disabled).toBe(false);
+
+      // Step 3: In-flight reconcile resolves with running(t4) + new turn -> drawer updates to
+      // "运行中", shows new turn, and clears stale detail error
+      await act(async () => {
+        resolveInflightReconcile({
+          run: mfRunningT4,
+          turns: [{ ...makeTurn(manualFailRunId, 1), updated_at: t1 }, mfNewTurn],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === manualFailRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+      expect(host.textContent).toContain("reconcile output after failed manual refresh");
+      expect(host.textContent).not.toContain(busyMsg);
+
+      // 27. Devin #4853492248 — List view runs with an active floorEntry must stay protected
+      //     from delayed queued WS running(ts > floorTs) frames:
+      //     reconcile confirms 4th waiting_approval -> user navigates back to list -> delayed
+      //     queued WS running(t4 > floorTs) arrives -> list stays "待审批" (reconcile confirms
+      //     waiting_approval) -> user reopens detail -> shows "待审批".
+      const listProtectRunId = "run-legacy-list-view-protects-floor";
+      const lpRunningT2 = makeLegacyRun(listProtectRunId, "running", t2);
+      const lpWaitingT1 = makeLegacyRun(listProtectRunId, "waiting_approval", t1);
+      const lpRunningT4 = makeLegacyRun(listProtectRunId, "running", t4);
+      listSpy.mockResolvedValue({ host_online: true, runs: [lpRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: lpRunningT2,
+        turns: [{ ...makeTurn(listProtectRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={listProtectRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Confirm waiting_approval(t1) with floor t2, epoch E1
+      detailSpy.mockResolvedValueOnce({
+        run: lpWaitingT1,
+        turns: [{ ...makeTurn(listProtectRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, listProtectRunId, {
+            kind: "run_status",
+            run: lpWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === listProtectRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      // 4th live WS waiting_approval(t1) advances floorEntry.epoch to E2
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, listProtectRunId, {
+            kind: "run_status",
+            run: lpWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // User navigates back to list view (selectedRunId -> null, activeSubagentRunId -> null)
+      const backBtn = host.querySelector(
+        'button[aria-label="返回子代理列表"]',
+      ) as HTMLButtonElement | null;
+      expect(backBtn).not.toBeNull();
+      await act(async () => {
+        backBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const listRow = host.querySelector(
+        `button[data-testid="subagent-row-${listProtectRunId}"]`,
+      ) as HTMLButtonElement | null;
+      expect(listRow).not.toBeNull();
+      expect(listRow!.textContent).toContain("待审批");
+
+      // Delayed queued WS running(t4 > floorTs) arrives while on list view -> protected & reconciled
+      const callsBeforeListWs = detailSpy.mock.calls.length;
+      detailSpy.mockResolvedValueOnce({
+        run: lpWaitingT1,
+        turns: [{ ...makeTurn(listProtectRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, listProtectRunId, {
+            kind: "run_status",
+            run: lpRunningT4,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeListWs + 1);
+      expect(getState().subagentRuns.find((r) => r.id === listProtectRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(listRow!.textContent).toContain("待审批");
+      expect(listRow!.textContent).not.toContain("运行中");
+
+      // User reopens detail view -> shows "待审批" (not "运行中")
+      detailSpy.mockResolvedValueOnce({
+        run: lpWaitingT1,
+        turns: [{ ...makeTurn(listProtectRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        listRow!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === listProtectRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+      expect(host.textContent).not.toContain("运行中");
     } finally {
       await act(async () => {
         root.unmount();
