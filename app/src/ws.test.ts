@@ -748,4 +748,73 @@ describe("unified bootstrap in ws.afterOpen", () => {
     // Cached conversations are preserved when /conversations returned 500
     expect(getState().conversations).toHaveLength(1);
   });
+
+  it("hydrates healthy chat catalog when /v1/bootstrap returns degraded acp and independently retries acp", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({ me: { ...me, display_name: "Cached" }, conversations: [], friendsLoaded: false, acpLoaded: false });
+    let acpRetryCalls = 0;
+    let acpShouldSucceed = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return Response.json({
+          me: { ...me, display_name: "Healthy Core" },
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+          degraded: ["acp"],
+        });
+      }
+      if (url.includes("/v1/acp/bootstrap?include_turns=0")) {
+        acpRetryCalls++;
+        if (!acpShouldSucceed) return new Response("acp unavailable", { status: 500 });
+        return Response.json({
+          settings: { default_permission: "ask" },
+          hosts: [{ id: "h1", name: "Mac", os: "macos", ip: "127.0.0.1", roots: [], online: true, latency_ms: 1, last_seen: "2026-01-01" }],
+          agents: [],
+          workspaces: [],
+          sessions: [],
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    // 1. ACP degraded in bootstrap AND independent retry fails -> core catalog still healthy
+    await runBootstrap();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().me?.display_name).toBe("Healthy Core");
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c"]);
+    expect(getState().friendsLoaded).toBe(true);
+    expect(getState().acpLoaded).toBe(false);
+    expect(acpRetryCalls).toBe(1);
+
+    // 2. Next bootstrap where ACP is still degraded in /v1/bootstrap but independent retry succeeds
+    acpShouldSucceed = true;
+    await runBootstrap();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acpRetryCalls).toBe(2);
+    expect(getState().acpLoaded).toBe(true);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h1"]);
+  });
+
+  it("hydrates healthy chat catalog on desktop when /v1/bootstrap returns 500 and /acp/bootstrap fails", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({ me: { ...me, display_name: "Cached" }, conversations: [], friendsLoaded: false, acpLoaded: false });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) return new Response("boom", { status: 500 });
+      if (url.endsWith("/users/me")) return Response.json({ ...me, display_name: "Recovered Me" });
+      if (url.endsWith("/conversations")) return Response.json([conversation()]);
+      if (url.endsWith("/friends")) return Response.json([]);
+      if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
+      if (url.endsWith("/supervisors")) return Response.json([]);
+      if (url.includes("/acp/bootstrap")) return new Response("acp down", { status: 500 });
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    await runBootstrap();
+    expect(getState().me?.display_name).toBe("Recovered Me");
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c"]);
+    expect(getState().friendsLoaded).toBe(true);
+    expect(getState().acpLoaded).toBe(false);
+  });
 });

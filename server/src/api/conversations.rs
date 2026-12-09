@@ -80,10 +80,13 @@ pub(super) struct ConvRow {
     announcement_at: Option<DateTime<Utc>>,
 }
 
-pub(super) async fn load_conversations(
-    st: &SharedState,
+pub(super) async fn load_conversations_raw<'e, E>(
+    executor: E,
     uid: Uuid,
-) -> AppResult<Vec<ConversationView>> {
+) -> AppResult<Vec<ConversationView>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let rows = sqlx::query_as::<_, ConvRow>(
         "SELECT c.id, c.type AS kind, c.name, c.owner_id, c.last_seq, c.created_at,
                 (c.last_seq - m.last_read_seq) AS unread_count,
@@ -157,10 +160,10 @@ pub(super) async fn load_conversations(
                    COALESCE(lm.created_at, c.created_at) DESC, c.id",
     )
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_all(executor)
     .await?;
 
-    let mut out: Vec<ConversationView> = rows
+    let out: Vec<ConversationView> = rows
         .into_iter()
         .map(|r| {
             let peer = r.peer_id.map(|id| UserPublic {
@@ -254,6 +257,14 @@ pub(super) async fn load_conversations(
             }
         })
         .collect();
+    Ok(out)
+}
+
+pub(super) async fn hydrate_conversation_last_message_cards(
+    st: &SharedState,
+    uid: Uuid,
+    out: &mut [ConversationView],
+) {
     // 批量水合会话列表末条未撤回消息中的 subagent_refs / supervisor_approval（单次查询，零 N+1）
     let mut card_indices = Vec::new();
     let mut card_msgs = Vec::new();
@@ -271,6 +282,14 @@ pub(super) async fn load_conversations(
             out[idx].last_message = Some(hydrated);
         }
     }
+}
+
+pub(super) async fn load_conversations(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<Vec<ConversationView>> {
+    let mut out = load_conversations_raw(&st.pool, uid).await?;
+    hydrate_conversation_last_message_cards(st, uid, &mut out).await;
     Ok(out)
 }
 

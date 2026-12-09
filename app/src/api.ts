@@ -894,9 +894,15 @@ export const bootstrap = {
       syncAccountProfile(data.me);
       return data;
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        bootstrapFallbackServers.add(srv);
-        return fetchLegacyBootstrap(includeAcp);
+      if (e instanceof ApiError) {
+        if (e.status === 404) {
+          bootstrapFallbackServers.add(srv);
+          return fetchLegacyBootstrap(includeAcp);
+        }
+        // 保留 401/403 认证失败上抛；服务端返回 5xx 时按域独立降级恢复（不写入 404 旧服缓存）
+        if (e.status >= 500) {
+          return fetchLegacyBootstrap(includeAcp);
+        }
       }
       throw e;
     }

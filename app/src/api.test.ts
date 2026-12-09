@@ -816,4 +816,44 @@ describe("unified bootstrap and per-server 404 fallback", () => {
     expect(res.friends).toEqual([]);
     expect(res.requests).toEqual({ incoming: [], outgoing: [] });
   });
+
+  it("recovers healthy core domains when /v1/bootstrap returns 500 and /acp/bootstrap fails, without caching 404 fallback", async () => {
+    let bootCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/v1/bootstrap")) {
+        bootCalls++;
+        if (bootCalls === 1) return new Response("internal error", { status: 500 });
+        return Response.json({
+          me: { ...login("old").user, display_name: "Recovered Unified" },
+          conversations: [{ id: "c1" }],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+          acp: { settings: { default_permission: "ask" }, hosts: [], agents: [], workspaces: [], sessions: [] },
+        });
+      }
+      if (url.endsWith("/users/me")) return Response.json({ ...login("old").user, display_name: "Fresh Core" });
+      if (url.endsWith("/conversations")) return Response.json([{ id: "c1" }]);
+      if (url.endsWith("/friends")) return Response.json([]);
+      if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
+      if (url.endsWith("/supervisors")) return Response.json([]);
+      if (url.includes("/acp/bootstrap")) return new Response("acp error", { status: 500 });
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    const res = await bootstrap.fetch({ includeAcp: true });
+    expect(bootCalls).toBe(1);
+    expect(res.me?.display_name).toBe("Fresh Core");
+    expect(res.conversations).toHaveLength(1);
+    expect(res.friends).toEqual([]);
+    expect(res.requests).toEqual({ incoming: [], outgoing: [] });
+    expect(res.supervisors).toEqual([]);
+    expect(res.acp).toBeUndefined();
+
+    // 5xx must NOT permanently mark the server as legacy 404; next call retries /v1/bootstrap
+    const res2 = await bootstrap.fetch({ includeAcp: true });
+    expect(bootCalls).toBe(2);
+    expect(res2.me?.display_name).toBe("Recovered Unified");
+    expect(res2.acp?.settings.default_permission).toBe("ask");
+  });
 });

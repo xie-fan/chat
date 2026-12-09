@@ -2,12 +2,19 @@ use super::*;
 
 // ---------- users ----------
 
-pub(super) async fn load_me(st: &SharedState, uid: Uuid) -> AppResult<UserPublic> {
+pub(super) async fn load_me_with<'e, E>(executor: E, uid: Uuid) -> AppResult<UserPublic>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
         .bind(uid)
-        .fetch_one(&st.pool)
+        .fetch_one(executor)
         .await?;
-    self_public(st, &row).await
+    Ok(UserPublic::from(&row))
+}
+
+pub(super) async fn load_me(st: &SharedState, uid: Uuid) -> AppResult<UserPublic> {
+    load_me_with(&st.pool, uid).await
 }
 
 pub(super) async fn get_me(

@@ -11,6 +11,7 @@ import {
   msgs,
   serverScope,
   session,
+  supervisors,
   wsBase,
 } from "./api";
 import { isLocalSupervisorDm } from "./acpHost";
@@ -48,7 +49,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AttachmentView, BootstrapResult, ConversationView, MessageView, WsOut } from "./types";
+import type { AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -377,6 +378,34 @@ function applyBootstrapResult(bs: BootstrapResult, catGen: number) {
   if (applyCatalog && bs.conversations !== undefined) flushNotificationRead();
 }
 
+function retryDegradedOptionalSections(
+  degraded: BootstrapOptionalSection[],
+  bsGen: number,
+  sess: number,
+) {
+  const stillValid = () => bsGen === bootstrapGen && sess === session();
+  if (degraded.includes("supervisors")) {
+    void supervisors
+      .list()
+      .then((list) => {
+        if (stillValid()) setState({ supervisors: list });
+      })
+      .catch((e: unknown) => {
+        console.warn("bootstrap degraded supervisors retry failed", e);
+      });
+  }
+  if (degraded.includes("acp")) {
+    void acp
+      .bootstrap({ includeTurns: false })
+      .then((acpBs) => {
+        if (stillValid()) setState((cur) => applyAcpBootstrap(cur, acpBs));
+      })
+      .catch((e: unknown) => {
+        console.warn("bootstrap degraded acp retry failed", e);
+      });
+  }
+}
+
 async function runBootstrapInternal(): Promise<void> {
   const sess = session();
   const bsGen = ++bootstrapGen;
@@ -385,6 +414,9 @@ async function runBootstrapInternal(): Promise<void> {
     const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
     if (bsGen !== bootstrapGen || sess !== session()) return;
     applyBootstrapResult(bs, catGen);
+    if (bs.degraded?.length) {
+      retryDegradedOptionalSections(bs.degraded, bsGen, sess);
+    }
   } catch (e: unknown) {
     console.warn("bootstrap failed", e);
   }

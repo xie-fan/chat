@@ -234,4 +234,100 @@ async fn bootstrap_matches_individual_endpoints_and_filters_acp_and_authz() {
     assert_eq!(boot_charlie["requests"]["incoming"].as_array().unwrap().len(), 0);
     assert_eq!(boot_charlie["supervisors"].as_array().unwrap().len(), 0);
     assert_eq!(boot_charlie["acp"]["hosts"].as_array().unwrap().len(), 0);
+    assert!(boot_charlie.get("degraded").is_none());
+}
+
+#[tokio::test]
+async fn bootstrap_core_catalog_uses_consistent_snapshot_during_friend_accept() {
+    let base = spawn().await;
+    let c = http();
+    let alice = register(&base, &format!("snap_a_{}", uniq())).await;
+
+    // Repeatedly race friend-request accept against concurrent GET /v1/bootstrap reads.
+    // Because /v1/bootstrap reads me/conversations/friends/requests inside a single
+    // REPEATABLE READ READ ONLY transaction, a peer must never appear in both
+    // `friends` and pending `requests.incoming`, and if present in `friends`
+    // must also have the corresponding DM conversation.
+    for round in 0..8 {
+        let peer = register(&base, &format!("snap_p{round}_{}", uniq())).await;
+        let req_resp: Value = c
+            .post(format!("{base}/v1/friends/requests"))
+            .header("authorization", authz(&peer.access))
+            .json(&json!({ "username": alice.username, "message": "hi" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let req_id = req_resp["id"].as_str().unwrap().to_string();
+
+        let accept_fut = {
+            let c = c.clone();
+            let base = base.clone();
+            let token = alice.access.clone();
+            async move {
+                let r = c
+                    .post(format!("{base}/v1/friends/requests/{req_id}/accept"))
+                    .header("authorization", authz(&token))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+            }
+        };
+
+        let poll_fut = {
+            let c = c.clone();
+            let base = base.clone();
+            let token = alice.access.clone();
+            let peer_id = peer.id.clone();
+            async move {
+                for _ in 0..6 {
+                    let bs: Value = c
+                        .get(format!("{base}/v1/bootstrap"))
+                        .header("authorization", authz(&token))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+
+                    let in_friends = bs["friends"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f["user"]["id"].as_str() == Some(peer_id.as_str()));
+                    let in_pending = bs["requests"]["incoming"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["user"]["id"].as_str() == Some(peer_id.as_str()));
+                    let has_dm = bs["conversations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|cv| cv["peer"]["id"].as_str() == Some(peer_id.as_str()));
+
+                    assert!(
+                        !(in_friends && in_pending),
+                        "torn snapshot: peer {peer_id} appeared in both friends and pending requests"
+                    );
+                    if in_friends {
+                        assert!(
+                            has_dm,
+                            "torn snapshot: peer {peer_id} appeared in friends without DM conversation"
+                        );
+                    }
+                }
+            }
+        };
+
+        tokio::join!(accept_fut, poll_fut);
+    }
 }

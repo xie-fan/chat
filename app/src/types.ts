@@ -1285,17 +1285,20 @@ export interface SupervisorDelegationView {
   updated_at: string;
 }
 
-/** GET /v1/bootstrap 统一启动与重连响应（acp 仅桌面端带 include_acp=1 时返回） */
+export type BootstrapOptionalSection = "supervisors" | "acp";
+
+/** GET /v1/bootstrap 统一启动与重连响应（acp 仅桌面端带 include_acp=1 时返回；可选板块失败时省略并写入 degraded） */
 export interface BootstrapResponse {
   me: UserPublic;
   conversations: ConversationView[];
   friends: FriendView[];
   requests: RequestsView;
-  supervisors: SupervisorView[];
+  supervisors?: SupervisorView[];
   acp?: AcpBootstrap;
+  degraded?: BootstrapOptionalSection[];
 }
 
-/** bootstrap.fetch 返回结果：统一接口返回全部域，404 降级时各域独立结算（仅包含成功域） */
+/** bootstrap.fetch 返回结果：统一接口或降级路径各域独立结算（仅包含成功域） */
 export interface BootstrapResult {
   me?: UserPublic;
   conversations?: ConversationView[];
@@ -1303,4 +1306,5 @@ export interface BootstrapResult {
   requests?: RequestsView;
   supervisors?: SupervisorView[];
   acp?: AcpBootstrap;
+  degraded?: BootstrapOptionalSection[];
 }

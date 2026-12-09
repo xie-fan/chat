@@ -16,7 +16,10 @@ pub(super) struct FriendRow {
     account_kind: String,
 }
 
-pub(super) async fn load_friends(st: &SharedState, uid: Uuid) -> AppResult<Vec<FriendView>> {
+pub(super) async fn load_friends_with<'e, E>(executor: E, uid: Uuid) -> AppResult<Vec<FriendView>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let rows = sqlx::query_as::<_, FriendRow>(
         "SELECT u.id, u.username::text AS username, u.display_name, u.role, u.last_seen_at,
                 f.created_at AS since, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
@@ -28,7 +31,7 @@ pub(super) async fn load_friends(st: &SharedState, uid: Uuid) -> AppResult<Vec<F
           ORDER BY u.username",
     )
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows
         .into_iter()
@@ -47,6 +50,10 @@ pub(super) async fn load_friends(st: &SharedState, uid: Uuid) -> AppResult<Vec<F
             since: r.since,
         })
         .collect())
+}
+
+pub(super) async fn load_friends(st: &SharedState, uid: Uuid) -> AppResult<Vec<FriendView>> {
+    load_friends_with(&st.pool, uid).await
 }
 
 pub(super) async fn list_friends(
@@ -91,34 +98,7 @@ pub(super) struct ReqRow {
     cp_has_avatar: bool,
 }
 
-pub(super) async fn load_requests(
-    st: &SharedState,
-    uid: Uuid,
-) -> AppResult<FriendRequestsView> {
-    let incoming_fut = sqlx::query_as::<_, ReqRow>(
-        "SELECT r.id, r.message, r.created_at,
-                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
-                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
-                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
-           FROM friend_requests r JOIN users u ON u.id = r.from_user
-          WHERE r.to_user = $1 AND r.status = 'pending'
-          ORDER BY r.created_at DESC",
-    )
-    .bind(uid)
-    .fetch_all(&st.pool);
-    let outgoing_fut = sqlx::query_as::<_, ReqRow>(
-        "SELECT r.id, r.message, r.created_at,
-                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
-                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
-                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
-           FROM friend_requests r JOIN users u ON u.id = r.to_user
-          WHERE r.from_user = $1 AND r.status = 'pending'
-          ORDER BY r.created_at DESC",
-    )
-    .bind(uid)
-    .fetch_all(&st.pool);
-    let (incoming, outgoing) = tokio::try_join!(incoming_fut, outgoing_fut)?;
-
+fn map_friend_requests(incoming: Vec<ReqRow>, outgoing: Vec<ReqRow>) -> FriendRequestsView {
     let map = |rows: Vec<ReqRow>, dir: &'static str| -> Vec<FriendRequestView> {
         rows.into_iter()
             .map(|r| FriendRequestView {
@@ -140,10 +120,55 @@ pub(super) async fn load_requests(
             })
             .collect()
     };
-    Ok(FriendRequestsView {
+    FriendRequestsView {
         incoming: map(incoming, "in"),
         outgoing: map(outgoing, "out"),
-    })
+    }
+}
+
+const INCOMING_REQUESTS_SQL: &str = "SELECT r.id, r.message, r.created_at,
+                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
+                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
+                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
+           FROM friend_requests r JOIN users u ON u.id = r.from_user
+          WHERE r.to_user = $1 AND r.status = 'pending'
+          ORDER BY r.created_at DESC";
+
+const OUTGOING_REQUESTS_SQL: &str = "SELECT r.id, r.message, r.created_at,
+                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
+                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
+                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
+           FROM friend_requests r JOIN users u ON u.id = r.to_user
+          WHERE r.from_user = $1 AND r.status = 'pending'
+          ORDER BY r.created_at DESC";
+
+pub(super) async fn load_requests_with(
+    conn: &mut sqlx::PgConnection,
+    uid: Uuid,
+) -> AppResult<FriendRequestsView> {
+    let incoming = sqlx::query_as::<_, ReqRow>(INCOMING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&mut *conn)
+        .await?;
+    let outgoing = sqlx::query_as::<_, ReqRow>(OUTGOING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(map_friend_requests(incoming, outgoing))
+}
+
+pub(super) async fn load_requests(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<FriendRequestsView> {
+    let incoming_fut = sqlx::query_as::<_, ReqRow>(INCOMING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&st.pool);
+    let outgoing_fut = sqlx::query_as::<_, ReqRow>(OUTGOING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&st.pool);
+    let (incoming, outgoing) = tokio::try_join!(incoming_fut, outgoing_fut)?;
+    Ok(map_friend_requests(incoming, outgoing))
 }
 
 pub(super) async fn list_requests(
