@@ -56,17 +56,29 @@ await new Promise(r => setTimeout(r, 2500));
 await ev(`(async()=>{localStorage.setItem('chat_access','${A.t}');localStorage.setItem('chat_refresh','${A.rt}');localStorage.setItem('chat_user',JSON.stringify({id:'${A.id}',username:'${A.u}',display_name:'${A.u}',last_seen_at:null}));localStorage.setItem('chat_server_url','${BASE}');return 1})()`);
 await send('Page.navigate', { url: BASE });
 await new Promise(r => setTimeout(r, 3500));
-console.log('page state:', await ev(`document.querySelector('.conv-list,.auth-card,.boot')?.className`));
+console.log('page state:', await ev(`document.querySelector('[data-testid="conv-list"],[data-critical="auth"],.boot')?.getAttribute('data-testid') || document.querySelector('[data-critical="auth"],.boot')?.className`));
 
-// 打开 DM 会话
-await ev(`[...document.querySelectorAll('.conv-item')].find(e=>e.textContent.includes('${B.u}'))?.click(), 'open'`);
+// 打开 DM 会话（使用稳定的 data-* 定位，避免 CSS Modules 哈希失效）
+const clicked = await ev(`(() => {
+  const row = [...document.querySelectorAll('[data-testid="conv-item"]')].find(e => e.textContent.includes('${B.u}'));
+  if (!row) return false;
+  const target = row.querySelector('[data-testid="conv-item-trigger"]') ?? row;
+  target.click();
+  return true;
+})()`);
 await new Promise(r => setTimeout(r, 1200));
+const opened = await ev(`Boolean(
+  document.querySelector('[data-testid="conv-item"][data-active="true"]')?.textContent.includes('${B.u}') &&
+  document.querySelector('[data-testid="msg-scroll"]') &&
+  document.querySelector('[data-testid="chat-head"]')?.textContent.includes('${B.u}')
+)`);
+console.log('dm clicked:', clicked, 'conversation opened:', opened);
 
 // B 发消息（WS）
 bws.send(JSON.stringify({ type: 'send_message', conversation_id: dm.id, client_msg_id: 'rt1', content: 'realtime-probe-msg' }));
 await new Promise(r => setTimeout(r, 1800));
 
-const found = await ev(`document.body.innerText.includes('realtime-probe-msg')`);
+const found = await ev(`Boolean(document.querySelector('[data-testid="msg-scroll"]')?.innerText.includes('realtime-probe-msg'))`);
 console.log('message visible WITHOUT refresh:', found);
 console.log('B frames seen:', JSON.stringify(bFrames.map(f=>f.type)).slice(0,300));
 console.log('B saw A presence:', bFrames.some(f=>f.type==='presence'&&f.user_id===''+A.id&&f.online));

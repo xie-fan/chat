@@ -37,7 +37,7 @@ export function FoundUserRow({
 }) {
   const isFriend = friendList.some((f) => f.user.id === u.id);
   return (
-    <div className={cx("row found contact-row-card")}>
+    <div className={cx("row found contact-row-card")} data-testid="contact-found-row">
       <Avatar
         userId={u.id}
         name={u.display_name}
@@ -153,7 +153,7 @@ export default function ContactsPanel() {
   };
 
   return (
-    <main className={cx("contacts")}>
+    <main className={cx("contacts")} data-testid="contacts-panel">
       <div className={cx("contacts-layout contacts-inner")}>
         <div className={cx("contacts-main")} style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>

@@ -92,7 +92,7 @@ export default function ConvList() {
   };
 
   return (
-    <aside className={cx("conv-list")}>
+    <aside className={cx("conv-list")} data-testid="conv-list">
       <div className={cx("conv-header-wrap")}>
         <div className={cx("conv-head-top")}>
           <div className={cx("conv-head-title-row")}>
@@ -155,6 +155,8 @@ export default function ConvList() {
               <div
                 key={c.id}
                 className={cx(`conv-item${s.activeConv === c.id ? " on" : ""}`)}
+                data-testid="conv-item"
+                data-active={s.activeConv === c.id ? "true" : undefined}
                 onClick={() => openConversation(c.id)}
                 onContextMenu={(e) => openMenu(e, c)}
               >

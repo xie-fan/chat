@@ -129,6 +129,8 @@ export interface LazyErrorBoundaryProps {
   inline?: boolean;
   /** Optional close handler for lazy modals/drawers. */
   onDismiss?: () => void;
+  /** Optional reload handler (defaults to `window.location.reload()`). */
+  onReload?: () => void;
 }
 
 interface LazyErrorBoundaryState {
@@ -158,6 +160,14 @@ export class LazyErrorBoundary extends Component<
 
   private handleRetry = () => {
     this.setState((prev) => ({ error: null, retrySeq: prev.retrySeq + 1 }));
+  };
+
+  private handleReload = () => {
+    if (this.props.onReload) {
+      this.props.onReload();
+    } else if (typeof window !== "undefined") {
+      window.location.reload();
+    }
   };
 
   render() {
@@ -193,6 +203,9 @@ export class LazyErrorBoundary extends Component<
           <button type="button" className="btn-ghost" onClick={this.handleRetry}>
             重试
           </button>
+          <button type="button" className="btn-ghost" onClick={this.handleReload}>
+            重新加载新版
+          </button>
         </div>
       );
     }
@@ -211,14 +224,17 @@ export class LazyErrorBoundary extends Component<
               无法加载{label}
             </div>
             <div className="muted" style={{ fontSize: 13 }}>
-              当前网络不可用或资源未缓存，请检查网络连接后重试。
+              当前网络不可用或应用已更新，可重试或重新加载新版。
             </div>
             <div className="row end" style={{ gap: 8 }}>
               <button type="button" className="btn-ghost" onClick={onDismiss}>
                 关闭
               </button>
-              <button type="button" className="btn-primary" onClick={this.handleRetry}>
+              <button type="button" className="btn-ghost" onClick={this.handleRetry}>
                 重试
+              </button>
+              <button type="button" className="btn-primary" onClick={this.handleReload}>
+                重新加载新版
               </button>
             </div>
           </div>
@@ -234,15 +250,15 @@ export class LazyErrorBoundary extends Component<
         style={{ flex: 1, minWidth: 0, height: "100%" }}
       >
         <div className="empty-title">无法加载{label}</div>
-        <div className="empty-hint-sm">当前网络不可用或资源未缓存，请检查网络连接后重试。</div>
-        <button
-          type="button"
-          className="btn-primary"
-          onClick={this.handleRetry}
-          style={{ marginTop: 12 }}
-        >
-          重试
-        </button>
+        <div className="empty-hint-sm">当前网络不可用或应用已更新，可重试或重新加载新版。</div>
+        <div className="row" style={{ gap: 8, marginTop: 12, justifyContent: "center" }}>
+          <button type="button" className="btn-ghost" onClick={this.handleRetry}>
+            重试
+          </button>
+          <button type="button" className="btn-primary" onClick={this.handleReload}>
+            重新加载新版
+          </button>
+        </div>
       </div>
     );
   }

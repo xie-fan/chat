@@ -2036,7 +2036,7 @@ export default function ChatView() {
         lastPointer.current = { type: e.pointerType ?? "", ts: Date.now() };
       }}
     >
-      <header className={cx("chat-head")}>
+      <header className={cx("chat-head")} data-testid="chat-head">
         <button className={cx("chat-back")} aria-label="返回" onClick={() => setState({ activeConv: null })}>
           ‹
         </button>
@@ -2217,7 +2217,7 @@ export default function ChatView() {
         </div>
       )}
 
-      <div className={cx("msg-scroll chat-dot-bg")} ref={scrollRef} onScroll={onScroll}>
+      <div className={cx("msg-scroll chat-dot-bg")} data-testid="msg-scroll" ref={scrollRef} onScroll={onScroll}>
         {loadingMore && (<><div className={cx("msg-sys")}>加载历史…</div><Skeleton rows={2} /></>)}
         {!hasMore && msgs.length > 0 && <div className={cx("msg-sys")}>— 没有更多了 —</div>}
         {(() => {

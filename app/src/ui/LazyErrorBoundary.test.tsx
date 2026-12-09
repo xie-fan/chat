@@ -217,10 +217,11 @@ describe("LazyErrorBoundary", () => {
     expect(host.querySelector('[data-testid="healthy-panel"]')?.textContent).toBe("正常面板");
   });
 
-  it("renders modal fallback with dismiss and retry buttons when onDismiss is provided", async () => {
+  it("renders modal fallback with dismiss, retry, and reload buttons when onDismiss is provided", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     const onDismiss = vi.fn();
+    const onReload = vi.fn();
 
     const Broken = () => {
       throw new Error("modal chunk failed");
@@ -228,7 +229,7 @@ describe("LazyErrorBoundary", () => {
 
     await act(async () => {
       root.render(
-        <LazyErrorBoundary label="文件预览" onDismiss={onDismiss}>
+        <LazyErrorBoundary label="文件预览" onDismiss={onDismiss} onReload={onReload}>
           <Broken />
         </LazyErrorBoundary>,
       );
@@ -239,16 +240,25 @@ describe("LazyErrorBoundary", () => {
     const closeBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "关闭",
     );
+    const reloadBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent === "重新加载新版",
+    );
     expect(closeBtn).toBeTruthy();
+    expect(reloadBtn).toBeTruthy();
+    act(() => {
+      reloadBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onReload).toHaveBeenCalledTimes(1);
     act(() => {
       closeBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("renders compact inline alert in inline mode", async () => {
+  it("renders compact inline alert with retry and reload buttons in inline mode", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
+    const onReload = vi.fn();
 
     const Broken = () => {
       throw new Error("inline chunk failed");
@@ -256,7 +266,7 @@ describe("LazyErrorBoundary", () => {
 
     await act(async () => {
       root.render(
-        <LazyErrorBoundary label="审批条" inline>
+        <LazyErrorBoundary label="审批条" inline onReload={onReload}>
           <Broken />
         </LazyErrorBoundary>,
       );
@@ -267,6 +277,43 @@ describe("LazyErrorBoundary", () => {
     const retryBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "重试",
     );
+    const reloadBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent === "重新加载新版",
+    );
     expect(retryBtn).toBeTruthy();
+    expect(reloadBtn).toBeTruthy();
+    act(() => {
+      reloadBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders 重新加载新版 button in panel fallback to recover from stale hot-deploy chunks", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const onReload = vi.fn();
+
+    const Broken = () => {
+      throw new Error("Failed to fetch dynamically imported module");
+    };
+
+    await act(async () => {
+      root.render(
+        <LazyErrorBoundary label="联系人" resetKey="contacts" onReload={onReload}>
+          <Broken />
+        </LazyErrorBoundary>,
+      );
+    });
+
+    const panel = host.querySelector('[data-testid="lazy-error-panel"]');
+    expect(panel?.textContent).toContain("无法加载联系人");
+    const reloadBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent === "重新加载新版",
+    );
+    expect(reloadBtn).toBeTruthy();
+    act(() => {
+      reloadBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onReload).toHaveBeenCalledTimes(1);
   });
 });
