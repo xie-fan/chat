@@ -1571,3 +1571,137 @@ async fn list_conversations_parity_mentions_recall_and_unfriend_presence() {
         "既非好友又无共群时，DM 必须隐藏对方 last_seen_at"
     );
 }
+
+/// 回归：list_conversations 的 has_mention 与 last_seq / unread_count / last_message.seq 必须同快照一致。
+/// 并发发送 @mention 时，绝不能在 last_seq 尚未包含该 @消息 的快照里提前返回 has_mention=true。
+#[tokio::test]
+async fn list_conversations_has_mention_snapshot_consistency() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let base = spawn().await;
+    let a = register(&base, &format!("sca_{}", uniq())).await;
+    let b = register(&base, &format!("scb_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let c = http();
+
+    let grp: Value = c
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&a.access))
+        .json(&json!({"name": "SnapGrp", "member_ids": [b.id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["id"].as_str().unwrap().to_string();
+    let mut cur_seq = grp["last_seq"].as_i64().unwrap();
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+
+    for round in 0..15 {
+        // 1. 从第 2 轮起，a 标记上一轮消息已读（第 0 轮建群者自身已读）
+        if round > 0 {
+            sa.send(WsMsg::Text(
+                json!({"type": "read", "conversation_id": grp_id, "seq": cur_seq})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            next_of(&mut sa, "read_sync").await;
+        }
+
+        // 2. b 发 1 条不含 @a 的普通未读消息（使该会话进入 unread 分支）
+        let plain = ws_send(
+            &mut sb,
+            &grp_id,
+            json!({
+                "client_msg_id": format!("snap-plain-{round}"),
+                "content": format!("plain {round}"),
+            }),
+        )
+        .await;
+        let plain_seq = plain["seq"].as_i64().unwrap();
+        let mention_seq = plain_seq + 1;
+
+        // 3. 并发高频轮询 GET /v1/conversations，同时 b 通过 WS 发送 @a 消息
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = done.clone();
+        let base_reader = base.clone();
+        let tok_reader = a.access.clone();
+        let grp_reader = grp_id.clone();
+
+        let poller = tokio::spawn(async move {
+            let client = http();
+            let mut polls = 0usize;
+            while !done_reader.load(Ordering::Acquire) || polls < 3 {
+                let list: Value = client
+                    .get(format!("{base_reader}/v1/conversations"))
+                    .header("authorization", authz(&tok_reader))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let item = list
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["id"] == grp_reader.as_str())
+                    .unwrap();
+                let last_seq = item["last_seq"].as_i64().unwrap();
+                let unread_count = item["unread_count"].as_i64().unwrap();
+                let has_mention = item["has_mention"].as_bool().unwrap();
+                let lm_seq = item["last_message"]["seq"].as_i64().unwrap();
+
+                assert_eq!(
+                    lm_seq, last_seq,
+                    "round {round}: last_message.seq({lm_seq}) must match last_seq({last_seq})"
+                );
+                if last_seq == plain_seq {
+                    assert_eq!(unread_count, 1, "round {round}: unread_count at plain_seq");
+                    assert!(
+                        !has_mention,
+                        "round {round}: inconsistent snapshot: last_seq={last_seq}, unread_count={unread_count}, lm_seq={lm_seq}, has_mention=true (leaked future seq={mention_seq})"
+                    );
+                } else {
+                    assert_eq!(last_seq, mention_seq, "round {round}: unexpected last_seq");
+                    assert_eq!(unread_count, 2, "round {round}: unread_count at mention_seq");
+                    assert!(
+                        has_mention,
+                        "round {round}: has_mention must be true once last_seq includes mention_seq={mention_seq}"
+                    );
+                }
+                polls += 1;
+            }
+        });
+
+        let mention = ws_send(
+            &mut sb,
+            &grp_id,
+            json!({
+                "client_msg_id": format!("snap-mention-{round}"),
+                "content": format!("ping @{} round {round}", a.username),
+                "mentions": [a.id],
+            }),
+        )
+        .await;
+        cur_seq = mention["seq"].as_i64().unwrap();
+        assert_eq!(cur_seq, mention_seq);
+
+        done.store(true, Ordering::Release);
+        poller.await.unwrap();
+    }
+}

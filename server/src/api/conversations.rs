@@ -24,9 +24,9 @@ pub(super) struct ConvRow {
     name: Option<String>,
     owner_id: Option<Uuid>,
     last_seq: i64,
-    last_read_seq: i64,
     created_at: DateTime<Utc>,
     unread_count: i64,
+    has_mention: bool,
     member_count: i64,
     peer_id: Option<Uuid>,
     peer_username: Option<String>,
@@ -88,10 +88,26 @@ pub(super) async fn list_conversations(
                FROM my_convs gc
                JOIN memberships mx2 ON mx2.conversation_id = gc.conversation_id
               WHERE gc.kind = 'group' AND mx2.user_id <> $1
+         ),
+         unread_mentions AS (
+             SELECT c.conversation_id
+               FROM my_convs c
+              WHERE c.last_seq > c.last_read_seq
+                AND EXISTS (
+                    SELECT 1
+                      FROM messages msg
+                      JOIN message_mentions mm
+                        ON mm.message_id = msg.id
+                       AND mm.user_id = $1
+                     WHERE msg.conversation_id = c.conversation_id
+                       AND msg.seq > c.last_read_seq
+                       AND msg.seq <= c.last_seq
+                )
          )
          SELECT c.conversation_id AS id, c.kind, c.name, c.owner_id, c.last_seq,
-                c.last_read_seq, c.created_at,
+                c.created_at,
                 (c.last_seq - c.last_read_seq) AS unread_count,
+                (um.conversation_id IS NOT NULL) AS has_mention,
                 COALESCE(mc.member_count, 0) AS member_count,
                 pu.id AS peer_id, pu.username::text AS peer_username, pu.display_name AS peer_display,
                 pu.role AS peer_role,
@@ -108,6 +124,7 @@ pub(super) async fn list_conversations(
                 c.announcement, au.display_name AS announcement_by_name, c.announcement_at
            FROM my_convs c
            LEFT JOIN member_counts mc ON mc.conversation_id = c.conversation_id
+           LEFT JOIN unread_mentions um ON um.conversation_id = c.conversation_id
            LEFT JOIN users au ON au.id = c.announcement_by
            LEFT JOIN conversation_preferences cp
                   ON cp.conversation_id = c.conversation_id AND cp.user_id = $1
@@ -130,56 +147,20 @@ pub(super) async fn list_conversations(
     .await?;
 
     let last_msg_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.last_message_id).collect();
-    let (unread_conv_ids, unread_read_seqs): (Vec<Uuid>, Vec<i64>) = rows
-        .iter()
-        .filter(|r| r.last_seq > r.last_read_seq)
-        .map(|r| (r.id, r.last_read_seq))
-        .unzip();
-
-    let msgs_fut = async {
+    let mut last_messages: std::collections::HashMap<Uuid, MessageView> =
         if last_msg_ids.is_empty() {
-            Ok::<_, sqlx::Error>(std::collections::HashMap::new())
+            std::collections::HashMap::new()
         } else {
-            let msg_rows = sqlx::query_as::<_, domain::MsgViewRow>(
+            sqlx::query_as::<_, domain::MsgViewRow>(
                 "SELECT * FROM message_views WHERE id = ANY($1)",
             )
             .bind(&last_msg_ids)
             .fetch_all(&st.pool)
-            .await?;
-            Ok(msg_rows
-                .into_iter()
-                .map(|m| (m.id, m.into_view(uid)))
-                .collect())
-        }
-    };
-
-    let mentions_fut = async {
-        if unread_conv_ids.is_empty() {
-            Ok::<_, sqlx::Error>(std::collections::HashSet::new())
-        } else {
-            let ids = sqlx::query_scalar::<_, Uuid>(
-                "SELECT uc.conv_id
-                   FROM unnest($2::uuid[], $3::bigint[]) AS uc(conv_id, last_read_seq)
-                  WHERE EXISTS (
-                      SELECT 1
-                        FROM messages msg
-                        JOIN message_mentions mm
-                          ON mm.message_id = msg.id
-                         AND mm.user_id = $1
-                       WHERE msg.conversation_id = uc.conv_id
-                         AND msg.seq > uc.last_read_seq
-                  )",
-            )
-            .bind(uid)
-            .bind(&unread_conv_ids)
-            .bind(&unread_read_seqs)
-            .fetch_all(&st.pool)
-            .await?;
-            Ok(ids.into_iter().collect())
-        }
-    };
-
-    let (mut last_messages, mention_convs) = tokio::try_join!(msgs_fut, mentions_fut)?;
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m.into_view(uid)))
+            .collect()
+        };
 
     let mut out: Vec<ConversationView> = rows
         .into_iter()
@@ -198,7 +179,6 @@ pub(super) async fn list_conversations(
             let last_message = r
                 .last_message_id
                 .and_then(|id| last_messages.remove(&id));
-            let has_mention = mention_convs.contains(&r.id);
             ConversationView {
                 id: r.id,
                 kind: r.kind,
@@ -208,7 +188,7 @@ pub(super) async fn list_conversations(
                 member_count: r.member_count,
                 last_seq: r.last_seq,
                 unread_count: r.unread_count,
-                has_mention,
+                has_mention: r.has_mention,
                 last_message,
                 preference: ConversationPref {
                     pinned_at: r.p_pinned_at,
