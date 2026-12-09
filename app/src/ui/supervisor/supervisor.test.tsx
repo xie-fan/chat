@@ -1431,4 +1431,102 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(elDeleted.textContent).not.toContain("删除主管");
     expect(onCloseDeleted).toHaveBeenCalled();
   });
+
+  it("uses the highest grant_version role when only the supervisor summary updates to Viewer while acpHosts is still Owner", async () => {
+    vi.spyOn(supervisors, "summary").mockResolvedValue({
+      host_online: true,
+      scan_roots_count: 0,
+      agent_count: 0,
+      agents: [],
+      model_profiles: [],
+      identities: [],
+      projects: [],
+      schedules: [],
+      permission_rules: [],
+    });
+
+    const hostV3Owner: AcpHost = {
+      ...baseHost,
+      id: "host-demote",
+      name: "DemoteHost",
+      my_role: "owner",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+    };
+    const supV3Owner: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-demote",
+      host_id: "host-demote",
+      host_name: "DemoteHost",
+      my_role: "owner",
+      grant_version: 3,
+    };
+    const supV4Viewer: SupervisorView = {
+      ...supV3Owner,
+      my_role: "viewer",
+      grant_version: 4,
+    };
+
+    // 1. Open modal while both host and supervisor are v3 Owner -> editable
+    setState({
+      acpHosts: [hostV3Owner],
+      supervisors: [supV3Owner],
+      hostGrants: {},
+      hostGrantVersions: {},
+    });
+    const onCloseLive = vi.fn();
+    const elLive = await mount(<SupervisorConfigModal host={hostV3Owner} onClose={onCloseLive} />);
+    expect(onCloseLive).not.toHaveBeenCalled();
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(elLive.textContent).toContain("删除主管");
+    const displayInput = elLive.querySelector('input[placeholder="如 14X 主管"]') as HTMLInputElement;
+    expect(displayInput.disabled).toBe(false);
+
+    // 2. Only supervisors summary updates to v4 Viewer (acpHosts remains cached v3 Owner)
+    await act(async () => {
+      setState({ supervisors: [supV4Viewer] });
+    });
+    expect(onCloseLive).not.toHaveBeenCalled();
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elLive.textContent).not.toContain("删除主管");
+    expect(displayInput.disabled).toBe(true);
+    expect(elLive.textContent).toContain("你当前角色为 viewer");
+
+    // 3. Opening modal when supervisor summary is already v4 Viewer and host cache is v3 Owner
+    const onCloseInitial = vi.fn();
+    const elInitial = await mount(
+      <SupervisorConfigModal host={hostV3Owner} onClose={onCloseInitial} />,
+    );
+    expect(onCloseInitial).not.toHaveBeenCalled();
+    expect(elInitial.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elInitial.textContent).not.toContain("删除主管");
+    expect(elInitial.textContent).toContain("你当前角色为 viewer");
+
+    // 4. Stale lower-version supervisor summary (v2 Owner) must NOT override newer v4 Viewer host
+    const hostV4Viewer: AcpHost = {
+      ...hostV3Owner,
+      my_role: "viewer",
+      grant_version: 4,
+    };
+    const supV2StaleOwner: SupervisorView = {
+      ...supV3Owner,
+      my_role: "owner",
+      grant_version: 2,
+    };
+    setState({
+      acpHosts: [hostV4Viewer],
+      supervisors: [supV2StaleOwner],
+      hostGrants: {},
+      hostGrantVersions: {},
+    });
+    const onCloseStaleSup = vi.fn();
+    const elStaleSup = await mount(
+      <SupervisorConfigModal host={hostV4Viewer} onClose={onCloseStaleSup} />,
+    );
+    expect(onCloseStaleSup).not.toHaveBeenCalled();
+    expect(elStaleSup.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elStaleSup.textContent).not.toContain("删除主管");
+    expect(elStaleSup.textContent).toContain("你当前角色为 viewer");
+  });
 });

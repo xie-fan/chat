@@ -7,6 +7,7 @@ import type {
   AcpHost,
   AcpPermissionPolicy,
   CustomMcpServer,
+  HostRole,
   IdentityProfileBinding,
   LocalAgent,
   LocalProject,
@@ -86,6 +87,10 @@ function emptyIdentityDraft(defaultProfileId = ""): IdentityDraft {
   };
 }
 
+function validGrantVersion(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
 export default function SupervisorConfigModal({
   host,
   initialTab = "general",
@@ -124,28 +129,44 @@ export default function SupervisorConfigModal({
   }
   const hostRemovedFromStore = accessTrackRef.current.sawHostInStore && !storeHost;
   const liveGrants = s.hostGrants[host.id];
-  const pairedGrantsVer = s.hostGrantVersions?.[host.id];
-  const hostGrantVer = liveHost.grant_version;
+  const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[host.id]);
+  const hostGrantVer = validGrantVersion(liveHost.grant_version);
+  const supGrantVer = validGrantVersion(existing?.grant_version);
+  const grantsKnown = Boolean(s.me?.id && Array.isArray(liveGrants));
+  const myGrantRole: HostRole | undefined = grantsKnown
+    ? liveGrants!.find((g) => g.user.id === s.me!.id)?.role
+    : undefined;
+
+  let bestVersioned: { version: number; role: HostRole | undefined } | null = null;
+  if (grantsKnown && pairedGrantsVer !== null) {
+    bestVersioned = { version: pairedGrantsVer, role: myGrantRole };
+  }
+  if (hostGrantVer !== null && (!bestVersioned || hostGrantVer > bestVersioned.version)) {
+    bestVersioned = { version: hostGrantVer, role: liveHost.my_role };
+  }
+  if (supGrantVer !== null && (!bestVersioned || supGrantVer > bestVersioned.version)) {
+    bestVersioned = { version: supGrantVer, role: existing?.my_role };
+  }
+  const effectiveRole: HostRole | undefined = bestVersioned
+    ? bestVersioned.role
+    : (liveHost.my_role ?? existing?.my_role);
+
   const grantsCanJudgeAccess =
-    !liveHost.my_role ||
-    (pairedGrantsVer !== undefined &&
-      (hostGrantVer === undefined || pairedGrantsVer >= hostGrantVer));
+    !effectiveRole ||
+    (pairedGrantsVer !== null &&
+      (bestVersioned === null || pairedGrantsVer >= bestVersioned.version));
   const grantsOmitMe = Boolean(
-    s.me?.id &&
-      Array.isArray(liveGrants) &&
-      grantsCanJudgeAccess &&
-      !liveGrants.some((g) => g.user.id === s.me!.id),
+    grantsKnown && grantsCanJudgeAccess && myGrantRole === undefined,
   );
   const protocolConfirmedNoRole =
-    !liveHost.my_role &&
-    (liveHost.grant_version !== undefined ||
+    !effectiveRole &&
+    (bestVersioned !== null ||
       liveHost.owner_count !== undefined ||
       liveHost.is_team !== undefined ||
-      (existing?.grant_version !== undefined && !existing.my_role) ||
       accessTrackRef.current.sawRole);
   const isAccessRevoked = hostRemovedFromStore || grantsOmitMe || protocolConfirmedNoRole;
-  const isLegacyNoRole = !isAccessRevoked && !liveHost.my_role;
-  const isOwner = !isAccessRevoked && (liveHost.my_role === "owner" || isLegacyNoRole);
+  const isLegacyNoRole = !isAccessRevoked && !effectiveRole;
+  const isOwner = !isAccessRevoked && (effectiveRole === "owner" || isLegacyNoRole);
   const canEditLocal = isLocal && !isAccessRevoked;
 
   const [tab, setTab] = useState<TabKey>(initialTab);
@@ -858,7 +879,7 @@ export default function SupervisorConfigModal({
                 </div>
               ) : !isOwner ? (
                 <div className="sup-offline-banner">
-                  你当前角色为 <strong>{liveHost.my_role}</strong>，仅主机 Owner 可修改服务端路由策略；敏感命令与环境变量已脱敏。
+                  你当前角色为 <strong>{effectiveRole}</strong>，仅主机 Owner 可修改服务端路由策略；敏感命令与环境变量已脱敏。
                 </div>
               ) : null}
 
