@@ -2129,17 +2129,72 @@ describe("bounded eviction caps", () => {
       expect(afterStaleLegacyWs?.updated_at).toBe(t3);
       expect(host.textContent).toContain("已完成");
 
-      // 5. Mounted remote drawer with HTTP running(t2) arriving BEFORE queued WS
-      //    waiting_approval(t1) from the already-resolved first approval:
-      //    - queued WS waiting_approval(t1) must be rejected (drawer stays "运行中")
-      //    - once WS delivers running(t2), live watermark catches up to t2
-      //    - a subsequent genuine 2nd approval WS waiting_approval(t1) is accepted ("待审批")
-      const raceRunId = "run-legacy-http-before-ws";
-      const raceRunningT2 = makeLegacyRun(raceRunId, "running", t2);
-      listSpy.mockResolvedValue({ host_online: true, runs: [raceRunningT2] });
+      // 5. Scenario (a) — Mid-run open on legacy host AFTER approval 1 already resumed:
+      //    HTTP detail returns running(t2) before WS subscribes; WS only replays turns
+      //    (no historical running(t2) status frame); then a genuine 2nd approval emits
+      //    WS waiting_approval(t1) -> UI transitions to "待审批".
+      const midRunId = "run-legacy-midrun-open";
+      const midRunningT2 = makeLegacyRun(midRunId, "running", t2);
+      listSpy.mockResolvedValue({ host_online: true, runs: [midRunningT2] });
       detailSpy.mockResolvedValue({
-        run: raceRunningT2,
-        turns: [makeTurn(raceRunId, 1)],
+        run: midRunningT2,
+        turns: [{ ...makeTurn(midRunId, 1), updated_at: t1 }],
+      });
+
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={midRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === midRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // WS subscription replays historical turns (updated_at = t1) without emitting running(t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, midRunId, {
+            kind: "turn",
+            turn: { ...makeTurn(midRunId, 2), updated_at: t1 },
+          }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === midRunId)?.status).toBe("running");
+
+      // Genuine 2nd approval arrives on WS with stale legacy updated_at (t1 < t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, midRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(midRunId, "waiting_approval", t1),
+          }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === midRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // 6. Scenario (b) — Stale queued approval frame on an already-subscribed legacy run:
+      //    Drawer opened & subscribed at running(t1); approval 1 happens (waiting_approval(t1)
+      //    queued on WS) and resumes (running(t2)); HTTP refresh returns running(t2) BEFORE
+      //    queued WS waiting_approval(t1) arrives -> queued waiting_approval(t1) is rejected
+      //    (drawer stays "运行中") until WS catches up with running(t2), after which a real
+      //    2nd approval WS waiting_approval(t1) transitions UI to "待审批".
+      const raceRunId = "run-legacy-http-before-ws";
+      const raceRunningT1 = makeLegacyRun(raceRunId, "running", t1);
+      const raceRunningT2 = makeLegacyRun(raceRunId, "running", t2);
+      listSpy.mockResolvedValue({ host_online: true, runs: [raceRunningT1] });
+      detailSpy.mockResolvedValue({
+        run: raceRunningT1,
+        turns: [{ ...makeTurn(raceRunId, 1), updated_at: t1 }],
       });
 
       await act(async () => {
@@ -2156,9 +2211,24 @@ describe("bounded eviction caps", () => {
         await Promise.resolve();
       });
       expect(getState().subagentRuns.find((r) => r.id === raceRunId)?.status).toBe("running");
+
+      // While already subscribed at t1, HTTP refresh returns running(t2) ahead of queued WS frames
+      detailSpy.mockResolvedValue({
+        run: raceRunningT2,
+        turns: [{ ...makeTurn(raceRunId, 1), updated_at: t1 }],
+      });
+      const refreshBtn = host.querySelector('button[aria-label="刷新"]') as HTMLButtonElement | null;
+      expect(refreshBtn).not.toBeNull();
+      await act(async () => {
+        refreshBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceRunId)?.status).toBe("running");
+      expect(getState().subagentRuns.find((r) => r.id === raceRunId)?.updated_at).toBe(t2);
       expect(host.textContent).toContain("运行中");
 
-      // Queued WS waiting_approval(t1) from the first approval arrives after HTTP running(t2)
+      // Stale queued WS waiting_approval(t1) from the already-handled 1st approval arrives
       await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, raceRunId, {

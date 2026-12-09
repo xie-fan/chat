@@ -845,14 +845,14 @@ function flushAcpSubscriptions(sock: WebSocket) {
   }
 }
 
-export function subscribeSubagentRun(hostId: string, runId: string, afterSeq?: number) {
-  if (!hostId || !runId) return;
+export function subscribeSubagentRun(hostId: string, runId: string, afterSeq?: number): boolean {
+  if (!hostId || !runId) return false;
   const key = `${hostId}:${runId}`;
   const prev = subagentSubs.get(key);
   if (prev) {
     prev.count += 1;
     if (afterSeq != null) prev.afterSeq = afterSeq;
-    return;
+    return false;
   }
   subagentSubs.set(key, { hostId, runId, afterSeq, count: 1 });
   wsSend({
@@ -861,6 +861,7 @@ export function subscribeSubagentRun(hostId: string, runId: string, afterSeq?: n
     run_id: runId,
     ...(afterSeq != null ? { after_seq: afterSeq } : {}),
   });
+  return true;
 }
 
 export function unsubscribeSubagentRun(hostId: string, runId: string) {

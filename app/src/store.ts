@@ -110,6 +110,7 @@ import {
   nextBrainDetailRequestGen,
   nextDirectDetailRequestGen,
   nextSubagentDetailRequestGen,
+  noteLiveSubagentTimestamp,
   resetTurnRecency,
   setActiveBrainRunIds,
   setActiveDirectSessionId,
@@ -163,6 +164,7 @@ export {
   getActiveSubagentRunId,
   nextSubagentDetailRequestGen,
   getSubagentDetailGen,
+  noteLiveSubagentTimestamp,
   setActiveDirectSessionId,
   getActiveDirectSessionId,
   nextDirectDetailRequestGen,
@@ -1129,6 +1131,9 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
       return nextRuns === s.subagentRuns ? {} : { subagentRuns: nextRuns };
     }
     case "subagent_turn": {
+      if (typeof ev.turn.updated_at === "string" && ev.turn.updated_at) {
+        noteLiveSubagentTimestamp(ev.run_id, ev.turn.updated_at);
+      }
       const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,
       );

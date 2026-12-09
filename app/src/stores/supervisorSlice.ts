@@ -93,7 +93,7 @@ const evictedBrainRunMeta = new Map<string, BrainRunView>();
 const lastLiveSubagentUpdatedAt = new Map<string, string>();
 const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
 
-function noteLiveSubagentTimestamp(runId: string, ts: string): void {
+export function noteLiveSubagentTimestamp(runId: string, ts: string): void {
   if (!runId || !ts) return;
   const prev = lastLiveSubagentUpdatedAt.get(runId);
   if (prev !== undefined) {
@@ -572,6 +572,9 @@ export function applySubagentStreamEvent(
     if (turn && typeof turn.id === "string") {
       curTurns = upsertById(curTurns, turn);
       turnsChanged = true;
+      if (typeof turn.updated_at === "string" && turn.updated_at) {
+        noteLiveSubagentTimestamp(runId, turn.updated_at);
+      }
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {

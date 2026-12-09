@@ -5,9 +5,11 @@ import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
   getActiveSubagentRunId,
+  getState,
   getSubagentDetailGen,
   mergeSubagentRuns,
   nextSubagentDetailRequestGen,
+  noteLiveSubagentTimestamp,
   setActiveBrainRunIds,
   setActiveSubagentRunId,
   setState,
@@ -373,8 +375,8 @@ export default function SubagentDrawer({
   selectedRunIdRef.current = selectedRunId;
 
   const loadRunDetail = useCallback(
-    async (runId: string) => {
-      if (selectedRunIdRef.current !== runId) return;
+    async (runId: string): Promise<SubagentRunView | null> => {
+      if (selectedRunIdRef.current !== runId) return null;
       const reqGen = nextSubagentDetailRequestGen();
       const isCurrent = () =>
         getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
@@ -384,31 +386,35 @@ export default function SubagentDrawer({
         if (isLocal) {
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
-          if (!isCurrent()) return;
+          if (!isCurrent()) return null;
           upsertRuns([detail.run]);
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
+          return detail.run;
         } else if (resolvedSup) {
           if (!resolvedSup.host_online) {
             if (isCurrent()) setRemoteOffline(true);
-            return;
+            return null;
           }
           const detail = await supervisorsApi.getSubagentDetail(
             resolvedSup.bot_user_id,
             runId,
           );
-          if (!isCurrent()) return;
+          if (!isCurrent()) return null;
           setRemoteOffline(false);
           upsertRuns([detail.run]);
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
+          return detail.run;
         }
+        return null;
       } catch (e) {
-        if (!isCurrent()) return;
+        if (!isCurrent()) return null;
         const msg = e instanceof Error ? e.message : "加载子代理详情失败";
         if (msg.includes("离线") || msg.includes("offline") || msg.includes("503")) {
           setRemoteOffline(true);
         } else {
           setErr(msg);
         }
+        return null;
       } finally {
         if (isCurrent()) setLoading(false);
       }
@@ -447,14 +453,25 @@ export default function SubagentDrawer({
       setLoading(false);
       return;
     }
-    void loadRunDetail(selectedRunId);
-    if (!isLocal && resolvedHostId && hostOnline) {
-      const existing = s.subagentTurns[selectedRunId] ?? [];
+    let cancelled = false;
+    let subscribed = false;
+    const shouldSubscribe = !isLocal && Boolean(resolvedHostId) && hostOnline;
+    void loadRunDetail(selectedRunId).then((fetchedRun) => {
+      if (cancelled || !shouldSubscribe || !resolvedHostId) return;
+      const existing = getState().subagentTurns[selectedRunId] ?? [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
-      subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
-      return () => unsubscribeSubagentRun(resolvedHostId, selectedRunId);
-    }
-    return undefined;
+      const freshSub = subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
+      subscribed = true;
+      if (freshSub && fetchedRun) {
+        noteLiveSubagentTimestamp(selectedRunId, fetchedRun.updated_at || fetchedRun.started_at);
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (subscribed && resolvedHostId) {
+        unsubscribeSubagentRun(resolvedHostId, selectedRunId);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRunId, isLocal, resolvedHostId, hostOnline]);
 
