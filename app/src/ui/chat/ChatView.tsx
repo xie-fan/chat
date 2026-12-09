@@ -291,7 +291,7 @@ export default function ChatView() {
       pendingJump: st.pendingJump,
       drafts: st.drafts,
       online: st.online,
-      typing: st.typing,
+      activeTyping: st.activeConv ? st.typing[st.activeConv] : undefined,
       friends: st.friends,
       friendsLoaded: st.friendsLoaded,
       acpHosts: st.acpHosts,
@@ -940,7 +940,7 @@ export default function ChatView() {
   // 新消息 / 主管步骤条 / 审批条 / 输入态出现时滚到底（若本来就在底部）
   const activeStep = conv ? s.supervisorActivity[conv.id] : undefined;
   const localApprovalCount = conv ? (s.localApprovals[conv.id]?.length ?? 0) : 0;
-  const typingTs = conv ? s.typing[conv.id]?.ts : undefined;
+  const typingTs = conv ? s.activeTyping?.ts : undefined;
   useEffect(() => {
     if (stickBottom.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -1137,7 +1137,7 @@ export default function ChatView() {
 
   const title = convTitle(conv, s.me?.id);
   const peerOnline = conv.kind === "dm" && conv.peer ? !!s.online[conv.peer.id] : false;
-  const typing = s.typing[conv.id];
+  const typing = s.activeTyping;
   const typingFresh = typing && Date.now() - typing.ts < 5000;
 
   // 生命周期入口可见性（服务端在锁内二次校验；这里只做 UI 层收敛）

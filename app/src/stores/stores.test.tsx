@@ -39,6 +39,7 @@ import type {
   SupervisorApprovalView,
 } from "../types";
 import Avatar from "../ui/Avatar";
+import ChatView from "../ui/chat/ChatView";
 import ConvList from "../ui/chat/ConvList";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -328,6 +329,70 @@ describe("React render isolation for ConvList and Avatar", () => {
     });
     expect(renders).toBe(2);
   });
+
+  it("ChatView does not re-render when typing updates arrive for other conversations", async () => {
+    setState({
+      me: {
+        id: "u1",
+        username: "alice",
+        display_name: "Alice",
+        role: "user",
+        last_seen_at: null,
+        is_bot: false,
+        avatar_version: 0,
+        has_avatar: false,
+      },
+      wsReady: true,
+      conversations: [makeConv("c1", "u2", "Bob"), makeConv("c2", "u3", "Carol")],
+      activeConv: "c1",
+      historyLoaded: { c1: true },
+      messages: { c1: [makeMessage("c1", 1)] },
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
+    try {
+      let renders = 0;
+      const onRender = () => {
+        renders++;
+      };
+
+      await mount(
+        <Profiler id="chat-view" onRender={onRender}>
+          <ChatView />
+        </Profiler>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const baseline = renders;
+      expect(baseline).toBeGreaterThanOrEqual(1);
+
+      const bob = makeConv("c1", "u2", "Bob").peer!;
+      const carol = makeConv("c2", "u3", "Carol").peer!;
+
+      // Typing frames in another conversation must NOT re-render ChatView.
+      await act(async () => {
+        for (let i = 1; i <= 5; i++) {
+          setState((s) => ({
+            typing: { ...s.typing, c2: { user: carol, ts: Date.now() + i } },
+          }));
+        }
+      });
+      expect(renders).toBe(baseline);
+
+      // Typing in the active conversation MUST re-render ChatView.
+      await act(async () => {
+        setState((s) => ({
+          typing: { ...s.typing, c1: { user: bob, ts: Date.now() + 100 } },
+        }));
+      });
+      expect(renders).toBeGreaterThan(baseline);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe("toast timer leak prevention", () => {
@@ -593,6 +658,64 @@ describe("bounded eviction caps", () => {
     );
     expect(getState().subagentTurns["run-detail"]).toHaveLength(MAX_TURNS_PER_SUBAGENT);
     expect(getState().subagentTurns["run-detail"][0].seq).toBe(82);
+  });
+
+  it("evicts turn maps by access-order LRU without pre-trimming and preserves the currently open run", () => {
+    // Seed MAX_SUBAGENT_TURN_RUNS runs in insertion order: run-0 .. run-49.
+    const seeded: Record<string, AcpTurn[]> = {};
+    for (let i = 0; i < MAX_SUBAGENT_TURN_RUNS; i++) {
+      seeded[`run-${i}`] = [makeTurn(`run-${i}`, 1)];
+    }
+    setState({ subagentTurns: seeded });
+    expect(Object.keys(getState().subagentTurns)).toHaveLength(MAX_SUBAGENT_TURN_RUNS);
+
+    // Re-open the oldest run (run-0) — it is now both active and most-recently accessed.
+    setActiveSubagentRunId("run-0");
+
+    // 51st run arrives via applyLocalHostEvent("subagent_turn"):
+    // run-0 must NOT be evicted (run-1 is the least-recently-used and gets evicted).
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_turn",
+        run_id: "run-50",
+        turn: makeTurn("run-50", 1),
+      }),
+    );
+    expect(getState().subagentTurns["run-0"]).toHaveLength(1);
+    expect(getState().subagentTurns["run-50"]).toHaveLength(1);
+    expect(getState().subagentTurns["run-1"]).toBeUndefined();
+
+    // Even after closing run-0, because it was recently accessed, a 52nd run via
+    // applyLocalHostEvent evicts run-2 (next oldest untouched), NOT run-0.
+    setActiveSubagentRunId(null);
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_turn",
+        run_id: "run-51",
+        turn: makeTurn("run-51", 1),
+      }),
+    );
+    expect(getState().subagentTurns["run-0"]).toHaveLength(1);
+    expect(getState().subagentTurns["run-51"]).toHaveLength(1);
+    expect(getState().subagentTurns["run-2"]).toBeUndefined();
+
+    // Same for directTurns: seed MAX_DIRECT_TURN_SESSIONS, re-open ds-0, receive 31st via direct_turn.
+    const seededDirect: Record<string, AcpTurn[]> = {};
+    for (let i = 0; i < MAX_DIRECT_TURN_SESSIONS; i++) {
+      seededDirect[`ds-${i}`] = [makeTurn(`ds-${i}`, 1)];
+    }
+    setState({ directTurns: seededDirect });
+    setActiveDirectSessionId("ds-0");
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "direct_turn",
+        session_id: "ds-30",
+        turn: makeTurn("ds-30", 1),
+      }),
+    );
+    expect(getState().directTurns["ds-0"]).toHaveLength(1);
+    expect(getState().directTurns["ds-30"]).toHaveLength(1);
+    expect(getState().directTurns["ds-1"]).toBeUndefined();
   });
 });
 

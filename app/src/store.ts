@@ -912,15 +912,8 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
       const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,
       );
-      const activeRun = getActiveSubagentRunId();
       return {
-        subagentTurns: enforceTurnMapCap(
-          { ...s.subagentTurns, [ev.run_id]: nextTurns },
-          MAX_SUBAGENT_TURN_RUNS,
-          MAX_TURNS_PER_SUBAGENT,
-          undefined,
-          activeRun ? new Set([activeRun]) : undefined,
-        ),
+        subagentTurns: { ...s.subagentTurns, [ev.run_id]: nextTurns },
       };
     }
     case "brain_run_upserted":
@@ -962,15 +955,8 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
       const nextTurns = upsertById(s.directTurns[ev.session_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,
       );
-      const activeSession = getActiveDirectSessionId();
       return {
-        directTurns: enforceTurnMapCap(
-          { ...s.directTurns, [ev.session_id]: nextTurns },
-          MAX_DIRECT_TURN_SESSIONS,
-          MAX_TURNS_PER_DIRECT_SESSION,
-          undefined,
-          activeSession ? new Set([activeSession]) : undefined,
-        ),
+        directTurns: { ...s.directTurns, [ev.session_id]: nextTurns },
       };
     }
     default:

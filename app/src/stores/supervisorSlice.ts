@@ -132,12 +132,11 @@ export function enforceTurnMapCap(
   }
   const currentKeys = Object.keys(next);
   if (currentKeys.length > maxKeys) {
-    const order = recency ? [...recency] : [...currentKeys];
     const keySet = new Set(currentKeys);
-    const filteredOrder = order.filter((k) => keySet.has(k));
-    for (const k of currentKeys) {
-      if (!filteredOrder.includes(k)) filteredOrder.push(k);
-    }
+    const tracked = recency ? recency.filter((k) => keySet.has(k)) : [];
+    const trackedSet = new Set(tracked);
+    const untracked = currentKeys.filter((k) => !trackedSet.has(k));
+    const filteredOrder = [...untracked, ...tracked];
     let overflow = currentKeys.length - maxKeys;
     for (let i = 0; i < filteredOrder.length && overflow > 0; i++) {
       const id = filteredOrder[i];
@@ -246,17 +245,10 @@ export function applySubagentStreamEvent(
   const patch: Partial<SupervisorState> = {};
   if (turnsChanged) {
     const sorted = [...curTurns].sort((a, b) => a.seq - b.seq);
-    const protectedIds = activeSubagentRunId ? new Set([activeSubagentRunId]) : undefined;
-    patch.subagentTurns = enforceTurnMapCap(
-      {
-        ...s.subagentTurns,
-        [runId]: sorted,
-      },
-      MAX_SUBAGENT_TURN_RUNS,
-      MAX_TURNS_PER_SUBAGENT,
-      undefined,
-      protectedIds,
-    );
+    patch.subagentTurns = {
+      ...s.subagentTurns,
+      [runId]: sorted,
+    };
   }
   if (runsChanged) {
     patch.subagentRuns = curRuns;
