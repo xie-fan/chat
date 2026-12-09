@@ -101,6 +101,7 @@ import {
   copyTextFor,
   escClose,
   isGhostClick,
+  isPending,
   isTombstone,
   menuItems,
   msgDeletedText,
@@ -1121,11 +1122,11 @@ export default function ChatView() {
     m.kind === "text" &&
     withinEditWindow(m);
   const canActMsg = (m: MessageView) =>
-    !m.id.startsWith("client:") && !m.deleted_at && !readonly && m.kind !== "system";
+    !isPending(m) && !m.deleted_at && !readonly && m.kind !== "system";
   // V2 P2-4 转发/收藏入口：非乐观消息、非墓碑、非投票。只读会话仍允许（
   // 成员读得到就能转出去；目标侧权限由服务端逐条判定）
   const canForwardMsg = (m: MessageView) =>
-    !m.id.startsWith("client:") && !m.deleted_at && m.kind !== "poll" && m.kind !== "system";
+    !isPending(m) && !m.deleted_at && m.kind !== "poll" && m.kind !== "system";
   // 投票可置顶；已删除、乐观消息、只读会话不显示入口
   const canPinMsg = (m: MessageView) => canActMsg(m);
 
@@ -2423,12 +2424,17 @@ export default function ChatView() {
                       checked={msSelected}
                       disabled={!selectable(m)}
                       readOnly
-                      tabIndex={-1}
                       aria-label="选择此消息"
                     />
                   </span>
                 )}
                 <div
+                  ref={(el) => {
+                    if (!el) return;
+                    el.inert = msMode;
+                    if (msMode) el.setAttribute("inert", "");
+                    else el.removeAttribute("inert");
+                  }}
                   className={`msg-row ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${msSelected ? "ms-sel" : ""}`}
                   data-mid={m.id}
                   data-grouped={grouped ? "1" : "0"}
@@ -2466,11 +2472,14 @@ export default function ChatView() {
                   )}
                   <div className="bubble-wrap">
                     {/* UI6：悬停显示时间 + 回复/复制/转发/更多（审批条内置复制与详情入口，不叠加浮动栏以免遮挡「审批」角标） */}
-                    {!FEATURE_HOVER_TOOLBAR &&
+                    {!msMode &&
+                      !FEATURE_HOVER_TOOLBAR &&
                       !isTombstone(m) &&
                       m.kind !== "supervisor_approval" && (
                       <div className="msg-actions" data-testid="msg-hover-actions">
-                        <button type="button" title="回复" aria-label="回复" onClick={() => startReply(m)}>↩</button>
+                        {canActMsg(m) && (
+                          <button type="button" title="回复" aria-label="回复" onClick={() => startReply(m)}>↩</button>
+                        )}
                         <button type="button" title="复制" aria-label="复制" onClick={() => void doCopy(m)}>复制</button>
                         {canForwardMsg(m) && (
                           <button type="button" title="转发" aria-label="转发" onClick={() => setFwdMsg(m)}>➦</button>
@@ -2495,7 +2504,7 @@ export default function ChatView() {
                       {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                     </div>
                     {/* MM2：悬停工具栏已下线（FEATURE_HOVER_TOOLBAR），代码保留 */}
-                    {FEATURE_HOVER_TOOLBAR && (canActMsg(m) || canForwardMsg(m) || canPinMsg(m)) && (
+                    {!msMode && FEATURE_HOVER_TOOLBAR && (canActMsg(m) || canForwardMsg(m) || canPinMsg(m)) && (
                       <div className={`msg-actions ${emojiPick === m.id ? "open" : ""}`}>
                         {emojiPick === m.id && canActMsg(m) ? (
                           <>

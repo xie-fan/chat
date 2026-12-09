@@ -408,7 +408,7 @@ describe("ChatView accessibility", () => {
     expect(document.activeElement).toBe(moreBtn);
   });
 
-  it("does not render a dead 更多 button for optimistic client: messages", async () => {
+  it("does not render dead 回复 or 更多 buttons for optimistic client: messages until real ID is confirmed", async () => {
     setState({
       me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
       conversations: [sampleConv],
@@ -431,7 +431,98 @@ describe("ChatView accessibility", () => {
     const el = await mount(<ChatView />);
     const actions = el.querySelector<HTMLElement>('[data-testid="msg-hover-actions"]')!;
     expect(actions).not.toBeNull();
+    expect(actions.querySelector('button[aria-label="回复"]')).toBeNull();
     expect(actions.querySelector('button[aria-label="更多"]')).toBeNull();
+
+    // Once confirmed with a real server ID, 回复 and 更多 become available
+    await act(async () => {
+      setState({
+        messages: {
+          c1: [
+            sampleMsg({
+              id: "m-confirmed-1",
+              sender_id: "u1",
+              sender_username: "me",
+              sender_name: "我",
+              content: "发送中的消息",
+            }),
+          ],
+        },
+      });
+    });
+    const confirmedActions = el.querySelector<HTMLElement>('[data-testid="msg-hover-actions"]')!;
+    expect(confirmedActions.querySelector('button[aria-label="回复"]')).not.toBeNull();
+    expect(confirmedActions.querySelector('button[aria-label="更多"]')).not.toBeNull();
+  });
+
+  it("makes the checkbox the sole focusable action per row in multi-select mode", async () => {
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      activeConv: "c1",
+      messages: {
+        c1: [
+          sampleMsg({ id: "m-ms-1", content: "普通文本消息" }),
+          sampleMsg({
+            id: "m-ms-2",
+            kind: "file",
+            content: "[文件] spec.pdf",
+            attachment: {
+              id: "att-ms-1",
+              file_name: "spec.pdf",
+              mime: "application/pdf",
+              size: 1024,
+            },
+          }),
+        ],
+      },
+      hasMore: { c1: false },
+      historyLoaded: { c1: true },
+    });
+
+    const el = await mount(<ChatView />);
+    const moreBtn = el.querySelector<HTMLButtonElement>(
+      '[data-testid="msg-hover-actions"] button[aria-label="更多"]',
+    )!;
+    await activateWithKey(moreBtn, "Enter");
+    const multiItem = document.querySelector<HTMLButtonElement>('[data-testid="msg-menu-multi"]')!;
+    expect(multiItem).not.toBeNull();
+    await act(async () => {
+      multiItem.click();
+    });
+
+    // Multi-select mode active: hover actions hidden, msg-row marked inert, checkbox focusable
+    expect(el.querySelector('[data-testid="msg-hover-actions"]')).toBeNull();
+    const wraps = [...el.querySelectorAll<HTMLElement>(".ms-wrap.on")];
+    expect(wraps.length).toBe(2);
+    for (const wrap of wraps) {
+      const cb = wrap.querySelector<HTMLInputElement>('[data-testid="ms-checkbox"]')!;
+      expect(cb).not.toBeNull();
+      expect(cb.getAttribute("tabindex")).toBeNull();
+      expect(cb.disabled).toBe(false);
+      const row = wrap.querySelector<HTMLElement>(".msg-row")!;
+      expect(row.hasAttribute("inert")).toBe(true);
+    }
+
+    // First message starts checked; activating second row's checkbox toggles it
+    const cbs = [...el.querySelectorAll<HTMLInputElement>('[data-testid="ms-checkbox"]')];
+    expect(cbs[0].checked).toBe(true);
+    expect(cbs[1].checked).toBe(false);
+    await act(async () => {
+      cbs[1].focus();
+      cbs[1].click();
+    });
+    expect(cbs[1].checked).toBe(true);
+  });
+
+  it("targets outgoing bubble focus-visible styles to focusable buttons rather than .record-card shell", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(__dirname, "../styles.css"), "utf8");
+    expect(css).not.toMatch(/\.record-card:focus-visible/);
+    expect(css).toContain(".msg-row.mine .record-card-trigger:focus-visible");
+    expect(css).toContain(".msg-row.mine .record-more:focus-visible");
+    expect(css).toContain(".msg-row.mine button.msg-file:focus-visible");
   });
 
   it("keeps CtxMenu open under React StrictMode when opened via keyboard on 更多", async () => {
