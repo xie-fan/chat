@@ -49,7 +49,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AcpBootstrap, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, SupervisorView, WsOut } from "./types";
+import type { AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -68,6 +68,9 @@ const appliedGen: Record<BootstrapDomain, number> = {
 let supervisorEventGen = 0;
 let supervisorGlobalEventGen = 0;
 const supervisorEventGenById = new Map<string, number>();
+let acpHostEventGen = 0;
+let acpHostGlobalEventGen = 0;
+const acpHostEventGenById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
@@ -220,6 +223,9 @@ export function stopWs() {
   supervisorEventGen++;
   supervisorGlobalEventGen = 0;
   supervisorEventGenById.clear();
+  acpHostEventGen++;
+  acpHostGlobalEventGen = 0;
+  acpHostEventGenById.clear();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -406,7 +412,83 @@ function mergeSupervisorsSnapshot(
   return result;
 }
 
-function applyBootstrapResult(bs: BootstrapResult, gen: number, supEvGen: number) {
+function acpHostEventId(data: unknown): string | null {
+  if (!data || typeof data !== "object") return null;
+  const d = data as Record<string, unknown>;
+  if (typeof d.host_id === "string" && d.host_id) return d.host_id;
+  if (d.host && typeof d.host === "object") {
+    const id = (d.host as Record<string, unknown>).id;
+    if (typeof id === "string" && id) return id;
+  }
+  return null;
+}
+
+function mergeAcpBootstrapSnapshot(
+  current: AppState,
+  incoming: AcpBootstrap,
+  hostEvGen: number,
+): AcpBootstrap {
+  if (acpHostGlobalEventGen > hostEvGen) {
+    const liveHostIds = new Set(current.acpHosts.map((h) => h.id));
+    const workspaces = incoming.workspaces.filter((w) => liveHostIds.has(w.host_id));
+    const liveWsIds = new Set(workspaces.map((w) => w.id));
+    return {
+      ...incoming,
+      hosts: current.acpHosts,
+      agents: incoming.agents.filter((a) => liveHostIds.has(a.host_id)),
+      workspaces,
+      sessions: incoming.sessions.filter((x) => liveWsIds.has(x.workspace_id)),
+    };
+  }
+  if (acpHostEventGenById.size === 0) {
+    return incoming;
+  }
+  const currentById = new Map(current.acpHosts.map((h) => [h.id, h]));
+  const deletedHostIds = new Set<string>();
+  for (const [id, evGen] of acpHostEventGenById) {
+    if (evGen > hostEvGen && !currentById.has(id)) {
+      deletedHostIds.add(id);
+    }
+  }
+  const mergedHosts: AcpHost[] = [];
+  const seen = new Set<string>();
+  for (const host of incoming.hosts) {
+    const id = host.id;
+    seen.add(id);
+    if ((acpHostEventGenById.get(id) ?? 0) > hostEvGen) {
+      const live = currentById.get(id);
+      if (live) mergedHosts.push(live);
+    } else {
+      mergedHosts.push(host);
+    }
+  }
+  for (const cur of current.acpHosts) {
+    const id = cur.id;
+    if (!seen.has(id) && (acpHostEventGenById.get(id) ?? 0) > hostEvGen) {
+      mergedHosts.push(cur);
+    }
+  }
+  if (deletedHostIds.size === 0) {
+    return { ...incoming, hosts: mergedHosts };
+  }
+  const removedWsIds = new Set(
+    incoming.workspaces.filter((w) => deletedHostIds.has(w.host_id)).map((w) => w.id),
+  );
+  return {
+    ...incoming,
+    hosts: mergedHosts,
+    agents: incoming.agents.filter((a) => !deletedHostIds.has(a.host_id)),
+    workspaces: incoming.workspaces.filter((w) => !deletedHostIds.has(w.host_id)),
+    sessions: incoming.sessions.filter((x) => !removedWsIds.has(x.workspace_id)),
+  };
+}
+
+function applyBootstrapResult(
+  bs: BootstrapResult,
+  gen: number,
+  supEvGen: number,
+  hostEvGen: number,
+) {
   const applyMe = bs.me !== undefined && gen >= appliedGen.me;
   const applySupervisors =
     bs.supervisors !== undefined &&
@@ -481,7 +563,8 @@ function applyBootstrapResult(bs: BootstrapResult, gen: number, supEvGen: number
       };
     }
     if (applyAcp && bs.acp !== undefined) {
-      next = { ...next, ...applyAcpBootstrap(next, bs.acp) };
+      const mergedAcp = mergeAcpBootstrapSnapshot(next, bs.acp, hostEvGen);
+      next = { ...next, ...applyAcpBootstrap(next, mergedAcp) };
     }
     return next;
   });
@@ -508,13 +591,18 @@ export async function refreshAcpBootstrap(opts?: {
 }): Promise<{ applied: boolean; snapshot: AcpBootstrap }> {
   const sess = session();
   const gen = ++domainGen;
+  const hostEvGen = acpHostEventGen;
   const snapshot = await acp.bootstrap({ includeTurns: false });
   if (sess !== session() || gen < appliedGen.acp || opts?.isStale?.()) {
     return { applied: false, snapshot };
   }
   appliedGen.acp = gen;
-  setState((cur) => applyAcpBootstrap(cur, snapshot));
-  return { applied: true, snapshot };
+  let mergedSnapshot = snapshot;
+  setState((cur) => {
+    mergedSnapshot = mergeAcpBootstrapSnapshot(cur, snapshot, hostEvGen);
+    return applyAcpBootstrap(cur, mergedSnapshot);
+  });
+  return { applied: true, snapshot: mergedSnapshot };
 }
 
 function retryDegradedOptionalSections(
@@ -537,10 +625,11 @@ async function runBootstrapInternal(): Promise<void> {
   const sess = session();
   const gen = ++domainGen;
   const supEvGen = supervisorEventGen;
+  const hostEvGen = acpHostEventGen;
   try {
     const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
     if (sess !== session()) return;
-    applyBootstrapResult(bs, gen, supEvGen);
+    applyBootstrapResult(bs, gen, supEvGen, hostEvGen);
     if (bs.degraded?.length) {
       retryDegradedOptionalSections(bs.degraded, gen);
     }
@@ -817,8 +906,11 @@ function dispatch(f: WsOut) {
           isStale: () => stopped || connGen !== wsGen,
         }).catch(() => {});
       } else {
-        if (f.event === "host_deleted") {
-          appliedGen.acp = ++domainGen;
+        if (f.event === "host_upserted" || f.event === "host_deleted") {
+          const evGen = ++acpHostEventGen;
+          const hostId = acpHostEventId(f.data);
+          if (hostId) acpHostEventGenById.set(hostId, evGen);
+          else acpHostGlobalEventGen = evGen;
         }
         if (f.event.startsWith("supervisor_")) {
           const evGen = ++supervisorEventGen;

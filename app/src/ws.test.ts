@@ -1319,4 +1319,182 @@ describe("unified bootstrap in ws.afterOpen", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(getState().acpHosts.map((h) => h.id)).toEqual([]);
   });
+
+  it("keeps unaffected hosts and sets acpLoaded=true when WS host_deleted(h1) arrives before cold-start bootstrap snapshots containing [h2]", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const host2 = {
+      id: "h2",
+      name: "Host 2",
+      os: "macos",
+      ip: "127.0.0.2",
+      roots: [],
+      online: true,
+      latency_ms: 2,
+      last_seen: "2026-01-01",
+    };
+    setState({ acpHosts: [], acpLoaded: false });
+
+    const pendingBootstraps: Array<(res: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          pendingBootstraps.push(resolve);
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. Cold-start boot bootstrap (#1) and post-open bootstrap (#2) are both in flight
+    const p1 = runBootstrap();
+    const sock = await open();
+    expect(pendingBootstraps.length).toBe(2);
+
+    // 2. WS delivers host_deleted for h1 before either HTTP bootstrap resolves
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1" },
+    });
+
+    // 3. Both snapshots resolve with [h2] (server already committed revocation of h1)
+    const body = {
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [host2],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    };
+    pendingBootstraps[0](Response.json(body));
+    pendingBootstraps[1](Response.json(body));
+    await p1;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpLoaded).toBe(true);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h2"]);
+  });
+
+  it("merges HTTP ACP snapshot per host ID when WS host_upserted updates h1 online status during in-flight bootstrap [h1(offline), h2]", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const makeHost = (id: string, online: boolean) => ({
+      id,
+      name: `Host ${id}`,
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+    });
+    setState({ acpHosts: [makeHost("h1", false)], acpLoaded: false });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // While HTTP bootstrap [h1(offline), h2(online)] is in flight, WS marks h1 online
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: makeHost("h1", true) },
+    });
+    expect(getState().acpHosts.find((h) => h.id === "h1")?.online).toBe(true);
+
+    // Stale HTTP snapshot resolves -> must keep h1 online=true AND hydrate h2
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [makeHost("h1", false), makeHost("h2", true)],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpLoaded).toBe(true);
+    expect(getState().acpHosts.map((h) => `${h.id}:${h.online}`)).toEqual([
+      "h1:true",
+      "h2:true",
+    ]);
+  });
+
+  it("preserves newly added host from WS host_upserted when an older HTTP ACP snapshot [h1] resolves", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const makeHost = (id: string, online: boolean) => ({
+      id,
+      name: `Host ${id}`,
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+    });
+    setState({ acpHosts: [], acpLoaded: false });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // While HTTP bootstrap [h1] is in flight, WS adds brand-new host h2
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: makeHost("h2", true) },
+    });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h2"]);
+
+    // Older HTTP snapshot [h1] resolves -> must keep both h1 and newly added h2
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [makeHost("h1", true)],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpLoaded).toBe(true);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h1", "h2"]);
+  });
 });
