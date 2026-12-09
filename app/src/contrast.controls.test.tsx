@@ -24,6 +24,9 @@ interface RGBA {
 
 function parseColor(input: string): RGBA {
   const s = input.trim();
+  if (s === "" || s === "transparent") {
+    return { r: 0, g: 0, b: 0, a: 0 };
+  }
   const hex = s.match(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
   if (hex) {
     const digits = hex[1];
@@ -97,6 +100,47 @@ function resolveCssValue(raw: string): string {
 function computedColor(el: Element, prop: "color" | "backgroundColor" | "borderColor"): RGBA {
   const raw = getComputedStyle(el)[prop];
   return parseColor(resolveCssValue(raw));
+}
+
+function computedOpacity(el: Element): number {
+  const raw = getComputedStyle(el).opacity;
+  if (!raw) return 1;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 1;
+}
+
+function applyOpacityOver(color: RGBA, base: RGBA, opacity: number): RGBA {
+  const effectiveAlpha = color.a * opacity;
+  if (effectiveAlpha >= 1) return { ...color, a: 1 };
+  return compositeOver({ ...color, a: effectiveAlpha }, base);
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractRuleDeclarations(selector: string): Record<string, string> {
+  const re = new RegExp(`(?:^|[},\\s])${escapeRegExp(selector)}\\s*(?:,[^{]*)?\\{([^}]*)\\}`, "gm");
+  const decls: Record<string, string> = {};
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(STYLES_CSS)) !== null) {
+    for (const part of match[1].split(";")) {
+      const idx = part.indexOf(":");
+      if (idx === -1) continue;
+      const key = part.slice(0, idx).trim().toLowerCase();
+      const val = part.slice(idx + 1).trim();
+      if (key && val) decls[key] = val;
+    }
+  }
+  return decls;
+}
+
+function parseOutlineColor(outlineShorthand: string): RGBA {
+  const varMatch = outlineShorthand.match(/var\([^)]+\)/);
+  if (varMatch) return parseColor(resolveCssValue(varMatch[0]));
+  const colorMatch = outlineShorthand.match(/#[0-9a-fA-F]{3,6}|rgba?\([^)]+\)/);
+  if (colorMatch) return parseColor(colorMatch[0]);
+  throw new Error(`Could not extract outline color from: "${outlineShorthand}"`);
 }
 
 function setTheme(theme: ThemeMode, accent: AccentMode) {
@@ -380,6 +424,357 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
           `${theme}/${accent}: focused ${id} border vs panel bg`,
         ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
       }
+    });
+
+    it("meets >= 3:1 (WCAG 2.2 SC 1.4.11) for .online-dot against its border, --bg-panel, and --bg-elevated", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="conv-list">
+          <div class="conv-item">
+            <div class="avatar"><i class="online-dot"></i></div>
+          </div>
+        </div>
+      `;
+
+      const dot = document.querySelector(".online-dot")!;
+      const dotBg = computedColor(dot, "backgroundColor");
+      const dotBorder = computedColor(dot, "borderColor");
+      const panelBg = parseColor(resolveCssValue("var(--bg-panel)"));
+      const elevatedBg = parseColor(resolveCssValue("var(--bg-elevated)"));
+
+      expect(
+        contrastRatio(dotBg, dotBorder),
+        `${theme}/${accent}: .online-dot vs border`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      expect(
+        contrastRatio(dotBg, panelBg),
+        `${theme}/${accent}: .online-dot vs --bg-panel`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      expect(
+        contrastRatio(dotBg, elevatedBg),
+        `${theme}/${accent}: .online-dot vs --bg-elevated`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+    });
+
+    it("meets >= 4.5:1 for outgoing reply quote .rq-name and .rq-text composited over .reply-quote and .bubble", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="msg-row mine">
+          <div class="msg-body">
+            <div class="bubble-wrap">
+              <div class="bubble" data-testid="reply-bubble">
+                <button type="button" class="reply-quote">
+                  <span class="rq-name">Alice</span>
+                  <span class="rq-text">Quoted message preview</span>
+                </button>
+                <span>Reply body</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const bubble = document.querySelector('[data-testid="reply-bubble"]')!;
+      const bubbleBg = computedColor(bubble, "backgroundColor");
+      const quote = bubble.querySelector(".reply-quote")!;
+      const quoteBg = compositeOver(computedColor(quote, "backgroundColor"), bubbleBg);
+
+      for (const sel of [".rq-name", ".rq-text"]) {
+        const el = quote.querySelector(sel)!;
+        const effectiveFg = applyOpacityOver(
+          computedColor(el, "color"),
+          quoteBg,
+          computedOpacity(el),
+        );
+        expect(
+          contrastRatio(effectiveFg, quoteBg),
+          `${theme}/${accent}: .msg-row.mine ${sel} over composited .reply-quote`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+    });
+
+    it("meets >= 4.5:1 for .sup-inline-badge and text group/supervisor .avatar inside selected .conv-item.on", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="conv-list">
+          <div class="conv-item on" data-testid="selected-conv">
+            <div class="avatar" data-testid="group-avatar">群</div>
+            <div class="avatar sup-avatar" data-testid="sup-avatar">AI</div>
+            <div class="conv-mid">
+              <span class="conv-title">主管</span>
+              <span class="sup-inline-badge" data-testid="sup-badge">主管</span>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const listBg = computedColor(document.querySelector(".conv-list")!, "backgroundColor");
+      const convOn = document.querySelector('[data-testid="selected-conv"]')!;
+      const convOnBg = compositeOver(computedColor(convOn, "backgroundColor"), listBg);
+
+      for (const id of ["group-avatar", "sup-avatar", "sup-badge"]) {
+        const el = document.querySelector(`[data-testid="${id}"]`)!;
+        const elBg = compositeOver(computedColor(el, "backgroundColor"), convOnBg);
+        expect(
+          contrastRatio(computedColor(el, "color"), elBg),
+          `${theme}/${accent}: .conv-item.on ${id} over stacked background`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+    });
+
+    it("meets >= 4.5:1 for .bubble.pending meeting card text, link, and interactive Join button composited over --bg-app", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="msg-scroll" style="background: var(--bg-app)">
+          <div class="msg-row mine">
+            <div class="msg-body">
+              <div class="bubble-wrap">
+                <div class="bubble pending" data-testid="pending-bubble">
+                  <div class="meeting-card">
+                    <div class="meeting-card-title">视频会议</div>
+                    <div class="meeting-card-link">https://meet.example.com/abc</div>
+                    <div class="meeting-card-actions">
+                      <button type="button" class="primary" data-testid="pending-join">加入</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const canvasBg = parseColor(resolveCssValue("var(--bg-app)"));
+      const pendingBubble = document.querySelector('[data-testid="pending-bubble"]')!;
+      const bubbleOpacity = computedOpacity(pendingBubble);
+      const bubbleBg = applyOpacityOver(
+        computedColor(pendingBubble, "backgroundColor"),
+        canvasBg,
+        bubbleOpacity,
+      );
+      const bubbleFg = applyOpacityOver(
+        computedColor(pendingBubble, "color"),
+        canvasBg,
+        bubbleOpacity,
+      );
+      expect(
+        contrastRatio(bubbleFg, bubbleBg),
+        `${theme}/${accent}: .bubble.pending text composited over --bg-app`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+      const card = pendingBubble.querySelector(".meeting-card")!;
+      const cardLocalBg = compositeOver(
+        computedColor(card, "backgroundColor"),
+        computedColor(pendingBubble, "backgroundColor"),
+      );
+      const cardEffectiveBg = applyOpacityOver(cardLocalBg, canvasBg, bubbleOpacity);
+
+      for (const sel of [".meeting-card-title", ".meeting-card-link"]) {
+        const el = card.querySelector(sel)!;
+        const fgLocal = compositeOver(computedColor(el, "color"), cardLocalBg);
+        const fgEffective = applyOpacityOver(fgLocal, canvasBg, bubbleOpacity);
+        expect(
+          contrastRatio(fgEffective, cardEffectiveBg),
+          `${theme}/${accent}: .bubble.pending ${sel} composited over --bg-app`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+
+      const joinBtn = card.querySelector('[data-testid="pending-join"]')!;
+      const joinLocalBg = compositeOver(computedColor(joinBtn, "backgroundColor"), cardLocalBg);
+      const joinEffectiveBg = applyOpacityOver(joinLocalBg, canvasBg, bubbleOpacity);
+      const joinFgEffective = applyOpacityOver(
+        computedColor(joinBtn, "color"),
+        canvasBg,
+        bubbleOpacity,
+      );
+      expect(
+        contrastRatio(joinFgEffective, joinEffectiveBg),
+        `${theme}/${accent}: .bubble.pending Join button composited over --bg-app`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    });
+
+    it("meets >= 4.5:1 for .sup-state-pill.tone-run inside resting and hovered .sup-task-row", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="sup-drawer-panel">
+          <button type="button" class="sup-task-row">
+            <span class="sup-state-pill tone-run">运行中</span>
+          </button>
+        </div>
+      `;
+
+      const drawerBg = computedColor(
+        document.querySelector(".sup-drawer-panel")!,
+        "backgroundColor",
+      );
+      const row = document.querySelector(".sup-task-row")!;
+      const pill = row.querySelector(".sup-state-pill.tone-run")!;
+      const pillFg = computedColor(pill, "color");
+      const pillBgRaw = computedColor(pill, "backgroundColor");
+
+      // Resting row
+      const restingRowBg = compositeOver(computedColor(row, "backgroundColor"), drawerBg);
+      const restingPillBg = compositeOver(pillBgRaw, restingRowBg);
+      expect(
+        contrastRatio(pillFg, restingPillBg),
+        `${theme}/${accent}: .sup-state-pill.tone-run (resting .sup-task-row)`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+      // Hovered row (.sup-task-row:hover)
+      const hoverDecls = extractRuleDeclarations(".sup-task-row:hover");
+      expect(hoverDecls.background, ".sup-task-row:hover background rule must exist").toBeTruthy();
+      const hoverRowBg = compositeOver(parseColor(resolveCssValue(hoverDecls.background)), drawerBg);
+      const hoverPillBg = compositeOver(pillBgRaw, hoverRowBg);
+      expect(
+        contrastRatio(pillFg, hoverPillBg),
+        `${theme}/${accent}: .sup-state-pill.tone-run (hovered .sup-task-row:hover)`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    });
+
+    it("meets >= 4.5:1 for .acp-mini-badge.is-live and .acp-tool-kind-badge.kind-execute in resting and hovered .acp-acc-summary", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <details class="acp-accordion acp-tool-card is-running">
+          <summary class="acp-acc-summary">
+            <span class="acp-tool-kind-badge kind-execute">执行</span>
+            <span class="acp-mini-badge is-live">执行中</span>
+          </summary>
+        </details>
+      `;
+
+      const accordionBg = computedColor(
+        document.querySelector(".acp-accordion")!,
+        "backgroundColor",
+      );
+      const hoverDecls = extractRuleDeclarations(".acp-acc-summary:hover");
+      expect(
+        hoverDecls.background,
+        ".acp-acc-summary:hover background rule must exist",
+      ).toBeTruthy();
+      const hoverSummaryBg = compositeOver(
+        parseColor(resolveCssValue(hoverDecls.background)),
+        accordionBg,
+      );
+
+      for (const sel of [".acp-tool-kind-badge.kind-execute", ".acp-mini-badge.is-live"]) {
+        const badge = document.querySelector(sel)!;
+        const fg = computedColor(badge, "color");
+        const rawBg = computedColor(badge, "backgroundColor");
+
+        const restingBg = compositeOver(rawBg, accordionBg);
+        expect(
+          contrastRatio(fg, restingBg),
+          `${theme}/${accent}: ${sel} (resting summary)`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        const hoveredBg = compositeOver(rawBg, hoverSummaryBg);
+        expect(
+          contrastRatio(fg, hoveredBg),
+          `${theme}/${accent}: ${sel} (hovered summary)`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+    });
+
+    it("meets >= 4.5:1 (normal & hover) and >= 3:1 (:focus-visible) for button.sup-diff-ln.is-quoteable across context, added, and deleted diff lines", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="sup-drawer-dialog">
+          <div class="sup-drawer-panel">
+            <div class="sup-pre sup-diff-pre">
+              <div class="sup-diff-line sup-diff-row" data-testid="row-context">
+                <button type="button" class="sup-diff-ln is-new is-quoteable">10</button>
+              </div>
+              <div class="sup-diff-line is-add sup-diff-row" data-testid="row-add">
+                <button type="button" class="sup-diff-ln is-new is-quoteable">11</button>
+              </div>
+              <div class="sup-diff-line is-del sup-diff-row" data-testid="row-del">
+                <button type="button" class="sup-diff-ln is-new is-quoteable">12</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const preBg = computedColor(document.querySelector(".sup-pre")!, "backgroundColor");
+      const hoverDecls = extractRuleDeclarations("button.sup-diff-ln.is-quoteable:hover");
+      expect(hoverDecls.color, "button.sup-diff-ln.is-quoteable:hover color must exist").toBeTruthy();
+      expect(
+        hoverDecls.background,
+        "button.sup-diff-ln.is-quoteable:hover background must exist",
+      ).toBeTruthy();
+      const hoverFgRaw = parseColor(resolveCssValue(hoverDecls.color));
+      const hoverBgRaw = parseColor(resolveCssValue(hoverDecls.background));
+
+      const focusDecls = extractRuleDeclarations(".sup-drawer-dialog button:focus-visible");
+      expect(
+        focusDecls.outline,
+        ".sup-drawer-dialog button:focus-visible outline must exist",
+      ).toBeTruthy();
+      const focusOutlineRaw = parseOutlineColor(focusDecls.outline);
+
+      for (const kind of ["context", "add", "del"] as const) {
+        const row = document.querySelector(`[data-testid="row-${kind}"]`)!;
+        const rowBgRaw = computedColor(row, "backgroundColor");
+        const rowBg = compositeOver(rowBgRaw, preBg);
+        const btn = row.querySelector("button.sup-diff-ln.is-quoteable")!;
+        const btnOpacity = computedOpacity(btn);
+
+        // Normal state
+        const normalFg = applyOpacityOver(computedColor(btn, "color"), rowBg, btnOpacity);
+        expect(
+          contrastRatio(normalFg, rowBg),
+          `${theme}/${accent}: .sup-diff-ln normal on ${kind} diff line`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        // Hover state
+        const hoverOpacity = hoverDecls.opacity ? Number(hoverDecls.opacity) : btnOpacity;
+        const hoverBg = applyOpacityOver(hoverBgRaw, rowBg, hoverOpacity);
+        const hoverFg = applyOpacityOver(hoverFgRaw, hoverBg, hoverOpacity);
+        expect(
+          contrastRatio(hoverFg, hoverBg),
+          `${theme}/${accent}: .sup-diff-ln:hover on ${kind} diff line`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        // Focus-visible outline state
+        const effectiveOutline = applyOpacityOver(focusOutlineRaw, rowBg, btnOpacity);
+        expect(
+          contrastRatio(effectiveOutline, rowBg),
+          `${theme}/${accent}: .sup-diff-ln:focus-visible outline on ${kind} diff line`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      }
+    });
+
+    it("meets >= 4.5:1 for .sup-appr-warn composited over amber .sup-appr-bar and --bg-app", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="chat-canvas" style="background: var(--bg-app)">
+          <div class="sup-appr-bar">
+            <div class="sup-appr-main">
+              <span class="sup-appr-warn">路径越界</span>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const appBg = parseColor(resolveCssValue("var(--bg-app)"));
+      const bar = document.querySelector(".sup-appr-bar")!;
+      const barBg = compositeOver(computedColor(bar, "backgroundColor"), appBg);
+      const warn = bar.querySelector(".sup-appr-warn")!;
+      const warnBg = compositeOver(computedColor(warn, "backgroundColor"), barBg);
+      const warnFg = computedColor(warn, "color");
+
+      expect(
+        contrastRatio(warnFg, warnBg),
+        `${theme}/${accent}: .sup-appr-warn over amber .sup-appr-bar and --bg-app`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
     });
   });
 });
