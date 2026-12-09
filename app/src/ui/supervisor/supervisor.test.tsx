@@ -1528,5 +1528,38 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(elStaleSup.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
     expect(elStaleSup.textContent).not.toContain("删除主管");
     expect(elStaleSup.textContent).toContain("你当前角色为 viewer");
+
+    // 5. Only supervisors summary updates to a higher grant_version with my_role: undefined (revoked)
+    // while cached acpHosts still holds older v3 Owner -> immediately revokes, disables controls, and closes
+    const supV5Revoked: SupervisorView = {
+      ...supV3Owner,
+      my_role: undefined as unknown as SupervisorView["my_role"],
+      grant_version: 5,
+    };
+    setState({
+      acpHosts: [hostV3Owner],
+      supervisors: [supV3Owner],
+      hostGrants: {},
+      hostGrantVersions: {},
+    });
+    const onCloseRevoked = vi.fn();
+    const elRevoked = await mount(
+      <SupervisorConfigModal host={hostV3Owner} onClose={onCloseRevoked} />,
+    );
+    expect(onCloseRevoked).not.toHaveBeenCalled();
+    expect(elRevoked.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    const revokedDisplayInput = elRevoked.querySelector(
+      'input[placeholder="如 14X 主管"]',
+    ) as HTMLInputElement;
+    expect(revokedDisplayInput.disabled).toBe(false);
+
+    await act(async () => {
+      setState({ supervisors: [supV5Revoked] });
+    });
+    expect(elRevoked.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elRevoked.textContent).not.toContain("删除主管");
+    expect(revokedDisplayInput.disabled).toBe(true);
+    expect(elRevoked.textContent).toContain("访问权限已被撤销");
+    expect(onCloseRevoked).toHaveBeenCalled();
   });
 });
