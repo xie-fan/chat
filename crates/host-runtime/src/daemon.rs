@@ -9773,4 +9773,288 @@ mod tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn inbox_echo_advances_normally_when_unrelated_subagent_run_record_is_corrupt() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CountingDriver {
+            calls: Arc<AtomicUsize>,
+            prompts: Arc<Mutex<Vec<String>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for CountingDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let calls = self.calls.clone();
+                let prompts = self.prompts.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    prompts.lock().unwrap().push(input.warm_prompt);
+                    notify.notify_waiters();
+                    Ok(DriverTurnOutput {
+                        final_text: "after-corrupt-echo-ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let posted_messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let posted_notify = Arc::new(tokio::sync::Notify::new());
+        let posted_clone = posted_messages.clone();
+        let posted_notify_clone = posted_notify.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /v1/host-runtime/messages") {
+                    if let Some((_, body_str)) = req.split_once("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<Value>(body_str.trim()) {
+                            posted_clone.lock().unwrap().push(v);
+                            posted_notify_clone.notify_waiters();
+                        }
+                    }
+                    let resp_body = json!({ "id": "srv-reply-corrupt-30", "seq": 32 }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-echo-corrupt-sub-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-corrupt".into()),
+            host_token: Some("tok-corrupt".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("CorruptSubHost".into()),
+        });
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let driver_notify = Arc::new(tokio::sync::Notify::new());
+        rt.engine.set_custom_driver(Arc::new(CountingDriver {
+            calls: driver_calls.clone(),
+            prompts: prompts.clone(),
+            notify: driver_notify.clone(),
+        }));
+
+        let now = Utc::now().to_rfc3339();
+        rt.store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-echo-ok-1".into(),
+                conversation_id: "conv-echo-ok".into(),
+                client_msg_id: Some("cm-echo-ok-1".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: now.clone(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_subagent_run(&SubagentRun {
+                id: "sub-echo-ok-1".into(),
+                conversation_id: "conv-echo-ok".into(),
+                source_client_msg_id: Some("cm-echo-ok-1".into()),
+                source_server_msg_id: None,
+                brain_run_id: Some("br-echo-ok-1".into()),
+                status: "completed".into(),
+                summary: Some("healthy-run".into()),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .insert_pending_reply(&PendingReply {
+                id: "rep-echo-ok-1".into(),
+                conversation_id: "conv-echo-ok".into(),
+                source_client_msg_id: "cm-echo-ok-1".into(),
+                reply_to_server_msg_id: None,
+                server_msg_id: None,
+                reply_client_msg_id: "rcm-echo-ok-1".into(),
+                content: "reply-after-isolated-corrupt-subagent".into(),
+                subagent_refs: Value::Null,
+                status: "waiting_echo".into(),
+                error_text: None,
+                attempts: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                attachment_path: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_id: None,
+                brain_run_id: Some("br-echo-ok-1".into()),
+            })
+            .unwrap();
+
+        // Inject unrelated undecodable subagent_run rows:
+        // 1. Completely malformed JSON in entity_json
+        // 2. Valid JSON in another conversation whose schema cannot deserialize into SubagentRun
+        // 3. Valid JSON in the same conversation for a different source_client_msg_id that cannot deserialize
+        {
+            let raw_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('subagent_run','sub-corrupt-json','{broken-json',?1,?1)",
+                    [&now],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('subagent_run','sub-corrupt-other-conv',?1,?2,?2)",
+                    rusqlite::params![
+                        r#"{"id":"sub-corrupt-other-conv","conversation_id":"conv-other","source_client_msg_id":"cm-other","attempts":"not-an-array"}"#,
+                        &now
+                    ],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('subagent_run','sub-corrupt-other-source',?1,?2,?2)",
+                    rusqlite::params![
+                        r#"{"id":"sub-corrupt-other-source","conversation_id":"conv-echo-ok","source_client_msg_id":"cm-other-source","attempts":"not-an-array"}"#,
+                        &now
+                    ],
+                )
+                .unwrap();
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-echo-ok",
+                "conv_type": "dm",
+                "message_id": "srv-echo-30",
+                "client_msg_id": "cm-echo-ok-1",
+                "seq": 30,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "local-sent-msg"
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-echo-ok",
+                "conv_type": "dm",
+                "message_id": "srv-msg-31",
+                "seq": 31,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "next-message-must-not-stall"
+            }),
+            out_tx,
+        );
+
+        let mut acked_seqs = Vec::new();
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !acked_seqs.contains(&31) {
+            let rem = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "echo queue stalled despite unrelated corrupt subagent_run records; acks={acked_seqs:?}"
+            );
+            if let Ok(Some(frame)) = tokio::time::timeout(rem, out_rx.recv()).await {
+                if frame["type"] == "supervisor_inbox_ack"
+                    && frame["conversation_id"] == "conv-echo-ok"
+                {
+                    if let Some(s) = frame["seq"].as_i64() {
+                        acked_seqs.push(s);
+                    }
+                }
+            }
+        }
+
+        let post_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !posted_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m["client_msg_id"] == "rcm-echo-ok-1")
+        {
+            let rem = post_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for waiting_echo reply sync");
+            let _ = tokio::time::timeout(rem, posted_notify.notified()).await;
+        }
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while driver_calls.load(Ordering::SeqCst) < 1 {
+            let rem = turn_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for seq=31 supervisor turn");
+            let _ = tokio::time::timeout(rem, driver_notify.notified()).await;
+        }
+
+        assert_eq!(driver_calls.load(Ordering::SeqCst), 1);
+        assert!(prompts.lock().unwrap()[0].contains("next-message-must-not-stall"));
+
+        let proc_after = rt
+            .store
+            .get_processed_by_client_id("cm-echo-ok-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(proc_after.server_msg_id.as_deref(), Some("srv-echo-30"));
+        assert_eq!(proc_after.server_seq, Some(30));
+
+        let sub_after = rt
+            .store
+            .get_subagent_run("sub-echo-ok-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub_after.source_server_msg_id.as_deref(), Some("srv-echo-30"));
+        assert_eq!(sub_after.status, "completed");
+        assert_eq!(sub_after.summary.as_deref(), Some("healthy-run"));
+
+        let reply_after = rt
+            .store
+            .list_pending_replies(Some("conv-echo-ok"), None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "rep-echo-ok-1")
+            .expect("waiting_echo reply must exist");
+        assert_eq!(reply_after.status, "synced");
+        assert_eq!(
+            reply_after.reply_to_server_msg_id.as_deref(),
+            Some("srv-echo-30")
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
