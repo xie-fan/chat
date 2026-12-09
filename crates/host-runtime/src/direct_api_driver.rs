@@ -7,8 +7,8 @@
 
 use crate::context_store::{sha256_hex, CompactionPolicy, ContextStore, NoopCompactionPolicy};
 use crate::llm_provider::{
-    LlmMessage, LlmProvider, LlmRequest, LlmStreamEvent, LlmToolDefinition,
-    OpenAiCompatibleProvider, OpenAiProviderConfig,
+    LlmFinishReason, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
+    LlmToolDefinition, OpenAiCompatibleProvider, OpenAiProviderConfig,
 };
 use crate::mcp_bridge::{
     canonical_name, supervisor_tool_definitions, supervisor_tool_path, SUPERVISOR_TOOL_NAMES,
@@ -78,6 +78,28 @@ pub fn build_supervisor_tool_defs() -> (Vec<LlmToolDefinition>, String) {
     let serialized = serde_json::to_string(&defs).unwrap_or_default();
     let hash = sha256_hex(&serialized);
     (defs, hash)
+}
+
+/// Validates that the model response ended in an explicit successful terminal state before
+/// persisting it as a final reply or executing tool calls.
+fn validate_llm_finish_reason(resp: &LlmResponse) -> Result<(), String> {
+    match &resp.finish_reason {
+        Some(LlmFinishReason::Stop) => Ok(()),
+        Some(LlmFinishReason::ToolCalls) if !resp.tool_calls.is_empty() => Ok(()),
+        Some(LlmFinishReason::ToolCalls) => {
+            Err("模型返回 finish_reason=tool_calls 但未包含有效工具调用".into())
+        }
+        Some(LlmFinishReason::Length) => {
+            Err("模型输出因达到长度上限被截断 (finish_reason=length)，未生成完整回复".into())
+        }
+        Some(LlmFinishReason::ContentFilter) => {
+            Err("模型输出被内容安全策略拦截 (finish_reason=content_filter)，未生成完整回复".into())
+        }
+        Some(LlmFinishReason::Other(reason)) => Err(format!(
+            "模型返回非正常结束状态 (finish_reason={reason})，未生成完整回复"
+        )),
+        None => Err("模型响应未返回明确的结束状态 (finish_reason 缺失)，可能已提前断开".into()),
+    }
 }
 
 /// Embedded ReAct driver for `driver_kind = "builtin_api"`.
@@ -282,6 +304,7 @@ impl SupervisorDriver for DirectApiDriver {
                     }
 
                     let llm_resp = stream_res?;
+                    validate_llm_finish_reason(&llm_resp)?;
                     let assistant_content = if llm_resp.text.is_empty() {
                         None
                     } else {
@@ -1031,5 +1054,193 @@ mod tests {
             persisted[4].reasoning_content.as_deref(),
             Some("已经拿到主机能力列表")
         );
+    }
+
+    async fn spawn_test_sse_server(sse_body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_rejects_premature_disconnect_and_does_not_persist_final_reply() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let base_url = spawn_test_sse_server(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"连接中断前的半截回复\"}}]}\n\n",
+        )
+        .await;
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        cfg.api_base_url = base_url;
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+        let direct = Arc::new(DirectApiDriver::new(engine.tools(), ctx_store.clone()));
+        engine.set_direct_driver(direct);
+
+        let err = engine
+            .run_wakeup(make_wakeup("conv-eof-trunc", "请完整回答"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("提前断开"), "got: {err}");
+
+        // Must NOT persist truncated output as a final reply; SupervisorEngine only enqueues a failure notice
+        let runs = store.list_brain_runs(Some("conv-eof-trunc"), 5).unwrap();
+        assert_eq!(runs[0].status, "failed");
+        assert!(runs[0].final_text.is_none());
+        let replies = store.list_pending_replies(Some("conv-eof-trunc"), None).unwrap();
+        assert!(
+            replies.iter().all(|r| !r.content.contains("连接中断前的半截回复")
+                && r.content.contains("主管执行失败")),
+            "premature disconnect must not enqueue truncated output as reply: {replies:?}"
+        );
+        let persisted = ctx_store.load_messages("conv-eof-trunc", 1).unwrap();
+        assert!(
+            !persisted
+                .iter()
+                .any(|m| m.role == crate::llm_provider::LlmRole::Assistant),
+            "premature disconnect must not persist assistant message: {persisted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_rejects_length_truncation_and_missing_finish_reason() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+        let mock = Arc::new(MockLlmProvider::new(vec![
+            // Case 1: finish_reason=length on plain text
+            Ok(LlmResponse {
+                text: "输出达到 max_tokens 被截断...".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Length),
+                usage: None,
+            }),
+            // Case 2: finish_reason=None (provider did not report terminal reason)
+            Ok(LlmResponse {
+                text: "缺少终态的输出".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: None,
+                usage: None,
+            }),
+            // Case 3: finish_reason=length on tool calls
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "call_trunc".into(),
+                    name: "post_message".into(),
+                    arguments: r#"{"content":"truncated"#.into(),
+                }],
+                finish_reason: Some(LlmFinishReason::Length),
+                usage: None,
+            }),
+        ]));
+        let direct = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store.clone()).with_provider(mock),
+        );
+        engine.set_direct_driver(direct);
+
+        let err1 = engine
+            .run_wakeup(make_wakeup("conv-len-1", "长文本测试"))
+            .await
+            .unwrap_err();
+        assert!(err1.contains("finish_reason=length"), "got: {err1}");
+        let runs1 = store.list_brain_runs(Some("conv-len-1"), 5).unwrap();
+        assert_eq!(runs1[0].status, "failed");
+        assert!(runs1[0].final_text.is_none());
+        let replies1 = store.list_pending_replies(Some("conv-len-1"), None).unwrap();
+        assert!(replies1
+            .iter()
+            .all(|r| !r.content.contains("输出达到 max_tokens 被截断")
+                && r.content.contains("主管执行失败")));
+        assert!(!ctx_store
+            .load_messages("conv-len-1", 1)
+            .unwrap()
+            .iter()
+            .any(|m| m.role == crate::llm_provider::LlmRole::Assistant));
+
+        let err2 = engine
+            .run_wakeup(make_wakeup("conv-none-1", "无终态测试"))
+            .await
+            .unwrap_err();
+        assert!(err2.contains("finish_reason 缺失"), "got: {err2}");
+        let runs2 = store.list_brain_runs(Some("conv-none-1"), 5).unwrap();
+        assert_eq!(runs2[0].status, "failed");
+        assert!(runs2[0].final_text.is_none());
+        let replies2 = store.list_pending_replies(Some("conv-none-1"), None).unwrap();
+        assert!(replies2
+            .iter()
+            .all(|r| !r.content.contains("缺少终态的输出") && r.content.contains("主管执行失败")));
+
+        let err3 = engine
+            .run_wakeup(make_wakeup("conv-len-tc", "截断工具调用测试"))
+            .await
+            .unwrap_err();
+        assert!(err3.contains("finish_reason=length"), "got: {err3}");
+        let runs3 = store.list_brain_runs(Some("conv-len-tc"), 5).unwrap();
+        assert_eq!(runs3[0].status, "failed");
+        assert!(runs3[0].final_text.is_none());
+        let replies3 = store.list_pending_replies(Some("conv-len-tc"), None).unwrap();
+        assert!(replies3
+            .iter()
+            .all(|r| !r.content.contains("truncated") && r.content.contains("主管执行失败")));
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_completes_on_explicit_stop_via_sse_provider() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let base_url = spawn_test_sse_server(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"明确的完整回复\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        cfg.api_base_url = base_url;
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+        let direct = Arc::new(DirectApiDriver::new(engine.tools(), ctx_store.clone()));
+        engine.set_direct_driver(direct);
+
+        let run = engine
+            .run_wakeup(make_wakeup("conv-ok-stop", "请回复"))
+            .await
+            .unwrap();
+        assert_eq!(run.status, "completed");
+        assert_eq!(run.final_text.as_deref(), Some("明确的完整回复"));
+
+        let replies = store.list_pending_replies(Some("conv-ok-stop"), None).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].content, "明确的完整回复");
+        let persisted = ctx_store.load_messages("conv-ok-stop", 1).unwrap();
+        assert_eq!(persisted.last().and_then(|m| m.content.as_deref()), Some("明确的完整回复"));
     }
 }

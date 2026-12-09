@@ -448,30 +448,40 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     Some(bytes) => {
                         let events = parser.feed_bytes(&bytes)?;
                         for ev in events {
-                            let is_done = matches!(ev, LlmStreamEvent::Done { .. });
-                            let _ = event_sink.send(ev).await;
-                            if is_done {
-                                return Ok(parser.finish());
+                            if matches!(ev, LlmStreamEvent::Done { .. }) {
+                                let response = parser.finish();
+                                if response.finish_reason.is_none() {
+                                    return Err(
+                                        "模型流式响应异常结束（未收到 finish_reason 终态）".into()
+                                    );
+                                }
+                                let _ = event_sink.send(ev).await;
+                                return Ok(response);
                             }
+                            let _ = event_sink.send(ev).await;
                         }
                     }
                     None => {
                         let tail_events = parser.flush()?;
-                        let mut saw_done = false;
+                        let mut done_event = None;
                         for ev in tail_events {
                             if matches!(ev, LlmStreamEvent::Done { .. }) {
-                                saw_done = true;
+                                done_event = Some(ev);
+                            } else {
+                                let _ = event_sink.send(ev).await;
                             }
-                            let _ = event_sink.send(ev).await;
                         }
                         let response = parser.finish();
-                        if !saw_done {
-                            let _ = event_sink
-                                .send(LlmStreamEvent::Done {
-                                    finish_reason: response.finish_reason.clone(),
-                                })
-                                .await;
+                        if response.finish_reason.is_none() {
+                            return Err(
+                                "模型流式响应提前断开（未收到 finish_reason 终态）".into()
+                            );
                         }
+                        let _ = event_sink
+                            .send(done_event.unwrap_or(LlmStreamEvent::Done {
+                                finish_reason: response.finish_reason.clone(),
+                            }))
+                            .await;
                         return Ok(response);
                     }
                 }
@@ -985,5 +995,147 @@ mod tests {
             cfg2.completions_endpoint(),
             "https://proxy.example.com/v1/chat/completions"
         );
+    }
+
+    async fn spawn_mock_sse_server(sse_body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn make_simple_request() -> LlmRequest {
+        LlmRequest {
+            model: "test-model".into(),
+            messages: vec![LlmMessage::user("hi")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_chat_rejects_premature_disconnect_without_finish_reason() {
+        let base_url = spawn_mock_sse_server(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"半截输出\"}}]}\n\n",
+        )
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url,
+            api_key: String::new(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let err = provider
+            .stream_chat(make_simple_request(), tx, cancel_rx)
+            .await
+            .unwrap_err();
+        assert!(err.contains("提前断开"), "got: {err}");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            !events.iter().any(|e| matches!(e, LlmStreamEvent::Done { .. })),
+            "premature disconnect must not emit Done event: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_reports_length_truncation_finish_reason() {
+        let base_url = spawn_mock_sse_server(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"被截断的内容\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url,
+            api_key: String::new(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let resp = provider
+            .stream_chat(make_simple_request(), tx, cancel_rx)
+            .await
+            .unwrap();
+        assert_eq!(resp.text, "被截断的内容");
+        assert_eq!(resp.finish_reason, Some(LlmFinishReason::Length));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_accepts_explicit_normal_completion_with_done_or_eof() {
+        // Case A: explicit finish_reason=stop + [DONE]
+        let base_url_a = spawn_mock_sse_server(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"正常结束A\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        let provider_a = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url: base_url_a,
+            api_key: String::new(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let (tx_a, mut rx_a) = mpsc::channel(16);
+        let (_cancel_tx_a, cancel_rx_a) = watch::channel(false);
+        let resp_a = provider_a
+            .stream_chat(make_simple_request(), tx_a, cancel_rx_a)
+            .await
+            .unwrap();
+        assert_eq!(resp_a.text, "正常结束A");
+        assert_eq!(resp_a.finish_reason, Some(LlmFinishReason::Stop));
+        let mut saw_done_a = false;
+        while let Ok(ev) = rx_a.try_recv() {
+            if matches!(ev, LlmStreamEvent::Done { finish_reason: Some(LlmFinishReason::Stop) }) {
+                saw_done_a = true;
+            }
+        }
+        assert!(saw_done_a);
+
+        // Case B: explicit finish_reason=stop followed by clean EOF without [DONE]
+        let base_url_b = spawn_mock_sse_server(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"正常结束B\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .await;
+        let provider_b = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url: base_url_b,
+            api_key: String::new(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let (tx_b, mut rx_b) = mpsc::channel(16);
+        let (_cancel_tx_b, cancel_rx_b) = watch::channel(false);
+        let resp_b = provider_b
+            .stream_chat(make_simple_request(), tx_b, cancel_rx_b)
+            .await
+            .unwrap();
+        assert_eq!(resp_b.text, "正常结束B");
+        assert_eq!(resp_b.finish_reason, Some(LlmFinishReason::Stop));
+        let mut saw_done_b = false;
+        while let Ok(ev) = rx_b.try_recv() {
+            if matches!(ev, LlmStreamEvent::Done { finish_reason: Some(LlmFinishReason::Stop) }) {
+                saw_done_b = true;
+            }
+        }
+        assert!(saw_done_b);
     }
 }
