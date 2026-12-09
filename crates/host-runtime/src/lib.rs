@@ -11,6 +11,7 @@ pub mod auth;
 pub mod context_store;
 pub mod cron;
 pub mod direct_api_driver;
+pub mod guardrails;
 pub mod job_object;
 pub mod llm_provider;
 pub mod loopback_proxy;

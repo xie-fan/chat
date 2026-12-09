@@ -641,14 +641,14 @@ impl SubagentRuntimeHooks for EngineHooks {
 
     fn cancel_subagent(
         &self,
-        _ctx: ToolCallContext,
+        ctx: ToolCallContext,
         run_id: String,
         reason: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>> {
         let eng = self.upgrade();
         Box::pin(async move {
             let e = eng.ok_or_else(|| "supervisor engine shut down".to_string())?;
-            e.cancel_subagent(&run_id, reason.as_deref())?;
+            e.cancel_subagent_scoped(&run_id, reason.as_deref(), Some(&ctx))?;
             Ok(json!({ "run_id": run_id, "status": "cancelled" }))
         })
     }
@@ -2277,10 +2277,11 @@ impl SupervisorEngine {
         ctx_opt: Option<ToolCallContext>,
         media_args: Option<Value>,
     ) -> Result<Value, String> {
-        let mut run = self
-            .store
-            .get_subagent_run(run_id)?
-            .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
+        let mut run = match ctx_opt.as_ref() {
+            Some(ctx) => crate::guardrails::load_scoped_subagent_run(&self.store, ctx, run_id)?,
+            None => self.store.get_subagent_run(run_id)?,
+        }
+        .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
         if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
             return Err("该子代理仍在运行中，请等待完成或先取消后再追问".into());
         }
@@ -2553,10 +2554,30 @@ impl SupervisorEngine {
     }
 
     pub fn cancel_subagent(&self, run_id: &str, reason: Option<&str>) -> Result<(), String> {
+        self.cancel_subagent_scoped(run_id, reason, None)
+    }
+
+    pub fn cancel_subagent_scoped(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+        ctx_opt: Option<&ToolCallContext>,
+    ) -> Result<(), String> {
+        let run_opt = match ctx_opt {
+            Some(ctx) => {
+                let Some(run) =
+                    crate::guardrails::load_scoped_subagent_run(&self.store, ctx, run_id)?
+                else {
+                    return Err(format!("未找到子代理：{run_id}"));
+                };
+                Some(run)
+            }
+            None => self.store.get_subagent_run(run_id)?,
+        };
         if let Some(tx) = self.active_subagent_cancels.lock().unwrap().get(run_id) {
             let _ = tx.send(true);
         }
-        if let Some(mut run) = self.store.get_subagent_run(run_id)? {
+        if let Some(mut run) = run_opt {
             if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
                 run.status = "cancelled".into();
                 run.error_text = Some(reason.unwrap_or("已取消").to_string());
@@ -4059,11 +4080,18 @@ impl SupervisorEngine {
         }
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
+        let _ = self.store.disable_expired_schedules(&now_iso);
         let Ok(due) = self.store.list_due_schedules(&now_iso) else {
             return 0;
         };
         let mut fired = 0;
         for mut s in due {
+            if crate::guardrails::is_schedule_expired(&s, now) {
+                s.enabled = false;
+                s.updated_at = now_iso.clone();
+                let _ = self.store.upsert_schedule(&s);
+                continue;
+            }
             s.run_count += 1;
             s.last_run_at = Some(now_iso.clone());
             s.updated_at = now_iso.clone();
@@ -4094,7 +4122,9 @@ impl SupervisorEngine {
 }
 
 fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
-    if s.max_runs.is_some_and(|m| s.run_count >= m) {
+    if crate::guardrails::is_schedule_expired(s, now)
+        || s.max_runs.is_some_and(|m| s.run_count >= m)
+    {
         s.enabled = false;
         return;
     }
@@ -4103,7 +4133,8 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
             s.enabled = false;
         }
         "interval" => {
-            let secs = s.interval_secs.unwrap_or(60).max(30);
+            let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
+            let secs = s.interval_secs.unwrap_or(min_secs).max(min_secs);
             s.next_run_at = (now + ChronoDuration::seconds(secs)).to_rfc3339();
         }
         "cron" => {
@@ -4120,6 +4151,18 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
         }
         _ => {
             s.enabled = false;
+        }
+    }
+    if s.enabled {
+        if let Some(exp) = s
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if crate::guardrails::rfc3339_lte(exp, &s.next_run_at) {
+                s.enabled = false;
+            }
         }
     }
 }
@@ -6421,6 +6464,213 @@ rl.on('line', (line) => {
         let run = eng.run_wakeup(req).await.unwrap();
         assert_eq!(run.status, "completed");
         assert_eq!(*captured.lock().unwrap(), Some(Duration::from_secs(750)));
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tick_due_schedules_disables_expired_and_clamps_interval_to_60s() {
+        let dir = std::env::temp_dir().join(format!("sup-sched-exp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        let now = Utc::now();
+        let past_due = (now - ChronoDuration::minutes(2)).to_rfc3339();
+        let past_exp = (now - ChronoDuration::minutes(1)).to_rfc3339();
+        let future_exp = (now + ChronoDuration::hours(2)).to_rfc3339();
+
+        // 1) Expired schedule must be disabled and not fired
+        store
+            .upsert_schedule(&Schedule {
+                id: "sched-expired".into(),
+                conversation_id: "conv-1".into(),
+                name: "expired".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(60),
+                cron_expr: None,
+                prompt: "should not run".into(),
+                enabled: true,
+                max_runs: None,
+                run_count: 0,
+                next_run_at: past_due.clone(),
+                last_run_at: None,
+                expires_at: Some(past_exp),
+                created_at: past_due.clone(),
+                updated_at: past_due.clone(),
+            })
+            .unwrap();
+
+        // 2) Legacy interval schedule with interval_secs=15 must be clamped to >= 60s on advance
+        store
+            .upsert_schedule(&Schedule {
+                id: "sched-clamped".into(),
+                conversation_id: "conv-1".into(),
+                name: "clamped".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(15),
+                cron_expr: None,
+                prompt: "check".into(),
+                enabled: true,
+                max_runs: None,
+                run_count: 0,
+                next_run_at: past_due.clone(),
+                last_run_at: None,
+                expires_at: Some(future_exp),
+                created_at: past_due.clone(),
+                updated_at: past_due.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(store.list_due_schedules(&now.to_rfc3339()).unwrap().len(), 1);
+        let fired = eng.tick_due_schedules();
+        assert_eq!(fired, 1);
+
+        let all = store.list_schedules(Some("conv-1")).unwrap();
+        let exp_row = all.iter().find(|s| s.id == "sched-expired").unwrap();
+        assert!(!exp_row.enabled, "expired schedule must be disabled");
+        assert_eq!(exp_row.run_count, 0);
+
+        let clamped_row = all.iter().find(|s| s.id == "sched-clamped").unwrap();
+        assert!(clamped_row.enabled);
+        assert_eq!(clamped_row.run_count, 1);
+        let next_dt = chrono::DateTime::parse_from_rfc3339(&clamped_row.next_run_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        let delta_secs = (next_dt - now).num_seconds();
+        assert!(
+            delta_secs >= 59,
+            "interval advancement must be clamped to >= 60s, got {delta_secs}s"
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn followup_and_cancel_subagent_enforce_conversation_scope() {
+        let dir = std::env::temp_dir().join(format!("sup-subagent-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-conv-b-done".into(),
+                conversation_id: "conv-b".into(),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-conv-b-active".into(),
+                conversation_id: "conv-b".into(),
+                status: "running".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        eng.active_subagent_cancels
+            .lock()
+            .unwrap()
+            .insert("run-conv-b-active".into(), cancel_tx);
+
+        let ctx_a = ToolCallContext {
+            brain_run_id: "br-a".into(),
+            conversation_id: "conv-a".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-a".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u-a".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h-1".into(),
+        };
+        let ctx_b = ToolCallContext {
+            brain_run_id: "br-b".into(),
+            conversation_id: "conv-b".into(),
+            ..ctx_a.clone()
+        };
+
+        // 1) Cross-conversation followup via SupervisorEngine must be rejected
+        let fu_err = eng
+            .followup_subagent_with_options(
+                "run-conv-b-done",
+                "hijack",
+                None,
+                None,
+                false,
+                None,
+                None,
+                Some(ctx_a.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            fu_err.contains("未找到子代理"),
+            "unexpected followup error: {fu_err}"
+        );
+
+        // 2) Cross-conversation cancel via both cancel_subagent_scoped and runtime hook must be rejected
+        //    and must not signal active_subagent_cancels or mutate conv-b's run
+        let cancel_err = eng
+            .cancel_subagent_scoped("run-conv-b-active", Some("hijack"), Some(&ctx_a))
+            .unwrap_err();
+        assert!(
+            cancel_err.contains("未找到子代理"),
+            "unexpected cancel error: {cancel_err}"
+        );
+
+        let hooks = EngineHooks {
+            engine: Arc::downgrade(&eng),
+        };
+        let hook_err = hooks
+            .cancel_subagent(
+                ctx_a.clone(),
+                "run-conv-b-active".into(),
+                Some("hijack".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            hook_err.contains("未找到子代理"),
+            "unexpected hook cancel error: {hook_err}"
+        );
+        assert!(
+            !*cancel_rx.borrow(),
+            "cross-conversation cancel must not trigger cancel watch channel"
+        );
+        assert_eq!(
+            store
+                .get_subagent_run("run-conv-b-active")
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+
+        // 3) Same-conversation cancel via runtime hook succeeds and cancels the run
+        let ok = hooks
+            .cancel_subagent(ctx_b, "run-conv-b-active".into(), Some("done".into()))
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "cancelled");
+        assert!(
+            *cancel_rx.borrow(),
+            "same-conversation cancel must trigger cancel watch channel"
+        );
+        assert_eq!(
+            store
+                .get_subagent_run("run-conv-b-active")
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+>>>>>>> pr49
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
