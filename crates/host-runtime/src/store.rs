@@ -1639,18 +1639,12 @@ impl HostStore {
     ) -> Result<usize, String> {
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let runs: Vec<SubagentRun> = list_entities_conn(&tx, "subagent_run")?;
-        let mut updated = 0usize;
-        for mut run in runs {
-            if run.conversation_id == conversation_id
-                && run.source_client_msg_id.as_deref() == Some(client_msg_id)
-                && run.source_server_msg_id.is_none()
-            {
-                run.source_server_msg_id = Some(server_msg_id.to_string());
-                put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
-                updated += 1;
-            }
-        }
+        let updated = bind_subagent_source_server_msg_id_conn(
+            &tx,
+            conversation_id,
+            client_msg_id,
+            server_msg_id,
+        )?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(updated)
     }
@@ -2063,6 +2057,67 @@ impl HostStore {
             > 0;
         let _ = db.execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [c]);
         Ok(updated)
+    }
+    /// 在单事务内原子持久化本机回显绑定：
+    /// 1. 绑定 `processed_messages.server_msg_id` 与 `server_seq`（若无对应 `client_msg_id` 返回 `Ok(None)`）；
+    /// 2. 清理该 `client_msg_id` 对应的 `staged_media_pins`；
+    /// 3. 仅更新匹配子代理未绑定的 `source_server_msg_id`（不覆盖并发完成的状态/输出/版本）；
+    /// 4. 将 `waiting_echo` 待发回复推进为 `ready` 并返回该来源下的全部 `ready` 待发回复。
+    /// 任一步骤写错均回滚事务并返回 `Err`，确保调用方只在完整持久化后才 ACK。
+    pub fn commit_inbox_echo_binding(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        server_msg_id: &str,
+        server_seq: i64,
+    ) -> Result<Option<Vec<PendingReply>>, String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let updated = tx
+            .execute(
+                "UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",
+                params![client_msg_id, server_msg_id, server_seq],
+            )
+            .map_err(|e| e.to_string())?
+            > 0;
+        if !updated {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM staged_media_pins WHERE owner_id=?1",
+            [client_msg_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        bind_subagent_source_server_msg_id_conn(
+            &tx,
+            conversation_id,
+            client_msg_id,
+            server_msg_id,
+        )?;
+
+        tx.execute(
+            "UPDATE pending_replies SET reply_to_server_msg_id=?2,status='ready',updated_at=?3 WHERE source_client_msg_id=?1 AND status='waiting_echo'",
+            params![client_msg_id, server_msg_id, now()],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let ready = {
+            let mut st = tx
+                .prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id,brain_run_id FROM pending_replies WHERE source_client_msg_id=?1 AND status='ready' ORDER BY created_at ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map([client_msg_id], Self::row_reply)
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(ready))
     }
     pub fn pin_staged_media(&self, local_path: &str, owner_id: &str) -> Result<(), String> {
         if local_path.trim().is_empty() || owner_id.trim().is_empty() {
@@ -2501,6 +2556,51 @@ fn get_entity_conn<T: DeserializeOwned>(
     .optional()
     .map_err(|e| e.to_string())
     .and_then(|v| v.map(|s| decode(&s)).transpose())
+}
+
+fn bind_subagent_source_server_msg_id_conn(
+    conn: &Connection,
+    conversation_id: &str,
+    client_msg_id: &str,
+    server_msg_id: &str,
+) -> Result<usize, String> {
+    // 先在 SQL 层限定到当前 conversation_id、source_client_msg_id 且未绑定 source_server_msg_id 的记录，
+    // 用 CASE WHEN json_valid(payload) 隔离其他会话/来源的损坏或无法解码的旧记录，避免堵死当前回显事务。
+    let payloads = {
+        let mut st = conn
+            .prepare(
+                "SELECT payload FROM entity_json
+                 WHERE kind = 'subagent_run'
+                   AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.conversation_id') END = ?1
+                   AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.source_client_msg_id') END = ?2
+                   AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.source_server_msg_id') END IS NULL
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![conversation_id, client_msg_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out
+    };
+    let mut updated = 0usize;
+    for raw in payloads {
+        let mut run: SubagentRun = decode(&raw)?;
+        if run.conversation_id == conversation_id
+            && run.source_client_msg_id.as_deref() == Some(client_msg_id)
+            && run.source_server_msg_id.is_none()
+        {
+            run.source_server_msg_id = Some(server_msg_id.to_string());
+            put_entity_conn(conn, "subagent_run", &run.id, &run)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 fn list_entities_conn<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<Vec<T>, String> {

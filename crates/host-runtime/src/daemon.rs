@@ -956,47 +956,50 @@ impl HostRuntime {
         msg_id: &str,
         seq: i64,
         client_msg_id: Option<&str>,
-    ) -> Option<(Option<(String, i64)>, bool)> {
-        // 1. 回声命中：桌面端已零延迟本机执行 -> 仅绑定 server_msg_id 并放行 pending_replies，绝不二次唤醒！
+    ) -> Result<Option<(Option<(String, i64)>, bool)>, String> {
+        // 1. 回声命中：桌面端已零延迟本机执行 -> 原子持久化 server_msg_id 绑定、子代理来源绑定与 pending_replies 状态，
+        //    提交成功后再发事件、补发并 ACK，绝不二次唤醒！
         if let Some(cmid) = client_msg_id {
-            if let Ok(Some(_)) = self.store.get_processed_by_client_id(cmid) {
-                let _ = self.store.bind_processed_server_id(cmid, msg_id, seq);
-                self.engine.emit_local(json!({
-                    "type": "message_id_bound",
-                    "conversation_id": conv_id,
-                    "client_msg_id": cmid,
-                    "server_msg_id": msg_id,
-                    "server_seq": seq,
-                }));
-                // 同步绑定子代理的 source_server_msg_id（单事务仅更新绑定字段，绝不覆盖并发完成的状态/输出/版本）
-                let _ = self
+            if self.store.get_processed_by_client_id(cmid)?.is_some() {
+                if let Some(ready) = self
                     .store
-                    .bind_subagent_source_server_msg_id(conv_id, cmid, msg_id);
-                if let Ok(ready) = self.store.mark_replies_ready_for_source(cmid, msg_id) {
+                    .commit_inbox_echo_binding(conv_id, cmid, msg_id, seq)?
+                {
+                    self.engine.emit_local(json!({
+                        "type": "message_id_bound",
+                        "conversation_id": conv_id,
+                        "client_msg_id": cmid,
+                        "server_msg_id": msg_id,
+                        "server_seq": seq,
+                    }));
                     for reply in ready {
                         self.emit_reply_status(&reply);
                         self.sync_pending_reply(reply).await;
                     }
+                    return Ok(Some((self.resolve_inbox_ack(conv_id, seq), true)));
                 }
-                return Some((self.resolve_inbox_ack(conv_id, seq), true));
             }
         }
 
         // 2. 服务端 ID 幂等去重
-        if let Ok(Some(_)) = self.store.get_processed_by_server_id(msg_id) {
-            return Some((self.resolve_inbox_ack(conv_id, seq), false));
+        if self.store.get_processed_by_server_id(msg_id)?.is_some() {
+            return Ok(Some((self.resolve_inbox_ack(conv_id, seq), false)));
         }
 
-        None
+        Ok(None)
     }
 
-    fn is_inbox_echo_or_dedupe(&self, msg_id: &str, client_msg_id: Option<&str>) -> bool {
+    fn is_inbox_echo_or_dedupe(
+        &self,
+        msg_id: &str,
+        client_msg_id: Option<&str>,
+    ) -> Result<bool, String> {
         if let Some(cmid) = client_msg_id {
-            if let Ok(Some(_)) = self.store.get_processed_by_client_id(cmid) {
-                return true;
+            if self.store.get_processed_by_client_id(cmid)?.is_some() {
+                return Ok(true);
             }
         }
-        matches!(self.store.get_processed_by_server_id(msg_id), Ok(Some(_)))
+        Ok(self.store.get_processed_by_server_id(msg_id)?.is_some())
     }
 
     fn reset_inbox_pipeline(&self) {
@@ -1273,12 +1276,19 @@ impl HostRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        if self.is_inbox_echo_or_dedupe(&msg_id, client_msg_id.as_deref()) {
-            return InboxPrepareOutcome::Prepared(PreparedInboxItem::EchoOrDedupe {
-                msg_id,
-                seq,
-                client_msg_id,
-            });
+        match self.is_inbox_echo_or_dedupe(&msg_id, client_msg_id.as_deref()) {
+            Ok(true) => {
+                return InboxPrepareOutcome::Prepared(PreparedInboxItem::EchoOrDedupe {
+                    msg_id,
+                    seq,
+                    client_msg_id,
+                });
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[host-runtime] failed to check inbox echo/dedupe for seq {seq}: {e}");
+                return InboxPrepareOutcome::TransientFailure;
+            }
         }
 
         // 全新远程消息（来自 Web / 手机 / 群聊其他成员）：并发预取附件，不提前写入上下文或唤起主管
@@ -1370,21 +1380,31 @@ impl HostRuntime {
                 msg_id,
                 seq,
                 client_msg_id,
-            } => {
-                if let Some((ack, was_echo_hit)) = self
-                    .try_handle_inbox_echo_or_dedupe(conv_id, &msg_id, seq, client_msg_id.as_deref())
-                    .await
-                {
-                    return InboxCommitOutcome::Committed { ack, was_echo_hit };
+            } => match self
+                .try_handle_inbox_echo_or_dedupe(conv_id, &msg_id, seq, client_msg_id.as_deref())
+                .await
+            {
+                Ok(Some((ack, was_echo_hit))) => {
+                    InboxCommitOutcome::Committed { ack, was_echo_hit }
                 }
-                InboxCommitOutcome::Committed {
+                Ok(None) => InboxCommitOutcome::Committed {
                     ack: self.resolve_inbox_ack(conv_id, seq),
                     was_echo_hit: false,
+                },
+                Err(e) => {
+                    eprintln!(
+                        "[host-runtime] failed to persist inbox echo/dedupe for seq {seq}: {e}"
+                    );
+                    InboxCommitOutcome::TransientFailure(PreparedInboxItem::EchoOrDedupe {
+                        msg_id,
+                        seq,
+                        client_msg_id,
+                    })
                 }
-            }
+            },
             PreparedInboxItem::Ready(mut msg) => {
                 // 附件下载/排队等待期间本机 IPC 可能已写入 client_msg_id 并唤醒主管：提交前再次复查去重，防止重复唤醒
-                if let Some((ack, was_echo_hit)) = self
+                match self
                     .try_handle_inbox_echo_or_dedupe(
                         conv_id,
                         &msg.msg_id,
@@ -1393,16 +1413,26 @@ impl HostRuntime {
                     )
                     .await
                 {
-                    if let Some(lp) = msg
-                        .staged_attachment
-                        .as_ref()
-                        .and_then(|a| a.local_path.as_deref())
-                    {
-                        self.store
-                            .unpin_prefetched_staged_path(std::path::Path::new(lp));
-                        let _ = std::fs::remove_file(lp);
+                    Ok(Some((ack, was_echo_hit))) => {
+                        if let Some(lp) = msg
+                            .staged_attachment
+                            .as_ref()
+                            .and_then(|a| a.local_path.as_deref())
+                        {
+                            self.store
+                                .unpin_prefetched_staged_path(std::path::Path::new(lp));
+                            let _ = std::fs::remove_file(lp);
+                        }
+                        return InboxCommitOutcome::Committed { ack, was_echo_hit };
                     }
-                    return InboxCommitOutcome::Committed { ack, was_echo_hit };
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "[host-runtime] failed to persist inbox echo/dedupe before commit for seq {}: {e}",
+                            msg.seq
+                        );
+                        return InboxCommitOutcome::TransientFailure(PreparedInboxItem::Ready(msg));
+                    }
                 }
 
                 // 提交与 ACK 前将预取附件升级为硬保护并校验文件仍存在；若排队期间被暂存上限淘汰则重新下载，绝不静默丢弃
@@ -1479,7 +1509,7 @@ impl HostRuntime {
 
                 // 重新下载期间桌面 IPC 可能已写入同一 client_msg_id 并唤醒主管：写入持久队列前再次复查回声去重
                 if redownloaded {
-                    if let Some((ack, was_echo_hit)) = self
+                    match self
                         .try_handle_inbox_echo_or_dedupe(
                             conv_id,
                             &msg.msg_id,
@@ -1488,19 +1518,34 @@ impl HostRuntime {
                         )
                         .await
                     {
-                        if pinned_commit_path {
-                            let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                        Ok(Some((ack, was_echo_hit))) => {
+                            if pinned_commit_path {
+                                let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                            }
+                            if let Some(lp) = msg
+                                .staged_attachment
+                                .as_ref()
+                                .and_then(|a| a.local_path.as_deref())
+                            {
+                                self.store
+                                    .unpin_prefetched_staged_path(std::path::Path::new(lp));
+                                let _ = std::fs::remove_file(lp);
+                            }
+                            return InboxCommitOutcome::Committed { ack, was_echo_hit };
                         }
-                        if let Some(lp) = msg
-                            .staged_attachment
-                            .as_ref()
-                            .and_then(|a| a.local_path.as_deref())
-                        {
-                            self.store
-                                .unpin_prefetched_staged_path(std::path::Path::new(lp));
-                            let _ = std::fs::remove_file(lp);
+                        Ok(None) => {}
+                        Err(e) => {
+                            if pinned_commit_path {
+                                let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                            }
+                            eprintln!(
+                                "[host-runtime] failed to persist inbox echo/dedupe after redownload for seq {}: {e}",
+                                msg.seq
+                            );
+                            return InboxCommitOutcome::TransientFailure(PreparedInboxItem::Ready(
+                                msg,
+                            ));
                         }
-                        return InboxCommitOutcome::Committed { ack, was_echo_hit };
                     }
                 }
 
@@ -1593,7 +1638,7 @@ impl HostRuntime {
                     self.engine
                         .trigger_persisted_wakeup(brain_run_id, wakeup_req);
                 } else if msg.client_msg_id.is_some() {
-                    if let Some((ack, was_echo_hit)) = self
+                    match self
                         .try_handle_inbox_echo_or_dedupe(
                             conv_id,
                             &msg.msg_id,
@@ -1602,7 +1647,23 @@ impl HostRuntime {
                         )
                         .await
                     {
-                        return InboxCommitOutcome::Committed { ack, was_echo_hit };
+                        Ok(Some((ack, was_echo_hit))) => {
+                            return InboxCommitOutcome::Committed { ack, was_echo_hit };
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "[host-runtime] failed to persist inbox echo/dedupe after duplicate insert for seq {}: {e}",
+                                msg.seq
+                            );
+                            return InboxCommitOutcome::TransientFailure(
+                                PreparedInboxItem::EchoOrDedupe {
+                                    msg_id: msg.msg_id,
+                                    seq: msg.seq,
+                                    client_msg_id: msg.client_msg_id,
+                                },
+                            );
+                        }
                     }
                 }
                 InboxCommitOutcome::Committed {
@@ -9878,6 +9939,640 @@ mod tests {
         assert_eq!(stored_b.status_rev, 2);
 
         rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_echo_write_failure_blocks_ack_retries_without_rewake_and_sends_waiting_reply_after_unlock() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CountingDriver {
+            calls: Arc<AtomicUsize>,
+            prompts: Arc<Mutex<Vec<String>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for CountingDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let calls = self.calls.clone();
+                let prompts = self.prompts.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    prompts.lock().unwrap().push(input.warm_prompt);
+                    notify.notify_waiters();
+                    Ok(DriverTurnOutput {
+                        final_text: "after-echo-ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        // Mock server for POST /v1/host-runtime/messages
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let posted_messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let posted_notify = Arc::new(tokio::sync::Notify::new());
+        let posted_clone = posted_messages.clone();
+        let posted_notify_clone = posted_notify.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /v1/host-runtime/messages") {
+                    if let Some((_, body_str)) = req.split_once("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<Value>(body_str.trim()) {
+                            posted_clone.lock().unwrap().push(v);
+                            posted_notify_clone.notify_waiters();
+                        }
+                    }
+                    let resp_body = json!({ "id": "srv-reply-20", "seq": 22 }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-echo-lock-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.store.set_busy_timeout_ms(30).unwrap();
+        rt.set_inbox_retry_delays_ms(vec![20, 20, 20]);
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-echo".into()),
+            host_token: Some("tok-echo".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("EchoHost".into()),
+        });
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let driver_notify = Arc::new(tokio::sync::Notify::new());
+        rt.engine.set_custom_driver(Arc::new(CountingDriver {
+            calls: driver_calls.clone(),
+            prompts: prompts.clone(),
+            notify: driver_notify.clone(),
+        }));
+
+        struct EventRecorder {
+            events: Arc<Mutex<Vec<Value>>>,
+        }
+        impl HostCallbacks for EventRecorder {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let local_events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        rt.set_callbacks(Arc::new(EventRecorder {
+            events: local_events.clone(),
+        }));
+
+        // Seed a locally processed message, a completed subagent bound to its client_msg_id,
+        // and a pending reply waiting for the server echo.
+        let now = Utc::now().to_rfc3339();
+        rt.store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-echo-lock-1".into(),
+                conversation_id: "conv-echo-lock".into(),
+                client_msg_id: Some("cm-echo-lock-1".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: now.clone(),
+            })
+            .unwrap();
+        rt.store
+            .pin_staged_media("/tmp/fake-staged-echo.png", "cm-echo-lock-1")
+            .unwrap();
+        rt.store
+            .upsert_subagent_run(&SubagentRun {
+                id: "sub-echo-lock-1".into(),
+                conversation_id: "conv-echo-lock".into(),
+                source_client_msg_id: Some("cm-echo-lock-1".into()),
+                source_server_msg_id: None,
+                brain_run_id: Some("br-echo-lock-1".into()),
+                status: "completed".into(),
+                summary: Some("done".into()),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .insert_pending_reply(&PendingReply {
+                id: "rep-echo-lock-1".into(),
+                conversation_id: "conv-echo-lock".into(),
+                source_client_msg_id: "cm-echo-lock-1".into(),
+                reply_to_server_msg_id: None,
+                server_msg_id: None,
+                reply_client_msg_id: "rcm-echo-lock-1".into(),
+                content: "reply-waiting-for-echo".into(),
+                subagent_refs: Value::Null,
+                status: "waiting_echo".into(),
+                error_text: None,
+                attempts: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                attachment_path: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_id: None,
+                brain_run_id: Some("br-echo-lock-1".into()),
+            })
+            .unwrap();
+
+        // Hold an external SQLite write lock so the echo's own persistence fails.
+        let lock_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-echo-lock",
+                "conv_type": "dm",
+                "message_id": "srv-echo-20",
+                "client_msg_id": "cm-echo-lock-1",
+                "seq": 20,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "local-sent-msg"
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-echo-lock",
+                "conv_type": "dm",
+                "message_id": "srv-after-21",
+                "seq": 21,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "message-after-echo"
+            }),
+            out_tx.clone(),
+        );
+
+        // While SQLite is write-locked, neither seq=20 (echo) nor seq=21 may ACK,
+        // message_id_bound must not be emitted, and waiting_echo reply must remain intact.
+        let early_ack = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await;
+        assert!(
+            early_ack.is_err(),
+            "must not ACK echo or subsequent frames while echo write fails; got={early_ack:?}"
+        );
+        assert!(
+            !local_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["type"] == "message_id_bound"),
+            "must not emit message_id_bound before echo binding commits"
+        );
+        assert!(
+            posted_messages.lock().unwrap().is_empty(),
+            "must not send reply while echo binding failed"
+        );
+        assert_eq!(
+            driver_calls.load(Ordering::SeqCst),
+            0,
+            "echo must not re-wake supervisor and seq=21 must stay blocked behind seq=20"
+        );
+        let reply_before = rt
+            .store
+            .list_pending_replies(Some("conv-echo-lock"), None)
+            .unwrap();
+        assert_eq!(reply_before.len(), 1);
+        assert_eq!(reply_before[0].status, "waiting_echo");
+        assert_eq!(reply_before[0].reply_to_server_msg_id, None);
+        let proc_before = rt
+            .store
+            .get_processed_by_client_id("cm-echo-lock-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(proc_before.server_msg_id, None);
+
+        // Release SQLite write lock: head-of-line retry must persist echo binding + ready state,
+        // send the waiting reply, ACK through seq=21, and never re-wake the supervisor for the echo.
+        lock_conn.execute_batch("COMMIT;").unwrap();
+        drop(lock_conn);
+
+        let mut max_ack = 0i64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while max_ack < 21 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for ACK to reach 21 (max_ack={max_ack})");
+            if let Ok(Some(frame)) = tokio::time::timeout(rem, out_rx.recv()).await {
+                if frame["type"] == "supervisor_inbox_ack"
+                    && frame["conversation_id"] == "conv-echo-lock"
+                {
+                    max_ack = max_ack.max(frame["seq"].as_i64().unwrap_or(0));
+                }
+            }
+        }
+
+        // Wait for the waiting reply to be posted and seq=21's turn to execute.
+        let reply_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while posted_messages.lock().unwrap().is_empty() {
+            let rem = reply_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for waiting_echo reply to be sent");
+            let _ = tokio::time::timeout(rem, posted_notify.notified()).await;
+        }
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while driver_calls.load(Ordering::SeqCst) < 1 {
+            let rem = turn_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for seq=21 supervisor turn");
+            let _ = tokio::time::timeout(rem, driver_notify.notified()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert_eq!(
+            driver_calls.load(Ordering::SeqCst),
+            1,
+            "echo must never trigger a second supervisor wakeup; only seq=21 should run"
+        );
+        assert!(
+            prompts.lock().unwrap()[0].contains("message-after-echo"),
+            "the only driver turn must be seq=21"
+        );
+
+        let proc_after = rt
+            .store
+            .get_processed_by_client_id("cm-echo-lock-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(proc_after.server_msg_id.as_deref(), Some("srv-echo-20"));
+        assert_eq!(proc_after.server_seq, Some(20));
+
+        let sub_after = rt
+            .store
+            .get_subagent_run("sub-echo-lock-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub_after.source_server_msg_id.as_deref(), Some("srv-echo-20"));
+        assert_eq!(sub_after.status, "completed");
+        assert_eq!(sub_after.summary.as_deref(), Some("done"));
+
+        let reply_after = rt
+            .store
+            .list_pending_replies(Some("conv-echo-lock"), None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "rep-echo-lock-1")
+            .expect("original waiting_echo reply must exist");
+        assert_eq!(reply_after.status, "synced");
+        assert!(
+            !rt.store
+                .list_protected_staged_paths()
+                .contains(&std::path::PathBuf::from("/tmp/fake-staged-echo.png")),
+            "staged_media_pins for cm-echo-lock-1 must be cleaned up on echo commit"
+        );
+        assert_eq!(
+            reply_after.reply_to_server_msg_id.as_deref(),
+            Some("srv-echo-20")
+        );
+        assert_eq!(reply_after.server_msg_id.as_deref(), Some("srv-reply-20"));
+
+        let posted = posted_messages.lock().unwrap();
+        let echo_reply_post = posted
+            .iter()
+            .find(|m| m["client_msg_id"] == "rcm-echo-lock-1")
+            .expect("waiting_echo reply must be posted to /v1/host-runtime/messages");
+        assert_eq!(echo_reply_post["reply_to_id"], "srv-echo-20");
+        assert_eq!(echo_reply_post["content"], "reply-waiting-for-echo");
+
+        let bound_events = local_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| ev["type"] == "message_id_bound")
+            .count();
+        assert_eq!(bound_events, 1, "message_id_bound must be emitted once after commit");
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_echo_advances_normally_when_unrelated_subagent_run_record_is_corrupt() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CountingDriver {
+            calls: Arc<AtomicUsize>,
+            prompts: Arc<Mutex<Vec<String>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for CountingDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let calls = self.calls.clone();
+                let prompts = self.prompts.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    prompts.lock().unwrap().push(input.warm_prompt);
+                    notify.notify_waiters();
+                    Ok(DriverTurnOutput {
+                        final_text: "after-corrupt-echo-ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let posted_messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let posted_notify = Arc::new(tokio::sync::Notify::new());
+        let posted_clone = posted_messages.clone();
+        let posted_notify_clone = posted_notify.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /v1/host-runtime/messages") {
+                    if let Some((_, body_str)) = req.split_once("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<Value>(body_str.trim()) {
+                            posted_clone.lock().unwrap().push(v);
+                            posted_notify_clone.notify_waiters();
+                        }
+                    }
+                    let resp_body = json!({ "id": "srv-reply-corrupt-30", "seq": 32 }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-echo-corrupt-sub-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-corrupt".into()),
+            host_token: Some("tok-corrupt".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("CorruptSubHost".into()),
+        });
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let driver_notify = Arc::new(tokio::sync::Notify::new());
+        rt.engine.set_custom_driver(Arc::new(CountingDriver {
+            calls: driver_calls.clone(),
+            prompts: prompts.clone(),
+            notify: driver_notify.clone(),
+        }));
+
+        let now = Utc::now().to_rfc3339();
+        rt.store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-echo-ok-1".into(),
+                conversation_id: "conv-echo-ok".into(),
+                client_msg_id: Some("cm-echo-ok-1".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: now.clone(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_subagent_run(&SubagentRun {
+                id: "sub-echo-ok-1".into(),
+                conversation_id: "conv-echo-ok".into(),
+                source_client_msg_id: Some("cm-echo-ok-1".into()),
+                source_server_msg_id: None,
+                brain_run_id: Some("br-echo-ok-1".into()),
+                status: "completed".into(),
+                summary: Some("healthy-run".into()),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .insert_pending_reply(&PendingReply {
+                id: "rep-echo-ok-1".into(),
+                conversation_id: "conv-echo-ok".into(),
+                source_client_msg_id: "cm-echo-ok-1".into(),
+                reply_to_server_msg_id: None,
+                server_msg_id: None,
+                reply_client_msg_id: "rcm-echo-ok-1".into(),
+                content: "reply-after-isolated-corrupt-subagent".into(),
+                subagent_refs: Value::Null,
+                status: "waiting_echo".into(),
+                error_text: None,
+                attempts: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                attachment_path: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_id: None,
+                brain_run_id: Some("br-echo-ok-1".into()),
+            })
+            .unwrap();
+
+        // Inject unrelated undecodable subagent_run rows:
+        // 1. Completely malformed JSON in entity_json
+        // 2. Valid JSON in another conversation whose schema cannot deserialize into SubagentRun
+        // 3. Valid JSON in the same conversation for a different source_client_msg_id that cannot deserialize
+        {
+            let raw_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('subagent_run','sub-corrupt-json','{broken-json',?1,?1)",
+                    [&now],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('subagent_run','sub-corrupt-other-conv',?1,?2,?2)",
+                    rusqlite::params![
+                        r#"{"id":"sub-corrupt-other-conv","conversation_id":"conv-other","source_client_msg_id":"cm-other","attempts":"not-an-array"}"#,
+                        &now
+                    ],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('subagent_run','sub-corrupt-other-source',?1,?2,?2)",
+                    rusqlite::params![
+                        r#"{"id":"sub-corrupt-other-source","conversation_id":"conv-echo-ok","source_client_msg_id":"cm-other-source","attempts":"not-an-array"}"#,
+                        &now
+                    ],
+                )
+                .unwrap();
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-echo-ok",
+                "conv_type": "dm",
+                "message_id": "srv-echo-30",
+                "client_msg_id": "cm-echo-ok-1",
+                "seq": 30,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "local-sent-msg"
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-echo-ok",
+                "conv_type": "dm",
+                "message_id": "srv-msg-31",
+                "seq": 31,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "next-message-must-not-stall"
+            }),
+            out_tx,
+        );
+
+        let mut acked_seqs = Vec::new();
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !acked_seqs.contains(&31) {
+            let rem = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "echo queue stalled despite unrelated corrupt subagent_run records; acks={acked_seqs:?}"
+            );
+            if let Ok(Some(frame)) = tokio::time::timeout(rem, out_rx.recv()).await {
+                if frame["type"] == "supervisor_inbox_ack"
+                    && frame["conversation_id"] == "conv-echo-ok"
+                {
+                    if let Some(s) = frame["seq"].as_i64() {
+                        acked_seqs.push(s);
+                    }
+                }
+            }
+        }
+
+        let post_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !posted_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m["client_msg_id"] == "rcm-echo-ok-1")
+        {
+            let rem = post_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for waiting_echo reply sync");
+            let _ = tokio::time::timeout(rem, posted_notify.notified()).await;
+        }
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while driver_calls.load(Ordering::SeqCst) < 1 {
+            let rem = turn_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for seq=31 supervisor turn");
+            let _ = tokio::time::timeout(rem, driver_notify.notified()).await;
+        }
+
+        assert_eq!(driver_calls.load(Ordering::SeqCst), 1);
+        assert!(prompts.lock().unwrap()[0].contains("next-message-must-not-stall"));
+
+        let proc_after = rt
+            .store
+            .get_processed_by_client_id("cm-echo-ok-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(proc_after.server_msg_id.as_deref(), Some("srv-echo-30"));
+        assert_eq!(proc_after.server_seq, Some(30));
+
+        let sub_after = rt
+            .store
+            .get_subagent_run("sub-echo-ok-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub_after.source_server_msg_id.as_deref(), Some("srv-echo-30"));
+        assert_eq!(sub_after.status, "completed");
+        assert_eq!(sub_after.summary.as_deref(), Some("healthy-run"));
+
+        let reply_after = rt
+            .store
+            .list_pending_replies(Some("conv-echo-ok"), None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "rep-echo-ok-1")
+            .expect("waiting_echo reply must exist");
+        assert_eq!(reply_after.status, "synced");
+        assert_eq!(
+            reply_after.reply_to_server_msg_id.as_deref(),
+            Some("srv-echo-30")
+        );
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
