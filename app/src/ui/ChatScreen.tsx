@@ -152,7 +152,7 @@ export default function ChatScreen() {
         <div className="rail-foot">
           <div
             title={s.wsReady ? "实时连接正常" : "正在重连服务器…"}
-            style={{ color: s.wsReady ? "var(--ok)" : "var(--text-muted)" }}
+            style={{ color: s.wsReady ? "var(--ok-fg)" : "var(--text-muted)" }}
           >
             {s.wsReady ? <WifiIcon size={16} /> : <WifiOffIcon size={16} />}
           </div>

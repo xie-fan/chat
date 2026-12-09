@@ -17,8 +17,8 @@ const THEME_OPTIONS: { v: ThemeChoice; label: string }[] = [
 
 const ACCENT_OPTIONS: { v: AccentChoice; label: string; color: string }[] = [
   { v: "indigo", label: "靛蓝", color: "#4F46E5" },
-  { v: "emerald", label: "翡翠绿", color: "#059669" },
-  { v: "ocean", label: "深海蓝", color: "#0284C7" },
+  { v: "emerald", label: "翡翠绿", color: "#047857" },
+  { v: "ocean", label: "深海蓝", color: "#0369A1" },
 ];
 
 /** 外观与主题色设置：亮/暗/跟随系统 + 3 套强调色方案 */

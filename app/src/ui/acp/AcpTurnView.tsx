@@ -681,9 +681,9 @@ function PlanTurnCard({ turn }: { turn: AcpTurn }) {
                     textAlign: "center",
                     color:
                       st.state === "done"
-                        ? "var(--ok)"
+                        ? "var(--ok-fg)"
                         : st.state === "active"
-                          ? "var(--accent)"
+                          ? "var(--accent-fg)"
                           : "var(--text-muted)",
                   }}
                 >
