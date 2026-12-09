@@ -1,0 +1,42 @@
+
+.contacts {
+  flex: 1; overflow-y: auto; padding: 28px 32px; background: var(--bg-canvas); position: relative; }
+.contacts h2 { margin: 0 0 16px; }
+.found { background: var(--bg); padding: 8px; border-radius: 6px; }
+.contacts-layout { display: flex; gap: 0; align-items: stretch; }
+.contacts-main { flex: 1; min-width: 0; }
+.az-index {
+  position: sticky; top: 12px; align-self: flex-start;
+  display: flex; flex-direction: column; align-items: center;
+  gap: 0; padding: 4px 6px; margin-left: 8px;
+  font-size: 10px; line-height: 1.35; color: var(--muted); user-select: none;
+}
+.az-index button {
+  border: none; background: transparent; color: inherit;
+  padding: 0 2px; font-size: 10px; min-width: 14px; cursor: pointer;
+}
+.az-index button:hover { color: var(--accent-fg); font-weight: 700; }
+.az-index button:global(.on) { color: var(--accent-fg); font-weight: 700; }
+.contact-letter {
+  font-size: 12px; font-weight: 700; color: var(--muted);
+  padding: 8px 4px 4px; scroll-margin-top: 8px;
+}
+.contacts-inner { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+.bento-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px;
+}
+.bento-card {
+  background: var(--bg-panel); border: 1px solid var(--border-color);
+  border-radius: 18px; padding: 18px; box-shadow: var(--shadow-sm);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.bento-card h3 {
+  margin: 0; font-size: 15px; font-weight: 600; color: var(--text-main);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.contact-row-card {
+  display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+  border-radius: 12px; transition: background .12s;
+}
+.contact-row-card:hover { background: var(--bg-hover); }
+@media (max-width: 720px) { .contacts { padding: 16px; } }

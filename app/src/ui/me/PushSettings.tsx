@@ -3,6 +3,10 @@ import { auth, osOfUa, serverInfo } from "../../api";
 import { notifyEnabled } from "../../notify";
 import type { PushDevice, PushState } from "../../types";
 import SetRow from "./SetRow";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const cx = bindStyles(styles);
 
 /**
  * ===== V2 P3-3 ===== 「我」页手机推送卡片（ntfy）。
@@ -88,7 +92,7 @@ export default function PushSettings() {
 
   if (info == null)
     return (
-      <SetRow label="手机推送" desc={err ? <span className="auth-err">{err}</span> : "加载中…"} />
+      <SetRow label="手机推送" desc={err ? <span className={cx("auth-err")}>{err}</span> : "加载中…"} />
     );
   const fcmRow = fcmAvailable ? (
     <SetRow
@@ -122,30 +126,30 @@ export default function PushSettings() {
         />
       )}
       {info.enabled && (
-        <div className="set-block">
-          <div className="muted">每台手机添加一项 → 在它的 ntfy App 里订阅对应地址</div>
+        <div className={cx("set-block")}>
+          <div className={cx("muted")}>每台手机添加一项 → 在它的 ntfy App 里订阅对应地址</div>
           {info.devices.map((d) => (
-            <div key={d.id} className="set-block">
-              <div className="row push-actions">
-                <span className="grow">{d.name}</span>
+            <div key={d.id} className={cx("set-block")}>
+              <div className={cx("row push-actions")}>
+                <span className={cx("grow")}>{d.name}</span>
                 <button disabled={busy !== ""} onClick={() => test(d)}>
                   {busy === `test-${d.id}` ? "发送中…" : "测试"}
                 </button>
-                <button className="danger" disabled={busy !== ""} onClick={() => remove(d)}>
+                <button className={cx("danger")} disabled={busy !== ""} onClick={() => remove(d)}>
                   移除
                 </button>
               </div>
               {d.subscribe_url && (
-                <div className="row push-url">
-                  <code className="push-url-text">{d.subscribe_url}</code>
+                <div className={cx("row push-url")}>
+                  <code className={cx("push-url-text")}>{d.subscribe_url}</code>
                   <button onClick={() => void copy(d)}>{copied === d.id ? "已复制" : "复制"}</button>
                 </div>
               )}
             </div>
           ))}
-          <div className="row">
+          <div className={cx("row")}>
             <input
-              className="grow"
+              className={cx("grow")}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="手机名称（如 我的 iPhone）"
@@ -158,9 +162,9 @@ export default function PushSettings() {
         </div>
       )}
       {(err || hint) && (
-        <div className="set-block">
-          {err && <div className="auth-err">{err}</div>}
-          {hint && <div className="muted">{hint}</div>}
+        <div className={cx("set-block")}>
+          {err && <div className={cx("auth-err")}>{err}</div>}
+          {hint && <div className={cx("muted")}>{hint}</div>}
         </div>
       )}
     </>

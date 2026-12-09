@@ -1,3 +1,5 @@
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
 import { useState } from "react";
 import {
   addServerEntry,
@@ -13,13 +15,15 @@ import {
   skipAutoLoginOnce,
 } from "../../api";
 import type { ServerEntry } from "../../servers";
-import { flushDrafts, useApp } from "../../store";
+import { flushDrafts, useAppStore } from "../../store";
 import SetRow from "./SetRow";
+
+const cx = bindStyles(styles);
 
 /** 「我」页通用：当前服务器 + 切换/添加/删除服务器。
  * 切换 = 写入目标服务器为本标签页当前 → 整页重载，复用正常启动/离线流程。 */
 export default function ServerSetting() {
-  const s = useApp();
+  const wsReady = useAppStore((s) => s.wsReady);
   const [open, setOpen] = useState(false);
   const [list, setList] = useState<ServerEntry[]>(() => listServers());
   const [addr, setAddr] = useState("");
@@ -74,22 +78,22 @@ export default function ServerSetting() {
         label="服务器"
         desc={serverLabel(cur, list.find((x) => x.url === cur))}
       >
-        <span className="set-value">
-          <span className={`dot${s.wsReady ? " on" : ""}`} />
-          {s.wsReady ? "已连接" : "未连接"}
+        <span className={cx("set-value")}>
+          <span className={cx(`dot${wsReady ? " on" : ""}`)} />
+          {wsReady ? "已连接" : "未连接"}
         </span>
         <button onClick={() => setOpen((o) => !o)}>{open ? "收起" : "切换服务器"}</button>
       </SetRow>
       {open && (
-        <div className="set-block srv-panel">
+        <div className={cx("set-block srv-panel")}>
           {list.map((sv) => (
-            <div className="srv-item" key={sv.url}>
-              <div className="grow">
+            <div className={cx("srv-item")} key={sv.url}>
+              <div className={cx("grow")}>
                 <div>
                   {serverLabel(sv.url, sv)}
-                  {sv.url === cur && <span className="muted">（当前）</span>}
+                  {sv.url === cur && <span className={cx("muted")}>（当前）</span>}
                 </div>
-                <div className="muted">
+                <div className={cx("muted")}>
                   {serverLabel(sv.url, sv) !== sv.url && `${sv.url} · `}
                   {sv.url === cur
                     ? "本机正在使用"
@@ -102,13 +106,13 @@ export default function ServerSetting() {
                 <button onClick={() => switchTo(sv.url)}>切换</button>
               )}
               {!isSameOriginServer(sv.url) && (
-                <button className="danger" onClick={() => del(sv)}>
+                <button className={cx("danger")} onClick={() => del(sv)}>
                   删除
                 </button>
               )}
             </div>
           ))}
-          <div className="srv-add">
+          <div className={cx("srv-add")}>
             <input
               placeholder="添加服务器，如 http://192.168.1.5:28080"
               value={addr}
@@ -119,7 +123,7 @@ export default function ServerSetting() {
             />
             <button onClick={add}>添加</button>
           </div>
-          {err && <div className="mut-err">{err}</div>}
+          {err && <div className={cx("mut-err")}>{err}</div>}
         </div>
       )}
     </>

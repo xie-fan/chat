@@ -2,11 +2,17 @@ import React, { memo, useState } from "react";
 import { openExternal } from "../../richText";
 import { parseFileReference, type ParsedFileRef } from "../filePathRef";
 import { CheckIcon, CopyIcon } from "../icons";
+import { bindStyles } from "../../styles/cx";
+import styles from "./AcpMarkdown.module.css";
+
+const cx = bindStyles(styles);
 
 export interface AcpMarkdownProps {
   text: string;
   streaming?: boolean;
   onOpenFilePath?: (ref: ParsedFileRef) => void;
+  interactive?: boolean;
+  variant?: "supervisor";
 }
 
 type MdBlock =
@@ -210,6 +216,7 @@ function renderInline(
   keyPrefix: string,
   onOpenFilePath?: (ref: ParsedFileRef) => void,
   depth = 0,
+  interactive = true,
 ): React.ReactNode[] {
   if (!text || depth > 4) return [text];
   const out: React.ReactNode[] = [];
@@ -228,25 +235,25 @@ function renderInline(
     const k = `${keyPrefix}-${tokenIdx++}`;
     if (m[1] !== undefined) {
       const codeStr = m[1];
-      const fileRef = onOpenFilePath ? parseFileReference(codeStr) : null;
+      const fileRef = interactive && onOpenFilePath ? parseFileReference(codeStr) : null;
       if (fileRef && onOpenFilePath) {
         out.push(
           <button
             key={k}
             type="button"
-            className="acp-md-file-code-btn"
+            className={cx("acp-md-file-code-btn")}
             title={`预览文件：${fileRef.path}${fileRef.lineStart ? ` (L${fileRef.lineStart})` : ""}`}
             onClick={(e) => {
               e.stopPropagation();
               onOpenFilePath(fileRef);
             }}
           >
-            <code className="acp-md-inline-code acp-md-file-code">{codeStr}</code>
+            <code className={cx("acp-md-inline-code acp-md-file-code")}>{codeStr}</code>
           </button>,
         );
       } else {
         out.push(
-          <code key={k} className="acp-md-inline-code">
+          <code key={k} className={cx("acp-md-inline-code")}>
             {codeStr}
           </code>,
         );
@@ -255,26 +262,32 @@ function renderInline(
       const url = m[3];
       if (SAFE_URL_RE.test(url)) {
         out.push(
-          <a
-            key={k}
-            href={url}
-            className="acp-md-link"
-            onClick={(e) => {
-              e.preventDefault();
-              void openExternal(url);
-            }}
-          >
-            {renderInline(m[2], k, onOpenFilePath, depth + 1)}
-          </a>,
+          interactive ? (
+            <a
+              key={k}
+              href={url}
+              className={cx("acp-md-link")}
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternal(url);
+              }}
+            >
+              {renderInline(m[2], k, onOpenFilePath, depth + 1, interactive)}
+            </a>
+          ) : (
+            <span key={k} className={cx("acp-md-link")} title={url}>
+              {renderInline(m[2], k, onOpenFilePath, depth + 1, interactive)}
+            </span>
+          ),
         );
       } else {
         const fileRef = parseFileReference(url, { fromMarkdownLink: true });
-        if (fileRef && onOpenFilePath) {
+        if (fileRef && interactive && onOpenFilePath) {
           out.push(
             <a
               key={k}
               href={`#file-preview:${encodeURIComponent(fileRef.path)}`}
-              className="acp-md-link acp-md-file-link"
+              className={cx("acp-md-link acp-md-file-link")}
               title={`预览文件：${formatCompactFileRef(fileRef, m[2])}`}
               onClick={(e) => {
                 e.preventDefault();
@@ -282,7 +295,7 @@ function renderInline(
                 onOpenFilePath(fileRef);
               }}
             >
-              {renderInline(m[2], k, onOpenFilePath, depth + 1)}
+              {renderInline(m[2], k, onOpenFilePath, depth + 1, interactive)}
             </a>,
           );
         } else if (fileRef) {
@@ -290,7 +303,7 @@ function renderInline(
           out.push(
             <code
               key={k}
-              className="acp-md-inline-code acp-md-file-badge"
+              className={cx("acp-md-inline-code acp-md-file-badge")}
               title={compact}
             >
               {compact}
@@ -301,25 +314,25 @@ function renderInline(
         }
       }
     } else if (m[4] !== undefined) {
-      out.push(<strong key={k}>{renderInline(m[4], k, onOpenFilePath, depth + 1)}</strong>);
+      out.push(<strong key={k}>{renderInline(m[4], k, onOpenFilePath, depth + 1, interactive)}</strong>);
     } else if (m[5] !== undefined) {
-      out.push(<del key={k}>{renderInline(m[5], k, onOpenFilePath, depth + 1)}</del>);
+      out.push(<del key={k}>{renderInline(m[5], k, onOpenFilePath, depth + 1, interactive)}</del>);
     } else if (m[6] !== undefined) {
-      out.push(<em key={k}>{renderInline(m[6], k, onOpenFilePath, depth + 1)}</em>);
+      out.push(<em key={k}>{renderInline(m[6], k, onOpenFilePath, depth + 1, interactive)}</em>);
     } else if (m[7] !== undefined) {
-      out.push(<em key={k}>{renderInline(m[7], k, onOpenFilePath, depth + 1)}</em>);
+      out.push(<em key={k}>{renderInline(m[7], k, onOpenFilePath, depth + 1, interactive)}</em>);
     } else if (m[8] !== undefined) {
       const rawUrl = m[8];
       const cleaned = rawUrl.replace(/[.,;:!?。，；：！？、）》】」』]+$/, "");
       const trailing = rawUrl.slice(cleaned.length);
       if (/^file:\/\//i.test(cleaned)) {
         const fileRef = parseFileReference(cleaned);
-        if (fileRef && onOpenFilePath) {
+        if (fileRef && interactive && onOpenFilePath) {
           out.push(
             <a
               key={k}
               href={`#file-preview:${encodeURIComponent(fileRef.path)}`}
-              className="acp-md-link acp-md-file-link"
+              className={cx("acp-md-link acp-md-file-link")}
               title={`预览文件：${formatCompactFileRef(fileRef)}`}
               onClick={(e) => {
                 e.preventDefault();
@@ -336,7 +349,7 @@ function renderInline(
           out.push(
             <code
               key={k}
-              className="acp-md-inline-code acp-md-file-badge"
+              className={cx("acp-md-inline-code acp-md-file-badge")}
               title={compact}
             >
               {compact}
@@ -348,17 +361,23 @@ function renderInline(
         }
       } else {
         out.push(
-          <a
-            key={k}
-            href={cleaned}
-            className="acp-md-link"
-            onClick={(e) => {
-              e.preventDefault();
-              void openExternal(cleaned);
-            }}
-          >
-            {cleaned}
-          </a>,
+          interactive ? (
+            <a
+              key={k}
+              href={cleaned}
+              className={cx("acp-md-link")}
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternal(cleaned);
+              }}
+            >
+              {cleaned}
+            </a>
+          ) : (
+            <span key={k} className={cx("acp-md-link")} title={cleaned}>
+              {cleaned}
+            </span>
+          ),
         );
         if (trailing) out.push(trailing);
       }
@@ -377,11 +396,13 @@ function CodeBlockCard({
   code,
   unclosed,
   streaming,
+  interactive = true,
 }: {
   lang: string;
   code: string;
   unclosed: boolean;
   streaming: boolean;
+  interactive?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -394,23 +415,25 @@ function CodeBlockCard({
   };
 
   return (
-    <div className="acp-md-code-block">
-      <div className="acp-md-code-head">
-        <span className="acp-md-code-lang">{lang || "text"}</span>
-        <button
-          type="button"
-          className="acp-md-copy-btn"
-          onClick={onCopy}
-          aria-label="复制代码"
-        >
-          {copied ? <CheckIcon size={12} /> : <CopyIcon />}
-          <span>{copied ? "已复制" : "复制"}</span>
-        </button>
+    <div className={cx("acp-md-code-block")}>
+      <div className={cx("acp-md-code-head")}>
+        <span className={cx("acp-md-code-lang")}>{lang || "text"}</span>
+        {interactive && (
+          <button
+            type="button"
+            className={cx("acp-md-copy-btn")}
+            onClick={onCopy}
+            aria-label="复制代码"
+          >
+            {copied ? <CheckIcon size={12} /> : <CopyIcon />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+        )}
       </div>
-      <pre className="acp-md-code-pre">
+      <pre className={cx("acp-md-code-pre")}>
         <code>
           {code}
-          {unclosed && streaming ? <span className="acp-md-caret" aria-hidden="true" /> : null}
+          {unclosed && streaming ? <span className={cx("acp-md-caret")} aria-hidden="true" /> : null}
         </code>
       </pre>
     </div>
@@ -421,12 +444,15 @@ export const AcpMarkdown = memo(function AcpMarkdown({
   text,
   streaming = false,
   onOpenFilePath,
+  interactive = true,
+  variant,
 }: AcpMarkdownProps) {
+  const rootClass = cx(variant === "supervisor" ? "acp-md is-supervisor-md" : "acp-md");
   const blocks = parseMarkdownBlocks(text);
   if (blocks.length === 0) {
     return streaming ? (
-      <div className="acp-md">
-        <span className="acp-md-caret" aria-hidden="true" />
+      <div className={rootClass}>
+        <span className={cx("acp-md-caret")} aria-hidden="true" />
       </div>
     ) : null;
   }
@@ -436,7 +462,7 @@ export const AcpMarkdown = memo(function AcpMarkdown({
   const caretInsideCode = lastBlock?.kind === "code" && lastBlock.unclosed;
 
   return (
-    <div className="acp-md">
+    <div className={rootClass}>
       {blocks.map((b, idx) => {
         const isLast = idx === lastIdx;
         const showTrailingCaret = streaming && isLast && !caretInsideCode;
@@ -449,6 +475,7 @@ export const AcpMarkdown = memo(function AcpMarkdown({
                 code={b.code}
                 unclosed={b.unclosed}
                 streaming={streaming && isLast}
+                interactive={interactive}
               />
             );
           case "heading": {
@@ -460,22 +487,22 @@ export const AcpMarkdown = memo(function AcpMarkdown({
               | "h5"
               | "h6");
             return (
-              <Tag key={idx} className={`acp-md-h acp-md-h${Math.min(b.level, 4)}`}>
-                {renderInline(b.text, `h${idx}`, onOpenFilePath)}
-                {showTrailingCaret ? <span className="acp-md-caret" aria-hidden="true" /> : null}
+              <Tag key={idx} className={cx(`acp-md-h acp-md-h${Math.min(b.level, 4)}`)}>
+                {renderInline(b.text, `h${idx}`, onOpenFilePath, 0, interactive)}
+                {showTrailingCaret ? <span className={cx("acp-md-caret")} aria-hidden="true" /> : null}
               </Tag>
             );
           }
           case "hr":
-            return <hr key={idx} className="acp-md-hr" />;
+            return <hr key={idx} className={cx("acp-md-hr")} />;
           case "quote":
             return (
-              <blockquote key={idx} className="acp-md-quote">
+              <blockquote key={idx} className={cx("acp-md-quote")}>
                 {b.lines.map((line, li) => (
                   <p key={li}>
-                    {renderInline(line, `q${idx}-${li}`, onOpenFilePath)}
+                    {renderInline(line, `q${idx}-${li}`, onOpenFilePath, 0, interactive)}
                     {showTrailingCaret && li === b.lines.length - 1 ? (
-                      <span className="acp-md-caret" aria-hidden="true" />
+                      <span className={cx("acp-md-caret")} aria-hidden="true" />
                     ) : null}
                   </p>
                 ))}
@@ -484,12 +511,12 @@ export const AcpMarkdown = memo(function AcpMarkdown({
           case "list": {
             const ListTag = b.ordered ? "ol" : "ul";
             return (
-              <ListTag key={idx} className="acp-md-list">
+              <ListTag key={idx} className={cx("acp-md-list")}>
                 {b.items.map((item, li) => (
                   <li key={li}>
-                    {renderInline(item, `l${idx}-${li}`, onOpenFilePath)}
+                    {renderInline(item, `l${idx}-${li}`, onOpenFilePath, 0, interactive)}
                     {showTrailingCaret && li === b.items.length - 1 ? (
-                      <span className="acp-md-caret" aria-hidden="true" />
+                      <span className={cx("acp-md-caret")} aria-hidden="true" />
                     ) : null}
                   </li>
                 ))}
@@ -498,13 +525,13 @@ export const AcpMarkdown = memo(function AcpMarkdown({
           }
           case "table":
             return (
-              <div key={idx} className="acp-md-table-wrap">
-                <table className="acp-md-table">
+              <div key={idx} className={cx("acp-md-table-wrap")}>
+                <table className={cx("acp-md-table")}>
                   <thead>
                     <tr>
                       {b.headers.map((h, ci) => (
                         <th key={ci} style={{ textAlign: b.aligns[ci] ?? "left" }}>
-                          {renderInline(h, `th${idx}-${ci}`, onOpenFilePath)}
+                          {renderInline(h, `th${idx}-${ci}`, onOpenFilePath, 0, interactive)}
                         </th>
                       ))}
                     </tr>
@@ -514,7 +541,7 @@ export const AcpMarkdown = memo(function AcpMarkdown({
                       <tr key={ri}>
                         {b.headers.map((_, ci) => (
                           <td key={ci} style={{ textAlign: b.aligns[ci] ?? "left" }}>
-                            {renderInline(row[ci] ?? "", `td${idx}-${ri}-${ci}`, onOpenFilePath)}
+                            {renderInline(row[ci] ?? "", `td${idx}-${ri}-${ci}`, onOpenFilePath, 0, interactive)}
                           </td>
                         ))}
                       </tr>
@@ -525,14 +552,14 @@ export const AcpMarkdown = memo(function AcpMarkdown({
             );
           case "paragraph":
             return (
-              <p key={idx} className="acp-md-p">
+              <p key={idx} className={cx("acp-md-p")}>
                 {b.lines.map((line, li) => (
                   <React.Fragment key={li}>
                     {li > 0 ? <br /> : null}
-                    {renderInline(line, `p${idx}-${li}`, onOpenFilePath)}
+                    {renderInline(line, `p${idx}-${li}`, onOpenFilePath, 0, interactive)}
                   </React.Fragment>
                 ))}
-                {showTrailingCaret ? <span className="acp-md-caret" aria-hidden="true" /> : null}
+                {showTrailingCaret ? <span className={cx("acp-md-caret")} aria-hidden="true" /> : null}
               </p>
             );
         }

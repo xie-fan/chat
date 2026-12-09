@@ -1,12 +1,17 @@
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
 import { memo, useState } from "react";
 import type { ApprovalDecision, SupervisorApprovalView } from "../../types";
 import { approvalStatusMeta } from "./supervisorMeta";
+
+const cx = bindStyles(styles);
 
 export interface ApprovalInlineBarProps {
   approval: SupervisorApprovalView;
   canOperate: boolean;
   onResolve: (approval: SupervisorApprovalView, decision: ApprovalDecision) => Promise<void>;
   onOpenSubagent?: (runId: string, approval: SupervisorApprovalView) => void;
+  interactive?: boolean;
 }
 
 const LONG_CMD_THRESHOLD = 56;
@@ -40,6 +45,7 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
   canOperate,
   onResolve,
   onOpenSubagent,
+  interactive = true,
 }: ApprovalInlineBarProps) {
   const [busy, setBusy] = useState<ApprovalDecision | null>(null);
   const [err, setErr] = useState("");
@@ -73,51 +79,51 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
   if (approval.status !== "pending") {
     return (
       <div
-        className={`sup-appr-settled tone-${meta.tone}${expanded ? " is-expanded" : ""}`}
+        className={cx(`sup-appr-settled tone-${meta.tone}${expanded ? " is-expanded" : ""}`)}
         data-testid={`approval-settled-${approval.id}`}
       >
-        <div className="sup-appr-settled-row">
-          <span className="sup-appr-sym" aria-hidden="true">
+        <div className={cx("sup-appr-settled-row")}>
+          <span className={cx("sup-appr-sym")} aria-hidden="true">
             {meta.symbol}
           </span>
-          <span className="sup-appr-status">{meta.label}</span>
-          <span className="sup-appr-sep" aria-hidden="true">
+          <span className={cx("sup-appr-status")}>{meta.label}</span>
+          <span className={cx("sup-appr-sep")} aria-hidden="true">
             ·
           </span>
-          <span className="sup-appr-scope">{scopeLabel}</span>
+          <span className={cx("sup-appr-scope")}>{scopeLabel}</span>
           {cmdText && !expanded && (
-            <code className="sup-appr-cmd-mini" title={cmdText}>
+            <code className={cx("sup-appr-cmd-mini")} title={cmdText}>
               {cmdText}
             </code>
           )}
           {approval.decided_by_name && (
-            <span className="sup-appr-by">（由 {approval.decided_by_name} 处理）</span>
+            <span className={cx("sup-appr-by")}>（由 {approval.decided_by_name} 处理）</span>
           )}
-          {isLongCmd && (
+          {interactive && isLongCmd && (
             <button
               type="button"
-              className="sup-step-link"
+              className={cx("sup-step-link")}
               onClick={() => setExpanded((v) => !v)}
             >
               {expanded ? "收起" : "展开全文"}
             </button>
           )}
-          {cmdText && (
-            <button type="button" className="sup-step-link" onClick={triggerCopy}>
+          {interactive && cmdText && (
+            <button type="button" className={cx("sup-step-link")} onClick={triggerCopy}>
               {copied ? "已复制" : "复制"}
             </button>
           )}
-          {approval.subagent_run_id && onOpenSubagent && allowButtons && (
+          {interactive && approval.subagent_run_id && onOpenSubagent && allowButtons && (
             <button
               type="button"
-              className="sup-step-link"
+              className={cx("sup-step-link")}
               onClick={() => onOpenSubagent(approval.subagent_run_id!, approval)}
             >
               详情↗
             </button>
           )}
         </div>
-        {expanded && cmdText && <pre className="sup-appr-cmd-full">{cmdText}</pre>}
+        {expanded && cmdText && <pre className={cx("sup-appr-cmd-full")}>{cmdText}</pre>}
       </div>
     );
   }
@@ -136,65 +142,69 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
 
   return (
     <div
-      className={`sup-appr-bar${expanded ? " is-expanded" : ""}`}
+      className={cx(`sup-appr-bar${expanded ? " is-expanded" : ""}`)}
       data-testid={`approval-pending-${approval.id}`}
       role="group"
       aria-label={`权限审批：${scopeLabel}`}
     >
-      <div className="sup-appr-main">
-        <span className="sup-appr-badge">审批</span>
-        <span className="sup-appr-scope" title={cwdText || undefined}>
+      <div className={cx("sup-appr-main")}>
+        <span className={cx("sup-appr-badge")}>审批</span>
+        <span className={cx("sup-appr-scope")} title={cwdText || undefined}>
           {scopeLabel}
         </span>
         {cwdText && (
-          <span className="sup-appr-cwd" title={cwdText}>
+          <span className={cx("sup-appr-cwd")} title={cwdText}>
             {cwdText}
           </span>
         )}
         {isOutOfScopeWarn && (
-          <span className="sup-appr-warn" title={approval.tool_title}>
+          <span className={cx("sup-appr-warn")} title={approval.tool_title}>
             路径越界
           </span>
         )}
         {cmdText && !expanded && (
-          <code className="sup-appr-cmd" title={cmdText}>
+          <code className={cx("sup-appr-cmd")} title={cmdText}>
             {cmdText}
           </code>
         )}
-        <span className="sup-appr-tools">
-          {isLongCmd && (
-            <button
-              type="button"
-              className="sup-step-link"
-              onClick={() => setExpanded((v) => !v)}
-            >
-              {expanded ? "收起" : "展开全文"}
-            </button>
-          )}
-          {cmdText && (
-            <button type="button" className="sup-step-link" onClick={triggerCopy}>
-              {copied ? "已复制" : "复制"}
-            </button>
-          )}
-          {approval.subagent_run_id && onOpenSubagent && allowButtons && (
-            <button
-              type="button"
-              className="sup-step-link"
-              onClick={() => onOpenSubagent(approval.subagent_run_id!, approval)}
-            >
-              查看↗
-            </button>
-          )}
-        </span>
+        {interactive && (
+          <span className={cx("sup-appr-tools")}>
+            {isLongCmd && (
+              <button
+                type="button"
+                className={cx("sup-step-link")}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? "收起" : "展开全文"}
+              </button>
+            )}
+            {cmdText && (
+              <button type="button" className={cx("sup-step-link")} onClick={triggerCopy}>
+                {copied ? "已复制" : "复制"}
+              </button>
+            )}
+            {approval.subagent_run_id && onOpenSubagent && allowButtons && (
+              <button
+                type="button"
+                className={cx("sup-step-link")}
+                onClick={() => onOpenSubagent(approval.subagent_run_id!, approval)}
+              >
+                查看↗
+              </button>
+            )}
+          </span>
+        )}
       </div>
 
-      {expanded && cmdText && <pre className="sup-appr-cmd-full">{cmdText}</pre>}
+      {expanded && cmdText && <pre className={cx("sup-appr-cmd-full")}>{cmdText}</pre>}
 
-      {allowButtons ? (
-        <div className="sup-appr-btns">
+      {!interactive ? (
+        <span className={cx("sup-appr-readonly")}>待审批</span>
+      ) : allowButtons ? (
+        <div className={cx("sup-appr-btns")}>
           <button
             type="button"
-            className="sup-appr-btn is-allow"
+            className={cx("sup-appr-btn is-allow")}
             disabled={busy !== null}
             onClick={() => void trigger("allow_once")}
           >
@@ -202,7 +212,7 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
           </button>
           <button
             type="button"
-            className="sup-appr-btn"
+            className={cx("sup-appr-btn")}
             disabled={busy !== null || !canPersistRule}
             title={
               canPersistRule
@@ -215,7 +225,7 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
           </button>
           <button
             type="button"
-            className="sup-appr-btn is-deny"
+            className={cx("sup-appr-btn is-deny")}
             disabled={busy !== null}
             onClick={() => void trigger("reject_once")}
           >
@@ -223,11 +233,11 @@ export const ApprovalInlineBar = memo(function ApprovalInlineBar({
           </button>
         </div>
       ) : (
-        <span className="sup-appr-readonly">等待主机 Operator 确认</span>
+        <span className={cx("sup-appr-readonly")}>等待主机 Operator 确认</span>
       )}
 
       {err && (
-        <div className="sup-appr-err" role="alert">
+        <div className={cx("sup-appr-err")} role="alert">
           {err}
         </div>
       )}

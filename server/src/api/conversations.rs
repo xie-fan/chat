@@ -37,38 +37,7 @@ pub(super) struct ConvRow {
     peer_has_avatar: Option<bool>,
     peer_is_bot: Option<bool>,
     peer_account_kind: Option<String>,
-    m_id: Option<Uuid>,
-    m_seq: Option<i64>,
-    m_sender_id: Option<Uuid>,
-    m_sender_username: Option<String>,
-    m_sender_name: Option<String>,
-    m_content: Option<String>,
-    m_kind: Option<String>,
-    m_created_at: Option<DateTime<Utc>>,
-    m_att_id: Option<Uuid>,
-    m_att_name: Option<String>,
-    m_att_mime: Option<String>,
-    m_att_size: Option<i64>,
-    m_mentions: Option<Vec<Uuid>>,
-    m_reply_to_id: Option<Uuid>,
-    m_reply_to: Option<sqlx::types::Json<ReplyPreview>>,
-    m_edited_at: Option<DateTime<Utc>>,
-    m_edit_version: Option<i32>,
-    m_deleted_at: Option<DateTime<Utc>>,
-    m_reactions: Option<sqlx::types::Json<Vec<domain::ReactionAgg>>>,
-    m_poll: Option<sqlx::types::Json<domain::PollAgg>>,
-    m_att_width: Option<i32>,
-    m_att_height: Option<i32>,
-    m_att_has_thumb: Option<bool>,
-    m_att_duration_ms: Option<i32>,
-    m_sender_avatar_version: Option<i32>,
-    m_sender_has_avatar: Option<bool>,
-    m_forwarded_from: Option<String>,
-    // 撤回（0039）：最后一条消息的撤回者与展示名
-    m_recalled_by: Option<Uuid>,
-    m_recalled_by_name: Option<String>,
-    // 聊天记录（0040）：完整快照仅用于派生 record_preview，不外泄
-    m_record: Option<sqlx::types::Json<serde_json::Value>>,
+    last_message_id: Option<Uuid>,
     // 本人偏好（conversation_preferences 左连接，无行则全 NULL/false）
     p_pinned_at: Option<DateTime<Utc>>,
     p_archived_at: Option<DateTime<Utc>>,
@@ -80,88 +49,119 @@ pub(super) struct ConvRow {
     announcement_at: Option<DateTime<Utc>>,
 }
 
-pub(super) async fn list_conversations(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Vec<ConversationView>>> {
-    let uid = uid_of(&headers, &st).await?;
+pub(super) async fn load_conversations_raw(
+    conn: &mut sqlx::PgConnection,
+    uid: Uuid,
+) -> AppResult<Vec<ConversationView>> {
     let rows = sqlx::query_as::<_, ConvRow>(
-        "SELECT c.id, c.type AS kind, c.name, c.owner_id, c.last_seq, c.created_at,
-                (c.last_seq - m.last_read_seq) AS unread_count,
-                EXISTS(SELECT 1 FROM message_mentions mm JOIN messages mmsg ON mmsg.id = mm.message_id
-                        WHERE mm.user_id = $1 AND mmsg.conversation_id = c.id
-                          AND mmsg.seq > m.last_read_seq) AS has_mention,
-                (SELECT count(*) FROM memberships mc WHERE mc.conversation_id = c.id) AS member_count,
-                p.id AS peer_id, p.username::text AS peer_username, p.display_name AS peer_display,
-                p.role AS peer_role, p.last_seen_at AS peer_last_seen,
-                p.avatar_version AS peer_avatar_version, p.has_avatar AS peer_has_avatar,
-                p.is_bot AS peer_is_bot, p.account_kind AS peer_account_kind,
-                lm.id AS m_id, lm.seq AS m_seq, lm.sender_id AS m_sender_id,
-                lm.sender_username AS m_sender_username, lm.sender_name AS m_sender_name,
-                lm.content AS m_content, lm.kind AS m_kind, lm.created_at AS m_created_at,
-                lm.att_id AS m_att_id, lm.att_name AS m_att_name, lm.att_mime AS m_att_mime,
-                lm.att_size AS m_att_size, lm.mentions AS m_mentions,
-                lm.reply_to_id AS m_reply_to_id, lm.reply_to AS m_reply_to,
-                lm.edited_at AS m_edited_at, lm.edit_version AS m_edit_version,
-                lm.deleted_at AS m_deleted_at, lm.reactions AS m_reactions,
-                lm.poll AS m_poll,
-                lm.att_width AS m_att_width, lm.att_height AS m_att_height,
-                lm.att_has_thumb AS m_att_has_thumb, lm.att_duration_ms AS m_att_duration_ms,
-                lm.sender_avatar_version AS m_sender_avatar_version,
-                lm.sender_has_avatar AS m_sender_has_avatar, lm.forwarded_from AS m_forwarded_from,
-                lm.recalled_by AS m_recalled_by, lm.recalled_by_name AS m_recalled_by_name,
-                lm.record AS m_record,
+        "WITH my_convs AS (
+             SELECT m.conversation_id, m.last_read_seq,
+                    c.type AS kind, c.name, c.owner_id, c.last_seq, c.created_at,
+                    c.announcement, c.announcement_by, c.announcement_at
+               FROM memberships m
+               JOIN conversations c ON c.id = m.conversation_id
+              WHERE m.user_id = $1
+         ),
+         member_counts AS (
+             SELECT mc.conversation_id, count(*) AS member_count
+               FROM memberships mc
+               JOIN my_convs c ON c.conversation_id = mc.conversation_id
+              GROUP BY mc.conversation_id
+         ),
+         dm_peers AS (
+             SELECT DISTINCT ON (c.conversation_id)
+                    c.conversation_id, mm.user_id AS peer_id
+               FROM my_convs c
+               JOIN memberships mm
+                 ON mm.conversation_id = c.conversation_id
+                AND mm.user_id <> $1
+              WHERE c.kind = 'dm'
+              ORDER BY c.conversation_id, mm.user_id
+         ),
+         visible_peers AS (
+             SELECT user_b AS peer_id FROM friendships WHERE user_a = $1
+             UNION
+             SELECT user_a AS peer_id FROM friendships WHERE user_b = $1
+             UNION
+             SELECT mx2.user_id AS peer_id
+               FROM my_convs gc
+               JOIN memberships mx2 ON mx2.conversation_id = gc.conversation_id
+              WHERE gc.kind = 'group' AND mx2.user_id <> $1
+         ),
+         unread_mentions AS (
+             SELECT c.conversation_id
+               FROM my_convs c
+              WHERE c.last_seq > c.last_read_seq
+                AND EXISTS (
+                    SELECT 1
+                      FROM messages msg
+                      JOIN message_mentions mm
+                        ON mm.message_id = msg.id
+                       AND mm.user_id = $1
+                     WHERE msg.conversation_id = c.conversation_id
+                       AND msg.seq > c.last_read_seq
+                       AND msg.seq <= c.last_seq
+                )
+         )
+         SELECT c.conversation_id AS id, c.kind, c.name, c.owner_id, c.last_seq,
+                c.created_at,
+                (c.last_seq - c.last_read_seq) AS unread_count,
+                (um.conversation_id IS NOT NULL) AS has_mention,
+                COALESCE(mc.member_count, 0) AS member_count,
+                pu.id AS peer_id, pu.username::text AS peer_username, pu.display_name AS peer_display,
+                pu.role AS peer_role,
+                -- last_seen_at 属于 presence：删好友后保留的只读 DM 不得继续暴露
+                CASE WHEN vp.peer_id IS NOT NULL THEN pu.last_seen_at END AS peer_last_seen,
+                pu.avatar_version AS peer_avatar_version,
+                (pu.avatar_path IS NOT NULL) AS peer_has_avatar,
+                (pu.account_kind <> 'human' OR pu.bot_owner_id IS NOT NULL) AS peer_is_bot,
+                pu.account_kind AS peer_account_kind,
+                lm.id AS last_message_id,
                 cp.pinned_at AS p_pinned_at, cp.archived_at AS p_archived_at,
                 cp.muted_until AS p_muted_until, cp.mute_forever AS p_mute_forever,
                 cp.updated_at AS p_updated_at,
                 c.announcement, au.display_name AS announcement_by_name, c.announcement_at
-           FROM memberships m
-           JOIN conversations c ON c.id = m.conversation_id
+           FROM my_convs c
+           LEFT JOIN member_counts mc ON mc.conversation_id = c.conversation_id
+           LEFT JOIN unread_mentions um ON um.conversation_id = c.conversation_id
            LEFT JOIN users au ON au.id = c.announcement_by
            LEFT JOIN conversation_preferences cp
-                  ON cp.conversation_id = c.id AND cp.user_id = m.user_id
+                  ON cp.conversation_id = c.conversation_id AND cp.user_id = $1
+           LEFT JOIN dm_peers dp ON dp.conversation_id = c.conversation_id
+           LEFT JOIN users pu ON pu.id = dp.peer_id
+           LEFT JOIN visible_peers vp ON vp.peer_id = dp.peer_id
            LEFT JOIN LATERAL (
-               SELECT u.id, u.username, u.display_name, u.role,
-                      u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
-                      (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
-                      u.account_kind,
-                      -- last_seen_at 属于 presence：删好友后保留的只读 DM 不得继续暴露
-                      CASE WHEN EXISTS(SELECT 1 FROM friendships f
-                                        WHERE (f.user_a = $1 AND f.user_b = u.id)
-                                           OR (f.user_b = $1 AND f.user_a = u.id))
-                            OR EXISTS(SELECT 1 FROM memberships mx1
-                                       JOIN memberships mx2
-                                         ON mx1.conversation_id = mx2.conversation_id
-                                       JOIN conversations cx
-                                         ON cx.id = mx1.conversation_id AND cx.type = 'group'
-                                       WHERE mx1.user_id = $1 AND mx2.user_id = u.id)
-                           THEN u.last_seen_at END AS last_seen_at
-                 FROM memberships mm JOIN users u ON u.id = mm.user_id
-                WHERE mm.conversation_id = c.id AND mm.user_id <> $1
+               SELECT msg.id, msg.created_at
+                 FROM messages msg
+                WHERE msg.conversation_id = c.conversation_id
+                ORDER BY msg.seq DESC
                 LIMIT 1
-           ) p ON c.type = 'dm'
-           LEFT JOIN LATERAL (
-               SELECT id, seq, sender_id, sender_username, sender_name, content, kind, created_at,
-                      att_id, att_name, att_mime, att_size, mentions,
-                      reply_to_id, reply_to, edited_at, edit_version, deleted_at, reactions, poll,
-                      att_width, att_height, att_has_thumb, att_duration_ms,
-                      sender_avatar_version, sender_has_avatar, forwarded_from,
-                      recalled_by, recalled_by_name, record
-                 FROM message_views
-                WHERE conversation_id = c.id
-                ORDER BY seq DESC
-                LIMIT 1
-           ) lm ON true
-          WHERE m.user_id = $1
+           ) lm ON c.last_seq > 0
           -- 置顶块在前按 pinned_at DESC，块内与未置顶均按原活动时间 DESC、id 兜底
           ORDER BY (cp.pinned_at IS NOT NULL) DESC, cp.pinned_at DESC,
-                   COALESCE(lm.created_at, c.created_at) DESC, c.id",
+                   COALESCE(lm.created_at, c.created_at) DESC, c.conversation_id",
     )
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *conn)
     .await?;
 
-    let mut out: Vec<ConversationView> = rows
+    let last_msg_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.last_message_id).collect();
+    let mut last_messages: std::collections::HashMap<Uuid, MessageView> =
+        if last_msg_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            sqlx::query_as::<_, domain::MsgViewRow>(domain::msg_view_select!(
+                "WHERE id = ANY($1)"
+            ))
+            .bind(&last_msg_ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m.into_view(uid)))
+            .collect()
+        };
+
+    let out: Vec<ConversationView> = rows
         .into_iter()
         .map(|r| {
             let peer = r.peer_id.map(|id| UserPublic {
@@ -175,59 +175,9 @@ pub(super) async fn list_conversations(
                 is_bot: r.peer_is_bot.unwrap_or(false),
                 account_kind: r.peer_account_kind.unwrap_or_else(|| "human".into()),
             });
-            let last_message = r.m_id.map(|id| MessageView {
-                id,
-                conversation_id: r.id,
-                seq: r.m_seq.unwrap_or(0),
-                sender_id: r.m_sender_id.unwrap_or_default(),
-                sender_username: r.m_sender_username.unwrap_or_default(),
-                sender_name: r.m_sender_name.unwrap_or_default(),
-                content: r.m_content.unwrap_or_default(),
-                kind: r.m_kind.unwrap_or_else(|| "text".into()),
-                attachment: r.m_att_id.map(|att_id| AttachmentView {
-                    id: att_id,
-                    file_name: r.m_att_name.clone().unwrap_or_default(),
-                    mime: r.m_att_mime.clone().unwrap_or_default(),
-                    size: r.m_att_size.unwrap_or_default(),
-                    width: r.m_att_width,
-                    height: r.m_att_height,
-                    has_thumb: r.m_att_has_thumb.unwrap_or(false),
-                    duration_ms: r.m_att_duration_ms,
-                }),
-                mentions: r.m_mentions.clone().unwrap_or_default(),
-                created_at: r.m_created_at.unwrap_or_else(Utc::now),
-                reply_to_id: r.m_reply_to_id,
-                reply_to_preview: r.m_reply_to.clone().map(|j| j.0),
-                edited_at: r.m_edited_at,
-                edit_version: r.m_edit_version.unwrap_or(0),
-                deleted_at: r.m_deleted_at,
-                reactions: r
-                    .m_reactions
-                    .as_ref()
-                    .map(|j| {
-                        j.0.iter()
-                            .map(|a| ReactionView {
-                                emoji: a.emoji.clone(),
-                                count: a.users.len() as i64,
-                                reacted_by_me: a.users.contains(&uid),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                poll: r.m_poll.map(|j| j.0.into_view(uid)),
-                record_preview: r.m_record.and_then(|j| domain::record_preview(&j.0)),
-                sender_avatar_version: r.m_sender_avatar_version.unwrap_or(0),
-                sender_has_avatar: r.m_sender_has_avatar.unwrap_or(false),
-                forwarded_from: r.m_forwarded_from.clone(),
-                recalled: r.m_deleted_at.is_some(),
-                recalled_by: r.m_recalled_by,
-                recalled_by_name: r.m_recalled_by_name.clone(),
-                // 会话列表预览永不携带撤回附件 id（广播同理不泄露）
-                recalled_attachment_id: None,
-                supervisor_card: None,
-                subagent_refs: None,
-                supervisor_approval: None,
-            });
+            let last_message = r
+                .last_message_id
+                .and_then(|id| last_messages.remove(&id));
             ConversationView {
                 id: r.id,
                 kind: r.kind,
@@ -255,6 +205,14 @@ pub(super) async fn list_conversations(
             }
         })
         .collect();
+    Ok(out)
+}
+
+pub(super) async fn hydrate_conversation_last_message_cards(
+    st: &SharedState,
+    uid: Uuid,
+    out: &mut [ConversationView],
+) {
     // 批量水合会话列表末条未撤回消息中的 subagent_refs / supervisor_approval（单次查询，零 N+1）
     let mut card_indices = Vec::new();
     let mut card_msgs = Vec::new();
@@ -272,7 +230,28 @@ pub(super) async fn list_conversations(
             out[idx].last_message = Some(hydrated);
         }
     }
-    Ok(Json(out))
+}
+
+pub(super) async fn load_conversations(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<Vec<ConversationView>> {
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let mut out = load_conversations_raw(&mut tx, uid).await?;
+    tx.commit().await?;
+    hydrate_conversation_last_message_cards(st, uid, &mut out).await;
+    Ok(out)
+}
+
+pub(super) async fn list_conversations(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<ConversationView>>> {
+    let uid = uid_of(&headers, &st).await?;
+    Ok(Json(load_conversations(&st, uid).await?))
 }
 
 // ---------- 会话偏好（仅本人可见、同步本人全部设备） ----------

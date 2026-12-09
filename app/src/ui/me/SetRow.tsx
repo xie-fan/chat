@@ -1,8 +1,12 @@
 import type { ReactNode } from "react";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const cx = bindStyles(styles);
 
 /** 「我」页分组卡片：里面是一条条 SetRow / .set-block */
 export function SetGroup({ children }: { children: ReactNode }) {
-  return <section className="card set-group">{children}</section>;
+  return <section className={cx("card set-group")}>{children}</section>;
 }
 
 type Toggle = {
@@ -21,15 +25,15 @@ export default function SetRow(props: {
   const { toggle } = props;
   const body = (
     <>
-      <div className="set-main">
+      <div className={cx("set-main")}>
         <div>{props.label}</div>
-        {props.desc && <div className="muted">{props.desc}</div>}
+        {props.desc && <div className={cx("muted")}>{props.desc}</div>}
       </div>
       {toggle && (
         <input
           type="checkbox"
           role="switch"
-          className="switch"
+          className={cx("switch")}
           checked={toggle.checked}
           disabled={toggle.disabled}
           onChange={(e) => toggle.onChange(e.target.checked)}
@@ -39,8 +43,8 @@ export default function SetRow(props: {
     </>
   );
   return toggle ? (
-    <label className="set-row pick">{body}</label>
+    <label className={cx("set-row pick")}>{body}</label>
   ) : (
-    <div className="set-row">{body}</div>
+    <div className={cx("set-row")}>{body}</div>
   );
 }

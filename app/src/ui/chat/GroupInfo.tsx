@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { convs } from "../../api";
+import { useShallow } from "zustand/react/shallow";
 import {
   absorbAvatarUsers,
   applyGroupLeft,
@@ -9,7 +10,7 @@ import {
   isMuted,
   isPinned,
   setState,
-  useApp,
+  useAppStore,
 } from "../../store";
 import type {
   AttachmentView,
@@ -24,6 +25,10 @@ import { alertDialog, confirmDialog } from "../Modal";
 import { BotIcon, FolderSyncIcon, XIcon } from "../icons";
 import AnnouncementEditor from "./AnnouncementEditor";
 import ConvMedia from "./ConvMedia";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 export default function GroupInfo({
   conv,
@@ -35,7 +40,9 @@ export default function GroupInfo({
   /** V2 P3-1：文件与图片页签里点缩略图或文件条目 → 外层预览弹窗 */
   onPreview?: (att: AttachmentView, m?: MessageView) => void;
 }) {
-  const s = useApp();
+  const { me, friends, online } = useAppStore(
+    useShallow((s) => ({ me: s.me, friends: s.friends, online: s.online })),
+  );
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [tab, setTab] = useState<"info" | "media">("info");
   const [renaming, setRenaming] = useState(false);
@@ -46,10 +53,10 @@ export default function GroupInfo({
   const [prefBusy, setPrefBusy] = useState(false);
 
   const isGroup = conv.kind === "group";
-  const isOwner = detail?.owner_id === s.me?.id;
+  const isOwner = detail?.owner_id === me?.id;
   const memberIds = new Set(detail?.members.map((m) => m.user.id));
-  const invitable = s.friends.filter((f) => !memberIds.has(f.user.id));
-  const title = convTitle(conv, s.me?.id);
+  const invitable = friends.filter((f) => !memberIds.has(f.user.id));
+  const title = convTitle(conv, me?.id);
   const pinned = isPinned(conv);
   const muted = isMuted(conv);
 
@@ -132,26 +139,26 @@ export default function GroupInfo({
       showErr(e);
       return;
     }
-    setState((st) => applyGroupLeft(st, conv.id));
+    setState((cur) => applyGroupLeft(cur, conv.id));
     onClose();
   };
 
   return (
-    <aside className="group-info" data-testid="slide-over">
-      <div className="gi-head">
+    <aside className={cx("group-info")} data-testid="slide-over">
+      <div className={cx("gi-head")}>
         <h3>
           {isGroup ? "群聊信息" : conv.kind === "self" ? "文件传输助手" : "会话详情"}
         </h3>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+        <button type="button" className={cx("icon-btn")} onClick={onClose} aria-label="关闭">
           <XIcon size={16} />
         </button>
       </div>
 
-      <div className="gi-tabs" role="tablist">
+      <div className={cx("gi-tabs")} role="tablist">
         <button
           role="tab"
           aria-selected={tab === "info"}
-          className={`gs-chip ${tab === "info" ? "on" : ""}`}
+          className={cx(`gs-chip ${tab === "info" ? "on" : ""}`)}
           onClick={() => setTab("info")}
         >
           详情与设置
@@ -159,7 +166,7 @@ export default function GroupInfo({
         <button
           role="tab"
           aria-selected={tab === "media"}
-          className={`gs-chip ${tab === "media" ? "on" : ""}`}
+          className={cx(`gs-chip ${tab === "media" ? "on" : ""}`)}
           onClick={() => setTab("media")}
         >
           文件与图片
@@ -170,7 +177,7 @@ export default function GroupInfo({
 
       {tab === "info" && (
         <>
-          <div className="row" style={{ gap: 12, paddingBottom: 10 }}>
+          <div className={cx("row")} style={{ gap: 12, paddingBottom: 10 }}>
             {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
               <Avatar
                 userId={conv.peer.id}
@@ -179,19 +186,19 @@ export default function GroupInfo({
                 hasAvatar={conv.peer.has_avatar}
               />
             ) : conv.kind === "self" ? (
-              <div className="avatar self-avatar">
+              <div className={cx("avatar self-avatar")}>
                 <FolderSyncIcon size={20} />
               </div>
             ) : conv.kind === "dm" && conv.peer?.is_bot ? (
-              <div className="avatar bot-avatar">
+              <div className={cx("avatar bot-avatar")}>
                 <BotIcon />
               </div>
             ) : (
-              <div className="avatar">{convAvatarText(conv)}</div>
+              <div className={cx("avatar")}>{convAvatarText(conv)}</div>
             )}
-            <div className="grow">
+            <div className={cx("grow")}>
               <div style={{ fontWeight: 600 }}>{title}</div>
-              <div className="muted" style={{ fontSize: 12 }}>
+              <div className={cx("muted")} style={{ fontSize: 12 }}>
                 {conv.kind === "self"
                   ? "个人设备间同步文件与便签"
                   : isGroup
@@ -203,10 +210,10 @@ export default function GroupInfo({
             </div>
           </div>
 
-          <div className="gi-switch-row">
+          <div className={cx("gi-switch-row")}>
             <div>
               <div style={{ fontWeight: 500, fontSize: 13 }}>置顶会话</div>
-              <div className="muted" style={{ fontSize: 11 }}>
+              <div className={cx("muted")} style={{ fontSize: 11 }}>
                 固定在消息列表顶部
               </div>
             </div>
@@ -215,16 +222,16 @@ export default function GroupInfo({
               role="switch"
               aria-checked={pinned}
               disabled={prefBusy}
-              className={`toggle-switch${pinned ? " on" : ""}`}
+              className={cx(`toggle-switch${pinned ? " on" : ""}`)}
               onClick={() => void updatePref({ pinned: !pinned })}
             />
           </div>
 
           {conv.kind !== "self" && (
-            <div className="gi-switch-row">
+            <div className={cx("gi-switch-row")}>
               <div>
                 <div style={{ fontWeight: 500, fontSize: 13 }}>消息免打扰</div>
-                <div className="muted" style={{ fontSize: 11 }}>
+                <div className={cx("muted")} style={{ fontSize: 11 }}>
                   仅 @我 时弹出提醒
                 </div>
               </div>
@@ -233,7 +240,7 @@ export default function GroupInfo({
                 role="switch"
                 aria-checked={muted}
                 disabled={prefBusy}
-                className={`toggle-switch${muted ? " on" : ""}`}
+                className={cx(`toggle-switch${muted ? " on" : ""}`)}
                 onClick={() =>
                   void updatePref({ mute: muted ? { mode: "none" } : { mode: "forever" } })
                 }
@@ -243,12 +250,12 @@ export default function GroupInfo({
 
           {isGroup && detail && (
             <>
-              <div className="gi-name" style={{ marginTop: 10 }}>
+              <div className={cx("gi-name")} style={{ marginTop: 10 }}>
                 {renaming ? (
-                  <div className="row">
+                  <div className={cx("row")}>
                     <input value={newName} onChange={(e) => setNewName(e.target.value)} />
                     <button
-                      className="primary"
+                      className={cx("primary")}
                       onClick={() =>
                         act(convs.rename(conv.id, newName.trim())).then(() =>
                           setRenaming(false),
@@ -275,9 +282,9 @@ export default function GroupInfo({
                 )}
               </div>
 
-              <div className="gi-ann">
+              <div className={cx("gi-ann")}>
                 <h4>群公告</h4>
-                {editingAnn && conv.owner_id === s.me?.id ? (
+                {editingAnn && conv.owner_id === me?.id ? (
                   <AnnouncementEditor
                     initial={conv.announcement?.text ?? ""}
                     onCancel={() => setEditingAnn(false)}
@@ -289,16 +296,16 @@ export default function GroupInfo({
                   />
                 ) : (
                   <>
-                    <pre className="ann-text">{conv.announcement?.text || "暂无公告"}</pre>
+                    <pre className={cx("ann-text")}>{conv.announcement?.text || "暂无公告"}</pre>
                     {conv.announcement?.updated_by_name && (
-                      <div className="muted">
+                      <div className={cx("muted")}>
                         由 {conv.announcement.updated_by_name} 更新于{" "}
                         {conv.announcement.updated_at
                           ? new Date(conv.announcement.updated_at).toLocaleString()
                           : ""}
                       </div>
                     )}
-                    {conv.owner_id === s.me?.id && (
+                    {conv.owner_id === me?.id && (
                       <button type="button" onClick={() => setEditingAnn(true)}>
                         编辑
                       </button>
@@ -307,16 +314,16 @@ export default function GroupInfo({
                 )}
               </div>
 
-              <div className="gi-members">
-                <div className="row between">
+              <div className={cx("gi-members")}>
+                <div className={cx("row between")}>
                   <h4>成员（{detail.members.length}）</h4>
                   <button onClick={() => setAdding(!adding)}>拉好友</button>
                 </div>
                 {adding && (
-                  <div className="gi-add">
-                    {invitable.length === 0 && <div className="muted">没有可邀请的好友</div>}
+                  <div className={cx("gi-add")}>
+                    {invitable.length === 0 && <div className={cx("muted")}>没有可邀请的好友</div>}
                     {invitable.map((f) => (
-                      <label className="row pick" key={f.user.id}>
+                      <label className={cx("row pick")} key={f.user.id}>
                         <input
                           type="checkbox"
                           checked={picked.has(f.user.id)}
@@ -332,7 +339,7 @@ export default function GroupInfo({
                     ))}
                     {invitable.length > 0 && (
                       <button
-                        className="primary"
+                        className={cx("primary")}
                         onClick={() =>
                           act(convs.addMembers(conv.id, [...picked])).then(() => {
                             setAdding(false);
@@ -346,7 +353,7 @@ export default function GroupInfo({
                   </div>
                 )}
                 {detail.members.map((m) => (
-                  <div className="row" key={m.user.id}>
+                  <div className={cx("row")} key={m.user.id}>
                     <Avatar
                       userId={m.user.id}
                       name={m.user.display_name}
@@ -354,18 +361,18 @@ export default function GroupInfo({
                       hasAvatar={m.user.has_avatar}
                       size="sm"
                     >
-                      {s.online[m.user.id] && <i className="online-dot" />}
+                      {online[m.user.id] && <i className={cx("online-dot")} />}
                     </Avatar>
-                    <div className="grow">
+                    <div className={cx("grow")}>
                       {m.user.display_name}
-                      {m.role === "owner" && <span className="tag">群主</span>}
+                      {m.role === "owner" && <span className={cx("tag")}>群主</span>}
                       {m.user.account_kind === "supervisor" ? (
-                        <span className="tag">主管</span>
+                        <span className={cx("tag")}>主管</span>
                       ) : (
-                        m.user.is_bot && <span className="tag">机器人</span>
+                        m.user.is_bot && <span className={cx("tag")}>机器人</span>
                       )}
                     </div>
-                    {isOwner && m.user.id !== s.me?.id && (
+                    {isOwner && m.user.id !== me?.id && (
                       <>
                         {!m.user.is_bot &&
                           (!m.user.account_kind || m.user.account_kind === "human") && (
@@ -374,7 +381,7 @@ export default function GroupInfo({
                             </button>
                           )}
                         <button
-                          className="danger"
+                          className={cx("danger")}
                           onClick={() => void kick(m.user.id, m.user.display_name)}
                         >
                           移出
@@ -385,12 +392,12 @@ export default function GroupInfo({
                 ))}
               </div>
 
-              <div className="gi-actions">
-                <button className="danger" onClick={leave}>
+              <div className={cx("gi-actions")}>
+                <button className={cx("danger")} onClick={leave}>
                   退出群聊
                 </button>
                 {isOwner && (
-                  <button className="danger" onClick={dissolve}>
+                  <button className={cx("danger")} onClick={dissolve}>
                     解散群聊
                   </button>
                 )}

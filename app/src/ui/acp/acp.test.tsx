@@ -60,6 +60,7 @@ function baseState(): AppState {
     brainRuns: [],
     brainEvents: {},
     supervisorActivity: {},
+    supervisorStepTrails: {},
     localPendingReplies: {},
     localApprovals: {},
     directSessions: [],

@@ -1,10 +1,11 @@
 import { isDesktopShell, osOfUa } from "./api";
 
 export function isLinuxDesktop(): boolean {
-  return isDesktopShell() && osOfUa(navigator.userAgent) === "Linux";
+  return __IS_DESKTOP_TARGET__ && isDesktopShell() && osOfUa(navigator.userAgent) === "Linux";
 }
 
 export async function listenForNativeDrops(onDrop: (paths: string[], target: Element) => void) {
+  if (!__IS_DESKTOP_TARGET__) return () => {};
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   return getCurrentWebview().onDragDropEvent(({ payload }) => {
     if (payload.type === "drop") {
@@ -16,6 +17,9 @@ export async function listenForNativeDrops(onDrop: (paths: string[], target: Ele
 }
 
 export async function readNativeDropFile(path: string): Promise<File> {
+  if (!__IS_DESKTOP_TARGET__) {
+    throw new Error("仅桌面客户端支持读取原生拖拽文件");
+  }
   const { invoke } = await import("@tauri-apps/api/core");
   const bytes = new Uint8Array(await invoke<ArrayBuffer>("read_dropped_file", { path }));
   const separator = bytes.indexOf(0);
@@ -24,6 +28,7 @@ export async function readNativeDropFile(path: string): Promise<File> {
 }
 
 export async function takeNativeDropLink(path: string): Promise<string | null> {
+  if (!__IS_DESKTOP_TARGET__) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<string | null>("take_dropped_link", { path });
 }

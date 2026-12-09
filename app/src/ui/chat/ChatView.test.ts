@@ -1,13 +1,26 @@
 import { describe, expect, it } from "vitest";
+import { mergeBrainEvents, mergeBrainRunsWithLiveEvents } from "../supervisor/supervisorSteps";
 import { ApiError } from "../../api";
-import type { ConversationView, MessageView } from "../../types";
+import {
+  applyLocalHostEvent,
+  getState,
+  MAX_EVENTS_PER_BRAIN_RUN,
+  resetSessionState,
+  setState,
+} from "../../store";
+import type {
+  AttachmentView,
+  BrainEventView,
+  BrainRunDetailView,
+  ConversationView,
+  MessageView,
+} from "../../types";
 import {
   editRejected,
   ownsEditResult,
   prepareEditSubmission,
   uploadPendingAttachments,
 } from "./ChatView";
-import type { AttachmentView } from "../../types";
 
 it("reuses successful uploads when a later attachment is retried", async () => {
   const first = new File(["a"], "a.txt");
@@ -106,3 +119,140 @@ describe("edit submission payload", () => {
 
 // ===== Agent A05 =====
 // 专属会话里主人的附件消息显示「待交付」提示，被调用带走（attachment_ids）后消失。
+
+describe("mergeBrainRunsWithLiveEvents", () => {
+  const makeEvent = (runId: string, seq: number, convId = "c1"): BrainEventView => ({
+    id: seq,
+    run_id: runId,
+    conversation_id: convId,
+    seq,
+    kind: "tool_call",
+    payload: { tool: `step-${seq}` },
+    created_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+  });
+
+  it("does not overwrite loaded run metadata with a late-event unknown placeholder", () => {
+    setState(resetSessionState());
+    const loadedRun: BrainRunDetailView = {
+      id: "run-1",
+      conversation_id: "c1",
+      supervisor_bot_id: "sup-1",
+      trigger_kind: "chat_message",
+      status: "completed",
+      resumed: true,
+      model: "claude-opus-4-6",
+      thinking_requested: "high",
+      thinking_actual: "high",
+      final_text: "任务已完成",
+      started_at: "2026-01-01T00:00:00.000Z",
+      finished_at: "2026-01-01T00:01:00.000Z",
+      events: [makeEvent("run-1", 1), makeEvent("run-1", 2)],
+    };
+
+    // Late brain_event arrives when store.brainRuns does not cache run-1 -> synthesizes unknown placeholder.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "run-1",
+        conversation_id: "c1",
+        event: makeEvent("run-1", 3),
+      }),
+    );
+    const placeholder = getState().brainRuns.find((r) => r.id === "run-1");
+    expect(placeholder).toBeDefined();
+    expect(placeholder).toMatchObject({ status: "unknown", trigger_kind: "unknown" });
+
+    const merged = mergeBrainRunsWithLiveEvents({
+      convId: "c1",
+      convRuns: [loadedRun],
+      liveRuns: getState().brainRuns,
+      liveEventsByRun: getState().brainEvents,
+      localSupervisorBotId: "sup-local",
+    });
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].status).toBe("completed");
+    expect(merged[0].trigger_kind).toBe("chat_message");
+    expect(merged[0].resumed).toBe(true);
+    expect(merged[0].model).toBe("claude-opus-4-6");
+    expect(merged[0].thinking_requested).toBe("high");
+    expect(merged[0].thinking_actual).toBe("high");
+    expect(merged[0].started_at).toBe("2026-01-01T00:00:00.000Z");
+    expect(merged[0].finished_at).toBe("2026-01-01T00:01:00.000Z");
+    expect(merged[0].final_text).toBe("任务已完成");
+    expect(merged[0].supervisor_bot_id).toBe("sup-1");
+    expect(merged[0].events?.map((e) => e.seq)).toEqual([1, 2, 3]);
+  });
+
+  it("suppresses a synthetic row once the real event with the same seq is available in either order", () => {
+    const real = makeEvent("run-id", 7);
+    const synthetic = { ...real, id: 0, kind: "step" };
+    const other = makeEvent("run-id", 8);
+    expect(mergeBrainEvents([real], [synthetic, other])).toEqual([real, other]);
+    expect(mergeBrainEvents([synthetic], [real, other])).toEqual([real, other]);
+    expect(mergeBrainEvents([synthetic, real], [other])).toEqual([real, other]);
+  });
+
+  it("uses placeholder only to fill gaps when no fetched run exists", () => {
+    setState(resetSessionState());
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "run-orphan",
+        conversation_id: "c1",
+        event: makeEvent("run-orphan", 9),
+      }),
+    );
+
+    const merged = mergeBrainRunsWithLiveEvents({
+      convId: "c1",
+      convRuns: [],
+      liveRuns: getState().brainRuns,
+      liveEventsByRun: getState().brainEvents,
+      localSupervisorBotId: "sup-local",
+    });
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].id).toBe("run-orphan");
+    expect(merged[0].status).toBe("unknown");
+    expect(merged[0].supervisor_bot_id).toBe("sup-local");
+    expect(merged[0].events?.map((e) => e.seq)).toEqual([9]);
+  });
+
+  it("merges full fetched history (>400 events) with truncated cache and subsequent live increments", () => {
+    const totalHistory = MAX_EVENTS_PER_BRAIN_RUN + 50; // 450
+    const fetchedHistory = Array.from({ length: totalHistory }, (_, idx) =>
+      makeEvent("run-long", idx + 1),
+    );
+    // Simulate a pre-expansion truncated store cache (last 400) plus 5 newer live events.
+    const liveWithIncrements = [
+      ...fetchedHistory.slice(totalHistory - MAX_EVENTS_PER_BRAIN_RUN),
+      ...Array.from({ length: 5 }, (_, idx) => makeEvent("run-long", totalHistory + idx + 1)),
+    ];
+
+    const loadedRun: BrainRunDetailView = {
+      id: "run-long",
+      conversation_id: "c1",
+      trigger_kind: "chat_message",
+      status: "running",
+      resumed: false,
+      model: "claude-sonnet",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      started_at: "2026-01-01T00:00:00.000Z",
+      events: fetchedHistory,
+    };
+
+    const merged = mergeBrainRunsWithLiveEvents({
+      convId: "c1",
+      convRuns: [loadedRun],
+      liveRuns: [loadedRun],
+      liveEventsByRun: { "run-long": liveWithIncrements },
+    });
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].events).toHaveLength(totalHistory + 5);
+    expect(merged[0].events?.[0].seq).toBe(1);
+    expect(merged[0].events?.[merged[0].events.length - 1].seq).toBe(totalHistory + 5);
+  });
+});

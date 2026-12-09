@@ -3,6 +3,10 @@ import { admin, getServer } from "../../api";
 import { inviteLink } from "../../invite";
 import type { InviteView, RegistrationMode } from "../../types";
 import { confirmDialog } from "../Modal";
+import { bindStyles } from "../../styles/cx";
+import styles from "./AdminPanel.module.css";
+
+const cx = bindStyles(styles);
 
 const MODES: { v: RegistrationMode; label: string }[] = [
   { v: "open", label: "开放注册" },
@@ -248,15 +252,15 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
     }
   };
 
-  const errLine = err && <div className="auth-err">{err}</div>;
+  const errLine = err && <div className={cx("auth-err")}>{err}</div>;
 
   if (part === "quota")
     return (
-      <div className="card ad-settings">
+      <div className={cx("card ad-settings")}>
         {errLine}
-        <div className="row ad-quota">
+        <div className={cx("row ad-quota")}>
           <input
-            className="ad-quota-input"
+            className={cx("ad-quota-input")}
             type="number"
             min={0}
             max={1048576}
@@ -265,33 +269,33 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
             disabled={quotaSaving}
             onChange={(e) => setQuota(e.target.value)}
           />
-          <span className="muted">MB / 用户（0 = 不限，上限 1048576）</span>
+          <span className={cx("muted")}>MB / 用户（0 = 不限，上限 1048576）</span>
           <button
-            className="primary"
+            className={cx("primary")}
             disabled={quotaSaving}
             onClick={() => void saveQuota()}
           >
             {quotaSaving ? "保存中…" : "保存配额"}
           </button>
-          {saved && <span className="muted ad-saved">已保存</span>}
+          {saved && <span className={cx("muted ad-saved")}>已保存</span>}
         </div>
       </div>
     );
 
   if (part === "push")
     return (
-      <div className="card ad-settings">
+      <div className={cx("card ad-settings")}>
         {errLine}
-        <div className="ad-push">
+        <div className={cx("ad-push")}>
           <input
             placeholder="ntfy 服务器地址，如 https://ntfy.sh（空 = 关闭推送）"
             value={ntfyBase}
             disabled={pushSaving}
             onChange={(e) => setNtfyBase(e.target.value)}
           />
-          <div className="row">
+          <div className={cx("row")}>
             <input
-              className="grow"
+              className={cx("grow")}
               type="password"
               placeholder={ntfyTokenSet ? "访问令牌（已设置，输入新值以更换）" : "访问令牌（未设置，自建开鉴权时填）"}
               value={ntfyToken}
@@ -310,12 +314,12 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
             disabled={pushSaving}
             onChange={(e) => setPublicUrl(e.target.value)}
           />
-          <div className="row">
-            <button className="primary" disabled={pushSaving} onClick={() => void savePush()}>
+          <div className={cx("row")}>
+            <button className={cx("primary")} disabled={pushSaving} onClick={() => void savePush()}>
               {pushSaving ? "保存中…" : "保存推送设置"}
             </button>
-            <span className="muted">令牌只写不读；用户只拿到随机订阅地址</span>
-            {saved && <span className="muted ad-saved">已保存</span>}
+            <span className={cx("muted")}>令牌只写不读；用户只拿到随机订阅地址</span>
+            {saved && <span className={cx("muted ad-saved")}>已保存</span>}
           </div>
         </div>
       </div>
@@ -323,60 +327,60 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
 
   if (part === "meeting")
     return (
-      <div className="card ad-settings">
+      <div className={cx("card ad-settings")}>
         {errLine}
-        <div className="row ad-quota">
+        <div className={cx("row ad-quota")}>
           <input
-            className="grow"
+            className={cx("grow")}
             value={meetingUrl}
             disabled={meetingSaving}
             placeholder="https://meet.jit.si（留空 = 关闭）"
             onChange={(e) => setMeetingUrl(e.target.value)}
           />
           <button
-            className="primary"
+            className={cx("primary")}
             disabled={meetingSaving}
             onClick={() => void saveMeeting()}
           >
             {meetingSaving ? "保存中…" : "保存"}
           </button>
-          {saved && <span className="muted ad-saved">已保存</span>}
+          {saved && <span className={cx("muted ad-saved")}>已保存</span>}
         </div>
       </div>
     );
 
   if (part === "update")
     return (
-      <div className="card ad-settings">
+      <div className={cx("card ad-settings")}>
         {errLine}
-        <div className="row ad-quota">
+        <div className={cx("row ad-quota")}>
           <input
-            className="grow"
+            className={cx("grow")}
             value={updateRepo}
             disabled={updateSaving}
             placeholder="GitHub 仓库，如 xie-fan/chat 或 https://github.com/xie-fan/chat"
             onChange={(e) => setUpdateRepo(e.target.value)}
           />
           <button
-            className="primary"
+            className={cx("primary")}
             disabled={updateSaving}
             onClick={() => void saveUpdateRepo()}
           >
             {updateSaving ? "保存中…" : "保存"}
           </button>
-          {saved && <span className="muted ad-saved">已保存</span>}
+          {saved && <span className={cx("muted ad-saved")}>已保存</span>}
         </div>
-        <div className="muted">客户端从该仓库最新 Release 取安装包，下载经本服务中转；也兼容 Gitea 仓库地址。留空 = 用服务端 CLIENT_UPDATE_REPO（默认 xie-fan/chat），填 off = 关闭</div>
+        <div className={cx("muted")}>客户端从该仓库最新 Release 取安装包，下载经本服务中转；也兼容 Gitea 仓库地址。留空 = 用服务端 CLIENT_UPDATE_REPO（默认 xie-fan/chat），填 off = 关闭</div>
       </div>
     );
 
   if (part === "register")
     return (
-      <div className="card ad-settings">
+      <div className={cx("card ad-settings")}>
         {errLine}
-        <div className="row ad-mode">
+        <div className={cx("row ad-mode")}>
           {MODES.map((m) => (
-            <label key={m.v} className="ad-radio">
+            <label key={m.v} className={cx("ad-radio")}>
               <input
                 type="radio"
                 name="reg-mode"
@@ -387,16 +391,16 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
               {m.label}
             </label>
           ))}
-          {switching && <span className="muted">保存中…</span>}
-          {saved && <span className="muted ad-saved">已保存</span>}
+          {switching && <span className={cx("muted")}>保存中…</span>}
+          {saved && <span className={cx("muted ad-saved")}>已保存</span>}
         </div>
       </div>
     );
 
   return (
-    <div className="card ad-settings">
+    <div className={cx("card ad-settings")}>
       {errLine}
-      <div className="row ad-invite-form">
+      <div className={cx("row ad-invite-form")}>
         <select
           value={maxUses === null ? "inf" : String(maxUses)}
           onChange={(e) =>
@@ -418,20 +422,20 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
           <option value="inf">永久</option>
         </select>
         <input
-          className="grow"
+          className={cx("grow")}
           placeholder="备注（可选，100 字内）"
           value={note}
           maxLength={100}
           onChange={(e) => setNote(e.target.value)}
         />
-        <button className="primary" disabled={creating} onClick={() => void create()}>
+        <button className={cx("primary")} disabled={creating} onClick={() => void create()}>
           {creating ? "生成中…" : "生成邀请码"}
         </button>
       </div>
-      {copied && <div className="muted">{copied}</div>}
+      {copied && <div className={cx("muted")}>{copied}</div>}
 
-      <div className="ad-table ad-invites">
-        <div className="ad-invite-row ad-head">
+      <div className={cx("ad-table ad-invites")}>
+        <div className={cx("ad-invite-row ad-head")}>
           <span>邀请码</span>
           <span>备注</span>
           <span>已用/上限</span>
@@ -443,20 +447,20 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
         {invites.map((i) => {
           const st = inviteStatus(i);
           return (
-            <div key={i.id} className="ad-invite-row">
-              <span className="inv-code">{i.code}</span>
-              <span className="muted inv-note" title={i.note}>
+            <div key={i.id} className={cx("ad-invite-row")}>
+              <span className={cx("inv-code")}>{i.code}</span>
+              <span className={cx("muted inv-note")} title={i.note}>
                 {i.note || "—"}
               </span>
               <span>
                 {i.uses} / {i.max_uses ?? "∞"}
               </span>
-              <span className="muted">{fmtTime(i.expires_at)}</span>
+              <span className={cx("muted")}>{fmtTime(i.expires_at)}</span>
               <span>
-                <em className={`ad-badge ${st.usable ? "ad-on" : "ad-off"}`}>{st.text}</em>
+                <em className={cx(`ad-badge ${st.usable ? "ad-on" : "ad-off"}`)}>{st.text}</em>
               </span>
-              <span className="muted">{i.created_by_name ?? "—"}</span>
-              <span className="ad-actions">
+              <span className={cx("muted")}>{i.created_by_name ?? "—"}</span>
+              <span className={cx("ad-actions")}>
                 {i.usable && (
                   <>
                     <button onClick={() => copyLink(i)}>复制链接</button>
@@ -464,7 +468,7 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
                   </>
                 )}
                 {!i.revoked_at && (
-                  <button className="danger" onClick={() => void revoke(i)}>
+                  <button className={cx("danger")} onClick={() => void revoke(i)}>
                     撤销
                   </button>
                 )}
@@ -472,7 +476,7 @@ export default function AdminSettings({ part }: { part: AdminPart }) {
             </div>
           );
         })}
-        {invites.length === 0 && <div className="muted ad-empty">还没有邀请码</div>}
+        {invites.length === 0 && <div className={cx("muted ad-empty")}>还没有邀请码</div>}
       </div>
     </div>
   );

@@ -42,11 +42,22 @@ import type {
   HostGrantView,
   HostRole,
   HostTokenBundle,
+  IdentityProfileBinding,
+  LocalAgent,
+  LocalProject,
+  LocalScheduleView,
+  ModelProfile,
+  PermissionRuleView,
+  ProjectCandidate,
+  ScanRoot,
   SubagentDetailView,
+  SubagentIdentity,
   SubagentRunView,
   SupervisorApprovalView,
   SupervisorDelegationView,
   SupervisorDriverKind,
+  SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
   SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
@@ -55,6 +66,8 @@ import type {
   AdminUserView,
   AttachmentView,
   AuthResponse,
+  BootstrapResponse,
+  BootstrapResult,
   BotView,
   BackupCreated,
   BackupList,
@@ -90,7 +103,8 @@ import type {
 const DEFAULT_DESKTOP_SERVER = "https://chat.287152.xyz";
 const SS_CUR_SERVER = "chat_cur_server";
 
-export const inTauri = () => "__TAURI_INTERNALS__" in globalThis || "__TAURI__" in globalThis;
+export const inTauri = () =>
+  __IS_DESKTOP_TARGET__ && ("__TAURI_INTERNALS__" in globalThis || "__TAURI__" in globalThis);
 
 /** 兜底服务器：Web 端 = 同源（规范化后恰为 location.origin）；桌面端 = 正式部署地址 */
 function defaultServer(): string {
@@ -220,6 +234,7 @@ export function removeServer(url: string): string {
     }
     removeServerData(localStorage, scope);
     removeServerEntry(localStorage, norm);
+    bootstrapFallbackServers.delete(norm);
   } catch {}
   try {
     sessionStorage.removeItem(kickReasonKey(scope));
@@ -679,7 +694,64 @@ async function tryRefresh(gen: number, srv: string): Promise<RefreshOutcome> {
   return owner.promise;
 }
 
-async function raw(srv: string, path: string, init?: RequestInit, timeoutMs?: number): Promise<Response> {
+function xhrPostFormData(
+  url: string,
+  headers: Record<string, string>,
+  body: FormData,
+  opts: {
+    signal?: AbortSignal;
+    attempt?: number;
+    onProgress?: (loaded: number, total: number, attempt?: number) => void;
+  },
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(opts.signal.reason ?? new ApiError(408, "附件上传已取消"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      xhr.abort();
+      finish(() => reject(opts.signal?.reason ?? new ApiError(408, "附件上传超时，请稍后重试")));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    xhr.open("POST", url);
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+    if (opts.onProgress && xhr.upload) {
+      xhr.upload.onprogress = (e) => {
+        opts.onProgress?.(e.loaded, e.lengthComputable ? e.total : 0, opts.attempt);
+      };
+    }
+    xhr.onload = () => {
+      finish(() => resolve(new Response(xhr.responseText, { status: xhr.status })));
+    };
+    xhr.onerror = () => {
+      finish(() => reject(new TypeError("Network request failed")));
+    };
+    xhr.onabort = () => {
+      finish(() => reject(opts.signal?.reason ?? new ApiError(408, "附件上传已取消")));
+    };
+    xhr.send(body);
+  });
+}
+
+async function raw(
+  srv: string,
+  path: string,
+  init?: RequestInit,
+  timeoutMs?: number,
+  onProgress?: (loaded: number, total: number, attempt?: number) => void,
+  attempt?: number,
+): Promise<Response> {
   requireIdentity();
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string>),
@@ -687,23 +759,43 @@ async function raw(srv: string, path: string, init?: RequestInit, timeoutMs?: nu
   const at = readAuth(localStorage, encServer(srv))?.access;
   if (at) headers["authorization"] = `Bearer ${at}`;
   if (typeof init?.body === "string") headers["Content-Type"] = "application/json";
+  if (
+    onProgress &&
+    typeof XMLHttpRequest !== "undefined" &&
+    init?.body instanceof FormData &&
+    (init.method ?? "GET").toUpperCase() === "POST"
+  ) {
+    return xhrPostFormData(`${srv}/v1${path}`, headers, init.body, {
+      signal: init.signal ?? undefined,
+      attempt,
+      onProgress,
+    });
+  }
   return timedFetch(`${srv}/v1${path}`, { ...init, headers }, timeoutMs);
 }
 
 // 登录/注册的 401 是业务错误（密码错/邀请码无效），与会话凭据无关：不触发刷新、不登出
 const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/register"]);
 
-async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: number }): Promise<T> {
+type CallOptions = {
+  timeoutMs?: number;
+  onProgress?: (loaded: number, total: number, attempt?: number) => void;
+};
+async function callWithResponse<T>(
+  path: string,
+  init?: RequestInit,
+  opts?: CallOptions,
+): Promise<{ data: T; res: Response }> {
   const gen = session();
   const srv = getServer();
-  let res = await raw(srv, path, init, opts?.timeoutMs);
+  let res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 1);
   requireSession(gen);
   if (res.status === 401 && !NO_REFRESH_PATHS.has(path)) {
     const refreshed = await tryRefresh(gen, srv);
     requireSession(gen);
     if (refreshed.r === "transient") throw new ApiError(503, "暂时连不上服务器，请稍后再试");
     if (refreshed.r === "ok") {
-      res = await raw(srv, path, init, opts?.timeoutMs);
+      res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 2);
       requireSession(gen);
     }
     // 只有服务端明确拒绝 refresh 或新 access token 才登出；
@@ -717,7 +809,7 @@ async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: nu
     if (reason) denySession(401, reason, srv);
     if (res.status === 401) throw new ApiError(503, "暂时连不上服务器，请稍后再试");
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return { data: undefined as T, res };
   const text = await res.text();
   requireSession(gen);
   if (!res.ok) {
@@ -750,7 +842,20 @@ async function call<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: nu
     }
     throw new ApiError(res.status, msg, { code, hasErrorField });
   }
-  return JSON.parse(text) as T;
+  return { data: JSON.parse(text) as T, res };
+}
+
+async function call<T>(path: string, init?: RequestInit, opts?: CallOptions): Promise<T> {
+  return (await callWithResponse<T>(path, init, opts)).data;
+}
+
+function parseGrantVersionHeader(res: Response): number | null {
+  const rawVer = res.headers?.get?.("x-grant-version");
+  if (!rawVer) return null;
+  const trimmed = rawVer.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 const post = <T>(p: string, body?: unknown) =>
@@ -807,6 +912,7 @@ export function deviceLabel(): string {
 
 /** Tauri 桌面壳（Windows / macOS / Linux）；网页与 Android 为 false */
 export function isDesktopShell(): boolean {
+  if (!__IS_DESKTOP_TARGET__) return false;
   const w = globalThis as { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown; navigator?: { userAgent?: string } };
   if (!w.__TAURI_INTERNALS__ && !w.__TAURI__) return false;
   return !/Android/i.test(w.navigator?.userAgent ?? "");
@@ -828,6 +934,83 @@ function syncAccountProfile(u: UserPublic) {
     }
   } catch {}
 }
+
+// ---------- bootstrap ----------
+// 按服务器记录是否缺少 GET /v1/bootstrap（404 降级后本会话不再重复请求）
+const bootstrapFallbackServers = new Set<string>();
+
+/** 测试用：清理按服务器记录的 /v1/bootstrap 404 降级缓存 */
+export function resetBootstrapFallback(srv?: string) {
+  if (srv) bootstrapFallbackServers.delete(normalizeServerUrl(srv) ?? srv);
+  else bootstrapFallbackServers.clear();
+}
+
+async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResult> {
+  const gen = session();
+  const [meRes, convsRes, friendsRes, reqsRes, supRes, acpRes] = await Promise.allSettled([
+    auth.me(),
+    convs.list(),
+    friends.list(),
+    friends.requests(),
+    supervisors.list(),
+    includeAcp ? acp.bootstrap({ includeTurns: false }) : Promise.resolve(undefined),
+  ]);
+  const settled = includeAcp
+    ? [meRes, convsRes, friendsRes, reqsRes, supRes, acpRes]
+    : [meRes, convsRes, friendsRes, reqsRes, supRes];
+
+  // 若任一请求触发 401/403 denySession 登出，直接上抛认证错误而不是返回残缺数据
+  const authErr = settled.find(
+    (r): r is PromiseRejectedResult =>
+      r.status === "rejected" &&
+      r.reason instanceof ApiError &&
+      (r.reason.status === 401 || r.reason.status === 403) &&
+      !loadSession(),
+  );
+  if (authErr) throw authErr.reason;
+  requireSession(gen);
+
+  if (settled.every((r) => r.status === "rejected")) {
+    throw (settled[0] as PromiseRejectedResult).reason;
+  }
+
+  const result: BootstrapResult = {};
+  if (meRes.status === "fulfilled") result.me = meRes.value;
+  if (convsRes.status === "fulfilled") result.conversations = convsRes.value;
+  if (friendsRes.status === "fulfilled") result.friends = friendsRes.value;
+  if (reqsRes.status === "fulfilled") result.requests = reqsRes.value;
+  if (supRes.status === "fulfilled") result.supervisors = supRes.value;
+  if (acpRes.status === "fulfilled" && acpRes.value) result.acp = acpRes.value;
+  return result;
+}
+
+export const bootstrap = {
+  fetch: async (opts?: { includeAcp?: boolean }): Promise<BootstrapResult> => {
+    const includeAcp = opts?.includeAcp === true;
+    const srv = getServer();
+    if (bootstrapFallbackServers.has(srv)) {
+      return fetchLegacyBootstrap(includeAcp);
+    }
+    const path = includeAcp ? "/bootstrap?include_acp=1" : "/bootstrap";
+    try {
+      const data = await get<BootstrapResponse>(path);
+      syncAccountProfile(data.me);
+      return data;
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.status === 404) {
+          bootstrapFallbackServers.add(srv);
+          return fetchLegacyBootstrap(includeAcp);
+        }
+        // 保留 401/403 认证失败上抛；服务端返回 5xx 时按域独立降级恢复（不写入 404 旧服缓存）
+        if (e.status >= 500) {
+          return fetchLegacyBootstrap(includeAcp);
+        }
+      }
+      throw e;
+    }
+  },
+};
 
 // ---------- auth ----------
 export const auth = {
@@ -1120,14 +1303,24 @@ export const files = {
   upload: async (
     conversationId: string,
     file: File,
-    opts?: { durationMs?: number; clientUploadId?: string },
+    opts?: {
+      durationMs?: number;
+      clientUploadId?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      onProgress?: (loaded: number, total: number, attempt?: number) => void;
+    },
   ): Promise<AttachmentView> => {
     const fd = new FormData();
     fd.append("conversation_id", conversationId);
     fd.append("file", file, file.name);
     if (opts?.durationMs != null) fd.append("duration_ms", String(opts.durationMs));
     if (opts?.clientUploadId) fd.append("client_upload_id", opts.clientUploadId);
-    return call<AttachmentView>("/files", { method: "POST", body: fd }, { timeoutMs: 0 });
+    return call<AttachmentView>(
+      "/files",
+      { method: "POST", body: fd, signal: opts?.signal },
+      { timeoutMs: opts?.timeoutMs ?? 0, onProgress: opts?.onProgress },
+    );
   },
   removeUnsent: (id: string) => del<void>(`/files/${encodeURIComponent(id)}`),
   /**
@@ -1257,6 +1450,9 @@ export const admin = {
       xhr.send(fd);
     }),
   restoreDroppedBackup: async (id: string, onProgress: (pct: number) => void) => {
+    if (!__IS_DESKTOP_TARGET__) {
+      throw new Error("仅桌面客户端支持原生拖拽恢复备份");
+    }
     const { Channel, invoke } = await import("@tauri-apps/api/core");
     requireIdentity();
     const progress = new Channel<number>();
@@ -1292,10 +1488,37 @@ export const acp = {
   rotateHostToken: (hostId: string) =>
     post<HostTokenBundle>(`/acp/hosts/${hostId}/rotate-token`, {}),
   listGrants: (hostId: string) => get<HostGrantView[]>(`/acp/hosts/${hostId}/grants`),
+  listGrantsWithVersion: async (
+    hostId: string,
+  ): Promise<{ grants: HostGrantView[]; version: number | null }> => {
+    const { data, res } = await callWithResponse<HostGrantView[]>(`/acp/hosts/${hostId}/grants`);
+    return { grants: data, version: parseGrantVersionHeader(res) };
+  },
   upsertGrant: (hostId: string, userId: string, role: HostRole) =>
     put<HostGrantView>(`/acp/hosts/${hostId}/grants/${userId}`, { role }),
+  upsertGrantWithVersion: async (
+    hostId: string,
+    userId: string,
+    role: HostRole,
+  ): Promise<{ grant: HostGrantView; version: number | null }> => {
+    const { data, res } = await callWithResponse<HostGrantView>(
+      `/acp/hosts/${hostId}/grants/${userId}`,
+      { method: "PUT", body: JSON.stringify({ role }) },
+    );
+    return { grant: data, version: parseGrantVersionHeader(res) };
+  },
   deleteGrant: (hostId: string, userId: string) =>
     del<void>(`/acp/hosts/${hostId}/grants/${userId}`),
+  deleteGrantWithVersion: async (
+    hostId: string,
+    userId: string,
+  ): Promise<{ version: number | null }> => {
+    const { res } = await callWithResponse<void>(
+      `/acp/hosts/${hostId}/grants/${userId}`,
+      { method: "DELETE" },
+    );
+    return { version: parseGrantVersionHeader(res) };
+  },
   renameHost: (id: string, name: string) => patch<AcpHost>(`/acp/hosts/${id}`, { name }),
   deleteHost: (id: string) => del<void>(`/acp/hosts/${id}`),
   listDirs: (hostId: string, path = "") =>
@@ -1550,6 +1773,20 @@ export const supervisors = {
       `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/followup`,
       { prompt },
     ),
+  mergeWorktree: (
+    botUserId: string,
+    runId: string,
+    opts?: { target_branch?: string; cleanup?: boolean },
+  ) =>
+    post<{ ok: boolean; message?: string; merged?: boolean }>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/worktree/merge`,
+      opts ?? {},
+    ),
+  cleanupWorktree: (botUserId: string, runId: string) =>
+    post<{ ok: boolean }>(
+      `/supervisors/${botUserId}/subagents/${encodeURIComponent(runId)}/worktree/cleanup`,
+      {},
+    ),
   listDelegations: (botUserId: string) =>
     get<SupervisorDelegationView[]>(`/supervisors/${botUserId}/delegations`),
   /** 在线审批仲裁（先到先得，落败返回 409 already_resolved） */
@@ -1558,4 +1795,122 @@ export const supervisors = {
       `/supervisor-approvals/${encodeURIComponent(approvalId)}/resolve`,
       { decision },
     ),
+};
+
+// ---------- Host-First Live RPC Control Plane (Owner-gated) ----------
+export interface HostOperationStatus<T = unknown> {
+  op_id: string;
+  kind?: string;
+  status: "pending_confirmation" | "completed" | "rejected" | "failed";
+  result?: T | null;
+  error?: string | null;
+  message?: string;
+}
+
+export const hostControlApi = {
+  getSupervisorConfig: (hostId: string) =>
+    get<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`),
+  setSupervisorConfig: (
+    hostId: string,
+    config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
+  ) => put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
+  getOperation: <T = unknown>(hostId: string, opId: string) =>
+    get<HostOperationStatus<T>>(`/acp/hosts/${hostId}/operations/${encodeURIComponent(opId)}`),
+
+  listAgents: (hostId: string) =>
+    get<LocalAgent[]>(`/acp/hosts/${hostId}/local-agents`),
+  upsertAgent: (
+    hostId: string,
+    agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
+  ) => post<LocalAgent | HostOperationStatus<LocalAgent>>(`/acp/hosts/${hostId}/local-agents`, agent),
+  deleteAgent: (hostId: string, agentId: string) =>
+    del<void>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}`),
+  probeAgent: (hostId: string, agentId: string) =>
+    post<{
+      installed: boolean;
+      installable?: boolean;
+      default_model?: string | null;
+      models: string[];
+      thinking_options?: string[];
+      error?: string | null;
+    }>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}/probe`, {}),
+
+  listModelProfiles: (hostId: string) =>
+    get<ModelProfile[]>(`/acp/hosts/${hostId}/model-profiles`),
+  upsertModelProfile: (
+    hostId: string,
+    profile: {
+      id?: string;
+      name: string;
+      description?: string;
+      agent_id: string;
+      model: string;
+      thinking_level: string;
+    },
+  ) => post<ModelProfile>(`/acp/hosts/${hostId}/model-profiles`, profile),
+  deleteModelProfile: (hostId: string, profileId: string) =>
+    del<void>(`/acp/hosts/${hostId}/model-profiles/${encodeURIComponent(profileId)}`),
+
+  listIdentities: (hostId: string) =>
+    get<SubagentIdentity[]>(`/acp/hosts/${hostId}/identities`),
+  upsertIdentity: (
+    hostId: string,
+    identity: Partial<SubagentIdentity> & {
+      name: string;
+      profiles: IdentityProfileBinding[];
+      permission_policy: AcpPermissionPolicy;
+      mode: "read" | "write";
+    },
+  ) =>
+    post<SubagentIdentity | HostOperationStatus<SubagentIdentity>>(
+      `/acp/hosts/${hostId}/identities`,
+      identity,
+    ),
+  deleteIdentity: (hostId: string, identityId: string) =>
+    del<void>(`/acp/hosts/${hostId}/identities/${encodeURIComponent(identityId)}`),
+
+  listScanRoots: (hostId: string) =>
+    get<ScanRoot[]>(`/acp/hosts/${hostId}/scan-roots`),
+  upsertScanRoot: (hostId: string, root: { id?: string; path: string; label?: string }) =>
+    post<ScanRoot>(`/acp/hosts/${hostId}/scan-roots`, root),
+  deleteScanRoot: (hostId: string, rootId: string) =>
+    del<void>(`/acp/hosts/${hostId}/scan-roots/${encodeURIComponent(rootId)}`),
+
+  listProjects: (hostId: string) =>
+    get<LocalProject[]>(`/acp/hosts/${hostId}/projects`),
+  upsertProject: (
+    hostId: string,
+    project: {
+      id?: string;
+      name: string;
+      path: string;
+      description?: string;
+      is_favorite?: boolean;
+    },
+  ) => post<LocalProject>(`/acp/hosts/${hostId}/projects`, project),
+  deleteProject: (hostId: string, projectId: string) =>
+    del<void>(`/acp/hosts/${hostId}/projects/${encodeURIComponent(projectId)}`),
+  findProjects: (hostId: string, query: string) =>
+    get<ProjectCandidate[]>(
+      `/acp/hosts/${hostId}/projects/find?q=${encodeURIComponent(query)}`,
+    ),
+
+  listSchedules: (hostId: string) =>
+    get<LocalScheduleView[]>(`/acp/hosts/${hostId}/schedules`),
+  upsertSchedule: (
+    hostId: string,
+    schedule: Partial<LocalScheduleView> & {
+      conversation_id: string;
+      name: string;
+      schedule_kind: "once" | "interval" | "cron";
+      prompt: string;
+    },
+  ) => post<LocalScheduleView>(`/acp/hosts/${hostId}/schedules`, schedule),
+  deleteSchedule: (hostId: string, scheduleId: string) =>
+    del<void>(`/acp/hosts/${hostId}/schedules/${encodeURIComponent(scheduleId)}`),
+
+  listPermissionRules: (hostId: string) =>
+    get<PermissionRuleView[]>(`/acp/hosts/${hostId}/permission-rules`),
+  deletePermissionRule: (hostId: string, ruleId: string) =>
+    del<void>(`/acp/hosts/${hostId}/permission-rules/${encodeURIComponent(ruleId)}`),
 };

@@ -18,14 +18,18 @@ const LS_PREVIEW = "chat_notify_preview";
 export type NotifyKind = "web" | "tauri" | "none";
 export type NotifyPermission = "granted" | "denied" | "default" | "unavailable";
 
-const isAndroidShell = () => notifySupport() === "tauri" && !isDesktopShell();
-const invokeNotify = async <T>(command: string, args?: Record<string, unknown>) =>
-  (await import("@tauri-apps/api/core")).invoke<T>(command, args);
+const isAndroidShell = () => __IS_DESKTOP_TARGET__ && notifySupport() === "tauri" && !isDesktopShell();
+const invokeNotify = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+  if (!__IS_DESKTOP_TARGET__) {
+    throw new Error("Tauri notify unavailable in web build");
+  }
+  return (await import("@tauri-apps/api/core")).invoke<T>(command, args);
+};
 
 /** 系统通知能力：浏览器要求 Web Notification 可用 */
 export function notifySupport(): NotifyKind {
   if (typeof window === "undefined") return "none";
-  if ("__TAURI_INTERNALS__" in window) return "tauri";
+  if (__IS_DESKTOP_TARGET__ && "__TAURI_INTERNALS__" in window) return "tauri";
   if ("Notification" in window) return "web";
   return "none";
 }
@@ -212,7 +216,7 @@ export async function showSystemNotification(o: {
         ...(o.androidAccount ? { androidAccount: o.androidAccount } : {}),
         ...(o.androidMessageId ? { androidMessageId: o.androidMessageId } : {}),
       });
-      if (shown && isDesktopShell()) {
+      if (__IS_DESKTOP_TARGET__ && shown && isDesktopShell()) {
         void import("@tauri-apps/api/window")
           .then(({ getCurrentWindow, UserAttentionType }) =>
             getCurrentWindow().requestUserAttention(UserAttentionType.Informational),
@@ -256,7 +260,7 @@ export function syncWindowTitle(conversations: ConversationView[]): void {
   try {
     document.title = title;
   } catch {}
-  if (notifySupport() === "tauri") {
+  if (__IS_DESKTOP_TARGET__ && notifySupport() === "tauri") {
     void import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) => {
         const win = getCurrentWindow();
@@ -271,7 +275,7 @@ export function syncWindowTitle(conversations: ConversationView[]): void {
 }
 
 export async function listenForNotificationClicks(onOpen: (convId: string) => void, userId?: string) {
-  if (notifySupport() !== "tauri") return;
+  if (!__IS_DESKTOP_TARGET__ || notifySupport() !== "tauri") return;
   if (isAndroidShell()) {
     if (!userId) return;
     const gen = session();
@@ -293,7 +297,7 @@ export async function listenForNotificationClicks(onOpen: (convId: string) => vo
 }
 
 export async function notificationReady(): Promise<void> {
-  if (notifySupport() === "tauri" && /Windows/i.test(navigator.userAgent)) {
+  if (__IS_DESKTOP_TARGET__ && notifySupport() === "tauri" && /Windows/i.test(navigator.userAgent)) {
     await invokeNotify("notification_ready", { session: session() });
   }
 }

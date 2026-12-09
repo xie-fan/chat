@@ -2,6 +2,7 @@ use super::adapters;
 use super::command;
 use super::dirs::expand_tilde;
 use super::job_object::{PidRegistry, ProcessJobGuard};
+use super::mcp_bridge::BlockedToolTracker;
 use super::permission::{self, PermissionCache};
 use super::pi_rpc_client;
 use super::stream_buf::StreamCoalescer;
@@ -178,9 +179,7 @@ struct Driver<W> {
     read_only_subagent: bool,
     allowed_mcp_prefix: String,
     allowed_global_mcp_prefixes: Vec<String>,
-    max_blocked_tool_calls: u32,
-    consecutive_blocked: u32,
-    blocked_tools: Vec<String>,
+    blocked_guard: BlockedToolTracker,
     turn_text: String,
     policy_violation: Option<String>,
 }
@@ -822,9 +821,7 @@ where
         read_only_subagent: false,
         allowed_mcp_prefix: "chat-supervisor".to_string(),
         allowed_global_mcp_prefixes: Vec::new(),
-        max_blocked_tool_calls: 5,
-        consecutive_blocked: 0,
-        blocked_tools: Vec::new(),
+        blocked_guard: BlockedToolTracker::new(5),
         turn_text: String::new(),
         policy_violation: None,
     };
@@ -1063,19 +1060,16 @@ where
         cancel,
         terminals: HashMap::new(),
         supervisor_mode: msg.supervisor_mode,
-        read_only_subagent: !msg.supervisor_mode
-            && msg
-                .subagent_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("read")),
+        read_only_subagent: permission::is_read_only_subagent_mode(
+            msg.supervisor_mode,
+            msg.subagent_mode.as_deref(),
+        ),
         allowed_mcp_prefix: msg
             .allowed_mcp_prefix
             .clone()
             .unwrap_or_else(|| "chat-supervisor".into()),
         allowed_global_mcp_prefixes: Vec::new(),
-        max_blocked_tool_calls: 5,
-        consecutive_blocked: 0,
-        blocked_tools: Vec::new(),
+        blocked_guard: BlockedToolTracker::new(5),
         turn_text: String::new(),
         policy_violation: None,
     };
@@ -2300,22 +2294,20 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 } else {
                     format!("{kind}: {preview}")
                 };
-                self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
-                self.blocked_tools.push(label.clone());
-                let limit = self.max_blocked_tool_calls.max(1);
+                let rec = self.blocked_guard.record_blocked(label.clone());
                 let _ = self.sink.send(json!({
                     "type": "session_update",
                     "session_id": self.session_id,
                     "kind": "tool_blocked",
                     "tool_name": label,
                     "native": true,
-                    "count": self.consecutive_blocked,
-                    "max": limit,
+                    "count": rec.count,
+                    "max": rec.max,
                 })).await;
-                if self.consecutive_blocked >= limit {
+                if rec.reached_limit {
                     let reason = format!(
                         "主管模式禁止原生文件/终端操作，连续 {} 次被拦截（最近：{}），已中止本轮",
-                        self.consecutive_blocked, label
+                        rec.count, label
                     );
                     self.policy_violation = Some(reason.clone());
                     let _ = self.sink.send(json!({
@@ -2343,28 +2335,26 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                     })
             });
             if allowed {
-                self.consecutive_blocked = 0;
+                self.blocked_guard.record_allowed();
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
             let tool_name = if preview.is_empty() { kind } else { preview.as_str() };
             // 未授权三方 MCP（如继承的 magpie-memory）：返回 reject_once + 可见步骤提示，让模型继续本轮；
             // 仅连续被拦截达到 max_blocked_tool_calls（默认 5）时才中止本轮。
-            self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
-            self.blocked_tools.push(tool_name.to_string());
-            let limit = self.max_blocked_tool_calls.max(1);
+            let rec = self.blocked_guard.record_blocked(tool_name.to_string());
             let _ = self.sink.send(json!({
                 "type": "session_update",
                 "session_id": self.session_id,
                 "kind": "tool_blocked",
                 "tool_name": tool_name,
-                "count": self.consecutive_blocked,
-                "max": limit,
+                "count": rec.count,
+                "max": rec.max,
             })).await;
-            if self.consecutive_blocked >= limit {
+            if rec.reached_limit {
                 let reason = format!(
                     "连续 {} 次调用未授权工具被拦截（最近：{}），已中止本轮",
-                    self.consecutive_blocked, tool_name
+                    rec.count, tool_name
                 );
                 self.policy_violation = Some(reason.clone());
                 let _ = self.sink.send(json!({
@@ -2379,28 +2369,38 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             return Ok(permission_result(id, opt.as_deref()));
         }
 
-        // 只读子代理硬防线：遇到显式写/删权限请求直接 reject_once，避免弹出误导性审批条。
-        if self.read_only_subagent && matches!(kind, "edit" | "write" | "delete") {
-            let opt = permission::pick_option_id(&options, "reject_once");
-            return Ok(permission_result(id, opt.as_deref()));
-        }
-
-        let paths_in_scope = locations
-            .iter()
-            .all(|loc| permission::path_inside_root(loc, &self.cwd));
-
+        let tool_id = tool["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(kind);
         let cmd_str = if !title.is_empty() {
             title.to_string()
         } else {
             format!("{kind} {}", locations.join(" "))
         };
-        let key = permission::cache_key(&self.session_id, &self.cwd, kind, &cmd_str);
+        let gate_input = permission::PermissionGateInput {
+            session_id: &self.session_id,
+            cwd: &self.cwd,
+            policy: &self.policy,
+            read_only_subagent: self.read_only_subagent,
+            tool_kind: kind,
+            tool_id,
+            locations: &locations,
+            cmd_or_title: &cmd_str,
+            raw_input: tool.get("rawInput"),
+        };
+        let (decision, key) = {
+            let cache = self.perm_cache.lock().unwrap();
+            permission::evaluate_permission_gate(&gate_input, &cache)
+        };
 
-        if paths_in_scope {
-            if permission::can_cache_command(&cmd_str)
-                && self.perm_cache.lock().unwrap().get(&key).is_some()
-            {
-                let cached = self.perm_cache.lock().unwrap().get(&key).unwrap();
+        let (paths_in_scope, cache_eligible) = match decision {
+            permission::PermissionGateDecision::DenyReadOnly => {
+                let opt = permission::pick_option_id(&options, "reject_once");
+                return Ok(permission_result(id, opt.as_deref()));
+            }
+            permission::PermissionGateDecision::Cached(cached) => {
                 let opt = permission::pick_option_id(
                     &options,
                     if cached {
@@ -2411,20 +2411,15 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 );
                 return Ok(permission_result(id, opt.as_deref()));
             }
-
-            if permission::evaluate_policy(&self.policy, kind, &locations, &self.cwd) == Some(true)
-                || permission::is_auto_approved_readonly_exec(
-                    &self.policy,
-                    kind,
-                    &cmd_str,
-                    &locations,
-                    &self.cwd,
-                )
-            {
+            permission::PermissionGateDecision::AutoAllow => {
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
-        }
+            permission::PermissionGateDecision::AskUser {
+                paths_in_scope,
+                cache_eligible,
+            } => (paths_in_scope, cache_eligible),
+        };
 
         let reason = if paths_in_scope {
             format!("Agent 请求执行 {kind}")
@@ -2435,11 +2430,12 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         if choice.starts_with("allow") {
             self.emit_activity("tooling", &cmd_str).await;
         }
-        if paths_in_scope
-            && (!permission::is_exec_tool_kind(kind) || permission::can_cache_command(&cmd_str))
-        {
-            self.perm_cache.lock().unwrap().record(key, &choice);
-        }
+        permission::record_permission_gate_choice(
+            &mut self.perm_cache.lock().unwrap(),
+            cache_eligible,
+            key,
+            &choice,
+        );
         let opt = permission::pick_option_id(&options, &choice);
         Ok(permission_result(id, opt.as_deref()))
     }
@@ -3045,6 +3041,7 @@ pub struct WarmAcpSession {
     drv: Driver<tokio::process::ChildStdin>,
     session_id: String,
     session_res: Value,
+    image_ok: bool,
     current_model: String,
     applied_thinking: String,
     turns: u32,
@@ -3191,15 +3188,13 @@ impl WarmAcpSession {
                 cfg.allowed_mcp_prefix
             },
             allowed_global_mcp_prefixes: cfg.allowed_global_mcp_prefixes,
-            max_blocked_tool_calls: cfg.max_blocked_tool_calls.max(1),
-            consecutive_blocked: 0,
-            blocked_tools: Vec::new(),
+            blocked_guard: BlockedToolTracker::new(cfg.max_blocked_tool_calls),
             turn_text: String::new(),
             policy_violation: None,
         };
 
         let init_res = tokio::time::timeout(startup_timeout, async {
-            let _ = drv
+            let init_resp = drv
                 .call(
                     "initialize",
                     json!({
@@ -3211,6 +3206,12 @@ impl WarmAcpSession {
                     }),
                 )
                 .await?;
+            let image_ok = init_resp
+                .get("agentCapabilities")
+                .and_then(|c| c.get("promptCapabilities"))
+                .and_then(|p| p.get("image"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let new_res = drv
                 .call(
                     "session/new",
@@ -3234,11 +3235,11 @@ impl WarmAcpSession {
             )
             .await
             .unwrap_or_default();
-            Ok::<_, String>((sid, new_res, applied_thinking))
+            Ok::<_, String>((sid, new_res, applied_thinking, image_ok))
         })
         .await;
 
-        let (session_id, session_res, applied_thinking) = match init_res {
+        let (session_id, session_res, applied_thinking, image_ok) = match init_res {
             Ok(Ok(tuple)) => tuple,
             Ok(Err(e)) => {
                 command::kill_child_tree(&mut child).await;
@@ -3261,6 +3262,7 @@ impl WarmAcpSession {
             drv,
             session_id,
             session_res,
+            image_ok,
             current_model: cfg.model,
             applied_thinking,
             turns: 0,
@@ -3295,13 +3297,14 @@ impl WarmAcpSession {
         max_blocked_tool_calls: u32,
     ) {
         self.drv.allowed_global_mcp_prefixes = allowed_global_mcp_prefixes;
-        self.drv.max_blocked_tool_calls = max_blocked_tool_calls.max(1);
+        self.drv.blocked_guard.set_limit(max_blocked_tool_calls);
     }
 
     pub async fn run_turn(
         &mut self,
         turn_session_id: &str,
         text: &str,
+        attachments: &[crate::store::StagedAttachment],
         model: &str,
         thinking_level: &str,
         sink: mpsc::Sender<Value>,
@@ -3316,8 +3319,7 @@ impl WarmAcpSession {
         self.drv.cancel = cancel.clone();
         self.drv.stream = StreamCoalescer::new();
         self.drv.plan_run_key = Uuid::new_v4().to_string();
-        self.drv.consecutive_blocked = 0;
-        self.drv.blocked_tools.clear();
+        self.drv.blocked_guard.reset_turn();
         self.drv.turn_text.clear();
         self.drv.policy_violation = None;
         self.drv.suppress_chunks = false;
@@ -3343,6 +3345,8 @@ impl WarmAcpSession {
             }
         }
 
+        let prompt_blocks =
+            crate::media::build_staged_prompt_blocks(text, attachments, self.image_ok);
         let prompt_res = tokio::time::timeout(turn_timeout, async {
             let prompt_req_id = self
                 .drv
@@ -3350,7 +3354,7 @@ impl WarmAcpSession {
                     "session/prompt",
                     json!({
                         "sessionId": self.session_id,
-                        "prompt": [{ "type": "text", "text": text }],
+                        "prompt": prompt_blocks,
                         "_meta": { "thinkingLevel": req_thinking },
                     }),
                 )
@@ -3413,7 +3417,7 @@ impl WarmAcpSession {
             final_text: std::mem::take(&mut self.drv.turn_text),
             thinking_requested: req_thinking.to_string(),
             thinking_actual: self.applied_thinking.clone(),
-            blocked_tools: std::mem::take(&mut self.drv.blocked_tools),
+            blocked_tools: self.drv.blocked_guard.take_blocked_tools(),
             cancelled,
             acp_session_id: self.session_id.clone(),
         })

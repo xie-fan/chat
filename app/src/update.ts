@@ -121,30 +121,35 @@ export function apkProgressText(received: number, total: number): string {
 
 /** 下载 APK 到应用缓存（挂起直到完成/失败）；期间用 apkDownloadProgress 轮询进度 */
 export async function downloadUpdateApk(url: string): Promise<ApkDownloaded> {
+  if (!__IS_DESKTOP_TARGET__) throw new Error("仅客户端支持应用内更新");
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("download_update_apk", { url, allowedOrigins: allowedOrigins() });
 }
 
 /** 轮询当前下载进度快照（与 downloadUpdateApk 的挂起调用并发可用） */
 export async function apkDownloadProgress(): Promise<ApkDownloadProgress> {
+  if (!__IS_DESKTOP_TARGET__) throw new Error("仅客户端支持应用内更新");
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("apk_download_progress");
 }
 
 /** 是否已授予「安装未知应用」权限（API<26 看全局未知来源开关） */
 export async function checkInstallPermission(): Promise<boolean> {
+  if (!__IS_DESKTOP_TARGET__) return false;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("check_install_permission");
 }
 
 /** 打开系统「安装未知应用」授权页；授权后重试 installUpdateApk */
 export async function openInstallPermissionSettings(): Promise<void> {
+  if (!__IS_DESKTOP_TARGET__) return;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("open_install_permission_settings");
 }
 
 /** 对已下载（downloadUpdateApk 返回的 name）的 APK 拉起系统安装器 */
 export async function installUpdateApk(name: string): Promise<void> {
+  if (!__IS_DESKTOP_TARGET__) return;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("install_update_apk", { name });
 }

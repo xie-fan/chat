@@ -1,10 +1,15 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ApiError, msgs as msgsApi, session } from "../../api";
-import { applyLiveMessage, convTitle, getState, setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { applyLiveMessage, convTitle, setState, useAppStore } from "../../store";
 import type { MessageView } from "../../types";
+import ModalDialog from "../ModalDialog";
 import { forwardTargets } from "./forwardTargets";
-import { Z } from "./layers";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 const MAX_TARGETS = 10;
 
@@ -58,7 +63,10 @@ export default function ForwardModal({
   submit?: { title: string; run: (targets: string[]) => Promise<void> };
   onClose: () => void;
 }) {
-  const s = useApp();
+  const { conversations, friends } = useAppStore(
+    useShallow((s) => ({ conversations: s.conversations, friends: s.friends })),
+  );
+  const titleId = useId();
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [err, setErr] = useState("");
@@ -78,7 +86,7 @@ export default function ForwardModal({
     };
   }, [message?.id, gen]);
 
-  const list = forwardTargets(s.conversations, s.friends);
+  const list = forwardTargets(conversations, friends);
   const kw = q.trim().toLowerCase();
   const shown = kw
     ? list.filter((c) => convTitle(c).toLowerCase().includes(kw))
@@ -126,7 +134,7 @@ export default function ForwardModal({
           return cur;
         });
       }
-      const byId = new Map(s.conversations.map((c) => [c.id, c]));
+      const byId = new Map(conversations.map((c) => [c.id, c]));
       const fails = resp.results
         .filter((r) => !r.ok)
         .map((r) => ({
@@ -184,17 +192,16 @@ export default function ForwardModal({
   const onConfirm = submit ? submitDelegated : submitSingle;
 
   return (
-    // Z.forwardModal：高过查看器/预览（记录内打开时预览不关，同层 DOM 序会盖住弹窗）
-    <div className="modal-mask" style={{ zIndex: Z.forwardModal }} onClick={onClose}>
-      <div className="modal fwd-modal" onClick={(e) => e.stopPropagation()}>
-        <h3>{submit?.title ?? "转发消息"}</h3>
+    <ModalDialog labelledBy={titleId} onClose={onClose}>
+      <div className={cx("modal fwd-modal")}>
+        <h3 id={titleId}>{submit?.title ?? "转发消息"}</h3>
         {done ? (
-          <div className="fwd-result">
+          <div className={cx("fwd-result")}>
             {done.ok > 0 && (
-              <div className="fwd-ok">已转发到 {done.ok} 个会话</div>
+              <div className={cx("fwd-ok")}>已转发到 {done.ok} 个会话</div>
             )}
             {done.fails.map((f, i) => (
-              <div className="fwd-fail" key={i}>
+              <div className={cx("fwd-fail")} key={i}>
                 {f.title}：{f.text}
               </div>
             ))}
@@ -203,21 +210,21 @@ export default function ForwardModal({
           <>
             <input
               autoFocus
-              className="search"
+              className={cx("search")}
               placeholder="搜索会话"
               value={q}
               disabled={busy}
               onChange={(e) => setQ(e.target.value)}
             />
-            <div className="fwd-list">
-              {shown.length === 0 && <div className="msg-sys">无可转发会话</div>}
+            <div className={cx("fwd-list")}>
+              {shown.length === 0 && <div className={cx("msg-sys")}>无可转发会话</div>}
               {shown.map((c) => {
                 const on = selected.includes(c.id);
                 const full = !on && selected.length >= MAX_TARGETS;
                 return (
                   <label
                     key={c.id}
-                    className={`fwd-item ${on ? "on" : ""} ${full ? "dim" : ""}`}
+                    className={cx(`fwd-item ${on ? "on" : ""} ${full ? "dim" : ""}`)}
                   >
                     <input
                       type="checkbox"
@@ -225,30 +232,30 @@ export default function ForwardModal({
                       disabled={busy || full}
                       onChange={() => toggle(c.id)}
                     />
-                    <span className={`avatar ${c.kind === "self" ? "self-avatar" : ""}`}>
+                    <span className={cx(`avatar ${c.kind === "self" ? "self-avatar" : ""}`)}>
                       {c.kind === "self" ? "🗂" : convTitle(c)[0]?.toUpperCase()}
                     </span>
-                    <span className="fwd-name">{convTitle(c)}</span>
+                    <span className={cx("fwd-name")}>{convTitle(c)}</span>
                   </label>
                 );
               })}
             </div>
-            <div className="muted fwd-count">
+            <div className={cx("muted fwd-count")}>
               已选 {selected.length} / {MAX_TARGETS}
             </div>
-            {err && <div className="auth-err">{err}</div>}
+            {err && <div className={cx("auth-err")}>{err}</div>}
           </>
         )}
-        <div className="row end">
+        <div className={cx("row end")}>
           {done ? (
-            <button className="primary" onClick={onClose}>
+            <button className={cx("primary")} onClick={onClose}>
               完成
             </button>
           ) : (
             <>
               <button onClick={onClose}>取消</button>
               <button
-                className="primary"
+                className={cx("primary")}
                 onClick={onConfirm}
                 disabled={busy || selected.length === 0}
               >
@@ -258,6 +265,6 @@ export default function ForwardModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

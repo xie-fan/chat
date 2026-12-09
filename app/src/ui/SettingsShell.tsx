@@ -1,4 +1,8 @@
 import { useState, type ReactNode } from "react";
+import { bindStyles } from "../styles/cx";
+import styles from "./SettingsShell.module.css";
+
+const cx = bindStyles(styles);
 
 export type SettingsSection = {
   id: string;
@@ -28,7 +32,7 @@ export default function SettingsShell({ sections }: { sections: SettingsSection[
   const item = (x: SettingsSection, sub: boolean) => (
     <button
       key={x.id}
-      className={`st-nav-item${sub ? " sub" : ""}${x.id === cur.id ? " on" : ""}`}
+      className={cx(`st-nav-item${sub ? " sub" : ""}${x.id === cur.id ? " on" : ""}`)}
       onClick={() => {
         setId(x.id);
         setOpened(true);
@@ -40,15 +44,15 @@ export default function SettingsShell({ sections }: { sections: SettingsSection[
   );
 
   return (
-    <main className={`st-shell${opened ? " opened" : ""}`}>
-      <nav className="st-nav">
+    <main className={cx(`st-shell${opened ? " opened" : ""}`)}>
+      <nav className={cx("st-nav")}>
         {sections.map((x) => {
           if (!x.children) return item(x, false);
           const open = !folded.has(x.id);
           return (
-            <div key={x.id} className="st-nav-group">
+            <div key={x.id} className={cx("st-nav-group")}>
               <button
-                className={`st-nav-item st-nav-parent${open ? " open" : ""}`}
+                className={cx(`st-nav-item st-nav-parent${open ? " open" : ""}`)}
                 aria-expanded={open}
                 onClick={() =>
                   setFolded((f) => {
@@ -61,17 +65,17 @@ export default function SettingsShell({ sections }: { sections: SettingsSection[
               >
                 {x.icon && <x.icon />}
                 {x.label}
-                <span className="st-caret">›</span>
+                <span className={cx("st-caret")}>›</span>
               </button>
               {open && x.children.map((c) => item(c, true))}
             </div>
           );
         })}
       </nav>
-      <div className="st-body">
-        <div className={`st-page${cur.wide ? " wide" : ""}`}>
-          <h2 className="st-head">
-            <button className="chat-back" aria-label="返回" onClick={() => setOpened(false)}>
+      <div className={cx("st-body")}>
+        <div className={cx(`st-page${cur.wide ? " wide" : ""}`)}>
+          <h2 className={cx("st-head")}>
+            <button className={cx("chat-back")} aria-label="返回" onClick={() => setOpened(false)}>
               ‹
             </button>
             {cur.label}

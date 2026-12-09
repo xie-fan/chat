@@ -2,6 +2,10 @@ import { Fragment, useEffect, useState } from "react";
 import { bots, hookUrl } from "../../api";
 import type { BotToken, BotView } from "../../types";
 import SetRow from "./SetRow";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const cx = bindStyles(styles);
 
 /** 令牌只露头尾，复制按钮拿全文 */
 const mask = (t: string) => `${t.slice(0, 6)}…${t.slice(-4)}`;
@@ -60,7 +64,7 @@ export default function BotSettings() {
           <SetRow
             label={
               <>
-                {b.display_name} <span className="muted">@{b.username}</span>
+                {b.display_name} <span className={cx("muted")}>@{b.username}</span>
               </>
             }
             desc={`${b.tokens.length} 个令牌 · ${b.webhook_url ? "已设回调" : "未设回调"}`}
@@ -101,7 +105,7 @@ export default function BotSettings() {
         <button onClick={() => toggle("new")}>{open === "new" ? "取消" : "新建"}</button>
       </SetRow>
       {open === "new" && (
-        <div className="set-block set-form">
+        <div className={cx("set-block set-form")}>
           <input
             value={username}
             onChange={(e) => setUsername(e.target.value)}
@@ -114,7 +118,7 @@ export default function BotSettings() {
             placeholder="回调地址（可选，http/https）"
           />
           <button
-            className="primary"
+            className={cx("primary")}
             disabled={busy || !username.trim()}
             onClick={() => void create()}
           >
@@ -122,7 +126,7 @@ export default function BotSettings() {
           </button>
         </div>
       )}
-      {err && <div className="set-block auth-err">{err}</div>}
+      {err && <div className={cx("set-block auth-err")}>{err}</div>}
     </>
   );
 }
@@ -148,11 +152,11 @@ function BotDetail(props: {
   const [url, setUrl] = useState(bot.webhook_url);
   const [tokenName, setTokenName] = useState("");
   return (
-    <div className="set-block bot-detail">
-      <div className="bot-label muted">回调地址</div>
-      <div className="row">
+    <div className={cx("set-block bot-detail")}>
+      <div className={cx("bot-label muted")}>回调地址</div>
+      <div className={cx("row")}>
         <input
-          className="grow"
+          className={cx("grow")}
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           placeholder="空 = 不回调"
@@ -165,20 +169,20 @@ function BotDetail(props: {
         </button>
       </div>
 
-      <div className="bot-label muted">入站令牌</div>
+      <div className={cx("bot-label muted")}>入站令牌</div>
       {bot.tokens.map((t) => (
-        <div key={t.id} className="bot-kv">
-          <span className="bot-k">{t.name}</span>
+        <div key={t.id} className={cx("bot-kv")}>
+          <span className={cx("bot-k")}>{t.name}</span>
           <code title={t.token}>{mask(t.token)}</code>
           <button onClick={() => void copy(t.token)}>复制</button>
-          <button className="danger" disabled={busy} onClick={() => props.onRemoveToken(t)}>
+          <button className={cx("danger")} disabled={busy} onClick={() => props.onRemoveToken(t)}>
             删除
           </button>
         </div>
       ))}
-      <div className="row">
+      <div className={cx("row")}>
         <input
-          className="grow"
+          className={cx("grow")}
           value={tokenName}
           onChange={(e) => setTokenName(e.target.value)}
           placeholder="新令牌名称（如 CI、监控）"
@@ -195,8 +199,8 @@ function BotDetail(props: {
         </button>
       </div>
 
-      <div className="bot-kv">
-        <span className="bot-k">签名密钥</span>
+      <div className={cx("bot-kv")}>
+        <span className={cx("bot-k")}>签名密钥</span>
         <code title={bot.secret}>{mask(bot.secret)}</code>
         <button onClick={() => void copy(bot.secret)}>复制</button>
         <button disabled={busy} onClick={props.onResetSecret}>
@@ -204,14 +208,14 @@ function BotDetail(props: {
         </button>
       </div>
 
-      <details className="set-more">
-        <summary className="muted">接入说明</summary>
-        <div className="bot-help muted">
+      <details className={cx("set-more")}>
+        <summary className={cx("muted")}>接入说明</summary>
+        <div className={cx("bot-help muted")}>
           <p>
             入站：带令牌 POST 到 <code>{hookUrl()}</code>，默认发到和你的私聊；带 conversation_id
             发到它所在的其他会话。
           </p>
-          <code className="push-url-text">
+          <code className={cx("push-url-text")}>
             {`curl -X POST ${hookUrl()} -H 'Authorization: Bearer <令牌>' -H 'Content-Type: application/json' -d '{"content":"部署完成"}'`}
           </code>
           <p>
@@ -223,7 +227,7 @@ function BotDetail(props: {
       </details>
 
       <div>
-        <button className="danger" disabled={busy} onClick={props.onDelete}>
+        <button className={cx("danger")} disabled={busy} onClick={props.onDelete}>
           删除机器人
         </button>
       </div>

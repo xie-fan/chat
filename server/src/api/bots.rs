@@ -513,9 +513,9 @@ async fn take_updates(st: &SharedState, bot: Uuid, limit: usize) -> AppResult<Ve
     // 先取得完整消息。查询失败时，交付游标与当前事务一起回退。
     let mut events = Vec::with_capacity(ids.len());
     if !ids.is_empty() {
-        let messages = sqlx::query_as::<_, domain::MsgViewRow>(
-            "SELECT * FROM message_views WHERE id = ANY($1) ORDER BY created_at, seq",
-        )
+        let messages = sqlx::query_as::<_, domain::MsgViewRow>(domain::msg_view_select!(
+            "WHERE id = ANY($1) ORDER BY created_at, seq"
+        ))
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;

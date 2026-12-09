@@ -4,6 +4,10 @@ import { saveAttachment } from "../../download";
 import type { AttachmentView, ConversationView, MessageView } from "../../types";
 import AttachmentImage from "./AttachmentImage";
 import AudioBubble from "./AudioBubble";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 // ===== V2 P3-1 =====
 // 会话「文件与图片」面板：复用 /v1/search?conversation_id=&kind= 拉附件消息。
@@ -87,14 +91,14 @@ export default function ConvMedia({
   const withAtt = items.filter((m) => m.attachment);
 
   return (
-    <div className="cm-panel">
-      <div className="cm-tabs" role="tablist">
+    <div className={cx("cm-panel")}>
+      <div className={cx("cm-tabs")} role="tablist">
         {TABS.map((t) => (
           <button
             key={t.v}
             role="tab"
             aria-selected={tab === t.v}
-            className={`gs-chip ${tab === t.v ? "on" : ""}`}
+            className={cx(`gs-chip ${tab === t.v ? "on" : ""}`)}
             // 立即清空：旧页签的数据在新 kind 请求返回前不串台显示
             onClick={() => {
               setItems([]);
@@ -106,18 +110,18 @@ export default function ConvMedia({
           </button>
         ))}
       </div>
-      <div className="cm-body" ref={scrollRef} onScroll={onScroll}>
-        {err && <div className="ctx-err">{err}</div>}
+      <div className={cx("cm-body")} ref={scrollRef} onScroll={onScroll}>
+        {err && <div className={cx("ctx-err")}>{err}</div>}
         {tab === "image" && (
-          <div className="cm-grid">
+          <div className={cx("cm-grid")}>
             {withAtt.map((m) => (
               <AttachmentImage
                 key={m.id}
-                className="cm-thumb"
+                className={cx("cm-thumb")}
                 attachment={m.attachment!}
                 title={m.attachment!.file_name}
                 onClick={() => onPreview?.(m.attachment!, m)}
-                fallback={<div className="cm-thumb" aria-label={m.attachment!.file_name} />}
+                fallback={<div className={cx("cm-thumb")} aria-label={m.attachment!.file_name} />}
               />
             ))}
           </div>
@@ -126,21 +130,21 @@ export default function ConvMedia({
           withAtt.map((m) => (
             <div
               key={m.id}
-              className="cm-file"
+              className={cx("cm-file")}
               style={{ cursor: onPreview ? "pointer" : undefined }}
               onClick={() => onPreview?.(m.attachment!, m)}
             >
               {onPreview ? (
                 <button
                   type="button"
-                  className="cm-file-open"
+                  className={cx("cm-file-open")}
                   onClick={(e) => {
                     e.stopPropagation();
                     onPreview(m.attachment!, m);
                   }}
                 >
-                  <span className="file-ic">📄</span>
-                  <span className="file-meta">
+                  <span className={cx("file-ic")}>📄</span>
+                  <span className={cx("file-meta")}>
                     <b title={m.attachment!.file_name}>{m.attachment!.file_name}</b>
                     <i>
                       {fmtSize(m.attachment!.size)} · {m.sender_name} ·{" "}
@@ -150,8 +154,8 @@ export default function ConvMedia({
                 </button>
               ) : (
                 <>
-                  <span className="file-ic">📄</span>
-                  <span className="file-meta">
+                  <span className={cx("file-ic")}>📄</span>
+                  <span className={cx("file-meta")}>
                     <b title={m.attachment!.file_name}>{m.attachment!.file_name}</b>
                     <i>
                       {fmtSize(m.attachment!.size)} · {m.sender_name} ·{" "}
@@ -162,7 +166,7 @@ export default function ConvMedia({
               )}
               <button
                 type="button"
-                className="cm-dl"
+                className={cx("cm-dl")}
                 title="下载"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -175,18 +179,18 @@ export default function ConvMedia({
           ))}
         {tab === "audio" &&
           withAtt.map((m) => (
-            <div key={m.id} className="cm-audio">
-              <div className="cm-audio-meta">
+            <div key={m.id} className={cx("cm-audio")}>
+              <div className={cx("cm-audio-meta")}>
                 {m.sender_name} · {new Date(m.created_at).toLocaleString()}
               </div>
               <AudioBubble att={m.attachment!} />
             </div>
           ))}
         {!loading && !err && withAtt.length === 0 && (
-          <div className="cm-empty">暂无内容</div>
+          <div className={cx("cm-empty")}>暂无内容</div>
         )}
-        {loading && <div className="msg-sys">加载中…</div>}
-        {!loading && hasMore && <div className="msg-sys">下拉加载更多</div>}
+        {loading && <div className={cx("msg-sys")}>加载中…</div>}
+        {!loading && hasMore && <div className={cx("msg-sys")}>下拉加载更多</div>}
       </div>
     </div>
   );

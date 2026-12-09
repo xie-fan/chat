@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { admin } from "../../api";
-import { useApp } from "../../store";
+import { useAppStore } from "../../store";
 import type { AdminOverview, AdminUserView } from "../../types";
 import AdminSettings from "./AdminSettings";
 import Avatar from "../Avatar";
@@ -8,6 +8,10 @@ import BackupPanel from "./BackupPanel";
 import SettingsShell from "../SettingsShell";
 import { ArchiveIcon, DatabaseIcon, PollIcon, ServerIcon, UsersIcon, WarningIcon } from "../icons";
 import { alertDialog, confirmDialog } from "../Modal";
+import { bindStyles } from "../../styles/cx";
+import styles from "./AdminPanel.module.css";
+
+const cx = bindStyles(styles);
 
 const PAGE = 50;
 
@@ -23,7 +27,7 @@ function fmtTime(s: string | null) {
 }
 
 export default function AdminPanel() {
-  const s = useApp();
+  const me = useAppStore((s) => s.me);
   const [ov, setOv] = useState<AdminOverview | null>(null);
   const [q, setQ] = useState("");
   const [offset, setOffset] = useState(0);
@@ -61,19 +65,19 @@ export default function AdminPanel() {
   };
 
   const stat = (label: string, v: string | number) => (
-    <div className="ad-stat">
+    <div className={cx("ad-stat")}>
       <b>{v}</b>
       <span>{label}</span>
     </div>
   );
 
-  const errLine = err && <div className="auth-err">{err}</div>;
+  const errLine = err && <div className={cx("auth-err")}>{err}</div>;
 
   const overview = (
     <>
       {errLine}
       {ov && (
-        <div className="ad-cards">
+        <div className={cx("ad-cards")}>
           {stat("用户总数", ov.user_count)}
           {stat("管理员", ov.admin_count)}
           {stat("已禁用", ov.disabled_count)}
@@ -89,8 +93,8 @@ export default function AdminPanel() {
   const userList = (
     <>
       {errLine}
-      <div className="card">
-        <div className="ad-toolbar">
+      <div className={cx("card")}>
+        <div className={cx("ad-toolbar")}>
           <input
             placeholder="搜索用户名/昵称"
             value={q}
@@ -101,8 +105,8 @@ export default function AdminPanel() {
           />
           <button onClick={() => void load()}>刷新</button>
         </div>
-        <div className="ad-table">
-          <div className="ad-row ad-head">
+        <div className={cx("ad-table")}>
+          <div className={cx("ad-row ad-head")}>
             <span>用户</span>
             <span>角色/状态</span>
             <span>注册时间</span>
@@ -111,28 +115,28 @@ export default function AdminPanel() {
             <span>操作</span>
           </div>
           {users.map((u) => (
-            <div key={u.id} className="ad-row">
-              <span className="ad-user">
-                <Avatar className="ad-avatar" userId={u.id} name={u.display_name} avatarVersion={u.avatar_version} hasAvatar={u.has_avatar} size="sm" />
+            <div key={u.id} className={cx("ad-row")}>
+              <span className={cx("ad-user")}>
+                <Avatar className={cx("ad-avatar")} userId={u.id} name={u.display_name} avatarVersion={u.avatar_version} hasAvatar={u.has_avatar} size="sm" />
                 <span>
                   <b>{u.display_name}</b>
                   <small>@{u.username}</small>
                 </span>
               </span>
-              <span className="ad-flags">
-                {u.role === "admin" && <em className="ad-badge ad-admin">管理员</em>}
-                {u.disabled_at && <em className="ad-badge ad-off">已禁用</em>}
-                {u.online && <em className="ad-badge ad-on">在线</em>}
+              <span className={cx("ad-flags")}>
+                {u.role === "admin" && <em className={cx("ad-badge ad-admin")}>管理员</em>}
+                {u.disabled_at && <em className={cx("ad-badge ad-off")}>已禁用</em>}
+                {u.online && <em className={cx("ad-badge ad-on")}>在线</em>}
                 {!u.online && !u.disabled_at && u.role !== "admin" && (
-                  <em className="ad-badge">普通用户</em>
+                  <em className={cx("ad-badge")}>普通用户</em>
                 )}
               </span>
-              <span className="muted">{fmtTime(u.created_at)}</span>
-              <span className="muted">{u.online ? "现在" : fmtTime(u.last_seen_at)}</span>
+              <span className={cx("muted")}>{fmtTime(u.created_at)}</span>
+              <span className={cx("muted")}>{u.online ? "现在" : fmtTime(u.last_seen_at)}</span>
               {/* V2 P2-1：该用户附件已用存储（按 storage_path 去重） */}
-              <span className="muted">{fmtBytes(u.storage_bytes ?? 0)}</span>
-              <span className="ad-actions">
-                {u.id !== s.me?.id && (
+              <span className={cx("muted")}>{fmtBytes(u.storage_bytes ?? 0)}</span>
+              <span className={cx("ad-actions")}>
+                {u.id !== me?.id && (
                   <>
                     {u.role === "user" ? (
                       <button onClick={() => void act(() => admin.setRole(u.id, "admin"))}>
@@ -160,7 +164,7 @@ export default function AdminPanel() {
                     ) : (
                       u.role !== "admin" && (
                         <button
-                          className="danger"
+                          className={cx("danger")}
                           onClick={() => {
                             void (async () => {
                               if (
@@ -183,13 +187,13 @@ export default function AdminPanel() {
               </span>
             </div>
           ))}
-          {users.length === 0 && <div className="muted ad-empty">没有匹配的用户</div>}
+          {users.length === 0 && <div className={cx("muted ad-empty")}>没有匹配的用户</div>}
         </div>
-        <div className="ad-pager">
+        <div className={cx("ad-pager")}>
           <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
             上一页
           </button>
-          <span className="muted">
+          <span className={cx("muted")}>
             {users.length > 0
               ? `${offset + 1} - ${offset + users.length}`
               : `${offset} - ${offset}`}
@@ -203,18 +207,18 @@ export default function AdminPanel() {
   );
 
   const dangerZone = (
-    <div className="ad-danger-zone" data-testid="admin-danger-zone">
-      <div className="ad-danger-banner">
+    <div className={cx("ad-danger-zone")} data-testid="admin-danger-zone">
+      <div className={cx("ad-danger-banner")}>
         <strong>危险操作区</strong>
         <p>以下操作可能立即踢下线用户或覆盖全部数据，请确认后再执行。</p>
       </div>
-      <div className="card ad-danger-card">
+      <div className={cx("card ad-danger-card")}>
         <h3>禁用用户</h3>
-        <p className="muted">在「人员与准入 → 用户列表」中对目标用户点击「禁用」；确认框为中文应用内弹窗。</p>
+        <p className={cx("muted")}>在「人员与准入 → 用户列表」中对目标用户点击「禁用」；确认框为中文应用内弹窗。</p>
       </div>
-      <div className="card ad-danger-card">
+      <div className={cx("card ad-danger-card")}>
         <h3>恢复备份</h3>
-        <p className="muted">恢复会覆盖当前数据并强制全员重新登录。请在「数据」中选择备份文件并输入确认词后执行。</p>
+        <p className={cx("muted")}>恢复会覆盖当前数据并强制全员重新登录。请在「数据」中选择备份文件并输入确认词后执行。</p>
         <BackupPanel />
       </div>
     </div>

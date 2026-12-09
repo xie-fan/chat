@@ -68,3 +68,40 @@ export function orderedSelectedIds(ms: MultiSelect, msgs: MessageView[]): string
   const sel = ms.ids;
   return msgs.filter((m) => sel.has(m.id) && selectable(m)).map((m) => m.id);
 }
+
+const MS_LABEL_SUMMARY_MAX = 36;
+
+/** 多选复选框的可区分无障碍名称：发送者 + 时间 + 简短内容/附件摘要 */
+export function multiSelectLabel(m: MessageView, timeText?: string): string {
+  const sender = (m.sender_name || m.sender_username || "").trim();
+  const time = (timeText ?? "").trim();
+  let summary = "";
+  if (isTombstone(m)) {
+    summary = "已撤回或已删除消息";
+  } else if (m.kind === "file") {
+    summary = m.attachment?.file_name ? `文件 ${m.attachment.file_name}` : "文件";
+  } else if (m.kind === "image") {
+    summary = m.attachment?.file_name ? `图片 ${m.attachment.file_name}` : "图片";
+  } else if (m.kind === "audio") {
+    summary = "语音消息";
+  } else if (m.kind === "chat_record") {
+    summary = (m.record_preview?.title || m.content || "").trim() || "聊天记录";
+  } else if (m.kind === "meeting") {
+    summary = "视频会议";
+  } else if (m.kind === "poll") {
+    summary = m.poll?.question ? `投票 ${m.poll.question}` : "投票";
+  } else if (m.kind === "supervisor_approval") {
+    summary = "审批请求";
+  } else {
+    const plain = (m.content || "").replace(/\s+/g, " ").trim();
+    summary =
+      plain.length > MS_LABEL_SUMMARY_MAX
+        ? `${plain.slice(0, MS_LABEL_SUMMARY_MAX)}…`
+        : plain;
+  }
+  const who = [sender, time].filter(Boolean).join(" ");
+  if (who && summary) return `选择 ${who} 的消息：${summary}`;
+  if (who) return `选择 ${who} 的消息`;
+  if (summary) return `选择消息：${summary}`;
+  return "选择此消息";
+}

@@ -1061,6 +1061,7 @@ async fn restore_db(
         .execute(&mut *tx)
         .await?;
     }
+    backfill_record_previews(&mut tx).await?;
     // 备份里的旧令牌与恢复前签发的令牌一律作废（与回灌同一事务）
     sqlx::query("UPDATE users SET session_version = session_version + 1")
         .execute(&mut *tx)
@@ -1072,6 +1073,26 @@ async fn restore_db(
         .execute(&mut *tx)
         .await?;
     Ok((tx, order))
+}
+
+/// 旧版本备份（<= 0053）缺少 messages.record_preview 列，COPY 后该列为 NULL；
+/// 在恢复事务内用统一的 Rust 预览函数从 messages.record 回填，保持与写入路径一致。
+async fn backfill_record_previews(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), AppError> {
+    let has_record_preview = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'messages' AND column_name = 'record_preview'
+         )",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !has_record_preview {
+        return Ok(());
+    }
+    crate::domain::backfill_record_previews_in_tx(tx).await?;
+    Ok(())
 }
 
 /// 从 CSV 表头构造 COPY 列清单：按备份自身的列序灌入——老备份缺少的新列

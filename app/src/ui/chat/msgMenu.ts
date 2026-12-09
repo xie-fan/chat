@@ -17,6 +17,7 @@ export type MenuAction =
   | "reply"
   | "copy"
   | "forward"
+  | "ask_supervisor"
   | "download"
   | "multi"
   | "recall"
@@ -46,6 +47,8 @@ export interface MenuCtx {
   serverSupportsRecall: boolean;
   /** 该消息当前是否已置顶（仅下线中的「置顶」项用） */
   pinned?: boolean;
+  /** 当前会话是否包含机器主管（私聊主管或含主管的群聊） */
+  hasSupervisor?: boolean;
 }
 
 /** 发送者撤回窗口：24h（与服务端一致；客户端只决定菜单显隐，服务端权威） */
@@ -125,6 +128,9 @@ export function menuItems(m: MessageView, ctx: MenuCtx): MenuItem[] {
   if (FEATURE_MENU_REACTION && canAct(m, ctx)) items.push({ action: "reaction", label: "表情" });
   if (FEATURE_MENU_EDIT && canEditMsg(m, ctx)) items.push({ action: "edit", label: "编辑" });
   if (canForward(m)) items.push({ action: "forward", label: "转发" });
+  if (ctx.hasSupervisor && canAct(m, ctx) && m.kind !== "supervisor_approval") {
+    items.push({ action: "ask_supervisor", label: "问主管" });
+  }
   if (FEATURE_MENU_PIN && canAct(m, ctx)) {
     items.push({ action: "pin", label: ctx.pinned ? "取消置顶" : "置顶" });
   }

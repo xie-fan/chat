@@ -8,18 +8,21 @@
 //! 5. 本地 15s 定时唤醒 `cron` 循环（skip-missed）。
 
 use crate::acp_client::{
-    self, AgentConfig, PendingPerms, PromptStartMsg, WarmAcpSession, WarmSessionConfig,
-    WarmTurnOutcome,
+    self, AgentConfig, AttachmentPayload, PendingPerms, PromptStartMsg, WarmAcpSession,
+    WarmSessionConfig, WarmTurnOutcome,
 };
 use crate::auth::HostCallbacks;
+use crate::context_store::ContextStore;
 use crate::cron::CronExpr;
+use crate::direct_api_driver::DirectApiDriver;
 use crate::loopback_proxy::{LocalToolHandler, LoopbackProxy};
 use crate::permission::PermissionCache;
 use crate::security::GateError;
 use crate::store::{
     resolve_identity_profiles_pure, ApprovalRequest, BrainRun, CustomMcpServer, HostStore,
-    LocalAgent, ModelProfile, PendingReply, PermissionRule, ResolvedIdentityProfile, Schedule,
-    SubagentAttempt, SubagentIdentity, SubagentRun, SubagentTurn, SupervisorLocalConfig,
+    LocalAgent, ModelProfile, PendingReply, PermissionRule, QuotedMessagePreview,
+    ResolvedIdentityProfile, Schedule, StagedAttachment, SubagentAttempt, SubagentIdentity,
+    SubagentRun, SubagentTurn, SupervisorLocalConfig,
 };
 use crate::tools::{
     normalize_command_for_rule, split_message_chunks, DirWriteLocks, LocalToolExecutor, StepEvent,
@@ -47,6 +50,8 @@ pub type SyncReplyTriggerFn = Arc<dyn Fn(PendingReply) -> BoxFuture<'static, ()>
 pub type SyncApprovalTriggerFn =
     Arc<dyn Fn(ApprovalRequest) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type FetchRecentFn = Arc<dyn Fn(String, usize) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
+pub type FetchMessagesByIdsFn =
+    Arc<dyn Fn(String, Vec<String>) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
 pub type DelegateFn =
     Arc<dyn Fn(ToolCallContext, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
 pub type DelegationDoneFn = Arc<
@@ -61,11 +66,13 @@ pub struct EngineBridge {
     pub on_sync_reply: Option<SyncReplyTriggerFn>,
     pub on_sync_approval: Option<SyncApprovalTriggerFn>,
     pub fetch_recent: Option<FetchRecentFn>,
+    pub fetch_messages_by_ids: Option<FetchMessagesByIdsFn>,
     pub delegate_supervisor: Option<DelegateFn>,
     pub on_delegation_done: Option<DelegationDoneFn>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct WakeupRequest {
     pub conversation_id: String,
     pub conv_type: String,
@@ -77,7 +84,10 @@ pub struct WakeupRequest {
     pub requester_host_role: Option<String>,
     pub content: String,
     pub reply_to_id: Option<String>,
+    pub reply_to_preview: Option<QuotedMessagePreview>,
+    pub attachments: Vec<StagedAttachment>,
     pub extra_subagent_refs: Vec<String>,
+    pub ai_context: Option<crate::tools::AiContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +96,8 @@ pub struct DriverTurnInput {
     pub conversation_id: String,
     pub cold_prompt: String,
     pub warm_prompt: String,
+    pub attachments: Vec<StagedAttachment>,
+    pub initial_context: Option<String>,
     pub agent: LocalAgent,
     pub config: SupervisorLocalConfig,
     pub tool_ctx: ToolCallContext,
@@ -282,6 +294,7 @@ impl SupervisorDriver for AcpWarmDriver {
                         .run_turn(
                             &input.brain_run_id,
                             &input.warm_prompt,
+                            &input.attachments,
                             &input.config.model,
                             &input.config.thinking_level,
                             event_sink.clone(),
@@ -340,6 +353,7 @@ impl SupervisorDriver for AcpWarmDriver {
                 .run_turn(
                     &input.brain_run_id,
                     &input.cold_prompt,
+                    &input.attachments,
                     &input.config.model,
                     &input.config.thinking_level,
                     event_sink.clone(),
@@ -382,6 +396,7 @@ impl SupervisorDriver for AcpWarmDriver {
                             .run_turn(
                                 &input.brain_run_id,
                                 &input.cold_prompt,
+                                &input.attachments,
                                 &input.config.model,
                                 &input.config.thinking_level,
                                 event_sink,
@@ -519,6 +534,17 @@ pub fn custom_mcp_to_acp(servers: &[CustomMcpServer]) -> Vec<Value> {
     out
 }
 
+struct QueuedWakeup {
+    brain_run_id: String,
+    req: WakeupRequest,
+    pending_wakeup_id: Option<String>,
+}
+
+struct WakeupQueueEntry {
+    tx: tokio::sync::mpsc::UnboundedSender<QueuedWakeup>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 /// 宿主本地自治主管编排引擎（被 `daemon.rs` 与桌面 IPC 共同持有）。
 pub struct SupervisorEngine {
     pub store: Arc<HostStore>,
@@ -528,9 +554,15 @@ pub struct SupervisorEngine {
     bridge: Arc<Mutex<EngineBridge>>,
     dir_write_locks: DirWriteLocks,
     tools: Arc<Mutex<Option<Arc<LocalToolExecutor>>>>,
-    driver: Arc<Mutex<Option<Arc<dyn SupervisorDriver>>>>,
+    custom_driver: Arc<Mutex<Option<Arc<dyn SupervisorDriver>>>>,
     warm_driver: Arc<Mutex<Option<Arc<AcpWarmDriver>>>>,
+    direct_driver: Arc<Mutex<Option<Arc<DirectApiDriver>>>>,
     conv_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
+    wakeup_queues: Arc<Mutex<HashMap<String, WakeupQueueEntry>>>,
+    wakeup_shutdown_tx: watch::Sender<bool>,
+    shutting_down: Arc<AtomicBool>,
+    pending_wakeup_ids: Arc<Mutex<HashSet<String>>>,
+    finalize_retry_delays_ms: Arc<Mutex<Option<Vec<u64>>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_brain_cancels: Arc<Mutex<HashMap<String, (String, watch::Sender<bool>)>>>,
     active_direct_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -608,11 +640,12 @@ impl SubagentRuntimeHooks for EngineHooks {
         no_fallback: bool,
         model: Option<String>,
         thinking_level: Option<String>,
+        media_args: Option<Value>,
     ) -> BoxFuture<'static, Result<Value, String>> {
         let eng = self.upgrade();
         Box::pin(async move {
             let e = eng.ok_or_else(|| "supervisor engine shut down".to_string())?;
-            e.followup_subagent_with_options(
+            e.followup_subagent_with_media(
                 &run_id,
                 &prompt,
                 profile_id,
@@ -621,6 +654,7 @@ impl SubagentRuntimeHooks for EngineHooks {
                 model,
                 thinking_level,
                 Some(ctx),
+                media_args,
             )
             .await
         })
@@ -628,14 +662,14 @@ impl SubagentRuntimeHooks for EngineHooks {
 
     fn cancel_subagent(
         &self,
-        _ctx: ToolCallContext,
+        ctx: ToolCallContext,
         run_id: String,
         reason: Option<String>,
     ) -> BoxFuture<'static, Result<Value, String>> {
         let eng = self.upgrade();
         Box::pin(async move {
             let e = eng.ok_or_else(|| "supervisor engine shut down".to_string())?;
-            e.cancel_subagent(&run_id, reason.as_deref())?;
+            e.cancel_subagent_scoped(&run_id, reason.as_deref(), Some(&ctx))?;
             Ok(json!({ "run_id": run_id, "status": "cancelled" }))
         })
     }
@@ -697,7 +731,8 @@ impl SupervisorEngine {
             });
             let tools = Arc::new(LocalToolExecutor::new(store.clone(), hooks));
             let warm = Arc::new(AcpWarmDriver::new(tools.clone()));
-            let drv: Arc<dyn SupervisorDriver> = warm.clone();
+            let context_store = Arc::new(ContextStore::new(store.clone()));
+            let direct = Arc::new(DirectApiDriver::new(tools.clone(), context_store));
             Self {
                 store,
                 host_id: Arc::new(Mutex::new("local".into())),
@@ -706,9 +741,15 @@ impl SupervisorEngine {
                 bridge: Arc::new(Mutex::new(EngineBridge::default())),
                 dir_write_locks: DirWriteLocks::default(),
                 tools: Arc::new(Mutex::new(Some(tools))),
-                driver: Arc::new(Mutex::new(Some(drv))),
+                custom_driver: Arc::new(Mutex::new(None)),
                 warm_driver: Arc::new(Mutex::new(Some(warm))),
+                direct_driver: Arc::new(Mutex::new(Some(direct))),
                 conv_locks: Arc::new(TokioMutex::new(HashMap::new())),
+                wakeup_queues: Default::default(),
+                wakeup_shutdown_tx: watch::channel(false).0,
+                shutting_down: Arc::new(AtomicBool::new(false)),
+                pending_wakeup_ids: Default::default(),
+                finalize_retry_delays_ms: Arc::new(Mutex::new(None)),
                 active_subagent_cancels: Default::default(),
                 active_brain_cancels: Default::default(),
                 active_direct_cancels: Default::default(),
@@ -727,13 +768,135 @@ impl SupervisorEngine {
         *self.bridge_exe.lock().unwrap() = Some(exe.clone());
         if let Some(tools) = self.tools.lock().unwrap().clone() {
             let warm = Arc::new(AcpWarmDriver::new(tools).with_bridge_exe(exe));
-            *self.warm_driver.lock().unwrap() = Some(warm.clone());
-            *self.driver.lock().unwrap() = Some(warm);
+            *self.warm_driver.lock().unwrap() = Some(warm);
         }
     }
 
     pub fn set_custom_driver(&self, drv: Arc<dyn SupervisorDriver>) {
-        *self.driver.lock().unwrap() = Some(drv);
+        *self.custom_driver.lock().unwrap() = Some(drv);
+    }
+
+    pub fn set_direct_driver(&self, drv: Arc<DirectApiDriver>) {
+        *self.direct_driver.lock().unwrap() = Some(drv);
+    }
+
+    #[cfg(test)]
+    pub fn set_finalize_retry_delays_ms(&self, delays: Vec<u64>) {
+        *self.finalize_retry_delays_ms.lock().unwrap() = Some(delays);
+    }
+
+    fn next_finalize_retry_delay_ms(&self, attempt: usize) -> u64 {
+        const DEFAULT_FINALIZE_RETRY_DELAYS_MS: &[u64] =
+            &[50, 100, 250, 500, 1_000, 2_000, 5_000];
+        let custom = self.finalize_retry_delays_ms.lock().unwrap();
+        let slice = custom.as_deref().unwrap_or(DEFAULT_FINALIZE_RETRY_DELAYS_MS);
+        if slice.is_empty() {
+            return 50;
+        }
+        slice[attempt.min(slice.len() - 1)]
+    }
+
+    /// 保留已算出的终态结果并重试结算事务，直到事务提交成功或宿主进入关闭状态。
+    /// 绝不重复调用模型，也绝不丢弃队首结果放行同会话后续任务。
+    async fn commit_finalization_with_retry(
+        &self,
+        run: &BrainRun,
+        final_text_event: Option<&str>,
+        replies: &mut Vec<PendingReply>,
+        delete_pending_wakeup: bool,
+    ) -> Result<Vec<usize>, String> {
+        let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+        let mut attempt = 0usize;
+        loop {
+            if self.is_shutting_down() || *shutdown_rx.borrow() {
+                return Err("supervisor engine shutting down".into());
+            }
+            let store = self.store.clone();
+            let shutting_down = self.shutting_down.clone();
+            let run_clone = run.clone();
+            let final_text_owned = final_text_event.map(str::to_owned);
+            let mut attempt_replies = replies.clone();
+            let delete_flag = delete_pending_wakeup && !self.is_shutting_down();
+            let mut handle = tokio::task::spawn_blocking(move || {
+                let inserted = store.finalize_brain_run_with_replies_cancellable(
+                    &run_clone,
+                    final_text_owned.as_deref(),
+                    &mut attempt_replies,
+                    delete_flag,
+                    Some(shutting_down.as_ref()),
+                )?;
+                Ok::<(Vec<usize>, Vec<PendingReply>), String>((inserted, attempt_replies))
+            });
+            let res = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                        return Err("supervisor engine shutting down".into());
+                    }
+                    handle
+                        .await
+                        .map_err(|e| format!("finalize task join error: {e}"))
+                        .and_then(|inner| inner)
+                }
+                join_res = &mut handle => {
+                    join_res
+                        .map_err(|e| format!("finalize task join error: {e}"))
+                        .and_then(|inner| inner)
+                }
+            };
+
+            match res {
+                Ok((inserted, committed_replies)) => {
+                    *replies = committed_replies;
+                    return Ok(inserted);
+                }
+                Err(e) => {
+                    if attempt == 0 || attempt % 5 == 0 {
+                        eprintln!(
+                            "[supervisor] transient failure committing terminal brain_run {} (attempt {}): {}",
+                            run.id,
+                            attempt + 1,
+                            e
+                        );
+                    }
+                    if self.is_shutting_down() || *shutdown_rx.borrow() {
+                        return Err(e);
+                    }
+                    let delay_ms = self.next_finalize_retry_delay_ms(attempt);
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                                return Err(e);
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_driver(&self, cfg: &SupervisorLocalConfig) -> Result<Arc<dyn SupervisorDriver>, String> {
+        if let Some(custom) = self.custom_driver.lock().unwrap().clone() {
+            return Ok(custom);
+        }
+        if cfg.driver_kind == "builtin_api" {
+            return self
+                .direct_driver
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|d| d as Arc<dyn SupervisorDriver>)
+                .ok_or_else(|| "builtin_api supervisor driver unavailable".to_string());
+        }
+        self.warm_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|d| d as Arc<dyn SupervisorDriver>)
+            .ok_or_else(|| "acp_cli supervisor driver unavailable".to_string())
     }
 
     pub fn set_host_id(&self, host_id: impl Into<String>) {
@@ -807,6 +970,26 @@ impl SupervisorEngine {
         self.remote_supervisor_meta()
             .and_then(|v| v["disabled"].as_bool())
             .unwrap_or(false)
+    }
+
+    /// 解析主管单轮推理超时：优先读取服务端同步下来的 `driver_config.timeout_secs`（10..=3600s），
+    /// 未配置时回退默认 600s（避免真实长推理被 180s 过早截断）。
+    pub fn resolved_turn_timeout(&self) -> Duration {
+        const DEFAULT_SECS: u64 = 600;
+        const MIN_SECS: u64 = 10;
+        const MAX_SECS: u64 = 3600;
+        let configured = self.remote_supervisor_meta().and_then(|meta| {
+            let v = meta
+                .get("driver_config")
+                .and_then(|dc| dc.get("timeout_secs"))
+                .or_else(|| meta.get("timeout_secs"))?;
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| (n > 0).then_some(n as u64)))
+        });
+        let secs = configured
+            .unwrap_or(DEFAULT_SECS)
+            .clamp(MIN_SECS, MAX_SECS);
+        Duration::from_secs(secs)
     }
 
     pub fn cancel_delegation(&self, delegation_id: &str) -> bool {
@@ -989,14 +1172,42 @@ impl SupervisorEngine {
     }
 
     pub async fn invalidate_conversation(&self, conv_id: &str) {
-        let drv = { self.driver.lock().unwrap().clone() };
-        if let Some(drv) = drv {
+        let custom = { self.custom_driver.lock().unwrap().clone() };
+        if let Some(drv) = custom {
+            drv.invalidate_session(conv_id).await;
+        }
+        let warm = { self.warm_driver.lock().unwrap().clone() };
+        if let Some(drv) = warm {
+            drv.invalidate_session(conv_id).await;
+        }
+        let direct = { self.direct_driver.lock().unwrap().clone() };
+        if let Some(drv) = direct {
             drv.invalidate_session(conv_id).await;
         }
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     pub async fn shutdown(&self) {
-        // 先广播取消所有活跃子代理/直连/委派任务，再等待主管热池关闭，避免 3s 停机预算内漏杀子任务。
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.wakeup_shutdown_tx.send(true);
+        let worker_handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut queues = self.wakeup_queues.lock().unwrap();
+            queues.drain().map(|(_, entry)| entry.handle).collect()
+        };
+        // 先广播取消所有活跃主管/子代理/直连/委派任务，再等待 worker 与主管热池关闭，避免 3s 停机预算内漏杀子任务。
+        let brain_cancels: Vec<watch::Sender<bool>> = self
+            .active_brain_cancels
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, (_, tx))| tx)
+            .collect();
+        for tx in brain_cancels {
+            let _ = tx.send(true);
+        }
         let sub_cancels: Vec<watch::Sender<bool>> = self
             .active_subagent_cancels
             .lock()
@@ -1027,20 +1238,160 @@ impl SupervisorEngine {
         for tx in del_cancels {
             let _ = tx.send(true);
         }
-        let drv = { self.driver.lock().unwrap().clone() };
-        if let Some(drv) = drv {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            futures_util::future::join_all(worker_handles),
+        )
+        .await;
+        self.pending_wakeup_ids.lock().unwrap().clear();
+        let custom = { self.custom_driver.lock().unwrap().clone() };
+        if let Some(drv) = custom {
+            drv.shutdown().await;
+        }
+        let warm = { self.warm_driver.lock().unwrap().clone() };
+        if let Some(drv) = warm {
+            drv.shutdown().await;
+        }
+        let direct = { self.direct_driver.lock().unwrap().clone() };
+        if let Some(drv) = direct {
             drv.shutdown().await;
         }
     }
 
     /// 异步触发一次主管唤醒（立即返回 `brain_run_id`）。
+    /// 同一会话的唤醒通过每会话 FIFO 队列严格按提交顺序串行执行，避免 `tokio::spawn` 调度乱序。
     pub fn trigger_wakeup(self: &Arc<Self>, req: WakeupRequest) -> String {
         let brain_run_id = Uuid::new_v4().to_string();
-        let eng = self.clone();
-        let rid = brain_run_id.clone();
-        tokio::spawn(async move {
-            let _ = eng.run_wakeup_with_id(rid, req).await;
-        });
+        self.enqueue_wakeup(brain_run_id, req, None)
+    }
+
+    /// 异步触发一条已持久化到 `pending_wakeups` 的主管唤醒。
+    /// 仅在本次执行实际完成后才会从 `pending_wakeups` 删除；若因停机未启动或被取消则保留待重启恢复。
+    pub fn trigger_persisted_wakeup(
+        self: &Arc<Self>,
+        brain_run_id: String,
+        req: WakeupRequest,
+    ) -> String {
+        let pending_id = brain_run_id.clone();
+        self.enqueue_wakeup(brain_run_id, req, Some(pending_id))
+    }
+
+    /// 宿主启动时按 `(conversation_id, seq, created_at)` 顺序恢复尚未执行的持久唤醒任务。
+    pub fn recover_pending_wakeups(self: &Arc<Self>) -> usize {
+        if self.is_shutting_down() {
+            return 0;
+        }
+        let items = match self.store.list_pending_wakeups() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[supervisor] failed to list pending wakeups: {e}");
+                return 0;
+            }
+        };
+        let mut recovered = 0usize;
+        for item in items {
+            if self
+                .store
+                .is_wakeup_already_finalized(&item.id)
+                .unwrap_or(false)
+            {
+                let _ = self.store.delete_pending_wakeup(&item.id);
+                continue;
+            }
+            match serde_json::from_str::<WakeupRequest>(&item.request_json) {
+                Ok(req) => {
+                    let already_in_flight = {
+                        self.pending_wakeup_ids.lock().unwrap().contains(&item.id)
+                    };
+                    if already_in_flight {
+                        continue;
+                    }
+                    let id = item.id.clone();
+                    self.enqueue_wakeup(id.clone(), req, Some(id));
+                    recovered += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[supervisor] dropping corrupt pending wakeup {}: {e}",
+                        item.id
+                    );
+                    let _ = self.store.delete_pending_wakeup(&item.id);
+                }
+            }
+        }
+        recovered
+    }
+
+    fn enqueue_wakeup(
+        self: &Arc<Self>,
+        brain_run_id: String,
+        req: WakeupRequest,
+        pending_wakeup_id: Option<String>,
+    ) -> String {
+        let conv_id = req.conversation_id.clone();
+        let mut queues = self.wakeup_queues.lock().unwrap();
+        if self.is_shutting_down() {
+            return brain_run_id;
+        }
+        if let Some(ref pid) = pending_wakeup_id {
+            if !self.pending_wakeup_ids.lock().unwrap().insert(pid.clone()) {
+                return brain_run_id;
+            }
+        }
+        let needs_spawn = queues
+            .get(&conv_id)
+            .map(|entry| entry.tx.is_closed())
+            .unwrap_or(true);
+        if needs_spawn {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QueuedWakeup>();
+            let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+            let eng = self.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    if eng.is_shutting_down() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let item = tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        item = rx.recv() => item,
+                    };
+                    let Some(queued) = item else {
+                        break;
+                    };
+                    if eng.is_shutting_down() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let _ = eng
+                        .run_wakeup_with_id(queued.brain_run_id, queued.req)
+                        .await;
+                    if let Some(pid) = queued.pending_wakeup_id {
+                        eng.pending_wakeup_ids.lock().unwrap().remove(&pid);
+                    }
+                }
+            });
+            queues.insert(conv_id.clone(), WakeupQueueEntry { tx, handle });
+        }
+        if let Some(entry) = queues.get(&conv_id) {
+            if entry
+                .tx
+                .send(QueuedWakeup {
+                    brain_run_id: brain_run_id.clone(),
+                    req,
+                    pending_wakeup_id: pending_wakeup_id.clone(),
+                })
+                .is_err()
+            {
+                if let Some(ref pid) = pending_wakeup_id {
+                    self.pending_wakeup_ids.lock().unwrap().remove(pid);
+                }
+            }
+        }
         brain_run_id
     }
 
@@ -1055,6 +1406,9 @@ impl SupervisorEngine {
         brain_run_id: String,
         req: WakeupRequest,
     ) -> Result<BrainRun, String> {
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
         let conv_lock = {
             let mut map = self.conv_locks.lock().await;
             map.entry(req.conversation_id.clone())
@@ -1062,8 +1416,50 @@ impl SupervisorEngine {
                 .clone()
         };
         let _conv_guard = conv_lock.lock().await;
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
+        if self
+            .store
+            .is_wakeup_already_finalized(&brain_run_id)
+            .unwrap_or(false)
+        {
+            let _ = self.store.delete_pending_wakeup(&brain_run_id);
+            if let Ok(Some(existing)) = self.store.get_brain_run(&brain_run_id) {
+                return Ok(existing);
+            }
+            return Ok(BrainRun {
+                id: brain_run_id,
+                conversation_id: req.conversation_id,
+                trigger_kind: req.trigger_kind,
+                source_client_msg_id: (!req.source_client_msg_id.is_empty())
+                    .then_some(req.source_client_msg_id),
+                source_server_msg_id: req.source_server_msg_id,
+                status: "completed".into(),
+                resumed: false,
+                model: String::new(),
+                thinking_requested: String::new(),
+                thinking_actual: String::new(),
+                final_text: None,
+                error_text: None,
+                started_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+            });
+        }
 
-        let cfg = self.store.config().unwrap_or_default();
+        let mut cfg = self.store.config().unwrap_or_default();
+        if let Some(ref ai_ctx) = req.ai_context {
+            if let Some(ref m) = ai_ctx.model_override {
+                if !m.trim().is_empty() {
+                    cfg.model = m.trim().to_string();
+                }
+            }
+            if let Some(ref tl) = ai_ctx.thinking_level {
+                if !tl.trim().is_empty() {
+                    cfg.thinking_level = tl.trim().to_string();
+                }
+            }
+        }
         let now = Utc::now().to_rfc3339();
         let mut run = BrainRun {
             id: brain_run_id.clone(),
@@ -1101,37 +1497,57 @@ impl SupervisorEngine {
             "chat_message" | "subagent_done" | "approval_resolved"
         );
 
-        let agent = match self.resolve_supervisor_agent(&cfg) {
-            Ok(a) => a,
-            Err(err) => {
+        let is_builtin_api = cfg.driver_kind == "builtin_api";
+        let agent = if is_builtin_api {
+            LocalAgent {
+                id: "builtin_api".into(),
+                preset: "builtin_api".into(),
+                name: "直连模型 API".into(),
+                default_model: (!cfg.model.trim().is_empty()).then(|| cfg.model.clone()),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            }
+        } else {
+            let a = match self.resolve_supervisor_agent(&cfg) {
+                Ok(a) => a,
+                Err(err) => {
+                    return self
+                        .finish_brain_error(run, &req, err, is_chat_trigger)
+                        .await;
+                }
+            };
+            if let Err(err) = self.check_agent_exec(&a, None) {
                 return self
                     .finish_brain_error(run, &req, err, is_chat_trigger)
                     .await;
             }
+            a
         };
-        if let Err(err) = self.check_agent_exec(&agent, None) {
-            return self
-                .finish_brain_error(run, &req, err, is_chat_trigger)
-                .await;
+
+        struct ActiveCancelGuard {
+            engine: Arc<SupervisorEngine>,
+            brain_run_id: String,
+            delegation_id: Option<String>,
+        }
+        impl Drop for ActiveCancelGuard {
+            fn drop(&mut self) {
+                self.engine
+                    .active_brain_cancels
+                    .lock()
+                    .unwrap()
+                    .remove(&self.brain_run_id);
+                if let Some(ref did) = self.delegation_id {
+                    self.engine
+                        .active_delegation_cancels
+                        .lock()
+                        .unwrap()
+                        .remove(did);
+                }
+            }
         }
 
-        let recent_lines = self.fetch_recent_lines(&req.conversation_id, 16).await;
-        let cold_prompt = self.build_cold_prompt(&cfg, &req, &recent_lines);
-        let warm_prompt = self.build_warm_prompt(&req);
-        let tool_ctx = ToolCallContext {
-            brain_run_id: brain_run_id.clone(),
-            conversation_id: req.conversation_id.clone(),
-            conv_type: req.conv_type.clone(),
-            source_client_msg_id: req.source_client_msg_id.clone(),
-            source_server_msg_id: req.source_server_msg_id.clone(),
-            requester_user_id: req.requester_user_id.clone(),
-            requester_host_role: req.requester_host_role.clone(),
-            trigger_kind: req.trigger_kind.clone(),
-            host_id: self.host_id(),
-        };
-
-        let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.active_brain_cancels.lock().unwrap().insert(
             brain_run_id.clone(),
             (req.conversation_id.clone(), cancel_tx.clone()),
@@ -1145,6 +1561,62 @@ impl SupervisorEngine {
                 .unwrap()
                 .insert(did.clone(), cancel_tx.clone());
         }
+        let cancel_guard = ActiveCancelGuard {
+            engine: self.clone(),
+            brain_run_id: brain_run_id.clone(),
+            delegation_id: active_del_id.clone(),
+        };
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
+
+        let recent_lines = self
+            .fetch_recent_lines_cancellable(&req.conversation_id, 16, Some(&mut cancel_rx))
+            .await;
+        if self.is_shutting_down() {
+            return Err("supervisor engine shutting down".into());
+        }
+        let cancelled_before_references = *cancel_rx.borrow();
+        let resolved_refs = match req.ai_context.as_ref() {
+            Some(ctx) if !ctx.referenced_message_ids.is_empty() && !cancelled_before_references => {
+                let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+                if self.is_shutting_down() || *shutdown_rx.borrow() {
+                    return Err("supervisor engine shutting down".into());
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return Err("supervisor engine shutting down".into()),
+                    _ = cancel_rx.changed() => HashMap::new(),
+                    refs = self.resolve_referenced_messages(
+                        &req.conversation_id, &ctx.referenced_message_ids,
+                    ) => refs,
+                }
+            }
+            _ => HashMap::new(),
+        };
+        let cold_prompt =
+            self.build_cold_prompt_with_refs(&cfg, &req, &recent_lines, &resolved_refs);
+        let warm_prompt = self.build_warm_prompt_with_refs(&req, &resolved_refs);
+        let initial_context = if is_builtin_api {
+            self.build_direct_initial_context(&req, &recent_lines)
+        } else {
+            None
+        };
+        let tool_ctx = ToolCallContext {
+            brain_run_id: brain_run_id.clone(),
+            conversation_id: req.conversation_id.clone(),
+            conv_type: req.conv_type.clone(),
+            source_client_msg_id: req.source_client_msg_id.clone(),
+            source_server_msg_id: req.source_server_msg_id.clone(),
+            requester_user_id: req.requester_user_id.clone(),
+            requester_host_role: req.requester_host_role.clone(),
+            trigger_kind: req.trigger_kind.clone(),
+            host_id: self.host_id(),
+            attachments: req.attachments.clone(),
+            ai_context: req.ai_context.clone(),
+        };
+
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
         let eng_ev = self.clone();
         let ev_conv = req.conversation_id.clone();
         let ev_run = brain_run_id.clone();
@@ -1159,6 +1631,55 @@ impl SupervisorEngine {
                 match kind {
                     "warm_resume" => {
                         saw_resumed = true;
+                    }
+                    "direct_api_start" => {
+                        saw_resumed = false;
+                        let m = ev["model"].as_str().unwrap_or("API");
+                        eng_ev.emit_step_ext(
+                            &ev_conv,
+                            &ev_run,
+                            "thinking",
+                            &format!("正在调用直连模型 ({m})…"),
+                            None,
+                            false,
+                            active_req_thinking.as_deref(),
+                            active_act_thinking.as_deref(),
+                            false,
+                        );
+                    }
+                    "text_delta" => {
+                        let chunk = ev["text"].as_str().unwrap_or("");
+                        if !chunk.is_empty() && last_thought_push.elapsed() >= Duration::from_millis(800) {
+                            last_thought_push = Instant::now();
+                            let snippet: String = chunk.trim().chars().take(60).collect();
+                            if !snippet.is_empty() {
+                                eng_ev.emit_step_ext(
+                                    &ev_conv,
+                                    &ev_run,
+                                    "reply",
+                                    "正在生成回复…",
+                                    Some(snippet),
+                                    false,
+                                    active_req_thinking.as_deref(),
+                                    active_act_thinking.as_deref(),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    "tool_call" => {
+                        let tname = ev["tool_name"].as_str().unwrap_or("tool");
+                        eng_ev.emit_step_ext(
+                            &ev_conv,
+                            &ev_run,
+                            "tool",
+                            &format!("准备调用工具：{tname}"),
+                            None,
+                            false,
+                            active_req_thinking.as_deref(),
+                            active_act_thinking.as_deref(),
+                            false,
+                        );
                     }
                     "cold_start" => {
                         saw_resumed = false;
@@ -1299,36 +1820,48 @@ impl SupervisorEngine {
             saw_resumed
         });
 
-        let drv = self
-            .driver
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "supervisor driver unavailable".to_string())?;
-        let driver_res = drv
-            .execute_turn(
+        let driver_res = if self.is_shutting_down() {
+            drop(sink_tx);
+            let _ = ev_task.await;
+            return Err("supervisor engine shutting down".into());
+        } else if *cancel_rx.borrow() {
+            drop(sink_tx);
+            Ok(DriverTurnOutput {
+                final_text: String::new(),
+                resumed: false,
+                model: run.model.clone(),
+                thinking_requested: run.thinking_requested.clone(),
+                thinking_actual: String::new(),
+                blocked_tools: Vec::new(),
+                cancelled: true,
+            })
+        } else {
+            let drv = self.select_driver(&cfg)?;
+            let turn_timeout = if is_builtin_api {
+                Duration::from_secs(cfg.resolve_builtin_api().timeout_secs)
+            } else {
+                self.resolved_turn_timeout()
+            };
+            drv.execute_turn(
                 DriverTurnInput {
                     brain_run_id: brain_run_id.clone(),
                     conversation_id: req.conversation_id.clone(),
                     cold_prompt,
                     warm_prompt,
+                    attachments: req.attachments.clone(),
+                    initial_context,
                     agent,
                     config: cfg,
                     tool_ctx,
-                    turn_timeout: Duration::from_secs(180),
+                    turn_timeout,
                 },
                 sink_tx,
                 cancel_rx,
             )
-            .await;
+            .await
+        };
         let ev_resumed = ev_task.await.unwrap_or(false);
-        self.active_brain_cancels
-            .lock()
-            .unwrap()
-            .remove(&brain_run_id);
-        if let Some(ref did) = active_del_id {
-            self.active_delegation_cancels.lock().unwrap().remove(did);
-        }
+        drop(cancel_guard);
 
         match driver_res {
             Ok(out) => {
@@ -1340,19 +1873,9 @@ impl SupervisorEngine {
                 let trimmed = out.final_text.trim().to_string();
                 run.final_text = (!trimmed.is_empty()).then(|| trimmed.clone());
                 run.finished_at = Some(Utc::now().to_rfc3339());
-                let _ = self.store.upsert_brain_run(&run);
-                if !trimmed.is_empty() {
-                    let _ = self.store.append_brain_event(
-                        &brain_run_id,
-                        &req.conversation_id,
-                        "final_text",
-                        &json!({ "text": trimmed }),
-                    );
-                }
-                self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
-
-                // ADR-003 自动兜底：聊天/子代理完成触发且未显式 post_message -> 自动分块落库并附带 subagent_refs
+                // ADR-003 自动兜底：聊天/子代理完成触发且未显式 post_message -> 自动分块并与 brain_run/pending_wakeups 清理原子落库
                 let tools = self.tools();
+                let mut auto_replies = Vec::new();
                 if is_chat_trigger && !out.cancelled && !tools.posted_to_source_conv(&brain_run_id)
                 {
                     let mut ref_ids = tools.dispatched_run_ids(&brain_run_id);
@@ -1369,7 +1892,38 @@ impl SupervisorEngine {
                         String::new()
                     };
                     if !fallback_text.is_empty() {
-                        self.enqueue_auto_reply(&req, &fallback_text, &ref_ids).await;
+                        auto_replies = self.build_auto_replies(
+                            &req,
+                            &brain_run_id,
+                            "sup-auto",
+                            &fallback_text,
+                            &ref_ids,
+                        );
+                    }
+                }
+                let delete_pending_wakeup = !out.cancelled || !self.is_shutting_down();
+                let inserted_reply_indices = match self
+                    .commit_finalization_with_retry(
+                        &run,
+                        (!trimmed.is_empty()).then_some(trimmed.as_str()),
+                        &mut auto_replies,
+                        delete_pending_wakeup,
+                    )
+                    .await
+                {
+                    Ok(indices) => indices,
+                    Err(e) => {
+                        eprintln!(
+                            "[supervisor] failed to commit terminal brain_run {}: {}",
+                            run.id, e
+                        );
+                        return Err(format!("持久化主管终态失败：{e}"));
+                    }
+                };
+                self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
+                for idx in inserted_reply_indices {
+                    if let Some(reply) = auto_replies.get(idx).cloned() {
+                        self.notify_local_reply(reply).await;
                     }
                 }
                 if let Some(ref did) = active_del_id {
@@ -1402,7 +1956,32 @@ impl SupervisorEngine {
         run.status = "failed".into();
         run.error_text = Some(err.clone());
         run.finished_at = Some(Utc::now().to_rfc3339());
-        let _ = self.store.upsert_brain_run(&run);
+        let mut err_replies = if emit_visible_reply && !self.tools().posted_to_source_conv(&run.id)
+        {
+            let text = format!("⚠️ 主管执行失败：{err}");
+            self.build_auto_replies(req, &run.id, "sup-err", &text, &req.extra_subagent_refs)
+        } else {
+            Vec::new()
+        };
+        let delete_pending_wakeup = !self.is_shutting_down();
+        let inserted_reply_indices = match self
+            .commit_finalization_with_retry(
+                &run,
+                None,
+                &mut err_replies,
+                delete_pending_wakeup,
+            )
+            .await
+        {
+            Ok(indices) => indices,
+            Err(commit_err) => {
+                eprintln!(
+                    "[supervisor] failed to commit terminal error for brain_run {}: {}",
+                    run.id, commit_err
+                );
+                return Err(format!("{err}（持久化主管终态失败：{commit_err}）"));
+            }
+        };
         self.emit_local(json!({ "type": "brain_run_upserted", "run": run }));
         self.emit_step(
             &req.conversation_id,
@@ -1412,10 +1991,10 @@ impl SupervisorEngine {
             Some(err.clone()),
             true,
         );
-        if emit_visible_reply && !self.tools().posted_to_source_conv(&run.id) {
-            let text = format!("⚠️ 主管执行失败：{err}");
-            self.enqueue_auto_reply(req, &text, &req.extra_subagent_refs)
-                .await;
+        for idx in inserted_reply_indices {
+            if let Some(reply) = err_replies.get(idx).cloned() {
+                self.notify_local_reply(reply).await;
+            }
         }
         if req.trigger_kind == "delegation" && !req.source_client_msg_id.trim().is_empty() {
             let cb = { self.bridge.lock().unwrap().on_delegation_done.clone() };
@@ -1432,7 +2011,14 @@ impl SupervisorEngine {
         Err(err)
     }
 
-    async fn enqueue_auto_reply(&self, req: &WakeupRequest, text: &str, ref_ids: &[String]) {
+    fn build_auto_replies(
+        &self,
+        req: &WakeupRequest,
+        brain_run_id: &str,
+        prefix: &str,
+        text: &str,
+        ref_ids: &[String],
+    ) -> Vec<PendingReply> {
         let host_id = self.host_id();
         let mut refs = Vec::new();
         for rid in ref_ids.iter().take(20) {
@@ -1445,10 +2031,12 @@ impl SupervisorEngine {
             !req.source_client_msg_id.is_empty() && req.source_server_msg_id.is_none();
         let last_idx = chunks.len().saturating_sub(1);
         let now = Utc::now().to_rfc3339();
+        let mut out = Vec::with_capacity(chunks.len());
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let mut reply = PendingReply {
+            out.push(PendingReply {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: req.conversation_id.clone(),
+                brain_run_id: (!brain_run_id.is_empty()).then(|| brain_run_id.to_string()),
                 source_client_msg_id: req.source_client_msg_id.clone(),
                 reply_to_server_msg_id: if idx == 0 {
                     req.source_server_msg_id
@@ -1458,13 +2046,17 @@ impl SupervisorEngine {
                     None
                 },
                 server_msg_id: None,
-                reply_client_msg_id: format!("sup-auto-{}-{}", Uuid::new_v4(), idx),
+                reply_client_msg_id: format!("{prefix}-{brain_run_id}-{idx}"),
                 content: chunk,
                 subagent_refs: if idx == last_idx && !refs.is_empty() {
                     Value::Array(refs.clone())
                 } else {
                     Value::Null
                 },
+                attachment_path: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_id: None,
                 status: if waiting_echo {
                     "waiting_echo".into()
                 } else {
@@ -1474,15 +2066,9 @@ impl SupervisorEngine {
                 attempts: 0,
                 created_at: now.clone(),
                 updated_at: now.clone(),
-            };
-            if self
-                .store
-                .insert_pending_reply_with_echo_check(&mut reply)
-                .is_ok()
-            {
-                self.notify_local_reply(reply).await;
-            }
+            });
         }
+        out
     }
 
     fn resolve_supervisor_agent(&self, cfg: &SupervisorLocalConfig) -> Result<LocalAgent, String> {
@@ -1499,10 +2085,63 @@ impl SupervisorEngine {
             .ok_or_else(|| "尚未配置支持 MCP 的主管 Agent，请先在「主管设置」中配置".into())
     }
 
+    #[cfg(test)]
     async fn fetch_recent_lines(&self, conv_id: &str, limit: usize) -> Vec<String> {
+        self.fetch_recent_lines_cancellable(conv_id, limit, None)
+            .await
+    }
+
+    async fn fetch_recent_lines_cancellable(
+        &self,
+        conv_id: &str,
+        limit: usize,
+        mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    ) -> Vec<String> {
+        if self.is_shutting_down() {
+            return Vec::new();
+        }
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Vec::new();
+        }
         let fetch_fn = { self.bridge.lock().unwrap().fetch_recent.clone() };
         if let Some(f) = fetch_fn {
-            if let Some(items) = f(conv_id.to_string(), limit).await {
+            let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+            if self.is_shutting_down() || *shutdown_rx.borrow() {
+                return Vec::new();
+            }
+            let fetched = match cancel_rx.as_deref_mut() {
+                Some(crx) => {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                                return Vec::new();
+                            }
+                            None
+                        }
+                        res = crx.changed() => {
+                            if res.is_err() || *crx.borrow() {
+                                return Vec::new();
+                            }
+                            None
+                        }
+                        items = f(conv_id.to_string(), limit) => items,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                                return Vec::new();
+                            }
+                            None
+                        }
+                        items = f(conv_id.to_string(), limit) => items,
+                    }
+                }
+            };
+            if let Some(items) = fetched {
                 return items
                     .into_iter()
                     .filter_map(|m| {
@@ -1510,34 +2149,196 @@ impl SupervisorEngine {
                             .as_str()
                             .or_else(|| m["sender_username"].as_str())
                             .unwrap_or("用户");
-                        let content = m["content"].as_str()?.trim();
-                        if content.is_empty() {
+                        let content = m["content"].as_str().unwrap_or("").trim();
+                        let att_label = m.get("attachment").and_then(Value::as_object).map(|a| {
+                            let fname = a.get("file_name").and_then(Value::as_str).unwrap_or("");
+                            let mime = a.get("mime").and_then(Value::as_str).unwrap_or("");
+                            let dur = a.get("duration_ms").and_then(Value::as_i64).map(|d| d as i32);
+                            crate::media::format_attachment_label(fname, mime, dur)
+                        });
+                        if content.is_empty() && att_label.is_none() {
                             return None;
                         }
-                        Some(format!("- {sender}: {}", content.chars().take(400).collect::<String>()))
+                        let quote_prefix = m
+                            .get("reply_to_preview")
+                            .and_then(Value::as_object)
+                            .map(|q| {
+                                let qs = q.get("sender_name").and_then(Value::as_str).unwrap_or("用户");
+                                let deleted = q.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+                                if deleted {
+                                    format!("[回复 {qs}: (已撤回)] ")
+                                } else {
+                                    let ex: String = q
+                                        .get("excerpt")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(80)
+                                        .collect();
+                                    format!("[回复 {qs}: \"{ex}\"] ")
+                                }
+                            })
+                            .unwrap_or_default();
+                        let body = match (att_label, content.is_empty()) {
+                            (Some(lbl), true) => lbl,
+                            (Some(lbl), false) => {
+                                format!("{lbl} {}", content.chars().take(400).collect::<String>())
+                            }
+                            (None, _) => content.chars().take(400).collect::<String>(),
+                        };
+                        Some(format!("- {sender}: {quote_prefix}{body}"))
                     })
                     .collect();
             }
+        }
+        if self.is_shutting_down() || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Vec::new();
         }
         self.store
             .list_cached_messages(conv_id, limit)
             .unwrap_or_default()
             .into_iter()
-            .map(|m| {
-                format!(
-                    "- {}: {}",
-                    m.sender_name,
-                    m.content.chars().take(400).collect::<String>()
-                )
+            .filter_map(|m| {
+                let content = m.content.trim();
+                let att_label = m.attachment.as_ref().map(|a| {
+                    crate::media::format_attachment_label(&a.file_name, &a.mime, a.duration_ms)
+                });
+                if content.is_empty() && att_label.is_none() {
+                    return None;
+                }
+                let quote_prefix = m
+                    .reply_to_preview
+                    .as_ref()
+                    .map(|q| {
+                        if q.deleted {
+                            format!("[回复 {}: (已撤回)] ", q.sender_name)
+                        } else {
+                            let ex: String = q.excerpt.chars().take(80).collect();
+                            format!("[回复 {}: \"{ex}\"] ", q.sender_name)
+                        }
+                    })
+                    .unwrap_or_default();
+                let body = match (att_label, content.is_empty()) {
+                    (Some(lbl), true) => lbl,
+                    (Some(lbl), false) => {
+                        format!("{lbl} {}", content.chars().take(400).collect::<String>())
+                    }
+                    (None, _) => content.chars().take(400).collect::<String>(),
+                };
+                Some(format!("- {}: {quote_prefix}{body}", m.sender_name))
             })
             .collect()
     }
 
+    fn build_direct_initial_context(
+        &self,
+        req: &WakeupRequest,
+        recent_lines: &[String],
+    ) -> Option<String> {
+        let mut s = String::new();
+        let can_view = req
+            .requester_host_role
+            .as_deref()
+            .is_some_and(|r| matches!(r, "owner" | "operator" | "viewer"));
+        let projects = self.store.list_projects().unwrap_or_default();
+        if !projects.is_empty() {
+            s.push_str("## 常用/已登记项目\n");
+            for p in projects.iter().take(20) {
+                let fav = if p.is_favorite { "★ " } else { "" };
+                let path = if can_view { p.path.as_str() } else { "[redacted]" };
+                s.push_str(&format!("- {fav}{} ({path}) id={}\n", p.name, p.id));
+            }
+            s.push('\n');
+        }
+        if can_view {
+            let active = self
+                .store
+                .list_active_subagent_runs(Some(&req.conversation_id))
+                .unwrap_or_default();
+            if !active.is_empty() {
+                s.push_str("## 当前活跃子代理\n");
+                for r in active {
+                    s.push_str(&format!(
+                        "- run_id={} [{}] {} @ {} ({})\n",
+                        r.id, r.status, r.identity_name, r.project_name, r.title
+                    ));
+                }
+                s.push('\n');
+            }
+        }
+        if !recent_lines.is_empty() {
+            s.push_str("## 最近会话消息\n");
+            for line in recent_lines {
+                s.push_str(line);
+                s.push('\n');
+            }
+            s.push('\n');
+        }
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    async fn resolve_referenced_messages(
+        &self,
+        conv_id: &str,
+        ids: &[String],
+    ) -> HashMap<String, (String, String)> {
+        let mut out: HashMap<String, (String, String)> = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let fetch_fn = { self.bridge.lock().unwrap().fetch_messages_by_ids.clone() };
+        if let Some(f) = fetch_fn {
+            if let Some(items) = f(conv_id.to_string(), ids.to_vec()).await {
+                for m in items {
+                    if !m["deleted_at"].is_null() {
+                        continue;
+                    }
+                    let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let sender = m["sender_name"]
+                        .as_str()
+                        .or_else(|| m["sender_username"].as_str())
+                        .unwrap_or("用户")
+                        .to_string();
+                    let content = m["content"].as_str().unwrap_or("").trim().to_string();
+                    if !content.is_empty() {
+                        out.insert(id.to_string(), (sender, content));
+                    }
+                }
+            }
+        }
+        if ids.iter().any(|id| !out.contains_key(id)) {
+            let cached = self
+                .store
+                .list_cached_messages(conv_id, 200)
+                .unwrap_or_default();
+            for cm in cached {
+                if !out.contains_key(&cm.id) && !cm.content.trim().is_empty() {
+                    out.insert(cm.id, (cm.sender_name, cm.content));
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
     fn build_cold_prompt(
         &self,
         cfg: &SupervisorLocalConfig,
         req: &WakeupRequest,
         recent_lines: &[String],
+    ) -> String {
+        self.build_cold_prompt_with_refs(cfg, req, recent_lines, &HashMap::new())
+    }
+
+    fn build_cold_prompt_with_refs(
+        &self,
+        cfg: &SupervisorLocalConfig,
+        req: &WakeupRequest,
+        recent_lines: &[String],
+        resolved_refs: &HashMap<String, (String, String)>,
     ) -> String {
         let mut s = String::new();
         s.push_str("你是本机「机器主管 (Machine Supervisor)」，运行在用户的宿主机上，通过 `chat-supervisor` MCP 工具协调本地子代理完成任务并向用户简洁汇报。\n");
@@ -1591,23 +2392,136 @@ impl SupervisorEngine {
             }
             s.push('\n');
         }
-        s.push_str(&self.build_warm_prompt(req));
+        s.push_str(&self.build_warm_prompt_with_refs(req, resolved_refs));
         s
     }
 
+    #[allow(dead_code)]
     fn build_warm_prompt(&self, req: &WakeupRequest) -> String {
+        self.build_warm_prompt_with_refs(req, &HashMap::new())
+    }
+
+    fn build_warm_prompt_with_refs(
+        &self,
+        req: &WakeupRequest,
+        resolved_refs: &HashMap<String, (String, String)>,
+    ) -> String {
         let mut base = match req.trigger_kind.as_str() {
             "subagent_done" => format!("## 子代理完成事件\n{}\n请整理简洁准确的中文结论回复用户（带上相关 `subagent_run_ids`）。", req.content),
             "approval_resolved" => format!("## 审批结果事件\n{}", req.content),
             "cron" => format!("## 定时唤醒\n{}\n（若无需打扰用户可保持静默，不调用 post_message。）", req.content),
             "delegation" => format!("## 跨机委派任务\n{}", req.content),
-            _ => format!(
-                "## 新消息（{} / {}）\n{}",
-                req.requester_name,
-                req.conv_type,
-                req.content
-            ),
+            _ => {
+                let mut section = format!("## 新消息（{} / {}）\n", req.requester_name, req.conv_type);
+                if let Some(ref q) = req.reply_to_preview {
+                    if q.deleted {
+                        section.push_str(&format!("> 引用回复 {}：（原消息已撤回）\n", q.sender_name));
+                    } else {
+                        let ex: String = q.excerpt.chars().take(200).collect();
+                        section.push_str(&format!("> 引用回复 {}：{ex}\n", q.sender_name));
+                    }
+                }
+                if !req.attachments.is_empty() {
+                    section.push_str("### 附带文件\n");
+                    for att in &req.attachments {
+                        let lbl = crate::media::format_attachment_label(
+                            &att.file_name,
+                            &att.mime,
+                            att.duration_ms,
+                        );
+                        if let Some(ref lp) = att.local_path {
+                            section.push_str(&format!(
+                                "- {lbl} (mime={}, size={}B, local_path={lp})\n",
+                                att.mime, att.size
+                            ));
+                        } else {
+                            section.push_str(&format!(
+                                "- {lbl} (mime={}, size={}B, 未能下载到本地)\n",
+                                att.mime, att.size
+                            ));
+                        }
+                    }
+                }
+                if req.content.trim().is_empty() && !req.attachments.is_empty() {
+                    section.push_str("（用户发送了附件，无附加文字）");
+                } else {
+                    section.push_str(&req.content);
+                }
+                section
+            }
         };
+        if let Some(ref ai_ctx) = req.ai_context {
+            let mut ctx_lines = Vec::new();
+            if let Some(ref pid) = ai_ctx.project_id {
+                let pname = self
+                    .store
+                    .get_project(pid)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.name)
+                    .or_else(|| ai_ctx.project_name.clone())
+                    .unwrap_or_else(|| pid.clone());
+                ctx_lines.push(format!("- 目标项目: {pname} (project_id={pid})"));
+            } else if let Some(ref pname) = ai_ctx.project_name {
+                ctx_lines.push(format!("- 目标项目: {pname}"));
+            }
+            if let Some(ref iid) = ai_ctx.identity_id {
+                let iname = self
+                    .store
+                    .get_identity(iid)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.name)
+                    .or_else(|| ai_ctx.identity_name.clone())
+                    .unwrap_or_else(|| iid.clone());
+                ctx_lines.push(format!("- 指定子代理身份: {iname} (identity_id={iid})"));
+            } else if let Some(ref iname) = ai_ctx.identity_name {
+                ctx_lines.push(format!("- 指定子代理身份: {iname}"));
+            }
+            if let Some(ref m) = ai_ctx.model_override {
+                ctx_lines.push(format!("- 模型覆写: {m}"));
+            }
+            if let Some(ref tl) = ai_ctx.thinking_level {
+                ctx_lines.push(format!("- 思考档位: {tl}"));
+            }
+            if let Some(ref pp) = ai_ctx.permission_policy {
+                ctx_lines.push(format!("- 权限策略: {pp}"));
+            }
+            if !ai_ctx.referenced_message_ids.is_empty() {
+                let need_cache = ai_ctx
+                    .referenced_message_ids
+                    .iter()
+                    .any(|mid| !resolved_refs.contains_key(mid));
+                let cached = if need_cache {
+                    self.store
+                        .list_cached_messages(&req.conversation_id, 200)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let by_id: HashMap<&str, _> =
+                    cached.iter().map(|m| (m.id.as_str(), m)).collect();
+                ctx_lines.push(format!(
+                    "- 引用消息 ({} 条):",
+                    ai_ctx.referenced_message_ids.len()
+                ));
+                for mid in &ai_ctx.referenced_message_ids {
+                    if let Some((sender_name, content)) = resolved_refs.get(mid.as_str()) {
+                        let snippet: String = content.chars().take(400).collect();
+                        ctx_lines.push(format!("  * [{}] {}: {}", mid, sender_name, snippet));
+                    } else if let Some(cm) = by_id.get(mid.as_str()) {
+                        let snippet: String = cm.content.chars().take(400).collect();
+                        ctx_lines.push(format!("  * [{}] {}: {}", mid, cm.sender_name, snippet));
+                    } else {
+                        ctx_lines.push(format!("  * message_id={mid}"));
+                    }
+                }
+            }
+            if !ctx_lines.is_empty() {
+                base.push_str("\n\n## 用户指定的执行上下文（请优先遵守）\n");
+                base.push_str(&ctx_lines.join("\n"));
+            }
+        }
         if self.store.identities_stale_for(&req.conversation_id) {
             base.push_str("\n\n（提示：本机子代理身份或模型档位配置已更新，派发前请重新调用 `list_identities` 获取最新配置。）");
         }
@@ -1626,15 +2540,36 @@ impl SupervisorEngine {
             .ok_or_else(|| "缺少 prompt".to_string())?
             .to_string();
 
-        // 1. 解析身份（按 identity_id 或 identity_name；显式传入但查不到时严禁静默降级为裸派发）
-        let req_identity_id = args["identity_id"]
+        // 1. 解析身份（按 identity_id 或 identity_name；仅当两者都未显式传入时回退到用户勾选的 ai_context）
+        let explicit_identity_id = args["identity_id"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let req_identity_name = args["identity_name"]
+        let explicit_identity_name = args["identity_name"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let (req_identity_id, req_identity_name) =
+            if explicit_identity_id.is_some() || explicit_identity_name.is_some() {
+                (explicit_identity_id, explicit_identity_name)
+            } else {
+                let ctx_id = ctx
+                    .ai_context
+                    .as_ref()
+                    .and_then(|c| c.identity_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ctx_name = if ctx_id.is_some() {
+                    None
+                } else {
+                    ctx.ai_context
+                        .as_ref()
+                        .and_then(|c| c.identity_name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                (ctx_id, ctx_name)
+            };
         let identity: Option<SubagentIdentity> = if let Some(iid) = req_identity_id {
             match self.store.get_identity(iid)? {
                 Some(it) => {
@@ -1757,8 +2692,29 @@ impl SupervisorEngine {
             }]
         };
 
-        // 3. 解析项目目录并提前执行一次目录安全门控（目录违规跨档位不可恢复，直接 400 拒绝）
-        let (project_name, cwd_path) = self.resolve_project_cwd(&args)?;
+        // 3. 解析项目目录并提前执行一次目录安全门控（缺省时回退到用户勾选的 ai_context.project_id/project_name）
+        let mut proj_args = args.clone();
+        if proj_args["project_id"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            && proj_args["project_name"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            && proj_args["cwd"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            if let Some(ref ai_ctx) = ctx.ai_context {
+                if let Some(obj) = proj_args.as_object_mut() {
+                    if let Some(ref pid) = ai_ctx.project_id {
+                        obj.insert("project_id".into(), json!(pid));
+                    } else if let Some(ref pname) = ai_ctx.project_name {
+                        obj.insert("project_name".into(), json!(pname));
+                    }
+                }
+            }
+        }
+        let (project_name, cwd_path) = self.resolve_project_cwd(&proj_args)?;
         self.check_cwd_exec(&cwd_path)
             .map_err(|e| e.to_string())?;
         // 裸派发（单 Agent 无身份）沿用原有同步启动校验，保持即时反馈
@@ -1797,16 +2753,23 @@ impl SupervisorEngine {
             .map(|i| i.permission_policy.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto_read".into());
-        let requested_policy = args["permission_policy"]
+        let user_turn_policy = ctx
+            .ai_context
+            .as_ref()
+            .and_then(|c| c.permission_policy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tool_requested_policy = args["permission_policy"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        // 权限策略只能收紧、绝不允许模型放宽超过身份配置（ask < auto_read < allow_all）。
-        let mut perm_policy = clamp_permission_policy(requested_policy, &identity_policy);
-        // 安全降级：仅当本地 allow_all_local 开启时允许 allow_all
-        if perm_policy == "allow_all" && !local_policy.allow_all_local {
-            perm_policy = "auto_read".into();
-        }
+        // 合并本地策略、身份策略、用户本轮选择（硬上限）与工具请求，取最严格的一项（ask < auto_read < allow_all）。
+        let perm_policy = resolve_effective_permission_policy(
+            local_policy.allow_all_local,
+            &identity_policy,
+            user_turn_policy,
+            tool_requested_policy,
+        );
         let identity_name = identity
             .as_ref()
             .map(|i| i.name.clone())
@@ -1873,10 +2836,12 @@ impl SupervisorEngine {
             started_at: now.clone(),
             finished_at: None,
             updated_at: now,
+            status_rev: 0,
         };
+        let mut run = run;
         let initial_profile_id = run.profile_id.clone();
         let initial_profile_name = run.profile_name.clone();
-        self.store.upsert_subagent_run(&run)?;
+        self.store.upsert_subagent_run_monotone(&mut run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
         // 记录首条 user prompt turn
@@ -1900,10 +2865,14 @@ impl SupervisorEngine {
             .map(|i| i.custom_mcp_servers.clone())
             .unwrap_or_default();
 
+        let (forwarded_files, forwarded_attachments) =
+            self.collect_subagent_media(&ctx, Some(&args));
         self.launch_subagent_task(
             run,
             queue,
             full_prompt,
+            forwarded_files,
+            forwarded_attachments,
             perm_policy,
             base_branch,
             custom_mcp,
@@ -1961,10 +2930,38 @@ impl SupervisorEngine {
         thinking_override: Option<String>,
         ctx_opt: Option<ToolCallContext>,
     ) -> Result<Value, String> {
-        let mut run = self
-            .store
-            .get_subagent_run(run_id)?
-            .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
+        self.followup_subagent_with_media(
+            run_id,
+            prompt,
+            profile_id,
+            profile_name,
+            no_fallback,
+            model_override,
+            thinking_override,
+            ctx_opt,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn followup_subagent_with_media(
+        self: &Arc<Self>,
+        run_id: &str,
+        prompt: &str,
+        profile_id: Option<String>,
+        profile_name: Option<String>,
+        no_fallback: bool,
+        model_override: Option<String>,
+        thinking_override: Option<String>,
+        ctx_opt: Option<ToolCallContext>,
+        media_args: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut run = match ctx_opt.as_ref() {
+            Some(ctx) => crate::guardrails::load_scoped_subagent_run(&self.store, ctx, run_id)?,
+            None => self.store.get_subagent_run(run_id)?,
+        }
+        .ok_or_else(|| format!("未找到子代理：{run_id}"))?;
         if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
             return Err("该子代理仍在运行中，请等待完成或先取消后再追问".into());
         }
@@ -2112,7 +3109,7 @@ impl SupervisorEngine {
         run.error_text = None;
         run.finished_at = None;
         run.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_subagent_run(&run)?;
+        self.store.upsert_subagent_run_monotone(&mut run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
         let seq = self.store.next_subagent_turn_seq(run_id)?;
@@ -2130,14 +3127,23 @@ impl SupervisorEngine {
         self.emit_local(json!({ "type": "subagent_turn", "run_id": run_id, "turn": turn }));
 
         let local_policy = self.store.local_policy().unwrap_or_default();
-        let mut perm_policy = identity
+        let identity_policy = identity
             .as_ref()
-            .map(|i| i.permission_policy.clone())
+            .map(|i| i.permission_policy.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto_read".into());
-        if perm_policy == "allow_all" && !local_policy.allow_all_local {
-            perm_policy = "auto_read".into();
-        }
+        let user_turn_policy = ctx_opt
+            .as_ref()
+            .and_then(|c| c.ai_context.as_ref())
+            .and_then(|a| a.permission_policy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let perm_policy = resolve_effective_permission_policy(
+            local_policy.allow_all_local,
+            &identity_policy,
+            user_turn_policy,
+            None,
+        );
         let custom_mcp = identity
             .map(|i| i.custom_mcp_servers)
             .unwrap_or_default();
@@ -2151,12 +3157,18 @@ impl SupervisorEngine {
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: self.host_id(),
+            attachments: Vec::new(),
+            ai_context: None,
         });
+        let (forwarded_files, forwarded_attachments) =
+            self.collect_subagent_media(&ctx, media_args.as_ref());
         let selected_profile_name = run.profile_name.clone();
         self.launch_subagent_task(
             run,
             queue,
             launch_prompt,
+            forwarded_files,
+            forwarded_attachments,
             perm_policy,
             None,
             custom_mcp,
@@ -2232,16 +3244,36 @@ impl SupervisorEngine {
     }
 
     pub fn cancel_subagent(&self, run_id: &str, reason: Option<&str>) -> Result<(), String> {
+        self.cancel_subagent_scoped(run_id, reason, None)
+    }
+
+    pub fn cancel_subagent_scoped(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+        ctx_opt: Option<&ToolCallContext>,
+    ) -> Result<(), String> {
+        let run_opt = match ctx_opt {
+            Some(ctx) => {
+                let Some(run) =
+                    crate::guardrails::load_scoped_subagent_run(&self.store, ctx, run_id)?
+                else {
+                    return Err(format!("未找到子代理：{run_id}"));
+                };
+                Some(run)
+            }
+            None => self.store.get_subagent_run(run_id)?,
+        };
         if let Some(tx) = self.active_subagent_cancels.lock().unwrap().get(run_id) {
             let _ = tx.send(true);
         }
-        if let Some(mut run) = self.store.get_subagent_run(run_id)? {
+        if let Some(mut run) = run_opt {
             if matches!(run.status.as_str(), "pending" | "running" | "waiting_approval") {
                 run.status = "cancelled".into();
                 run.error_text = Some(reason.unwrap_or("已取消").to_string());
                 run.finished_at = Some(Utc::now().to_rfc3339());
                 run.updated_at = Utc::now().to_rfc3339();
-                let _ = self.store.upsert_subagent_run(&run);
+                let _ = self.store.upsert_subagent_run_monotone(&mut run);
                 self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                 self.push_remote_run_status(&run);
             }
@@ -2314,7 +3346,10 @@ impl SupervisorEngine {
                     appr.id, appr.tool_title, appr.command_preview, actor, decision
                 ),
                 reply_to_id: None,
+                reply_to_preview: None,
+                attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             });
         }
         Ok(Some(appr))
@@ -2439,12 +3474,134 @@ impl SupervisorEngine {
         }
     }
 
+    fn collect_subagent_media(
+        &self,
+        ctx: &ToolCallContext,
+        args: Option<&Value>,
+    ) -> (Vec<String>, Vec<AttachmentPayload>) {
+        self.collect_subagent_media_with_limits(
+            ctx,
+            args,
+            crate::media::MAX_SUBAGENT_FILES,
+            crate::media::MAX_SUBAGENT_ATTACHMENTS,
+            crate::media::MAX_SUBAGENT_TOTAL_ATTACHMENT_BYTES,
+        )
+    }
+
+    fn collect_subagent_media_with_limits(
+        &self,
+        ctx: &ToolCallContext,
+        args: Option<&Value>,
+        max_files: usize,
+        max_attachments: usize,
+        max_total_bytes: u64,
+    ) -> (Vec<String>, Vec<AttachmentPayload>) {
+        let mut files: Vec<String> = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        if let Some(arr) = args.and_then(|a| a.get("files")).and_then(Value::as_array) {
+            for item in arr {
+                if files.len() >= max_files {
+                    break;
+                }
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if seen_files.insert(s.to_owned()) {
+                    files.push(s.to_owned());
+                }
+            }
+        }
+
+        let mut attachments: Vec<AttachmentPayload> = Vec::new();
+        if max_attachments == 0 {
+            return (files, attachments);
+        }
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut total_bytes: u64 = 0;
+
+        let mut try_push_attachment = |candidate: &StagedAttachment| -> bool {
+            if attachments.len() >= max_attachments {
+                return false;
+            }
+            let Some(local) = candidate.local_path.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return true;
+            };
+            let dedupe_key =
+                std::fs::canonicalize(local).unwrap_or_else(|_| PathBuf::from(local));
+            if !seen_paths.insert(dedupe_key) {
+                return true;
+            }
+            let remaining = max_total_bytes.saturating_sub(total_bytes);
+            if let Some((payload, raw_len)) =
+                crate::media::load_attachment_payload_with_budget(candidate, remaining)
+            {
+                total_bytes = total_bytes.saturating_add(raw_len);
+                attachments.push(payload);
+            }
+            attachments.len() < max_attachments
+        };
+
+        let explicit_atts = args
+            .and_then(|a| a.get("attachments"))
+            .and_then(Value::as_array);
+        if let Some(arr) = explicit_atts {
+            for item in arr {
+                let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(matched) = ctx.attachments.iter().find(|a| {
+                    a.local_path.as_deref() == Some(raw)
+                        || a.attachment_id.as_deref() == Some(raw)
+                        || a.file_name == raw
+                }) {
+                    if !try_push_attachment(matched) {
+                        break;
+                    }
+                    continue;
+                }
+                if let Ok(valid_path) = crate::media::validate_outbound_file_path(&self.store, raw) {
+                    let staged = StagedAttachment {
+                        attachment_id: None,
+                        file_name: valid_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment")
+                            .to_string(),
+                        mime: crate::media::guess_mime_from_path(&valid_path),
+                        size: std::fs::metadata(&valid_path).map(|m| m.len() as i64).unwrap_or(0),
+                        width: None,
+                        height: None,
+                        duration_ms: None,
+                        local_path: Some(valid_path.to_string_lossy().into_owned()),
+                    };
+                    if !try_push_attachment(&staged) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let forward_flag = args
+                .and_then(|a| a.get("forward_attachments"))
+                .and_then(Value::as_bool);
+            if forward_flag != Some(false) {
+                for att in &ctx.attachments {
+                    if !try_push_attachment(att) {
+                        break;
+                    }
+                }
+            }
+        }
+        (files, attachments)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_subagent_task(
         self: &Arc<Self>,
         mut run: SubagentRun,
         queue: Vec<AttemptSpec>,
         prompt: String,
+        files: Vec<String>,
+        attachments: Vec<AttachmentPayload>,
         perm_policy: String,
         base_branch: Option<String>,
         custom_mcp: Vec<CustomMcpServer>,
@@ -2512,8 +3669,9 @@ impl SupervisorEngine {
             let (base_commit, base_dirty) = snapshot_git_baseline(&exec_dir);
             run.baseline_commit = base_commit;
             run.baseline_dirty_files = base_dirty.clone();
+            run.updated_at = Utc::now().to_rfc3339();
             sync_bound_source_server_id(&eng.store, &mut run);
-            let _ = eng.store.upsert_subagent_run(&run);
+            let _ = eng.store.upsert_subagent_run_monotone(&mut run);
 
             // `remote_seq` 跨 attempt 单调递增，避免远程 100ms 限频订阅端序号回退/丢帧。
             let mut remote_seq = 0i64;
@@ -2574,7 +3732,7 @@ impl SupervisorEngine {
                 });
                 run.updated_at = Utc::now().to_rfc3339();
                 sync_bound_source_server_id(&eng.store, &mut run);
-                let _ = eng.store.upsert_subagent_run(&run);
+                let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                 eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                 eng.push_remote_run_status(&run);
 
@@ -2800,8 +3958,8 @@ impl SupervisorEngine {
                     thinking_level: run.thinking_requested.clone(),
                     permission_policy: perm_policy.clone(),
                     text: prompt.clone(),
-                    files: Vec::new(),
-                    attachments: Vec::new(),
+                    files: files.clone(),
+                    attachments: attachments.clone(),
                     supervisor_mode: false,
                     isolate_default_customizations: false,
                     wakeup_id: None,
@@ -2901,13 +4059,15 @@ impl SupervisorEngine {
                         && pending_perms.lock().unwrap().is_empty()
                     {
                         run.status = "running".into();
+                        run.updated_at = Utc::now().to_rfc3339();
                     }
                     // 拦截真实生效 thinking_level
                     if kind == "thinking_applied" {
                         if let Some(act) = ev["actual"].as_str().filter(|s| !s.is_empty()) {
                             run.thinking_actual = act.to_string();
+                            run.updated_at = Utc::now().to_rfc3339();
                             sync_bound_source_server_id(&eng.store, &mut run);
-                            let _ = eng.store.upsert_subagent_run(&run);
+                            let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                             eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                             eng.push_remote_run_status(&run);
                         }
@@ -2980,7 +4140,8 @@ impl SupervisorEngine {
                             .insert(appr_id.clone(), wtx);
                         let _ = eng.store.upsert_approval(&appr);
                         run.status = "waiting_approval".into();
-                        let _ = eng.store.upsert_subagent_run(&run);
+                        run.updated_at = Utc::now().to_rfc3339();
+                        let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                         eng.push_remote_run_status(&run);
                         eng.notify_approval_created(appr).await;
@@ -3040,10 +4201,14 @@ impl SupervisorEngine {
                                     attempt_index,
                                     &Utc::now().to_rfc3339(),
                                 ) {
-                                    eng_wait.emit_local(
-                                        json!({ "type": "subagent_upserted", "run": r }),
-                                    );
-                                    eng_wait.push_remote_run_status(&r);
+                                    if !done_flag.load(Ordering::Acquire)
+                                        && active_ref.load(Ordering::Acquire) == attempt_index
+                                    {
+                                        eng_wait.emit_local(
+                                            json!({ "type": "subagent_upserted", "run": r }),
+                                        );
+                                        eng_wait.push_remote_run_status(&r);
+                                    }
                                 }
                             }
                         });
@@ -3059,8 +4224,9 @@ impl SupervisorEngine {
                         if let Some(act) = sr.thinking_actual.filter(|s| !s.is_empty()) {
                             run.thinking_actual = act;
                         }
+                        run.updated_at = Utc::now().to_rfc3339();
                         sync_bound_source_server_id(&eng.store, &mut run);
-                        let _ = eng.store.upsert_subagent_run(&run);
+                        let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                     }
                     for turn in delta.upserted_turns {
                         if turn.role == "tool_call" {
@@ -3303,7 +4469,7 @@ impl SupervisorEngine {
         run.finished_at = Some(now.clone());
         run.updated_at = now;
         sync_bound_source_server_id(&self.store, &mut run);
-        let _ = self.store.upsert_subagent_run(&run);
+        let _ = self.store.upsert_subagent_run_monotone(&mut run);
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
         if self.remote_stream_subs.lock().unwrap().contains(&run.id) {
             if let Some(f) = self.bridge.lock().unwrap().on_remote_stream.clone() {
@@ -3395,7 +4561,10 @@ impl SupervisorEngine {
                 requester_host_role: ctx.requester_host_role.clone(),
                 content: body,
                 reply_to_id: run.source_server_msg_id.clone(),
+                reply_to_preview: None,
+                attachments: Vec::new(),
                 extra_subagent_refs: vec![run.id.clone()],
+                ai_context: None,
             });
         }
     }
@@ -3612,11 +4781,18 @@ impl SupervisorEngine {
         }
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
+        let _ = self.store.disable_expired_schedules(&now_iso);
         let Ok(due) = self.store.list_due_schedules(&now_iso) else {
             return 0;
         };
         let mut fired = 0;
         for mut s in due {
+            if crate::guardrails::is_schedule_expired(&s, now) {
+                s.enabled = false;
+                s.updated_at = now_iso.clone();
+                let _ = self.store.upsert_schedule(&s);
+                continue;
+            }
             s.run_count += 1;
             s.last_run_at = Some(now_iso.clone());
             s.updated_at = now_iso.clone();
@@ -3636,7 +4812,10 @@ impl SupervisorEngine {
                 requester_host_role: Some("owner".into()),
                 content: s.prompt.clone(),
                 reply_to_id: None,
+                reply_to_preview: None,
+                attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             });
             fired += 1;
         }
@@ -3645,7 +4824,9 @@ impl SupervisorEngine {
 }
 
 fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
-    if s.max_runs.is_some_and(|m| s.run_count >= m) {
+    if crate::guardrails::is_schedule_expired(s, now)
+        || s.max_runs.is_some_and(|m| s.run_count >= m)
+    {
         s.enabled = false;
         return;
     }
@@ -3654,7 +4835,9 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
             s.enabled = false;
         }
         "interval" => {
-            let secs = s.interval_secs.unwrap_or(60).max(30);
+            let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
+            let secs = s.interval_secs.unwrap_or(min_secs).max(min_secs);
+            s.interval_secs = Some(secs);
             s.next_run_at = (now + ChronoDuration::seconds(secs)).to_rfc3339();
         }
         "cron" => {
@@ -3673,9 +4856,28 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
             s.enabled = false;
         }
     }
+    if s.enabled {
+        if let Some(exp) = s
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if crate::guardrails::rfc3339_lte(exp, &s.next_run_at) {
+                s.enabled = false;
+            }
+        }
+    }
 }
 
-fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> String {
+/// 合并本地策略、身份策略、用户本轮选择与工具显式请求，取最严格的一项（ask < auto_read < allow_all）。
+/// 任何未知或空值都会被忽略，绝不允许借未知值放宽权限。
+fn resolve_effective_permission_policy(
+    allow_all_local: bool,
+    identity_policy: &str,
+    user_turn_policy: Option<&str>,
+    tool_requested_policy: Option<&str>,
+) -> String {
     fn rank(p: &str) -> u8 {
         match p {
             "ask" => 0,
@@ -3684,22 +4886,29 @@ fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> St
             _ => 1,
         }
     }
-    let id_norm = match identity_policy {
-        "ask" | "auto_read" | "allow_all" => identity_policy,
-        _ => "auto_read",
-    };
-    let Some(req) = requested else {
-        return id_norm.to_string();
-    };
-    let req_norm = match req {
-        "ask" | "auto_read" | "allow_all" => req,
-        _ => return id_norm.to_string(),
-    };
-    if rank(req_norm) <= rank(id_norm) {
-        req_norm.to_string()
-    } else {
-        id_norm.to_string()
+    fn parse_valid(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "ask" => Some("ask"),
+            "auto_read" => Some("auto_read"),
+            "allow_all" => Some("allow_all"),
+            _ => None,
+        }
     }
+    let mut effective = parse_valid(identity_policy).unwrap_or("auto_read");
+    if !allow_all_local && rank(effective) > rank("auto_read") {
+        effective = "auto_read";
+    }
+    if let Some(u) = user_turn_policy.and_then(parse_valid) {
+        if rank(u) < rank(effective) {
+            effective = u;
+        }
+    }
+    if let Some(t) = tool_requested_policy.and_then(parse_valid) {
+        if rank(t) < rank(effective) {
+            effective = t;
+        }
+    }
+    effective.to_string()
 }
 
 fn sync_bound_source_server_id(store: &HostStore, run: &mut SubagentRun) {
@@ -4304,6 +5513,7 @@ rl.on('line', (line) => {
                 content: "first".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4332,6 +5542,7 @@ rl.on('line', (line) => {
                 content: "second".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4419,6 +5630,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4475,6 +5687,7 @@ rl.on('line', (line) => {{
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -4532,6 +5745,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -4603,6 +5817,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await;
         let runs = eng.store.list_brain_runs(Some("c-wf"), 10).unwrap();
@@ -4658,6 +5873,7 @@ rl.on('line', (line) => {
                 content: "hi".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await;
         let runs2 = eng.store.list_brain_runs(Some("c-wcf"), 10).unwrap();
@@ -4729,6 +5945,7 @@ rl.on('line', (line) => {{
                 content: "try".into(),
                 reply_to_id: None,
                 extra_subagent_refs: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4994,6 +6211,7 @@ rl.on('line', (line) => {{
             content: "帮我改后端".into(),
             reply_to_id: None,
             extra_subagent_refs: vec![],
+            ..Default::default()
         };
         let cold = eng.build_cold_prompt(&SupervisorLocalConfig::default(), &req, &[]);
         assert!(!cold.contains("## 可用子代理身份"));
@@ -5017,6 +6235,8 @@ rl.on('line', (line) => {{
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
+            attachments: Vec::new(),
+            ai_context: None,
         };
         let err_missing = eng
             .spawn_subagent_from_tool(
@@ -5292,6 +6512,8 @@ rl.on('line', (line) => {
             requester_host_role: Some("owner".into()),
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
+            attachments: Vec::new(),
+            ai_context: None,
         };
         let wait_run = |eng: Arc<SupervisorEngine>, rid: String| async move {
             for _ in 0..250 {
@@ -5656,6 +6878,1802 @@ rl.on('line', (line) => {
         assert_eq!(eng.store.get_identity("id-nomcp").unwrap().unwrap().custom_mcp_servers.len(), 1);
 
         eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multimodal_history_and_prompts_preserve_captionless_attachments_and_quotes() {
+        let dir = std::env::temp_dir().join(format!("chat-sup-mm-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let img_path = crate::media::stage_bytes(
+            &store.data_dir,
+            "screen.png",
+            b"\x89PNG\r\n\x1a\nimg",
+        )
+        .unwrap();
+        let staged_img = crate::store::StagedAttachment {
+            attachment_id: Some("att-1".into()),
+            file_name: "screen.png".into(),
+            mime: "image/png".into(),
+            size: 11,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(img_path.to_string_lossy().into_owned()),
+        };
+        let pdf_path = crate::media::stage_bytes(
+            &store.data_dir,
+            "spec.pdf",
+            b"%PDF-1.4",
+        )
+        .unwrap();
+        let staged_pdf = crate::store::StagedAttachment {
+            attachment_id: Some("att-2".into()),
+            file_name: "spec.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 8,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(pdf_path.to_string_lossy().into_owned()),
+        };
+
+        let quote = crate::store::QuotedMessagePreview {
+            message_id: "msg-prev".into(),
+            seq: 0,
+            sender_name: "Alice".into(),
+            excerpt: "请看这张架构图".into(),
+            kind: "image".into(),
+            deleted: false,
+        };
+
+        store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "sm-1".into(),
+                conversation_id: "conv-mm".into(),
+                seq: 1,
+                sender_id: "u1".into(),
+                sender_name: "Bob".into(),
+                content: "".into(),
+                attachment: Some(staged_img.clone()),
+                reply_to_preview: Some(quote.clone()),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        let eng = SupervisorEngine::new(store.clone());
+        let lines = eng.fetch_recent_lines("conv-mm", 20).await;
+        assert_eq!(lines.len(), 1, "captionless attachment must not be filtered out");
+        assert!(lines[0].contains("[图片: screen.png]"), "line={}", lines[0]);
+        assert!(lines[0].contains("回复 Alice"), "line={}", lines[0]);
+
+        let req = WakeupRequest {
+            conversation_id: "conv-mm".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "user_message".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: Some("sm-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Bob".into(),
+            requester_host_role: Some("owner".into()),
+            content: "".into(),
+            reply_to_id: Some("msg-prev".into()),
+            reply_to_preview: Some(quote),
+            attachments: vec![staged_img.clone()],
+            extra_subagent_refs: Vec::new(),
+            ai_context: None,
+        };
+        let warm = eng.build_warm_prompt(&req);
+        assert!(warm.contains("引用回复 Alice"), "warm={warm}");
+        assert!(warm.contains("screen.png"), "warm={warm}");
+        let cfg = SupervisorLocalConfig::default();
+        let cold = eng.build_cold_prompt(&cfg, &req, &lines);
+        assert!(cold.contains("引用回复 Alice"), "cold={cold}");
+        assert!(cold.contains("screen.png"), "cold={cold}");
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-mm".into(),
+            conversation_id: "conv-mm".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: Some("sm-1".into()),
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            conv_type: "dm".into(),
+            trigger_kind: "user_message".into(),
+            host_id: "h-1".into(),
+            attachments: vec![staged_img.clone(), staged_pdf.clone()],
+            ai_context: None,
+        };
+        let (files, payloads) = eng.collect_subagent_media(&ctx, Some(&json!({})));
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0].file_name, "screen.png");
+        assert_eq!(payloads[1].file_name, "spec.pdf");
+        assert!(files.is_empty());
+
+        // forward_attachments: false suppresses implicit context attachment forwarding
+        let (files_off, payloads_off) = eng.collect_subagent_media(
+            &ctx,
+            Some(&json!({ "forward_attachments": false, "files": ["src/lib.rs"] })),
+        );
+        assert_eq!(files_off, vec!["src/lib.rs".to_string()]);
+        assert!(payloads_off.is_empty());
+
+        // explicit attachments selects only the named attachment
+        let (files_sel, payloads_sel) = eng.collect_subagent_media(
+            &ctx,
+            Some(&json!({ "attachments": ["spec.pdf"] })),
+        );
+        assert!(files_sel.is_empty());
+        assert_eq!(payloads_sel.len(), 1);
+        assert_eq!(payloads_sel[0].file_name, "spec.pdf");
+
+        // Dedup, count limit, and total byte budget enforced before reading
+        let small_a = crate::media::stage_bytes(&dir, "a.txt", b"123456").unwrap(); // 6 bytes
+        let big_b = crate::media::stage_bytes(&dir, "b.txt", b"12345678901234567890").unwrap(); // 20 bytes
+        let small_c = crate::media::stage_bytes(&dir, "c.txt", b"1234").unwrap(); // 4 bytes
+        let small_d = crate::media::stage_bytes(&dir, "d.txt", b"12").unwrap(); // 2 bytes
+        let make_att = |name: &str, p: &std::path::Path, size: i64| StagedAttachment {
+            attachment_id: None,
+            file_name: name.into(),
+            mime: "text/plain".into(),
+            size,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(p.to_string_lossy().into_owned()),
+        };
+        let budget_ctx = ToolCallContext {
+            attachments: vec![
+                make_att("a.txt", &small_a, 6),
+                make_att("a.txt", &small_a, 6), // duplicate path
+                make_att("b.txt", &big_b, 20),  // exceeds remaining budget (10 - 6 = 4)
+                make_att("c.txt", &small_c, 4), // fits exactly (6 + 4 = 10)
+                make_att("d.txt", &small_d, 2), // exceeds remaining budget (0)
+            ],
+            ..ctx.clone()
+        };
+        let (dedup_files, budgeted_payloads) = eng.collect_subagent_media_with_limits(
+            &budget_ctx,
+            Some(&json!({ "files": ["a.rs", "a.rs", "b.rs", "c.rs"] })),
+            2,  // max_files
+            8,  // max_attachments
+            10, // max_total_bytes
+        );
+        assert_eq!(dedup_files, vec!["a.rs".to_string(), "b.rs".to_string()]);
+        assert_eq!(budgeted_payloads.len(), 2);
+        assert_eq!(budgeted_payloads[0].file_name, "a.txt");
+        assert_eq!(budgeted_payloads[1].file_name, "c.txt");
+
+        // Count cap stops before reading further attachments
+        let (_, capped_payloads) = eng.collect_subagent_media_with_limits(
+            &budget_ctx,
+            Some(&json!({})),
+            10,
+            1,   // max_attachments = 1
+            100, // plenty of byte budget
+        );
+        assert_eq!(capped_payloads.len(), 1);
+        assert_eq!(capped_payloads[0].file_name, "a.txt");
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sequential_permission_requests_advance_subagent_updated_at() {
+        use crate::auth::{ExecConfirmRequest, HostCallbacks};
+        use crate::store::IdentityProfileBinding;
+
+        if !node_available() {
+            return;
+        }
+
+        struct CaptureCallbacks {
+            upserts: Arc<Mutex<Vec<(String, String, u64)>>>,
+            approvals: Arc<Mutex<Vec<String>>>,
+        }
+        impl HostCallbacks for CaptureCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                match event["type"].as_str() {
+                    Some("subagent_upserted") => {
+                        if let (Some(st), Some(ts), Some(rev)) = (
+                            event["run"]["status"].as_str(),
+                            event["run"]["updated_at"].as_str(),
+                            event["run"]["status_rev"].as_u64(),
+                        ) {
+                            self.upserts
+                                .lock()
+                                .unwrap()
+                                .push((st.to_string(), ts.to_string(), rev));
+                        }
+                    }
+                    Some("approval_created") => {
+                        if let Some(id) = event["approval"]["id"].as_str() {
+                            self.approvals.lock().unwrap().push(id.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn confirm_exec(&self, _req: ExecConfirmRequest) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let (dir, eng) = temp_engine("seq-appr");
+        let work_dir = dir.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let upserts: Arc<Mutex<Vec<(String, String, u64)>>> = Default::default();
+        let approvals: Arc<Mutex<Vec<String>>> = Default::default();
+        *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureCallbacks {
+            upserts: upserts.clone(),
+            approvals: approvals.clone(),
+        }));
+
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+const curSession = 'sess-seq-appr-' + process.pid;
+let promptId = null;
+let step = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === 901 && step === 1) {
+    step = 2;
+    setTimeout(() => {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: 902, method: 'session/request_permission',
+        params: {
+          sessionId: curSession,
+          toolCall: { toolCallId: 'tc-perm-2', kind: 'execute', title: 'rm -rf demo-2', locations: [] },
+          options: [
+            { optionId: 'allow', kind: 'allow_once' },
+            { optionId: 'deny', kind: 'reject_once' }
+          ]
+        }
+      }));
+    }, 15);
+    return;
+  }
+  if (msg.id === 902 && step === 2) {
+    step = 3;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: curSession, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'both approved' } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }));
+    return;
+  }
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: curSession } }));
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    step = 1;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 901, method: 'session/request_permission',
+      params: {
+        sessionId: curSession,
+        toolCall: { toolCallId: 'tc-perm-1', kind: 'execute', title: 'rm -rf demo-1', locations: [] },
+        options: [
+          { optionId: 'allow', kind: 'allow_once' },
+          { optionId: 'deny', kind: 'reject_once' }
+        ]
+      }
+    }));
+  } else if (msg.id !== undefined) {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  }
+});
+"#;
+        let cmd = write_fake_acp_script(&dir, "fake_seq_appr.cjs", script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-seq-appr".into(),
+                preset: "codex".into(),
+                name: "SeqAppr".into(),
+                cmd,
+                supports_mcp: true,
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-seq-appr".into(),
+                name: "SeqApprProfile".into(),
+                agent_id: "ag-seq-appr".into(),
+                model: "gpt-test".into(),
+                thinking_level: "medium".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-seq-appr".into(),
+                name: "连续审批测试".into(),
+                mode: "read".into(),
+                permission_policy: "ask".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-seq-appr".into(),
+                    preference: "".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let now_proj = Utc::now().to_rfc3339();
+        eng.store
+            .upsert_project(&crate::store::Project {
+                id: "proj-seq-appr".into(),
+                name: "seq-appr-repo".into(),
+                path: work_dir.to_string_lossy().into_owned(),
+                description: "test".into(),
+                is_favorite: false,
+                created_at: now_proj.clone(),
+                updated_at: now_proj,
+            })
+            .unwrap();
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-seq-appr".into(),
+            conversation_id: "conv-seq-appr".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cmsg-seq-appr".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: eng.host_id(),
+            attachments: Vec::new(),
+            ai_context: None,
+        };
+
+        let resp = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({
+                    "prompt": "run two commands",
+                    "identity_name": "连续审批测试",
+                    "cwd": work_dir.to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = resp["run_id"].as_str().unwrap().to_string();
+
+        // Wait for approval #1
+        let deadline1 = Instant::now() + Duration::from_secs(10);
+        let appr1_id = loop {
+            if let Some(id) = approvals.lock().unwrap().first().cloned() {
+                break id;
+            }
+            if Instant::now() >= deadline1 {
+                let r = eng.store.get_subagent_run(&run_id).unwrap();
+                panic!(
+                    "timed out waiting for approval #1; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eng.apply_approval_decision(&appr1_id, "allow_once", Some("owner"))
+            .unwrap();
+
+        // Wait for approval #2
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        let appr2_id = loop {
+            if let Some(id) = approvals.lock().unwrap().get(1).cloned() {
+                break id;
+            }
+            if Instant::now() >= deadline2 {
+                let r = eng.store.get_subagent_run(&run_id).unwrap();
+                panic!(
+                    "timed out waiting for approval #2; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eng.apply_approval_decision(&appr2_id, "allow_once", Some("owner"))
+            .unwrap();
+
+        // Wait for completion
+        let deadline3 = Instant::now() + Duration::from_secs(10);
+        let final_run = loop {
+            let r = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+            if r.status == "completed" || r.status == "failed" {
+                break r;
+            }
+            if Instant::now() >= deadline3 {
+                panic!(
+                    "timed out waiting for completion; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_run.status, "completed");
+
+        let events = upserts.lock().unwrap().clone();
+        // Verify we observed: running -> waiting_approval -> running -> waiting_approval -> ... -> completed
+        // with strictly increasing status_rev on every transition.
+        let mut waiting_indices = Vec::new();
+        for (i, (st, _, _)) in events.iter().enumerate() {
+            if st == "waiting_approval" {
+                waiting_indices.push(i);
+            }
+        }
+        assert_eq!(
+            waiting_indices.len(),
+            2,
+            "expected 2 waiting_approval transitions, got events: {events:?}"
+        );
+        let first_wait_idx = waiting_indices[0];
+        let second_wait_idx = waiting_indices[1];
+        let resumed_running_idx = ((first_wait_idx + 1)..second_wait_idx)
+            .find(|&i| events[i].0 == "running")
+            .expect("expected a resumed running event between the two waiting_approval events");
+        let completed_idx = events
+            .iter()
+            .rposition(|(st, _, _)| st == "completed")
+            .expect("expected completed event");
+
+        let first_wait_ts = chrono::DateTime::parse_from_rfc3339(&events[first_wait_idx].1).unwrap();
+        let resumed_running_ts =
+            chrono::DateTime::parse_from_rfc3339(&events[resumed_running_idx].1).unwrap();
+        let second_wait_ts =
+            chrono::DateTime::parse_from_rfc3339(&events[second_wait_idx].1).unwrap();
+        let completed_ts = chrono::DateTime::parse_from_rfc3339(&events[completed_idx].1).unwrap();
+
+        assert!(
+            resumed_running_ts > first_wait_ts,
+            "resumed running updated_at ({}) must be > first waiting_approval ({})",
+            events[resumed_running_idx].1,
+            events[first_wait_idx].1
+        );
+        assert!(
+            second_wait_ts > resumed_running_ts,
+            "second waiting_approval updated_at ({}) must be > resumed running ({})",
+            events[second_wait_idx].1,
+            events[resumed_running_idx].1
+        );
+        assert!(
+            completed_ts > second_wait_ts,
+            "completed updated_at ({}) must be > second waiting_approval ({})",
+            events[completed_idx].1,
+            events[second_wait_idx].1
+        );
+        assert!(
+            events[first_wait_idx].2 < events[resumed_running_idx].2
+                && events[resumed_running_idx].2 < events[second_wait_idx].2
+                && events[second_wait_idx].2 < events[completed_idx].2,
+            "status_rev must advance strictly across sequential approvals and completion: {events:?}"
+        );
+        assert_eq!(final_run.status_rev, events[completed_idx].2);
+
+        // Verify follow-up advances status_rev and updated_at strictly past the prior completed revision
+        let pre_followup_rev = final_run.status_rev;
+        let _ = eng
+            .followup_subagent(&run_id, "continue after approvals", None, None, None)
+            .await
+            .unwrap();
+        let after_followup = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+        let after_followup_ts =
+            chrono::DateTime::parse_from_rfc3339(&after_followup.updated_at).unwrap();
+        assert!(
+            after_followup.status_rev > pre_followup_rev,
+            "follow-up status_rev ({}) must be > prior completed status_rev ({})",
+            after_followup.status_rev,
+            pre_followup_rev
+        );
+        assert!(
+            after_followup_ts > completed_ts,
+            "follow-up updated_at ({}) must be > prior completed updated_at ({})",
+            after_followup.updated_at,
+            events[completed_idx].1
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervisor_turn_timeout_defaults_to_600s_and_respects_driver_config() {
+        let dir = std::env::temp_dir().join(format!("sup-timeout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        // 默认 600s（高于旧 180s）
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(600));
+
+        // 尊重 driver_config.timeout_secs（含 > 180s 与 > 600s）
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 420 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(420));
+
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 900 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(900));
+
+        // 上下界裁剪 10..=3600
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 3 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(10));
+
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 99999 } }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(eng.resolved_turn_timeout(), Duration::from_secs(3600));
+
+        // 验证实际传入 driver.execute_turn 的 turn_timeout 生效
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "driver_config": { "timeout_secs": 750 } }).to_string(),
+            )
+            .unwrap();
+        let captured = Arc::new(Mutex::new(None::<Duration>));
+        struct CaptureTimeoutDriver {
+            captured: Arc<Mutex<Option<Duration>>>,
+        }
+        impl SupervisorDriver for CaptureTimeoutDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let cap = self.captured.clone();
+                Box::pin(async move {
+                    *cap.lock().unwrap() = Some(input.turn_timeout);
+                    Ok(DriverTurnOutput {
+                        final_text: "ok".into(),
+                        model: "m".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        resumed: false,
+                        cancelled: false,
+                        blocked_tools: vec![],
+                    })
+                })
+            }
+            fn invalidate_session(&self, _: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        let ag = LocalAgent {
+            id: "ag-timeout".into(),
+            preset: "custom".into(),
+            name: "TimeoutAgent".into(),
+            cmd: "true".into(),
+            env: Default::default(),
+            default_model: None,
+            model_options: vec![],
+            supports_mcp: true,
+            supports_supervisor: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.upsert_agent(&ag).unwrap();
+        let mut cfg = store.config().unwrap();
+        cfg.agent_id = Some(ag.id.clone());
+        store.set_config(&cfg).unwrap();
+        eng.set_custom_driver(Arc::new(CaptureTimeoutDriver {
+            captured: captured.clone(),
+        }));
+        eng.set_exec_gate(crate::security::ExecGateOptions {
+            trust_agents: true,
+            ..Default::default()
+        });
+
+        let req = WakeupRequest {
+            conversation_id: "conv-timeout".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-timeout".into(),
+            source_server_msg_id: None,
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: vec![],
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            requester_name: "Alice".into(),
+            content: "hello".into(),
+            extra_subagent_refs: vec![],
+            ai_context: None,
+        };
+        let run = eng.run_wakeup(req).await.unwrap();
+        assert_eq!(run.status, "completed");
+        assert_eq!(*captured.lock().unwrap(), Some(Duration::from_secs(750)));
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tick_due_schedules_disables_expired_and_clamps_interval_to_60s() {
+        let dir = std::env::temp_dir().join(format!("sup-sched-exp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        let now = Utc::now();
+        let past_due = (now - ChronoDuration::minutes(2)).to_rfc3339();
+        let past_exp = (now - ChronoDuration::minutes(1)).to_rfc3339();
+        let future_exp = (now + ChronoDuration::hours(2)).to_rfc3339();
+
+        // 1) Expired schedule must be disabled and not fired
+        store
+            .upsert_schedule(&Schedule {
+                id: "sched-expired".into(),
+                conversation_id: "conv-1".into(),
+                name: "expired".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(60),
+                cron_expr: None,
+                prompt: "should not run".into(),
+                enabled: true,
+                max_runs: None,
+                run_count: 0,
+                next_run_at: past_due.clone(),
+                last_run_at: None,
+                expires_at: Some(past_exp),
+                created_at: past_due.clone(),
+                updated_at: past_due.clone(),
+            })
+            .unwrap();
+
+        // 2) Legacy interval schedule with interval_secs=15 must be clamped to >= 60s on advance
+        store
+            .upsert_schedule(&Schedule {
+                id: "sched-clamped".into(),
+                conversation_id: "conv-1".into(),
+                name: "clamped".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(15),
+                cron_expr: None,
+                prompt: "check".into(),
+                enabled: true,
+                max_runs: None,
+                run_count: 0,
+                next_run_at: past_due.clone(),
+                last_run_at: None,
+                expires_at: Some(future_exp),
+                created_at: past_due.clone(),
+                updated_at: past_due.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(store.list_due_schedules(&now.to_rfc3339()).unwrap().len(), 1);
+        let fired = eng.tick_due_schedules();
+        assert_eq!(fired, 1);
+
+        let all = store.list_schedules(Some("conv-1")).unwrap();
+        let exp_row = all.iter().find(|s| s.id == "sched-expired").unwrap();
+        assert!(!exp_row.enabled, "expired schedule must be disabled");
+        assert_eq!(exp_row.run_count, 0);
+
+        let clamped_row = all.iter().find(|s| s.id == "sched-clamped").unwrap();
+        assert!(clamped_row.enabled);
+        assert_eq!(clamped_row.run_count, 1);
+        let next_dt = chrono::DateTime::parse_from_rfc3339(&clamped_row.next_run_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        let delta_secs = (next_dt - now).num_seconds();
+        assert!(
+            delta_secs >= 59,
+            "interval advancement must be clamped to >= 60s, got {delta_secs}s"
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn followup_and_cancel_subagent_enforce_conversation_scope() {
+        let dir = std::env::temp_dir().join(format!("sup-subagent-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-conv-b-done".into(),
+                conversation_id: "conv-b".into(),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-conv-b-active".into(),
+                conversation_id: "conv-b".into(),
+                status: "running".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        eng.active_subagent_cancels
+            .lock()
+            .unwrap()
+            .insert("run-conv-b-active".into(), cancel_tx);
+
+        let ctx_a = ToolCallContext {
+            brain_run_id: "br-a".into(),
+            conversation_id: "conv-a".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-a".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u-a".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h-1".into(),
+            attachments: Vec::new(),
+            ai_context: None,
+        };
+        let ctx_b = ToolCallContext {
+            brain_run_id: "br-b".into(),
+            conversation_id: "conv-b".into(),
+            ..ctx_a.clone()
+        };
+
+        // 1) Cross-conversation followup via SupervisorEngine must be rejected
+        let fu_err = eng
+            .followup_subagent_with_options(
+                "run-conv-b-done",
+                "hijack",
+                None,
+                None,
+                false,
+                None,
+                None,
+                Some(ctx_a.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            fu_err.contains("未找到子代理"),
+            "unexpected followup error: {fu_err}"
+        );
+
+        // 2) Cross-conversation cancel via both cancel_subagent_scoped and runtime hook must be rejected
+        //    and must not signal active_subagent_cancels or mutate conv-b's run
+        let cancel_err = eng
+            .cancel_subagent_scoped("run-conv-b-active", Some("hijack"), Some(&ctx_a))
+            .unwrap_err();
+        assert!(
+            cancel_err.contains("未找到子代理"),
+            "unexpected cancel error: {cancel_err}"
+        );
+
+        let hooks = EngineHooks {
+            engine: Arc::downgrade(&eng),
+        };
+        let hook_err = hooks
+            .cancel_subagent(
+                ctx_a.clone(),
+                "run-conv-b-active".into(),
+                Some("hijack".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            hook_err.contains("未找到子代理"),
+            "unexpected hook cancel error: {hook_err}"
+        );
+        assert!(
+            !*cancel_rx.borrow(),
+            "cross-conversation cancel must not trigger cancel watch channel"
+        );
+        assert_eq!(
+            store
+                .get_subagent_run("run-conv-b-active")
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+
+        // 3) Same-conversation cancel via runtime hook succeeds and cancels the run
+        let ok = hooks
+            .cancel_subagent(ctx_b, "run-conv-b-active".into(), Some("done".into()))
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "cancelled");
+        assert!(
+            *cancel_rx.borrow(),
+            "same-conversation cancel must trigger cancel watch channel"
+        );
+        assert_eq!(
+            store
+                .get_subagent_run("run-conv-b-active")
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn driver_turn_input_preserves_initial_context_and_attachments_and_subagent_media_modes() {
+        struct CaptureDriver {
+            captured: Mutex<Option<DriverTurnInput>>,
+        }
+        impl SupervisorDriver for CaptureDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                *self.captured.lock().unwrap() = Some(input);
+                Box::pin(async {
+                    Ok(DriverTurnOutput {
+                        final_text: "已收到附件与上下文".into(),
+                        resumed: false,
+                        model: String::new(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("sup-dual-input-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        store
+            .upsert_agent(&LocalAgent {
+                id: "ag-cap".into(),
+                name: "CapAgent".into(),
+                cmd: "echo".into(),
+                preset: "claude".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.agent_id = Some("ag-cap".into());
+        store.set_config(&cfg).unwrap();
+        let eng = SupervisorEngine::new(store.clone());
+        eng.set_bridge(EngineBridge {
+            fetch_recent: Some(Arc::new(|_conv_id, _limit| {
+                Box::pin(async {
+                    Some(vec![json!({
+                        "sender_name": "Bob",
+                        "content": "之前的历史上下文消息",
+                        "created_at": "2026-01-01T00:00:00Z"
+                    })])
+                })
+            })),
+            ..Default::default()
+        });
+        let driver = Arc::new(CaptureDriver {
+            captured: Mutex::new(None),
+        });
+        eng.set_custom_driver(driver.clone());
+
+        let att1_path = crate::media::stage_bytes(&dir, "a.png", b"png-1").unwrap();
+        let att2_path = crate::media::stage_bytes(&dir, "b.log", b"log-2").unwrap();
+        let att1 = crate::store::StagedAttachment {
+            attachment_id: Some("att-1".into()),
+            file_name: "a.png".into(),
+            mime: "image/png".into(),
+            size: 5,
+            width: Some(10),
+            height: Some(10),
+            duration_ms: None,
+            local_path: Some(att1_path.to_string_lossy().into_owned()),
+        };
+        let att2 = crate::store::StagedAttachment {
+            attachment_id: Some("att-2".into()),
+            file_name: "b.log".into(),
+            mime: "text/plain".into(),
+            size: 5,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(att2_path.to_string_lossy().into_owned()),
+        };
+
+        let req = WakeupRequest {
+            conversation_id: "conv-dual".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-dual-1".into(),
+            source_server_msg_id: Some("sm-dual-1".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            content: "请分析附件".into(),
+            attachments: vec![att1.clone(), att2.clone()],
+            reply_to_id: None,
+            reply_to_preview: None,
+            extra_subagent_refs: Vec::new(),
+            ai_context: None,
+        };
+        let run = eng.run_wakeup(req).await.unwrap();
+        assert_eq!(run.status, "completed");
+
+        let captured = driver
+            .captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("driver should have received DriverTurnInput");
+        assert!(
+            captured.initial_context.is_some(),
+            "DriverTurnInput must retain initial_context from #46"
+        );
+        assert_eq!(
+            captured.attachments.len(),
+            2,
+            "DriverTurnInput must retain attachments from #53"
+        );
+        assert_eq!(captured.attachments[0].file_name, "a.png");
+        assert_eq!(captured.attachments[1].file_name, "b.log");
+
+        // Verify followup/dispatch subagent attachment forwarding modes
+        let ctx = ToolCallContext {
+            brain_run_id: run.id.clone(),
+            conversation_id: "conv-dual".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-dual-1".into(),
+            source_server_msg_id: Some("sm-dual-1".into()),
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "h-1".into(),
+            attachments: vec![att1, att2],
+            ai_context: None,
+        };
+
+        // 1) forward_attachments = true -> forwards all attachments
+        let (_, all_atts) =
+            eng.collect_subagent_media(&ctx, Some(&json!({ "forward_attachments": true })));
+        assert_eq!(all_atts.len(), 2);
+
+        // 2) attachments = ["att-2"] -> selects only requested attachment
+        let (_, picked_atts) =
+            eng.collect_subagent_media(&ctx, Some(&json!({ "attachments": ["att-2"] })));
+        assert_eq!(picked_atts.len(), 1);
+        assert_eq!(picked_atts[0].file_name, "b.log");
+
+        // 3) forward_attachments = false -> forwards no attachments
+        let (_, no_atts) =
+            eng.collect_subagent_media(&ctx, Some(&json!({ "forward_attachments": false })));
+        assert!(no_atts.is_empty());
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_and_direct_api_drivers_match_on_max_blocked_tool_calls_threshold_and_reset() {
+        if !node_available() {
+            return;
+        }
+        use crate::llm_provider::{
+            LlmFinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall,
+        };
+        use std::collections::VecDeque;
+
+        struct QueueMockProvider {
+            responses: Arc<Mutex<VecDeque<Result<LlmResponse, String>>>>,
+            calls: Arc<Mutex<usize>>,
+        }
+
+        impl QueueMockProvider {
+            fn new(responses: Vec<Result<LlmResponse, String>>) -> Self {
+                Self {
+                    responses: Arc::new(Mutex::new(VecDeque::from(responses))),
+                    calls: Arc::new(Mutex::new(0)),
+                }
+            }
+        }
+
+        impl LlmProvider for QueueMockProvider {
+            fn stream_chat(
+                &self,
+                _req: LlmRequest,
+                _event_sink: mpsc::Sender<LlmStreamEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<LlmResponse, String>> {
+                let responses = self.responses.clone();
+                let calls = self.calls.clone();
+                Box::pin(async move {
+                    *calls.lock().unwrap() += 1;
+                    responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| Err("no mock response".into()))
+                })
+            }
+        }
+
+        let (dir, eng) = temp_engine("parity-blocked");
+        let make_wakeup = |conv: &str, cm: &str| WakeupRequest {
+            conversation_id: conv.into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: cm.into(),
+            source_server_msg_id: Some(format!("s-{cm}")),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "hi".into(),
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: vec![],
+            extra_subagent_refs: vec![],
+            ai_context: None,
+        };
+
+        // --- Case 1: Consecutive unauthorized calls reaching max_blocked_tool_calls = 2 ---
+        let acp_abort_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let n = 0;
+function ask() {
+  n += 1;
+  console.log(JSON.stringify({
+    jsonrpc: '2.0', id: 200 + n, method: 'session/request_permission',
+    params: {
+      sessionId: 's-parity-abort',
+      toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+      options: [{ optionId: 'deny', kind: 'reject_once' }]
+    }
+  }));
+}
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-parity-abort' } }));
+  else if (msg.method === 'session/prompt') ask();
+  else if (msg.id >= 201 && n < 4) ask();
+});
+"#;
+        let cmd_abort = write_fake_acp_script(&dir, "parity_abort.js", acp_abort_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-parity-abort".into(),
+                preset: "custom".into(),
+                name: "ParityAbort".into(),
+                cmd: cmd_abort,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "acp".into();
+        cfg.agent_id = Some("ag-parity-abort".into());
+        cfg.max_blocked_tool_calls = 2;
+        eng.store.set_config(&cfg).unwrap();
+
+        let acp_err = eng
+            .run_wakeup(make_wakeup("c-parity-acp-abort", "cm-pa-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            acp_err.contains("policy_violation") && acp_err.contains("连续 2 次"),
+            "ACP must abort at threshold 2, got: {acp_err}"
+        );
+        let acp_replies = eng
+            .store
+            .list_pending_replies(Some("c-parity-acp-abort"), Some("ready"))
+            .unwrap();
+        assert_eq!(acp_replies.len(), 1);
+        assert!(acp_replies[0].content.contains("主管执行失败"));
+
+        // Now run the exact same scenario on DirectApiDriver with identical max_blocked_tool_calls = 2.
+        let abort_mock = Arc::new(QueueMockProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "tc1".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "tc2".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "不应到达这一步".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+        let ctx_store = Arc::new(ContextStore::new(eng.store.clone()));
+        let direct_abort = Arc::new(
+            DirectApiDriver::new(eng.tools(), ctx_store.clone()).with_provider(abort_mock.clone()),
+        );
+        eng.set_direct_driver(direct_abort);
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        eng.store.set_config(&cfg).unwrap();
+
+        let direct_err = eng
+            .run_wakeup(make_wakeup("c-parity-direct-abort", "cm-pd-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            direct_err.contains("policy_violation") && direct_err.contains("连续 2 次"),
+            "DirectApiDriver must abort at threshold 2 just like ACP, got: {direct_err}"
+        );
+        assert_eq!(
+            *abort_mock.calls.lock().unwrap(),
+            2,
+            "DirectApiDriver must stop immediately after 2nd consecutive blocked call"
+        );
+        let direct_replies = eng
+            .store
+            .list_pending_replies(Some("c-parity-direct-abort"), Some("ready"))
+            .unwrap();
+        assert_eq!(direct_replies.len(), 1);
+        assert!(direct_replies[0].content.contains("主管执行失败"));
+
+        // --- Case 2: Interleaved allowed tool resets consecutive streak (blocked -> allowed -> blocked -> reply) ---
+        let acp_reset_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let pendingPromptId = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-parity-reset' } }));
+  else if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 301, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+        options: [{ optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 301) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 302, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'chat-supervisor__list_capabilities', title: 'list_capabilities' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 302) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 303, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+        options: [{ optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 303 && pendingPromptId !== null) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: 's-parity-reset', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'acp-reset-ok' } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } }));
+    pendingPromptId = null;
+  }
+});
+"#;
+        let cmd_reset = write_fake_acp_script(&dir, "parity_reset.js", acp_reset_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-parity-reset".into(),
+                preset: "custom".into(),
+                name: "ParityReset".into(),
+                cmd: cmd_reset,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        cfg.driver_kind = "acp".into();
+        cfg.agent_id = Some("ag-parity-reset".into());
+        cfg.model = String::new();
+        cfg.max_blocked_tool_calls = 2;
+        eng.store.set_config(&cfg).unwrap();
+
+        let acp_ok = eng
+            .run_wakeup(make_wakeup("c-parity-acp-reset", "cm-pr-1"))
+            .await
+            .unwrap();
+        assert_eq!(acp_ok.final_text.as_deref(), Some("acp-reset-ok"));
+
+        let reset_mock = Arc::new(QueueMockProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r1".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r2".into(),
+                    name: "list_capabilities".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r3".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "direct-reset-ok".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+        let direct_reset = Arc::new(
+            DirectApiDriver::new(eng.tools(), ctx_store).with_provider(reset_mock),
+        );
+        eng.set_direct_driver(direct_reset);
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        eng.store.set_config(&cfg).unwrap();
+
+        let direct_ok = eng
+            .run_wakeup(make_wakeup("c-parity-direct-reset", "cm-pdr-1"))
+            .await
+            .unwrap();
+        assert_eq!(direct_ok.final_text.as_deref(), Some("direct-reset-ok"));
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finalize_subagent_run_preserves_concurrently_bound_source_server_msg_id() {
+        struct CaptureFinalCallbacks {
+            upserts: Arc<Mutex<Vec<Value>>>,
+        }
+        impl HostCallbacks for CaptureFinalCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                if event["type"].as_str() == Some("subagent_upserted") {
+                    self.upserts.lock().unwrap().push(event["run"].clone());
+                }
+            }
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let (dir, eng) = temp_engine("finalize-bind-race");
+        let upserts: Arc<Mutex<Vec<Value>>> = Default::default();
+        *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureFinalCallbacks {
+            upserts: upserts.clone(),
+        }));
+        let remote_done: Arc<Mutex<Vec<Value>>> = Default::default();
+        let remote_done_cb = remote_done.clone();
+        eng.set_bridge(EngineBridge {
+            on_remote_stream: Some(Arc::new(move |_run_id, _seq, payload| {
+                remote_done_cb.lock().unwrap().push(payload);
+            })),
+            ..Default::default()
+        });
+
+        let mut initial_run = SubagentRun {
+            id: "run-fin-race".into(),
+            conversation_id: "conv-fin-race".into(),
+            source_client_msg_id: Some("cm-fin-race".into()),
+            source_server_msg_id: None,
+            identity_name: "开发".into(),
+            project_name: "demo".into(),
+            status: "running".into(),
+            started_at: "2026-12-07T00:10:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+            ..Default::default()
+        };
+        eng.store
+            .upsert_subagent_run_monotone(&mut initial_run)
+            .unwrap();
+        eng.remote_stream_subs
+            .lock()
+            .unwrap()
+            .insert("run-fin-race".into());
+
+        // 1. 先读（收尾任务持有尚未绑定的旧 run 对象）
+        let stale_run = eng
+            .store
+            .get_subagent_run("run-fin-race")
+            .unwrap()
+            .unwrap();
+        assert!(stale_run.source_server_msg_id.is_none());
+
+        // 2. 并发 ACK 到达并绑定 source_server_msg_id
+        assert_eq!(
+            eng.store
+                .bind_subagent_source_server_msg_id(
+                    "conv-fin-race",
+                    "cm-fin-race",
+                    "srv-fin-race"
+                )
+                .unwrap(),
+            1
+        );
+
+        // 3. 再收尾（finalize_subagent_run 传入旧的 stale_run，其 source_server_msg_id 为 None）
+        let ctx = ToolCallContext {
+            brain_run_id: "br-fin-race".into(),
+            conversation_id: "conv-fin-race".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-fin-race".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: eng.host_id(),
+            attachments: Vec::new(),
+            ai_context: None,
+        };
+        eng.finalize_subagent_run(
+            stale_run,
+            "completed",
+            Some("all good".into()),
+            None,
+            false,
+            Instant::now(),
+            &ctx,
+        )
+        .await;
+
+        // 持久化记录、本地事件与远端完成事件都保留已绑定的 source_server_msg_id
+        let persisted = eng
+            .store
+            .get_subagent_run("run-fin-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, "completed");
+        assert_eq!(persisted.summary.as_deref(), Some("all good"));
+        assert_eq!(
+            persisted.source_server_msg_id.as_deref(),
+            Some("srv-fin-race")
+        );
+
+        let local_events = upserts.lock().unwrap().clone();
+        let last_local = local_events.last().expect("expected subagent_upserted event");
+        assert_eq!(last_local["status"].as_str(), Some("completed"));
+        assert_eq!(
+            last_local["source_server_msg_id"].as_str(),
+            Some("srv-fin-race")
+        );
+
+        let remote_events = remote_done.lock().unwrap().clone();
+        let last_remote = remote_events.last().expect("expected remote done event");
+        assert_eq!(last_remote["kind"].as_str(), Some("done"));
+        assert_eq!(
+            last_remote["run"]["source_server_msg_id"].as_str(),
+            Some("srv-fin-race")
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_warm_prompt_injects_structured_ai_context_and_referenced_messages() {
+        let (dir, eng) = temp_engine("ai-ctx");
+        eng.store
+            .upsert_project(&crate::store::Project {
+                id: "p-chat".into(),
+                name: "chat-app".into(),
+                path: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-rev".into(),
+                preset: "custom".into(),
+                name: "FakeAgent".into(),
+                cmd: "echo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&crate::store::ModelProfile {
+                id: "prof-rev".into(),
+                name: "Default".into(),
+                agent_id: "ag-rev".into(),
+                model: "claude-3.7-sonnet".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-rev".into(),
+                name: "Reviewer".into(),
+                mode: "read".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-rev".into(),
+                    preference: "review".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "msg-42".into(),
+                conversation_id: "c-ai".into(),
+                seq: 42,
+                sender_id: "u2".into(),
+                sender_name: "林薇".into(),
+                content: "这里可能存在并发竞态，请确认锁粒度。".into(),
+                created_at: Utc::now().to_rfc3339(),
+                attachment: None,
+                reply_to_preview: None,
+            })
+            .unwrap();
+
+        let req = WakeupRequest {
+            conversation_id: "c-ai".into(),
+            conv_type: "group".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-ctx".into(),
+            source_server_msg_id: Some("srv-ctx".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "请按上面的上下文做一次审查".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+            ai_context: Some(crate::tools::AiContext {
+                project_id: Some("p-chat".into()),
+                project_name: Some("chat-app".into()),
+                identity_id: Some("id-rev".into()),
+                identity_name: Some("Reviewer".into()),
+                model_override: Some("claude-3.7-sonnet".into()),
+                thinking_level: Some("high".into()),
+                permission_policy: Some("auto_read".into()),
+                referenced_message_ids: vec!["msg-42".into(), "msg-missing".into()],
+            }),
+            reply_to_preview: None,
+            attachments: Vec::new(),
+        };
+
+        let prompt = eng.build_warm_prompt(&req);
+        assert!(prompt.contains("## 用户指定的执行上下文"));
+        assert!(prompt.contains("目标项目: chat-app"));
+        assert!(prompt.contains("指定子代理身份: Reviewer"));
+        assert!(prompt.contains("模型覆写: claude-3.7-sonnet"));
+        assert!(prompt.contains("思考档位: high"));
+        assert!(prompt.contains("权限策略: auto_read"));
+        assert!(prompt.contains("林薇"));
+        assert!(prompt.contains("并发竞态"));
+        assert!(prompt.contains("msg-missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_effective_permission_policy_enforces_strictest_ceiling() {
+        // 1. 本地关闭 allow_all_local 时，即使身份/本轮/工具全选 allow_all，也会被压到 auto_read
+        assert_eq!(
+            resolve_effective_permission_policy(
+                false,
+                "allow_all",
+                Some("allow_all"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 2. 用户本轮选 ask 是硬上限：即使本地开启 allow_all、身份 allow_all、工具请求 allow_all，仍必须为 ask
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("ask"),
+                Some("allow_all"),
+            ),
+            "ask"
+        );
+        // 3. 用户本轮选 auto_read，工具请求 allow_all，仍被用户本轮上限压到 auto_read
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("auto_read"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 4. 用户本轮选 allow_all，但身份仅允许 auto_read：不得放宽超过身份策略
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "auto_read",
+                Some("allow_all"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 5. 身份为 ask 时，无论本轮和工具怎么请求都必须是 ask
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "ask",
+                Some("allow_all"),
+                Some("auto_read"),
+            ),
+            "ask"
+        );
+        // 6. 工具可以在本地/身份/本轮允许范围内进一步收紧
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("auto_read"),
+                Some("ask"),
+            ),
+            "ask"
+        );
+        // 7. 全部允许且本地开启 allow_all_local 时才允许 allow_all
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("allow_all"),
+                None,
+            ),
+            "allow_all"
+        );
+        // 8. 非法策略字符串不能放宽权限，被忽略
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "auto_read",
+                Some("yolo"),
+                Some("admin"),
+            ),
+            "auto_read"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_referenced_messages_prefers_server_and_falls_back_to_cache() {
+        let dir = std::env::temp_dir().join(format!("chat-ref-msg-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store);
+
+        // 本地缓存里只有 msg-cached（例如离线或曾进过收件箱的消息）
+        eng.store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "msg-cached".into(),
+                conversation_id: "c-group".into(),
+                seq: 10,
+                sender_id: "u1".into(),
+                sender_name: "本地缓存发送者".into(),
+                content: "本地缓存正文".into(),
+                created_at: Utc::now().to_rfc3339(),
+                attachment: None,
+                reply_to_preview: None,
+            })
+            .unwrap();
+
+        // 服务端返回普通群消息 msg-server（从未进过主管收件箱，缓存里没有）
+        eng.set_bridge(EngineBridge {
+            fetch_messages_by_ids: Some(Arc::new(|_conv_id, _ids| {
+                Box::pin(async move {
+                    Some(vec![json!({
+                        "id": "msg-server",
+                        "sender_name": "普通群成员",
+                        "content": "这是从未 @ 主管的普通群消息正文",
+                        "deleted_at": null
+                    })])
+                })
+            })),
+            ..Default::default()
+        });
+
+        let ids = vec![
+            "msg-server".to_string(),
+            "msg-cached".to_string(),
+            "msg-gone".to_string(),
+        ];
+        let resolved = eng.resolve_referenced_messages("c-group", &ids).await;
+        assert_eq!(
+            resolved.get("msg-server").map(|(s, c)| (s.as_str(), c.as_str())),
+            Some(("普通群成员", "这是从未 @ 主管的普通群消息正文"))
+        );
+        assert_eq!(
+            resolved.get("msg-cached").map(|(s, c)| (s.as_str(), c.as_str())),
+            Some(("本地缓存发送者", "本地缓存正文"))
+        );
+        assert!(!resolved.contains_key("msg-gone"));
+
+        let req = WakeupRequest {
+            conversation_id: "c-group".into(),
+            conv_type: "group".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-ref".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "请总结引用消息".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+            ai_context: Some(crate::tools::AiContext {
+                referenced_message_ids: ids,
+                ..Default::default()
+            }),
+            reply_to_preview: None,
+            attachments: Vec::new(),
+        };
+        let prompt = eng.build_warm_prompt_with_refs(&req, &resolved);
+        assert!(prompt.contains("普通群成员"));
+        assert!(prompt.contains("从未 @ 主管的普通群消息正文"));
+        assert!(prompt.contains("本地缓存正文"));
+        assert!(prompt.contains("message_id=msg-gone"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_explicit_identity_name_overrides_ai_context_identity_id() {
+        let dir = std::env::temp_dir().join(format!("chat-id-override-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store);
+
+        eng.store
+            .upsert_agent(&crate::store::LocalAgent {
+                id: "ag-ovr".into(),
+                name: "TestAgent".into(),
+                cmd: "echo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&crate::store::ModelProfile {
+                id: "prof-ovr".into(),
+                name: "Default".into(),
+                agent_id: "ag-ovr".into(),
+                model: "test-model".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-a".into(),
+                name: "Coder".into(),
+                mode: "write".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-ovr".into(),
+                    preference: "code".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-b".into(),
+                name: "Reviewer".into(),
+                mode: "read".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-ovr".into(),
+                    preference: "review".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-1".into(),
+            conversation_id: "c-1".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "host-id-ovr".into(),
+            ai_context: Some(crate::tools::AiContext {
+                identity_id: Some("id-a".into()),
+                identity_name: Some("Coder".into()),
+                ..Default::default()
+            }),
+            attachments: Vec::new(),
+        };
+
+        // 工具显式传 identity_name="Reviewer"，不得被 ai_context 中的 identity_id="id-a" 污染成冲突错误
+        let err = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({
+                    "prompt": "review",
+                    "identity_name": "Reviewer"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("不一致"),
+            "explicit identity_name should not conflict with ai_context.identity_id, got: {err}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

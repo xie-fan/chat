@@ -35,7 +35,7 @@ import {
   toggleQuickTheme,
 } from "../theme";
 import type { RegistrationMode } from "../types";
-import { startWs } from "../ws";
+import { runBootstrap, startWs } from "../ws";
 import {
   ChevronDownIcon,
   CpuIcon,
@@ -51,6 +51,10 @@ import {
   UserIcon,
 } from "./icons";
 import { confirmDialog } from "./Modal";
+import { bindStyles } from "../styles/cx";
+import styles from "./AuthScreen.module.css";
+
+const cx = bindStyles(styles);
 
 export default function AuthScreen() {
   const [mode, setMode] = useState<"login" | "register">(() =>
@@ -188,6 +192,7 @@ export default function AuthScreen() {
         me: r.user,
         drafts: readDrafts(localStorage, serverScope(), r.user.id),
       });
+      void runBootstrap();
       void startWs();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : "操作失败");
@@ -234,10 +239,10 @@ export default function AuthScreen() {
   };
 
   return (
-    <div className="auth-wrap">
+    <div className={cx("auth-wrap")} data-critical="auth">
       <button
         type="button"
-        className="auth-theme-pill"
+        className={cx("auth-theme-pill")}
         onClick={toggleTheme}
         title="切换浅色 / 深色主题"
       >
@@ -245,17 +250,17 @@ export default function AuthScreen() {
         <span>{isDark ? "浅色模式" : "深色模式"}</span>
       </button>
 
-      <div className="auth-col">
-        <div className="auth-showcase">
-          <div className="auth-hero">
-            <div className="auth-brand">
-              <div className="auth-brand-icon">
+      <div className={cx("auth-col")}>
+        <div className={cx("auth-showcase")}>
+          <div className={cx("auth-hero")}>
+            <div className={cx("auth-brand")}>
+              <div className={cx("auth-brand-icon")}>
                 <CpuIcon size={20} />
               </div>
               <span>Chat Workspace</span>
             </div>
 
-            <div className="auth-hero-art" aria-hidden="true">
+            <div className={cx("auth-hero-art")} aria-hidden="true">
               <svg width="240" height="168" viewBox="0 0 240 168" fill="none">
                 <rect
                   x="16"
@@ -312,12 +317,12 @@ export default function AuthScreen() {
             </div>
           </div>
 
-          <form ref={formRef} className="auth-form-pane" onSubmit={submit}>
+          <form ref={formRef} className={cx("auth-form-pane")} onSubmit={submit}>
             {regMode !== "closed" ? (
-              <div className="auth-tabs">
+              <div className={cx("auth-tabs")}>
                 <button
                   type="button"
-                  className={`auth-tab${effMode === "login" ? " on" : ""}`}
+                  className={cx(`auth-tab${effMode === "login" ? " on" : ""}`)}
                   onClick={() => {
                     setMode("login");
                     setErr("");
@@ -327,7 +332,7 @@ export default function AuthScreen() {
                 </button>
                 <button
                   type="button"
-                  className={`auth-tab${effMode === "register" ? " on" : ""}`}
+                  className={cx(`auth-tab${effMode === "register" ? " on" : ""}`)}
                   onClick={() => {
                     setMode("register");
                     setErr("");
@@ -337,11 +342,11 @@ export default function AuthScreen() {
                 </button>
               </div>
             ) : (
-              <div className="auth-note">当前服务器已关闭公开注册，请使用已有账号登录。</div>
+              <div className={cx("auth-note")}>当前服务器已关闭公开注册，请使用已有账号登录。</div>
             )}
 
-            <div className="auth-field">
-              <span className="auth-field-icon">
+            <div className={cx("auth-field")}>
+              <span className={cx("auth-field-icon")}>
                 <UserIcon />
               </span>
               <input
@@ -355,8 +360,8 @@ export default function AuthScreen() {
             </div>
 
             {effMode === "register" && (
-              <div className="auth-field">
-                <span className="auth-field-icon">
+              <div className={cx("auth-field")}>
+                <span className={cx("auth-field-icon")}>
                   <PlusIcon size={16} />
                 </span>
                 <input
@@ -368,8 +373,8 @@ export default function AuthScreen() {
               </div>
             )}
 
-            <div className="auth-field">
-              <span className="auth-field-icon">
+            <div className={cx("auth-field")}>
+              <span className={cx("auth-field-icon")}>
                 <LockIcon size={17} />
               </span>
               <input
@@ -383,7 +388,7 @@ export default function AuthScreen() {
               />
               <button
                 type="button"
-                className="auth-eye-btn"
+                className={cx("auth-eye-btn")}
                 onClick={() => setShowPw((v) => !v)}
                 aria-label={showPw ? "隐藏密码" : "显示密码"}
               >
@@ -392,8 +397,8 @@ export default function AuthScreen() {
             </div>
 
             {effMode === "register" && regMode === "invite" && (
-              <div className="auth-field">
-                <span className="auth-field-icon">
+              <div className={cx("auth-field")}>
+                <span className={cx("auth-field-icon")}>
                   <KeyIcon size={16} />
                 </span>
                 <input
@@ -405,21 +410,21 @@ export default function AuthScreen() {
               </div>
             )}
 
-            {err && <div className="auth-err">{err}</div>}
+            {err && <div className={cx("auth-err")}>{err}</div>}
 
-            <button className="auth-submit" disabled={busy}>
+            <button className={cx("auth-submit")} disabled={busy}>
               {busy ? "处理中…" : effMode === "login" ? "立即登录" : "创建账号并登录"}
             </button>
 
             {accounts.length > 0 && (
-              <div className="auth-saved-box">
-                <div className="auth-saved-title">已保存账号 · 一键进入</div>
-                <div className="auth-saved-list">
+              <div className={cx("auth-saved-box")}>
+                <div className={cx("auth-saved-title")}>已保存账号 · 一键进入</div>
+                <div className={cx("auth-saved-list")}>
                   {accounts.slice(0, 6).map((acc) => (
                     <button
                       key={acc.id}
                       type="button"
-                      className="auth-saved-chip"
+                      className={cx("auth-saved-chip")}
                       onClick={() => {
                         setErr("");
                         switchToAccount(acc.id);
@@ -427,7 +432,7 @@ export default function AuthScreen() {
                       title={`${acc.user.display_name} @ ${acc.serverName || acc.serverUrl}`}
                     >
                       <span>{acc.user.display_name || acc.user.username}</span>
-                      <span className="muted">@{acc.user.username}</span>
+                      <span className={cx("muted")}>@{acc.user.username}</span>
                     </button>
                   ))}
                 </div>
@@ -436,11 +441,11 @@ export default function AuthScreen() {
           </form>
         </div>
 
-        <div className="auth-server">
+        <div className={cx("auth-server")}>
           {!editServer ? (
             <button
               type="button"
-              className="auth-server-pill"
+              className={cx("auth-server-pill")}
               onClick={() => {
                 setServers(listServers());
                 setEditServer(true);
@@ -451,18 +456,18 @@ export default function AuthScreen() {
               <ChevronDownIcon size={14} />
             </button>
           ) : (
-            <div className="st-card" style={{ width: "min(440px, 92vw)" }}>
-              <div className="st-card-head">
+            <div className={cx("st-card")} style={{ width: "min(440px, 92vw)" }}>
+              <div className={cx("st-card-head")}>
                 <h3>选择或输入服务器</h3>
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className={cx("btn-ghost")}
                   onClick={() => setEditServer(false)}
                 >
                   收起
                 </button>
               </div>
-              <div className="auth-server-form">
+              <div className={cx("auth-server-form")}>
                 <input
                   value={server}
                   onChange={(e) => setServerUrl(e.target.value)}
@@ -485,21 +490,21 @@ export default function AuthScreen() {
                   placeholder={desktop ? "https://chat.example.com" : "留空使用当前站点"}
                 />
                 {servers.length > 0 && (
-                  <div className="auth-server-list">
+                  <div className={cx("auth-server-list")}>
                     {servers.map((sv) => (
-                      <div key={sv.url} className="auth-server-item">
+                      <div key={sv.url} className={cx("auth-server-item")}>
                         <button
                           type="button"
-                          className="auth-server-pick"
+                          className={cx("auth-server-pick")}
                           onClick={() => pickServer(sv.url)}
                         >
                           <span>{sv.name || (isSameOriginServer(sv.url) ? "当前站点" : sv.url)}</span>
-                          {sv.url && <span className="muted">{sv.url}</span>}
+                          {sv.url && <span className={cx("muted")}>{sv.url}</span>}
                         </button>
                         {(sv.url !== cur || servers.length > 1) && (
                           <button
                             type="button"
-                            className="auth-server-del"
+                            className={cx("auth-server-del")}
                             aria-label="移除服务器"
                             onClick={() => void removeSv(sv)}
                           >

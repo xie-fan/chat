@@ -134,6 +134,15 @@ describe("menuItems：统一菜单项", () => {
     expect(a).not.toContain("forward");
     expect(a).toContain("copy");
   });
+
+  it("含主管会话中显示「问主管」，纯人类会话或只读会话中隐藏", () => {
+    expect(actions(msg(), ctx({ hasSupervisor: false }))).not.toContain("ask_supervisor");
+    expect(actions(msg(), ctx({ hasSupervisor: true }))).toContain("ask_supervisor");
+    expect(labels(msg(), ctx({ hasSupervisor: true }))).toContain("问主管");
+    expect(actions(msg(), ctx({ hasSupervisor: true, readOnly: true }))).not.toContain(
+      "ask_supervisor",
+    );
+  });
 });
 
 describe("canRecall：撤回显隐", () => {
