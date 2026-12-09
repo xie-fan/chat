@@ -1229,6 +1229,20 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
   }
 }
 
+export function deriveHostGrantFields(
+  grants: HostGrantView[],
+  myUserId?: string,
+): Pick<AcpHost, "my_role" | "owner_count" | "is_team"> {
+  const owner_count = grants.filter((g) => g.role === "owner").length;
+  const is_team = grants.some((g) => g.role !== "owner") || owner_count > 1;
+  const mine = myUserId ? grants.find((g) => g.user.id === myUserId) : undefined;
+  return {
+    ...(mine ? { my_role: mine.role } : {}),
+    owner_count,
+    is_team,
+  };
+}
+
 export function applyAcpEvent(
   s: AppState,
   event: string,
@@ -1398,8 +1412,20 @@ export function applyAcpEvent(
       const hostId = String(data.host_id ?? "");
       const grants = data.grants as HostGrantView[] | undefined;
       if (!hostId || !Array.isArray(grants)) return {};
+      const grantFields = deriveHostGrantFields(grants, s.me?.id);
+      const acpHosts = s.acpHosts.some((h) => h.id === hostId)
+        ? s.acpHosts.map((h) => (h.id === hostId ? { ...h, ...grantFields } : h))
+        : s.acpHosts;
+      const supervisors =
+        grantFields.my_role && (s.supervisors ?? []).some((sup) => sup.host_id === hostId)
+          ? s.supervisors.map((sup) =>
+              sup.host_id === hostId ? { ...sup, my_role: grantFields.my_role! } : sup,
+            )
+          : s.supervisors;
       return {
         hostGrants: { ...s.hostGrants, [hostId]: grants },
+        ...(acpHosts !== s.acpHosts ? { acpHosts } : {}),
+        ...(supervisors !== s.supervisors ? { supervisors } : {}),
       };
     }
     case "supervisor_upserted": {

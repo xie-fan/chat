@@ -1497,4 +1497,227 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpLoaded).toBe(true);
     expect(getState().acpHosts.map((h) => h.id)).toEqual(["h1", "h2"]);
   });
+
+  it("does not let in-flight host_upserted(my_role=owner) overwrite demoted viewer role from host_grants_updated and HTTP snapshot", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const makeHost = (name: string, my_role: "owner" | "viewer", owner_count: number) => ({
+      id: "h1",
+      name,
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role,
+      owner_count,
+      is_team: true,
+    });
+    setState({ acpHosts: [makeHost("Original", "owner", 2)], acpLoaded: false });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // 1. Another session renames host while user is still owner -> host_upserted carries my_role=owner
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: makeHost("Renamed", "owner", 2) },
+    });
+    expect(getState().acpHosts[0]?.name).toBe("Renamed");
+    expect(getState().acpHosts[0]?.my_role).toBe("owner");
+
+    // 2. Co-owner demotes current user to viewer -> host_grants_updated arrives
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        grants: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "viewer", created_at: "2026-01-01" },
+        ],
+      },
+    });
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+
+    // 3. HTTP snapshot resolves with viewer role -> must keep renamed name AND viewer role
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [makeHost("Original", "viewer", 1)],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpHosts[0]?.name).toBe("Renamed");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
+    expect(getState().acpHosts[0]?.is_team).toBe(true);
+  });
+
+  it("takes authoritative HTTP grant fields when host_upserted arrived during flight without host_grants_updated", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const makeHost = (name: string, my_role: "owner" | "viewer", owner_count: number) => ({
+      id: "h1",
+      name,
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role,
+      owner_count,
+      is_team: true,
+    });
+    setState({ acpHosts: [makeHost("Original", "owner", 2)], acpLoaded: false });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: makeHost("Renamed", "owner", 2) },
+    });
+
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [makeHost("Original", "viewer", 1)],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpHosts[0]?.name).toBe("Renamed");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
+  });
+
+  it("preserves live host_grants_updated viewer role over a stale in-flight HTTP bootstrap snapshot", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const staleHost = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+    };
+    const staleSupervisor = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "owner" as const,
+      driver_kind: "acp_agent" as const,
+      driver_config: {},
+      trigger_policy: "mention" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+    setState({ acpHosts: [], supervisors: [], acpLoaded: false });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // Live demotion arrives before stale HTTP snapshot resolves
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        grants: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "viewer", created_at: "2026-01-01" },
+        ],
+      },
+    });
+
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [staleSupervisor],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [staleHost],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+  });
 });
