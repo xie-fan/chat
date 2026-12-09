@@ -1421,8 +1421,10 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
             policy: &self.policy,
             read_only_subagent: self.read_only_subagent,
             tool_kind,
+            tool_id: tool_name,
             locations: &locations,
             cmd_or_title: &cmd_str,
+            raw_input: Some(input),
         };
         let (decision, key) = {
             let cache = self.perm_cache.lock().unwrap();
@@ -2646,8 +2648,10 @@ mod tests {
             policy: "auto_read",
             read_only_subagent: true,
             tool_kind: normalize_pi_tool_kind("bash"),
+            tool_id: "bash",
             locations: &[],
             cmd_or_title: meta_cmd,
+            raw_input: None,
         };
         let (dec, key) = permission::evaluate_permission_gate(&gate_in, &clean_cache);
         assert_eq!(

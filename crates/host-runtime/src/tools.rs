@@ -873,6 +873,11 @@ impl ExecutionCapability {
         let Some(run_id) = extract_run_id(&body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
+        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+            Err(e) => return (500, json!({ "error": e })),
+        }
         let prompt = body
             .get("prompt")
             .and_then(Value::as_str)
@@ -948,6 +953,11 @@ impl ExecutionCapability {
         let Some(run_id) = extract_run_id(&body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
+        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+            Err(e) => return (500, json!({ "error": e })),
+        }
         let reason = body
             .get("reason")
             .and_then(Value::as_str)
@@ -1211,14 +1221,17 @@ impl MessagingCapability {
             return (200, cached);
         }
 
-        let current_state = self
-            .posted
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&ctx.brain_run_id).copied());
-        if let Err(err) = guardrails::check_post_message_quota(current_state) {
-            return err;
-        }
+        let chunks = split_message_chunks(raw, MAX_MESSAGE_CHARS, MAX_MESSAGE_CHUNKS);
+        let is_source_conv = conv_id == ctx.conversation_id;
+        let mut quota_guard = match guardrails::reserve_post_message_quota(
+            Arc::clone(&self.posted),
+            &ctx.brain_run_id,
+            chunks.len() as u32,
+            is_source_conv,
+        ) {
+            Ok(g) => g,
+            Err(err) => return err,
+        };
 
         let mut refs: Vec<Value> = Vec::new();
         if let Some(ids) = body.get("subagent_run_ids").and_then(Value::as_array) {
@@ -1233,8 +1246,6 @@ impl MessagingCapability {
             }
         }
 
-        let chunks = split_message_chunks(raw, MAX_MESSAGE_CHARS, MAX_MESSAGE_CHUNKS);
-        let is_source_conv = conv_id == ctx.conversation_id;
         let waiting_echo = is_source_conv
             && !ctx.source_client_msg_id.is_empty()
             && ctx.source_server_msg_id.is_none()
@@ -1284,19 +1295,14 @@ impl MessagingCapability {
                 updated_at: now_iso.clone(),
             };
             if let Err(e) = self.store.insert_pending_reply_with_echo_check(&mut reply) {
+                quota_guard.settle();
                 return (500, json!({ "error": e }));
             }
+            quota_guard.record_enqueued();
             reply_ids.push(reply.id.clone());
             self.hooks.on_local_reply(reply).await;
         }
-
-        if let Ok(mut m) = self.posted.lock() {
-            let entry = m.entry(ctx.brain_run_id.clone()).or_default();
-            entry.count = entry.count.saturating_add(1);
-            if is_source_conv {
-                entry.posted_to_source = true;
-            }
-        }
+        quota_guard.settle();
 
         let still_waiting = waiting_echo
             && self
@@ -2262,6 +2268,189 @@ mod tests {
             .await;
         assert_eq!(c_cap, 429);
         assert_eq!(b_cap["error"], "max_active_schedules_reached");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_post_message_quota_counts_chunks_and_serializes_concurrent_calls() {
+        let (dir, store) = temp_store("guard-msg-chunks");
+        let exec = Arc::new(LocalToolExecutor::new(store.clone(), CountingHooks::new()));
+        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
+
+        // A single long message that splits into 3 chunks consumes 3 slots
+        let three_chunks = "a".repeat(MAX_MESSAGE_CHARS * 2 + 100);
+        let (c1, b1) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "content": three_chunks }),
+            )
+            .await;
+        assert_eq!(c1, 200);
+        assert_eq!(b1["posted_count"], 3);
+
+        // Another 3-chunk message must be rejected with 429 (3 + 3 > 5) without enqueuing partial chunks
+        let three_chunks_2 = "b".repeat(MAX_MESSAGE_CHARS * 2 + 100);
+        let (c2, b2) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "content": three_chunks_2 }),
+            )
+            .await;
+        assert_eq!(c2, 429);
+        assert_eq!(b2["error"], "max_messages_per_wakeup_exceeded");
+
+        // A 2-chunk message fits in the remaining 2 slots (3 + 2 == 5)
+        let two_chunks = "c".repeat(MAX_MESSAGE_CHARS + 100);
+        let (c3, b3) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "content": two_chunks }),
+            )
+            .await;
+        assert_eq!(c3, 200);
+        assert_eq!(b3["posted_count"], 2);
+
+        // Concurrent calls on a fresh brain_run_id cannot exceed 5 total messages
+        let mut ctx2 = sample_ctx(Some("owner"), Some("sm-2"));
+        ctx2.brain_run_id = "br-concurrent".into();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let ex = Arc::clone(&exec);
+            let c = ctx2.clone();
+            handles.push(tokio::spawn(async move {
+                ex.handle_http(
+                    &c,
+                    "POST",
+                    "/v1/supervisor-tools/post-message",
+                    json!({ "content": format!("concurrent-msg-{i}") }),
+                )
+                .await
+                .0
+            }));
+        }
+        let mut ok_count = 0;
+        let mut limit_count = 0;
+        for h in handles {
+            match h.await.unwrap() {
+                200 => ok_count += 1,
+                429 => limit_count += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(ok_count, 5);
+        assert_eq!(limit_count, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_followup_and_cancel_subagent_enforce_conversation_scope() {
+        let (dir, store) = temp_store("guard-followup-cancel-scope");
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+        let make_run = |id: &str, conv: &str| SubagentRun {
+            id: id.into(),
+            conversation_id: conv.into(),
+            status: "running".into(),
+            diff: Value::Null,
+            ..Default::default()
+        };
+        store.upsert_subagent_run(&make_run("run-own", "conv-1")).unwrap();
+        store.upsert_subagent_run(&make_run("run-foreign", "conv-2")).unwrap();
+
+        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
+
+        // Cross-conversation followup and cancel must return 404
+        let (c_fu_foreign, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/followup-subagent",
+                json!({ "run_id": "run-foreign", "prompt": "hijack" }),
+            )
+            .await;
+        assert_eq!(c_fu_foreign, 404);
+
+        let (c_cancel_foreign, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/cancel-subagent",
+                json!({ "run_id": "run-foreign", "reason": "hijack" }),
+            )
+            .await;
+        assert_eq!(c_cancel_foreign, 404);
+
+        // Same-conversation followup and cancel succeed
+        let (c_fu_own, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/followup-subagent",
+                json!({ "run_id": "run-own", "prompt": "continue" }),
+            )
+            .await;
+        assert_eq!(c_fu_own, 200);
+
+        let (c_cancel_own, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/cancel-subagent",
+                json!({ "run_id": "run-own", "reason": "done" }),
+            )
+            .await;
+        assert_eq!(c_cancel_own, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_schedule_wakeup_rejects_expires_at_before_next_run_at() {
+        let (dir, store) = temp_store("guard-sched-exp");
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
+
+        // ttl_secs shorter than interval_secs -> expires_at <= next_run_at -> 400
+        let (c1, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({
+                    "schedule_kind": "interval",
+                    "interval_secs": 300,
+                    "ttl_secs": 60,
+                    "prompt": "dead schedule"
+                }),
+            )
+            .await;
+        assert_eq!(c1, 400);
+
+        // once run_at beyond MAX_SCHEDULE_TTL_DAYS -> default_exp clamped <= next_run_at -> 400
+        let too_far = (Utc::now() + Duration::days(guardrails::MAX_SCHEDULE_TTL_DAYS + 5)).to_rfc3339();
+        let (c2, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({
+                    "schedule_kind": "once",
+                    "run_at": too_far,
+                    "prompt": "too far in future"
+                }),
+            )
+            .await;
+        assert_eq!(c2, 400);
+
+        // Ensure neither dead schedule was persisted
+        assert!(store.list_schedules(Some("conv-1")).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

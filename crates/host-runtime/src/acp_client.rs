@@ -2378,6 +2378,11 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             return Ok(permission_result(id, opt.as_deref()));
         }
 
+        let tool_id = tool["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(kind);
         let cmd_str = if !title.is_empty() {
             title.to_string()
         } else {
@@ -2389,8 +2394,10 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             policy: &self.policy,
             read_only_subagent: self.read_only_subagent,
             tool_kind: kind,
+            tool_id,
             locations: &locations,
             cmd_or_title: &cmd_str,
+            raw_input: tool.get("rawInput"),
         };
         let (decision, key) = {
             let cache = self.perm_cache.lock().unwrap();

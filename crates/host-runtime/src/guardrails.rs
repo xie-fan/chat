@@ -2,6 +2,8 @@ use crate::store::{HostStore, Schedule, SubagentRun};
 use crate::tools::ToolCallContext;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub const MAX_MESSAGES_PER_WAKEUP: u32 = 5;
 pub const MIN_SCHEDULE_INTERVAL_SECS: i64 = 60;
@@ -112,6 +114,85 @@ pub fn load_scoped_subagent_run(
     }
 }
 
+/// RAII guard for an atomic per-wakeup `post_message` chunk reservation.
+/// Releases any unused reserved slots on explicit `settle()` or `Drop`.
+pub struct PostMessageQuotaGuard {
+    states: Arc<Mutex<HashMap<String, WakeupMessageState>>>,
+    brain_run_id: String,
+    reserved: u32,
+    enqueued: u32,
+    is_source_conv: bool,
+    settled: bool,
+}
+
+impl PostMessageQuotaGuard {
+    pub fn record_enqueued(&mut self) {
+        self.enqueued = self.enqueued.saturating_add(1).min(self.reserved);
+    }
+
+    pub fn settle(mut self) {
+        self.settle_inner();
+    }
+
+    fn settle_inner(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if let Ok(mut map) = self.states.lock() {
+            let entry = map.entry(self.brain_run_id.clone()).or_default();
+            let unused = self.reserved.saturating_sub(self.enqueued);
+            entry.count = entry.count.saturating_sub(unused);
+            if self.is_source_conv && self.enqueued > 0 {
+                entry.posted_to_source = true;
+            }
+        }
+    }
+}
+
+impl Drop for PostMessageQuotaGuard {
+    fn drop(&mut self) {
+        self.settle_inner();
+    }
+}
+
+/// Atomically reserve `requested_chunks` message slots for `brain_run_id`.
+/// Returns HTTP 429 if `current + requested_chunks > MAX_MESSAGES_PER_WAKEUP`.
+pub fn reserve_post_message_quota(
+    states: Arc<Mutex<HashMap<String, WakeupMessageState>>>,
+    brain_run_id: &str,
+    requested_chunks: u32,
+    is_source_conv: bool,
+) -> Result<PostMessageQuotaGuard, (u16, Value)> {
+    {
+        let mut map = states
+            .lock()
+            .map_err(|_| (500, json!({ "error": "message quota lock poisoned" })))?;
+        let entry = map.entry(brain_run_id.to_string()).or_default();
+        if entry.count.saturating_add(requested_chunks) > MAX_MESSAGES_PER_WAKEUP {
+            return Err((
+                429,
+                json!({
+                    "error": "max_messages_per_wakeup_exceeded",
+                    "message": format!(
+                        "单次唤醒最多发送 {} 条消息（当前已用/预留 {}，本次需要 {}）",
+                        MAX_MESSAGES_PER_WAKEUP, entry.count, requested_chunks
+                    ),
+                }),
+            ));
+        }
+        entry.count = entry.count.saturating_add(requested_chunks);
+    }
+    Ok(PostMessageQuotaGuard {
+        states,
+        brain_run_id: brain_run_id.to_string(),
+        reserved: requested_chunks,
+        enqueued: 0,
+        is_source_conv,
+        settled: false,
+    })
+}
+
 /// Enforce the per-wakeup `post_message` cap (`MAX_MESSAGES_PER_WAKEUP`).
 pub fn check_post_message_quota(state: Option<WakeupMessageState>) -> Result<(), (u16, Value)> {
     let sent = state.map(|s| s.count).unwrap_or(0);
@@ -202,7 +283,7 @@ pub fn resolve_schedule_expires_at(
         .max(next_run_at + Duration::hours(1))
         .min(max_exp);
 
-    if let Some(raw_exp) = body
+    let resolved_exp = if let Some(raw_exp) = body
         .get("expires_at")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -214,19 +295,26 @@ pub fn resolve_schedule_expires_at(
         if parsed <= now {
             return Err((400, json!({ "error": "expires_at 必须晚于当前时间" })));
         }
-        return Ok(parsed.min(max_exp).to_rfc3339());
-    }
-
-    if let Some(ttl_secs) = body.get("ttl_secs").and_then(Value::as_i64) {
+        parsed.min(max_exp)
+    } else if let Some(ttl_secs) = body.get("ttl_secs").and_then(Value::as_i64) {
         if ttl_secs <= 0 {
             return Err((400, json!({ "error": "ttl_secs 必须大于 0" })));
         }
         let max_ttl_secs = MAX_SCHEDULE_TTL_DAYS * 86_400;
         let bounded = ttl_secs.min(max_ttl_secs);
-        return Ok((now + Duration::seconds(bounded)).to_rfc3339());
+        now + Duration::seconds(bounded)
+    } else {
+        default_exp
+    };
+
+    if resolved_exp <= next_run_at {
+        return Err((
+            400,
+            json!({ "error": "expires_at 必须晚于首次触发时间 next_run_at（且不超过最大有效期上限）" }),
+        ));
     }
 
-    Ok(default_exp.to_rfc3339())
+    Ok(resolved_exp.to_rfc3339())
 }
 
 #[cfg(test)]
@@ -361,5 +449,78 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(clamped_dt <= now + Duration::days(MAX_SCHEDULE_TTL_DAYS) + Duration::seconds(1));
+
+        // expires_at <= next_run_at rejected with 400
+        let before_next = (now + Duration::minutes(2)).to_rfc3339();
+        assert_eq!(
+            resolve_schedule_expires_at(&json!({ "expires_at": before_next }), now, next)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            resolve_schedule_expires_at(&json!({ "expires_at": next.to_rfc3339() }), now, next)
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // ttl_secs shorter than initial delay rejected with 400
+        assert_eq!(
+            resolve_schedule_expires_at(&json!({ "ttl_secs": 120 }), now, next)
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // once schedule whose next_run_at exceeds MAX_SCHEDULE_TTL_DAYS rejected with 400
+        let beyond_max = now + Duration::days(MAX_SCHEDULE_TTL_DAYS + 1);
+        assert_eq!(
+            resolve_schedule_expires_at(&json!({}), now, beyond_max)
+                .unwrap_err()
+                .0,
+            400
+        );
+    }
+
+    #[test]
+    fn post_message_quota_reserves_atomically_by_chunks_and_settles_unused() {
+        let states: Arc<Mutex<HashMap<String, WakeupMessageState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Reserve 3 chunks -> in-flight count is immediately 3
+        let mut g1 = reserve_post_message_quota(Arc::clone(&states), "br-1", 3, true).unwrap();
+        assert_eq!(states.lock().unwrap().get("br-1").unwrap().count, 3);
+        assert!(!states.lock().unwrap().get("br-1").unwrap().posted_to_source);
+
+        // Concurrent call requesting 3 chunks fails with 429 (3 + 3 > 5)
+        let err = reserve_post_message_quota(Arc::clone(&states), "br-1", 3, true)
+            .err()
+            .expect("should reject over-quota concurrent reservation");
+        assert_eq!(err.0, 429);
+
+        // Concurrent call requesting 2 chunks succeeds (3 + 2 == 5)
+        let mut g2 = reserve_post_message_quota(Arc::clone(&states), "br-1", 2, false).unwrap();
+        assert_eq!(states.lock().unwrap().get("br-1").unwrap().count, 5);
+
+        // g1 only enqueued 1 of 3 before failing -> releases 2 unused slots on drop/settle
+        g1.record_enqueued();
+        g1.settle();
+        let st = *states.lock().unwrap().get("br-1").unwrap();
+        assert_eq!(st.count, 3); // 1 committed from g1 + 2 reserved from g2
+        assert!(st.posted_to_source);
+
+        // g2 enqueues both and settles
+        g2.record_enqueued();
+        g2.record_enqueued();
+        g2.settle();
+        assert_eq!(states.lock().unwrap().get("br-1").unwrap().count, 3);
+
+        // Remaining capacity is 2; requesting 2 succeeds, 3 fails
+        assert!(reserve_post_message_quota(Arc::clone(&states), "br-1", 3, true).is_err());
+        let g3 = reserve_post_message_quota(Arc::clone(&states), "br-1", 2, true).unwrap();
+        // Dropping g3 without enqueueing releases all 2 slots
+        drop(g3);
+        assert_eq!(states.lock().unwrap().get("br-1").unwrap().count, 3);
     }
 }
