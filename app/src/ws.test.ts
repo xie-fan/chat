@@ -865,4 +865,121 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().conversations.map((c) => c.id)).toEqual(["c"]);
     expect(getState().friendsLoaded).toBe(true);
   });
+
+  it("applies missing domains from an earlier full 200 bootstrap without overwriting newer me from a partial fallback", async () => {
+    setState({
+      me: { ...me, display_name: "Cached" },
+      conversations: [],
+      friends: [],
+      friendsLoaded: false,
+    });
+    let bootCount = 0;
+    let resolveFirst!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        bootCount++;
+        if (bootCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve(new Response("server error", { status: 500 }));
+      }
+      // Legacy fallback for request #2: only /users/me succeeds; all other endpoints fail
+      if (url.endsWith("/users/me")) {
+        return Promise.resolve(Response.json({ ...me, display_name: "Newer Me #2" }));
+      }
+      return Promise.resolve(new Response("server error", { status: 500 }));
+    }));
+
+    // 1. Full bootstrap #1 starts and stays in-flight
+    const firstP = runBootstrap();
+    // 2. WS opens and triggers bootstrap #2 -> 500 -> legacy fallback only succeeds on /users/me
+    await open();
+    expect(bootCount).toBe(2);
+    expect(getState().me?.display_name).toBe("Newer Me #2");
+    expect(getState().conversations).toHaveLength(0);
+    expect(getState().friendsLoaded).toBe(false);
+
+    // 3. Full bootstrap #1 resolves with 200 -> preserves newer me from #2 while applying conversations & friendsLoaded from #1
+    resolveFirst(Response.json({
+      me: { ...me, display_name: "Older Me #1" },
+      conversations: [conversation()],
+      friends: [{ user: { ...me, id: "f1", username: "f1" }, since: "2026-01-01" }],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+    }));
+    await firstP;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().me?.display_name).toBe("Newer Me #2");
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c"]);
+    expect(getState().friends).toHaveLength(1);
+    expect(getState().friendsLoaded).toBe(true);
+  });
+
+  it("does not overwrite a live supervisor_upserted WS event when a degraded supervisors.list() retry resolves with an empty list", async () => {
+    setState({ supervisors: [] });
+    let resolveSupRetry!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+          degraded: ["supervisors"],
+        }));
+      }
+      if (url.endsWith("/supervisors")) {
+        return new Promise<Response>((resolve) => {
+          resolveSupRetry = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. WS opens -> bootstrap returns degraded: ["supervisors"] -> supervisors.list() retry is in-flight
+    const sock = await open();
+    expect(resolveSupRetry).toBeTypeOf("function");
+
+    // 2. While retry is in-flight, WS delivers supervisor_upserted
+    sock.frame({
+      type: "acp_event",
+      event: "supervisor_upserted",
+      data: {
+        supervisor: {
+          bot_user_id: "sup-live-1",
+          username: "sup_live",
+          display_name: "Live Supervisor",
+          host_id: "h-live",
+          host_name: "Mac",
+          host_online: true,
+          my_role: "owner",
+          driver_kind: "acp_cli",
+          driver_config: {},
+          trigger_policy: "owner_only",
+          allowed_sender_ids: [],
+          notify_conv_ids: [],
+          profile_md: "",
+          profile_version: 1,
+          max_parallel_workers: 2,
+          max_hop_depth: 2,
+          disabled_at: null,
+          created_at: "2026-01-01",
+          updated_at: "2026-01-01",
+        },
+      },
+    });
+    expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["sup-live-1"]);
+
+    // 3. Stale empty supervisors.list() resolves -> must NOT wipe out the live supervisor
+    resolveSupRetry(Response.json([]));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["sup-live-1"]);
+  });
 });

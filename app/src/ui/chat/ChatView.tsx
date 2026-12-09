@@ -407,6 +407,7 @@ export default function ChatView() {
     } else if (!guard.prevWsReady && s.wsReady) {
       guard.inflight.clear();
       guard.resolvedMissing.clear();
+      guard.appliedSeq = ++guard.reqSeq;
     }
     guard.prevWsReady = s.wsReady;
 

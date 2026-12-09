@@ -483,4 +483,95 @@ describe("ChatView supervisor DM config button on Web/Android", () => {
     expect(btn).not.toBeNull();
     expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
   });
+
+  it("discards pre-reconnect in-flight acp.bootstrap resolving with empty hosts after reconnect so reopening supervisor DM fetches again", async () => {
+    const normalPeer: UserPublic = {
+      id: "u2",
+      username: "bob",
+      display_name: "Bob",
+      role: "user",
+      last_seen_at: null,
+    };
+    const normalConv: ConversationView = {
+      ...supConv,
+      id: "conv-normal-dm",
+      peer: normalPeer,
+    };
+
+    let resolveReq1!: (val: {
+      settings: { default_permission: "ask" };
+      hosts: AcpHost[];
+      agents: [];
+      workspaces: [];
+      sessions: [];
+    }) => void;
+
+    const acpSpy = vi
+      .spyOn(acp, "bootstrap")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReq1 = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+
+    setState({
+      me,
+      conversations: [supConv, normalConv],
+      activeConv: supConv.id,
+      supervisors: [supView],
+      acpHosts: [],
+      acpLoaded: false,
+      wsReady: true,
+      historyLoaded: { [supConv.id]: true, [normalConv.id]: true },
+      messages: { [supConv.id]: [], [normalConv.id]: [] },
+    });
+
+    // 1. Open supervisor DM -> request #1 is in flight
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Switch to normal conversation while request #1 is still in flight
+    await act(async () => {
+      setState({ activeConv: normalConv.id });
+    });
+
+    // 3. WS disconnects and reconnects (wsReady: false -> true)
+    await act(async () => {
+      setState({ wsReady: false });
+    });
+    await act(async () => {
+      setState({ wsReady: true });
+    });
+
+    // 4. Pre-reconnect request #1 resolves with empty hosts -> must be discarded (must NOT populate resolvedMissing)
+    await act(async () => {
+      resolveReq1({
+        settings: { default_permission: "ask" },
+        hosts: [],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+    });
+
+    // 5. Switch back to supervisor DM -> request #2 must fire and render the supervisor config button
+    await act(async () => {
+      setState({ activeConv: supConv.id });
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(2);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1"]);
+    const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
+  });
 });

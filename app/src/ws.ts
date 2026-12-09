@@ -55,11 +55,18 @@ let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let attempts = 0;
 let stopped = false;
-let catalogGen = 0;
-let appliedCatalogGen = 0;
+type BootstrapDomain = "me" | "conversations" | "friends" | "requests" | "supervisors" | "acp";
+let domainGen = 0;
+const appliedGen: Record<BootstrapDomain, number> = {
+  me: 0,
+  conversations: 0,
+  friends: 0,
+  requests: 0,
+  supervisors: 0,
+  acp: 0,
+};
+let supervisorEventGen = 0;
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
-let bootstrapGen = 0;
-let appliedBootstrapGen = 0;
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
 let heartbeat: ReturnType<typeof setTimeout> | null = null;
@@ -201,8 +208,14 @@ export function stopWs() {
   window.removeEventListener?.("online", onOnline);
   stopped = true;
   wsGen = -1; // 使在途连接/回调全部失效（P1-10）
-  appliedCatalogGen = ++catalogGen; // 使在途目录刷新失效
-  appliedBootstrapGen = ++bootstrapGen; // 使在途 bootstrap 失效
+  const invalidatedGen = ++domainGen; // 使在途目录刷新/bootstrap 全部失效
+  appliedGen.me = invalidatedGen;
+  appliedGen.conversations = invalidatedGen;
+  appliedGen.friends = invalidatedGen;
+  appliedGen.requests = invalidatedGen;
+  appliedGen.supervisors = invalidatedGen;
+  appliedGen.acp = invalidatedGen;
+  supervisorEventGen++;
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -239,38 +252,62 @@ export async function startWs() {
 }
 
 export async function refreshCatalogs(): Promise<void> {
-  const gen = ++catalogGen;
+  const gen = ++domainGen;
   const sess = session();
   const [conversations, friends, requests] = await Promise.all([
     convs.list(),
     friendsApi.list(),
     friendsApi.requests(),
   ]);
-  if (gen < appliedCatalogGen || sess !== session()) return;
-  appliedCatalogGen = gen;
+  if (sess !== session()) return;
+  const applyConvs = gen >= appliedGen.conversations;
+  const applyFriends = gen >= appliedGen.friends;
+  const applyRequests = gen >= appliedGen.requests;
+  if (!applyConvs && !applyFriends && !applyRequests) return;
+  if (applyConvs) appliedGen.conversations = gen;
+  if (applyFriends) appliedGen.friends = gen;
+  if (applyRequests) appliedGen.requests = gen;
   setState((s) => {
-    let next = {
-      ...s,
-      conversations: mergeConversationLists(s.conversations, conversations),
-      friends,
-      friendsLoaded: true,
-      requests,
-      avatars: absorbAvatarUsers(s.avatars, [
-        s.me,
-        ...conversations.map((c) => c.peer),
-        ...friends.map((f) => f.user),
-        ...requests.incoming.map((r) => r.user),
-        ...requests.outgoing.map((r) => r.user),
-      ]),
-    };
-    for (const c of conversations) {
-      if (c.last_message && s.messages[c.id]) {
-        next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
+    let next: AppState = { ...s };
+    if (applyConvs) {
+      next = {
+        ...next,
+        conversations: mergeConversationLists(s.conversations, conversations),
+        avatars: absorbAvatarUsers(next.avatars, [
+          s.me,
+          ...conversations.map((c) => c.peer),
+        ]),
+      };
+      for (const c of conversations) {
+        if (c.last_message && s.messages[c.id]) {
+          next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
+        }
       }
+    }
+    if (applyFriends) {
+      next = {
+        ...next,
+        friends,
+        friendsLoaded: true,
+        avatars: absorbAvatarUsers(
+          next.avatars,
+          friends.map((f) => f.user),
+        ),
+      };
+    }
+    if (applyRequests) {
+      next = {
+        ...next,
+        requests,
+        avatars: absorbAvatarUsers(next.avatars, [
+          ...requests.incoming.map((r) => r.user),
+          ...requests.outgoing.map((r) => r.user),
+        ]),
+      };
     }
     return next;
   });
-  flushNotificationRead();
+  if (applyConvs) flushNotificationRead();
 }
 
 async function connect() {
@@ -321,92 +358,113 @@ async function connect() {
   sock.onerror = () => sock.close();
 }
 
-function applyBootstrapResult(bs: BootstrapResult, catGen: number) {
-  const hasCatalogFields =
-    bs.conversations !== undefined || bs.friends !== undefined || bs.requests !== undefined;
-  const applyCatalog = catGen >= appliedCatalogGen;
-  if (applyCatalog && hasCatalogFields) {
-    appliedCatalogGen = catGen;
+function applyBootstrapResult(bs: BootstrapResult, gen: number, supEvGen: number) {
+  const applyMe = bs.me !== undefined && gen >= appliedGen.me;
+  const applySupervisors =
+    bs.supervisors !== undefined &&
+    !bs.degraded?.includes("supervisors") &&
+    gen >= appliedGen.supervisors &&
+    supEvGen === supervisorEventGen;
+  const applyConvs = bs.conversations !== undefined && gen >= appliedGen.conversations;
+  const applyFriends = bs.friends !== undefined && gen >= appliedGen.friends;
+  const applyRequests = bs.requests !== undefined && gen >= appliedGen.requests;
+  const applyAcp =
+    bs.acp !== undefined &&
+    !bs.degraded?.includes("acp") &&
+    gen >= appliedGen.acp;
+  if (!applyMe && !applySupervisors && !applyConvs && !applyFriends && !applyRequests && !applyAcp) {
+    return;
   }
+  if (applyMe) appliedGen.me = gen;
+  if (applySupervisors) appliedGen.supervisors = gen;
+  if (applyConvs) appliedGen.conversations = gen;
+  if (applyFriends) appliedGen.friends = gen;
+  if (applyRequests) appliedGen.requests = gen;
+  if (applyAcp) appliedGen.acp = gen;
+
   setState((s) => {
     let next: AppState = { ...s };
-    if (bs.me !== undefined) {
+    if (applyMe && bs.me !== undefined) {
       next = {
         ...next,
         me: bs.me,
         avatars: absorbAvatarUsers(next.avatars, [bs.me]),
       };
     }
-    if (bs.supervisors !== undefined) {
+    if (applySupervisors && bs.supervisors !== undefined) {
       next = { ...next, supervisors: bs.supervisors };
     }
-    if (applyCatalog) {
-      if (bs.conversations !== undefined) {
-        next = {
-          ...next,
-          conversations: mergeConversationLists(s.conversations, bs.conversations),
-          avatars: absorbAvatarUsers(
-            next.avatars,
-            bs.conversations.map((c) => c.peer),
-          ),
-        };
-        for (const c of bs.conversations) {
-          if (c.last_message && s.messages[c.id]) {
-            next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
-          }
+    if (applyConvs && bs.conversations !== undefined) {
+      next = {
+        ...next,
+        conversations: mergeConversationLists(s.conversations, bs.conversations),
+        avatars: absorbAvatarUsers(
+          next.avatars,
+          bs.conversations.map((c) => c.peer),
+        ),
+      };
+      for (const c of bs.conversations) {
+        if (c.last_message && s.messages[c.id]) {
+          next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
         }
       }
-      if (bs.friends !== undefined) {
-        next = {
-          ...next,
-          friends: bs.friends,
-          friendsLoaded: true,
-          avatars: absorbAvatarUsers(
-            next.avatars,
-            bs.friends.map((f) => f.user),
-          ),
-        };
-      }
-      if (bs.requests !== undefined) {
-        next = {
-          ...next,
-          requests: bs.requests,
-          avatars: absorbAvatarUsers(next.avatars, [
-            ...bs.requests.incoming.map((r) => r.user),
-            ...bs.requests.outgoing.map((r) => r.user),
-          ]),
-        };
-      }
     }
-    if (bs.acp !== undefined) {
+    if (applyFriends && bs.friends !== undefined) {
+      next = {
+        ...next,
+        friends: bs.friends,
+        friendsLoaded: true,
+        avatars: absorbAvatarUsers(
+          next.avatars,
+          bs.friends.map((f) => f.user),
+        ),
+      };
+    }
+    if (applyRequests && bs.requests !== undefined) {
+      next = {
+        ...next,
+        requests: bs.requests,
+        avatars: absorbAvatarUsers(next.avatars, [
+          ...bs.requests.incoming.map((r) => r.user),
+          ...bs.requests.outgoing.map((r) => r.user),
+        ]),
+      };
+    }
+    if (applyAcp && bs.acp !== undefined) {
       next = { ...next, ...applyAcpBootstrap(next, bs.acp) };
     }
     return next;
   });
-  if (applyCatalog && bs.conversations !== undefined) flushNotificationRead();
+  if (applyConvs) flushNotificationRead();
 }
 
 function retryDegradedOptionalSections(
   degraded: BootstrapOptionalSection[],
-  bsGen: number,
+  gen: number,
   sess: number,
 ) {
-  const stillValid = () => bsGen >= appliedBootstrapGen && sess === session();
-  if (degraded.includes("supervisors")) {
+  if (degraded.includes("supervisors") && gen >= appliedGen.supervisors) {
+    const supEvGen = supervisorEventGen;
     void supervisors
       .list()
       .then((list) => {
-        if (stillValid()) setState({ supervisors: list });
+        if (sess === session() && gen >= appliedGen.supervisors && supEvGen === supervisorEventGen) {
+          appliedGen.supervisors = gen;
+          setState({ supervisors: list });
+        }
       })
       .catch((e: unknown) => {
         console.warn("bootstrap degraded supervisors retry failed", e);
       });
   }
-  if (degraded.includes("acp")) {
+  if (degraded.includes("acp") && gen >= appliedGen.acp) {
     void acp
       .bootstrap({ includeTurns: false })
       .then((acpBs) => {
-        if (stillValid()) setState((cur) => applyAcpBootstrap(cur, acpBs));
+        if (sess === session() && gen >= appliedGen.acp) {
+          appliedGen.acp = gen;
+          setState((cur) => applyAcpBootstrap(cur, acpBs));
+        }
       })
       .catch((e: unknown) => {
         console.warn("bootstrap degraded acp retry failed", e);
@@ -416,15 +474,14 @@ function retryDegradedOptionalSections(
 
 async function runBootstrapInternal(): Promise<void> {
   const sess = session();
-  const bsGen = ++bootstrapGen;
-  const catGen = ++catalogGen;
+  const gen = ++domainGen;
+  const supEvGen = supervisorEventGen;
   try {
     const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
-    if (bsGen < appliedBootstrapGen || sess !== session()) return;
-    appliedBootstrapGen = bsGen;
-    applyBootstrapResult(bs, catGen);
+    if (sess !== session()) return;
+    applyBootstrapResult(bs, gen, supEvGen);
     if (bs.degraded?.length) {
-      retryDegradedOptionalSections(bs.degraded, bsGen, sess);
+      retryDegradedOptionalSections(bs.degraded, gen, sess);
     }
   } catch (e: unknown) {
     console.warn("bootstrap failed", e);
@@ -699,6 +756,9 @@ function dispatch(f: WsOut) {
           }
         }).catch(() => {});
       } else {
+        if (f.event.startsWith("supervisor_")) {
+          supervisorEventGen++;
+        }
         setState((cur) => applyAcpEvent(cur, f.event, f.data));
       }
       break;
@@ -803,7 +863,13 @@ async function refreshByWhat(what: string) {
     if (what === "conversations" || what === "friends" || what === "requests") {
       await refreshCatalogs();
     } else if (what === "me") {
-      setState({ me: await auth.me() });
+      const gen = ++domainGen;
+      const sess = session();
+      const me = await auth.me();
+      if (sess === session() && gen >= appliedGen.me) {
+        appliedGen.me = gen;
+        setState({ me });
+      }
     }
   } catch (e) {
     console.warn("refresh failed", e);
