@@ -1453,6 +1453,10 @@ export function applyAcpEvent(
       const acpAgents = s.acpAgents.filter((a) => a.host_id !== hostId);
       const acpSessions = s.acpSessions.filter((x) => !removedWsIds.has(x.workspace_id));
       const acpActivity = pruneAcpActivity(s.acpActivity, acpSessions);
+      const supervisors =
+        hostId && s.supervisors.some((sup) => sup.host_id === hostId)
+          ? s.supervisors.filter((sup) => sup.host_id !== hostId)
+          : undefined;
       let hostConfirmedRolesPatch:
         | { hostConfirmedRoles: Record<string, HostConfirmedRole> }
         | undefined;
@@ -1479,6 +1483,7 @@ export function applyAcpEvent(
         acpWorkspaces,
         acpSessions,
         ...(acpActivity !== s.acpActivity ? { acpActivity } : {}),
+        ...(supervisors ? { supervisors } : {}),
         ...(hostConfirmedRolesPatch ?? {}),
         ...(hostGrantsPatch ?? {}),
         ...(hostGrantVersionsPatch ?? {}),

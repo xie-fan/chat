@@ -590,6 +590,16 @@ function mergeSupervisorsSnapshot(
       const live = currentById.get(id);
       if (live) result.push(applySupervisorGrantOverlay(current, live, sup, hostGrantEvGen));
     } else {
+      const deletedVer = acpHostDeletedVersionById.get(sup.host_id);
+      const incomingVer = validGrantVersion(sup.grant_version);
+      if (
+        deletedVer !== undefined &&
+        deletedVer !== null &&
+        incomingVer !== null &&
+        incomingVer <= deletedVer
+      ) {
+        continue;
+      }
       result.push(applySupervisorGrantOverlay(current, sup, currentById.get(id), hostGrantEvGen));
     }
   }
@@ -1731,6 +1741,17 @@ function dispatch(f: WsOut) {
             const sup = (f.data as { supervisor?: SupervisorView }).supervisor;
             if (sup?.host_id) {
               const incomingVer = validGrantVersion(sup.grant_version);
+              if (acpHostDeletedVersionById.has(sup.host_id)) {
+                const deletedVer = acpHostDeletedVersionById.get(sup.host_id) ?? null;
+                if (deletedVer === null || incomingVer === null || incomingVer <= deletedVer) {
+                  const connGen = wsGen;
+                  void refreshSupervisors({
+                    isStale: () => stopped || connGen !== wsGen,
+                  }).catch(() => {});
+                  break;
+                }
+                acpHostDeletedVersionById.delete(sup.host_id);
+              }
               const knownSummaryVer = acpHostGrantSummaryVersionById.get(sup.host_id);
               if (incomingVer !== null) {
                 if (knownSummaryVer !== undefined && incomingVer < knownSummaryVer) {

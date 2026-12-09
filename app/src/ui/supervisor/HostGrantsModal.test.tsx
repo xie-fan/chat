@@ -844,4 +844,82 @@ describe("HostGrantsModal", () => {
     const el = await mount(<HostGrantsModal host={hostV3Viewer} onClose={() => {}} />);
     expect(el.querySelector("input.search")).not.toBeNull();
   });
+
+  it("hides management controls and closes HostGrantsModal after v4 Owner promotion + cached supervisor summary when v5 host_deleted revokes access (#4853807206)", async () => {
+    const hostV3Viewer: AcpHost = {
+      ...sampleHost,
+      id: "h-revoke-after-promote",
+      my_role: "viewer",
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-revoke-after-promote",
+        username: "sup_revoke_after_promote",
+        display_name: "Revoke After Promote 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV4Owner = {
+      bot_user_id: "bot-revoke-after-promote",
+      username: "sup_revoke_after_promote",
+      display_name: "Revoke After Promote 主管",
+      host_id: "h-revoke-after-promote",
+      host_name: hostV3Viewer.name,
+      host_online: true,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      max_hop_depth: 3,
+      max_parallel_workers: 3,
+      profile_md: "",
+      profile_version: 1,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+      my_role: "owner" as const,
+      grant_version: 4,
+    };
+
+    vi.spyOn(acp, "listGrantsWithVersion").mockRejectedValue(new Error("offline"));
+
+    // 1. Viewer opens HostGrantsModal while host is present in s.acpHosts at v3 viewer
+    setState({
+      ...resetSessionState(),
+      me,
+      acpHosts: [hostV3Viewer],
+      supervisors: [],
+    });
+    const onClose = vi.fn();
+    const el = await mount(<HostGrantsModal host={hostV3Viewer} onClose={onClose} />);
+    expect(el.querySelector('input[placeholder="搜索用户名或昵称添加成员"]')).toBeNull();
+    expect(el.querySelector('select[aria-label="授予角色"]')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 2. Promoted to v4 Owner and receives v4 supervisor summary cached in s.supervisors
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "supervisor_upserted", {
+          supervisor: supV4Owner,
+        }),
+      );
+    });
+    expect(el.querySelector('input[placeholder="搜索用户名或昵称添加成员"]')).not.toBeNull();
+    expect(el.querySelector('select[aria-label="授予角色"]')).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 3. Another Owner revokes access at v5 via host_deleted
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_deleted", {
+          host_id: "h-revoke-after-promote",
+          grant_version: 5,
+        }),
+      );
+    });
+    expect(el.querySelector('input[placeholder="搜索用户名或昵称添加成员"]')).toBeNull();
+    expect(el.querySelector('select[aria-label="授予角色"]')).toBeNull();
+    expect(onClose).toHaveBeenCalled();
+  });
 });

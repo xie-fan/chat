@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { acp, ApiError, auth, session } from "../../api";
-import { getState, resolveEffectiveHostRole, useApp } from "../../store";
+import { getState, resolveEffectiveHostRoleInfo, useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import {
   applyLocalHostGrantsPatch,
@@ -31,8 +31,48 @@ export default function HostGrantsModal({
   const s = useApp();
   const rawGrants: HostGrantView[] | undefined = s.hostGrants[host.id];
   const grants: HostGrantView[] = rawGrants ?? [];
-  const effectiveRole = resolveEffectiveHostRole(s, host);
-  const isOwner = hostRoleRank(effectiveRole) >= 3;
+  const storeHost = useMemo(
+    () => s.acpHosts.find((x) => x.id === host.id) ?? null,
+    [s.acpHosts, host.id],
+  );
+  const liveHost = storeHost ?? host;
+  const accessTrackRef = useRef({
+    hostId: host.id,
+    sawHostInStore: Boolean(storeHost),
+    sawRole: Boolean(liveHost.my_role),
+  });
+  if (accessTrackRef.current.hostId !== host.id) {
+    accessTrackRef.current = {
+      hostId: host.id,
+      sawHostInStore: Boolean(storeHost),
+      sawRole: Boolean(liveHost.my_role),
+    };
+  } else {
+    if (storeHost) accessTrackRef.current.sawHostInStore = true;
+    if (liveHost.my_role) accessTrackRef.current.sawRole = true;
+  }
+  const hostRemovedFromStore = accessTrackRef.current.sawHostInStore && !storeHost;
+  const {
+    role: effectiveRole,
+    version: bestVersion,
+    grantsKnown,
+    pairedGrantsVer,
+    myGrantRole,
+  } = resolveEffectiveHostRoleInfo(s, host);
+  const grantsCanJudgeAccess =
+    !effectiveRole ||
+    (pairedGrantsVer !== null && (bestVersion === null || pairedGrantsVer >= bestVersion));
+  const grantsOmitMe = Boolean(
+    grantsKnown && grantsCanJudgeAccess && myGrantRole === undefined,
+  );
+  const protocolConfirmedNoRole =
+    !effectiveRole &&
+    (bestVersion !== null ||
+      liveHost.owner_count !== undefined ||
+      liveHost.is_team !== undefined ||
+      accessTrackRef.current.sawRole);
+  const isAccessRevoked = hostRemovedFromStore || grantsOmitMe || protocolConfirmedNoRole;
+  const isOwner = !isAccessRevoked && hostRoleRank(effectiveRole) >= 3;
 
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -79,6 +119,12 @@ export default function HostGrantsModal({
       setLoading(false);
     }
   }, [host.id, showErr]);
+
+  useEffect(() => {
+    if (isAccessRevoked) {
+      onClose();
+    }
+  }, [isAccessRevoked, onClose]);
 
   useEffect(() => {
     void loadGrants();
