@@ -13,10 +13,12 @@ async function registration(account: string | null, enabled: boolean) {
 }
 
 export function clearAndroidPush() {
+  if (!__IS_DESKTOP_TARGET__) return;
   if (android()) void registration(null, false).catch(() => {});
 }
 
 export function watchAndroidPush(): (() => void) | undefined {
+  if (!__IS_DESKTOP_TARGET__) return;
   if (!android()) return;
   let disposed = false;
   let request = 0;

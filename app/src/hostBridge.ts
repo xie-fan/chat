@@ -329,6 +329,12 @@ const desktopHostBridge = {
     invoke<void>("host_direct_permission_reply", { reqId, optionId }),
 };
 
+const WEB_HOST_BRIDGE_STUB = new Proxy({} as typeof desktopHostBridge, {
+  get() {
+    return () => Promise.reject(new Error("仅桌面客户端支持本机宿主直连"));
+  },
+});
+
 export const hostBridge: typeof desktopHostBridge = __IS_DESKTOP_TARGET__
   ? desktopHostBridge
-  : ({} as typeof desktopHostBridge);
+  : WEB_HOST_BRIDGE_STUB;

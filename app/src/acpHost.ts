@@ -35,6 +35,7 @@ function readStoredLocalHostId(): string | null {
 }
 
 export function setLocalAcpHostId(hostId: string | null) {
+  if (!__IS_DESKTOP_TARGET__) return;
   memLocalHostId = hostId;
   if (typeof localStorage === "undefined") return;
   try {
@@ -45,11 +46,12 @@ export function setLocalAcpHostId(hostId: string | null) {
 }
 
 export function getLocalAcpHostId(): string | null {
+  if (!__IS_DESKTOP_TARGET__) return null;
   return memLocalHostId ?? readStoredLocalHostId();
 }
 
 export function isLocalAcpHost(hostId: string | null | undefined): boolean {
-  if (!isDesktopShell() || !hostId) return false;
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell() || !hostId) return false;
   const known = getLocalAcpHostId();
   if (known && hostId === known) return true;
   if (!known && memLocalMeta) {
@@ -69,7 +71,7 @@ export function isLocalAcpHost(hostId: string | null | undefined): boolean {
 
 /** 判断某会话是否是当前桌面端本机宿主的机器主管私聊（支持零服务端往返与离线纯文本） */
 export function isLocalSupervisorDm(convId: string | null | undefined): boolean {
-  if (!isDesktopShell() || !convId) return false;
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell() || !convId) return false;
   const s = getState();
   const conv = s.conversations.find((c) => c.id === convId);
   if (!conv || conv.kind !== "dm" || !conv.peer) return false;
@@ -129,7 +131,7 @@ async function ensureHostEventBridge(): Promise<void> {
 
 /** 启动/预热桌面端本机宿主，订阅 host:event 并加载本地 SQLite 配置与待补传回复 */
 export async function hydrateLocalHostState(): Promise<void> {
-  if (!isDesktopShell()) return;
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
   try {
     const [
       agents,
@@ -176,7 +178,7 @@ export async function hydrateLocalHostState(): Promise<void> {
 }
 
 export async function startAcpHost(serverUrl = getServer()): Promise<void> {
-  if (!isDesktopShell()) return;
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
   await ensureHostEventBridge();
   const meta = await fetchLocalHostMeta();
   const status = await hostBridge.pairStatus();
@@ -205,7 +207,7 @@ export async function startAcpHost(serverUrl = getServer()): Promise<void> {
 }
 
 export async function stopAcpHost(opts?: { keepPaired?: boolean }): Promise<void> {
-  if (!isDesktopShell()) return;
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
   const keepPaired = opts?.keepPaired ?? true;
   startedServer = null;
   if (unlistenHost) {
@@ -219,11 +221,14 @@ export async function stopAcpHost(opts?: { keepPaired?: boolean }): Promise<void
 }
 
 export async function getHostPairStatus(): Promise<HostPairStatus> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
+  }
   return hostBridge.pairStatus();
 }
 
 export async function pairLocalHost(hostName?: string): Promise<HostPairStatus> {
-  if (!isDesktopShell()) {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     throw new Error("仅桌面客户端支持本机宿主配对");
   }
   await ensureHostEventBridge();
@@ -250,7 +255,7 @@ export async function pairLocalHost(hostName?: string): Promise<HostPairStatus> 
 }
 
 export async function unpairLocalHost(): Promise<HostPairStatus> {
-  if (!isDesktopShell()) {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
   }
   startedServer = null;
@@ -259,7 +264,7 @@ export async function unpairLocalHost(): Promise<HostPairStatus> {
 }
 
 export async function getLocalPolicy(): Promise<LocalPolicyView> {
-  if (!isDesktopShell()) {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
   }
   try {
@@ -279,12 +284,15 @@ export async function getLocalAllowAll(): Promise<boolean> {
 }
 
 export async function setLocalAllowAll(enabled: boolean): Promise<LocalPolicyView> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+  }
   return hostBridge.setLocalAllowAll(enabled);
 }
 
 /** 开关云端控制：Host-First 下数据永驻本机 SQLite，无需搬迁快照；关闭后立即断开内嵌 WS */
 export async function setCloudControlEnabled(enabled: boolean): Promise<LocalPolicyView> {
-  if (!isDesktopShell()) {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
   }
   const policy = await hostBridge.setCloudControl(enabled);
@@ -309,7 +317,7 @@ export async function renameHostLocalFirst(hostId: string, name: string): Promis
 }
 
 export async function listDirsLocalFirst(hostId: string, path = ""): Promise<AcpDirListing> {
-  if (isLocalAcpHost(hostId)) {
+  if (__IS_DESKTOP_TARGET__ && isLocalAcpHost(hostId)) {
     return hostBridge.listDir(path);
   }
   return acp.listDirs(hostId, path);
@@ -320,7 +328,7 @@ export async function readHostFileLocalFirst(
   path: string,
   cwd?: string,
 ): Promise<AcpHostFileContent> {
-  if (isLocalAcpHost(hostId)) {
+  if (__IS_DESKTOP_TARGET__ && isLocalAcpHost(hostId)) {
     return hostBridge.readFile(path, cwd);
   }
   return acp.readHostFile(hostId, path, cwd);

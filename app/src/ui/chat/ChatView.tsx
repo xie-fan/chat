@@ -370,9 +370,7 @@ export default function ChatView() {
     : activeConvObj?.kind === "dm" && activeConvObj.peer
       ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
       : null;
-  const isLocalSupDm = Boolean(
-    __IS_DESKTOP_TARGET__ && activeConvObj && isLocalSupervisorDm(activeConvObj.id),
-  );
+  const isLocalSupDm = Boolean(activeConvObj && isLocalSupervisorDm(activeConvObj.id));
   const activeConvHasSupervisor = Boolean(
     activeConvObj &&
       (activeSupervisor ||
@@ -388,7 +386,7 @@ export default function ChatView() {
     if (!activeConvObj || !activeConvHasSupervisor) return;
     let alive = true;
     const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
-    if (__IS_DESKTOP_TARGET__ && hostId && isLocalAcpHost(hostId)) {
+    if (hostId && isLocalAcpHost(hostId)) {
       void Promise.all([
         hostBridge.listSubagents(activeConvObj.id, 60).catch(() => []),
         hostBridge.listPendingReplies(activeConvObj.id).catch(() => []),
@@ -452,9 +450,7 @@ export default function ChatView() {
     decision: ApprovalDecision,
   ) => {
     const serverId = approval.server_approval_id ?? (approval.host_id ? approval.id : null);
-    const localHost =
-      __IS_DESKTOP_TARGET__ &&
-      isLocalAcpHost(approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+    const localHost = isLocalAcpHost(approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id);
     if (s.wsReady && serverId && !serverId.startsWith("local:")) {
       try {
         const updated = await supervisors.resolveApproval(serverId, decision);
@@ -470,7 +466,7 @@ export default function ChatView() {
         if (!localHost) throw e;
       }
     }
-    if (__IS_DESKTOP_TARGET__ && localHost) {
+    if (localHost) {
       const updated = await hostBridge.resolveApprovalLocal({
         approvalId: approval.id,
         decision,
@@ -498,10 +494,8 @@ export default function ChatView() {
       return;
     }
     let cancelled = false;
-    const localHost =
-      __IS_DESKTOP_TARGET__ &&
-      isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
-    if (__IS_DESKTOP_TARGET__ && localHost) {
+    const localHost = isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
+    if (localHost) {
       void Promise.all([
         hostBridge.listIdentities(),
         hostBridge.listProjects(),
@@ -591,10 +585,8 @@ export default function ChatView() {
     if (cancellingBrain) return;
     setCancellingBrain(true);
     try {
-      const localHost =
-        __IS_DESKTOP_TARGET__ &&
-        isLocalAcpHost(activeSupervisor?.host_id ?? activeSupervisorHost?.id);
-      if (__IS_DESKTOP_TARGET__ && localHost) {
+      const localHost = isLocalAcpHost(activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+      if (localHost) {
         await hostBridge.cancelBrainRun({
           runId: runId ?? null,
           conversationId: convId,
@@ -2725,34 +2717,45 @@ export default function ChatView() {
                             </div>
                           </div>
                         ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
-                          <Suspense fallback={null}>
-                            <ApprovalInlineBar
-                              approval={m.supervisor_approval}
-                              canOperate={
-                                (__IS_DESKTOP_TARGET__ &&
+                          <ChunkErrorBoundary
+                            fallback={
+                              <div className="sup-approval-fallback muted" data-testid="approval-fallback">
+                                <strong>审批请求</strong>
+                                {" · "}
+                                {m.supervisor_approval.tool_title ||
+                                  m.supervisor_approval.command_preview ||
+                                  m.supervisor_approval.tool_kind}
+                                {"（模块暂不可用，请联网后刷新查看）"}
+                              </div>
+                            }
+                          >
+                            <Suspense fallback={null}>
+                              <ApprovalInlineBar
+                                approval={m.supervisor_approval}
+                                canOperate={
                                   isLocalAcpHost(
                                     m.supervisor_approval.host_id ??
                                       activeSupervisor?.host_id ??
                                       activeSupervisorHost?.id,
-                                  )) ||
-                                hostRoleRank(activeSupervisor?.my_role) >= 2
-                              }
-                              onResolve={handleResolveApproval}
-                              onOpenSubagent={(runId, approval) =>
-                                setSupDrawer({
-                                  open: true,
-                                  tab: "subagents",
-                                  runId,
-                                  hostId:
-                                    approval.host_id ??
-                                    activeSupervisor?.host_id ??
-                                    activeSupervisorHost?.id ??
-                                    null,
-                                  fallbackApproval: approval,
-                                })
-                              }
-                            />
-                          </Suspense>
+                                  ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                                }
+                                onResolve={handleResolveApproval}
+                                onOpenSubagent={(runId, approval) =>
+                                  setSupDrawer({
+                                    open: true,
+                                    tab: "subagents",
+                                    runId,
+                                    hostId:
+                                      approval.host_id ??
+                                      activeSupervisor?.host_id ??
+                                      activeSupervisorHost?.id ??
+                                      null,
+                                    fallbackApproval: approval,
+                                  })
+                                }
+                              />
+                            </Suspense>
+                          </ChunkErrorBoundary>
                         ) : m.kind === "poll" && m.poll ? (
                           <PollCard
                             m={m}
@@ -2767,9 +2770,11 @@ export default function ChatView() {
                         ) : (
                           showText(m) &&
                             (isSupervisorMsg && !m.forwarded_from && m.mentions.length === 0 ? (
-                              <Suspense fallback={<span>{m.content}</span>}>
-                                <AcpMarkdown text={m.content} />
-                              </Suspense>
+                              <ChunkErrorBoundary fallback={<RichText text={m.content} />}>
+                                <Suspense fallback={<RichText text={m.content} />}>
+                                  <AcpMarkdown text={m.content} />
+                                </Suspense>
+                              </ChunkErrorBoundary>
                             ) : (
                               <RichText
                                 text={m.content}
@@ -2795,21 +2800,32 @@ export default function ChatView() {
                       </div>
                     )}
                     {visibleSubagentRefs.length > 0 && (
-                      <Suspense fallback={null}>
-                        <SubagentRefPills
-                          refs={visibleSubagentRefs}
-                          liveRuns={s.subagentRuns}
-                          onOpenSubagent={(ref) =>
-                            setSupDrawer({
-                              open: true,
-                              tab: "subagents",
-                              runId: ref.run_id,
-                              hostId: ref.host_id,
-                              fallbackRef: ref,
-                            })
-                          }
-                        />
-                      </Suspense>
+                      <ChunkErrorBoundary
+                        fallback={
+                          <div className="muted" style={{ fontSize: 12 }} data-testid="subagent-refs-fallback">
+                            子代理：
+                            {visibleSubagentRefs
+                              .map((r) => r.title || r.identity_name || r.agent_name || r.run_id)
+                              .join(" · ")}
+                          </div>
+                        }
+                      >
+                        <Suspense fallback={null}>
+                          <SubagentRefPills
+                            refs={visibleSubagentRefs}
+                            liveRuns={s.subagentRuns}
+                            onOpenSubagent={(ref) =>
+                              setSupDrawer({
+                                open: true,
+                                tab: "subagents",
+                                runId: ref.run_id,
+                                hostId: ref.host_id,
+                                fallbackRef: ref,
+                              })
+                            }
+                          />
+                        </Suspense>
+                      </ChunkErrorBoundary>
                     )}
                     {(m.reactions?.length ?? 0) > 0 && (
                       <div className="reactions">
@@ -2848,32 +2864,41 @@ export default function ChatView() {
         })()}
         {(s.localApprovals[conv.id] ?? []).map((appr) => (
           <div key={`local-appr-${appr.id}`} className="sup-local-appr-wrap">
-            <Suspense fallback={null}>
-              <ApprovalInlineBar
-                approval={appr}
-                canOperate={
-                  (__IS_DESKTOP_TARGET__ &&
+            <ChunkErrorBoundary
+              fallback={
+                <div className="sup-approval-fallback muted" data-testid="approval-fallback">
+                  <strong>审批请求</strong>
+                  {" · "}
+                  {appr.tool_title || appr.command_preview || appr.tool_kind}
+                  {"（模块暂不可用，请联网后刷新查看）"}
+                </div>
+              }
+            >
+              <Suspense fallback={null}>
+                <ApprovalInlineBar
+                  approval={appr}
+                  canOperate={
                     isLocalAcpHost(
                       appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-                    )) ||
-                  hostRoleRank(activeSupervisor?.my_role) >= 2
-                }
-                onResolve={handleResolveApproval}
-                onOpenSubagent={(runId, approval) =>
-                  setSupDrawer({
-                    open: true,
-                    tab: "subagents",
-                    runId,
-                    hostId:
-                      approval.host_id ??
-                      activeSupervisor?.host_id ??
-                      activeSupervisorHost?.id ??
-                      null,
-                    fallbackApproval: approval,
-                  })
-                }
-              />
-            </Suspense>
+                    ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                  }
+                  onResolve={handleResolveApproval}
+                  onOpenSubagent={(runId, approval) =>
+                    setSupDrawer({
+                      open: true,
+                      tab: "subagents",
+                      runId,
+                      hostId:
+                        approval.host_id ??
+                        activeSupervisor?.host_id ??
+                        activeSupervisorHost?.id ??
+                        null,
+                      fallbackApproval: approval,
+                    })
+                  }
+                />
+              </Suspense>
+            </ChunkErrorBoundary>
           </div>
         ))}
         {s.supervisorActivity[conv.id] && (() => {
@@ -2888,28 +2913,36 @@ export default function ChatView() {
           );
           const canCancelBrain = Boolean(
             activeSupervisor &&
-              ((__IS_DESKTOP_TARGET__ &&
-                isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id)) ||
+              (isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id) ||
                 (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
           );
           return (
-            <Suspense fallback={null}>
-              <SupervisorStepBar
-                supervisorName={
-                  activeSupervisor?.display_name ??
-                  (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
-                  "机器主管"
-                }
-                activity={act}
-                compactError={dupInBubble}
-                cancelling={cancellingBrain}
-                onCancel={
-                  canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
-                }
-                onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
-                onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
-              />
-            </Suspense>
+            <ChunkErrorBoundary
+              fallback={
+                <div className="muted" style={{ fontSize: 12, padding: "4px 12px" }} data-testid="supervisor-step-fallback">
+                  {act.label || "主管处理中…"}
+                  {detailText ? `：${detailText}` : ""}
+                </div>
+              }
+            >
+              <Suspense fallback={null}>
+                <SupervisorStepBar
+                  supervisorName={
+                    activeSupervisor?.display_name ??
+                    (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
+                    "机器主管"
+                  }
+                  activity={act}
+                  compactError={dupInBubble}
+                  cancelling={cancellingBrain}
+                  onCancel={
+                    canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
+                  }
+                  onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
+                  onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+                />
+              </Suspense>
+            </ChunkErrorBoundary>
           );
         })()}
         {typingFresh && <div className="msg-sys">{typing.user.display_name} 正在输入…</div>}

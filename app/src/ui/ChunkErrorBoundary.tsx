@@ -3,6 +3,8 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 interface Props {
   children: ReactNode;
   fallbackTitle?: string;
+  /** 局部/消息行降级展示：传入后捕获失败仅在当前区域降级，不触发整页错误边界 */
+  fallback?: ReactNode;
   onReload?: () => void;
 }
 
@@ -10,7 +12,7 @@ interface State {
   error: Error | null;
 }
 
-/** 捕获懒加载 chunk 失败（发版后旧哈希 404 或断网），提供整页重载恢复入口 */
+/** 捕获懒加载 chunk 失败（发版后旧哈希 404 或断网），支持局部降级或整页重载恢复 */
 export class ChunkErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
 
@@ -32,6 +34,9 @@ export class ChunkErrorBoundary extends Component<Props, State> {
 
   render() {
     if (!this.state.error) return this.props.children;
+    if (this.props.fallback !== undefined) {
+      return this.props.fallback;
+    }
     return (
       <div className="boot" role="alert">
         <div

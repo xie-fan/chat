@@ -49,7 +49,6 @@ export default function App() {
 
   // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
   useEffect(() => {
-    if (!__IS_DESKTOP_TARGET__) return;
     if (s.me) {
       void startAcpHost(getServer());
     } else {
@@ -58,27 +57,26 @@ export default function App() {
   }, [s.me?.id, bootSeq]);
 
   useEffect(() => {
-    if (!__IS_DESKTOP_TARGET__) return;
     if (s.me) return watchAndroidPush();
   }, [s.me?.id, bootSeq]);
 
   // 401/403 或手动登出：清敏感暂存与复用附件 chip；切账号仅切换视图态并保留多账号隔离数据
   useEffect(() => {
     const onBeforeSwitch = () => {
-      if (__IS_DESKTOP_TARGET__) clearAndroidPush();
+      clearAndroidPush();
       flushDrafts();
     };
     const onSwitch = () => {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      if (__IS_DESKTOP_TARGET__) void stopAcpHost({ keepPaired: true });
+      void stopAcpHost({ keepPaired: true });
       setState(resetSessionState());
       setBooting(loadSession() !== null);
       setBootSeq((n) => n + 1);
     };
     const onLogout = () => {
-      if (__IS_DESKTOP_TARGET__) clearAndroidPush();
+      clearAndroidPush();
       const { me, drafts } = getState();
       const scope = serverScope();
       const clean = Object.fromEntries(
@@ -99,7 +97,7 @@ export default function App() {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      if (__IS_DESKTOP_TARGET__) void stopAcpHost();
+      void stopAcpHost();
       setState(resetSessionState());
       setBooting(false);
     };

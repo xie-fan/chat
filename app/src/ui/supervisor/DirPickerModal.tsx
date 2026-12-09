@@ -28,31 +28,26 @@ export default function DirPickerModal({
   const [err, setErr] = useState("");
 
   const load = useCallback(async (target: string) => {
-    if (__IS_DESKTOP_TARGET__) {
-      setLoading(true);
-      setErr("");
-      try {
-        const res = await hostBridge.listDir(target);
-        setListing(res);
-        setPathInput(res.path || target);
-      } catch (e) {
-        // 初始路径不存在时自动回退到根目录
-        if (target) {
-          try {
-            const root = await hostBridge.listDir("");
-            setListing(root);
-            setPathInput(root.path || "");
-            setErr(`无法打开「${target}」，已回退到根目录`);
-            return;
-          } catch {}
-        }
-        setErr(e instanceof Error ? e.message : "读取本机目录失败");
-      } finally {
-        setLoading(false);
+    setLoading(true);
+    setErr("");
+    try {
+      const res = await hostBridge.listDir(target);
+      setListing(res);
+      setPathInput(res.path || target);
+    } catch (e) {
+      // 初始路径不存在时自动回退到根目录
+      if (target) {
+        try {
+          const root = await hostBridge.listDir("");
+          setListing(root);
+          setPathInput(root.path || "");
+          setErr(`无法打开「${target}」，已回退到根目录`);
+          return;
+        } catch {}
       }
-    } else {
+      setErr(e instanceof Error ? e.message : "读取本机目录失败");
+    } finally {
       setLoading(false);
-      setErr("仅桌面客户端支持读取本机目录");
     }
   }, []);
 

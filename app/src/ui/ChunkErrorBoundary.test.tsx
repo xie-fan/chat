@@ -52,4 +52,37 @@ describe("ChunkErrorBoundary", () => {
 
     expect(onReload).toHaveBeenCalledTimes(1);
   });
+
+  it("isolates a failing message-row lazy component with inline fallback without tripping outer page boundary", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const BrokenMessageWidget = lazy(async () => {
+      throw new Error("Offline: chunk not cached");
+    });
+
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <ChunkErrorBoundary fallbackTitle="主界面加载失败">
+          <div data-testid="chat-timeline">
+            <div data-testid="msg-1">
+              <ChunkErrorBoundary fallback={<span data-testid="msg-1-fallback">历史消息原文内容</span>}>
+                <Suspense fallback={<span>加载中…</span>}>
+                  <BrokenMessageWidget />
+                </Suspense>
+              </ChunkErrorBoundary>
+            </div>
+            <div data-testid="msg-2">另一条正常历史消息</div>
+          </div>
+        </ChunkErrorBoundary>,
+      );
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    expect(host.textContent).not.toContain("主界面加载失败");
+    expect(host.querySelector('[data-testid="msg-1-fallback"]')?.textContent).toBe("历史消息原文内容");
+    expect(host.querySelector('[data-testid="msg-2"]')?.textContent).toBe("另一条正常历史消息");
+  });
 });
