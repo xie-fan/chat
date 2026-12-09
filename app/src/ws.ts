@@ -77,6 +77,7 @@ const acpHostGrantEventGenById = new Map<string, number>();
 // 分别追踪授权摘要版本（HTTP 快照 / host_upserted / supervisor_upserted / host_grants_updated）
 // 与完整成员列表版本（仅由 host_grants_updated 推进），避免同版本摘要挡掉尚未应用的完整成员列表
 const acpHostGrantSummaryVersionById = new Map<string, number>();
+const acpHostKnownRoleById = new Map<string, { role: AcpHost["my_role"]; version: number }>();
 const acpHostGrantListVersionById = new Map<string, number>();
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
@@ -238,6 +239,7 @@ export function stopWs() {
   acpHostGrantEventGen++;
   acpHostGrantEventGenById.clear();
   acpHostGrantSummaryVersionById.clear();
+  acpHostKnownRoleById.clear();
   acpHostGrantListVersionById.clear();
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
@@ -398,10 +400,21 @@ function validGrantVersion(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
-function recordHostGrantSummaryVersion(hostId: string, version: unknown) {
+function recordHostGrantSummaryVersion(
+  hostId: string,
+  version: unknown,
+  role?: AcpHost["my_role"],
+) {
   const v = validGrantVersion(version);
-  if (v !== null && v > (acpHostGrantSummaryVersionById.get(hostId) ?? 0)) {
+  if (v === null) return;
+  if (v > (acpHostGrantSummaryVersionById.get(hostId) ?? 0)) {
     acpHostGrantSummaryVersionById.set(hostId, v);
+  }
+  if (role !== undefined) {
+    const prev = acpHostKnownRoleById.get(hostId);
+    if (!prev || v > prev.version) {
+      acpHostKnownRoleById.set(hostId, { role, version: v });
+    }
   }
 }
 
@@ -471,6 +484,16 @@ function findAuthoritativeHostGrant(
     };
   }
 
+  const knownRole = acpHostKnownRoleById.get(hostId);
+  if (knownRole && knownRole.version >= minVersion) {
+    return {
+      my_role: knownRole.role,
+      hasMyRole: true,
+      grant_version: knownRole.version,
+      hasFullHostFields: false,
+    };
+  }
+
   return null;
 }
 
@@ -525,7 +548,7 @@ function mergeSupervisorsSnapshot(
     const merged = current.supervisors.map((cur) =>
       applySupervisorGrantOverlay(current, cur, incomingById.get(cur.bot_user_id), hostGrantEvGen),
     );
-    for (const sup of merged) recordHostGrantSummaryVersion(sup.host_id, sup.grant_version);
+    for (const sup of merged) recordHostGrantSummaryVersion(sup.host_id, sup.grant_version, sup.my_role);
     return merged;
   }
   const currentById = new Map(current.supervisors.map((x) => [x.bot_user_id, x]));
@@ -547,7 +570,7 @@ function mergeSupervisorsSnapshot(
       result.push(applySupervisorGrantOverlay(current, cur, undefined, hostGrantEvGen));
     }
   }
-  for (const sup of result) recordHostGrantSummaryVersion(sup.host_id, sup.grant_version);
+  for (const sup of result) recordHostGrantSummaryVersion(sup.host_id, sup.grant_version, sup.my_role);
   return result;
 }
 
@@ -626,7 +649,7 @@ function mergeAcpBootstrapSnapshot(
     const hosts = current.acpHosts.map((cur) =>
       applyHostGrantOverlay(current, cur, incomingById.get(cur.id), hostGrantEvGen),
     );
-    for (const h of hosts) recordHostGrantSummaryVersion(h.id, h.grant_version);
+    for (const h of hosts) recordHostGrantSummaryVersion(h.id, h.grant_version, h.my_role);
     const liveHostIds = new Set(hosts.map((h) => h.id));
     const workspaces = incoming.workspaces.filter((w) => liveHostIds.has(w.host_id));
     const liveWsIds = new Set(workspaces.map((w) => w.id));
@@ -663,7 +686,7 @@ function mergeAcpBootstrapSnapshot(
       mergedHosts.push(applyHostGrantOverlay(current, cur, undefined, hostGrantEvGen));
     }
   }
-  for (const h of mergedHosts) recordHostGrantSummaryVersion(h.id, h.grant_version);
+  for (const h of mergedHosts) recordHostGrantSummaryVersion(h.id, h.grant_version, h.my_role);
   if (deletedHostIds.size === 0) {
     return { ...incoming, hosts: mergedHosts };
   }
@@ -1172,7 +1195,11 @@ function dispatch(f: WsOut) {
           // 允许尚未应用过的同版本完整列表（version === prevSummaryVer && version > prevListVer）刷新 hostGrants 缓存
           if (version <= prevListVer || version < prevSummaryVer) break;
           acpHostGrantListVersionById.set(hostId, version);
-          recordHostGrantSummaryVersion(hostId, version);
+          const grants = (f.data as { grants?: HostGrantView[] } | null)?.grants;
+          const derivedRole = Array.isArray(grants)
+            ? deriveHostGrantFields(grants, getState().me?.id).my_role
+            : undefined;
+          recordHostGrantSummaryVersion(hostId, version, derivedRole);
         }
         if (hostId) acpHostGrantEventGenById.set(hostId, ++acpHostGrantEventGen);
         setState((cur) => applyAcpEvent(cur, f.event, f.data));
@@ -1229,12 +1256,26 @@ function dispatch(f: WsOut) {
                         ...(auth.hasFullHostFields ? { grant_version: auth.grant_version } : {}),
                       },
                     };
+                  } else {
+                    const prev = state.acpHosts.find((h) => h.id === host.id);
+                    if (prev) {
+                      eventData = {
+                        ...(f.data as Record<string, unknown>),
+                        host: {
+                          ...host,
+                          ...(prev.my_role !== undefined ? { my_role: prev.my_role } : {}),
+                          ...(prev.owner_count !== undefined ? { owner_count: prev.owner_count } : {}),
+                          ...(prev.is_team !== undefined ? { is_team: prev.is_team } : {}),
+                          ...(prev.grant_version !== undefined ? { grant_version: prev.grant_version } : {}),
+                        },
+                      };
+                    }
                   }
                   if (!auth?.hasFullHostFields) {
                     needsAcpHydration = true;
                   }
                 } else {
-                  recordHostGrantSummaryVersion(host.id, incomingVer);
+                  recordHostGrantSummaryVersion(host.id, incomingVer, host.my_role);
                 }
               }
             }
@@ -1252,15 +1293,28 @@ function dispatch(f: WsOut) {
               const knownSummaryVer = acpHostGrantSummaryVersionById.get(sup.host_id);
               if (incomingVer !== null) {
                 if (knownSummaryVer !== undefined && incomingVer < knownSummaryVer) {
-                  const auth = findAuthoritativeHostGrant(getState(), sup.host_id, knownSummaryVer);
+                  const state = getState();
+                  const auth = findAuthoritativeHostGrant(state, sup.host_id, knownSummaryVer);
                   if (auth?.my_role) {
                     eventData = {
                       ...(f.data as Record<string, unknown>),
                       supervisor: { ...sup, my_role: auth.my_role, grant_version: auth.grant_version },
                     };
+                  } else {
+                    const prev = state.supervisors.find((x) => x.bot_user_id === sup.bot_user_id);
+                    if (prev) {
+                      eventData = {
+                        ...(f.data as Record<string, unknown>),
+                        supervisor: {
+                          ...sup,
+                          my_role: prev.my_role,
+                          ...(prev.grant_version !== undefined ? { grant_version: prev.grant_version } : {}),
+                        },
+                      };
+                    }
                   }
                 } else {
-                  recordHostGrantSummaryVersion(sup.host_id, incomingVer);
+                  recordHostGrantSummaryVersion(sup.host_id, incomingVer, sup.my_role);
                 }
               }
             }
