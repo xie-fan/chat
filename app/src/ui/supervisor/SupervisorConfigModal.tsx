@@ -91,31 +91,11 @@ function normalizeLocalConfig(cfg: Partial<SupervisorLocalConfig>): SupervisorLo
       typeof cfg.api_max_steps === "number" && Number.isFinite(cfg.api_max_steps)
         ? cfg.api_max_steps
         : undefined,
+    config_version:
+      typeof cfg.config_version === "number" && Number.isFinite(cfg.config_version)
+        ? Math.max(0, Math.floor(cfg.config_version))
+        : 0,
   };
-}
-
-function areLocalConfigsEqual(a: SupervisorLocalConfig, b: SupervisorLocalConfig): boolean {
-  const na = normalizeLocalConfig(a);
-  const nb = normalizeLocalConfig(b);
-  return (
-    na.driver_kind === nb.driver_kind &&
-    na.agent_id === nb.agent_id &&
-    na.model === nb.model &&
-    na.thinking_level === nb.thinking_level &&
-    na.profile_md === nb.profile_md &&
-    na.allowed_global_mcp_prefixes.length === nb.allowed_global_mcp_prefixes.length &&
-    na.allowed_global_mcp_prefixes.every((v, i) => v === nb.allowed_global_mcp_prefixes[i]) &&
-    na.isolate_default_customizations === nb.isolate_default_customizations &&
-    na.warm_ttl_secs === nb.warm_ttl_secs &&
-    na.warm_max_turns === nb.warm_max_turns &&
-    na.max_parallel_subagents === nb.max_parallel_subagents &&
-    na.max_blocked_tool_calls === nb.max_blocked_tool_calls &&
-    na.approval_timeout_secs === nb.approval_timeout_secs &&
-    na.api_base_url === nb.api_base_url &&
-    na.api_key === nb.api_key &&
-    na.api_timeout_secs === nb.api_timeout_secs &&
-    na.api_max_steps === nb.api_max_steps
-  );
 }
 
 function formatLocalConfigSummary(cfg: SupervisorLocalConfig): string {
@@ -392,6 +372,25 @@ export default function SupervisorConfigModal({
     });
   };
 
+  const resolveServerStateText = async (
+    fallbackSup: SupervisorView | null,
+    targetHostId: string,
+  ): Promise<string> => {
+    try {
+      if (fallbackSup) {
+        const latest = await supervisorsApi.get(fallbackSup.bot_user_id);
+        upsertSupInStore(latest);
+        return `服务端当前：${formatServerConfigSummary(latest)}`;
+      }
+      const list = await supervisorsApi.list();
+      const latest = list.find((x) => x.host_id === targetHostId) ?? null;
+      if (latest) upsertSupInStore(latest);
+      return `服务端当前：${formatServerConfigSummary(latest)}`;
+    } catch {
+      return `服务端（保存前已知状态）：${formatServerConfigSummary(fallbackSup)}`;
+    }
+  };
+
   const handleSaveGeneral = async () => {
     setErr("");
     setNotice("");
@@ -418,7 +417,7 @@ export default function SupervisorConfigModal({
       let prevPersistedLocal: SupervisorLocalConfig | null = null;
       let savedLocal: SupervisorLocalConfig | null = null;
       if (isLocal) {
-        prevPersistedLocal = normalizeLocalConfig(await hostBridge.getSupervisorConfig());
+        const baseVersion = persistedLocalCfgRef.current!.config_version ?? 0;
         const prefixes = mcpPrefixInput
           .split(",")
           .map((x) => x.trim())
@@ -441,7 +440,16 @@ export default function SupervisorConfigModal({
           api_timeout_secs: normalizedApiTimeout,
           api_max_steps: normalizedApiMaxSteps,
         };
-        savedLocal = normalizeLocalConfig(await hostBridge.setSupervisorConfig(nextLocal));
+        const casRes = await hostBridge.compareAndSwapSupervisorConfig(baseVersion, nextLocal);
+        if (casRes.status === "conflict") {
+          const currentLocal = normalizeLocalConfig(casRes.current);
+          throw new Error(
+            `本机主管配置已被其他窗口修改，已保留对方改动并取消本次保存；` +
+              `本机当前：${formatLocalConfigSummary(currentLocal)}。请刷新或重新打开弹窗后重试。`,
+          );
+        }
+        savedLocal = normalizeLocalConfig(casRes.config);
+        prevPersistedLocal = normalizeLocalConfig(casRes.previous);
       }
       let savedSup: SupervisorView | null = existing;
       if (isOwner) {
@@ -471,40 +479,33 @@ export default function SupervisorConfigModal({
         } catch (serverErr) {
           const serverMsg = serverErr instanceof Error ? serverErr.message : String(serverErr ?? "保存失败");
           if (savedLocal && prevPersistedLocal) {
-            let currentLocal: SupervisorLocalConfig | null = null;
-            let readErrMsg = "";
+            const expectedVersion = savedLocal.config_version ?? 0;
             try {
-              currentLocal = normalizeLocalConfig(await hostBridge.getSupervisorConfig());
-            } catch (readErr) {
-              readErrMsg = readErr instanceof Error ? readErr.message : String(readErr ?? "未知错误");
-            }
-            if (!currentLocal) {
-              throw new Error(
-                `${serverMsg}。无法校验本机 SQLite 当前状态（${readErrMsg}），已跳过回滚以避免覆盖；` +
-                  `本机上次写入：${formatLocalConfigSummary(savedLocal)}；` +
-                  `服务端当前：${formatServerConfigSummary(existing)}。请刷新后核对。`,
+              const rollbackRes = await hostBridge.compareAndSwapSupervisorConfig(
+                expectedVersion,
+                prevPersistedLocal,
               );
-            }
-            if (!areLocalConfigsEqual(currentLocal, savedLocal)) {
-              persistedLocalCfgRef.current = currentLocal;
-              throw new Error(
-                `${serverMsg}。检测到本机配置在等待期间已被其他窗口修改，已跳过自动回滚以避免覆盖；` +
-                  `本机当前：${formatLocalConfigSummary(currentLocal)}；` +
-                  `服务端当前：${formatServerConfigSummary(existing)}。请刷新后核对。`,
-              );
-            }
-            try {
-              const rolledBack = normalizeLocalConfig(
-                await hostBridge.setSupervisorConfig(prevPersistedLocal),
-              );
-              persistedLocalCfgRef.current = rolledBack;
+              if (rollbackRes.status === "conflict") {
+                const currentLocal = normalizeLocalConfig(rollbackRes.current);
+                const serverStateText = await resolveServerStateText(existing, host.id);
+                throw new Error(
+                  `${serverMsg}。检测到本机配置在等待期间已被其他窗口修改，已跳过自动回滚以保留对方改动；` +
+                    `本机当前：${formatLocalConfigSummary(currentLocal)}；` +
+                    `${serverStateText}。请刷新后核对。`,
+                );
+              }
+              persistedLocalCfgRef.current = normalizeLocalConfig(rollbackRes.config);
             } catch (rollbackErr) {
+              if (rollbackErr instanceof Error && rollbackErr.message.startsWith(`${serverMsg}。`)) {
+                throw rollbackErr;
+              }
               const rollbackMsg =
                 rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr ?? "未知错误");
+              const serverStateText = await resolveServerStateText(existing, host.id);
               throw new Error(
                 `${serverMsg}。本机配置回滚失败（${rollbackMsg}）；` +
-                  `本机当前：${formatLocalConfigSummary(savedLocal)}；` +
-                  `服务端当前：${formatServerConfigSummary(existing)}。请刷新后核对。`,
+                  `本机上次写入：${formatLocalConfigSummary(savedLocal)}；` +
+                  `${serverStateText}。请刷新后核对。`,
               );
             }
           }

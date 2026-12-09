@@ -17,7 +17,7 @@ use host_runtime::security::{self, ProjectCandidate};
 use host_runtime::store::{
     CustomMcpServer, DirectSession, DirectTurn, IdentityProfileBinding, LocalAgent, LocalPolicy,
     ModelProfile, PendingReply, PermissionRule, Project, ScanRoot, Schedule, SubagentIdentity,
-    SubagentRun, SupervisorLocalConfig,
+    SubagentRun, SupervisorConfigCasResult, SupervisorLocalConfig,
 };
 use host_runtime::supervisor_engine::approval_to_view;
 use host_runtime::worktree;
@@ -746,13 +746,9 @@ pub async fn host_get_supervisor_config(
     state.bind_app(&app).store.config()
 }
 
-#[tauri::command]
-pub async fn host_set_supervisor_config(
-    app: AppHandle,
-    state: State<'_, AcpHostState>,
-    mut config: SupervisorLocalConfig,
-) -> Result<SupervisorLocalConfig, String> {
-    let rt = state.bind_app(&app);
+fn validate_and_normalize_supervisor_config(
+    config: &mut SupervisorLocalConfig,
+) -> Result<(), String> {
     if !matches!(config.driver_kind.as_str(), "acp_cli" | "builtin_api") {
         return Err("仅支持 acp_cli / builtin_api 驱动".into());
     }
@@ -764,8 +760,31 @@ pub async fn host_set_supervisor_config(
             return Err("模型 API Base URL 必须以 http:// 或 https:// 开头".into());
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_set_supervisor_config(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    mut config: SupervisorLocalConfig,
+) -> Result<SupervisorLocalConfig, String> {
+    let rt = state.bind_app(&app);
+    validate_and_normalize_supervisor_config(&mut config)?;
     rt.store.set_config(&config)?;
-    Ok(config)
+    rt.store.config()
+}
+
+#[tauri::command]
+pub async fn host_compare_and_swap_supervisor_config(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    expected_version: u64,
+    mut config: SupervisorLocalConfig,
+) -> Result<SupervisorConfigCasResult, String> {
+    let rt = state.bind_app(&app);
+    validate_and_normalize_supervisor_config(&mut config)?;
+    rt.store.compare_and_swap_config(expected_version, &config)
 }
 
 #[tauri::command]

@@ -33,7 +33,7 @@ pub struct HostStore {
     identities_seen_ver: Arc<Mutex<HashMap<String, u64>>>,
     turn_seq_reserved: Arc<Mutex<HashMap<String, i64>>>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorLocalConfig {
     #[serde(default = "driver")]
     pub driver_kind: String,
@@ -70,6 +70,9 @@ pub struct SupervisorLocalConfig {
     /// Maximum ReAct tool-calling steps per turn for `builtin_api` driver (`None` = unset, falls back to env var / default 16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_max_steps: Option<u32>,
+    /// Monotonic optimistic-concurrency version persisted in host SQLite (`kv_meta`).
+    #[serde(default)]
+    pub config_version: u64,
 }
 fn driver() -> String {
     "acp_cli".into()
@@ -117,8 +120,22 @@ impl Default for SupervisorLocalConfig {
             api_key: String::new(),
             api_timeout_secs: None,
             api_max_steps: None,
+            config_version: 0,
         }
     }
+}
+
+/// Result of a transactional compare-and-swap write on `supervisor_config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SupervisorConfigCasResult {
+    Updated {
+        config: SupervisorLocalConfig,
+        previous: SupervisorLocalConfig,
+    },
+    Conflict {
+        current: SupervisorLocalConfig,
+    },
 }
 
 /// Effective `builtin_api` runtime settings after applying environment variable fallbacks.
@@ -735,10 +752,41 @@ impl HostStore {
             .unwrap_or_default())
     }
     pub fn config(&self) -> Result<SupervisorLocalConfig, String> {
-        self.get_json("supervisor_config")
+        let db = self.db();
+        read_supervisor_config_conn(&db)
     }
     pub fn set_config(&self, value: &SupervisorLocalConfig) -> Result<(), String> {
-        self.put_kv("supervisor_config", &encode(value))
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let current = read_supervisor_config_conn(&tx)?;
+        let next_ver = current.config_version.saturating_add(1);
+        write_supervisor_config_conn(&tx, value, next_ver)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn compare_and_swap_config(
+        &self,
+        expected_version: u64,
+        value: &SupervisorLocalConfig,
+    ) -> Result<SupervisorConfigCasResult, String> {
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let current = read_supervisor_config_conn(&tx)?;
+        if current.config_version != expected_version {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(SupervisorConfigCasResult::Conflict { current });
+        }
+        let next_ver = current.config_version.saturating_add(1);
+        let updated = write_supervisor_config_conn(&tx, value, next_ver)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(SupervisorConfigCasResult::Updated {
+            config: updated,
+            previous: current,
+        })
     }
     pub fn local_policy(&self) -> Result<LocalPolicy, String> {
         self.get_json("local_policy")
@@ -1922,6 +1970,53 @@ fn delete_entity_conn(conn: &Connection, kind: &str, id: &str) -> Result<(), Str
 }
 
 const CONFIG_VERSION_KV_KEY: &str = "config_version";
+const SUPERVISOR_CONFIG_KV_KEY: &str = "supervisor_config";
+const SUPERVISOR_CONFIG_VERSION_KV_KEY: &str = "supervisor_config_version";
+
+fn read_supervisor_config_conn(conn: &Connection) -> Result<SupervisorLocalConfig, String> {
+    let (raw_cfg, raw_ver): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT
+                (SELECT value FROM kv_meta WHERE key = ?1),
+                (SELECT value FROM kv_meta WHERE key = ?2)",
+            params![SUPERVISOR_CONFIG_KV_KEY, SUPERVISOR_CONFIG_VERSION_KV_KEY],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut cfg: SupervisorLocalConfig = raw_cfg
+        .map(|v| decode(&v))
+        .transpose()?
+        .unwrap_or_default();
+    let ver = raw_ver
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(cfg.config_version);
+    cfg.config_version = ver;
+    Ok(cfg)
+}
+
+fn write_supervisor_config_conn(
+    conn: &Connection,
+    value: &SupervisorLocalConfig,
+    next_version: u64,
+) -> Result<SupervisorLocalConfig, String> {
+    let mut stored = value.clone();
+    stored.config_version = next_version;
+    let encoded = encode(&stored);
+    conn.execute(
+        "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SUPERVISOR_CONFIG_KV_KEY, encoded],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SUPERVISOR_CONFIG_VERSION_KV_KEY, next_version.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(stored)
+}
 
 fn read_config_version_conn(conn: &Connection) -> Result<u64, String> {
     let raw: Option<String> = conn
@@ -2843,6 +2938,128 @@ mod tests {
             Some(v) => std::env::set_var("CHAT_SUPERVISOR_API_MAX_STEPS", v),
             None => std::env::remove_var("CHAT_SUPERVISOR_API_MAX_STEPS"),
         }
+    }
+
+    #[test]
+    fn compare_and_swap_config_enforces_version_and_preserves_concurrent_writes() {
+        let dir = std::env::temp_dir().join(format!("chat_cas_cfg_{}", Uuid::new_v4()));
+        let store = HostStore::open(&dir).unwrap();
+
+        // Initial default config starts at version 0
+        let init = store.config().unwrap();
+        assert_eq!(init.config_version, 0);
+        assert_eq!(init.driver_kind, "acp_cli");
+
+        // First CAS with matching base version 0 succeeds -> v1
+        let mut first_cfg = init.clone();
+        first_cfg.driver_kind = "builtin_api".into();
+        first_cfg.model = "deepseek-chat".into();
+        let res1 = store.compare_and_swap_config(0, &first_cfg).unwrap();
+        let (saved_v1, prev_v0) = match res1 {
+            SupervisorConfigCasResult::Updated { config, previous } => (config, previous),
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(saved_v1.config_version, 1);
+        assert_eq!(saved_v1.model, "deepseek-chat");
+        assert_eq!(prev_v0.config_version, 0);
+        assert_eq!(prev_v0.driver_kind, "acp_cli");
+
+        // Stale form (still at base version 0) must conflict and NOT overwrite v1
+        let mut stale_cfg = init.clone();
+        stale_cfg.model = "stale-model".into();
+        match store.compare_and_swap_config(0, &stale_cfg).unwrap() {
+            SupervisorConfigCasResult::Conflict { current } => {
+                assert_eq!(current.config_version, 1);
+                assert_eq!(current.model, "deepseek-chat");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Another window saves on top of v1 -> v2
+        let mut other_win_cfg = saved_v1.clone();
+        other_win_cfg.model = "gpt-4o-other-window".into();
+        let res2 = store.compare_and_swap_config(1, &other_win_cfg).unwrap();
+        let saved_v2 = match res2 {
+            SupervisorConfigCasResult::Updated { config, .. } => config,
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(saved_v2.config_version, 2);
+
+        // Compensating rollback from first save expects v1 -> MUST conflict and preserve v2
+        match store.compare_and_swap_config(1, &prev_v0).unwrap() {
+            SupervisorConfigCasResult::Conflict { current } => {
+                assert_eq!(current.config_version, 2);
+                assert_eq!(current.model, "gpt-4o-other-window");
+            }
+            other => panic!("expected Conflict on rollback, got {other:?}"),
+        }
+        assert_eq!(store.config().unwrap().model, "gpt-4o-other-window");
+
+        // Unconditional set_config (e.g. CLI) also bumps version -> v3
+        let mut cli_cfg = saved_v2.clone();
+        cli_cfg.model = "cli-override".into();
+        store.set_config(&cli_cfg).unwrap();
+        let after_cli = store.config().unwrap();
+        assert_eq!(after_cli.config_version, 3);
+        assert_eq!(after_cli.model, "cli-override");
+
+        // CAS expecting v2 now conflicts with CLI's v3
+        match store.compare_and_swap_config(2, &prev_v0).unwrap() {
+            SupervisorConfigCasResult::Conflict { current } => {
+                assert_eq!(current.config_version, 3);
+                assert_eq!(current.model, "cli-override");
+            }
+            other => panic!("expected Conflict after set_config, got {other:?}"),
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_and_swap_config_serializes_concurrent_writers_in_sqlite_tx() {
+        let dir = std::env::temp_dir().join(format!("chat_cas_race_{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let base = store.config().unwrap();
+        assert_eq!(base.config_version, 0);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let st = store.clone();
+            let bar = barrier.clone();
+            let mut candidate = base.clone();
+            candidate.driver_kind = "builtin_api".into();
+            candidate.model = format!("model-writer-{idx}");
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                st.compare_and_swap_config(0, &candidate).unwrap()
+            }));
+        }
+
+        let results: Vec<SupervisorConfigCasResult> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let updated_count = results
+            .iter()
+            .filter(|r| matches!(r, SupervisorConfigCasResult::Updated { .. }))
+            .count();
+        let conflict_count = results
+            .iter()
+            .filter(|r| matches!(r, SupervisorConfigCasResult::Conflict { .. }))
+            .count();
+        assert_eq!(updated_count, 1, "exactly one concurrent CAS writer must win");
+        assert_eq!(conflict_count, 1, "the other concurrent CAS writer must conflict");
+
+        let final_cfg = store.config().unwrap();
+        assert_eq!(final_cfg.config_version, 1);
+        for res in results {
+            if let SupervisorConfigCasResult::Conflict { current } = res {
+                assert_eq!(current, final_cfg);
+            }
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 impl Drop for HostStore {

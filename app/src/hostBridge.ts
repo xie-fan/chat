@@ -24,6 +24,7 @@ import type {
   SubagentRunView,
   SupervisorActivityState,
   SupervisorApprovalView,
+  SupervisorConfigCasResult,
   SupervisorLocalConfig,
 } from "./types";
 
@@ -213,6 +214,14 @@ export const hostBridge = {
   getSupervisorConfig: () => invoke<SupervisorLocalConfig>("host_get_supervisor_config"),
   setSupervisorConfig: (config: SupervisorLocalConfig) =>
     invoke<SupervisorLocalConfig>("host_set_supervisor_config", { config }),
+  compareAndSwapSupervisorConfig: (
+    expectedVersion: number,
+    config: SupervisorLocalConfig,
+  ) =>
+    invoke<SupervisorConfigCasResult>("host_compare_and_swap_supervisor_config", {
+      expectedVersion,
+      config,
+    }),
 
   listSchedules: (conversationId?: string) =>
     invoke<LocalScheduleView[]>("host_list_schedules", {

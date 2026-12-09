@@ -1218,31 +1218,43 @@ describe("echo-driven store reducers & preview helpers", () => {
       `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
       "host-1",
     );
-    const savedLocalCalls: unknown[] = [];
+    let storedLocalCfg: Record<string, unknown> = {
+      driver_kind: "acp_cli",
+      agent_id: null,
+      model: "",
+      thinking_level: "high",
+      profile_md: "",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "",
+      api_key: "",
+      api_timeout_secs: 120,
+      api_max_steps: 16,
+      config_version: 1,
+    };
+    const savedLocalCalls: Record<string, unknown>[] = [];
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "host_get_supervisor_config") {
-        return {
-          driver_kind: "acp_cli",
-          agent_id: null,
-          model: "",
-          thinking_level: "high",
-          profile_md: "",
-          allowed_global_mcp_prefixes: [],
-          isolate_default_customizations: true,
-          warm_ttl_secs: 900,
-          warm_max_turns: 20,
-          max_parallel_subagents: 3,
-          max_blocked_tool_calls: 5,
-          approval_timeout_secs: 600,
-          api_base_url: "",
-          api_key: "",
-          api_timeout_secs: 120,
-          api_max_steps: 16,
-        };
+        return { ...storedLocalCfg };
       }
-      if (cmd === "host_set_supervisor_config") {
-        savedLocalCalls.push(args?.config);
-        return args?.config;
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const expectedVersion = Number(args?.expectedVersion ?? 0);
+        if (expectedVersion !== Number(storedLocalCfg.config_version ?? 0)) {
+          return { status: "conflict", current: { ...storedLocalCfg } };
+        }
+        const previous = { ...storedLocalCfg };
+        const nextCfg = {
+          ...((args?.config ?? {}) as Record<string, unknown>),
+          config_version: expectedVersion + 1,
+        };
+        savedLocalCalls.push(nextCfg);
+        storedLocalCfg = nextCfg;
+        return { status: "updated", config: { ...storedLocalCfg }, previous };
       }
       return [];
     });
@@ -1333,11 +1345,12 @@ describe("echo-driven store reducers & preview helpers", () => {
           api_key: "",
           api_timeout_secs: 120,
           api_max_steps: 16,
+          config_version: 1,
         };
       }
-      if (cmd === "host_set_supervisor_config") {
+      if (cmd === "host_compare_and_swap_supervisor_config") {
         savedLocalCalls.push(args?.config);
-        return args?.config;
+        return { status: "updated", config: args?.config, previous: args?.config };
       }
       return [];
     });
@@ -1377,7 +1390,7 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(savedLocalCalls.length).toBe(0);
   });
 
-  it("rolls back local SQLite config when server supervisor update fails", async () => {
+  it("rolls back local SQLite config via CAS when server supervisor update fails", async () => {
     enableDesktop(true);
     localStorage.setItem(
       `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
@@ -1398,17 +1411,23 @@ describe("echo-driven store reducers & preview helpers", () => {
       approval_timeout_secs: 600,
       api_base_url: "",
       api_key: "",
+      config_version: 2,
     };
-    const savedLocalCalls: Record<string, unknown>[] = [];
+    const casCalls: Array<{ expectedVersion: number; cfg: Record<string, unknown> }> = [];
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "host_get_supervisor_config") {
         return { ...storedLocalCfg };
       }
-      if (cmd === "host_set_supervisor_config") {
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const expectedVersion = Number(args?.expectedVersion ?? 0);
         const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
-        savedLocalCalls.push(cfg);
-        storedLocalCfg = cfg;
-        return { ...storedLocalCfg };
+        casCalls.push({ expectedVersion, cfg });
+        if (expectedVersion !== Number(storedLocalCfg.config_version ?? 0)) {
+          return { status: "conflict", current: { ...storedLocalCfg } };
+        }
+        const previous = { ...storedLocalCfg };
+        storedLocalCfg = { ...cfg, config_version: expectedVersion + 1 };
+        return { status: "updated", config: { ...storedLocalCfg }, previous };
       }
       return [];
     });
@@ -1435,10 +1454,13 @@ describe("echo-driven store reducers & preview helpers", () => {
 
     expect(updateSpy).toHaveBeenCalledTimes(1);
     expect(el.textContent).toContain("server rejected driver update");
-    expect(savedLocalCalls.length).toBe(2);
-    expect(savedLocalCalls[0].driver_kind).toBe("builtin_api");
-    expect(savedLocalCalls[1].driver_kind).toBe("acp_cli");
+    expect(casCalls.length).toBe(2);
+    expect(casCalls[0].expectedVersion).toBe(2);
+    expect(casCalls[0].cfg.driver_kind).toBe("builtin_api");
+    expect(casCalls[1].expectedVersion).toBe(3);
+    expect(casCalls[1].cfg.driver_kind).toBe("acp_cli");
     expect(storedLocalCfg.driver_kind).toBe("acp_cli");
+    expect(storedLocalCfg.config_version).toBe(4);
   });
 
   it("disables saving and blocks local write when initial host_get_supervisor_config fails", async () => {
@@ -1467,12 +1489,13 @@ describe("echo-driven store reducers & preview helpers", () => {
           approval_timeout_secs: 600,
           api_base_url: "",
           api_key: "",
+          config_version: 1,
         };
       }
-      if (cmd === "host_set_supervisor_config") {
-        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>), config_version: 2 };
         savedLocalCalls.push(cfg);
-        return cfg;
+        return { status: "updated", config: cfg, previous: { ...cfg, config_version: 1 } };
       }
       return [];
     });
@@ -1511,7 +1534,77 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(updateSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("skips rollback and shows both local and server states when another window updates local config during save", async () => {
+  it("rejects stale first save via CAS without overwriting concurrent local changes or calling server", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    let storedLocalCfg: Record<string, unknown> = {
+      driver_kind: "acp_cli",
+      agent_id: null,
+      model: "claude-v1",
+      thinking_level: "high",
+      profile_md: "",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "",
+      api_key: "",
+      config_version: 1,
+    };
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return { ...storedLocalCfg };
+      }
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const expectedVersion = Number(args?.expectedVersion ?? 0);
+        if (expectedVersion !== Number(storedLocalCfg.config_version ?? 0)) {
+          return { status: "conflict", current: { ...storedLocalCfg } };
+        }
+        const previous = { ...storedLocalCfg };
+        storedLocalCfg = {
+          ...((args?.config ?? {}) as Record<string, unknown>),
+          config_version: expectedVersion + 1,
+        };
+        return { status: "updated", config: { ...storedLocalCfg }, previous };
+      }
+      return [];
+    });
+    const updateSpy = vi.spyOn(supervisors, "update");
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+
+    // Another window commits v2 before this stale form saves.
+    storedLocalCfg = {
+      ...storedLocalCfg,
+      driver_kind: "builtin_api",
+      model: "deepseek-from-other-window",
+      api_base_url: "https://other.example.com/v1",
+      config_version: 2,
+    };
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(storedLocalCfg.config_version).toBe(2);
+    expect(storedLocalCfg.model).toBe("deepseek-from-other-window");
+    expect(el.textContent).toContain("已被其他窗口修改");
+    expect(el.textContent).toContain("已保留对方改动");
+    expect(el.textContent).toContain(
+      "本机当前：驱动=直连模型 API，模型=deepseek-from-other-window，API=https://other.example.com/v1",
+    );
+  });
+
+  it("preserves concurrent save that completes before rollback CAS executes and shows live server state", async () => {
     enableDesktop(true);
     localStorage.setItem(
       `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
@@ -1532,17 +1625,26 @@ describe("echo-driven store reducers & preview helpers", () => {
       approval_timeout_secs: 600,
       api_base_url: "",
       api_key: "",
+      config_version: 1,
     };
-    const savedLocalCalls: Record<string, unknown>[] = [];
+    const casLog: Array<{ expectedVersion: number; status: string }> = [];
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "host_get_supervisor_config") {
         return { ...storedLocalCfg };
       }
-      if (cmd === "host_set_supervisor_config") {
-        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
-        savedLocalCalls.push(cfg);
-        storedLocalCfg = cfg;
-        return { ...storedLocalCfg };
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const expectedVersion = Number(args?.expectedVersion ?? 0);
+        if (expectedVersion !== Number(storedLocalCfg.config_version ?? 0)) {
+          casLog.push({ expectedVersion, status: "conflict" });
+          return { status: "conflict", current: { ...storedLocalCfg } };
+        }
+        const previous = { ...storedLocalCfg };
+        storedLocalCfg = {
+          ...((args?.config ?? {}) as Record<string, unknown>),
+          config_version: expectedVersion + 1,
+        };
+        casLog.push({ expectedVersion, status: "updated" });
+        return { status: "updated", config: { ...storedLocalCfg }, previous };
       }
       return [];
     });
@@ -1554,6 +1656,12 @@ describe("echo-driven store reducers & preview helpers", () => {
           rejectServer = reject;
         }),
     );
+    // Simulate server actually committed builtin_api (e.g. by the concurrent save or before response dropped).
+    const getSpy = vi.spyOn(supervisors, "get").mockResolvedValue({
+      ...baseSup,
+      driver_kind: "builtin_api",
+      display_name: "14X 主管",
+    });
     setState({ acpHosts: [baseHost], supervisors: [baseSup] });
 
     const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
@@ -1572,32 +1680,37 @@ describe("echo-driven store reducers & preview helpers", () => {
       saveBtn.click();
     });
     expect(updateSpy).toHaveBeenCalledTimes(1);
-    expect(savedLocalCalls.length).toBe(1);
+    expect(storedLocalCfg.config_version).toBe(2);
 
-    // Simulate another window saving a newer config to SQLite while server request is in-flight.
+    // Simulate another window committing v3 right before rollback CAS runs.
     storedLocalCfg = {
       ...storedLocalCfg,
       driver_kind: "builtin_api",
       model: "deepseek-reasoner-from-other-window",
       api_base_url: "https://other.example.com/v1",
+      config_version: 3,
     };
 
     await act(async () => {
       rejectServer(new Error("server network timeout"));
     });
 
-    // Must NOT unconditionally overwrite SQLite with the old snapshot.
-    expect(savedLocalCalls.length).toBe(1);
+    expect(casLog).toEqual([
+      { expectedVersion: 1, status: "updated" },
+      { expectedVersion: 2, status: "conflict" },
+    ]);
+    expect(getSpy).toHaveBeenCalledWith(baseSup.bot_user_id);
+    expect(storedLocalCfg.config_version).toBe(3);
     expect(storedLocalCfg.model).toBe("deepseek-reasoner-from-other-window");
     expect(el.textContent).toContain("server network timeout");
     expect(el.textContent).toContain("已被其他窗口修改");
     expect(el.textContent).toContain(
       "本机当前：驱动=直连模型 API，模型=deepseek-reasoner-from-other-window，API=https://other.example.com/v1",
     );
-    expect(el.textContent).toContain("服务端当前：驱动=本地 CLI 常驻热会话，名称=14X 主管");
+    expect(el.textContent).toContain("服务端当前：驱动=直连模型 API，名称=14X 主管");
   });
 
-  it("displays both local and server states when conditional rollback write fails", async () => {
+  it("labels server state as pre-save known when re-reading server fails after rollback write error", async () => {
     enableDesktop(true);
     localStorage.setItem(
       `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
@@ -1618,24 +1731,29 @@ describe("echo-driven store reducers & preview helpers", () => {
       approval_timeout_secs: 600,
       api_base_url: "",
       api_key: "",
+      config_version: 1,
     };
-    let setCalls = 0;
+    let casCalls = 0;
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "host_get_supervisor_config") {
         return { ...storedLocalCfg };
       }
-      if (cmd === "host_set_supervisor_config") {
-        setCalls += 1;
-        if (setCalls === 2) {
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        casCalls += 1;
+        if (casCalls === 2) {
           throw new Error("disk full on rollback");
         }
-        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>) };
-        storedLocalCfg = cfg;
-        return { ...storedLocalCfg };
+        const previous = { ...storedLocalCfg };
+        storedLocalCfg = {
+          ...((args?.config ?? {}) as Record<string, unknown>),
+          config_version: 2,
+        };
+        return { status: "updated", config: { ...storedLocalCfg }, previous };
       }
       return [];
     });
     vi.spyOn(supervisors, "update").mockRejectedValue(new Error("server rejected update"));
+    vi.spyOn(supervisors, "get").mockRejectedValue(new Error("network unreachable"));
     setState({ acpHosts: [baseHost], supervisors: [baseSup] });
 
     const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
@@ -1654,11 +1772,11 @@ describe("echo-driven store reducers & preview helpers", () => {
       saveBtn.click();
     });
 
-    expect(setCalls).toBe(2);
+    expect(casCalls).toBe(2);
     expect(el.textContent).toContain("server rejected update");
     expect(el.textContent).toContain("disk full on rollback");
-    expect(el.textContent).toContain("本机当前");
-    expect(el.textContent).toContain("服务端当前");
+    expect(el.textContent).toContain("本机上次写入");
+    expect(el.textContent).toContain("服务端（保存前已知状态）：驱动=本地 CLI 常驻热会话，名称=14X 主管");
   });
 
   it("preserves unset api_timeout_secs and api_max_steps when saving in acp_cli mode", async () => {
@@ -1685,12 +1803,13 @@ describe("echo-driven store reducers & preview helpers", () => {
           approval_timeout_secs: 600,
           api_base_url: "",
           api_key: "",
+          config_version: 1,
         };
       }
-      if (cmd === "host_set_supervisor_config") {
-        const cfg = (args?.config ?? {}) as Record<string, unknown>;
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const cfg = { ...((args?.config ?? {}) as Record<string, unknown>), config_version: 2 };
         savedLocalCalls.push(cfg);
-        return cfg;
+        return { status: "updated", config: cfg, previous: { ...cfg, config_version: 1 } };
       }
       return [];
     });

@@ -110,6 +110,7 @@ pub fn run() {
             acp_host::host_delete_identity,
             acp_host::host_get_supervisor_config,
             acp_host::host_set_supervisor_config,
+            acp_host::host_compare_and_swap_supervisor_config,
             acp_host::host_list_schedules,
             acp_host::host_upsert_schedule,
             acp_host::host_delete_schedule,

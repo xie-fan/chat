@@ -1038,7 +1038,19 @@ export interface SupervisorLocalConfig {
   api_key?: string;
   api_timeout_secs?: number;
   api_max_steps?: number;
+  config_version?: number;
 }
+
+export type SupervisorConfigCasResult =
+  | {
+      status: "updated";
+      config: SupervisorLocalConfig;
+      previous: SupervisorLocalConfig;
+    }
+  | {
+      status: "conflict";
+      current: SupervisorLocalConfig;
+    };
 
 export interface LocalAgent {
   id: string;
