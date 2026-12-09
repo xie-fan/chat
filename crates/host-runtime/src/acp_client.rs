@@ -2,6 +2,7 @@ use super::adapters;
 use super::command;
 use super::dirs::expand_tilde;
 use super::job_object::{PidRegistry, ProcessJobGuard};
+use super::mcp_bridge::BlockedToolTracker;
 use super::permission::{self, PermissionCache};
 use super::pi_rpc_client;
 use super::stream_buf::StreamCoalescer;
@@ -178,9 +179,7 @@ struct Driver<W> {
     read_only_subagent: bool,
     allowed_mcp_prefix: String,
     allowed_global_mcp_prefixes: Vec<String>,
-    max_blocked_tool_calls: u32,
-    consecutive_blocked: u32,
-    blocked_tools: Vec<String>,
+    blocked_guard: BlockedToolTracker,
     turn_text: String,
     policy_violation: Option<String>,
 }
@@ -822,9 +821,7 @@ where
         read_only_subagent: false,
         allowed_mcp_prefix: "chat-supervisor".to_string(),
         allowed_global_mcp_prefixes: Vec::new(),
-        max_blocked_tool_calls: 5,
-        consecutive_blocked: 0,
-        blocked_tools: Vec::new(),
+        blocked_guard: BlockedToolTracker::new(5),
         turn_text: String::new(),
         policy_violation: None,
     };
@@ -1073,9 +1070,7 @@ where
             .clone()
             .unwrap_or_else(|| "chat-supervisor".into()),
         allowed_global_mcp_prefixes: Vec::new(),
-        max_blocked_tool_calls: 5,
-        consecutive_blocked: 0,
-        blocked_tools: Vec::new(),
+        blocked_guard: BlockedToolTracker::new(5),
         turn_text: String::new(),
         policy_violation: None,
     };
@@ -2300,22 +2295,20 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 } else {
                     format!("{kind}: {preview}")
                 };
-                self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
-                self.blocked_tools.push(label.clone());
-                let limit = self.max_blocked_tool_calls.max(1);
+                let rec = self.blocked_guard.record_blocked(label.clone());
                 let _ = self.sink.send(json!({
                     "type": "session_update",
                     "session_id": self.session_id,
                     "kind": "tool_blocked",
                     "tool_name": label,
                     "native": true,
-                    "count": self.consecutive_blocked,
-                    "max": limit,
+                    "count": rec.count,
+                    "max": rec.max,
                 })).await;
-                if self.consecutive_blocked >= limit {
+                if rec.reached_limit {
                     let reason = format!(
                         "主管模式禁止原生文件/终端操作，连续 {} 次被拦截（最近：{}），已中止本轮",
-                        self.consecutive_blocked, label
+                        rec.count, label
                     );
                     self.policy_violation = Some(reason.clone());
                     let _ = self.sink.send(json!({
@@ -2343,28 +2336,26 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                     })
             });
             if allowed {
-                self.consecutive_blocked = 0;
+                self.blocked_guard.record_allowed();
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
             let tool_name = if preview.is_empty() { kind } else { preview.as_str() };
             // 未授权三方 MCP（如继承的 magpie-memory）：返回 reject_once + 可见步骤提示，让模型继续本轮；
             // 仅连续被拦截达到 max_blocked_tool_calls（默认 5）时才中止本轮。
-            self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
-            self.blocked_tools.push(tool_name.to_string());
-            let limit = self.max_blocked_tool_calls.max(1);
+            let rec = self.blocked_guard.record_blocked(tool_name.to_string());
             let _ = self.sink.send(json!({
                 "type": "session_update",
                 "session_id": self.session_id,
                 "kind": "tool_blocked",
                 "tool_name": tool_name,
-                "count": self.consecutive_blocked,
-                "max": limit,
+                "count": rec.count,
+                "max": rec.max,
             })).await;
-            if self.consecutive_blocked >= limit {
+            if rec.reached_limit {
                 let reason = format!(
                     "连续 {} 次调用未授权工具被拦截（最近：{}），已中止本轮",
-                    self.consecutive_blocked, tool_name
+                    rec.count, tool_name
                 );
                 self.policy_violation = Some(reason.clone());
                 let _ = self.sink.send(json!({
@@ -3191,9 +3182,7 @@ impl WarmAcpSession {
                 cfg.allowed_mcp_prefix
             },
             allowed_global_mcp_prefixes: cfg.allowed_global_mcp_prefixes,
-            max_blocked_tool_calls: cfg.max_blocked_tool_calls.max(1),
-            consecutive_blocked: 0,
-            blocked_tools: Vec::new(),
+            blocked_guard: BlockedToolTracker::new(cfg.max_blocked_tool_calls),
             turn_text: String::new(),
             policy_violation: None,
         };
@@ -3295,7 +3284,7 @@ impl WarmAcpSession {
         max_blocked_tool_calls: u32,
     ) {
         self.drv.allowed_global_mcp_prefixes = allowed_global_mcp_prefixes;
-        self.drv.max_blocked_tool_calls = max_blocked_tool_calls.max(1);
+        self.drv.blocked_guard.set_limit(max_blocked_tool_calls);
     }
 
     pub async fn run_turn(
@@ -3316,8 +3305,7 @@ impl WarmAcpSession {
         self.drv.cancel = cancel.clone();
         self.drv.stream = StreamCoalescer::new();
         self.drv.plan_run_key = Uuid::new_v4().to_string();
-        self.drv.consecutive_blocked = 0;
-        self.drv.blocked_tools.clear();
+        self.drv.blocked_guard.reset_turn();
         self.drv.turn_text.clear();
         self.drv.policy_violation = None;
         self.drv.suppress_chunks = false;
@@ -3413,7 +3401,7 @@ impl WarmAcpSession {
             final_text: std::mem::take(&mut self.drv.turn_text),
             thinking_requested: req_thinking.to_string(),
             thinking_actual: self.applied_thinking.clone(),
-            blocked_tools: std::mem::take(&mut self.drv.blocked_tools),
+            blocked_tools: self.drv.blocked_guard.take_blocked_tools(),
             cancelled,
             acp_session_id: self.session_id.clone(),
         })

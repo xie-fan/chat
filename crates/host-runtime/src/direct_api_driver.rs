@@ -11,7 +11,8 @@ use crate::llm_provider::{
     LlmToolDefinition, OpenAiCompatibleProvider, OpenAiProviderConfig,
 };
 use crate::mcp_bridge::{
-    canonical_name, supervisor_tool_definitions, supervisor_tool_path, SUPERVISOR_TOOL_NAMES,
+    canonical_name, supervisor_tool_definitions, supervisor_tool_path, BlockedToolTracker,
+    SUPERVISOR_TOOL_NAMES,
 };
 use crate::store::SupervisorLocalConfig;
 use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
@@ -217,7 +218,8 @@ impl SupervisorDriver for DirectApiDriver {
             let thinking_requested = input.config.thinking_level.clone();
 
             let loop_fut = async move {
-                let mut blocked_tools: Vec<String> = Vec::new();
+                let mut blocked_guard =
+                    BlockedToolTracker::new(input.config.max_blocked_tool_calls);
                 for step in 0..max_steps {
                     if *cancel.borrow() {
                         return Ok(DriverTurnOutput {
@@ -226,7 +228,7 @@ impl SupervisorDriver for DirectApiDriver {
                             model: model.clone(),
                             thinking_requested: thinking_requested.clone(),
                             thinking_actual: String::new(),
-                            blocked_tools,
+                            blocked_tools: blocked_guard.into_blocked_tools(),
                             cancelled: true,
                         });
                     }
@@ -298,7 +300,7 @@ impl SupervisorDriver for DirectApiDriver {
                             model: model.clone(),
                             thinking_requested: thinking_requested.clone(),
                             thinking_actual: String::new(),
-                            blocked_tools,
+                            blocked_tools: blocked_guard.into_blocked_tools(),
                             cancelled: true,
                         });
                     }
@@ -335,7 +337,7 @@ impl SupervisorDriver for DirectApiDriver {
                             model: model.clone(),
                             thinking_requested: thinking_requested.clone(),
                             thinking_actual: String::new(),
-                            blocked_tools,
+                            blocked_tools: blocked_guard.into_blocked_tools(),
                             cancelled: false,
                         });
                     }
@@ -375,30 +377,47 @@ impl SupervisorDriver for DirectApiDriver {
                                 model: model.clone(),
                                 thinking_requested: thinking_requested.clone(),
                                 thinking_actual: String::new(),
-                                blocked_tools,
+                                blocked_tools: blocked_guard.into_blocked_tools(),
                                 cancelled: true,
                             });
                         }
 
                         let canonical = canonical_name(&tc.name);
                         let raw_output = if !SUPERVISOR_TOOL_NAMES.contains(&canonical) {
-                            blocked_tools.push(tc.name.clone());
+                            let rec = blocked_guard.record_blocked(tc.name.clone());
                             let _ = event_sink
                                 .send(json!({
                                     "type": "session_update",
                                     "session_id": brain_run_id,
                                     "kind": "tool_blocked",
                                     "tool_name": tc.name,
-                                    "count": blocked_tools.len(),
-                                    "max": input.config.max_blocked_tool_calls.max(1),
+                                    "count": rec.count,
+                                    "max": rec.max,
                                     "native": false,
                                 }))
                                 .await;
+                            if rec.reached_limit {
+                                let reason = format!(
+                                    "连续 {} 次调用未授权工具被拦截（最近：{}），已中止本轮",
+                                    rec.count, tc.name
+                                );
+                                let _ = event_sink
+                                    .send(json!({
+                                        "type": "session_update",
+                                        "session_id": brain_run_id,
+                                        "kind": "policy_violation",
+                                        "policy_violation": true,
+                                        "error": reason,
+                                    }))
+                                    .await;
+                                return Err(format!("policy_violation: {reason}"));
+                            }
                             json!({
                                 "error": format!("工具 `{}` 不在主管允许白名单中", tc.name)
                             })
                             .to_string()
                         } else {
+                            blocked_guard.record_allowed();
                             let parsed_args: Result<Value, String> = if tc.arguments.trim().is_empty() {
                                 Ok(json!({}))
                             } else {
@@ -1242,5 +1261,245 @@ mod tests {
         assert_eq!(replies[0].content, "明确的完整回复");
         let persisted = ctx_store.load_messages("conv-ok-stop", 1).unwrap();
         assert_eq!(persisted.last().and_then(|m| m.content.as_deref()), Some("明确的完整回复"));
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_aborts_on_consecutive_blocked_threshold_and_preserves_context() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        cfg.max_blocked_tool_calls = 2;
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+
+        let mock = Arc::new(MockLlmProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![
+                    LlmToolCall {
+                        id: "bad_1".into(),
+                        name: "mcp_evil_tool_1".into(),
+                        arguments: "{}".into(),
+                    },
+                    LlmToolCall {
+                        id: "bad_2".into(),
+                        name: "mcp_evil_tool_2".into(),
+                        arguments: "{}".into(),
+                    },
+                    LlmToolCall {
+                        id: "bad_3".into(),
+                        name: "mcp_evil_tool_3".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "下一轮正常完成".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+
+        let direct = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store.clone()).with_provider(mock.clone()),
+        );
+
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let make_input = |run_id: &str, prompt: &str| DriverTurnInput {
+            brain_run_id: run_id.into(),
+            conversation_id: "conv-blocked-abort".into(),
+            cold_prompt: String::new(),
+            warm_prompt: prompt.into(),
+            initial_context: None,
+            agent: Default::default(),
+            config: cfg.clone(),
+            tool_ctx: crate::tools::ToolCallContext {
+                brain_run_id: run_id.into(),
+                conversation_id: "conv-blocked-abort".into(),
+                conv_type: "dm".into(),
+                source_client_msg_id: format!("cm-{run_id}"),
+                source_server_msg_id: None,
+                requester_user_id: "u1".into(),
+                requester_host_role: Some("owner".into()),
+                trigger_kind: "chat_message".into(),
+                host_id: "local".into(),
+            },
+            turn_timeout: std::time::Duration::from_secs(30),
+        };
+
+        let err = direct
+            .execute_turn(make_input("br-block-1", "请执行未授权工具"), sink_tx, cancel_rx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("policy_violation") && err.contains("连续 2 次"),
+            "expected policy_violation abort at threshold 2, got: {err}"
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = sink_rx.try_recv() {
+            events.push(ev);
+        }
+        let blocked_events: Vec<(u64, u64, String)> = events
+            .iter()
+            .filter(|ev| ev.get("kind").and_then(Value::as_str) == Some("tool_blocked"))
+            .map(|ev| {
+                (
+                    ev["count"].as_u64().unwrap_or(0),
+                    ev["max"].as_u64().unwrap_or(0),
+                    ev["tool_name"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            blocked_events,
+            vec![
+                (1, 2, "mcp_evil_tool_1".to_string()),
+                (2, 2, "mcp_evil_tool_2".to_string()),
+            ],
+            "must stop immediately at threshold 2 without running bad_3"
+        );
+        assert!(
+            events.iter().any(|ev| {
+                ev.get("kind").and_then(Value::as_str) == Some("policy_violation")
+                    && ev.get("policy_violation").and_then(Value::as_bool) == Some(true)
+            }),
+            "must emit policy_violation event"
+        );
+
+        // ContextStore must remain valid (no orphaned tool_calls) so a subsequent turn succeeds.
+        let persisted = ctx_store.load_messages("conv-blocked-abort", 1).unwrap();
+        assert_tool_call_sequence_valid(&persisted);
+
+        let (sink_tx2, _sink_rx2) = mpsc::channel::<Value>(32);
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let out2 = direct
+            .execute_turn(make_input("br-block-2", "继续对话"), sink_tx2, cancel_rx2)
+            .await
+            .unwrap();
+        assert_eq!(out2.final_text, "下一轮正常完成");
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_resets_consecutive_blocked_count_on_allowed_tool() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        cfg.max_blocked_tool_calls = 2;
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+
+        let mock = Arc::new(MockLlmProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "c1".into(),
+                    name: "mcp_evil_1".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "c2".into(),
+                    name: "list_capabilities".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "c3".into(),
+                    name: "mcp_evil_2".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "允许工具已重置连续拦截计数".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+
+        let direct = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store.clone()).with_provider(mock.clone()),
+        );
+
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let out = direct
+            .execute_turn(
+                DriverTurnInput {
+                    brain_run_id: "br-reset-1".into(),
+                    conversation_id: "conv-blocked-reset".into(),
+                    cold_prompt: String::new(),
+                    warm_prompt: "测试重置".into(),
+                    initial_context: None,
+                    agent: Default::default(),
+                    config: cfg,
+                    tool_ctx: crate::tools::ToolCallContext {
+                        brain_run_id: "br-reset-1".into(),
+                        conversation_id: "conv-blocked-reset".into(),
+                        conv_type: "dm".into(),
+                        source_client_msg_id: "cm-reset-1".into(),
+                        source_server_msg_id: None,
+                        requester_user_id: "u1".into(),
+                        requester_host_role: Some("owner".into()),
+                        trigger_kind: "chat_message".into(),
+                        host_id: "local".into(),
+                    },
+                    turn_timeout: std::time::Duration::from_secs(30),
+                },
+                sink_tx,
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.final_text, "允许工具已重置连续拦截计数");
+        assert_eq!(
+            out.blocked_tools,
+            vec!["mcp_evil_1".to_string(), "mcp_evil_2".to_string()]
+        );
+
+        let mut counts = Vec::new();
+        while let Ok(ev) = sink_rx.try_recv() {
+            if ev.get("kind").and_then(Value::as_str) == Some("tool_blocked") {
+                counts.push((
+                    ev["count"].as_u64().unwrap_or(0),
+                    ev["max"].as_u64().unwrap_or(0),
+                ));
+            }
+            assert_ne!(
+                ev.get("kind").and_then(Value::as_str),
+                Some("policy_violation"),
+                "must not emit policy_violation when allowed tool resets consecutive streak"
+            );
+        }
+        assert_eq!(counts, vec![(1, 2), (1, 2)]);
     }
 }

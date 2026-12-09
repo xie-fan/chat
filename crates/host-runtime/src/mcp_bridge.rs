@@ -18,6 +18,65 @@ pub const SUPERVISOR_TOOL_NAMES: &[&str] = &[
 ];
 pub const WORKER_TOOL_NAMES: &[&str] = &["report_progress"];
 
+/// Shared consecutive blocked-tool guard used by both ACP CLI (`acp_client`)
+/// and embedded direct API (`direct_api_driver`) supervisor drivers so threshold
+/// clamping, consecutive-streak counting, and reset-on-allowed rules stay identical.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockedToolTracker {
+    max_blocked_tool_calls: u32,
+    consecutive_blocked: u32,
+    blocked_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedToolRecord {
+    pub count: u32,
+    pub max: u32,
+    pub reached_limit: bool,
+}
+
+impl BlockedToolTracker {
+    pub fn new(max_blocked_tool_calls: u32) -> Self {
+        Self {
+            max_blocked_tool_calls: max_blocked_tool_calls.max(1),
+            consecutive_blocked: 0,
+            blocked_tools: Vec::new(),
+        }
+    }
+
+    pub fn set_limit(&mut self, max_blocked_tool_calls: u32) {
+        self.max_blocked_tool_calls = max_blocked_tool_calls.max(1);
+    }
+
+    pub fn reset_turn(&mut self) {
+        self.consecutive_blocked = 0;
+        self.blocked_tools.clear();
+    }
+
+    pub fn record_allowed(&mut self) {
+        self.consecutive_blocked = 0;
+    }
+
+    pub fn record_blocked(&mut self, tool_label: impl Into<String>) -> BlockedToolRecord {
+        self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
+        self.blocked_tools.push(tool_label.into());
+        let max = self.max_blocked_tool_calls.max(1);
+        BlockedToolRecord {
+            count: self.consecutive_blocked,
+            max,
+            reached_limit: self.consecutive_blocked >= max,
+        }
+    }
+
+    pub fn take_blocked_tools(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.blocked_tools)
+    }
+
+    pub fn into_blocked_tools(self) -> Vec<String> {
+        self.blocked_tools
+    }
+}
+
 pub fn maybe_run_mcp_bridge() -> bool {
     let args: Vec<String> = std::env::args().collect();
     if !args.iter().any(|arg| arg == "--mcp-bridge") {

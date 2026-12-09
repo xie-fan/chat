@@ -4708,6 +4708,316 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
+    async fn acp_and_direct_api_drivers_match_on_max_blocked_tool_calls_threshold_and_reset() {
+        if !node_available() {
+            return;
+        }
+        use crate::llm_provider::{
+            LlmFinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall,
+        };
+        use std::collections::VecDeque;
+
+        struct QueueMockProvider {
+            responses: Arc<Mutex<VecDeque<Result<LlmResponse, String>>>>,
+            calls: Arc<Mutex<usize>>,
+        }
+
+        impl QueueMockProvider {
+            fn new(responses: Vec<Result<LlmResponse, String>>) -> Self {
+                Self {
+                    responses: Arc::new(Mutex::new(VecDeque::from(responses))),
+                    calls: Arc::new(Mutex::new(0)),
+                }
+            }
+        }
+
+        impl LlmProvider for QueueMockProvider {
+            fn stream_chat(
+                &self,
+                _req: LlmRequest,
+                _event_sink: mpsc::Sender<LlmStreamEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<LlmResponse, String>> {
+                let responses = self.responses.clone();
+                let calls = self.calls.clone();
+                Box::pin(async move {
+                    *calls.lock().unwrap() += 1;
+                    responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| Err("no mock response".into()))
+                })
+            }
+        }
+
+        let (dir, eng) = temp_engine("parity-blocked");
+        let make_wakeup = |conv: &str, cm: &str| WakeupRequest {
+            conversation_id: conv.into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: cm.into(),
+            source_server_msg_id: Some(format!("s-{cm}")),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "hi".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+        };
+
+        // --- Case 1: Consecutive unauthorized calls reaching max_blocked_tool_calls = 2 ---
+        let acp_abort_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let n = 0;
+function ask() {
+  n += 1;
+  console.log(JSON.stringify({
+    jsonrpc: '2.0', id: 200 + n, method: 'session/request_permission',
+    params: {
+      sessionId: 's-parity-abort',
+      toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+      options: [{ optionId: 'deny', kind: 'reject_once' }]
+    }
+  }));
+}
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-parity-abort' } }));
+  else if (msg.method === 'session/prompt') ask();
+  else if (msg.id >= 201 && n < 4) ask();
+});
+"#;
+        let cmd_abort = write_fake_acp_script(&dir, "parity_abort.js", acp_abort_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-parity-abort".into(),
+                preset: "custom".into(),
+                name: "ParityAbort".into(),
+                cmd: cmd_abort,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "acp".into();
+        cfg.agent_id = Some("ag-parity-abort".into());
+        cfg.max_blocked_tool_calls = 2;
+        eng.store.set_config(&cfg).unwrap();
+
+        let acp_err = eng
+            .run_wakeup(make_wakeup("c-parity-acp-abort", "cm-pa-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            acp_err.contains("policy_violation") && acp_err.contains("连续 2 次"),
+            "ACP must abort at threshold 2, got: {acp_err}"
+        );
+        let acp_replies = eng
+            .store
+            .list_pending_replies(Some("c-parity-acp-abort"), Some("ready"))
+            .unwrap();
+        assert_eq!(acp_replies.len(), 1);
+        assert!(acp_replies[0].content.contains("主管执行失败"));
+
+        // Now run the exact same scenario on DirectApiDriver with identical max_blocked_tool_calls = 2.
+        let abort_mock = Arc::new(QueueMockProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "tc1".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "tc2".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "不应到达这一步".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+        let ctx_store = Arc::new(ContextStore::new(eng.store.clone()));
+        let direct_abort = Arc::new(
+            DirectApiDriver::new(eng.tools(), ctx_store.clone()).with_provider(abort_mock.clone()),
+        );
+        eng.set_direct_driver(direct_abort);
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        eng.store.set_config(&cfg).unwrap();
+
+        let direct_err = eng
+            .run_wakeup(make_wakeup("c-parity-direct-abort", "cm-pd-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            direct_err.contains("policy_violation") && direct_err.contains("连续 2 次"),
+            "DirectApiDriver must abort at threshold 2 just like ACP, got: {direct_err}"
+        );
+        assert_eq!(
+            *abort_mock.calls.lock().unwrap(),
+            2,
+            "DirectApiDriver must stop immediately after 2nd consecutive blocked call"
+        );
+        let direct_replies = eng
+            .store
+            .list_pending_replies(Some("c-parity-direct-abort"), Some("ready"))
+            .unwrap();
+        assert_eq!(direct_replies.len(), 1);
+        assert!(direct_replies[0].content.contains("主管执行失败"));
+
+        // --- Case 2: Interleaved allowed tool resets consecutive streak (blocked -> allowed -> blocked -> reply) ---
+        let acp_reset_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let pendingPromptId = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-parity-reset' } }));
+  else if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 301, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+        options: [{ optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 301) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 302, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'chat-supervisor__list_capabilities', title: 'list_capabilities' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 302) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 303, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+        options: [{ optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 303 && pendingPromptId !== null) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: 's-parity-reset', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'acp-reset-ok' } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } }));
+    pendingPromptId = null;
+  }
+});
+"#;
+        let cmd_reset = write_fake_acp_script(&dir, "parity_reset.js", acp_reset_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-parity-reset".into(),
+                preset: "custom".into(),
+                name: "ParityReset".into(),
+                cmd: cmd_reset,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        cfg.driver_kind = "acp".into();
+        cfg.agent_id = Some("ag-parity-reset".into());
+        cfg.model = String::new();
+        cfg.max_blocked_tool_calls = 2;
+        eng.store.set_config(&cfg).unwrap();
+
+        let acp_ok = eng
+            .run_wakeup(make_wakeup("c-parity-acp-reset", "cm-pr-1"))
+            .await
+            .unwrap();
+        assert_eq!(acp_ok.final_text.as_deref(), Some("acp-reset-ok"));
+
+        let reset_mock = Arc::new(QueueMockProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r1".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r2".into(),
+                    name: "list_capabilities".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r3".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "direct-reset-ok".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+        let direct_reset = Arc::new(
+            DirectApiDriver::new(eng.tools(), ctx_store).with_provider(reset_mock),
+        );
+        eng.set_direct_driver(direct_reset);
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        eng.store.set_config(&cfg).unwrap();
+
+        let direct_ok = eng
+            .run_wakeup(make_wakeup("c-parity-direct-reset", "cm-pdr-1"))
+            .await
+            .unwrap();
+        assert_eq!(direct_ok.final_text.as_deref(), Some("direct-reset-ok"));
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn failed_warm_turn_preserves_resumed_flag() {
         struct WarmFailDriver;
         impl SupervisorDriver for WarmFailDriver {
