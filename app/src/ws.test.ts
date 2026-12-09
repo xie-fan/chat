@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, resetBootstrapFallback, saveSession, session } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, HostGrantView, MessageView } from "./types";
-import { applyLocalHostGrantsPatch, beginHostGrantMutation, discardSend, getHostGrantEventGen, getHostGrantFetchGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
+import { applyLocalHostGrantsPatch, beginHostGrantMutation, discardSend, getHostGrantEventGen, getHostGrantFetchGen, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, refreshHostGrants, refreshSupervisors, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -4852,5 +4852,132 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(refreshed).toEqual(v4AuthoritativeGrants);
     expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
     expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+  });
+
+  it("clears stale my_role when overlaying a v5 grants list omitting current user onto an in-flight v3 ACP/supervisors snapshot before delayed v4 host_deleted (#4853272622)", async () => {
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {} });
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const hostV3 = {
+      id: "h1",
+      name: "Host 1",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/repo"],
+      online: true,
+      latency_ms: 5,
+      last_seen: "2026-01-01T00:00:00Z",
+      my_role: "owner" as const,
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+    };
+    const supV3 = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "owner" as const,
+      grant_version: 3,
+      driver_kind: "claude" as const,
+      driver_config: {},
+      trigger_policy: "dm_or_mention" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 1,
+      max_hop_depth: 1,
+      disabled_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const grantsV3WithMe: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01T00:01:00Z" },
+    ];
+    const grantsV5WithoutMe: HostGrantView[] = [
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01T00:01:00Z" },
+    ];
+
+    let resolveAcpBoot!: (r: Response) => void;
+    let resolveSups!: (r: Response) => void;
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap")) {
+        return new Promise<Response>((resolve) => {
+          resolveAcpBoot = resolve;
+        });
+      }
+      if (url.endsWith("/v1/supervisors")) {
+        return new Promise<Response>((resolve) => {
+          resolveSups = resolve;
+        });
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        return Promise.resolve(new Response(JSON.stringify(grantsV5WithoutMe), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": "5" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+
+    // 1. Settings page starts in-flight v3 ACP bootstrap (and concurrent v3 supervisors refresh)
+    const acpBootP = refreshAcpBootstrap();
+    const supsP = refreshSupervisors();
+    await Promise.resolve();
+
+    // 2. Client receives v3 host_grants_updated (bumps acpHostGrantEventGenById)
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: { host_id: "h1", version: 3, grants: grantsV3WithMe },
+    });
+
+    // 3. Client receives v5 GET /grants full list omitting state.me.id
+    expect(await refreshHostGrants("h1")).toEqual(grantsV5WithoutMe);
+    expect(getState().hostGrantVersions?.h1).toBe(5);
+
+    // 4. Older in-flight v3 ACP bootstrap and v3 supervisors resolve
+    resolveAcpBoot(Response.json({
+      hosts: [hostV3],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    }));
+    resolveSups(Response.json([supV3]));
+    const bootRes = await acpBootP;
+    expect(bootRes.applied).toBe(true);
+    expect(await supsP).toBe(true);
+
+    // Neither acpHosts nor supervisors may pair old my_role: "owner" with grant_version: 5
+    const overlaidHost = getState().acpHosts.find((h) => h.id === "h1");
+    expect(overlaidHost?.grant_version).toBe(5);
+    expect(overlaidHost?.my_role).toBeUndefined();
+    const overlaidSup = getState().supervisors.find((s) => s.host_id === "h1");
+    expect(overlaidSup?.grant_version).toBe(5);
+    expect(overlaidSup?.my_role).toBeUndefined();
+
+    // 5. Delayed v4 host_deleted arrives -> must NOT be ignored; host is removed from state.acpHosts
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1", grant_version: 4 },
+    });
+    expect(getState().acpHosts).toEqual([]);
   });
 });

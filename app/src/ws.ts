@@ -543,10 +543,10 @@ function applySupervisorGrantOverlay(
     const role = liveGrants ? deriveHostGrantFields(liveGrants, current.me?.id).my_role : undefined;
     const grantsVer = validGrantVersion(current.hostGrantVersions?.[result.host_id]);
     const resultVer = validGrantVersion(result.grant_version);
-    if (role && (resultVer === null || (grantsVer !== null && grantsVer >= resultVer))) {
+    if (liveGrants && (resultVer === null || (grantsVer !== null && grantsVer >= resultVer))) {
       result = {
         ...result,
-        my_role: role,
+        my_role: role as SupervisorView["my_role"],
         ...(grantsVer !== null ? { grant_version: grantsVer } : {}),
       };
     }
@@ -555,10 +555,10 @@ function applySupervisorGrantOverlay(
   const knownSummaryVer = acpHostGrantSummaryVersionById.get(result.host_id);
   if (resultVer !== null && knownSummaryVer !== undefined && resultVer < knownSummaryVer) {
     const auth = findAuthoritativeHostGrant(current, result.host_id, knownSummaryVer);
-    if (auth?.my_role) {
+    if (auth?.hasMyRole) {
       result = {
         ...result,
-        my_role: auth.my_role,
+        my_role: auth.my_role as SupervisorView["my_role"],
         grant_version: auth.grant_version,
       };
     }
@@ -643,9 +643,11 @@ function applyHostGrantOverlay(
     const grantsVer = validGrantVersion(current.hostGrantVersions?.[result.id]);
     const resultVer = validGrantVersion(result.grant_version);
     if (liveGrants && (resultVer === null || (grantsVer !== null && grantsVer >= resultVer))) {
+      const derived = deriveHostGrantFields(liveGrants, current.me?.id);
       result = {
         ...result,
-        ...deriveHostGrantFields(liveGrants, current.me?.id),
+        ...derived,
+        my_role: derived.my_role,
         ...(grantsVer !== null ? { grant_version: grantsVer } : {}),
       };
     }
@@ -1702,7 +1704,7 @@ function dispatch(f: WsOut) {
                         ...(f.data as Record<string, unknown>),
                         host: {
                           ...host,
-                          ...(prev.my_role !== undefined ? { my_role: prev.my_role } : {}),
+                          my_role: prev.my_role,
                           ...(prev.owner_count !== undefined ? { owner_count: prev.owner_count } : {}),
                           ...(prev.is_team !== undefined ? { is_team: prev.is_team } : {}),
                           ...(prev.grant_version !== undefined ? { grant_version: prev.grant_version } : {}),
@@ -1734,10 +1736,14 @@ function dispatch(f: WsOut) {
                 if (knownSummaryVer !== undefined && incomingVer < knownSummaryVer) {
                   const state = getState();
                   const auth = findAuthoritativeHostGrant(state, sup.host_id, knownSummaryVer);
-                  if (auth?.my_role) {
+                  if (auth?.hasMyRole) {
                     eventData = {
                       ...(f.data as Record<string, unknown>),
-                      supervisor: { ...sup, my_role: auth.my_role, grant_version: auth.grant_version },
+                      supervisor: {
+                        ...sup,
+                        my_role: auth.my_role as SupervisorView["my_role"],
+                        grant_version: auth.grant_version,
+                      },
                     };
                   } else {
                     const prev = state.supervisors.find((x) => x.bot_user_id === sup.bot_user_id);
