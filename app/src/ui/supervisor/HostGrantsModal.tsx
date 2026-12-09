@@ -107,6 +107,30 @@ export default function HostGrantsModal({
     }
   };
 
+  const settleFailureRefresh = async (
+    syncPromise: Promise<HostGrantView[] | null> | null,
+    baseErr: string,
+  ) => {
+    if (!syncPromise) {
+      setErr(baseErr);
+      return;
+    }
+    try {
+      const synced = await syncPromise;
+      if (synced === null && !hasCurrentFullHostGrants(host.id)) {
+        setErr(`${baseErr}；未能同步最新授权列表，请重试`);
+      } else {
+        setErr(baseErr);
+      }
+    } catch (re) {
+      if (!hasCurrentFullHostGrants(host.id)) {
+        setErr(`${baseErr}；同步最新授权列表失败：${formatGrantError(re, "请重试")}`);
+      } else {
+        setErr(baseErr);
+      }
+    }
+  };
+
   const addMember = async (user: UserPublic) => {
     setBusyId(user.id);
     setErr("");
@@ -114,13 +138,19 @@ export default function HostGrantsModal({
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
     const endMutation = beginHostGrantMutation(host.id);
+    let failRefreshPromise: Promise<HostGrantView[] | null> | null = null;
     try {
       let added: HostGrantView;
       let version: number | null;
       try {
         ({ grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole));
       } catch (e) {
-        endMutation({ reconcile: true });
+        endMutation({
+          reconcile: true,
+          onRefresh: (p) => {
+            failRefreshPromise = p;
+          },
+        });
         throw e;
       }
       endMutation({ reconcile: false });
@@ -142,7 +172,7 @@ export default function HostGrantsModal({
       setCandidates((prev) => prev?.filter((u) => u.id !== user.id) ?? null);
       await settlePatchRefresh(syncPromise, "已添加成员授权");
     } catch (e) {
-      setErr(formatGrantError(e, "添加授权失败"));
+      await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "添加授权失败"));
     } finally {
       endMutation({ reconcile: true });
       setBusyId(null);
@@ -156,13 +186,19 @@ export default function HostGrantsModal({
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
     const endMutation = beginHostGrantMutation(host.id);
+    let failRefreshPromise: Promise<HostGrantView[] | null> | null = null;
     try {
       let updated: HostGrantView;
       let version: number | null;
       try {
         ({ grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role));
       } catch (e) {
-        endMutation({ reconcile: true });
+        endMutation({
+          reconcile: true,
+          onRefresh: (p) => {
+            failRefreshPromise = p;
+          },
+        });
         throw e;
       }
       endMutation({ reconcile: false });
@@ -183,7 +219,7 @@ export default function HostGrantsModal({
       );
       await settlePatchRefresh(syncPromise, "角色已修改");
     } catch (e) {
-      setErr(formatGrantError(e, "修改角色失败"));
+      await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "修改角色失败"));
     } finally {
       endMutation({ reconcile: true });
       setBusyId(null);
@@ -197,12 +233,18 @@ export default function HostGrantsModal({
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
     const endMutation = beginHostGrantMutation(host.id);
+    let failRefreshPromise: Promise<HostGrantView[] | null> | null = null;
     try {
       let version: number | null;
       try {
         ({ version } = await acp.deleteGrantWithVersion(host.id, userId));
       } catch (e) {
-        endMutation({ reconcile: true });
+        endMutation({
+          reconcile: true,
+          onRefresh: (p) => {
+            failRefreshPromise = p;
+          },
+        });
         throw e;
       }
       endMutation({ reconcile: false });
@@ -223,7 +265,7 @@ export default function HostGrantsModal({
       );
       await settlePatchRefresh(syncPromise, "已移除授权");
     } catch (e) {
-      setErr(formatGrantError(e, "移除授权失败"));
+      await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "移除授权失败"));
     } finally {
       endMutation({ reconcile: true });
       setBusyId(null);

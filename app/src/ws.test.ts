@@ -4490,4 +4490,176 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
     expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
   });
+
+  it("reconciles v3 gap masked by a 3rd in-flight mutation once that 3rd mutation fails (#4853030876)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const dana = { id: "u4", username: "dana", display_name: "Dana", role: "user" as const, last_seen_at: null };
+    const v1Grants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: dana, role: "viewer" as const, created_at: "2026-01-01" },
+    ];
+    const v4AuthoritativeGrants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: dana, role: "viewer" as const, created_at: "2026-01-01" },
+    ];
+    let getCount = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t1" }));
+      if (url.includes("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        return Promise.resolve(new Response(JSON.stringify(getCount === 1 ? v1Grants : v4AuthoritativeGrants), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": getCount === 1 ? "1" : "4" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(await refreshHostGrants("h1")).toEqual(v1Grants);
+    sock.close();
+
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+
+    // 3 concurrent mutations: Mate (v2), Carol (v4), Dana (will fail 500); external admin updates Mate->owner (v3)
+    const endMate = beginHostGrantMutation("h1");
+    const endCarol = beginHostGrantMutation("h1");
+    const endDana = beginHostGrantMutation("h1");
+
+    // Carol v4 arrives first: missing {2, 3} = 2 <= inflight (2)
+    endCarol({ reconcile: false });
+    let carolRefresh: Promise<HostGrantView[] | null> | null = null;
+    expect(applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      { version: 4, beforeFetchGen, targetUserId: carol.id, onRefresh: (p) => { carolRefresh = p; } },
+    )).toBe(true);
+    expect(carolRefresh).toBeNull();
+
+    // Mate v2 arrives second: missing {3} = 1 <= inflight (1) (masked by in-flight Dana)
+    endMate({ reconcile: false });
+    let mateRefresh: Promise<HostGrantView[] | null> | null = null;
+    expect(applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "operator" } : g)),
+      { version: 2, beforeFetchGen, targetUserId: mate.id, onRefresh: (p) => { mateRefresh = p; } },
+    )).toBe(true);
+    expect(mateRefresh).toBeNull();
+    expect(getCount).toBe(1);
+
+    // 3rd mutation (Dana) fails 500 -> endDana exposes v3 gap (missing=1 > inflight=0) and refreshes
+    let danaFailRefresh: Promise<HostGrantView[] | null> | null = null;
+    endDana({ reconcile: true, onRefresh: (p) => { danaFailRefresh = p; } });
+    expect(danaFailRefresh).not.toBeNull();
+    expect(await danaFailRefresh!).toEqual(v4AuthoritativeGrants);
+    expect(getCount).toBe(2);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+    expect(getState().hostGrantVersions?.h1).toBe(4);
+  });
+
+  it("applies older local receipt when unexplained gap is strictly before its version while still triggering refresh (#4853030889)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const dana = { id: "u4", username: "dana", display_name: "Dana", role: "user" as const, last_seen_at: null };
+    const v1Grants = [
+      { host_id: "h1", user: me, role: "owner" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer" as const, created_at: "2026-01-01" },
+      { host_id: "h1", user: dana, role: "viewer" as const, created_at: "2026-01-01" },
+    ];
+    let getCount = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t1" }));
+      if (url.includes("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getCount === 1) {
+          return Promise.resolve(new Response(JSON.stringify(v1Grants), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-grant-version": "1" },
+          }));
+        }
+        // Fallback GET /grants returns 500
+        return Promise.resolve(new Response(JSON.stringify({ code: "internal", message: "boom" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(await refreshHostGrants("h1")).toEqual(v1Grants);
+    expect(getCount).toBe(1);
+
+    // WS disconnects; external edit to Dana is v2, local Mate is v3 (operator), local Carol is v4 (operator)
+    sock.close();
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+    const endMate = beginHostGrantMutation("h1");
+    const endCarol = beginHostGrantMutation("h1");
+
+    // Carol v4 arrives first -> applied, and triggers refresh (missing {2, 3} = 2 > inflight 1)
+    endCarol({ reconcile: false });
+    let carolRefresh: Promise<HostGrantView[] | null> | null = null;
+    expect(applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      { version: 4, beforeFetchGen, targetUserId: carol.id, onRefresh: (p) => { carolRefresh = p; } },
+    )).toBe(true);
+    expect(carolRefresh).not.toBeNull();
+    await expect(carolRefresh!).rejects.toThrow();
+
+    // Mate v3 arrives second -> only v2 (< 3) is missing; (3, 4] is fully covered locally by Carol v4
+    // Must STILL apply Mate v3 (operator) AND trigger refresh to reconcile earlier v2 gap (Dana)
+    endMate({ reconcile: false });
+    let mateRefresh: Promise<HostGrantView[] | null> | null = null;
+    expect(applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "operator" } : g)),
+      { version: 3, beforeFetchGen, targetUserId: mate.id, onRefresh: (p) => { mateRefresh = p; } },
+    )).toBe(true);
+    expect(mateRefresh).not.toBeNull();
+    await expect(mateRefresh!).rejects.toThrow();
+
+    expect(getCount).toBe(3);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("operator");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+  });
 });

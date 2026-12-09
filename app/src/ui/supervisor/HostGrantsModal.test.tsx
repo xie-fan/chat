@@ -370,4 +370,75 @@ describe("HostGrantsModal", () => {
     expect((el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement).value).toBe("operator");
     expect(el.querySelector(".auth-err")?.textContent).toContain("HTTP 500");
   });
+
+  it("surfaces refresh error when a 3rd in-flight mutation fails and exposes a v3 gap whose fallback GET fails (#4853030876)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const carol: UserPublic = { ...me, id: "u3", username: "carol", display_name: "Carol" };
+    const dana: UserPublic = { ...me, id: "u4", username: "dana", display_name: "Dana" };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: dana, role: "viewer", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+    let getCount = 0;
+    vi.spyOn(acp, "listGrantsWithVersion").mockImplementation(async () => {
+      getCount++;
+      if (getCount === 1) return { grants: v1Grants, version: 1 };
+      throw new Error("sync 500");
+    });
+
+    let resolveMate!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let resolveCarol!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let rejectDana!: (err: unknown) => void;
+    vi.spyOn(acp, "upsertGrantWithVersion").mockImplementation((_hostId, userId) => {
+      if (userId === mate.id) return new Promise((r) => { resolveMate = r; });
+      if (userId === carol.id) return new Promise((r) => { resolveCarol = r; });
+      return new Promise((_r, reject) => { rejectDana = reject; });
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    const carolSelect = el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement;
+    const danaSelect = el.querySelector('select[aria-label="dana 角色"]') as HTMLSelectElement;
+
+    // Start 3 concurrent edits while WS is disconnected
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(carolSelect, "operator");
+      carolSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(danaSelect, "operator");
+      danaSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // Carol v4 resolves first, then Mate v2 resolves (v3 external Mate->owner is masked by in-flight Dana)
+    await act(async () => {
+      resolveCarol({
+        grant: { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+        version: 4,
+      });
+    });
+    await act(async () => {
+      resolveMate({
+        grant: { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+        version: 2,
+      });
+    });
+    expect(getCount).toBe(1);
+
+    // 3rd mutation (Dana) fails 500 -> exposes v3 gap -> triggers refreshHostGrants which also fails ("sync 500")
+    await act(async () => {
+      rejectDana(new Error("write 500"));
+    });
+
+    expect(getCount).toBe(2);
+    const errText = el.querySelector(".auth-err")?.textContent ?? "";
+    expect(errText).toContain("write 500");
+    expect(errText).toContain("同步最新授权列表失败");
+    expect(errText).toContain("sync 500");
+  });
 });

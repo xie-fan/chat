@@ -883,17 +883,21 @@ export function getHostGrantFetchGen(hostId: string): number {
   return hostGrantsFetchGenById.get(hostId) ?? 0;
 }
 
-function evaluateHostGrantGap(hostId: string): {
+function evaluateHostGrantGap(
+  hostId: string,
+  afterVersion?: number,
+): {
   hasUnexplainedGap: boolean;
+  hasUnexplainedGapAfter: boolean;
   maxLocalVer: number;
 } {
   const baseListVer = hostGrantBaseListVersionByHostId.get(hostId);
   if (baseListVer === undefined || baseListVer < 0) {
-    return { hasUnexplainedGap: false, maxLocalVer: -1 };
+    return { hasUnexplainedGap: false, hasUnexplainedGapAfter: false, maxLocalVer: -1 };
   }
   const localVersions = hostGrantLocalPatchVersionsByHostId.get(hostId);
   if (!localVersions || localVersions.size === 0) {
-    return { hasUnexplainedGap: false, maxLocalVer: baseListVer };
+    return { hasUnexplainedGap: false, hasUnexplainedGapAfter: false, maxLocalVer: baseListVer };
   }
   let maxLocalVer = baseListVer;
   for (const v of localVersions) {
@@ -901,15 +905,29 @@ function evaluateHostGrantGap(hostId: string): {
   }
   const currentListVer = acpHostGrantListVersionById.get(hostId) ?? -1;
   if (maxLocalVer <= baseListVer || currentListVer >= maxLocalVer) {
-    return { hasUnexplainedGap: false, maxLocalVer };
+    return { hasUnexplainedGap: false, hasUnexplainedGapAfter: false, maxLocalVer };
   }
   let coveredCount = 0;
   for (const v of localVersions) {
     if (v > baseListVer && v <= maxLocalVer) coveredCount++;
   }
-  const missingCount = maxLocalVer - baseListVer - coveredCount;
+  const missingTotalCount = maxLocalVer - baseListVer - coveredCount;
   const inflight = hostGrantInflightMutationsByHostId.get(hostId) ?? 0;
-  return { hasUnexplainedGap: missingCount > inflight, maxLocalVer };
+  let hasUnexplainedGapAfter = false;
+  if (afterVersion !== undefined && afterVersion < maxLocalVer) {
+    const lowerBound = Math.max(baseListVer, afterVersion);
+    let coveredAfterCount = 0;
+    for (const v of localVersions) {
+      if (v > lowerBound && v <= maxLocalVer) coveredAfterCount++;
+    }
+    const missingAfterCount = maxLocalVer - lowerBound - coveredAfterCount;
+    hasUnexplainedGapAfter = missingAfterCount > inflight;
+  }
+  return {
+    hasUnexplainedGap: missingTotalCount > inflight,
+    hasUnexplainedGapAfter,
+    maxLocalVer,
+  };
 }
 
 export function beginHostGrantMutation(
@@ -1000,6 +1018,7 @@ export function applyLocalHostGrantsPatch(
       hostGrantBaseListVersionByHostId.set(hostId, baseListVer);
     }
     let hasUnexplainedGap = false;
+    let hasUnexplainedGapAfter = false;
     let maxLocalVer = version;
     if (baseListVer >= 0) {
       let localVersions = hostGrantLocalPatchVersionsByHostId.get(hostId);
@@ -1008,8 +1027,9 @@ export function applyLocalHostGrantsPatch(
         hostGrantLocalPatchVersionsByHostId.set(hostId, localVersions);
       }
       localVersions.add(version);
-      const gap = evaluateHostGrantGap(hostId);
+      const gap = evaluateHostGrantGap(hostId, version);
       hasUnexplainedGap = gap.hasUnexplainedGap;
+      hasUnexplainedGapAfter = gap.hasUnexplainedGapAfter;
       maxLocalVer = Math.max(version, gap.maxLocalVer);
     }
     if (opts?.targetUserId) {
@@ -1025,9 +1045,10 @@ export function applyLocalHostGrantsPatch(
         triggerRefresh();
         return false;
       }
-      // 存在未被在途本地写解释的版本缺口（说明缺口内发生过外部修改）：
-      // 若本次回执还严格早于已观测到的最高本地版本，不能盲目覆写该成员（缺口内可能已改过同一成员），直接补拉收敛
-      if (hasUnexplainedGap && version < maxLocalVer) {
+      // 仅当严格位于本次回执之后（version, maxLocalVer] 存在未被在途本地写解释的缺口时，
+      // 缺口内的外部修改才可能已覆盖该成员，此时放弃直接覆写并补拉收敛；
+      // 若缺口严格早于本次回执（例如先有外部编辑 v2，再有本地 v3、v4），仍应用本地补丁并通过下方 hasUnexplainedGap 触发补拉
+      if (hasUnexplainedGapAfter && version < maxLocalVer) {
         recordHostGrantSummaryVersion(hostId, version, undefined, { localPatch: true });
         triggerRefresh();
         return false;
