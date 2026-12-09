@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, resetBootstrapFallback, saveSession } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
-import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshCatalogs, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
+import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshAcpBootstrap, refreshCatalogs, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -981,5 +981,144 @@ describe("unified bootstrap in ws.afterOpen", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["sup-live-1"]);
+  });
+
+  it("flushes queued outbox messages and cached conversation sync immediately on reconnect without waiting for a slow bootstrap", async () => {
+    const first = await open();
+    first.frame({ type: "message", message: message(1) });
+    first.close();
+
+    // Queue an outgoing message while disconnected
+    const cid = sendChat("c", "urgent offline msg");
+    expect(cid).toBeTruthy();
+
+    // Make the reconnect /v1/bootstrap hang until we manually resolve it
+    let resolveSlowBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.includes("/v1/bootstrap")) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowBootstrap = resolve;
+        });
+      }
+      if (url.endsWith("/messages/refresh")) {
+        return Promise.resolve(Response.json({ messages: [], has_more: false }));
+      }
+      return Promise.resolve(Response.json([]));
+    }));
+
+    // Trigger reconnect timer and open the second socket
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = Socket.all[Socket.all.length - 1];
+    expect(second).not.toBe(first);
+    second.onopen?.();
+
+    // Before /v1/bootstrap resolves, outbox and sync must already be sent
+    expect(second.sent.filter((f) => f.type === "send_message").map((f) => f.client_msg_id)).toEqual([cid]);
+    expect(second.sent.filter((f) => f.type === "sync")).toEqual([
+      { type: "sync", conversation_id: "c", last_seq: 1 },
+    ]);
+
+    // Resolving the slow bootstrap afterwards still hydrates profile & catalogs
+    resolveSlowBootstrap(Response.json({
+      me: { ...me, display_name: "Slow Boot Me" },
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().me?.display_name).toBe("Slow Boot Me");
+  });
+
+  it("shares ACP domain generation across main bootstrap, acp_event bootstrap_changed, and refreshAcpBootstrap within the same account", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const host1 = { id: "h1", name: "Host 1", os: "macos", ip: "127.0.0.1", roots: [], online: true, latency_ms: 1, last_seen: "2026-01-01" };
+    const host2 = { id: "h2", name: "Host 2", os: "linux", ip: "127.0.0.2", roots: [], online: true, latency_ms: 2, last_seen: "2026-01-01" };
+
+    // Case 1: Slow main bootstrap (#1) is overtaken by WS acp_event bootstrap_changed (#2)
+    let resolveSlowMain!: (res: Response) => void;
+    let acpCallCount = 0;
+    let resolveSlowEvent!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowMain = resolve;
+        });
+      }
+      if (url.includes("/v1/acp/bootstrap?include_turns=0")) {
+        acpCallCount++;
+        if (acpCallCount === 1) {
+          // Fast bootstrap_changed (#2)
+          return Promise.resolve(Response.json({
+            settings: { default_permission: "ask" },
+            hosts: [host1, host2],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          }));
+        }
+        if (acpCallCount === 2) {
+          // Slow bootstrap_changed (#3)
+          return new Promise<Response>((resolve) => {
+            resolveSlowEvent = resolve;
+          });
+        }
+        // Fast refreshAcpBootstrap (#4)
+        return Promise.resolve(Response.json({
+          settings: { default_permission: "auto_read" },
+          hosts: [host2],
+          agents: [],
+          workspaces: [],
+          sessions: [],
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    // Main post-open bootstrap (#1) is still in-flight; WS delivers bootstrap_changed (#2)
+    sock.frame({ type: "acp_event", event: "bootstrap_changed", data: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h1", "h2"]);
+
+    // Main bootstrap (#1) resolves later with stale ACP hosts [h1] -> ACP must be ignored, while me still applies
+    resolveSlowMain(Response.json({
+      me: { ...me, display_name: "Main Boot Me" },
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [host1],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().me?.display_name).toBe("Main Boot Me");
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h1", "h2"]);
+
+    // Case 2: Slow acp_event bootstrap_changed (#3) is overtaken by refreshAcpBootstrap (#4)
+    sock.frame({ type: "acp_event", event: "bootstrap_changed", data: {} });
+    const newerRes = await refreshAcpBootstrap();
+    expect(newerRes.applied).toBe(true);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h2"]);
+    expect(getState().acpSettings.default_permission).toBe("auto_read");
+
+    // Stale bootstrap_changed (#3) resolves later -> must NOT overwrite #4
+    resolveSlowEvent(Response.json({
+      settings: { default_permission: "ask" },
+      hosts: [host1],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["h2"]);
+    expect(getState().acpSettings.default_permission).toBe("auto_read");
   });
 });

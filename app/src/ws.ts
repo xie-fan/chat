@@ -49,7 +49,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, WsOut } from "./types";
+import type { AcpBootstrap, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, MessageView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -438,37 +438,46 @@ function applyBootstrapResult(bs: BootstrapResult, gen: number, supEvGen: number
   if (applyConvs) flushNotificationRead();
 }
 
+export async function refreshSupervisors(): Promise<boolean> {
+  const sess = session();
+  const gen = ++domainGen;
+  const supEvGen = supervisorEventGen;
+  const list = await supervisors.list();
+  if (sess !== session() || gen < appliedGen.supervisors || supEvGen !== supervisorEventGen) {
+    return false;
+  }
+  appliedGen.supervisors = gen;
+  setState({ supervisors: list });
+  return true;
+}
+
+export async function refreshAcpBootstrap(opts?: {
+  isStale?: () => boolean;
+}): Promise<{ applied: boolean; snapshot: AcpBootstrap }> {
+  const sess = session();
+  const gen = ++domainGen;
+  const snapshot = await acp.bootstrap({ includeTurns: false });
+  if (sess !== session() || gen < appliedGen.acp || opts?.isStale?.()) {
+    return { applied: false, snapshot };
+  }
+  appliedGen.acp = gen;
+  setState((cur) => applyAcpBootstrap(cur, snapshot));
+  return { applied: true, snapshot };
+}
+
 function retryDegradedOptionalSections(
   degraded: BootstrapOptionalSection[],
   gen: number,
-  sess: number,
 ) {
   if (degraded.includes("supervisors") && gen >= appliedGen.supervisors) {
-    const supEvGen = supervisorEventGen;
-    void supervisors
-      .list()
-      .then((list) => {
-        if (sess === session() && gen >= appliedGen.supervisors && supEvGen === supervisorEventGen) {
-          appliedGen.supervisors = gen;
-          setState({ supervisors: list });
-        }
-      })
-      .catch((e: unknown) => {
-        console.warn("bootstrap degraded supervisors retry failed", e);
-      });
+    void refreshSupervisors().catch((e: unknown) => {
+      console.warn("bootstrap degraded supervisors retry failed", e);
+    });
   }
   if (degraded.includes("acp") && gen >= appliedGen.acp) {
-    void acp
-      .bootstrap({ includeTurns: false })
-      .then((acpBs) => {
-        if (sess === session() && gen >= appliedGen.acp) {
-          appliedGen.acp = gen;
-          setState((cur) => applyAcpBootstrap(cur, acpBs));
-        }
-      })
-      .catch((e: unknown) => {
-        console.warn("bootstrap degraded acp retry failed", e);
-      });
+    void refreshAcpBootstrap().catch((e: unknown) => {
+      console.warn("bootstrap degraded acp retry failed", e);
+    });
   }
 }
 
@@ -481,7 +490,7 @@ async function runBootstrapInternal(): Promise<void> {
     if (sess !== session()) return;
     applyBootstrapResult(bs, gen, supEvGen);
     if (bs.degraded?.length) {
-      retryDegradedOptionalSections(bs.degraded, gen, sess);
+      retryDegradedOptionalSections(bs.degraded, gen);
     }
   } catch (e: unknown) {
     console.warn("bootstrap failed", e);
@@ -496,12 +505,7 @@ export function runBootstrap(): Promise<void> {
 async function afterOpen(sock: WebSocket, gen: number) {
   const alive = () =>
     !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
-  // 启动/重连恢复：始终在 WS onopen 之后发起一次全新的 /v1/bootstrap，
-  // 补齐启动期 HTTP 与 WS 注册之间的空档（由 bootstrapGen / catalogGen 保证更新的响应胜出）
-  await runBootstrapInternal();
-  if (!alive()) return;
-  // 即使本次 bootstrap 失败或仅部分成功，只要会话已在 store 中，WS 打开后也要补发待发送的通知已读
-  flushNotificationRead();
+  // 1. 先立即恢复 WS 队列：重发待发消息并同步已缓存会话的 seq，避免慢目录/慢 bootstrap 延迟待发消息
   const s = getState();
   syncInflight.clear(); // 旧 socket 上的未完成 sync 随连接作废
   for (const conv of new Set([...Object.keys(s.messages), ...syncedSeq.keys()])) {
@@ -518,6 +522,12 @@ async function afterOpen(sock: WebSocket, gen: number) {
     void refreshCachedMessages(conv, gen);
   }
   flushOutbox();
+  // 2. 启动/重连恢复：始终在 WS onopen 之后发起一次全新的 /v1/bootstrap，
+  // 补齐启动期 HTTP 与 WS 注册之间的空档（由按域代次保证更新的响应胜出）
+  await runBootstrapInternal();
+  if (!alive()) return;
+  // 即使本次 bootstrap 失败或仅部分成功，只要会话已在 store 中，WS 打开后也要补发待发送的通知已读
+  flushNotificationRead();
 }
 
 /**
@@ -749,11 +759,9 @@ function dispatch(f: WsOut) {
       break;
     case "acp_event":
       if (f.event === "bootstrap_changed") {
-        const gen = wsGen;
-        void acp.bootstrap({ includeTurns: false }).then((snapshot) => {
-          if (!stopped && gen === wsGen && gen === session()) {
-            setState((cur) => applyAcpBootstrap(cur, snapshot));
-          }
+        const connGen = wsGen;
+        void refreshAcpBootstrap({
+          isStale: () => stopped || connGen !== wsGen,
         }).catch(() => {});
       } else {
         if (f.event.startsWith("supervisor_")) {

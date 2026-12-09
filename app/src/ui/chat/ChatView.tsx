@@ -1,8 +1,7 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
-import { acp, ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
+import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
-  applyAcpBootstrap,
   applyApprovalUpdated,
   applyLiveMessage,
   applyUpdatedMessage,
@@ -50,7 +49,7 @@ import type {
   SubagentRefView,
   SupervisorApprovalView,
 } from "../../types";
-import { discardSend, retrySend, sendChat,
+import { discardSend, refreshAcpBootstrap, retrySend, sendChat,
   sendMeeting, sendTyping } from "../../ws";
 import { confirmDialog } from "../Modal";
 import RichText from "../../richText";
@@ -418,13 +417,12 @@ export default function ChatView() {
     const seq = ++guard.reqSeq;
     guard.inflight.set(attemptKey, seq);
 
-    void acp
-      .bootstrap({ includeTurns: false })
-      .then((bs) => {
+    void refreshAcpBootstrap({ isStale: () => seq <= guard.appliedSeq })
+      .then(({ applied, snapshot: bs }) => {
         if (guard.inflight.get(attemptKey) === seq) {
           guard.inflight.delete(attemptKey);
         }
-        if (sess !== session() || seq <= guard.appliedSeq) return;
+        if (!applied || sess !== session() || seq <= guard.appliedSeq) return;
         guard.appliedSeq = seq;
         const hostFound = missingSupervisorHostId
           ? bs.hosts.some((h) => h.id === missingSupervisorHostId)
@@ -436,7 +434,6 @@ export default function ChatView() {
         if (!hostFound) {
           guard.resolvedMissing.add(attemptKey);
         }
-        setState((cur) => applyAcpBootstrap(cur, bs));
       })
       .catch(() => {
         if (guard.inflight.get(attemptKey) === seq) {

@@ -13,14 +13,14 @@ import {
   unpairLocalHost,
 } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { applyAcpBootstrap, setState, useApp } from "../../store";
+import { setState, useApp } from "../../store";
 import type {
   AcpHost,
   AcpPermissionPolicy,
   HostPairStatus,
   LocalAgent,
 } from "../../types";
-import { openConversation } from "../../ws";
+import { openConversation, refreshAcpBootstrap, refreshSupervisors } from "../../ws";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -151,15 +151,9 @@ export default function AgentSettingsSection() {
 
   useEffect(() => {
     if (!s.acpLoaded) {
-      void acp
-        .bootstrap({ includeTurns: false })
-        .then((bs) => setState((cur) => applyAcpBootstrap(cur, bs)))
-        .catch(() => {});
+      void refreshAcpBootstrap().catch(() => {});
     }
-    void supervisors
-      .list()
-      .then((list) => setState({ supervisors: list }))
-      .catch(() => {});
+    void refreshSupervisors().catch(() => {});
   }, [s.acpLoaded]);
 
   const setPolicy = async (policy: AcpPermissionPolicy) => {
@@ -450,8 +444,7 @@ export default function AgentSettingsSection() {
       const next = await pairLocalHost();
       setPairStatus(next);
       setInfoMsg("本机已配对独立宿主凭据，切换聊天账号不会断开连接。");
-      const bs = await acp.bootstrap({ includeTurns: false }).catch(() => null);
-      if (bs) setState((cur) => applyAcpBootstrap(cur, bs));
+      await refreshAcpBootstrap().catch(() => null);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "配对本机宿主失败");
     } finally {
