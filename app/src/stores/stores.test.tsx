@@ -4754,6 +4754,130 @@ describe("bounded eviction caps", () => {
       );
       expect(host.textContent).toContain("待审批");
       expect(host.textContent).not.toContain("运行中");
+
+      // 30. Devin #4853684410 — Earlier reconcileLegacyApproval starting BEFORE a manual
+      //     loadRunDetail must NOT be discarded when the later manual refresh resolves first
+      //     with waiting_approval(t1) and the earlier reconcile executes later on the legacy
+      //     host reading running(t4) + new turn (with no further WS frame).
+      const execOrderRunId = "run-legacy-reconcile-first-refresh-second-fresher-reconcile";
+      const execRunningT2 = makeLegacyRun(execOrderRunId, "running", t2);
+      const execWaitingT1 = makeLegacyRun(execOrderRunId, "waiting_approval", t1);
+      const execOldResumeT3 = makeLegacyRun(execOrderRunId, "running", t3);
+      const execRunningT4 = makeLegacyRun(execOrderRunId, "running", t4);
+      const execNewTurn: AcpTurn = {
+        ...makeTurn(execOrderRunId, 2),
+        payload: {
+          text: "fresher reconcile output after later manual refresh returned waiting_approval",
+        },
+        updated_at: t4,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [execRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: execRunningT2,
+        turns: [{ ...makeTurn(execOrderRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={execOrderRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Establish legacyApprovalFloor on waiting_approval(t1) after live running(t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, execOrderRunId, {
+            kind: "run_status",
+            run: execRunningT2,
+          }),
+        );
+        setState((s) =>
+          applySubagentStreamEvent(s, execOrderRunId, {
+            kind: "run_status",
+            run: execWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === execOrderRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      let resolveEarlierReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const earlierReconcilePromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveEarlierReconcile = resolve;
+        },
+      );
+      let resolveLaterRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const laterRefreshPromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveLaterRefresh = resolve;
+        },
+      );
+      detailSpy
+        .mockReturnValueOnce(earlierReconcilePromise)
+        .mockReturnValueOnce(laterRefreshPromise);
+
+      // Step 1: An old recovery frame triggers reconcileLegacyApproval FIRST
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, execOrderRunId, {
+            kind: "run_status",
+            run: execOldResumeT3,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 2: User clicks "刷新" -> manual loadRunDetail starts SECOND
+      const execRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(execRefreshBtn).not.toBeNull();
+      await act(async () => {
+        execRefreshBtn!.click();
+        await Promise.resolve();
+      });
+
+      // Step 3: Later manual refresh reads waiting_approval(t1) on host and resolves FIRST
+      await act(async () => {
+        resolveLaterRefresh({
+          run: execWaitingT1,
+          turns: [{ ...makeTurn(execOrderRunId, 1), updated_at: t1 }],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === execOrderRunId)?.status).toBe(
+        "waiting_approval",
+      );
+
+      // Step 4: Approval passes -> earlier reconcile reads running(t4) + new turn and resolves SECOND
+      //         (no further WS frame arrives). Drawer must update to "运行中" and show the new turn.
+      await act(async () => {
+        resolveEarlierReconcile({
+          run: execRunningT4,
+          turns: [{ ...makeTurn(execOrderRunId, 1), updated_at: t1 }, execNewTurn],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === execOrderRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+      expect(host.textContent).toContain(
+        "fresher reconcile output after later manual refresh returned waiting_approval",
+      );
+      expect(host.textContent).not.toContain("待审批");
     } finally {
       await act(async () => {
         root.unmount();

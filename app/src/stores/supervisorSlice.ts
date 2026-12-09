@@ -420,7 +420,7 @@ const TERMINAL_SUBAGENT_STATUSES = new Set<string>([
   "timed_out",
 ]);
 
-function latestSubagentAttemptIndex(run: SubagentRunView): number | null {
+export function latestSubagentAttemptIndex(run: SubagentRunView): number | null {
   if (!Array.isArray(run.attempts)) return null;
   let maxIdx = 0;
   for (const a of run.attempts) {

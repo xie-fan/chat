@@ -4,10 +4,12 @@ import { hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
+  compareRfc3339,
   getActiveSubagentRunId,
   getLegacyApprovalEpoch,
   getState,
   getSubagentDetailGen,
+  latestSubagentAttemptIndex,
   mergeSubagentRuns,
   nextSubagentDetailRequestGen,
   noteLegacyApprovalFloor,
@@ -393,9 +395,6 @@ export default function SubagentDrawer({
   const reconcileRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const reconcileRetryCountsRef = useRef<Map<string, number>>(new Map());
   const reconcileSuccessSeqRef = useRef<number>(0);
-  const detailStartSeqRef = useRef<number>(0);
-  const latestSucceededDetailStartSeqByRunRef = useRef<Map<string, number>>(new Map());
-  const latestReconcileStartSeqByRunRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
 
   const clearReconcileRetryTimer = useCallback((runId?: string) => {
@@ -421,9 +420,6 @@ export default function SubagentDrawer({
       clearReconcileRetryTimer();
       reconcileRetryCountsRef.current.clear();
       reconcileSuccessSeqRef.current = 0;
-      detailStartSeqRef.current = 0;
-      latestSucceededDetailStartSeqByRunRef.current.clear();
-      latestReconcileStartSeqByRunRef.current.clear();
       errSourceRef.current = null;
     };
   }, [clearReconcileRetryTimer]);
@@ -454,14 +450,11 @@ export default function SubagentDrawer({
       }
       const observedStatus = beforeRun.status;
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
-      const reconcileStartSeq = ++detailStartSeqRef.current;
-      latestReconcileStartSeqByRunRef.current.set(runId, reconcileStartSeq);
-      const isSupersededByNewerDetailSuccess = () =>
-        (latestSucceededDetailStartSeqByRunRef.current.get(runId) ?? 0) > reconcileStartSeq;
+      const observedAttempt = latestSubagentAttemptIndex(beforeRun);
       reconcileInflightRef.current.add(runId);
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
-        if (!mountedRef.current || isSupersededByNewerDetailSuccess()) return;
+        if (!mountedRef.current) return;
         const isSelectedNow = selectedRunIdRef.current === runId;
         reconcileRetryCountsRef.current.delete(runId);
         if (isSelectedNow) {
@@ -473,6 +466,14 @@ export default function SubagentDrawer({
         }
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
+        const currentAttempt = currentRun ? latestSubagentAttemptIndex(currentRun) : null;
+        const sameAttempt =
+          observedAttempt === null || currentAttempt === null || observedAttempt === currentAttempt;
+        const tsCmp =
+          currentUpdatedAt && observedUpdatedAt
+            ? compareRfc3339(currentUpdatedAt, observedUpdatedAt)
+            : null;
+        const hasNotAdvanced = tsCmp !== null ? tsCmp <= 0 : currentUpdatedAt === observedUpdatedAt;
         if (
           observedStatus === "running" &&
           detail.run.status === "waiting_approval" &&
@@ -480,7 +481,8 @@ export default function SubagentDrawer({
           currentRun &&
           currentRun.status === "running" &&
           (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
-          currentUpdatedAt === observedUpdatedAt
+          sameAttempt &&
+          hasNotAdvanced
         ) {
           noteLiveSubagentTimestamp(runId, observedUpdatedAt);
           noteLegacyApprovalFloor(runId, observedUpdatedAt);
@@ -500,7 +502,6 @@ export default function SubagentDrawer({
         const retryCount = reconcileRetryCountsRef.current.get(runId) ?? 0;
         if (
           mountedRef.current &&
-          !isSupersededByNewerDetailSuccess() &&
           !reconcilePendingRef.current.has(runId) &&
           retryCount < MAX_LEGACY_RECONCILE_RETRIES
         ) {
@@ -530,7 +531,6 @@ export default function SubagentDrawer({
     async (runId: string): Promise<SubagentRunView | null> => {
       if (selectedRunIdRef.current !== runId) return null;
       const fgGen = ++foregroundLoadGenRef.current;
-      const myStartSeq = ++detailStartSeqRef.current;
       const reqGen = nextSubagentDetailRequestGen();
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
       const startReconcileSuccessSeq = reconcileSuccessSeqRef.current;
@@ -545,11 +545,12 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (!isCurrent()) return null;
-          const prevSucceededSeq = latestSucceededDetailStartSeqByRunRef.current.get(runId) ?? 0;
-          if (myStartSeq > prevSucceededSeq) {
-            latestSucceededDetailStartSeqByRunRef.current.set(runId, myStartSeq);
-          }
-          if (myStartSeq > (latestReconcileStartSeqByRunRef.current.get(runId) ?? 0)) {
+          const curBefore = getState().subagentRuns.find((r) => r.id === runId);
+          const resolvedAmbiguity =
+            !isSubagentActive(detail.run.status) ||
+            (detail.run.status_rev != null && Number.isFinite(detail.run.status_rev)) ||
+            (curBefore !== undefined && detail.run.status !== curBefore.status);
+          if (resolvedAmbiguity) {
             clearReconcileRetryTimer(runId);
             reconcileRetryCountsRef.current.delete(runId);
           }
@@ -566,11 +567,12 @@ export default function SubagentDrawer({
             runId,
           );
           if (!isCurrent()) return null;
-          const prevSucceededSeq = latestSucceededDetailStartSeqByRunRef.current.get(runId) ?? 0;
-          if (myStartSeq > prevSucceededSeq) {
-            latestSucceededDetailStartSeqByRunRef.current.set(runId, myStartSeq);
-          }
-          if (myStartSeq > (latestReconcileStartSeqByRunRef.current.get(runId) ?? 0)) {
+          const curBefore = getState().subagentRuns.find((r) => r.id === runId);
+          const resolvedAmbiguity =
+            !isSubagentActive(detail.run.status) ||
+            (detail.run.status_rev != null && Number.isFinite(detail.run.status_rev)) ||
+            (curBefore !== undefined && detail.run.status !== curBefore.status);
+          if (resolvedAmbiguity) {
             clearReconcileRetryTimer(runId);
             reconcileRetryCountsRef.current.delete(runId);
           }
