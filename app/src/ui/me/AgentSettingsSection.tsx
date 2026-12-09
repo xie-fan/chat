@@ -420,7 +420,13 @@ export default function AgentSettingsSection() {
       if (pinned.isLocal || !prev || newEnvText.trim() !== "") {
         payload.env = parsedEnv;
       }
-      const saved = await pinnedControl.upsertAgent(payload);
+      const saved = await pinnedControl.upsertAgent(payload, {
+        onPending: () => {
+          if (activeTargetKeyRef.current === pinnedTargetKey) {
+            setInfoMsg(`正在等待 @${pinned.hostName} 桌面端安全确认…`);
+          }
+        },
+      });
       if (pinned.isLocal) {
         setState((cur) => ({
           localAgents: prev

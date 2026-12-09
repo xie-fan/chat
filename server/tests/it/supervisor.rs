@@ -1076,4 +1076,47 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     .unwrap();
     let wt_res = wt_task.await.unwrap();
     assert_eq!(wt_res["merged"], true);
+
+    // 6. Owner-only operation status endpoint forwards host_get_operation and rejects Operator
+    let op_forbid = http()
+        .get(format!("{base}/v1/acp/hosts/{host_id}/operations/op-123"))
+        .header("authorization", authz(&oper.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_forbid.status(), StatusCode::FORBIDDEN);
+
+    let owner_token2 = owner.access.clone();
+    let op_url = format!("{base}/v1/acp/hosts/{host_id}/operations/op-123");
+    let op_task = tokio::spawn(async move {
+        http()
+            .get(op_url)
+            .header("authorization", authz(&owner_token2))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let op_rpc = recv_type(&mut hws, "rpc_call").await;
+    assert_eq!(op_rpc["method"], "host_get_operation");
+    assert_eq!(op_rpc["params"]["op_id"], "op-123");
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "rpc_result",
+            "req_id": op_rpc["req_id"],
+            "ok": true,
+            "data": { "op_id": "op-123", "status": "completed", "result": { "id": "a1" } },
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let op_res = op_task.await.unwrap();
+    assert_eq!(op_res["status"], "completed");
+    assert_eq!(op_res["result"]["id"], "a1");
 }

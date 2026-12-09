@@ -389,4 +389,51 @@ describe("AgentSettingsSection (Host-First)", () => {
     expect(el.textContent).toContain("Host2 Codex");
     expect(el.textContent).not.toContain("Stale Host1 Claude");
   });
+
+  it("polls getOperation until desktop confirmation completes when upsertAgent returns pending_confirmation", async () => {
+    setDesktop(false);
+    const { createHostControl } = await import("../../hostBridge");
+    vi.spyOn(hostControlApi, "upsertAgent").mockResolvedValue({
+      op_id: "op-confirm-1",
+      kind: "upsert_agent",
+      status: "pending_confirmation",
+      message: "等待宿主机桌面端安全确认…",
+    });
+    const savedAgent = {
+      id: "ag-custom-1",
+      preset: "custom",
+      name: "Custom Agent",
+      cmd: "/usr/local/bin/custom-agent",
+      env: {},
+      env_keys: ["API_KEY"],
+      has_env_secrets: true,
+      default_model: null,
+      model_options: [],
+      supports_mcp: true,
+      supports_supervisor: true,
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    const getOpSpy = vi
+      .spyOn(hostControlApi, "getOperation")
+      .mockResolvedValueOnce({
+        op_id: "op-confirm-1",
+        status: "pending_confirmation",
+      })
+      .mockResolvedValueOnce({
+        op_id: "op-confirm-1",
+        status: "completed",
+        result: savedAgent,
+      });
+
+    const onPending = vi.fn();
+    const ctrl = createHostControl({ hostId: "host-1", isLocal: false });
+    const res = await ctrl.upsertAgent(
+      { preset: "custom", name: "Custom Agent", cmd: "/usr/local/bin/custom-agent" },
+      { onPending, pollIntervalMs: 5, maxWaitMs: 1000 },
+    );
+    expect(onPending).toHaveBeenCalledWith("op-confirm-1");
+    expect(getOpSpy).toHaveBeenCalledTimes(2);
+    expect(res.id).toBe("ag-custom-1");
+  });
 });

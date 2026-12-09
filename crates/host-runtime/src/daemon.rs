@@ -92,6 +92,40 @@ fn redact_remote_identity(ident: &SubagentIdentity) -> Value {
     val
 }
 
+/// Explicit non-secret field allowlist for remote supervisor config RPC responses.
+/// Local-only credentials (e.g. `api_key` or any future secret fields on `SupervisorLocalConfig`)
+/// are intentionally excluded from remote serialization.
+fn serialize_remote_supervisor_config(cfg: &SupervisorLocalConfig, config_version: u64) -> Value {
+    json!({
+        "driver_kind": cfg.driver_kind,
+        "agent_id": cfg.agent_id,
+        "model": cfg.model,
+        "thinking_level": cfg.thinking_level,
+        "profile_md": cfg.profile_md,
+        "allowed_global_mcp_prefixes": cfg.allowed_global_mcp_prefixes,
+        "isolate_default_customizations": cfg.isolate_default_customizations,
+        "warm_ttl_secs": cfg.warm_ttl_secs,
+        "warm_max_turns": cfg.warm_max_turns,
+        "max_parallel_subagents": cfg.max_parallel_subagents,
+        "max_blocked_tool_calls": cfg.max_blocked_tool_calls,
+        "approval_timeout_secs": cfg.approval_timeout_secs,
+        "config_version": config_version,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PendingHostOperation {
+    op_id: String,
+    kind: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
 fn redact_remote_stream_event(mut event: Value) -> Value {
     if let Some(run_obj) = event.get_mut("run").and_then(Value::as_object_mut) {
         run_obj.insert("cwd".into(), json!(""));
@@ -273,6 +307,7 @@ pub struct HostRuntime {
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     bg_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     grants_awaiting_sync: Arc<std::sync::atomic::AtomicBool>,
+    pending_ops: Arc<Mutex<HashMap<String, PendingHostOperation>>>,
     options: HostRuntimeOptions,
 }
 
@@ -334,6 +369,7 @@ impl HostRuntime {
             task: Arc::new(Mutex::new(None)),
             bg_stop: Arc::new(Mutex::new(None)),
             grants_awaiting_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            pending_ops: Arc::new(Mutex::new(HashMap::new())),
             options,
         })
     }
@@ -1613,6 +1649,53 @@ impl HostRuntime {
         Ok(())
     }
 
+    fn insert_pending_op(&self, kind: &str) -> String {
+        let op_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.pending_ops.lock().unwrap();
+        if guard.len() >= 100 {
+            let stale: Vec<String> = guard
+                .iter()
+                .filter(|(_, op)| op.status != "pending_confirmation")
+                .map(|(k, _)| k.clone())
+                .take(50)
+                .collect();
+            for k in stale {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(
+            op_id.clone(),
+            PendingHostOperation {
+                op_id: op_id.clone(),
+                kind: kind.to_string(),
+                status: "pending_confirmation".into(),
+                result: None,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        );
+        op_id
+    }
+
+    fn finish_pending_op(
+        ops: &Arc<Mutex<HashMap<String, PendingHostOperation>>>,
+        op_id: &str,
+        status: &str,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        if let Ok(mut guard) = ops.lock() {
+            if let Some(entry) = guard.get_mut(op_id) {
+                entry.status = status.to_string();
+                entry.result = result;
+                entry.error = error;
+                entry.updated_at = Utc::now().to_rfc3339();
+            }
+        }
+    }
+
     fn verify_remote_dir_path(&self, raw_path: &str) -> Result<PathBuf, String> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
@@ -1919,11 +2002,22 @@ impl HostRuntime {
             "host_get_supervisor_config" => {
                 let cfg = self.store.config()?;
                 let ver = self.store.supervisor_config_version();
-                let mut val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("config_version".into(), json!(ver));
-                }
-                Ok(val)
+                Ok(serialize_remote_supervisor_config(&cfg, ver))
+            }
+            "host_get_operation" => {
+                let op_id = params["op_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 op_id")?;
+                let op = self
+                    .pending_ops
+                    .lock()
+                    .unwrap()
+                    .get(op_id)
+                    .cloned()
+                    .ok_or_else(|| "未找到对应的异步操作记录（可能已过期或不存在）".to_string())?;
+                Ok(serde_json::to_value(op).unwrap_or_else(|_| json!({})))
             }
             "host_set_supervisor_config" => {
                 self.require_cloud_control()?;
@@ -2041,11 +2135,7 @@ impl HostRuntime {
                     }
                     Ok(())
                 })?;
-                let mut val = serde_json::to_value(saved).unwrap_or_else(|_| json!({}));
-                if let Some(out) = val.as_object_mut() {
-                    out.insert("config_version".into(), json!(next_ver));
-                }
-                Ok(val)
+                Ok(serialize_remote_supervisor_config(&saved, next_ver))
             }
             "host_list_agents" => {
                 let agents: Vec<Value> = self
@@ -2119,29 +2209,28 @@ impl HostRuntime {
                         !next_env.is_empty() || !security::is_default_preset_cmd(&preset, &cmd)
                     }
                 };
-                if cmd_or_env_changed {
-                    if self.options.trust_agents
-                        || security::is_agent_config_trusted(&self.store, &preset, &cmd, &next_env)
-                    {
-                        let _ = security::record_trusted_agent_config(&self.store, &cmd, &next_env);
-                    } else if let Some(cb) = self.callbacks() {
-                        security::confirm_config_change(
+                let needs_desktop_confirm = cmd_or_env_changed
+                    && !(self.options.trust_agents
+                        || security::is_agent_config_trusted(
                             &self.store,
-                            Some(cb.as_ref()),
-                            &format!("Remote Agent: {name}"),
+                            &preset,
                             &cmd,
                             &next_env,
-                        )
-                        .await?;
-                    } else {
-                        return Err(
-                            "远端修改自定义启动命令或环境变量需要宿主机启用 --trust-agents 或在桌面端确认"
-                                .into(),
-                        );
+                        ));
+                let confirm_cb = if needs_desktop_confirm {
+                    match self.callbacks() {
+                        Some(cb) => Some(cb),
+                        None => {
+                            return Err(
+                                "远端修改自定义启动命令或环境变量需要宿主机启用 --trust-agents 或在桌面端确认"
+                                    .into(),
+                            );
+                        }
                     }
                 } else {
                     let _ = security::record_trusted_agent_config(&self.store, &cmd, &next_env);
-                }
+                    None
+                };
 
                 let default_model = match obj.get("default_model") {
                     Some(Value::String(s)) => {
@@ -2183,9 +2272,9 @@ impl HostRuntime {
                 let rec = LocalAgent {
                     id,
                     preset,
-                    name,
-                    cmd,
-                    env: next_env,
+                    name: name.clone(),
+                    cmd: cmd.clone(),
+                    env: next_env.clone(),
                     default_model,
                     model_options,
                     supports_mcp,
@@ -2195,6 +2284,61 @@ impl HostRuntime {
                         .unwrap_or_else(|| now.clone()),
                     updated_at: now,
                 };
+                if let Some(cb) = confirm_cb {
+                    let op_id = self.insert_pending_op("upsert_agent");
+                    let op_id_bg = op_id.clone();
+                    let ops = self.pending_ops.clone();
+                    let store = self.store.clone();
+                    tokio::spawn(async move {
+                        let label = format!("Remote Agent: {}", rec.name);
+                        match security::confirm_config_change(
+                            &store,
+                            Some(cb.as_ref()),
+                            &label,
+                            &rec.cmd,
+                            &rec.env,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let _ = security::record_trusted_agent_config(
+                                    &store,
+                                    &rec.cmd,
+                                    &rec.env,
+                                );
+                                match store.upsert_agent(&rec) {
+                                    Ok(()) => Self::finish_pending_op(
+                                        &ops,
+                                        &op_id_bg,
+                                        "completed",
+                                        Some(redact_remote_agent(&rec)),
+                                        None,
+                                    ),
+                                    Err(e) => Self::finish_pending_op(
+                                        &ops,
+                                        &op_id_bg,
+                                        "failed",
+                                        None,
+                                        Some(e),
+                                    ),
+                                }
+                            }
+                            Err(e) => Self::finish_pending_op(
+                                &ops,
+                                &op_id_bg,
+                                "rejected",
+                                None,
+                                Some(e),
+                            ),
+                        }
+                    });
+                    return Ok(json!({
+                        "status": "pending_confirmation",
+                        "op_id": op_id,
+                        "kind": "upsert_agent",
+                        "message": "等待宿主机桌面端安全确认…"
+                    }));
+                }
                 self.store.upsert_agent(&rec)?;
                 Ok(redact_remote_agent(&rec))
             }
@@ -2355,41 +2499,38 @@ impl HostRuntime {
                     }
                     None => !input.custom_mcp_servers.is_empty(),
                 };
-                if mcp_changed && !input.custom_mcp_servers.is_empty() && !self.options.trust_agents {
-                    let summary = input
-                        .custom_mcp_servers
-                        .iter()
-                        .map(|s| {
-                            if let Some(cmd) = &s.command {
-                                format!("{}: {} {}", s.name, cmd, s.args.join(" "))
-                            } else {
-                                format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
+                let mcp_confirm: Option<(Arc<dyn HostCallbacks>, String)> =
+                    if mcp_changed && !input.custom_mcp_servers.is_empty() && !self.options.trust_agents {
+                        let summary = input
+                            .custom_mcp_servers
+                            .iter()
+                            .map(|s| {
+                                if let Some(cmd) = &s.command {
+                                    format!("{}: {} {}", s.name, cmd, s.args.join(" "))
+                                } else {
+                                    format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        match self.callbacks() {
+                            Some(cb) => Some((cb, summary)),
+                            None => {
+                                return Err(
+                                    "远端修改自定义 MCP 配置需要宿主机启用 --trust-agents 或在桌面端确认"
+                                        .into(),
+                                );
                             }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Some(cb) = self.callbacks() {
-                        security::confirm_config_change(
-                            &self.store,
-                            Some(cb.as_ref()),
-                            &format!("Remote Identity MCP: {name}"),
-                            &summary,
-                            &HashMap::new(),
-                        )
-                        .await?;
+                        }
                     } else {
-                        return Err(
-                            "远端修改自定义 MCP 配置需要宿主机启用 --trust-agents 或在桌面端确认"
-                                .into(),
-                        );
-                    }
-                }
+                        None
+                    };
 
                 let now = Utc::now().to_rfc3339();
                 let id_clone = id.clone();
                 let rec = SubagentIdentity {
                     id,
-                    name,
+                    name: name.clone(),
                     description: input.description.trim().to_string(),
                     agent_id: input.agent_id.filter(|s| !s.trim().is_empty()),
                     model: input.model.trim().to_string(),
@@ -2417,6 +2558,57 @@ impl HostRuntime {
                         .unwrap_or_else(|| now.clone()),
                     updated_at: now,
                 };
+                if let Some((cb, summary)) = mcp_confirm {
+                    let op_id = self.insert_pending_op("upsert_identity");
+                    let op_id_bg = op_id.clone();
+                    let ops = self.pending_ops.clone();
+                    let store = self.store.clone();
+                    tokio::spawn(async move {
+                        let label = format!("Remote Identity MCP: {}", rec.name);
+                        match security::confirm_config_change(
+                            &store,
+                            Some(cb.as_ref()),
+                            &label,
+                            &summary,
+                            &HashMap::new(),
+                        )
+                        .await
+                        {
+                            Ok(()) => match store.upsert_identity(&rec) {
+                                Ok(()) => {
+                                    let saved = store.get_identity(&id_clone).ok().flatten().unwrap_or(rec);
+                                    Self::finish_pending_op(
+                                        &ops,
+                                        &op_id_bg,
+                                        "completed",
+                                        Some(redact_remote_identity(&saved)),
+                                        None,
+                                    );
+                                }
+                                Err(e) => Self::finish_pending_op(
+                                    &ops,
+                                    &op_id_bg,
+                                    "failed",
+                                    None,
+                                    Some(e),
+                                ),
+                            },
+                            Err(e) => Self::finish_pending_op(
+                                &ops,
+                                &op_id_bg,
+                                "rejected",
+                                None,
+                                Some(e),
+                            ),
+                        }
+                    });
+                    return Ok(json!({
+                        "status": "pending_confirmation",
+                        "op_id": op_id,
+                        "kind": "upsert_identity",
+                        "message": "等待宿主机桌面端安全确认…"
+                    }));
+                }
                 self.store.upsert_identity(&rec)?;
                 let saved = self.store.get_identity(&id_clone)?.unwrap_or(rec);
                 Ok(redact_remote_identity(&saved))
@@ -4965,7 +5157,8 @@ mod tests {
         assert_eq!(res["merged"], true);
         assert_eq!(res["cleaned"], true);
 
-        // Verify repo checked out `release`, contains `feature.txt`, and worktree was removed
+        // Verify merge landed on `release`, main worktree was restored back to `main`,
+        // and the worktree was cleaned up.
         let cur_branch = String::from_utf8_lossy(
             &std::process::Command::new("git")
                 .arg("-C")
@@ -4977,11 +5170,194 @@ mod tests {
         )
         .trim()
         .to_string();
-        assert_eq!(cur_branch, "release");
-        assert!(repo.join("feature.txt").exists());
+        assert_eq!(cur_branch, "main");
+        assert!(!repo.join("feature.txt").exists());
+        let release_file = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show", "release:feature.txt"])
+            .output()
+            .unwrap();
+        assert!(release_file.status.success());
+        assert_eq!(String::from_utf8_lossy(&release_file.stdout), "hello\n");
         assert!(!wt.path.exists());
         let updated_run = rt.store.get_subagent_run("run-wt-1").unwrap().unwrap();
         assert!(updated_run.worktree_path.is_none());
+
+        // Verify merge conflict on `release` aborts cleanly AND restores `main`
+        run_git(&repo, &["checkout", "release"]);
+        std::fs::write(repo.join("README.md"), "release-edit\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "release edit"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let wt2 = crate::worktree::ensure_worktree(&repo, "task-merge-conflict", Some("main")).unwrap();
+        std::fs::write(wt2.path.join("README.md"), "wt-conflict-edit\n").unwrap();
+        run_git(&wt2.path, &["add", "."]);
+        run_git(&wt2.path, &["commit", "-m", "wt conflict"]);
+        rt.store
+            .upsert_subagent_run(&crate::store::SubagentRun {
+                id: "run-wt-2".into(),
+                conversation_id: "conv-1".into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                use_worktree: true,
+                worktree_path: Some(wt2.path.to_string_lossy().into_owned()),
+                worktree_branch: Some(wt2.branch.clone()),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let conflict_res = rt
+            .handle_rpc(
+                "subagent_merge_worktree",
+                json!({
+                    "run_id": "run-wt-2",
+                    "target_branch": "release",
+                    "cleanup": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_res["ok"], false);
+        assert_eq!(conflict_res["merged"], false);
+        let after_conflict_branch = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(after_conflict_branch, "main");
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_agent_returns_queryable_pending_operation_for_desktop_confirm() {
+        struct DelayedConfirmCallbacks {
+            approve: bool,
+        }
+        impl HostCallbacks for DelayedConfirmCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, _event: Value) {}
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> futures_util::future::BoxFuture<'static, bool> {
+                let approve = self.approve;
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    approve
+                })
+            }
+            fn request_legacy_ticket(
+                &self,
+            ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-pending-op-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Approved case: RPC returns immediately with pending_confirmation + op_id,
+        //    and polling host_get_operation eventually yields status=completed with redacted agent.
+        rt.set_callbacks(Arc::new(DelayedConfirmCallbacks { approve: true }));
+        let initial = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-confirm-ok",
+                        "preset": "custom",
+                        "name": "Custom Approved",
+                        "cmd": "/usr/local/bin/custom-agent",
+                        "env": { "API_TOKEN": "top-secret" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial["status"], "pending_confirmation");
+        let op_id = initial["op_id"].as_str().unwrap().to_string();
+        assert!(rt.store.get_agent("ag-confirm-ok").unwrap().is_none());
+
+        let mut final_op = json!({});
+        for _ in 0..20 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": op_id }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_op = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(final_op["status"], "completed");
+        assert_eq!(final_op["result"]["id"], "ag-confirm-ok");
+        assert_eq!(final_op["result"]["env"], json!({}));
+        assert_eq!(final_op["result"]["has_env_secrets"], true);
+        assert!(rt.store.get_agent("ag-confirm-ok").unwrap().is_some());
+
+        // 2. Rejected case: polling host_get_operation yields status=rejected and agent is NOT saved.
+        rt.set_callbacks(Arc::new(DelayedConfirmCallbacks { approve: false }));
+        let initial_rej = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-confirm-deny",
+                        "preset": "custom",
+                        "name": "Custom Denied",
+                        "cmd": "/usr/local/bin/denied-agent"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_rej["status"], "pending_confirmation");
+        let op_id_rej = initial_rej["op_id"].as_str().unwrap().to_string();
+
+        let mut final_rej = json!({});
+        for _ in 0..20 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": op_id_rej }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_rej = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(final_rej["status"], "rejected");
+        assert!(final_rej["error"].as_str().is_some());
+        assert!(rt.store.get_agent("ag-confirm-deny").unwrap().is_none());
+
+        // 3. Remote supervisor config response uses explicit allowlist
+        let cfg_res = rt
+            .handle_rpc("host_get_supervisor_config", json!({}))
+            .await
+            .unwrap();
+        let cfg_obj = cfg_res.as_object().unwrap();
+        assert!(cfg_obj.contains_key("driver_kind"));
+        assert!(cfg_obj.contains_key("config_version"));
+        assert!(!cfg_obj.contains_key("api_key"));
+        assert_eq!(cfg_obj.len(), 13);
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -602,21 +602,26 @@ export default function SupervisorConfigModal({
     setNotice("");
     try {
       // 不再因绑定 Pi 档位而清空 builtin_tools / custom_mcp_servers；MCP 归属身份，运行时按 attempt 跳过。
-      await hostControl.upsertIdentity({
-        id: editingIdent.id,
-        name: editingIdent.name.trim(),
-        description: editingIdent.description.trim(),
-        profiles: editingIdent.profiles.map((b) => ({
-          profile_id: b.profile_id,
-          preference: b.preference.trim(),
-        })),
-        permission_policy: editingIdent.permission_policy,
-        mode: editingIdent.mode,
-        use_worktree: editingIdent.mode === "write" ? editingIdent.use_worktree : false,
-        system_prompt: editingIdent.system_prompt,
-        builtin_tools: editingIdent.builtin_tools,
-        custom_mcp_servers: editingIdent.custom_mcp_servers,
-      });
+      await hostControl.upsertIdentity(
+        {
+          id: editingIdent.id,
+          name: editingIdent.name.trim(),
+          description: editingIdent.description.trim(),
+          profiles: editingIdent.profiles.map((b) => ({
+            profile_id: b.profile_id,
+            preference: b.preference.trim(),
+          })),
+          permission_policy: editingIdent.permission_policy,
+          mode: editingIdent.mode,
+          use_worktree: editingIdent.mode === "write" ? editingIdent.use_worktree : false,
+          system_prompt: editingIdent.system_prompt,
+          builtin_tools: editingIdent.builtin_tools,
+          custom_mcp_servers: editingIdent.custom_mcp_servers,
+        },
+        {
+          onPending: () => setNotice("正在等待宿主机桌面端安全确认…"),
+        },
+      );
       setEditingIdent(null);
       await loadLocalData();
       setNotice("子代理已保存");

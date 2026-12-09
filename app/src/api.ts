@@ -1586,6 +1586,15 @@ export const supervisors = {
 };
 
 // ---------- Host-First Live RPC Control Plane (Owner-gated) ----------
+export interface HostOperationStatus<T = unknown> {
+  op_id: string;
+  kind?: string;
+  status: "pending_confirmation" | "completed" | "rejected" | "failed";
+  result?: T | null;
+  error?: string | null;
+  message?: string;
+}
+
 export const hostControlApi = {
   getSupervisorConfig: (hostId: string) =>
     get<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`),
@@ -1593,13 +1602,15 @@ export const hostControlApi = {
     hostId: string,
     config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
   ) => put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
+  getOperation: <T = unknown>(hostId: string, opId: string) =>
+    get<HostOperationStatus<T>>(`/acp/hosts/${hostId}/operations/${encodeURIComponent(opId)}`),
 
   listAgents: (hostId: string) =>
     get<LocalAgent[]>(`/acp/hosts/${hostId}/local-agents`),
   upsertAgent: (
     hostId: string,
     agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
-  ) => post<LocalAgent>(`/acp/hosts/${hostId}/local-agents`, agent),
+  ) => post<LocalAgent | HostOperationStatus<LocalAgent>>(`/acp/hosts/${hostId}/local-agents`, agent),
   deleteAgent: (hostId: string, agentId: string) =>
     del<void>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}`),
   probeAgent: (hostId: string, agentId: string) =>
@@ -1638,7 +1649,11 @@ export const hostControlApi = {
       permission_policy: AcpPermissionPolicy;
       mode: "read" | "write";
     },
-  ) => post<SubagentIdentity>(`/acp/hosts/${hostId}/identities`, identity),
+  ) =>
+    post<SubagentIdentity | HostOperationStatus<SubagentIdentity>>(
+      `/acp/hosts/${hostId}/identities`,
+      identity,
+    ),
   deleteIdentity: (hostId: string, identityId: string) =>
     del<void>(`/acp/hosts/${hostId}/identities/${encodeURIComponent(identityId)}`),
 

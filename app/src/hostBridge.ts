@@ -1,4 +1,10 @@
-import { acp, hostControlApi, isDesktopShell, supervisors } from "./api";
+import {
+  acp,
+  hostControlApi,
+  isDesktopShell,
+  supervisors,
+  type HostOperationStatus,
+} from "./api";
 import type {
   AcpDirListing,
   AcpHostFileContent,
@@ -334,6 +340,48 @@ export interface HostControlTarget {
   supervisorBotId?: string;
 }
 
+export interface RemoteOpWaitOptions {
+  onPending?: (opId: string) => void;
+  pollIntervalMs?: number;
+  maxWaitMs?: number;
+}
+
+function isPendingHostOp<T>(value: unknown): value is HostOperationStatus<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).status === "pending_confirmation" &&
+    typeof (value as Record<string, unknown>).op_id === "string"
+  );
+}
+
+async function awaitRemoteOperation<T>(
+  hostId: string,
+  initial: T | HostOperationStatus<T>,
+  opts?: RemoteOpWaitOptions,
+): Promise<T> {
+  if (!isPendingHostOp<T>(initial)) {
+    return initial as T;
+  }
+  const opId = initial.op_id;
+  opts?.onPending?.(opId);
+  const pollIntervalMs = opts?.pollIntervalMs ?? 1000;
+  const maxWaitMs = opts?.maxWaitMs ?? 65_000;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    const status = await hostControlApi.getOperation<T>(hostId, opId);
+    if (status.status === "completed") {
+      if (status.result != null) return status.result;
+      throw new Error("宿主机操作已完成，但未返回结果");
+    }
+    if (status.status === "rejected" || status.status === "failed") {
+      throw new Error(status.error || "宿主机拒绝或未能完成配置变更");
+    }
+  }
+  throw new Error("等待宿主机桌面端确认超时，请稍后刷新查看最新状态");
+}
+
 /**
  * 统一的宿主控制面传输适配器：
  * - 当目标宿主就是当前桌面端本机宿主（`isLocal === true` 且处于桌面壳）时，直走 Tauri IPC (`hostBridge`)；
@@ -363,10 +411,14 @@ export function createHostControl(target: HostControlTarget) {
 
     listAgents: (): Promise<LocalAgent[]> =>
       useLocal ? hostBridge.listAgents() : hostControlApi.listAgents(hostId),
-    upsertAgent: (
+    upsertAgent: async (
       agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
-    ): Promise<LocalAgent> =>
-      useLocal ? hostBridge.upsertAgent(agent) : hostControlApi.upsertAgent(hostId, agent),
+      opts?: RemoteOpWaitOptions,
+    ): Promise<LocalAgent> => {
+      if (useLocal) return hostBridge.upsertAgent(agent);
+      const res = await hostControlApi.upsertAgent(hostId, agent);
+      return awaitRemoteOperation<LocalAgent>(hostId, res, opts);
+    },
     deleteAgent: (id: string): Promise<void> =>
       useLocal ? hostBridge.deleteAgent(id) : hostControlApi.deleteAgent(hostId, id),
     probeAgent: (args: {
@@ -408,17 +460,19 @@ export function createHostControl(target: HostControlTarget) {
 
     listIdentities: (): Promise<SubagentIdentity[]> =>
       useLocal ? hostBridge.listIdentities() : hostControlApi.listIdentities(hostId),
-    upsertIdentity: (
+    upsertIdentity: async (
       identity: Partial<SubagentIdentity> & {
         name: string;
         profiles: IdentityProfileBinding[];
         permission_policy: AcpPermissionPolicy;
         mode: "read" | "write";
       },
-    ): Promise<SubagentIdentity> =>
-      useLocal
-        ? hostBridge.upsertIdentity(identity)
-        : hostControlApi.upsertIdentity(hostId, identity),
+      opts?: RemoteOpWaitOptions,
+    ): Promise<SubagentIdentity> => {
+      if (useLocal) return hostBridge.upsertIdentity(identity);
+      const res = await hostControlApi.upsertIdentity(hostId, identity);
+      return awaitRemoteOperation<SubagentIdentity>(hostId, res, opts);
+    },
     deleteIdentity: (id: string): Promise<void> =>
       useLocal ? hostBridge.deleteIdentity(id) : hostControlApi.deleteIdentity(hostId, id),
 

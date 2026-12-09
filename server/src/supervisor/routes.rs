@@ -28,6 +28,10 @@ pub fn router() -> Router<SharedState> {
             get(host_get_local_config).put(host_set_local_config),
         )
         .route(
+            "/acp/hosts/{host_id}/operations/{op_id}",
+            get(host_get_operation),
+        )
+        .route(
             "/acp/hosts/{host_id}/local-agents",
             get(host_list_local_agents).post(host_upsert_local_agent),
         )
@@ -1122,6 +1126,22 @@ async fn host_set_local_config(
         return Err(AppError::bad_request("config payload must be a JSON object"));
     }
     owner_host_rpc(&st, &headers, host_id, "host_set_supervisor_config", body).await
+}
+
+async fn host_get_operation(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, op_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&op_id, "op_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_get_operation",
+        json!({ "op_id": op_id }),
+    )
+    .await
 }
 
 async fn host_list_local_agents(
