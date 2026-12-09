@@ -4934,10 +4934,16 @@ describe("bounded eviction caps", () => {
         }>((resolve) => {
           resolveDelayedReconcile = resolve;
         });
-        detailSpy.mockReturnValueOnce(delayedReconcilePromise).mockResolvedValueOnce({
-          run: ntpRunningRollback,
-          turns: [ntpTurn1, ntpResumedTurn],
-        });
+        detailSpy
+          .mockReturnValueOnce(delayedReconcilePromise)
+          .mockResolvedValueOnce({
+            run: ntpRunningRollback,
+            turns: [ntpTurn1, ntpResumedTurn],
+          })
+          .mockResolvedValueOnce({
+            run: ntpRunningRollback,
+            turns: [ntpTurn1, ntpResumedTurn],
+          });
 
         // Step 1: Legacy WS waiting_approval(t1) while running(t2) (without live watermark)
         //         triggers silent reconcileLegacyApproval Case A (delayed on waiting_approval(t1))
@@ -5001,7 +5007,9 @@ describe("bounded eviction caps", () => {
 
         // Step 3: Delayed silent reconcile from Step 1 finally returns waiting_approval(t1).
         //         Because currentRun is running(tRollback) with tRollback !== t2, Case A must
-        //         NOT force waiting_approval or fall through to upsertRuns([waiting_approval(t1)]).
+        //         NOT overwrite currentRun directly; it schedules one settling follow-up reconcile
+        //         which confirms running(tRollback), so drawer stays "运行中" with new output intact.
+        const callsBeforeDelayedResolve = detailSpy.mock.calls.length;
         await act(async () => {
           resolveDelayedReconcile({
             run: ntpWaitingT1,
@@ -5010,7 +5018,9 @@ describe("bounded eviction caps", () => {
           await Promise.resolve();
           await Promise.resolve();
           await Promise.resolve();
+          await Promise.resolve();
         });
+        expect(detailSpy.mock.calls.length).toBe(callsBeforeDelayedResolve + 1);
         expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.status).toBe("running");
         expect(getState().subagentRuns.find((r) => r.id === ntpCaseARunId)?.updated_at).toBe(
           tRollback,
@@ -5018,6 +5028,168 @@ describe("bounded eviction caps", () => {
         expect(host.textContent).toContain("运行中");
         expect(host.textContent).toContain(`ntp rollback resumed output (${caseTag})`);
         expect(host.textContent).not.toContain("待审批");
+      }
+
+      // 31b. Devin #4853904875 — Silent reconcileLegacyApproval Case A starts while
+      //      running(t2). Under NTP clock rollback (t_rollback < t2, tested for both
+      //      moderate and severe rollback), approval 1 resumes to running(t_rollback)
+      //      via manual refresh + WS. Then the same attempt enters a NEW waiting_approval
+      //      whose WS frame is dropped, and the earlier reconcile finally executes on the
+      //      host now and returns waiting_approval(t1).
+      //      - When turns are equivalent: Case A keeps currentRun and schedules ONE
+      //        follow-up reconcile (with observedUpdatedAt = t_rollback), which confirms
+      //        waiting_approval(t1) and transitions the drawer to "待审批".
+      //      - When detail.turns already contains a newer permission turn: Case A commits
+      //        "待审批" immediately with 0 extra follow-up fetches.
+      for (const [caseTag, tRollback, withNewerPermTurn] of [
+        ["mid-same-turns", tRollbackMid, false],
+        ["severe-same-turns", tRollbackSevere, false],
+        ["severe-newer-turn", tRollbackSevere, true],
+      ] as const) {
+        const droppedWsRunId = `run-legacy-case-a-dropped-ws-${caseTag}`;
+        const dwRunningT2 = makeLegacyRun(droppedWsRunId, "running", t2);
+        const dwWaitingT1 = makeLegacyRun(droppedWsRunId, "waiting_approval", t1);
+        const dwRunningRollback = makeLegacyRun(droppedWsRunId, "running", tRollback);
+        const dwTurn1: AcpTurn = {
+          ...makeTurn(droppedWsRunId, 1),
+          updated_at: t1,
+        };
+        const dwResumedTurn: AcpTurn = {
+          ...makeTurn(droppedWsRunId, 2),
+          payload: { text: `resumed before next approval (${caseTag})` },
+          updated_at: tRollback,
+        };
+        const dwPermTurn: AcpTurn = {
+          ...makeTurn(droppedWsRunId, 3),
+          role: "permission",
+          status: "pending",
+          payload: { reason: `dropped ws approval prompt (${caseTag})` },
+          updated_at: tRollback,
+        };
+
+        listSpy.mockResolvedValue({ host_online: true, runs: [dwRunningT2] });
+        detailSpy.mockResolvedValue({
+          run: dwRunningT2,
+          turns: [dwTurn1],
+        });
+        await act(async () => {
+          root.render(
+            <SubagentDrawer
+              supervisor={supervisorProp}
+              conversationId="conv-legacy"
+              hostId="host-legacy-1"
+              initialRunId={droppedWsRunId}
+              onClose={() => {}}
+            />,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === droppedWsRunId)?.status).toBe(
+          "running",
+        );
+
+        let resolveEarlierReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const earlierReconcilePromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveEarlierReconcile = resolve;
+        });
+        const followupTurns = withNewerPermTurn
+          ? [dwTurn1, dwResumedTurn, dwPermTurn]
+          : [dwTurn1, dwResumedTurn];
+        detailSpy
+          .mockReturnValueOnce(earlierReconcilePromise)
+          .mockResolvedValueOnce({
+            run: dwRunningRollback,
+            turns: [dwTurn1, dwResumedTurn],
+          })
+          .mockResolvedValueOnce({
+            run: dwWaitingT1,
+            turns: followupTurns,
+          });
+
+        // Step 1: Legacy WS waiting_approval(t1) while running(t2) (no live watermark)
+        //         starts silent reconcileLegacyApproval Case A with observedUpdatedAt = t2.
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, droppedWsRunId, {
+              kind: "run_status",
+              run: dwWaitingT1,
+            }),
+          );
+          await Promise.resolve();
+        });
+
+        // Step 2: Approval 1 enters waiting_approval(t1), then resumes under NTP rollback
+        //         to running(tRollback) via manual refresh + live WS.
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, droppedWsRunId, {
+              kind: "run_status",
+              run: dwRunningT2,
+            }),
+          );
+          setState((s) =>
+            applySubagentStreamEvent(s, droppedWsRunId, {
+              kind: "run_status",
+              run: dwWaitingT1,
+            }),
+          );
+          await Promise.resolve();
+        });
+        const dwRefreshBtn = host.querySelector(
+          'button[aria-label="刷新"]',
+        ) as HTMLButtonElement | null;
+        expect(dwRefreshBtn).not.toBeNull();
+        await act(async () => {
+          dwRefreshBtn!.click();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, droppedWsRunId, {
+              kind: "run_status",
+              run: dwRunningRollback,
+            }),
+          );
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === droppedWsRunId)?.status).toBe(
+          "running",
+        );
+        expect(getState().subagentRuns.find((r) => r.id === droppedWsRunId)?.updated_at).toBe(
+          tRollback,
+        );
+
+        // Step 3: Same attempt enters a NEW waiting_approval on the host, whose WS frame
+        //         is dropped. The earlier reconcile from Step 1 finally reads SQLite now
+        //         and returns waiting_approval(t1).
+        const callsBeforeEarlierResolve = detailSpy.mock.calls.length;
+        await act(async () => {
+          resolveEarlierReconcile({
+            run: dwWaitingT1,
+            turns: followupTurns,
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        const expectedExtraFetches = withNewerPermTurn ? 0 : 1;
+        expect(detailSpy.mock.calls.length).toBe(callsBeforeEarlierResolve + expectedExtraFetches);
+        expect(getState().subagentRuns.find((r) => r.id === droppedWsRunId)?.status).toBe(
+          "waiting_approval",
+        );
+        expect(host.textContent).toContain("待审批");
+        expect(host.textContent).not.toContain("运行中");
+        if (withNewerPermTurn) {
+          expect(host.textContent).toContain(`dropped ws approval prompt (${caseTag})`);
+        }
       }
 
       // 32. PR #48 issue comment #7539698091 (Codex P2) — Overlapping legacy HTTP detail

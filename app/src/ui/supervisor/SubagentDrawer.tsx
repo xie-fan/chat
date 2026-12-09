@@ -535,10 +535,38 @@ export default function SubagentDrawer({
               subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
             }));
             recordLegacyDetailCommit(runId, detail.run, detailTurns);
+          } else {
+            const prevCommit = lastLegacyDetailByRunRef.current.get(runId);
+            const prevCommitMatchesCurrent =
+              prevCommit !== undefined &&
+              prevCommit.seq > startDetailCommitSeq &&
+              prevCommit.status === "running" &&
+              (prevCommit.attemptIndex === null ||
+                detailAttempt === null ||
+                prevCommit.attemptIndex === detailAttempt) &&
+              (prevCommit.updatedAt && currentUpdatedAt
+                ? compareRfc3339(prevCommit.updatedAt, currentUpdatedAt) === 0
+                : prevCommit.updatedAt === currentUpdatedAt);
+            if (
+              prevCommitMatchesCurrent &&
+              compareTurnSnapshots(detailTurns, prevCommit.turns) > 0
+            ) {
+              noteLiveSubagentTimestamp(runId, currentUpdatedAt);
+              noteLegacyApprovalFloor(runId, currentUpdatedAt);
+              setState((cur) => ({
+                subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
+              }));
+              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+            } else {
+              // currentRun is running on the same attempt with a different updated_at
+              // (forward advance or NTP clock rollback). Do not overwrite currentRun directly
+              // (preserving #4853801122 if detail.run was stale), and schedule one authoritative
+              // follow-up reconcile with observedUpdatedAt = currentUpdatedAt so that if the host
+              // genuinely entered a new waiting_approval whose WS frame was dropped (#4853904875),
+              // the drawer settles cleanly on "待审批".
+              reconcilePendingRef.current.set(runId, true);
+            }
           }
-          // Otherwise currentRun is running on the same attempt with a different updated_at
-          // (forward advance or NTP clock rollback); skip overwriting it with the stale
-          // waiting_approval snapshot (even if severe rollback made t_rollback <= detail.run.updated_at).
         } else {
           const prevCommit = lastLegacyDetailByRunRef.current.get(runId);
           const supersededByNewerEpoch =
