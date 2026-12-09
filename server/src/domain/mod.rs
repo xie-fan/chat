@@ -49,8 +49,11 @@ pub async fn ensure_friends(pool: &PgPool, uid: Uuid, ids: &[Uuid]) -> AppResult
         return Ok(());
     }
     let n = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM friendships
-         WHERE (user_a = $1 AND user_b = ANY($2)) OR (user_b = $1 AND user_a = ANY($2))",
+        "SELECT count(*) FROM (
+             SELECT 1 FROM friendships WHERE user_a = $1 AND user_b = ANY($2)
+             UNION ALL
+             SELECT 1 FROM friendships WHERE user_b = $1 AND user_a = ANY($2)
+         ) t",
     )
     .bind(uid)
     .bind(ids)

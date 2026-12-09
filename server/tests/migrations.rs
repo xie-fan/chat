@@ -742,3 +742,33 @@ async fn upgrade_0042_acp_workspace() {
 
     pool.close().await;
 }
+
+/// 0054：friendships(user_b, user_a) 复合索引，避免 user_b = $1 退化为全表扫描。
+#[tokio::test]
+async fn upgrade_0054_friendships_user_b_index() {
+    let db = testdb::TempDb::create(&format!("chat_t_mig_{}", Uuid::new_v4().simple())).await;
+    let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.database(db.name()))
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+    let indexdef: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+          WHERE schemaname = 'public'
+            AND tablename = 'friendships'
+            AND indexname = 'idx_friendships_user_b'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let def = indexdef.expect("0054 必须创建 idx_friendships_user_b");
+    assert!(
+        def.contains("(user_b, user_a)"),
+        "索引列顺序必须为 (user_b, user_a)，实际: {def}"
+    );
+
+    pool.close().await;
+}

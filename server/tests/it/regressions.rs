@@ -1354,3 +1354,220 @@ async fn unknown_api_is_json_404_with_cors() {
     assert!(pre.status().is_success(), "预检应放行: {}", pre.status());
     assert!(pre.headers().contains_key("access-control-allow-origin"));
 }
+
+/// 回归：set-based list_conversations + friendships 索引改造后，
+/// 未读 @提及、撤回末条消息、删好友后（有无共群）DM presence 隐藏与好友列表双向查询保持严格一致。
+#[tokio::test]
+async fn list_conversations_parity_mentions_recall_and_unfriend_presence() {
+    let base = spawn().await;
+    let a = register(&base, &format!("lca_{}", uniq())).await;
+    let b = register(&base, &format!("lcb_{}", uniq())).await;
+    let d = register(&base, &format!("lcd_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    befriend(&base, &a, &d).await;
+    let c = http();
+
+    // 1. 双向 GET /v1/friends（覆盖 friendships.user_a 与 user_b 两个分支）
+    let friends_a: Value = c
+        .get(format!("{base}/v1/friends"))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let friends_b: Value = c
+        .get(format!("{base}/v1/friends"))
+        .header("authorization", authz(&b.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names_a: Vec<&str> = friends_a
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["user"]["username"].as_str().unwrap())
+        .collect();
+    let mut sorted_a = names_a.clone();
+    sorted_a.sort();
+    assert_eq!(names_a, sorted_a, "GET /v1/friends 必须按 username 排序");
+    assert_eq!(names_a.len(), 2);
+    assert!(friends_b
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["user"]["id"] == a.id.as_str()));
+
+    // 2. 建 3 人群聊（同时验证 ensure_friends）
+    let grp: Value = c
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&a.access))
+        .json(&json!({"name": "ParityGrp", "member_ids": [b.id, d.id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["id"].as_str().unwrap().to_string();
+
+    // 3. 未读 @提及：b 在群里 @a -> has_mention=true；a 已读 -> has_mention=false；
+    //    b 再发无提及消息 -> unread_count=1 且 has_mention=false（历史已读提及不误报）
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+
+    let mention_msg = ws_send(
+        &mut sb,
+        &grp_id,
+        json!({
+            "client_msg_id": "lc-mention-1",
+            "content": format!("hey @{}", a.username),
+            "mentions": [a.id],
+        }),
+    )
+    .await;
+    let mention_seq = mention_msg["seq"].as_i64().unwrap();
+
+    let get_conv = |tok: &str, conv_id: &str| {
+        let base = base.clone();
+        let tok = tok.to_string();
+        let conv_id = conv_id.to_string();
+        async move {
+            let list: Value = http()
+                .get(format!("{base}/v1/conversations"))
+                .header("authorization", authz(&tok))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == conv_id.as_str())
+                .unwrap()
+                .clone()
+        }
+    };
+
+    let item = get_conv(&a.access, &grp_id).await;
+    assert_eq!(item["member_count"], 3);
+    assert_eq!(item["has_mention"], true);
+    assert!(item["unread_count"].as_i64().unwrap() >= 1);
+
+    // a 标记已读
+    sa.send(WsMsg::Text(
+        json!({"type": "read", "conversation_id": grp_id, "seq": mention_seq})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    next_of(&mut sa, "read_sync").await;
+    let item = get_conv(&a.access, &grp_id).await;
+    assert_eq!(item["unread_count"], 0);
+    assert_eq!(item["has_mention"], false);
+
+    // b 发一条不含 @a 的新消息
+    ws_send(
+        &mut sb,
+        &grp_id,
+        json!({"client_msg_id": "lc-plain-2", "content": "plain follow-up"}),
+    )
+    .await;
+    let item = get_conv(&a.access, &grp_id).await;
+    assert_eq!(item["unread_count"], 1);
+    assert_eq!(
+        item["has_mention"], false,
+        "历史已读 @提及不得在后续普通未读消息中误报"
+    );
+
+    // 4. 撤回末条消息：在 a-b 的 DM 中 b 发消息并撤回，列表返回墓碑视图且不泄 recalled_attachment_id
+    let list_a: Value = c
+        .get(format!("{base}/v1/conversations"))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dm_ab_id = list_a
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "dm" && x["peer"]["id"] == b.id.as_str())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dm_msg = ws_send(
+        &mut sb,
+        &dm_ab_id,
+        json!({"client_msg_id": "lc-dm-recall", "content": "to be recalled"}),
+    )
+    .await;
+    let dm_msg_id = dm_msg["id"].as_str().unwrap();
+    let recall_resp = c
+        .post(format!("{base}/v1/messages/{dm_msg_id}/recall"))
+        .header("authorization", authz(&b.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recall_resp.status(), 200);
+
+    let dm_item = get_conv(&a.access, &dm_ab_id).await;
+    assert_eq!(dm_item["last_message"]["id"], dm_msg_id);
+    assert_eq!(dm_item["last_message"]["recalled"], true);
+    assert!(dm_item["last_message"]["deleted_at"].is_string());
+    assert_eq!(dm_item["last_message"]["content"], "消息已撤回");
+    assert_eq!(dm_item["last_message"]["recalled_by"], b.id.as_str());
+    assert!(dm_item["last_message"]["recalled_attachment_id"].is_null());
+
+    // 5. 删好友后 DM presence：b 下线产生 last_seen_at -> 删好友但仍共群时仍可见 -> b 退群后必须隐藏
+    sb.close(None).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let dm_before = get_conv(&a.access, &dm_ab_id).await;
+    assert!(
+        dm_before["peer"]["last_seen_at"].is_string(),
+        "好友期间应可见对方 last_seen_at"
+    );
+
+    let del = c
+        .delete(format!("{base}/v1/friends/{}", b.id))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 204);
+    let dm_shared_group = get_conv(&a.access, &dm_ab_id).await;
+    assert!(
+        dm_shared_group["peer"]["last_seen_at"].is_string(),
+        "删好友但仍共群时 presence 仍应对对方可见"
+    );
+
+    let leave = c
+        .delete(format!("{base}/v1/conversations/{grp_id}/members/me"))
+        .header("authorization", authz(&b.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave.status(), 204);
+    let dm_after_leave = get_conv(&a.access, &dm_ab_id).await;
+    assert!(
+        dm_after_leave["peer"]["last_seen_at"].is_null(),
+        "既非好友又无共群时，DM 必须隐藏对方 last_seen_at"
+    );
+}

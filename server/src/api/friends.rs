@@ -22,13 +22,21 @@ pub(super) async fn list_friends(
 ) -> AppResult<Json<Vec<FriendView>>> {
     let uid = uid_of(&headers, &st).await?;
     let rows = sqlx::query_as::<_, FriendRow>(
-        "SELECT u.id, u.username::text AS username, u.display_name, u.role, u.last_seen_at,
-                f.created_at AS since, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
+        "WITH my_friends AS (
+             SELECT user_b AS friend_id, created_at AS since
+               FROM friendships
+              WHERE user_a = $1
+             UNION ALL
+             SELECT user_a AS friend_id, created_at AS since
+               FROM friendships
+              WHERE user_b = $1
+         )
+         SELECT u.id, u.username::text AS username, u.display_name, u.role, u.last_seen_at,
+                mf.since, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
                 (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
                 u.account_kind
-           FROM friendships f
-           JOIN users u ON u.id = CASE WHEN f.user_a = $1 THEN f.user_b ELSE f.user_a END
-          WHERE f.user_a = $1 OR f.user_b = $1
+           FROM my_friends mf
+           JOIN users u ON u.id = mf.friend_id
           ORDER BY u.username",
     )
     .bind(uid)
