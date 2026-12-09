@@ -17,11 +17,13 @@ import type {
   SupervisorView,
 } from "../types";
 
-/** Bounded eviction caps for turn maps (matching brainEvents' 400-item per-run cap). */
+/** Bounded eviction caps for supervisor turn/event maps. */
 export const MAX_SUBAGENT_TURN_RUNS = 50;
 export const MAX_TURNS_PER_SUBAGENT = 400;
 export const MAX_DIRECT_TURN_SESSIONS = 30;
 export const MAX_TURNS_PER_DIRECT_SESSION = 400;
+export const MAX_BRAIN_EVENT_RUNS = 50;
+export const MAX_EVENTS_PER_BRAIN_RUN = 400;
 
 export interface SupervisorState {
   /** Machine Supervisor Agent (ADR-003 Host-First) */
@@ -73,9 +75,11 @@ export function createSupervisorSlice<S extends SupervisorState>(): StateCreator
 
 export const subagentTurnRecency: string[] = [];
 export const directTurnRecency: string[] = [];
+export const brainEventRecency: string[] = [];
 
 let activeSubagentRunId: string | null = null;
 let activeDirectSessionId: string | null = null;
+let activeBrainRunIds: Set<string> = new Set();
 
 export function setActiveSubagentRunId(runId: string | null): void {
   activeSubagentRunId = runId;
@@ -95,6 +99,20 @@ export function getActiveDirectSessionId(): string | null {
   return activeDirectSessionId;
 }
 
+export function setActiveBrainRunIds(runIds: Iterable<string>): void {
+  const next = new Set<string>();
+  for (const id of runIds) {
+    if (!id) continue;
+    next.add(id);
+    touchTurnRecency(brainEventRecency, id);
+  }
+  activeBrainRunIds = next;
+}
+
+export function getActiveBrainRunIds(): ReadonlySet<string> {
+  return activeBrainRunIds;
+}
+
 export function touchTurnRecency(order: string[], key: string): void {
   const idx = order.indexOf(key);
   if (idx >= 0) order.splice(idx, 1);
@@ -104,22 +122,24 @@ export function touchTurnRecency(order: string[], key: string): void {
 export function resetTurnRecency(): void {
   subagentTurnRecency.length = 0;
   directTurnRecency.length = 0;
+  brainEventRecency.length = 0;
   activeSubagentRunId = null;
   activeDirectSessionId = null;
+  activeBrainRunIds = new Set();
 }
 
 /**
- * Enforce deterministic size bounds on a `Record<string, AcpTurn[]>`:
- * - Caps inactive entries to the latest `maxPerKey` turns (preserving any `protectedIds`).
- * - Evicts least-recently-updated non-protected keys when total keys exceed `maxKeys`.
+ * Enforce deterministic size bounds on a `Record<string, T[]>`:
+ * - Caps inactive entries to the latest `maxPerKey` items (preserving any `protectedIds`).
+ * - Evicts least-recently-accessed non-protected keys when total keys exceed `maxKeys`.
  */
-export function enforceTurnMapCap(
-  map: Record<string, AcpTurn[]>,
+export function enforceTurnMapCap<T = AcpTurn>(
+  map: Record<string, T[]>,
   maxKeys: number,
   maxPerKey: number,
   recency?: string[],
   protectedIds?: ReadonlySet<string>,
-): Record<string, AcpTurn[]> {
+): Record<string, T[]> {
   let next = map;
   const keys = Object.keys(map);
   for (const id of keys) {

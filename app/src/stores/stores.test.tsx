@@ -16,7 +16,9 @@ import {
   enforceTurnMapCap,
   flushDrafts,
   getState,
+  MAX_BRAIN_EVENT_RUNS,
   MAX_DIRECT_TURN_SESSIONS,
+  MAX_EVENTS_PER_BRAIN_RUN,
   MAX_MESSAGE_CONVS,
   MAX_MESSAGES_PER_CONV,
   MAX_SUBAGENT_TURN_RUNS,
@@ -24,6 +26,7 @@ import {
   MAX_TURNS_PER_SUBAGENT,
   pushToast,
   resetSessionState,
+  setActiveBrainRunIds,
   setActiveDirectSessionId,
   setActiveSubagentRunId,
   setDraft,
@@ -33,6 +36,7 @@ import {
 } from "../store";
 import type {
   AcpTurn,
+  BrainEventView,
   ConversationView,
   MessageView,
   PendingReplyView,
@@ -117,6 +121,18 @@ function makeTurn(sessionId: string, seq: number): AcpTurn {
     status: "completed",
     created_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
     updated_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+  };
+}
+
+function makeBrainEvent(runId: string, seq: number): BrainEventView {
+  return {
+    id: seq,
+    run_id: runId,
+    conversation_id: "c1",
+    seq,
+    kind: "step",
+    payload: { label: `step ${seq}` },
+    created_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
   };
 }
 
@@ -716,6 +732,68 @@ describe("bounded eviction caps", () => {
     expect(getState().directTurns["ds-0"]).toHaveLength(1);
     expect(getState().directTurns["ds-30"]).toHaveLength(1);
     expect(getState().directTurns["ds-1"]).toBeUndefined();
+  });
+
+  it("evicts brainEvents by access-order LRU without pre-trimming and protects active/viewed runs", () => {
+    // Seed MAX_BRAIN_EVENT_RUNS runs in insertion order: brain-0 .. brain-49.
+    const seeded: Record<string, BrainEventView[]> = {};
+    for (let i = 0; i < MAX_BRAIN_EVENT_RUNS; i++) {
+      seeded[`brain-${i}`] = [makeBrainEvent(`brain-${i}`, 1)];
+    }
+    setState({ brainEvents: seeded });
+    expect(Object.keys(getState().brainEvents)).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+
+    // Open the oldest run (brain-0) in the detail view — now active and most-recently accessed.
+    setActiveBrainRunIds(["brain-0"]);
+
+    // 51st brain run arrives via applyLocalHostEvent("brain_event"):
+    // brain-0 must NOT be evicted (brain-1 is the least-recently-used and gets evicted).
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-50",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-50", 1),
+      }),
+    );
+    expect(getState().brainEvents["brain-0"]).toHaveLength(1);
+    expect(getState().brainEvents["brain-50"]).toHaveLength(1);
+    expect(getState().brainEvents["brain-1"]).toBeUndefined();
+
+    // Open brain-0 with >400 events (e.g. explicitly fetched 450 events) + live brain_event #451:
+    // event handling must NOT pre-trim to 400 while brain-0 is open.
+    const events450 = Array.from({ length: 450 }, (_, i) => makeBrainEvent("brain-0", i + 1));
+    setState((s) => ({
+      brainEvents: { ...s.brainEvents, "brain-0": events450 },
+    }));
+    expect(getState().brainEvents["brain-0"]).toHaveLength(450);
+
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-0",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-0", 451),
+      }),
+    );
+    expect(getState().brainEvents["brain-0"]).toHaveLength(451);
+    expect(getState().brainEvents["brain-0"][0].seq).toBe(1);
+
+    // After closing brain-0, a 52nd run via applyLocalHostEvent evicts brain-2 (next oldest
+    // untouched), preserves brain-0 (recently accessed), and caps inactive brain-0 to 400 events.
+    setActiveBrainRunIds([]);
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-51",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-51", 1),
+      }),
+    );
+    expect(getState().brainEvents["brain-0"]).toHaveLength(MAX_EVENTS_PER_BRAIN_RUN);
+    expect(getState().brainEvents["brain-0"][0].seq).toBe(52);
+    expect(getState().brainEvents["brain-51"]).toHaveLength(1);
+    expect(getState().brainEvents["brain-2"]).toBeUndefined();
   });
 });
 

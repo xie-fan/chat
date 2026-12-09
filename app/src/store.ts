@@ -78,18 +78,23 @@ import {
 import {
   applySubagentStreamEvent,
   applySupervisorActivity,
+  brainEventRecency,
   clearSupervisorActivity,
   createSupervisorSlice,
   directTurnRecency,
   enforceTurnMapCap,
+  getActiveBrainRunIds,
   getActiveDirectSessionId,
   getActiveSubagentRunId,
   initialSupervisorState,
+  MAX_BRAIN_EVENT_RUNS,
   MAX_DIRECT_TURN_SESSIONS,
+  MAX_EVENTS_PER_BRAIN_RUN,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
   resetTurnRecency,
+  setActiveBrainRunIds,
   setActiveDirectSessionId,
   setActiveSubagentRunId,
   subagentTurnRecency,
@@ -141,10 +146,14 @@ export {
   getActiveSubagentRunId,
   setActiveDirectSessionId,
   getActiveDirectSessionId,
+  setActiveBrainRunIds,
+  getActiveBrainRunIds,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_SUBAGENT,
   MAX_DIRECT_TURN_SESSIONS,
   MAX_TURNS_PER_DIRECT_SESSION,
+  MAX_BRAIN_EVENT_RUNS,
+  MAX_EVENTS_PER_BRAIN_RUN,
 };
 
 export type {
@@ -299,6 +308,36 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
     );
     if (capped !== nextPatch.directTurns) {
       nextPatch = { ...nextPatch, directTurns: capped };
+    }
+  }
+
+  // 5. Enforce bounded eviction caps on `brainEvents` (preserving active/viewed/explicitly-fetched runs).
+  if (nextPatch.brainEvents !== undefined) {
+    const changedIds: string[] = [];
+    for (const id of Object.keys(nextPatch.brainEvents)) {
+      if (nextPatch.brainEvents[id] !== prev.brainEvents[id]) {
+        touchTurnRecency(brainEventRecency, id);
+        changedIds.push(id);
+      }
+    }
+    const protectedIds = new Set<string>(getActiveBrainRunIds());
+    if (changedIds.length === 1) {
+      const id = changedIds[0];
+      const nextLen = nextPatch.brainEvents[id]?.length ?? 0;
+      const prevLen = prev.brainEvents[id]?.length ?? 0;
+      if (nextLen > MAX_EVENTS_PER_BRAIN_RUN && nextLen - prevLen > 1) {
+        protectedIds.add(id);
+      }
+    }
+    const capped = enforceTurnMapCap(
+      nextPatch.brainEvents,
+      MAX_BRAIN_EVENT_RUNS,
+      MAX_EVENTS_PER_BRAIN_RUN,
+      brainEventRecency,
+      protectedIds.size > 0 ? protectedIds : undefined,
+    );
+    if (capped !== nextPatch.brainEvents) {
+      nextPatch = { ...nextPatch, brainEvents: capped };
     }
   }
 
@@ -921,7 +960,7 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
     case "brain_event": {
       const cur = s.brainEvents[ev.run_id] ?? [];
       if (cur.some((e) => e.id === ev.event.id && e.seq === ev.event.seq)) return {};
-      const next = [...cur, ev.event].sort((a, b) => a.seq - b.seq).slice(-400);
+      const next = [...cur, ev.event].sort((a, b) => a.seq - b.seq);
       return { brainEvents: { ...s.brainEvents, [ev.run_id]: next } };
     }
     case "approval_created":

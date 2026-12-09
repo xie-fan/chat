@@ -5,6 +5,7 @@ import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
   getActiveSubagentRunId,
+  setActiveBrainRunIds,
   setActiveSubagentRunId,
   setState,
   useAppStore,
@@ -424,6 +425,17 @@ export default function SubagentDrawer({
       }
     };
   }, [selectedRunId]);
+
+  useEffect(() => {
+    const openIds = Object.keys(expandedBrainIds).filter((id) => expandedBrainIds[id]);
+    setActiveBrainRunIds(openIds);
+  }, [expandedBrainIds]);
+
+  useEffect(() => {
+    return () => {
+      setActiveBrainRunIds([]);
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedRunId) return;
