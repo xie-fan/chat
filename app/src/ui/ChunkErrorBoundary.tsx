@@ -3,13 +3,14 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 interface Props {
   children: ReactNode;
   fallbackTitle?: string;
+  onReload?: () => void;
 }
 
 interface State {
   error: Error | null;
 }
 
-/** 捕获懒加载 chunk 失败（发版后旧哈希 404 或断网），提供重载与重试入口 */
+/** 捕获懒加载 chunk 失败（发版后旧哈希 404 或断网），提供整页重载恢复入口 */
 export class ChunkErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
 
@@ -20,6 +21,14 @@ export class ChunkErrorBoundary extends Component<Props, State> {
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Chunk load error:", error, info.componentStack);
   }
+
+  private handleReload = () => {
+    if (this.props.onReload) {
+      this.props.onReload();
+    } else {
+      window.location.reload();
+    }
+  };
 
   render() {
     if (!this.state.error) return this.props.children;
@@ -37,16 +46,9 @@ export class ChunkErrorBoundary extends Component<Props, State> {
             <button
               type="button"
               className="primary"
-              onClick={() => window.location.reload()}
+              onClick={this.handleReload}
             >
               重新加载
-            </button>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => this.setState({ error: null })}
-            >
-              重试
             </button>
           </div>
         </div>

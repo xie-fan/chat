@@ -139,7 +139,7 @@ function GeneralSection() {
         </button>
       </SetRow>
       <ServerSetting />
-      {__IS_DESKTOP_TARGET__ && <UpdateSetting />}
+      <UpdateSetting />
       {__IS_DESKTOP_TARGET__ && <AutostartSetting />}
     </SetGroup>
   );

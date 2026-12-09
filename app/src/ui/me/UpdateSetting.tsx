@@ -24,7 +24,7 @@ import SetRow from "./SetRow";
 
 /** 「我」页：Tauri 壳里是应用更新；浏览器里是下载客户端（浏览器端刷新就是新版，不需要更新）。 */
 export default function UpdateSetting() {
-  return "__TAURI_INTERNALS__" in window ? <ShellUpdate /> : <DownloadClient />;
+  return __IS_DESKTOP_TARGET__ && "__TAURI_INTERNALS__" in window ? <ShellUpdate /> : <DownloadClient />;
 }
 
 /** 浏览器里：按当前系统给一个推荐安装包，「更多」里列全部平台。没配置在线更新 / 没有 Release → 不显示 */

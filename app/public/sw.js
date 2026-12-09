@@ -16,9 +16,22 @@ self.addEventListener("install", (e) => {
           const html = await res.text();
           const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
           const extras = ["/startup.js"];
-          await Promise.allSettled([...assets, ...extras].map((u) => cache.add(u)));
-          // 资源名带内容哈希：上版缓存的 /assets/* 已经过期，清掉避免无限堆积
-          const keep = new Set(["/", "/index.html", ...extras, ...assets]);
+          let precache = [];
+          let manifestAssets = [];
+          try {
+            const manifestRes = await fetch("/sw-precache.json", { cache: "no-store" });
+            if (manifestRes.ok) {
+              const manifest = await manifestRes.json();
+              if (Array.isArray(manifest?.precache)) precache = manifest.precache;
+              if (Array.isArray(manifest?.assets)) manifestAssets = manifest.assets;
+            }
+          } catch {
+            // 无清单或离线时回退到 index.html 中解析出的资源列表
+          }
+          const precacheUrls = [...new Set([...assets, ...precache, ...extras])];
+          await Promise.allSettled(precacheUrls.map((u) => cache.add(u)));
+          // 资源名带内容哈希：只保留当前构建版本的 /assets/*，清掉上版过期缓存避免无限堆积
+          const keep = new Set(["/", "/index.html", ...precacheUrls, ...manifestAssets]);
           const reqs = await cache.keys();
           await Promise.allSettled(
             reqs.map((r) => (keep.has(new URL(r.url).pathname) ? null : cache.delete(r))),

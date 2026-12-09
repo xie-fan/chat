@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 
@@ -12,8 +12,15 @@ const FORBIDDEN_MARKERS = [
   { name: "acpHost", pattern: /acp_host_pair_status|acp_host_local_policy|chat_acp_local_host_v1:/ },
   { name: "hostBridge", pattern: /host_list_agents|仅桌面客户端支持本机宿主直连操作/ },
   { name: "AutostartSetting", pattern: /plugin:autostart|开机自启/ },
-  { name: "UpdateSetting", pattern: /download_update_apk|check_install_permission/ },
+  {
+    name: "UpdateSetting (native)",
+    pattern: /download_update_apk|check_install_permission|install_update_apk|open_install_permission_settings|install_update/,
+  },
   { name: "@tauri-apps/*", pattern: /@tauri-apps\/|__TAURI_IPC__|plugin:opener/ },
+];
+
+const REQUIRED_WEB_MARKERS = [
+  { name: "DownloadClient", pattern: /下载客户端/ },
 ];
 
 function fmtKb(bytes) {
@@ -62,11 +69,45 @@ if (totalGzip > MAX_INITIAL_GZIP_BYTES) {
 }
 
 const assetFiles = readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
+const foundRequired = new Set();
 for (const file of assetFiles) {
   const content = readFileSync(resolve(assetsDir, file), "utf8");
   for (const { name, pattern } of FORBIDDEN_MARKERS) {
     if (pattern.test(content)) {
       console.error(`[bundle-budget] FAIL: Forbidden desktop/Tauri code (${name}) found in dist/assets/${file}`);
+      failed = true;
+    }
+  }
+  for (const { name, pattern } of REQUIRED_WEB_MARKERS) {
+    if (pattern.test(content)) {
+      foundRequired.add(name);
+    }
+  }
+}
+
+for (const { name } of REQUIRED_WEB_MARKERS) {
+  if (!foundRequired.has(name)) {
+    console.error(`[bundle-budget] FAIL: Required web feature (${name}) missing from dist/assets/*.js`);
+    failed = true;
+  }
+}
+
+const swManifestPath = resolve(distDir, "sw-precache.json");
+if (!existsSync(swManifestPath)) {
+  console.error("[bundle-budget] FAIL: Missing dist/sw-precache.json for offline Service Worker precaching");
+  failed = true;
+} else {
+  const manifest = JSON.parse(readFileSync(swManifestPath, "utf8"));
+  const precache = Array.isArray(manifest?.precache) ? manifest.precache : [];
+  for (const routePrefix of ["/assets/AuthScreen-", "/assets/ChatScreen-"]) {
+    if (!precache.some((p) => typeof p === "string" && p.startsWith(routePrefix) && p.endsWith(".js"))) {
+      console.error(`[bundle-budget] FAIL: dist/sw-precache.json missing core route chunk ${routePrefix}*.js`);
+      failed = true;
+    }
+  }
+  for (const assetPath of precache) {
+    if (typeof assetPath !== "string" || !assetPath.startsWith("/") || !existsSync(resolve(distDir, assetPath.slice(1)))) {
+      console.error(`[bundle-budget] FAIL: dist/sw-precache.json references missing file ${String(assetPath)}`);
       failed = true;
     }
   }
@@ -77,5 +118,5 @@ if (failed) {
 }
 
 console.log(
-  `[bundle-budget] PASS: Initial gzipped JS (${fmtKb(totalGzip)}) is within budget and zero desktop/Tauri modules found across ${assetFiles.length} JS chunks.`,
+  `[bundle-budget] PASS: Initial gzipped JS (${fmtKb(totalGzip)}) is within budget, zero desktop/Tauri modules found across ${assetFiles.length} JS chunks, web client download retained, and SW precache manifest verified.`,
 );
