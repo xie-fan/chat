@@ -86,6 +86,17 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
         include_str!("../migrations/0041_bot_delivery.sql"),
         include_str!("../migrations/0042_acp_workspace.sql"),
         include_str!("../migrations/0043_acp_hardening.sql"),
+        include_str!("../migrations/0044_android_fcm.sql"),
+        include_str!("../migrations/0045_acp_turn_activity.sql"),
+        include_str!("../migrations/0046_restore_recovery.sql"),
+        include_str!("../migrations/0047_acp_run_identity.sql"),
+        include_str!("../migrations/0048_acp_snapshot_import.sql"),
+        include_str!("../migrations/0049_attachment_upload_retry.sql"),
+        include_str!("../migrations/0050_host_scoped_auth.sql"),
+        include_str!("../migrations/0051_acp_host_grants.sql"),
+        include_str!("../migrations/0052_machine_supervisors.sql"),
+        include_str!("../migrations/0053_host_first_supervisor.sql"),
+        include_str!("../migrations/0054_message_ai_context.sql"),
     ] {
         sqlx::raw_sql(script).execute(&pool).await.unwrap();
     }
@@ -446,16 +457,19 @@ async fn upgrade_0040_chat_record() {
     .unwrap();
     assert!(idx, "record_message_id 需要部分索引");
 
-    // message_views 最后一列必须是 record（只允许追加）
-    let last_col: String = sqlx::query_scalar(
+    // message_views 只允许在末尾追加列：0040 追加 record，0054 在其后追加 ai_context
+    let tail_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
           WHERE table_name = 'message_views'
-          ORDER BY ordinal_position DESC LIMIT 1",
+          ORDER BY ordinal_position DESC LIMIT 2",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(last_col, "record");
+    assert_eq!(
+        tail_cols,
+        vec!["ai_context".to_string(), "record".to_string()]
+    );
 
     // client_msg_id 上限 120：120 通过、121 被拒
     let u = Uuid::new_v4();
@@ -484,19 +498,20 @@ async fn upgrade_0040_chat_record() {
         .bind(conv).bind(u).bind(&too_long).execute(&pool).await;
     assert!(e.is_err(), "121 字符的 client_msg_id 必须被 CHECK 拒掉");
 
-    // 墓碑掩 record：deleted_at 非空时视图里 record 为 NULL
+    // 墓碑掩 record 与 ai_context：deleted_at 非空时视图里均为 NULL
     sqlx::query(
-        "UPDATE messages SET record = '{\"v\":1}'::jsonb, deleted_at = now() WHERE seq = 1",
+        "UPDATE messages SET record = '{\"v\":1}'::jsonb, ai_context = '{\"project_id\":\"p1\"}'::jsonb, deleted_at = now() WHERE seq = 1",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let rec: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT record FROM message_views WHERE seq = 1")
+    let (rec, ai_ctx): (Option<serde_json::Value>, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT record, ai_context FROM message_views WHERE seq = 1")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert!(rec.is_none(), "墓碑消息的 record 必须掩去");
+    assert!(ai_ctx.is_none(), "墓碑消息的 ai_context 必须掩去");
 
     pool.close().await;
 }
