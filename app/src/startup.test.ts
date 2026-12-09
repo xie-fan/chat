@@ -596,3 +596,162 @@ it("precaches /sw-precache.json manifest atomically in sw.js install, serves laz
   expect(offlineRes?.status).toBe(200);
   expect(await offlineRes?.text()).toBe("cached:/assets/ContactsPanel-bbb.css");
 });
+
+it("syncs updated /sw-precache.json on online navigation after a new deploy with unchanged sw.js, bounds staging concurrency, and serves v2 offline", async () => {
+  const v1Manifest = {
+    precache: [
+      "/assets/index-v1.js",
+      "/assets/index-v1.css",
+      "/assets/ContactsPanel-v1.css",
+      "/assets/ContactsPanel-v1.js",
+    ],
+    assets: [
+      "/assets/index-v1.js",
+      "/assets/index-v1.css",
+      "/assets/ContactsPanel-v1.css",
+      "/assets/ContactsPanel-v1.js",
+    ],
+  };
+  const v2Manifest = {
+    precache: [
+      "/assets/index-v2.js",
+      "/assets/index-v2.css",
+      "/assets/ContactsPanel-v2.css",
+      "/assets/ContactsPanel-v2.js",
+      "/assets/MePanel-v2.css",
+      "/assets/SettingsShell-v2.css",
+      "/assets/AcpTurnView-v2.css",
+    ],
+    assets: [
+      "/assets/index-v2.js",
+      "/assets/index-v2.css",
+      "/assets/ContactsPanel-v2.css",
+      "/assets/ContactsPanel-v2.js",
+      "/assets/MePanel-v2.css",
+      "/assets/SettingsShell-v2.css",
+      "/assets/AcpTurnView-v2.css",
+    ],
+  };
+
+  let version: "v1" | "v2" = "v1";
+  let online = true;
+  let activeAssetFetches = 0;
+  let maxConcurrentAssetFetches = 0;
+
+  const store = new Map<string, Response>();
+  const fakeCache = {
+    put: async (req: Request | string, res: Response) => {
+      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+      store.set(key, res);
+    },
+    match: async (req: Request | string) => {
+      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+      return store.get(key)?.clone();
+    },
+    keys: async () => Array.from(store.keys()).map((u) => new Request(u)),
+    delete: async (req: Request) => store.delete(req.url),
+  };
+
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: { claim: vi.fn().mockResolvedValue(undefined) },
+  };
+  const fakeCaches = {
+    open: vi.fn().mockResolvedValue(fakeCache),
+    match: (req: Request | string) => fakeCache.match(req),
+    keys: vi.fn().mockResolvedValue(["chat-shell-v1"]),
+    delete: vi.fn().mockResolvedValue(true),
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(
+        `<script type="module" src="/assets/index-${version}.js"></script><link rel="stylesheet" href="/assets/index-${version}.css" media="print" data-async-css>`,
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    if (pathname === "/sw-precache.json") {
+      const manifest = version === "v1" ? v1Manifest : v2Manifest;
+      return new Response(JSON.stringify(manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    activeAssetFetches += 1;
+    maxConcurrentAssetFetches = Math.max(maxConcurrentAssetFetches, activeAssetFetches);
+    await new Promise((r) => setTimeout(r, 5));
+    activeAssetFetches -= 1;
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Deploy v1: SW installs and precaches v1
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+  expect(store.has("https://chat.test/assets/ContactsPanel-v1.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(false);
+
+  // 2. Deploy v2 (identical sw.js, NO new install event): user refreshes online
+  version = "v2";
+  maxConcurrentAssetFetches = 0;
+  let navResponse: Promise<Response> | undefined;
+  const waitUntilPromises: Promise<unknown>[] = [];
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navResponse = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilPromises.push(p);
+    },
+  });
+  const onlineRes = await navResponse;
+  expect(onlineRes?.status).toBe(200);
+  expect(await onlineRes?.text()).toContain("/assets/index-v2.js");
+  await Promise.all(waitUntilPromises);
+
+  // Bounded concurrency <= 4 during staging; v2 cached and stale v1 evicted
+  expect(maxConcurrentAssetFetches).toBeGreaterThan(0);
+  expect(maxConcurrentAssetFetches).toBeLessThanOrEqual(4);
+  expect(store.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/MePanel-v2.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/AcpTurnView-v2.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/ContactsPanel-v1.css")).toBe(false);
+  expect(store.has("https://chat.test/assets/index-v1.js")).toBe(false);
+
+  // 3. Go offline and navigate + open ContactsPanel (v2 hashed CSS)
+  online = false;
+  let offlineNavRes: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      offlineNavRes = p;
+    },
+  });
+  expect(await (await offlineNavRes)?.text()).toContain("/assets/index-v2.js");
+
+  let offlineCssRes: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: new Request("https://chat.test/assets/ContactsPanel-v2.css"),
+    respondWith: (p: Promise<Response>) => {
+      offlineCssRes = p;
+    },
+  });
+  const cssRes = await offlineCssRes;
+  expect(cssRes?.status).toBe(200);
+  expect(await cssRes?.text()).toBe("body:/assets/ContactsPanel-v2.css");
+});

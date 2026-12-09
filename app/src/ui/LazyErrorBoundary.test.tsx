@@ -2,7 +2,7 @@
 import { Suspense, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
+import { LazyErrorBoundary, resetConfirmedFailedCss, retryableLazy } from "./LazyErrorBoundary";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -18,6 +18,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetConfirmedFailedCss();
   vi.restoreAllMocks();
 });
 
@@ -206,6 +207,9 @@ describe("LazyErrorBoundary", () => {
     const settingsLoadSpy = vi.fn();
     inflightSettingsLink.addEventListener("load", settingsLoadSpy, { once: true });
     document.head.appendChild(inflightSettingsLink);
+    // happy-dom disables external CSS loading and synchronously dispatches a synthetic
+    // error event on appendChild; reset so the simulated link represents an in-flight load.
+    resetConfirmedFailedCss();
 
     const appendedLinks: HTMLLinkElement[] = [];
     const origAppend = document.head.appendChild.bind(document.head);
@@ -268,6 +272,113 @@ describe("LazyErrorBoundary", () => {
     } finally {
       failedContactsLink.remove();
       inflightSettingsLink.remove();
+    }
+  });
+
+  it("reloads all confirmed-failed CSS files for a multi-CSS lazy view on retry while leaving unrelated in-flight links untouched", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const shellCss = "/assets/SettingsShell-404.css";
+    const meCss = "/assets/MePanel-404.css";
+    const inflightContactsCss = "/assets/ContactsPanel-inflight2.css";
+    let shouldFail = true;
+
+    const failedShellLink = document.createElement("link");
+    failedShellLink.rel = "stylesheet";
+    failedShellLink.href = shellCss;
+    document.head.appendChild(failedShellLink);
+
+    const failedMeLink = document.createElement("link");
+    failedMeLink.rel = "stylesheet";
+    failedMeLink.href = meCss;
+    document.head.appendChild(failedMeLink);
+
+    // Unrelated module's CSS is still downloading (no error event fired)
+    const inflightContactsLink = document.createElement("link");
+    inflightContactsLink.rel = "stylesheet";
+    inflightContactsLink.href = inflightContactsCss;
+    const contactsLoadSpy = vi.fn();
+    inflightContactsLink.addEventListener("load", contactsLoadSpy, { once: true });
+    document.head.appendChild(inflightContactsLink);
+    // Clear happy-dom's synchronous disableCSSFileLoading errors before simulating real failures.
+    resetConfirmedFailedCss();
+
+    const appendedLinks: HTMLLinkElement[] = [];
+    const origAppend = document.head.appendChild.bind(document.head);
+    vi.spyOn(document.head, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+      if (node instanceof HTMLLinkElement && node.rel === "stylesheet") {
+        appendedLinks.push(node);
+        return node;
+      }
+      return origAppend(node);
+    });
+
+    // Vite only puts the first failed CSS URL in the thrown error message
+    const LazySettings = retryableLazy(async () => {
+      if (shouldFail) {
+        failedShellLink.dispatchEvent(new Event("error"));
+        throw new Error(`Unable to preload CSS for ${shellCss}`);
+      }
+      return {
+        default: () => <div data-testid="settings-ok">设置已恢复</div>,
+      };
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <LazyErrorBoundary label="设置" resetKey="me">
+            <Suspense fallback={null}>
+              <LazySettings />
+            </Suspense>
+          </LazyErrorBoundary>,
+        );
+      });
+      await flush();
+
+      // Second CSS chunk fails right after Vite rejected on the first one
+      failedMeLink.dispatchEvent(new Event("error"));
+      expect(host.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
+
+      // Recover and click Retry
+      shouldFail = false;
+      const retryBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent === "重试",
+      );
+      await act(async () => {
+        retryBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      await flush();
+
+      // Both confirmed-failed Settings stylesheets must be replaced & reloaded
+      expect(failedShellLink.isConnected).toBe(false);
+      expect(failedMeLink.isConnected).toBe(false);
+      expect(appendedLinks.map((l) => l.getAttribute("href")).sort()).toEqual([
+        meCss,
+        shellCss,
+      ]);
+
+      // Unrelated in-flight Contacts link must remain completely untouched
+      expect(inflightContactsLink.isConnected).toBe(true);
+      inflightContactsLink.dispatchEvent(new Event("load"));
+      expect(contactsLoadSpy).toHaveBeenCalledTimes(1);
+
+      // View waits until BOTH reloaded stylesheets finish loading
+      await act(async () => {
+        appendedLinks[0].dispatchEvent(new Event("load"));
+      });
+      await flush();
+      expect(host.querySelector('[data-testid="settings-ok"]')).toBeNull();
+
+      await act(async () => {
+        appendedLinks[1].dispatchEvent(new Event("load"));
+      });
+      await flush();
+      expect(host.querySelector('[data-testid="settings-ok"]')?.textContent).toBe("设置已恢复");
+    } finally {
+      failedShellLink.remove();
+      failedMeLink.remove();
+      inflightContactsLink.remove();
     }
   });
 

@@ -13,20 +13,83 @@ const LazyRetryContext = createContext(0);
 
 const VITE_CSS_PRELOAD_RE = /^Unable to preload CSS for (.+)$/;
 
+const confirmedFailedCss = new Set<string>();
+let cssTrackerInstalled = false;
+
+/** @internal Clears tracked failed CSS URLs between unit tests. */
+export function resetConfirmedFailedCss(): void {
+  confirmedFailedCss.clear();
+}
+
+function normalizeCssHref(href: string): string {
+  const trimmed = href.trim();
+  if (typeof location !== "undefined") {
+    try {
+      const parsed = new URL(trimmed, location.href);
+      if (parsed.origin === location.origin) {
+        return parsed.pathname + parsed.search;
+      }
+    } catch {
+      // Fall back to trimmed href
+    }
+  }
+  return trimmed;
+}
+
+function getTrackedStylesheetHref(target: EventTarget | null): string | null {
+  if (!(target instanceof HTMLLinkElement)) return null;
+  if (target.rel !== "stylesheet") return null;
+  if (target.hasAttribute("data-async-css")) return null;
+  const raw = target.getAttribute("href") || target.href;
+  return raw ? normalizeCssHref(raw) : null;
+}
+
+function ensureCssFailureTracker(): void {
+  if (cssTrackerInstalled || typeof document === "undefined") return;
+  cssTrackerInstalled = true;
+  // Capture-phase listeners only observe stylesheets that actually fired error/load,
+  // never touching other modules' in-flight <link> elements.
+  document.addEventListener(
+    "error",
+    (e) => {
+      const href = getTrackedStylesheetHref(e.target);
+      if (href) confirmedFailedCss.add(href);
+    },
+    true,
+  );
+  document.addEventListener(
+    "load",
+    (e) => {
+      const href = getTrackedStylesheetHref(e.target);
+      if (href) confirmedFailedCss.delete(href);
+    },
+    true,
+  );
+}
+
+ensureCssFailureTracker();
+
 function matchesLinkHref(link: HTMLLinkElement, href: string): boolean {
-  return link.getAttribute("href") === href || link.href === href;
+  const target = normalizeCssHref(href);
+  const attr = link.getAttribute("href");
+  return (
+    attr === href ||
+    link.href === href ||
+    (attr !== null && normalizeCssHref(attr) === target) ||
+    normalizeCssHref(link.href) === target
+  );
 }
 
 function extractFailedCssUrls(err: unknown): string[] {
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const match = VITE_CSS_PRELOAD_RE.exec(msg);
   if (!match?.[1]) return [];
-  return [match[1].trim()];
+  return Array.from(new Set([normalizeCssHref(match[1]), ...confirmedFailedCss]));
 }
 
 function reloadStylesheet(href: string, doc: Document): Promise<void> {
   const existing = Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).filter(
-    (link) => matchesLinkHref(link, href),
+    (link) => !link.hasAttribute("data-async-css") && matchesLinkHref(link, href),
   );
   for (const stale of existing) stale.remove();
 
@@ -57,13 +120,14 @@ function reloadStylesheet(href: string, doc: Document): Promise<void> {
  * `LazyErrorBoundary` retries or resets (incrementing `LazyRetryContext`),
  * without looping during the initial rejection unwind.
  *
- * Also reloads any failed Vite-preloaded CSS `<link>` tags on retry, since
- * Vite marks failed CSS URLs as seen and skips re-fetching them on subsequent imports.
+ * Also reloads all confirmed-failed Vite-preloaded CSS `<link>` tags on retry,
+ * since Vite marks failed CSS URLs as seen and skips re-fetching them on subsequent imports.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function retryableLazy<T extends ComponentType<any>>(
   loader: () => Promise<{ default: T }>,
 ): ComponentType<ComponentProps<T>> {
+  ensureCssFailureTracker();
   let failed = false;
   let lastSeq = 0;
   let failedCssUrls: string[] = [];
@@ -71,9 +135,15 @@ export function retryableLazy<T extends ComponentType<any>>(
     lazy(async () => {
       try {
         if (failedCssUrls.length > 0 && typeof document !== "undefined") {
-          const toReload = failedCssUrls;
-          await Promise.all(toReload.map((href) => reloadStylesheet(href, document)));
-          failedCssUrls = [];
+          const toReload = Array.from(new Set([...failedCssUrls, ...confirmedFailedCss]));
+          failedCssUrls = toReload;
+          await Promise.all(
+            toReload.map(async (href) => {
+              await reloadStylesheet(href, document);
+              confirmedFailedCss.delete(href);
+              failedCssUrls = failedCssUrls.filter((u) => u !== href);
+            }),
+          );
         }
         return await loader();
       } catch (err) {
