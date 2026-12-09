@@ -1035,24 +1035,16 @@ export default function ChatView() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (msgMenu || sheet || hasOpenModalDialog()) return;
-      const closeTop = fwdMsg || fwdBatch || fwdRecord
-        ? () => {
-            setFwdMsg(null);
-            setFwdBatch(null);
-            setFwdRecord(null);
-          }
-        : previewBlocksBack
-          ? closeAllPreview
-          : recordView
-            ? () =>
-                setRecordView((cur) =>
-                  cur && cur.levels.length > 1
-                    ? { ...cur, levels: cur.levels.slice(0, -1) }
-                    : null,
-                )
-            : msMode
-              ? () => setMs(null)
-              : null;
+      const closeTop = recordView
+        ? () =>
+            setRecordView((cur) =>
+              cur && cur.levels.length > 1
+                ? { ...cur, levels: cur.levels.slice(0, -1) }
+                : null,
+            )
+        : msMode
+          ? () => setMs(null)
+          : null;
       if (closeTop) escClose(e, closeTop);
     };
     document.addEventListener("keydown", onKey, true);
@@ -1593,10 +1585,19 @@ export default function ChatView() {
 
   // ---------- 生命周期动作 ----------
 
+  const focusComposer = () => {
+    taRef.current?.focus();
+    // 从模态 `<dialog>`（如 FilePreview 工具栏「回复」）关闭并聚焦输入框时，
+    // 原生顶层弹窗尚未卸载前背景仍处于 inert，需在下一帧补一次聚焦。
+    if (document.activeElement !== taRef.current) {
+      requestAnimationFrame(() => taRef.current?.focus());
+    }
+  };
+
   const startReply = (m: MessageView) => {
     setState({ replyingTo: m, editingMessage: null });
     setMutErr(null);
-    taRef.current?.focus();
+    focusComposer();
   };
 
   const startEdit = (m: MessageView) => {
@@ -1605,7 +1606,7 @@ export default function ChatView() {
     setState({ editingMessage: m, replyingTo: null });
     setText(m.content);
     setMutErr(null);
-    taRef.current?.focus();
+    focusComposer();
   };
 
   const cancelEdit = () => {

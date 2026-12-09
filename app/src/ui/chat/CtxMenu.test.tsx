@@ -264,13 +264,19 @@ describe("CtxMenu keyboard accessibility", () => {
     expect(document.activeElement).toBe(composer);
   });
 
-  it("dismisses on Tab and Shift+Tab without preventing default or pulling focus back to trigger", () => {
+  it("dismisses on Tab and Shift+Tab by anchoring focus back on trigger first without preventing default", () => {
     function Harness() {
       const [open, setOpen] = useState(false);
       return (
         <div>
+          <button type="button" data-testid="prev-btn">
+            转发
+          </button>
           <button type="button" data-testid="menu-trigger" onClick={() => setOpen(true)}>
             更多
+          </button>
+          <button type="button" data-testid="next-btn">
+            下一个
           </button>
           {open && (
             <CtxMenu x={80} y={80} label="会话操作" onClose={() => setOpen(false)}>
@@ -305,8 +311,61 @@ describe("CtxMenu keyboard accessibility", () => {
       });
       expect(ev.defaultPrevented).toBe(false);
       expect(host.querySelector('[role="menu"]')).toBeNull();
-      expect(document.activeElement).not.toBe(trigger);
+      // In happy-dom (which doesn't run native browser Tab focus stepping after keydown),
+      // focus is synchronously anchored on trigger so real browsers step Tab/Shift+Tab from trigger
+      expect(document.activeElement).toBe(trigger);
     }
+  });
+
+  it("closes on blur when focus moves outside menu, but stays open when moving focus between menu items", () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" data-testid="menu-trigger" onClick={() => setOpen(true)}>
+            更多
+          </button>
+          <button type="button" data-testid="outside-btn">
+            外部控件
+          </button>
+          {open && (
+            <CtxMenu x={80} y={80} label="消息操作" onClose={() => setOpen(false)}>
+              <button type="button" role="menuitem" data-testid="item-1">
+                复制
+              </button>
+              <button type="button" role="menuitem" data-testid="item-2">
+                转发
+              </button>
+            </CtxMenu>
+          )}
+        </div>
+      );
+    }
+
+    act(() => root.render(<Harness />));
+    const trigger = host.querySelector<HTMLButtonElement>('[data-testid="menu-trigger"]')!;
+    const outside = host.querySelector<HTMLButtonElement>('[data-testid="outside-btn"]')!;
+
+    act(() => {
+      trigger.focus();
+      trigger.click();
+    });
+    const item1 = host.querySelector<HTMLButtonElement>('[data-testid="item-1"]')!;
+    const item2 = host.querySelector<HTMLButtonElement>('[data-testid="item-2"]')!;
+    expect(document.activeElement).toBe(item1);
+
+    // Moving focus to another menu item keeps menu open
+    act(() => {
+      item2.focus();
+    });
+    expect(host.querySelector('[role="menu"]')).toBeTruthy();
+
+    // Moving focus to an element outside the menu closes it and keeps focus on the outside element
+    act(() => {
+      outside.focus();
+    });
+    expect(host.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(outside);
   });
 
   it("ChatView message context menu exposes aria-label='消息操作' and reply keeps focus in composer", async () => {

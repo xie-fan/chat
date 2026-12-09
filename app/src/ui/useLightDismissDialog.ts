@@ -45,6 +45,9 @@ function restoreFocusIfSafe(prev: HTMLElement | null, dialog: HTMLDialogElement)
   if (!prev || !prev.isConnected || dialog.contains(prev)) return;
   const topModal = modalStack[modalStack.length - 1];
   if (topModal && !topModal.contains(prev)) return;
+  const active = document.activeElement;
+  // 若关闭动作已主动把焦点移到弹窗外的有效控件（例如预览内点「回复」聚焦聊天输入框），不抢回焦点
+  if (active && active !== document.body && !dialog.contains(active)) return;
   try {
     prev.focus();
   } catch {}
@@ -172,10 +175,13 @@ export function useLightDismissDialog(
       typeof HTMLDialogElement !== "undefined" &&
       "closedBy" in HTMLDialogElement.prototype;
 
-    const isOutside = (event: MouseEvent | PointerEvent) => {
+    const isTopModal = () => modalStack[modalStack.length - 1] === dialog;
+
+    const isBackdropEvent = (event: MouseEvent | PointerEvent) => {
+      if (!isTopModal() || event.target !== dialog) return false;
       const rect = dialog.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) {
-        return event.target === dialog;
+        return true;
       }
       return (
         event.clientX < rect.left ||
@@ -200,19 +206,45 @@ export function useLightDismissDialog(
 
     let pressedOutside: boolean | null = null;
     const handlePointerDown = (event: PointerEvent) => {
-      pressedOutside = isOutside(event);
+      if (!isTopModal()) {
+        pressedOutside = null;
+        return;
+      }
+      if (event.button !== 0) {
+        pressedOutside = false;
+        return;
+      }
+      pressedOutside = isBackdropEvent(event);
+    };
+    const handlePointerCancel = () => {
+      pressedOutside = null;
     };
     const handlePointerUp = (event: PointerEvent) => {
-      if (pressedOutside !== true || !isOutside(event)) return;
+      const wasOutside = pressedOutside === true;
+      if (!wasOutside || !isBackdropEvent(event)) {
+        if (wasOutside) pressedOutside = null;
+        return;
+      }
       pressedOutside = null;
       dismiss(true);
     };
     const handleClick = (event: MouseEvent) => {
+      if (!isTopModal() || event.target !== dialog) {
+        pressedOutside = null;
+        return;
+      }
       if (pressedOutside === false) {
         pressedOutside = null;
         return;
       }
-      const outside = isOutside(event);
+      const rect = dialog.getBoundingClientRect();
+      // 真实布局环境下，键盘合成 click 的 detail === 0 且没有前置 pointerdown，
+      // 绝不能靠坐标 (0,0) 当作点遮罩关闭弹窗
+      if ((rect.width > 0 || rect.height > 0) && event.detail === 0 && pressedOutside !== true) {
+        pressedOutside = null;
+        return;
+      }
+      const outside = isBackdropEvent(event);
       pressedOutside = null;
       if (!outside) return;
       dismiss(true);
@@ -223,7 +255,7 @@ export function useLightDismissDialog(
       if (nonModal) {
         if (!escapeDismiss || hasOpenModalDialog()) return;
       } else {
-        if (modalStack[modalStack.length - 1] !== dialog) return;
+        if (!isTopModal()) return;
       }
       event.preventDefault();
       event.stopPropagation();
@@ -235,6 +267,7 @@ export function useLightDismissDialog(
 
     if (needBackdropFallback) {
       dialog.addEventListener("pointerdown", handlePointerDown);
+      dialog.addEventListener("pointercancel", handlePointerCancel);
       dialog.addEventListener("pointerup", handlePointerUp);
       dialog.addEventListener("click", handleClick);
     }
@@ -249,6 +282,7 @@ export function useLightDismissDialog(
       dialog.removeEventListener("close", handleClose);
       if (needBackdropFallback) {
         dialog.removeEventListener("pointerdown", handlePointerDown);
+        dialog.removeEventListener("pointercancel", handlePointerCancel);
         dialog.removeEventListener("pointerup", handlePointerUp);
         dialog.removeEventListener("click", handleClick);
       }

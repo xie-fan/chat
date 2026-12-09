@@ -523,4 +523,243 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(desktopOnClose).toHaveBeenCalledTimes(1);
     ignoreClicks = false;
   });
+
+  it("legacy WebView fallback ignores keyboard clicks inside dialog and nested child modal clicks", () => {
+    const parentClose = vi.fn();
+    const childClose = vi.fn();
+    const insideAction = vi.fn();
+
+    function Harness() {
+      const [parentOpen, setParentOpen] = useState(true);
+      const [childOpen, setChildOpen] = useState(false);
+      return (
+        <div>
+          {parentOpen && (
+            <ModalDialog
+              label="父弹窗"
+              data-testid="parent-dialog"
+              onClose={() => {
+                parentClose();
+                setParentOpen(false);
+              }}
+            >
+              <div className="modal">
+                <button
+                  type="button"
+                  data-testid="inside-action"
+                  onClick={insideAction}
+                >
+                  添加选项
+                </button>
+                <button
+                  type="button"
+                  data-testid="open-child"
+                  onClick={() => setChildOpen(true)}
+                >
+                  打开子弹窗
+                </button>
+                {childOpen && (
+                  <ModalDialog
+                    label="子弹窗"
+                    data-testid="child-dialog"
+                    onClose={() => {
+                      childClose();
+                      setChildOpen(false);
+                    }}
+                  >
+                    <div className="modal">
+                      <button type="button" data-testid="child-btn">
+                        子弹窗按钮
+                      </button>
+                    </div>
+                  </ModalDialog>
+                )}
+              </div>
+            </ModalDialog>
+          )}
+        </div>
+      );
+    }
+
+    act(() => root.render(<Harness />));
+    const parentDlg = host.querySelector<HTMLDialogElement>('[data-testid="parent-dialog"]')!;
+    const rect = {
+      left: 300,
+      top: 180,
+      right: 780,
+      bottom: 620,
+      width: 480,
+      height: 440,
+      x: 300,
+      y: 180,
+      toJSON: () => ({}),
+    };
+    vi.spyOn(parentDlg, "getBoundingClientRect").mockReturnValue(rect);
+
+    // 1. Keyboard Enter/Space on an inside button fires synthetic click at (0, 0) with detail=0:
+    //    MUST NOT be treated as backdrop click
+    const insideBtn = host.querySelector<HTMLButtonElement>('[data-testid="inside-action"]')!;
+    act(() => {
+      insideBtn.focus();
+      insideBtn.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, clientX: 0, clientY: 0, detail: 0 }),
+      );
+    });
+    expect(insideAction).toHaveBeenCalledTimes(1);
+    expect(parentClose).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="parent-dialog"]')).toBeTruthy();
+
+    // 2. Synthetic keyboard click directly on dialog with detail=0 and non-zero rect MUST NOT dismiss
+    act(() => {
+      parentDlg.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, clientX: 0, clientY: 0, detail: 0 }),
+      );
+    });
+    expect(parentClose).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="parent-dialog"]')).toBeTruthy();
+
+    // 3. Open nested child dialog inside parent dialog; clicking child's backdrop MUST close ONLY child
+    const openChildBtn = host.querySelector<HTMLButtonElement>('[data-testid="open-child"]')!;
+    act(() => {
+      openChildBtn.click();
+    });
+    const childDlg = host.querySelector<HTMLDialogElement>('[data-testid="child-dialog"]')!;
+    expect(childDlg).toBeTruthy();
+    vi.spyOn(childDlg, "getBoundingClientRect").mockReturnValue({
+      ...rect,
+      left: 360,
+      top: 220,
+      right: 720,
+      bottom: 560,
+      width: 360,
+      height: 340,
+      x: 360,
+      y: 220,
+    });
+
+    act(() => {
+      childDlg.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 20, clientY: 20 }),
+      );
+      childDlg.dispatchEvent(
+        new PointerEvent("pointerup", { bubbles: true, button: 0, clientX: 20, clientY: 20 }),
+      );
+      childDlg.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, button: 0, detail: 1, clientX: 20, clientY: 20 }),
+      );
+    });
+    expect(childClose).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="child-dialog"]')).toBeNull();
+    expect(parentClose).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="parent-dialog"]')).toBeTruthy();
+
+    // 4. Real pointer backdrop gesture on topmost parent dialog DOES close it
+    act(() => {
+      parentDlg.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 20, clientY: 20 }),
+      );
+      parentDlg.dispatchEvent(
+        new PointerEvent("pointerup", { bubbles: true, button: 0, clientX: 20, clientY: 20 }),
+      );
+    });
+    expect(parentClose).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="parent-dialog"]')).toBeNull();
+  });
+
+  it("restores focus cleanly between nested modals and chat composer input, and respects explicit composer focus on close", () => {
+    function Harness() {
+      const [parentOpen, setParentOpen] = useState(false);
+      const [childOpen, setChildOpen] = useState(false);
+      return (
+        <div>
+          <textarea data-testid="chat-composer" />
+          <button
+            type="button"
+            data-testid="open-parent"
+            onClick={() => setParentOpen(true)}
+          >
+            打开弹窗
+          </button>
+          {parentOpen && (
+            <ModalDialog
+              label="外层弹窗"
+              data-testid="outer-modal"
+              onClose={() => setParentOpen(false)}
+            >
+              <div className="modal">
+                <button
+                  type="button"
+                  data-testid="open-nested"
+                  onClick={() => setChildOpen(true)}
+                >
+                  打开嵌套弹窗
+                </button>
+                <button
+                  type="button"
+                  data-testid="reply-to-composer"
+                  onClick={() => {
+                    const ta = host.querySelector<HTMLTextAreaElement>('[data-testid="chat-composer"]')!;
+                    setParentOpen(false);
+                    ta.focus();
+                  }}
+                >
+                  回复并聚焦输入
+                </button>
+              </div>
+            </ModalDialog>
+          )}
+          {childOpen && (
+            <ModalDialog
+              label="内层确认"
+              data-testid="inner-modal"
+              onClose={() => setChildOpen(false)}
+            >
+              <div className="modal">
+                <button type="button" data-testid="inner-ok" onClick={() => setChildOpen(false)}>
+                  确定
+                </button>
+              </div>
+            </ModalDialog>
+          )}
+        </div>
+      );
+    }
+
+    act(() => root.render(<Harness />));
+    const composer = host.querySelector<HTMLTextAreaElement>('[data-testid="chat-composer"]')!;
+    const openParentBtn = host.querySelector<HTMLButtonElement>('[data-testid="open-parent"]')!;
+
+    // 1. Focus starts in composer -> open outer modal -> open inner modal -> Esc inner -> Esc outer -> back to composer
+    act(() => {
+      composer.focus();
+      openParentBtn.click();
+    });
+    const openNestedBtn = host.querySelector<HTMLButtonElement>('[data-testid="open-nested"]')!;
+    act(() => {
+      openNestedBtn.focus();
+      openNestedBtn.click();
+    });
+    expect(host.querySelector('[data-testid="inner-modal"]')).toBeTruthy();
+
+    pressEsc();
+    expect(host.querySelector('[data-testid="inner-modal"]')).toBeNull();
+    expect(document.activeElement).toBe(openNestedBtn);
+
+    pressEsc();
+    expect(host.querySelector('[data-testid="outer-modal"]')).toBeNull();
+    expect(document.activeElement).toBe(composer);
+
+    // 2. Open outer modal from button -> click action that explicitly focuses composer and closes modal -> focus stays in composer
+    act(() => {
+      openParentBtn.focus();
+      openParentBtn.click();
+    });
+    const replyBtn = host.querySelector<HTMLButtonElement>('[data-testid="reply-to-composer"]')!;
+    act(() => {
+      replyBtn.focus();
+      replyBtn.click();
+    });
+    expect(host.querySelector('[data-testid="outer-modal"]')).toBeNull();
+    expect(document.activeElement).toBe(composer);
+  });
 });

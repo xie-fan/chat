@@ -37,12 +37,33 @@ export default function CtxMenu(props: {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x: props.x, y: props.y });
   const skipRestoreFocusRef = useRef(false);
+  const restoringFocusRef = useRef(false);
 
   const prevFocusRef = useRef<HTMLElement | null | undefined>(undefined);
   if (prevFocusRef.current === undefined && typeof document !== "undefined") {
     const active = document.activeElement;
     prevFocusRef.current = active instanceof HTMLElement ? active : null;
   }
+
+  const restoreTriggerFocus = (menuEl: HTMLDivElement | null) => {
+    const prev = prevFocusRef.current;
+    if (!prev || !prev.isConnected || menuEl?.contains(prev)) return false;
+    restoringFocusRef.current = true;
+    try {
+      prev.focus();
+      if (document.activeElement !== prev) {
+        prev
+          .closest(".interactive-row")
+          ?.querySelector<HTMLElement>(".interactive-row-trigger")
+          ?.focus();
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      restoringFocusRef.current = false;
+    }
+  };
 
   // 打开时初始化 roving tabIndex 并将焦点移至首个可用菜单项；关闭/卸载时归还焦点
   useEffect(() => {
@@ -61,17 +82,8 @@ export default function CtxMenu(props: {
       const active = document.activeElement;
       const focusInMenuOrLost =
         active === null || active === document.body || Boolean(menuEl?.contains(active));
-      const prev = prevFocusRef.current;
-      if (
-        focusInMenuOrLost &&
-        prev &&
-        prev.isConnected &&
-        !menuEl?.contains(prev) &&
-        !hasOpenModalDialog()
-      ) {
-        try {
-          prev.focus();
-        } catch {}
+      if (focusInMenuOrLost && !hasOpenModalDialog()) {
+        restoreTriggerFocus(menuEl);
       }
     };
   }, []);
@@ -100,13 +112,16 @@ export default function CtxMenu(props: {
   });
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const menuEl = ref.current;
     if (e.key === "Tab") {
-      // Tab / Shift+Tab 离开菜单时关闭菜单，保留浏览器默认焦点移动，卸载时不拉回触发器
+      // Tab / Shift+Tab 离开菜单时：先把菜单项移出 Tab 顺序并将焦点同步放回触发按钮，
+      // 再由浏览器以触发按钮为起点执行默认 Tab 顺序移动，同时关闭菜单且卸载时不拉回。
       skipRestoreFocusRef.current = true;
+      if (menuEl) syncRovingTabIndex(menuEl, null);
+      restoreTriggerFocus(menuEl);
       props.onClose();
       return;
     }
-    const menuEl = ref.current;
     if (!menuEl) return;
     const items = getEnabledMenuItems(menuEl);
     if (items.length === 0) return;
@@ -160,6 +175,13 @@ export default function CtxMenu(props: {
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleMenuKeyDown}
         onFocus={handleMenuFocus}
+        onBlur={(e) => {
+          if (restoringFocusRef.current) return;
+          const next = e.relatedTarget;
+          if (next instanceof Node && !ref.current?.contains(next)) {
+            props.onClose();
+          }
+        }}
       >
         {props.children}
       </div>
