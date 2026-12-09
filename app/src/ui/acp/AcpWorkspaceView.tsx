@@ -2,10 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { isDesktopShell } from "../../api";
 import { getLocalAcpHostId } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { acpStore } from "../../stores/acpStore";
-import { authShellStore } from "../../stores/authShellStore";
-import { shallowEqual } from "../../stores/createStore";
-import { supervisorStore } from "../../stores/supervisorStore";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type { AcpPermissionPolicy, DirectSessionView } from "../../types";
 import {
   CpuIcon,
@@ -39,18 +37,15 @@ import {
  * - 日常协作推荐直接在聊天窗与机器主管对话，此处提供高级直连调试与身份/项目配置快捷入口。
  */
 export default function AcpWorkspaceView() {
-  const { acpHosts, acpSettings } = acpStore.useStore(
-    (s) => ({ acpHosts: s.acpHosts, acpSettings: s.acpSettings }),
-    shallowEqual,
-  );
-  const { directSessions, directTurns, localAgents, localProjects } = supervisorStore.useStore(
-    (s) => ({
-      directSessions: s.directSessions,
-      directTurns: s.directTurns,
-      localAgents: s.localAgents,
-      localProjects: s.localProjects,
-    }),
-    shallowEqual,
+  const s = useAppStore(
+    useShallow((st) => ({
+      acpHosts: st.acpHosts,
+      acpSettings: st.acpSettings,
+      directSessions: st.directSessions,
+      directTurns: st.directTurns,
+      localAgents: st.localAgents,
+      localProjects: st.localProjects,
+    })),
   );
   const rawIdPrefix = useId();
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -58,7 +53,7 @@ export default function AcpWorkspaceView() {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const [activeId, setActiveId] = useState<string | null>(
-    () => directSessions[0]?.id ?? null,
+    () => s.directSessions[0]?.id ?? null,
   );
   const [creating, setCreating] = useState(false);
   const [newAgentId, setNewAgentId] = useState("");
@@ -77,10 +72,10 @@ export default function AcpWorkspaceView() {
   const localHostId = getLocalAcpHostId();
   const localHost = useMemo(
     () =>
-      (localHostId ? acpHosts.find((h) => h.id === localHostId) : undefined) ??
-      acpHosts[0] ??
+      (localHostId ? s.acpHosts.find((h) => h.id === localHostId) : undefined) ??
+      s.acpHosts[0] ??
       null,
-    [acpHosts, localHostId],
+    [s.acpHosts, localHostId],
   );
 
   const refreshAll = useCallback(async () => {
@@ -92,7 +87,7 @@ export default function AcpWorkspaceView() {
         hostBridge.listProjects(),
         hostBridge.listDirectSessions(),
       ]);
-      supervisorStore.setState({
+      setState({
         localAgents: agents,
         localProjects: projects,
         directSessions: sessions,
@@ -112,19 +107,19 @@ export default function AcpWorkspaceView() {
   }, [refreshAll]);
 
   const activeSession: DirectSessionView | null = useMemo(
-    () => directSessions.find((x) => x.id === activeId) ?? null,
-    [directSessions, activeId],
+    () => s.directSessions.find((x) => x.id === activeId) ?? null,
+    [s.directSessions, activeId],
   );
   const activeAgent = useMemo(
     () =>
       activeSession
-        ? localAgents.find((a) => a.id === activeSession.agent_id) ?? null
+        ? s.localAgents.find((a) => a.id === activeSession.agent_id) ?? null
         : null,
-    [localAgents, activeSession],
+    [s.localAgents, activeSession],
   );
   const turns = useMemo(
-    () => (activeSession ? directTurns[activeSession.id] ?? activeSession.turns ?? [] : []),
-    [activeSession, directTurns],
+    () => (activeSession ? s.directTurns[activeSession.id] ?? activeSession.turns ?? [] : []),
+    [activeSession, s.directTurns],
   );
   const grouped = useMemo(() => groupTurnsForDisplay(turns), [turns]);
 
@@ -136,7 +131,7 @@ export default function AcpWorkspaceView() {
     void hostBridge
       .getDirectTurns(activeSession.id)
       .then((rows) =>
-        supervisorStore.setState((cur) => ({
+        setState((cur) => ({
           directTurns: { ...cur.directTurns, [activeSession.id]: rows },
         })),
       )
@@ -163,7 +158,7 @@ export default function AcpWorkspaceView() {
   }
 
   const handleCreateSession = async () => {
-    const agentId = newAgentId || localAgents[0]?.id;
+    const agentId = newAgentId || s.localAgents[0]?.id;
     const cwd = newCwd.trim();
     if (!agentId) {
       setErr("请先在「设置 → Agent」中添加至少一个本机 CLI Agent");
@@ -176,16 +171,16 @@ export default function AcpWorkspaceView() {
     setBusy(true);
     setErr("");
     try {
-      const ag = localAgents.find((a) => a.id === agentId);
+      const ag = s.localAgents.find((a) => a.id === agentId);
       const created = await hostBridge.createDirectSession({
         agentId,
         cwd,
         title: newTitle.trim() || `${ag?.name ?? "Agent"} · ${cwd.split(/[/\\]/).pop() || cwd}`,
         model: ag?.default_model ?? "",
         thinkingLevel: "high",
-        permissionPolicy: acpSettings.default_permission ?? "auto_read",
+        permissionPolicy: s.acpSettings.default_permission ?? "auto_read",
       });
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         directSessions: [created, ...cur.directSessions.filter((x) => x.id !== created.id)],
       }));
       setActiveId(created.id);
@@ -210,14 +205,14 @@ export default function AcpWorkspaceView() {
     setErr("");
     try {
       await hostBridge.deleteDirectSession(sess.id);
-      supervisorStore.setState((cur) => {
+      setState((cur) => {
         const next = cur.directSessions.filter((x) => x.id !== sess.id);
-        const nextTurns = { ...cur.directTurns };
-        delete nextTurns[sess.id];
-        return { directSessions: next, directTurns: nextTurns };
+        const directTurns = { ...cur.directTurns };
+        delete directTurns[sess.id];
+        return { directSessions: next, directTurns };
       });
       if (activeId === sess.id) {
-        const remaining = directSessions.filter((x) => x.id !== sess.id);
+        const remaining = s.directSessions.filter((x) => x.id !== sess.id);
         setActiveId(remaining[0]?.id ?? null);
       }
     } catch (e) {
@@ -240,7 +235,7 @@ export default function AcpWorkspaceView() {
         permissionPolicy: permPolicy,
       });
       setPromptText("");
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         directSessions: cur.directSessions.map((x) =>
           x.id === activeSession.id
             ? {
@@ -357,8 +352,8 @@ export default function AcpWorkspaceView() {
                   value={newAgentId}
                   onChange={(e) => setNewAgentId(e.target.value)}
                 >
-                  {localAgents.length === 0 && <option value="">请先在设置页添加 Agent</option>}
-                  {localAgents.map((a) => (
+                  {s.localAgents.length === 0 && <option value="">请先在设置页添加 Agent</option>}
+                  {s.localAgents.map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.name}
                       {isPiPreset(a.preset) ? " (Pi)" : ""}
@@ -387,15 +382,15 @@ export default function AcpWorkspaceView() {
                   </button>
                 </div>
                 <datalist id={`${idPrefix}-proj-list`}>
-                  {localProjects.map((p) => (
+                  {s.localProjects.map((p) => (
                     <option key={p.id} value={p.path}>
                       {p.name}
                     </option>
                   ))}
                 </datalist>
-                {localProjects.length > 0 && (
+                {s.localProjects.length > 0 && (
                   <div className="sup-quick-chips">
-                    {localProjects.slice(0, 6).map((p) => (
+                    {s.localProjects.slice(0, 6).map((p) => (
                       <button
                         key={p.id}
                         type="button"
@@ -422,7 +417,7 @@ export default function AcpWorkspaceView() {
                 <button
                   type="button"
                   className="btn-accent sup-mini-btn"
-                  disabled={busy || localAgents.length === 0}
+                  disabled={busy || s.localAgents.length === 0}
                   onClick={() => void handleCreateSession()}
                 >
                   创建会话
@@ -440,13 +435,13 @@ export default function AcpWorkspaceView() {
         )}
 
         <div className="acp-session-list">
-          {directSessions.length === 0 ? (
+          {s.directSessions.length === 0 ? (
             <div className="muted sup-empty-pad">
               暂无本机直连会话。日常任务建议在「会话」中直接与机器主管对话；需要手动直连 CLI 时点右上角「新建」。
             </div>
           ) : (
-            directSessions.map((sess) => {
-              const ag = localAgents.find((a) => a.id === sess.agent_id);
+            s.directSessions.map((sess) => {
+              const ag = s.localAgents.find((a) => a.id === sess.agent_id);
               const pm = presetMeta(ag?.preset ?? "custom");
               const active = sess.id === activeSession?.id;
               return (
@@ -530,7 +525,7 @@ export default function AcpWorkspaceView() {
               <button
                 type="button"
                 className="btn-ghost"
-                onClick={() => authShellStore.setState({ tab: "me" })}
+                onClick={() => setState({ tab: "me" })}
               >
                 管理本机 Agent
               </button>
@@ -677,8 +672,8 @@ export default function AcpWorkspaceView() {
       {showDirPicker && (
         <DirPickerModal
           title="选择直连会话工作目录"
-          initialPath={newCwd || localProjects[0]?.path || ""}
-          favorites={localProjects}
+          initialPath={newCwd || s.localProjects[0]?.path || ""}
+          favorites={s.localProjects}
           onSelect={(p) => setNewCwd(p)}
           onClose={() => setShowDirPicker(false)}
         />

@@ -1,3 +1,4 @@
+import type { StateCreator } from "zustand";
 import type {
   AcpTurn,
   BrainEventView,
@@ -15,7 +16,6 @@ import type {
   SupervisorApprovalView,
   SupervisorView,
 } from "../types";
-import { createStore } from "./createStore";
 
 /** Bounded eviction caps for turn maps (matching brainEvents' 400-item per-run cap). */
 export const MAX_SUBAGENT_TURN_RUNS = 50;
@@ -43,7 +43,7 @@ export interface SupervisorState {
   directTurns: Record<string, AcpTurn[]>;
 }
 
-const initialSupervisorState = (): SupervisorState => ({
+export const initialSupervisorState = (): SupervisorState => ({
   supervisors: [],
   hostGrants: {},
   localAgents: [],
@@ -62,13 +62,27 @@ const initialSupervisorState = (): SupervisorState => ({
   directTurns: {},
 });
 
-const subagentTurnRecency: string[] = [];
-const directTurnRecency: string[] = [];
+export function createSupervisorSlice<S extends SupervisorState>(): StateCreator<
+  S,
+  [],
+  [],
+  SupervisorState
+> {
+  return () => initialSupervisorState();
+}
 
-function touchRecency(order: string[], key: string) {
+export const subagentTurnRecency: string[] = [];
+export const directTurnRecency: string[] = [];
+
+export function touchTurnRecency(order: string[], key: string): void {
   const idx = order.indexOf(key);
   if (idx >= 0) order.splice(idx, 1);
   order.push(key);
+}
+
+export function resetTurnRecency(): void {
+  subagentTurnRecency.length = 0;
+  directTurnRecency.length = 0;
 }
 
 /**
@@ -112,51 +126,6 @@ export function enforceTurnMapCap(
   }
   return next;
 }
-
-export const supervisorStore = createStore<SupervisorState>(initialSupervisorState, {
-  transformPatch: (prev, patch) => {
-    let nextPatch = patch;
-    if (patch.subagentTurns !== undefined) {
-      for (const id of Object.keys(patch.subagentTurns)) {
-        if (patch.subagentTurns[id] !== prev.subagentTurns[id]) {
-          touchRecency(subagentTurnRecency, id);
-        }
-      }
-      const capped = enforceTurnMapCap(
-        patch.subagentTurns,
-        MAX_SUBAGENT_TURN_RUNS,
-        MAX_TURNS_PER_SUBAGENT,
-        subagentTurnRecency,
-      );
-      if (capped !== patch.subagentTurns) {
-        nextPatch = { ...nextPatch, subagentTurns: capped };
-      }
-    }
-    if (patch.directTurns !== undefined) {
-      for (const id of Object.keys(patch.directTurns)) {
-        if (patch.directTurns[id] !== prev.directTurns[id]) {
-          touchRecency(directTurnRecency, id);
-        }
-      }
-      const capped = enforceTurnMapCap(
-        patch.directTurns,
-        MAX_DIRECT_TURN_SESSIONS,
-        MAX_TURNS_PER_DIRECT_SESSION,
-        directTurnRecency,
-      );
-      if (capped !== patch.directTurns) {
-        nextPatch = { ...nextPatch, directTurns: capped };
-      }
-    }
-    return nextPatch;
-  },
-  onReset: () => {
-    subagentTurnRecency.length = 0;
-    directTurnRecency.length = 0;
-  },
-});
-
-export const useSupervisorStore = supervisorStore.useStore;
 
 // ---------- Supervisor 领域纯函数 ----------
 

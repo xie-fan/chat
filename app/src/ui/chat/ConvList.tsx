@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { convs } from "../../api";
+import { useShallow } from "zustand/react/shallow";
 import {
   applyPrefUpdate,
-  chatStore,
   convAvatarText,
   convTitle,
   isMuted,
   isPinned,
-  shallowEqual,
+  setState,
   sortConversations,
-  useAuthShellStore,
-  useChatStore,
-  usePresenceStore,
+  useAppStore,
 } from "../../store";
 import type { DraftEntry } from "../../drafts";
 import type { ConversationView, PrefUpdate } from "../../types";
@@ -38,25 +36,25 @@ function muteLabel(c: ConversationView): string {
 }
 
 export default function ConvList() {
-  const { me, wsReady } = useAuthShellStore(
-    (s) => ({ me: s.me, wsReady: s.wsReady }),
-    shallowEqual,
-  );
-  const { conversations, activeConv } = useChatStore(
-    (s) => ({ conversations: s.conversations, activeConv: s.activeConv }),
-    shallowEqual,
+  const { me, wsReady, conversations, activeConv, online, typing: typingMap } = useAppStore(
+    useShallow((s) => ({
+      me: s.me,
+      wsReady: s.wsReady,
+      conversations: s.conversations,
+      activeConv: s.activeConv,
+      online: s.online,
+      typing: s.typing,
+    })),
   );
   // Exclude activeConv draft so typing in the active composer never re-renders ConvList.
-  const inactiveDrafts = useChatStore((s) => {
-    const out: Record<string, DraftEntry> = {};
-    for (const [id, entry] of Object.entries(s.drafts)) {
-      if (id !== s.activeConv) out[id] = entry;
-    }
-    return out;
-  }, shallowEqual);
-  const { online, typing: typingMap } = usePresenceStore(
-    (s) => ({ online: s.online, typing: s.typing }),
-    shallowEqual,
+  const inactiveDrafts = useAppStore(
+    useShallow((s) => {
+      const out: Record<string, DraftEntry> = {};
+      for (const [id, entry] of Object.entries(s.drafts)) {
+        if (id !== s.activeConv) out[id] = entry;
+      }
+      return out;
+    }),
   );
   const [q, setQ] = useState("");
   const [showNewGroup, setShowNewGroup] = useState(false);
@@ -84,7 +82,7 @@ export default function ConvList() {
     setMenuErr(null);
     try {
       const pref = await convs.setPref(id, body);
-      chatStore.setState((cur) => applyPrefUpdate(cur, id, pref));
+      setState((cur) => applyPrefUpdate(cur, id, pref));
       setMenu(null);
     } catch (e) {
       setMenuErr(e instanceof Error ? e.message : "设置失败");

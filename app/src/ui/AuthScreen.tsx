@@ -28,7 +28,7 @@ import {
   resolveServerBlur,
   resolveServerInput,
 } from "../servers";
-import { authShellStore, chatStore } from "../store";
+import { setState } from "../store";
 import {
   readThemeChoice,
   resolveRenderedDark,
@@ -184,8 +184,10 @@ export default function AuthScreen() {
       saveSession(r);
       setServers(listServers());
       setAccounts(savedAccounts());
-      authShellStore.setState({ me: r.user });
-      chatStore.setState({ drafts: readDrafts(localStorage, serverScope(), r.user.id) });
+      setState({
+        me: r.user,
+        drafts: readDrafts(localStorage, serverScope(), r.user.id),
+      });
       void startWs();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : "操作失败");

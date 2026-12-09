@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { admin, clearSession, getServer, serverScope } from "../../api";
 import { isLinuxDesktop, listenForNativeDrops } from "../../fileDrop";
 import { kickReasonKey } from "../../servers";
-import { authShellStore } from "../../store";
+import { getState } from "../../store";
 import { stopWs } from "../../ws";
 import { fmtBytes } from "../mediaFormat";
 import type { BackupItem } from "../../types";
@@ -140,7 +140,7 @@ export default function BackupPanel() {
       else await admin.restore(file, setPct);
       // 发起者会话的服务端连接在恢复期间被保留，正常走到这里时本页仍在线；
       // 若已被踢下线（极端时序），登录页已显示踢人提示，不再覆写以免残留到下次
-      if (!authShellStore.getState().me) return;
+      if (!getState().me) return;
       // 服务端已吊销全部凭据（含自己）：走 force_logout 同款出口回登录页
       sessionStorage.setItem(kickReasonKey(serverScope()), "恢复完成，请重新登录");
       stopWs();

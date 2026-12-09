@@ -13,13 +13,13 @@ import {
   skipAutoLoginOnce,
 } from "../../api";
 import type { ServerEntry } from "../../servers";
-import { flushDrafts, useAuthShellStore } from "../../store";
+import { flushDrafts, useAppStore } from "../../store";
 import SetRow from "./SetRow";
 
 /** 「我」页通用：当前服务器 + 切换/添加/删除服务器。
  * 切换 = 写入目标服务器为本标签页当前 → 整页重载，复用正常启动/离线流程。 */
 export default function ServerSetting() {
-  const wsReady = useAuthShellStore((s) => s.wsReady);
+  const wsReady = useAppStore((s) => s.wsReady);
   const [open, setOpen] = useState(false);
   const [list, setList] = useState<ServerEntry[]>(() => listServers());
   const [addr, setAddr] = useState("");

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { admin } from "../../api";
-import { useAuthShellStore } from "../../store";
+import { useAppStore } from "../../store";
 import type { AdminOverview, AdminUserView } from "../../types";
 import AdminSettings from "./AdminSettings";
 import Avatar from "../Avatar";
@@ -23,7 +23,7 @@ function fmtTime(s: string | null) {
 }
 
 export default function AdminPanel() {
-  const me = useAuthShellStore((s) => s.me);
+  const me = useAppStore((s) => s.me);
   const [ov, setOv] = useState<AdminOverview | null>(null);
   const [q, setQ] = useState("");
   const [offset, setOffset] = useState(0);

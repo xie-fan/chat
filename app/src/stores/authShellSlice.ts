@@ -1,6 +1,5 @@
-import { newClientId } from "../clientId";
+import type { StateCreator } from "zustand";
 import type { UserPublic } from "../types";
-import { createStore } from "./createStore";
 
 /** 应用内新消息提示（最小通知出口；点击打开会话） */
 export interface Toast {
@@ -34,13 +33,22 @@ export interface AuthShellState {
   avatars: Record<string, AvatarInfo>;
 }
 
-const initialAuthShellState = (): AuthShellState => ({
+export const initialAuthShellState = (): AuthShellState => ({
   me: null,
   wsReady: false,
   tab: "chats",
   toasts: [],
   avatars: {},
 });
+
+export function createAuthShellSlice<S extends AuthShellState>(): StateCreator<
+  S,
+  [],
+  [],
+  AuthShellState
+> {
+  return () => initialAuthShellState();
+}
 
 /** 只接受更大的版本；同版本允许更新 has（例如同一次刷新把有无写实）。 */
 export function mergeAvatar(
@@ -83,7 +91,7 @@ export function senderAvatar(
 // Track active toast auto-dismiss timeouts to prevent leaks on update, dismiss, eviction, or reset.
 const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-function clearToastTimer(id: string) {
+export function clearToastTimer(id: string): void {
   const timer = toastTimers.get(id);
   if (timer != null) {
     clearTimeout(timer);
@@ -91,7 +99,16 @@ function clearToastTimer(id: string) {
   }
 }
 
-export function clearToastTimers() {
+export function setToastTimer(id: string, timer: ReturnType<typeof setTimeout>): void {
+  clearToastTimer(id);
+  toastTimers.set(id, timer);
+}
+
+export function deleteToastTimerRef(id: string): void {
+  toastTimers.delete(id);
+}
+
+export function clearToastTimers(): void {
   for (const timer of toastTimers.values()) {
     clearTimeout(timer);
   }
@@ -100,85 +117,4 @@ export function clearToastTimers() {
 
 export function activeToastTimerCount(): number {
   return toastTimers.size;
-}
-
-export const authShellStore = createStore<AuthShellState>(initialAuthShellState, {
-  transformPatch: (prev, patch) => {
-    const me = patch.me === undefined ? prev.me : patch.me;
-    if (me === prev.me) return patch;
-    const baseAvatars = patch.avatars ?? prev.avatars;
-    const absorbed = absorbAvatarUsers(baseAvatars, [me]);
-    if (absorbed === baseAvatars) return patch;
-    return { ...patch, avatars: absorbed };
-  },
-  onReset: () => {
-    clearToastTimers();
-  },
-});
-
-export const useAuthShellStore = authShellStore.useStore;
-
-/** 图片 404：该版本记为无头像，避免反复请求。 */
-export function noteAvatarMiss(userId: string, version: number): void {
-  authShellStore.setState((s) => {
-    const merged = mergeAvatar(s.avatars[userId], { version, has: false });
-    if (s.avatars[userId]?.version === merged.version && s.avatars[userId]?.has === merged.has) {
-      return {};
-    }
-    return {
-      avatars: { ...s.avatars, [userId]: merged },
-    };
-  });
-}
-
-/** timeoutMs 传 0 = 常驻不自动消失（MM4「下载中…」在途提示，由结果 toast 接替） */
-export function pushToast(t: Omit<Toast, "id" | "ts">, opts?: { timeoutMs?: number }): string {
-  const id = newClientId();
-  authShellStore.setState((s) => {
-    const kept = s.toasts.slice(-3);
-    if (s.toasts.length > kept.length) {
-      const evicted = s.toasts.slice(0, s.toasts.length - kept.length);
-      for (const old of evicted) clearToastTimer(old.id);
-    }
-    return {
-      toasts: [...kept, { ...t, id, ts: Date.now() }],
-    };
-  });
-  const ms = opts?.timeoutMs ?? 5000;
-  if (ms > 0) {
-    const timer = setTimeout(() => {
-      toastTimers.delete(id);
-      dismissToast(id);
-    }, ms);
-    toastTimers.set(id, timer);
-  }
-  return id;
-}
-
-/** MM4：更新已弹出的 toast（下载中 → 结果）；结果重新计 5s 消失 */
-export function updateToast(id: string, patch: Partial<Omit<Toast, "id" | "ts">>) {
-  clearToastTimer(id);
-  let exists = false;
-  authShellStore.setState((s) => {
-    if (!s.toasts.some((t) => t.id === id)) return {};
-    exists = true;
-    return {
-      toasts: s.toasts.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-    };
-  });
-  if (exists) {
-    const timer = setTimeout(() => {
-      toastTimers.delete(id);
-      dismissToast(id);
-    }, 5000);
-    toastTimers.set(id, timer);
-  }
-}
-
-export function dismissToast(id: string) {
-  clearToastTimer(id);
-  authShellStore.setState((s) => {
-    const next = s.toasts.filter((t) => t.id !== id);
-    return next.length === s.toasts.length ? {} : { toasts: next };
-  });
 }

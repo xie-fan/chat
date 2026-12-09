@@ -1,7 +1,7 @@
+import type { StateCreator } from "zustand";
 import type { DraftEntry } from "../drafts";
 import type { ConversationPref, ConversationView, MessageView } from "../types";
 import { recordLabel } from "../ui/chat/chatRecord";
-import { createStore } from "./createStore";
 
 /** Bounded eviction caps for cached messages. */
 export const MAX_MESSAGE_CONVS = 50;
@@ -27,7 +27,7 @@ export interface ChatState {
   pendingJump: { convId: string; messageId: string; seq: number } | null;
 }
 
-const initialChatState = (): ChatState => ({
+export const initialChatState = (): ChatState => ({
   conversations: [],
   messages: {},
   hasMore: {},
@@ -40,13 +40,21 @@ const initialChatState = (): ChatState => ({
   pendingJump: null,
 });
 
+export function createChatSlice<S extends ChatState>(): StateCreator<S, [], [], ChatState> {
+  return () => initialChatState();
+}
+
 // Recency order of conversation IDs in `messages` (most-recently touched at the end).
 const messageRecency: string[] = [];
 
-function touchMessageRecency(convId: string) {
+export function touchMessageRecency(convId: string): void {
   const idx = messageRecency.indexOf(convId);
   if (idx >= 0) messageRecency.splice(idx, 1);
   messageRecency.push(convId);
+}
+
+export function resetMessageRecency(): void {
+  messageRecency.length = 0;
 }
 
 /**
@@ -132,45 +140,6 @@ export function enforceMessageCaps(
     changed,
   };
 }
-
-export const chatStore = createStore<ChatState>(initialChatState, {
-  transformPatch: (prev, patch) => {
-    const nextActive = patch.activeConv !== undefined ? patch.activeConv : prev.activeConv;
-    if (nextActive) touchMessageRecency(nextActive);
-
-    if (patch.messages === undefined) return patch;
-
-    // Touch any conversation whose message array reference changed or was newly added.
-    for (const id of Object.keys(patch.messages)) {
-      if (patch.messages[id] !== prev.messages[id]) {
-        touchMessageRecency(id);
-      }
-    }
-
-    const baseHasMore = patch.hasMore ?? prev.hasMore;
-    const baseHistoryLoaded = patch.historyLoaded ?? prev.historyLoaded;
-    const capped = enforceMessageCaps(
-      patch.messages,
-      nextActive,
-      baseHasMore,
-      baseHistoryLoaded,
-    );
-    if (!capped.changed) return patch;
-    return {
-      ...patch,
-      messages: capped.messages,
-      ...(capped.hasMore !== baseHasMore ? { hasMore: capped.hasMore } : {}),
-      ...(capped.historyLoaded !== baseHistoryLoaded
-        ? { historyLoaded: capped.historyLoaded }
-        : {}),
-    };
-  },
-  onReset: () => {
-    messageRecency.length = 0;
-  },
-});
-
-export const useChatStore = chatStore.useStore;
 
 // ---------- 聊天领域纯函数 ----------
 

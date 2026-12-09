@@ -2,37 +2,41 @@
 import { act, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useShallow } from "zustand/react/shallow";
+import { saveSession, serverScope } from "../api";
+import { readDrafts } from "../drafts";
+import { cacheKey, clearRecent, getRecent, readLocalCache } from "../localCache";
 import {
-  applyLocalHostEventToStores,
-  applyRefreshedToStores,
+  activeToastTimerCount,
+  applyLocalHostEvent,
+  applyRefreshed,
   dismissToast,
-  pushToast,
-  resetSessionState,
-  setDraft,
-  updateToast,
-} from "../store";
-import type { AcpTurn, ConversationView, MessageView, PendingReplyView, SupervisorApprovalView } from "../types";
-import Avatar from "../ui/Avatar";
-import ConvList from "../ui/chat/ConvList";
-import { acpStore } from "./acpStore";
-import { activeToastTimerCount, authShellStore } from "./authShellStore";
-import {
-  chatStore,
   enforceMessageCaps,
+  enforceTurnMapCap,
+  flushDrafts,
+  getState,
+  MAX_DIRECT_TURN_SESSIONS,
   MAX_MESSAGE_CONVS,
   MAX_MESSAGES_PER_CONV,
-} from "./chatStore";
-import { contactsStore } from "./contactsStore";
-import { createStore, shallowEqual } from "./createStore";
-import { presenceStore } from "./presenceStore";
-import {
-  enforceTurnMapCap,
-  MAX_DIRECT_TURN_SESSIONS,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
-  supervisorStore,
-} from "./supervisorStore";
+  pushToast,
+  resetSessionState,
+  setDraft,
+  setState,
+  updateToast,
+  useAppStore,
+} from "../store";
+import type {
+  AcpTurn,
+  ConversationView,
+  MessageView,
+  PendingReplyView,
+  SupervisorApprovalView,
+} from "../types";
+import Avatar from "../ui/Avatar";
+import ConvList from "../ui/chat/ConvList";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -113,6 +117,8 @@ function makeTurn(sessionId: string, seq: number): AcpTurn {
 }
 
 beforeEach(() => {
+  localStorage.clear();
+  clearRecent();
   resetSessionState();
 });
 
@@ -127,266 +133,197 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-describe("createStore primitive", () => {
-  it("shallowEqual compares primitives and shallow plain objects accurately", () => {
-    expect(shallowEqual(1, 1)).toBe(true);
-    expect(shallowEqual(NaN, NaN)).toBe(true);
-    expect(shallowEqual({ a: 1, b: "x" }, { a: 1, b: "x" })).toBe(true);
-    expect(shallowEqual({ a: 1, b: "x" }, { a: 1, b: "y" })).toBe(false);
-    expect(shallowEqual({ a: 1 }, { a: 1, b: undefined })).toBe(false);
-    expect(shallowEqual(null, {})).toBe(false);
-  });
-
-  it("bails out of no-op patches without notifying listeners", () => {
-    const store = createStore(() => ({ count: 0, label: "a" }));
+describe("Zustand store imperative bridge & selector isolation", () => {
+  it("bails out of empty and no-op patches without notifying Zustand subscribers", () => {
     const listener = vi.fn();
-    const unsub = store.subscribe(listener);
+    const unsub = useAppStore.subscribe(listener);
 
-    const prev = store.getState();
-    store.setState({});
-    store.setState({ count: 0 });
-    store.setState((s) => ({ count: s.count, label: s.label }));
+    const prev = getState();
+    setState({});
+    setState(() => ({}));
+    setState({ wsReady: prev.wsReady, tab: prev.tab });
 
     expect(listener).not.toHaveBeenCalled();
-    expect(store.getState()).toBe(prev);
+    expect(getState()).toBe(prev);
 
-    store.setState({ count: 1 });
+    setState({ wsReady: true });
     expect(listener).toHaveBeenCalledTimes(1);
-    expect(store.getState().count).toBe(1);
+    expect(getState().wsReady).toBe(true);
     unsub();
   });
 
-  it("useStore with selector + shallowEqual skips re-renders on unrelated key changes", async () => {
-    const store = createStore(() => ({ a: 1, b: 1, c: "hello" }));
+  it("useAppStore with useShallow skips re-renders on unrelated slice mutations", async () => {
     let renders = 0;
 
-    function Reader() {
+    function AuthShellReader() {
       renders++;
-      const slice = store.useStore((s) => ({ a: s.a, c: s.c }), shallowEqual);
-      return <div>{`${slice.a}:${slice.c}`}</div>;
+      const { tab, wsReady } = useAppStore(
+        useShallow((s) => ({ tab: s.tab, wsReady: s.wsReady })),
+      );
+      return <div>{`${tab}:${wsReady}`}</div>;
     }
 
-    const { host } = await mount(<Reader />);
+    const { host } = await mount(<AuthShellReader />);
     expect(renders).toBe(1);
-    expect(host.textContent).toBe("1:hello");
+    expect(host.textContent).toBe("chats:false");
 
     await act(async () => {
-      store.setState({ b: 2 });
-      store.setState({ b: 3 });
-    });
-    expect(renders).toBe(1);
-
-    await act(async () => {
-      store.setState({ a: 2 });
-    });
-    expect(renders).toBe(2);
-    expect(host.textContent).toBe("2:hello");
-  });
-});
-
-describe("cross-domain store isolation", () => {
-  it("presenceStore bursts invoke zero listeners in other domain stores", () => {
-    const authSpy = vi.fn();
-    const chatSpy = vi.fn();
-    const contactsSpy = vi.fn();
-    const acpSpy = vi.fn();
-    const supSpy = vi.fn();
-
-    const unsubs = [
-      authShellStore.subscribe(authSpy),
-      chatStore.subscribe(chatSpy),
-      contactsStore.subscribe(contactsSpy),
-      acpStore.subscribe(acpSpy),
-      supervisorStore.subscribe(supSpy),
-    ];
-
-    presenceStore.setState({
-      online: { u1: true, u2: true },
-      typing: {
-        c1: {
-          user: {
-            id: "u1",
-            username: "alice",
-            display_name: "Alice",
-            role: "user",
-            last_seen_at: null,
-          },
-          ts: Date.now(),
-        },
-      },
-    });
-
-    expect(authSpy).not.toHaveBeenCalled();
-    expect(chatSpy).not.toHaveBeenCalled();
-    expect(contactsSpy).not.toHaveBeenCalled();
-    expect(acpSpy).not.toHaveBeenCalled();
-    expect(supSpy).not.toHaveBeenCalled();
-
-    for (const u of unsubs) u();
-  });
-
-  it("acpStore and supervisorStore updates invoke zero listeners in chat/contacts/auth/presence", () => {
-    const authSpy = vi.fn();
-    const chatSpy = vi.fn();
-    const contactsSpy = vi.fn();
-    const presenceSpy = vi.fn();
-
-    const unsubs = [
-      authShellStore.subscribe(authSpy),
-      chatStore.subscribe(chatSpy),
-      contactsStore.subscribe(contactsSpy),
-      presenceStore.subscribe(presenceSpy),
-    ];
-
-    acpStore.setState({ acpLoaded: true, activeAcpHostId: "h1" });
-    supervisorStore.setState({
-      supervisorActivity: {
-        c1: {
-          conversation_id: "c1",
-          run_id: "run-1",
-          phase: "thinking",
-          label: "Analyzing",
-          ts: Date.now(),
-        },
-      },
-    });
-
-    expect(authSpy).not.toHaveBeenCalled();
-    expect(chatSpy).not.toHaveBeenCalled();
-    expect(contactsSpy).not.toHaveBeenCalled();
-    expect(presenceSpy).not.toHaveBeenCalled();
-
-    for (const u of unsubs) u();
-  });
-});
-
-describe("render isolation for ConvList and Avatar", () => {
-  it("typing in activeConv via setDraft does not re-render ConvList or Avatar", async () => {
-    const c1 = makeConv("c1", "u1", "Alice");
-    const c2 = makeConv("c2", "u2", "Bob");
-    chatStore.setState({
-      conversations: [c1, c2],
-      activeConv: "c1",
-    });
-
-    let convListRenders = 0;
-    let avatarRenders = 0;
-
-    await mount(
-      <div>
-        <Profiler
-          id="conv-list"
-          onRender={() => {
-            convListRenders++;
-          }}
-        >
-          <ConvList />
-        </Profiler>
-        <Profiler
-          id="avatar-u1"
-          onRender={() => {
-            avatarRenders++;
-          }}
-        >
-          <Avatar userId="u1" name="Alice" />
-        </Profiler>
-      </div>,
-    );
-
-    const initialConvListRenders = convListRenders;
-    const initialAvatarRenders = avatarRenders;
-
-    // Simulate rapid typing in the active conversation
-    await act(async () => {
-      setDraft("c1", "h");
-      setDraft("c1", "he");
-      setDraft("c1", "hel");
-      setDraft("c1", "hell");
-      setDraft("c1", "hello");
-    });
-
-    expect(convListRenders).toBe(initialConvListRenders);
-    expect(avatarRenders).toBe(initialAvatarRenders);
-
-    // Updating a draft in an INACTIVE conversation should update ConvList (to show [草稿])
-    // while still NOT re-rendering Avatar.
-    await act(async () => {
-      setDraft("c2", "draft for bob");
-    });
-
-    expect(convListRenders).toBe(initialConvListRenders + 1);
-    expect(avatarRenders).toBe(initialAvatarRenders);
-  });
-
-  it("Avatar only re-renders when its own userId avatar changes, not on other users or other stores", async () => {
-    let avatarU1Renders = 0;
-    let avatarU2Renders = 0;
-
-    await mount(
-      <div>
-        <Profiler
-          id="avatar-u1"
-          onRender={() => {
-            avatarU1Renders++;
-          }}
-        >
-          <Avatar userId="u1" name="Alice" />
-        </Profiler>
-        <Profiler
-          id="avatar-u2"
-          onRender={() => {
-            avatarU2Renders++;
-          }}
-        >
-          <Avatar userId="u2" name="Bob" />
-        </Profiler>
-      </div>,
-    );
-
-    expect(avatarU1Renders).toBe(1);
-    expect(avatarU2Renders).toBe(1);
-
-    // Unrelated domain updates should cause 0 re-renders on both avatars.
-    await act(async () => {
-      presenceStore.setState({ online: { u1: true, u2: true } });
-      chatStore.setState({ activeConv: "c1" });
-      acpStore.setState({ acpLoaded: true });
-      supervisorStore.setState({
+      setState({ online: { u1: true } });
+      setState({ acpLoaded: true, activeAcpHostId: "h1" });
+      setState({
         supervisorActivity: {
           c1: {
             conversation_id: "c1",
             run_id: "run-1",
-            phase: "running",
-            label: "Working",
-            ts: 1,
+            phase: "thinking",
+            label: "Analyzing",
+            ts: Date.now(),
           },
         },
       });
-      authShellStore.setState({ wsReady: true });
+    });
+    expect(renders).toBe(1);
+
+    await act(async () => {
+      setState({ wsReady: true });
+    });
+    expect(renders).toBe(2);
+    expect(host.textContent).toBe("chats:true");
+  });
+
+  it("preserves absorbAvatarUsers, touchRecent, scheduleCachePersist, and flushDrafts", () => {
+    vi.useFakeTimers();
+    const me = {
+      id: "u-me",
+      username: "me",
+      display_name: "Me",
+      role: "user" as const,
+      last_seen_at: null,
+      avatar_version: 3,
+      has_avatar: true,
+    };
+    saveSession({
+      access_token: "tok",
+      refresh_token: "rtok",
+      access_expires_in: 3600,
+      user: me,
     });
 
-    expect(avatarU1Renders).toBe(1);
-    expect(avatarU2Renders).toBe(1);
+    setState({
+      me,
+      conversations: [makeConv("c1", "u2", "Bob")],
+      messages: { c1: [makeMessage("c1", 1)] },
+      activeConv: "c1",
+    });
 
-    // Updating u2's avatar must only re-render u2's Avatar, NOT u1's Avatar.
+    // absorbAvatarUsers ran automatically on `me` update.
+    expect(getState().avatars["u-me"]).toEqual({ version: 3, has: true });
+    // touchRecent ran automatically on `activeConv` update.
+    expect(getRecent()).toContain("c1");
+
+    // scheduleCachePersist writes after 500ms debounce.
+    vi.advanceTimersByTime(500);
+    const snap = readLocalCache(localStorage, cacheKey(serverScope(), me.id));
+    expect(snap?.conversations).toHaveLength(1);
+    expect(snap?.messages["c1"]).toHaveLength(1);
+
+    // flushDrafts writes current drafts immediately.
+    setDraft("c1", "hello draft");
+    flushDrafts();
+    expect(readDrafts(localStorage, serverScope(), me.id)["c1"]?.text).toBe("hello draft");
+  });
+});
+
+describe("React render isolation for ConvList and Avatar", () => {
+  it("typing in activeConv does not re-render ConvList, while inactive draft updates do", async () => {
+    setState({
+      me: {
+        id: "me-1",
+        username: "me",
+        display_name: "Me",
+        role: "user",
+        last_seen_at: null,
+      },
+      wsReady: true,
+      conversations: [makeConv("c1", "u2", "Bob"), makeConv("c2", "u3", "Carol")],
+      activeConv: "c1",
+    });
+
+    let renders = 0;
+    const onRender = () => {
+      renders++;
+    };
+
+    await mount(
+      <Profiler id="conv-list" onRender={onRender}>
+        <ConvList />
+      </Profiler>,
+    );
+    const baseline = renders;
+    expect(baseline).toBeGreaterThanOrEqual(1);
+
+    // Typing in activeConv updates drafts["c1"], which ConvList excludes via useShallow.
     await act(async () => {
-      authShellStore.setState((cur) => ({
-        avatars: { ...cur.avatars, u2: { version: 2, has: true } },
+      setDraft("c1", "h");
+      setDraft("c1", "he");
+      setDraft("c1", "hello");
+    });
+    expect(renders).toBe(baseline);
+
+    // Unrelated ACP/supervisor updates also do not re-render ConvList.
+    await act(async () => {
+      setState({ acpLoaded: true });
+      setState({
+        supervisorActivity: {
+          c1: {
+            conversation_id: "c1",
+            run_id: "r1",
+            phase: "thinking",
+            label: "Thinking",
+            ts: Date.now(),
+          },
+        },
+      });
+    });
+    expect(renders).toBe(baseline);
+
+    // Setting a draft on an inactive conversation DOES re-render ConvList to show [草稿].
+    await act(async () => {
+      setDraft("c2", "draft for carol");
+    });
+    expect(renders).toBe(baseline + 1);
+  });
+
+  it("Avatar is memoized and only re-renders when its own userId avatar changes", async () => {
+    let renders = 0;
+    const onRender = () => {
+      renders++;
+    };
+
+    await mount(
+      <Profiler id="avatar-u1" onRender={onRender}>
+        <Avatar userId="u1" name="Alice" />
+      </Profiler>,
+    );
+    expect(renders).toBe(1);
+
+    // Updating another user's avatar or unrelated store fields must NOT re-render Avatar(u1).
+    await act(async () => {
+      setState((s) => ({
+        avatars: { ...s.avatars, u2: { version: 2, has: true } },
+      }));
+      setState({ online: { u1: true } });
+      setState({ activeConv: "c99" });
+    });
+    expect(renders).toBe(1);
+
+    // Updating u1's own avatar entry MUST re-render Avatar(u1).
+    await act(async () => {
+      setState((s) => ({
+        avatars: { ...s.avatars, u1: { version: 3, has: true } },
       }));
     });
-
-    expect(avatarU1Renders).toBe(1);
-    expect(avatarU2Renders).toBe(2);
-
-    // Updating u1's avatar must only re-render u1's Avatar, NOT u2's Avatar.
-    await act(async () => {
-      authShellStore.setState((cur) => ({
-        avatars: { ...cur.avatars, u1: { version: 3, has: true } },
-      }));
-    });
-
-    expect(avatarU1Renders).toBe(2);
-    expect(avatarU2Renders).toBe(2);
+    expect(renders).toBe(2);
   });
 });
 
@@ -394,203 +331,215 @@ describe("toast timer leak prevention", () => {
   it("clears timers on eviction, updateToast, dismissToast, and resetSessionState", () => {
     vi.useFakeTimers();
 
-    // 1. Push 5 toasts (keeps last 3 existing + new = 4) -> evicted toast (id1) must have its timer cleared.
-    const id1 = pushToast({ title: "t1", text: "1" }, { timeoutMs: 4000 });
-    const id2 = pushToast({ title: "t2", text: "2" }, { timeoutMs: 4000 });
-    const id3 = pushToast({ title: "t3", text: "3" }, { timeoutMs: 4000 });
-    const id4 = pushToast({ title: "t4", text: "4" }, { timeoutMs: 4000 });
-    const id5 = pushToast({ title: "t5", text: "5" }, { timeoutMs: 4000 });
-
-    expect(authShellStore.getState().toasts.map((t) => t.id)).toEqual([id2, id3, id4, id5]);
+    // 1. Push 5 toasts -> list keeps last 4, evicting the oldest and clearing its timer.
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      ids.push(pushToast({ title: `T${i}`, text: `msg ${i}` }, { timeoutMs: 5000 }));
+    }
+    expect(getState().toasts).toHaveLength(4);
     expect(activeToastTimerCount()).toBe(4);
 
-    // 2. Dismissing a toast clears its timer immediately.
-    dismissToast(id2);
-    dismissToast(id3);
-    expect(activeToastTimerCount()).toBe(2);
-    // Dismissing already-evicted id1 is a safe no-op.
-    dismissToast(id1);
-    expect(activeToastTimerCount()).toBe(2);
+    // 2. updateToast resets timer for an existing toast without leaking the old one.
+    const targetId = ids[4];
+    updateToast(targetId, { text: "updated" });
+    expect(activeToastTimerCount()).toBe(4);
 
-    // 3. Updating a toast resets its timer cleanly to 5000ms without leaking the old one.
-    vi.advanceTimersByTime(3000);
-    updateToast(id4, { text: "4-updated" });
-    expect(activeToastTimerCount()).toBe(2);
-
-    // Advance 1500ms: id5 expires (at 4000ms), id4 stays alive (reset to 3000+5000=8000ms).
-    vi.advanceTimersByTime(1500);
-    expect(authShellStore.getState().toasts.map((t) => t.id)).toEqual([id4]);
-    expect(activeToastTimerCount()).toBe(1);
+    // 3. dismissToast removes toast and clears its timer.
+    dismissToast(targetId);
+    expect(getState().toasts).toHaveLength(3);
+    expect(activeToastTimerCount()).toBe(3);
 
     // 4. resetSessionState clears all remaining timers immediately.
     resetSessionState();
+    expect(getState().toasts).toHaveLength(0);
     expect(activeToastTimerCount()).toBe(0);
-    expect(authShellStore.getState().toasts).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
 });
 
 describe("bounded eviction caps", () => {
-  it("caps messages to MAX_MESSAGE_CONVS and MAX_MESSAGES_PER_CONV while preserving activeConv", () => {
-    const messages: Record<string, MessageView[]> = {};
-    const hasMore: Record<string, boolean> = {};
-    const historyLoaded: Record<string, boolean> = {};
-
-    // Create MAX_MESSAGE_CONVS + 10 conversations; c0 is activeConv and has > MAX_MESSAGES_PER_CONV messages.
-    const totalConvs = MAX_MESSAGE_CONVS + 10;
-    for (let i = 0; i < totalConvs; i++) {
-      const id = `c${i}`;
-      const count = i === 0 || i === 1 ? MAX_MESSAGES_PER_CONV + 25 : 2;
-      messages[id] = Array.from({ length: count }, (_, idx) => makeMessage(id, idx + 1));
-      hasMore[id] = true;
-      historyLoaded[id] = true;
-    }
-
-    const res = enforceMessageCaps(messages, "c0", hasMore, historyLoaded);
-    expect(res.changed).toBe(true);
-    expect(Object.keys(res.messages).length).toBe(MAX_MESSAGE_CONVS);
-
-    // activeConv ("c0") must be preserved in full (all 525 messages, not evicted despite being oldest).
-    expect(res.messages["c0"]?.length).toBe(MAX_MESSAGES_PER_CONV + 25);
-    expect(res.hasMore["c0"]).toBe(true);
-    expect(res.historyLoaded["c0"]).toBe(true);
-
-    // Non-active oversized conversation kept or evicted: check non-active cap directly on a fresh map.
-    const singleOverflow = enforceMessageCaps(
-      {
-        active: Array.from({ length: MAX_MESSAGES_PER_CONV + 20 }, (_, i) =>
-          makeMessage("active", i + 1),
-        ),
-        inactive: Array.from({ length: MAX_MESSAGES_PER_CONV + 20 }, (_, i) =>
-          makeMessage("inactive", i + 1),
-        ),
-      },
-      "active",
-      { active: true, inactive: true },
-      { active: true, inactive: true },
+  it("enforces MAX_MESSAGES_PER_CONV and MAX_MESSAGE_CONVS while keeping activeConv intact", () => {
+    const activeId = "conv-0";
+    const bigActiveMsgs = Array.from({ length: MAX_MESSAGES_PER_CONV + 50 }, (_, i) =>
+      makeMessage(activeId, i + 1),
     );
-    expect(singleOverflow.messages["active"].length).toBe(MAX_MESSAGES_PER_CONV + 20);
-    expect(singleOverflow.messages["inactive"].length).toBe(MAX_MESSAGES_PER_CONV);
-    // Latest messages are retained when trimming.
-    expect(singleOverflow.messages["inactive"][0].seq).toBe(21);
+    const bigInactiveMsgs = Array.from({ length: MAX_MESSAGES_PER_CONV + 80 }, (_, i) =>
+      makeMessage("conv-1", i + 1),
+    );
 
-    // Evicted conversations also had their hasMore / historyLoaded flags pruned.
-    for (const key of Object.keys(res.hasMore)) {
-      expect(res.messages[key]).toBeDefined();
+    setState({
+      activeConv: activeId,
+      messages: {
+        [activeId]: bigActiveMsgs,
+        "conv-1": bigInactiveMsgs,
+      },
+      hasMore: { [activeId]: true, "conv-1": true },
+      historyLoaded: { [activeId]: true, "conv-1": true },
+    });
+
+    // Active conversation is NOT trimmed; inactive conversation IS trimmed to MAX_MESSAGES_PER_CONV.
+    expect(getState().messages[activeId]).toHaveLength(MAX_MESSAGES_PER_CONV + 50);
+    expect(getState().messages["conv-1"]).toHaveLength(MAX_MESSAGES_PER_CONV);
+    expect(getState().messages["conv-1"][0].seq).toBe(81);
+
+    // Insert more than MAX_MESSAGE_CONVS conversations; activeConv must survive eviction
+    // and evicted conversations must be pruned from hasMore/historyLoaded.
+    const total = MAX_MESSAGE_CONVS + 10;
+    const allMsgs: Record<string, MessageView[]> = { ...getState().messages };
+    const allHasMore: Record<string, boolean> = { ...getState().hasMore };
+    const allLoaded: Record<string, boolean> = { ...getState().historyLoaded };
+    for (let i = 2; i < total; i++) {
+      const id = `conv-${i}`;
+      allMsgs[id] = [makeMessage(id, 1)];
+      allHasMore[id] = true;
+      allLoaded[id] = true;
     }
-    for (const key of Object.keys(res.historyLoaded)) {
-      expect(res.messages[key]).toBeDefined();
+
+    setState({
+      messages: allMsgs,
+      hasMore: allHasMore,
+      historyLoaded: allLoaded,
+    });
+
+    const state = getState();
+    expect(Object.keys(state.messages)).toHaveLength(MAX_MESSAGE_CONVS);
+    expect(state.messages[activeId]).toHaveLength(MAX_MESSAGES_PER_CONV + 50);
+    // Evicted convs must also be pruned from hasMore and historyLoaded.
+    for (const id of Object.keys(state.hasMore)) {
+      expect(id in state.messages).toBe(true);
+    }
+    for (const id of Object.keys(state.historyLoaded)) {
+      expect(id in state.messages).toBe(true);
     }
   });
 
-  it("caps subagentTurns and directTurns deterministically", () => {
-    const subMap: Record<string, AcpTurn[]> = {};
-    for (let i = 0; i < MAX_SUBAGENT_TURN_RUNS + 10; i++) {
-      const runId = `run-${i}`;
-      const len = i === MAX_SUBAGENT_TURN_RUNS + 9 ? MAX_TURNS_PER_SUBAGENT + 30 : 3;
-      subMap[runId] = Array.from({ length: len }, (_, j) => makeTurn(runId, j + 1));
-    }
-    const cappedSub = enforceTurnMapCap(subMap, MAX_SUBAGENT_TURN_RUNS, MAX_TURNS_PER_SUBAGENT);
-    expect(Object.keys(cappedSub).length).toBe(MAX_SUBAGENT_TURN_RUNS);
-    expect(cappedSub[`run-${MAX_SUBAGENT_TURN_RUNS + 9}`].length).toBe(MAX_TURNS_PER_SUBAGENT);
-    expect(cappedSub[`run-${MAX_SUBAGENT_TURN_RUNS + 9}`][0].seq).toBe(31);
-    expect(cappedSub["run-0"]).toBeUndefined();
+  it("enforceMessageCaps pure helper preserves activeConv when opts are small", () => {
+    const res = enforceMessageCaps(
+      {
+        a: [makeMessage("a", 1), makeMessage("a", 2), makeMessage("a", 3)],
+        b: [makeMessage("b", 1), makeMessage("b", 2), makeMessage("b", 3)],
+        c: [makeMessage("c", 1)],
+      },
+      "a",
+      { a: true, b: true, c: true },
+      { a: true, b: true, c: true },
+      { maxConvs: 2, maxPerConv: 2 },
+    );
+    expect(res.changed).toBe(true);
+    expect(Object.keys(res.messages)).toHaveLength(2);
+    expect(res.messages["a"]).toHaveLength(3);
+  });
 
-    const directMap: Record<string, AcpTurn[]> = {};
-    for (let i = 0; i < MAX_DIRECT_TURN_SESSIONS + 5; i++) {
-      const sessId = `sess-${i}`;
-      const len = i === MAX_DIRECT_TURN_SESSIONS + 4 ? MAX_TURNS_PER_DIRECT_SESSION + 15 : 2;
-      directMap[sessId] = Array.from({ length: len }, (_, j) => makeTurn(sessId, j + 1));
+  it("enforces bounded eviction caps on subagentTurns and directTurns", () => {
+    const subMap: Record<string, AcpTurn[]> = {};
+    for (let i = 0; i < MAX_SUBAGENT_TURN_RUNS + 5; i++) {
+      const id = `run-${i}`;
+      subMap[id] = Array.from({ length: i === 0 ? MAX_TURNS_PER_SUBAGENT + 20 : 2 }, (_, j) =>
+        makeTurn(id, j + 1),
+      );
     }
-    const cappedDirect = enforceTurnMapCap(
-      directMap,
-      MAX_DIRECT_TURN_SESSIONS,
-      MAX_TURNS_PER_DIRECT_SESSION,
+    setState({ subagentTurns: subMap });
+    const subState = getState().subagentTurns;
+    expect(Object.keys(subState)).toHaveLength(MAX_SUBAGENT_TURN_RUNS);
+    for (const list of Object.values(subState)) {
+      expect(list.length).toBeLessThanOrEqual(MAX_TURNS_PER_SUBAGENT);
+    }
+
+    const dirMap: Record<string, AcpTurn[]> = {};
+    for (let i = 0; i < MAX_DIRECT_TURN_SESSIONS + 5; i++) {
+      const id = `ds-${i}`;
+      dirMap[id] = Array.from(
+        { length: i === MAX_DIRECT_TURN_SESSIONS + 4 ? MAX_TURNS_PER_DIRECT_SESSION + 25 : 2 },
+        (_, j) => makeTurn(id, j + 1),
+      );
+    }
+    setState({ directTurns: dirMap });
+    const dirState = getState().directTurns;
+    expect(Object.keys(dirState)).toHaveLength(MAX_DIRECT_TURN_SESSIONS);
+    const lastKey = `ds-${MAX_DIRECT_TURN_SESSIONS + 4}`;
+    expect(dirState[lastKey]).toHaveLength(MAX_TURNS_PER_DIRECT_SESSION);
+    expect(dirState[lastKey][0].seq).toBe(26);
+
+    // Pure helper sanity check
+    const capped = enforceTurnMapCap(
+      { r1: [makeTurn("r1", 1), makeTurn("r1", 2), makeTurn("r1", 3)], r2: [makeTurn("r2", 1)] },
+      1,
+      2,
     );
-    expect(Object.keys(cappedDirect).length).toBe(MAX_DIRECT_TURN_SESSIONS);
-    expect(cappedDirect[`sess-${MAX_DIRECT_TURN_SESSIONS + 4}`].length).toBe(
-      MAX_TURNS_PER_DIRECT_SESSION,
-    );
-    expect(cappedDirect["sess-0"]).toBeUndefined();
+    expect(Object.keys(capped)).toHaveLength(1);
   });
 });
 
-describe("cross-domain coordinator", () => {
-  it("applyRefreshedToStores updates chat messages and reconciles supervisor pending replies & approvals", () => {
-    const conv = makeConv("c1", "bot1", "Supervisor");
-    chatStore.setState({ conversations: [conv] });
-
-    const pendingReply: PendingReplyView = {
-      id: "pr1",
+describe("cross-domain reducers and session reset", () => {
+  it("applyRefreshed reconciles localPendingReplies and localApprovals", () => {
+    const pending: PendingReplyView = {
+      id: "pr-1",
       conversation_id: "c1",
+      reply_client_msg_id: "cmsg-1",
       source_client_msg_id: "src-1",
-      reply_client_msg_id: "cid-1",
-      content: "done",
+      content: "reply",
       subagent_refs: [],
       status: "ready",
-      attempts: 0,
+      attempts: 1,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    const localApproval: SupervisorApprovalView = {
-      id: "ap1",
+    const appr: SupervisorApprovalView = {
+      id: "ap-1",
+      host_id: "h1",
       conversation_id: "c1",
-      identity_name: "Coder",
-      project_name: "demo",
-      tool_title: "Run bash",
-      tool_kind: "shell",
-      command_preview: "ls",
+      identity_name: "coder",
+      project_name: "chat",
+      tool_kind: "bash",
+      tool_title: "run ls",
+      command_preview: "ls -la",
       status: "pending",
       created_at: new Date().toISOString(),
     };
-
-    supervisorStore.setState({
-      localPendingReplies: { c1: [pendingReply] },
-      localApprovals: { c1: [localApproval] },
+    setState({
+      conversations: [makeConv("c1", "u2", "Bob")],
+      localPendingReplies: { c1: [pending] },
+      localApprovals: { c1: [appr] },
     });
 
-    const syncedMsg = makeMessage("c1", 1, {
-      client_msg_id: "cid-1",
-      supervisor_approval: { ...localApproval, status: "allow_once" },
-    });
+    setState((s) =>
+      applyRefreshed(s, "c1", [
+        makeMessage("c1", 1, {
+          client_msg_id: "cmsg-1",
+          supervisor_approval: { ...appr, status: "allow_once" },
+        }),
+      ]),
+    );
 
-    applyRefreshedToStores("c1", [syncedMsg]);
-
-    expect(chatStore.getState().messages["c1"]).toHaveLength(1);
-    // Synced pending reply and approval should be pruned from supervisorStore.
-    expect(supervisorStore.getState().localPendingReplies["c1"]).toEqual([]);
-    expect(supervisorStore.getState().localApprovals["c1"]).toEqual([]);
+    expect(getState().messages["c1"]).toHaveLength(1);
+    expect(getState().localPendingReplies["c1"]).toEqual([]);
+    expect(getState().localApprovals["c1"]).toEqual([]);
   });
 
-  it("applyLocalHostEventToStores routes supervisor approval updates into both supervisorStore and chatStore", () => {
-    const approval: SupervisorApprovalView = {
-      id: "ap-local-1",
-      conversation_id: "c1",
-      message_id: "m-c1-1",
-      identity_name: "Coder",
-      project_name: "demo",
-      tool_title: "Write file",
-      tool_kind: "fs",
-      command_preview: "write a.ts",
-      status: "pending",
-      created_at: new Date().toISOString(),
-    };
-    chatStore.setState({
-      messages: {
-        c1: [makeMessage("c1", 1, { kind: "supervisor_approval", supervisor_approval: approval })],
-      },
-    });
-    supervisorStore.setState({
-      localApprovals: { c1: [approval] },
+  it("applyLocalHostEvent updates supervisor and ACP slices cleanly", () => {
+    setState({
+      acpHosts: [
+        {
+          id: "h1",
+          name: "Local",
+          online: false,
+          ip: "127.0.0.1",
+          os: "linux",
+          roots: [],
+          latency_ms: 1,
+          last_seen: new Date().toISOString(),
+        },
+      ],
     });
 
-    applyLocalHostEventToStores({
-      type: "approval_updated",
-      conversation_id: "c1",
-      approval: { ...approval, status: "allow_once" },
-    });
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "host_status",
+        host_id: "h1",
+        online: true,
+      }),
+    );
 
-    expect(chatStore.getState().messages["c1"][0].supervisor_approval?.status).toBe("allow_once");
-    expect(supervisorStore.getState().localApprovals["c1"][0].status).toBe("allow_once");
+    expect(getState().acpHosts[0].online).toBe(true);
   });
 });

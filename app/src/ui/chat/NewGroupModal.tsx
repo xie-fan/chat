@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { convs } from "../../api";
-import { authShellStore, chatStore, useContactsStore } from "../../store";
+import { setState, useAppStore } from "../../store";
 import Avatar from "../Avatar";
 
 export default function NewGroupModal({ onClose }: { onClose: () => void }) {
-  const friends = useContactsStore((s) => s.friends);
+  const friends = useAppStore((s) => s.friends);
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [err, setErr] = useState("");
@@ -26,8 +26,7 @@ export default function NewGroupModal({ onClose }: { onClose: () => void }) {
     try {
       const d = await convs.createGroup(name.trim() || "群聊", [...picked]);
       const list = await convs.list();
-      chatStore.setState({ conversations: list, activeConv: d.id });
-      authShellStore.setState({ tab: "chats" });
+      setState({ conversations: list, activeConv: d.id, tab: "chats" });
       onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "创建失败");

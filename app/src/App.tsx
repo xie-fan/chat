@@ -6,23 +6,17 @@ import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
 import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
-import {
-  authShellStore,
-  chatStore,
-  contactsStore,
-  flushDrafts,
-  resetSessionState,
-  useAuthShellStore,
-  useChatStore,
-} from "./store";
+import { useShallow } from "zustand/react/shallow";
+import { flushDrafts, getState, resetSessionState, setState, useAppStore } from "./store";
 import { openConversationFromNotification, startWs, stopWs } from "./ws";
 import AuthScreen from "./ui/AuthScreen";
 import ChatScreen from "./ui/ChatScreen";
 import { DialogHost, dismissAllDialogs } from "./ui/Modal";
 
 export default function App() {
-  const me = useAuthShellStore((s) => s.me);
-  const conversations = useChatStore((s) => s.conversations);
+  const { me, conversations } = useAppStore(
+    useShallow((s) => ({ me: s.me, conversations: s.conversations })),
+  );
   const [booting, setBooting] = useState(() => !hasSkipAutoLogin() && loadSession() !== null);
   const [bootSeq, setBootSeq] = useState(0);
 
@@ -40,7 +34,7 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenForNotificationClicks((id) => {
-      if (!disposed && authShellStore.getState().me) openConversationFromNotification(id);
+      if (!disposed && getState().me) openConversationFromNotification(id);
     }, me.id).then((stop) => {
       if (disposed) stop?.();
       else {
@@ -84,15 +78,14 @@ export default function App() {
     };
     const onLogout = () => {
       clearAndroidPush();
-      const me = authShellStore.getState().me;
-      const drafts = chatStore.getState().drafts;
+      const { me, drafts } = getState();
       const scope = serverScope();
       const clean = Object.fromEntries(
         Object.entries(drafts)
           .filter(([, e]) => e.text)
           .map(([k, e]) => [k, { text: e.text }]),
       );
-      chatStore.setState({ drafts: clean });
+      setState({ drafts: clean });
       flushDrafts();
       if (me?.id) {
         clearReedits(localStorage, scope, me.id);
@@ -128,16 +121,19 @@ export default function App() {
         const snap = readLocalCache(localStorage, cacheKey(serverScope(), cached.id));
         if (snap) {
           seedRecent(snap.recent);
-          chatStore.setState({ conversations: snap.conversations, messages: snap.messages });
-          contactsStore.setState({ friends: snap.friends ?? [], friendsLoaded: false });
+          setState({
+            conversations: snap.conversations,
+            messages: snap.messages,
+            friends: snap.friends ?? [],
+            friendsLoaded: false,
+          });
         }
       }
       try {
         const me = await auth.me();
         if (cancelled) return;
         purgeReedits(localStorage, serverScope(), me.id);
-        authShellStore.setState({ me });
-        chatStore.setState({ drafts: readDrafts(localStorage, serverScope(), me.id) });
+        setState({ me, drafts: readDrafts(localStorage, serverScope(), me.id) });
         void startWs();
       } catch {
         if (cancelled) return;
@@ -146,13 +142,11 @@ export default function App() {
           purgeReedits(localStorage, serverScope(), cached.id);
           const snap = readLocalCache(localStorage, cacheKey(serverScope(), cached.id));
           if (snap) seedRecent(snap.recent);
-          authShellStore.setState({ me: cached });
-          chatStore.setState({
+          setState({
+            me: cached,
             drafts: readDrafts(localStorage, serverScope(), cached.id),
             conversations: snap?.conversations ?? [],
             messages: snap?.messages ?? {},
-          });
-          contactsStore.setState({
             friends: snap?.friends ?? [],
             friendsLoaded: false,
           });

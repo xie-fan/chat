@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { acp, ApiError, auth } from "../../api";
-import { authShellStore } from "../../stores/authShellStore";
-import { supervisorStore } from "../../stores/supervisorStore";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import Avatar from "../Avatar";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
@@ -21,9 +21,13 @@ export default function HostGrantsModal({
   host: AcpHost;
   onClose: () => void;
 }) {
-  const grants: HostGrantView[] =
-    supervisorStore.useStore((s) => s.hostGrants[host.id]) ?? [];
-  const meId = authShellStore.useStore((s) => s.me?.id);
+  const { hostGrants, meId } = useAppStore(
+    useShallow((s) => ({
+      hostGrants: s.hostGrants[host.id],
+      meId: s.me?.id,
+    })),
+  );
+  const grants: HostGrantView[] = hostGrants ?? [];
   const isOwner = hostRoleRank(host.my_role) >= 3;
 
   const [loading, setLoading] = useState(true);
@@ -50,7 +54,7 @@ export default function HostGrantsModal({
     setErr("");
     try {
       const list = await acp.listGrants(host.id);
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         hostGrants: { ...cur.hostGrants, [host.id]: list },
       }));
     } catch (e) {
@@ -88,7 +92,7 @@ export default function HostGrantsModal({
     setErr("");
     try {
       const added = await acp.upsertGrant(host.id, user.id, newRole);
-      supervisorStore.setState((cur) => {
+      setState((cur) => {
         const prev = cur.hostGrants[host.id] ?? [];
         const next = [...prev.filter((g) => g.user.id !== user.id), added];
         return { hostGrants: { ...cur.hostGrants, [host.id]: next } };
@@ -106,7 +110,7 @@ export default function HostGrantsModal({
     setErr("");
     try {
       const updated = await acp.upsertGrant(host.id, userId, role);
-      supervisorStore.setState((cur) => {
+      setState((cur) => {
         const prev = cur.hostGrants[host.id] ?? [];
         const next = prev.map((g) => (g.user.id === userId ? updated : g));
         return { hostGrants: { ...cur.hostGrants, [host.id]: next } };
@@ -123,7 +127,7 @@ export default function HostGrantsModal({
     setErr("");
     try {
       await acp.deleteGrant(host.id, userId);
-      supervisorStore.setState((cur) => {
+      setState((cur) => {
         const prev = cur.hostGrants[host.id] ?? [];
         return {
           hostGrants: {

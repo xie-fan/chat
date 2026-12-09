@@ -1,7 +1,7 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, polls, session } from "../../api";
-import { applyLiveMessageToStores, chatStore } from "../../store";
+import { applyLiveMessage, getState, setState } from "../../store";
 import type { CreatePollReq } from "../../types";
 
 export function preparePollSubmission(draft: CreatePollReq, previous: CreatePollReq | null): CreatePollReq {
@@ -49,7 +49,7 @@ export default function NewPollModal({
 
   const create = async () => {
     const token = owner.current;
-    const current = () => token != null && token === owner.current && gen === session() && chatStore.getState().activeConv === convId;
+    const current = () => token != null && token === owner.current && gen === session() && getState().activeConv === convId;
     if (inflight.current || !current()) return;
     let payload: CreatePollReq;
     try {
@@ -66,7 +66,7 @@ export default function NewPollModal({
     try {
       const m = await polls.create(convId, payload);
       if (!current()) return;
-      applyLiveMessageToStores(m);
+      setState((st) => applyLiveMessage(st, m));
       submitted.current = null;
       onClose();
     } catch (e) {

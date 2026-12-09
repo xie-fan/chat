@@ -1,4 +1,6 @@
+import { create } from "zustand";
 import { loadSession, serverScope } from "./api";
+import { newClientId } from "./clientId";
 import { writeDrafts, type DraftEntry, type DraftReuse } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
@@ -10,39 +12,40 @@ import type {
 } from "./types";
 
 import {
-  acpStore,
   applyAcpBootstrap,
   applyAcpOnlyEvent,
+  createAcpSlice,
+  initialAcpState,
   mergeSessionTurns,
   pendingAcpApprovalsCount,
-  useAcpStore,
+  reconcileAcpSelection,
   type AcpState,
-} from "./stores/acpStore";
+} from "./stores/acpSlice";
 import {
   absorbAvatarUsers,
   activeToastTimerCount,
-  authShellStore,
+  clearToastTimer,
   clearToastTimers,
-  dismissToast,
+  createAuthShellSlice,
+  deleteToastTimerRef,
+  initialAuthShellState,
   mergeAvatar,
-  noteAvatarMiss,
-  pushToast,
   senderAvatar,
-  updateToast,
-  useAuthShellStore,
+  setToastTimer,
   type AppTab,
   type AuthShellState,
   type AvatarInfo,
   type Toast,
-} from "./stores/authShellStore";
+} from "./stores/authShellSlice";
 import {
   applyPrefUpdate,
-  chatStore,
   convAvatarText,
   convTitle,
+  createChatSlice,
   dropOptimistic,
   enforceMessageCaps,
   fetchForward,
+  initialChatState,
   isArchived,
   isMuted,
   isOwnMessage,
@@ -52,68 +55,51 @@ import {
   mergeConversationLists,
   prependMessages,
   replyPreview,
+  resetMessageRecency,
   resolveAck,
   selectLast,
   selectMessage,
   sortConversations,
+  touchMessageRecency,
   upsertMessage,
-  useChatStore,
   type ChatState,
-} from "./stores/chatStore";
+} from "./stores/chatSlice";
 import {
-  contactsStore,
+  createContactsSlice,
+  initialContactsState,
   isReadonlyDm,
-  useContactsStore,
   type ContactsState,
-} from "./stores/contactsStore";
-import { shallowEqual } from "./stores/createStore";
+} from "./stores/contactsSlice";
 import {
-  clearTypingForConv,
-  presenceStore,
-  usePresenceStore,
+  createPresenceSlice,
+  initialPresenceState,
   type PresenceState,
-} from "./stores/presenceStore";
+} from "./stores/presenceSlice";
 import {
   applySubagentStreamEvent,
   applySupervisorActivity,
   clearSupervisorActivity,
+  createSupervisorSlice,
+  directTurnRecency,
   enforceTurnMapCap,
+  initialSupervisorState,
   MAX_DIRECT_TURN_SESSIONS,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
-  supervisorStore,
+  resetTurnRecency,
+  subagentTurnRecency,
+  touchTurnRecency,
   upsertById,
   upsertSupervisor,
-  useSupervisorStore,
   type SupervisorState,
-} from "./stores/supervisorStore";
+} from "./stores/supervisorSlice";
 
-// Re-export domain stores, hooks, primitives, and domain helpers.
 export {
-  // Primitive
-  shallowEqual,
-  // Six domain stores & hooks
-  authShellStore,
-  useAuthShellStore,
-  chatStore,
-  useChatStore,
-  presenceStore,
-  usePresenceStore,
-  contactsStore,
-  useContactsStore,
-  acpStore,
-  useAcpStore,
-  supervisorStore,
-  useSupervisorStore,
   // Auth / shell / avatar / toast helpers
   absorbAvatarUsers,
   mergeAvatar,
   senderAvatar,
-  noteAvatarMiss,
-  pushToast,
-  updateToast,
-  dismissToast,
   clearToastTimers,
   activeToastTimerCount,
   // Chat helpers & cap constants
@@ -135,12 +121,11 @@ export {
   enforceMessageCaps,
   MAX_MESSAGE_CONVS,
   MAX_MESSAGES_PER_CONV,
-  // Presence helpers
-  clearTypingForConv,
   // Contacts helpers
   isReadonlyDm,
   // ACP helpers
   pendingAcpApprovalsCount,
+  reconcileAcpSelection,
   applyAcpBootstrap,
   mergeSessionTurns,
   // Supervisor helpers & cap constants
@@ -166,7 +151,7 @@ export type {
   SupervisorState,
 };
 
-/** Composite state shape assembled from the six domain stores (used by pure reducers and tests). */
+/** Composite application state composed from six typed Zustand domain slices. */
 export type AppState = AuthShellState &
   ChatState &
   PresenceState &
@@ -174,127 +159,206 @@ export type AppState = AuthShellState &
   AcpState &
   SupervisorState;
 
-// ---------- Key ownership routing (no monolithic state or listener set) ----------
-
-const AUTH_SHELL_KEYS = new Set<keyof AuthShellState>([
-  "me",
-  "wsReady",
-  "tab",
-  "toasts",
-  "avatars",
-]);
-
-const CHAT_KEYS = new Set<keyof ChatState>([
-  "conversations",
-  "messages",
-  "hasMore",
-  "historyLoaded",
-  "activeConv",
-  "replyingTo",
-  "editingMessage",
-  "reactionPending",
-  "drafts",
-  "pendingJump",
-]);
-
-const PRESENCE_KEYS = new Set<keyof PresenceState>(["online", "typing"]);
-
-const CONTACTS_KEYS = new Set<keyof ContactsState>(["friends", "friendsLoaded", "requests"]);
-
-const ACP_KEYS = new Set<keyof AcpState>([
-  "acpSettings",
-  "acpHosts",
-  "acpAgents",
-  "acpWorkspaces",
-  "acpSessions",
-  "acpLoaded",
-  "acpActivity",
-  "activeAcpHostId",
-  "activeAcpWorkspaceId",
-  "activeAcpSessionId",
-  "acpTurnsLoaded",
-]);
-
-const SUPERVISOR_KEYS = new Set<keyof SupervisorState>([
-  "supervisors",
-  "hostGrants",
-  "localAgents",
-  "modelProfiles",
-  "subagentIdentities",
-  "localProjects",
-  "scanRoots",
-  "subagentRuns",
-  "subagentTurns",
-  "brainRuns",
-  "brainEvents",
-  "supervisorActivity",
-  "localPendingReplies",
-  "localApprovals",
-  "directSessions",
-  "directTurns",
-]);
-
-/** Assemble a read-only composite snapshot across all six domain stores. */
-export function getState(): AppState {
+function initialAppState(): AppState {
   return {
-    ...authShellStore.getState(),
-    ...chatStore.getState(),
-    ...presenceStore.getState(),
-    ...contactsStore.getState(),
-    ...acpStore.getState(),
-    ...supervisorStore.getState(),
+    ...initialAuthShellState(),
+    ...initialChatState(),
+    ...initialPresenceState(),
+    ...initialContactsState(),
+    ...initialAcpState(),
+    ...initialSupervisorState(),
   };
 }
 
-/** Route a partial patch strictly to the owning domain store(s). */
-export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)): void {
-  const p = typeof patch === "function" ? patch(getState()) : patch;
-  if (!p || typeof p !== "object") return;
-  const keys = Object.keys(p) as Array<keyof AppState>;
-  if (keys.length === 0) return;
+/**
+ * Typed Zustand store composed from six domain slices:
+ * auth shell, chat, presence, contacts, ACP, and supervisor.
+ */
+export const useAppStore = create<AppState>()((...a) => ({
+  ...createAuthShellSlice<AppState>()(...a),
+  ...createChatSlice<AppState>()(...a),
+  ...createPresenceSlice<AppState>()(...a),
+  ...createContactsSlice<AppState>()(...a),
+  ...createAcpSlice<AppState>()(...a),
+  ...createSupervisorSlice<AppState>()(...a),
+}));
 
-  const authPatch: Partial<AuthShellState> = {};
-  const chatPatch: Partial<ChatState> = {};
-  const presencePatch: Partial<PresenceState> = {};
-  const contactsPatch: Partial<ContactsState> = {};
-  const acpPatch: Partial<AcpState> = {};
-  const supervisorPatch: Partial<SupervisorState> = {};
+/** Imperative snapshot access for non-React modules (`ws.ts`, `acpHost.ts`, tests). */
+export function getState(): AppState {
+  return useAppStore.getState();
+}
 
-  let hasAuth = false;
-  let hasChat = false;
-  let hasPresence = false;
-  let hasContacts = false;
-  let hasAcp = false;
-  let hasSupervisor = false;
+function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppState> {
+  let nextPatch = patch;
 
-  for (const k of keys) {
-    if (AUTH_SHELL_KEYS.has(k as keyof AuthShellState)) {
-      (authPatch as Record<string, unknown>)[k] = p[k];
-      hasAuth = true;
-    } else if (CHAT_KEYS.has(k as keyof ChatState)) {
-      (chatPatch as Record<string, unknown>)[k] = p[k];
-      hasChat = true;
-    } else if (PRESENCE_KEYS.has(k as keyof PresenceState)) {
-      (presencePatch as Record<string, unknown>)[k] = p[k];
-      hasPresence = true;
-    } else if (CONTACTS_KEYS.has(k as keyof ContactsState)) {
-      (contactsPatch as Record<string, unknown>)[k] = p[k];
-      hasContacts = true;
-    } else if (ACP_KEYS.has(k as keyof AcpState)) {
-      (acpPatch as Record<string, unknown>)[k] = p[k];
-      hasAcp = true;
-    } else if (SUPERVISOR_KEYS.has(k as keyof SupervisorState)) {
-      (supervisorPatch as Record<string, unknown>)[k] = p[k];
-      hasSupervisor = true;
+  // 1. Absorb `me` avatar info automatically when `me` changes.
+  if ("me" in nextPatch && nextPatch.me !== prev.me) {
+    const baseAvatars = nextPatch.avatars ?? prev.avatars;
+    const absorbed = absorbAvatarUsers(baseAvatars, [nextPatch.me]);
+    if (absorbed !== baseAvatars) {
+      nextPatch = { ...nextPatch, avatars: absorbed };
     }
   }
 
-  if (hasAuth) authShellStore.setState(authPatch);
-  if (hasChat) chatStore.setState(chatPatch);
-  if (hasPresence) presenceStore.setState(presencePatch);
-  if (hasContacts) contactsStore.setState(contactsPatch);
-  if (hasAcp) acpStore.setState(acpPatch);
-  if (hasSupervisor) supervisorStore.setState(supervisorPatch);
+  // 2. Enforce bounded eviction caps on `messages` while keeping `activeConv` intact.
+  const nextActive = nextPatch.activeConv !== undefined ? nextPatch.activeConv : prev.activeConv;
+  if (nextActive) touchMessageRecency(nextActive);
+
+  if (nextPatch.messages !== undefined) {
+    for (const id of Object.keys(nextPatch.messages)) {
+      if (nextPatch.messages[id] !== prev.messages[id]) {
+        touchMessageRecency(id);
+      }
+    }
+    const baseHasMore = nextPatch.hasMore ?? prev.hasMore;
+    const baseHistoryLoaded = nextPatch.historyLoaded ?? prev.historyLoaded;
+    const capped = enforceMessageCaps(
+      nextPatch.messages,
+      nextActive,
+      baseHasMore,
+      baseHistoryLoaded,
+    );
+    if (capped.changed) {
+      nextPatch = {
+        ...nextPatch,
+        messages: capped.messages,
+        ...(capped.hasMore !== baseHasMore ? { hasMore: capped.hasMore } : {}),
+        ...(capped.historyLoaded !== baseHistoryLoaded
+          ? { historyLoaded: capped.historyLoaded }
+          : {}),
+      };
+    }
+  }
+
+  // 3. Enforce bounded eviction caps on `subagentTurns`.
+  if (nextPatch.subagentTurns !== undefined) {
+    for (const id of Object.keys(nextPatch.subagentTurns)) {
+      if (nextPatch.subagentTurns[id] !== prev.subagentTurns[id]) {
+        touchTurnRecency(subagentTurnRecency, id);
+      }
+    }
+    const capped = enforceTurnMapCap(
+      nextPatch.subagentTurns,
+      MAX_SUBAGENT_TURN_RUNS,
+      MAX_TURNS_PER_SUBAGENT,
+      subagentTurnRecency,
+    );
+    if (capped !== nextPatch.subagentTurns) {
+      nextPatch = { ...nextPatch, subagentTurns: capped };
+    }
+  }
+
+  // 4. Enforce bounded eviction caps on `directTurns`.
+  if (nextPatch.directTurns !== undefined) {
+    for (const id of Object.keys(nextPatch.directTurns)) {
+      if (nextPatch.directTurns[id] !== prev.directTurns[id]) {
+        touchTurnRecency(directTurnRecency, id);
+      }
+    }
+    const capped = enforceTurnMapCap(
+      nextPatch.directTurns,
+      MAX_DIRECT_TURN_SESSIONS,
+      MAX_TURNS_PER_DIRECT_SESSION,
+      directTurnRecency,
+    );
+    if (capped !== nextPatch.directTurns) {
+      nextPatch = { ...nextPatch, directTurns: capped };
+    }
+  }
+
+  return nextPatch;
+}
+
+/**
+ * Imperative state update with patch transforms (avatar absorption, eviction caps)
+ * and strict no-op bailouts for empty or unchanged patches.
+ */
+export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)): void {
+  const prev = useAppStore.getState();
+  const raw = typeof patch === "function" ? patch(prev) : patch;
+  if (!raw || typeof raw !== "object") return;
+  if (Object.keys(raw).length === 0) return;
+
+  const transformed = transformPatch(prev, raw);
+  const changed: Partial<AppState> = {};
+  let hasChange = false;
+  for (const key of Object.keys(transformed) as Array<keyof AppState>) {
+    const val = transformed[key];
+    if (!Object.is(prev[key], val)) {
+      (changed as Record<string, unknown>)[key] = val;
+      hasChange = true;
+    }
+  }
+  if (!hasChange) return;
+
+  useAppStore.setState(changed);
+}
+
+// ---------- Avatar & Toast actions ----------
+
+/** 图片 404：该版本记为无头像，避免反复请求。 */
+export function noteAvatarMiss(userId: string, version: number): void {
+  setState((s) => {
+    const merged = mergeAvatar(s.avatars[userId], { version, has: false });
+    if (s.avatars[userId]?.version === merged.version && s.avatars[userId]?.has === merged.has) {
+      return {};
+    }
+    return {
+      avatars: { ...s.avatars, [userId]: merged },
+    };
+  });
+}
+
+/** timeoutMs 传 0 = 常驻不自动消失（MM4「下载中…」在途提示，由结果 toast 接替） */
+export function pushToast(t: Omit<Toast, "id" | "ts">, opts?: { timeoutMs?: number }): string {
+  const id = newClientId();
+  setState((s) => {
+    const kept = s.toasts.slice(-3);
+    if (s.toasts.length > kept.length) {
+      const evicted = s.toasts.slice(0, s.toasts.length - kept.length);
+      for (const old of evicted) clearToastTimer(old.id);
+    }
+    return {
+      toasts: [...kept, { ...t, id, ts: Date.now() }],
+    };
+  });
+  const ms = opts?.timeoutMs ?? 5000;
+  if (ms > 0) {
+    const timer = setTimeout(() => {
+      deleteToastTimerRef(id);
+      dismissToast(id);
+    }, ms);
+    setToastTimer(id, timer);
+  }
+  return id;
+}
+
+/** MM4：更新已弹出的 toast（下载中 → 结果）；结果重新计 5s 消失 */
+export function updateToast(id: string, patch: Partial<Omit<Toast, "id" | "ts">>): void {
+  clearToastTimer(id);
+  let exists = false;
+  setState((s) => {
+    if (!s.toasts.some((t) => t.id === id)) return {};
+    exists = true;
+    return {
+      toasts: s.toasts.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+    };
+  });
+  if (exists) {
+    const timer = setTimeout(() => {
+      deleteToastTimerRef(id);
+      dismissToast(id);
+    }, 5000);
+    setToastTimer(id, timer);
+  }
+}
+
+export function dismissToast(id: string): void {
+  clearToastTimer(id);
+  setState((s) => {
+    const next = s.toasts.filter((t) => t.id !== id);
+    return next.length === s.toasts.length ? {} : { toasts: next };
+  });
 }
 
 // ---------- 本地快照（T1：离线启动回放用） ----------
@@ -302,23 +366,21 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
 let cacheTimer: ReturnType<typeof setTimeout> | null = null;
 let suppressCachePersist = false;
 
-export function cancelCachePersist() {
+export function cancelCachePersist(): void {
   if (cacheTimer != null) {
     clearTimeout(cacheTimer);
     cacheTimer = null;
   }
 }
 
-export function scheduleCachePersist() {
+export function scheduleCachePersist(): void {
   if (suppressCachePersist) return;
   if (cacheTimer != null) clearTimeout(cacheTimer);
   cacheTimer = setTimeout(() => {
     cacheTimer = null;
-    const me = authShellStore.getState().me;
+    const { me, conversations, messages, friends } = useAppStore.getState();
     // 凭据已清（登出/被踢/换号）就不得再写：防抖窗口里清过的快照不能被救活
     if (!me || typeof localStorage === "undefined" || loadSession()?.user.id !== me.id) return;
-    const { conversations, messages } = chatStore.getState();
-    const { friends } = contactsStore.getState();
     // 已打开过的会话排前（touchRecent 顺序），仅被别的路径加载过消息的排后——丢消息时也先丢后者
     const recent = getRecent().filter((id) => messages[id]?.length);
     const ids = [...recent, ...Object.keys(messages).filter((id) => !recent.includes(id))];
@@ -331,43 +393,18 @@ export function scheduleCachePersist() {
   }, 500);
 }
 
-// Subscribe only to cache-relevant slices across authShellStore, chatStore, and contactsStore.
-let lastPersistedMe = authShellStore.getState().me;
-authShellStore.subscribe(() => {
-  const me = authShellStore.getState().me;
-  if (me !== lastPersistedMe) {
-    lastPersistedMe = me;
-    scheduleCachePersist();
+useAppStore.subscribe((next, prev) => {
+  if (next.activeConv !== prev.activeConv && next.activeConv) {
+    touchRecent(next.activeConv);
   }
-});
-
-let lastPersistedConvs = chatStore.getState().conversations;
-let lastPersistedMsgs = chatStore.getState().messages;
-let lastPersistedActiveConv = chatStore.getState().activeConv;
-chatStore.subscribe(() => {
-  const { conversations, messages, activeConv } = chatStore.getState();
-  let dirty = false;
-  if (activeConv !== lastPersistedActiveConv) {
-    lastPersistedActiveConv = activeConv;
-    if (activeConv) touchRecent(activeConv);
-    dirty = true;
-  }
-  if (conversations !== lastPersistedConvs) {
-    lastPersistedConvs = conversations;
-    dirty = true;
-  }
-  if (messages !== lastPersistedMsgs) {
-    lastPersistedMsgs = messages;
-    dirty = true;
-  }
-  if (dirty) scheduleCachePersist();
-});
-
-let lastPersistedFriends = contactsStore.getState().friends;
-contactsStore.subscribe(() => {
-  const friends = contactsStore.getState().friends;
-  if (friends !== lastPersistedFriends) {
-    lastPersistedFriends = friends;
+  if (
+    !suppressCachePersist &&
+    (next.me !== prev.me ||
+      next.conversations !== prev.conversations ||
+      next.messages !== prev.messages ||
+      next.friends !== prev.friends ||
+      next.activeConv !== prev.activeConv)
+  ) {
     scheduleCachePersist();
   }
 });
@@ -376,24 +413,24 @@ contactsStore.subscribe(() => {
 
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
 
-function cancelDraftTimer() {
+function cancelDraftTimer(): void {
   if (draftTimer != null) {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
 }
 
-/** 草稿表更新统一入口：chatStore 立即生效 + localStorage 防抖 300ms 落盘 */
+/** 草稿表更新统一入口：store 立即生效 + localStorage 防抖 300ms 落盘 */
 export function updateDrafts(
   fn: (d: Record<string, DraftEntry>) => Record<string, DraftEntry>,
-) {
-  chatStore.setState((s) => ({ drafts: fn(s.drafts) }));
+): void {
+  setState((s) => ({ drafts: fn(s.drafts) }));
   if (draftTimer != null) clearTimeout(draftTimer);
   draftTimer = setTimeout(flushDrafts, 300);
 }
 
 /** 更新某会话草稿文本；空串清文本但保留复用附件 chip（MM2：清文字不摘 chip） */
-export function setDraft(convId: string, text: string) {
+export function setDraft(convId: string, text: string): void {
   updateDrafts((d) => {
     const next = { ...d };
     const cur = next[convId];
@@ -405,7 +442,7 @@ export function setDraft(convId: string, text: string) {
 }
 
 /** 挂上/摘掉某会话的「复用附件」chip；chip 独立存在（文字可为空） */
-export function setDraftReuse(convId: string, reuse: DraftReuse | null) {
+export function setDraftReuse(convId: string, reuse: DraftReuse | null): void {
   updateDrafts((d) => {
     const next = { ...d };
     const cur = next[convId] ?? { text: "" };
@@ -417,17 +454,16 @@ export function setDraftReuse(convId: string, reuse: DraftReuse | null) {
 }
 
 /** 立即把当前草稿表落盘（pagehide 时调用，堵住防抖窗口丢草稿） */
-export function flushDrafts() {
+export function flushDrafts(): void {
   cancelDraftTimer();
-  const me = authShellStore.getState().me;
-  const drafts = chatStore.getState().drafts;
+  const { me, drafts } = useAppStore.getState();
   if (me && typeof localStorage !== "undefined") {
     writeDrafts(localStorage, serverScope(), me.id, drafts);
   }
 }
 
 /**
- * 原子重置所有六个领域 store，取消在途缓存/草稿/toast 定时器。
+ * 原子重置所有六个领域切片，取消在途缓存/草稿/toast 定时器。
  * 返回空对象以兼容旧调用 `setState(resetSessionState())`。
  */
 export function resetSessionState(): Partial<AppState> {
@@ -436,24 +472,16 @@ export function resetSessionState(): Partial<AppState> {
     cancelCachePersist();
     cancelDraftTimer();
     clearToastTimers();
-    authShellStore.reset();
-    chatStore.reset();
-    presenceStore.reset();
-    contactsStore.reset();
-    acpStore.reset();
-    supervisorStore.reset();
-    lastPersistedMe = authShellStore.getState().me;
-    lastPersistedConvs = chatStore.getState().conversations;
-    lastPersistedMsgs = chatStore.getState().messages;
-    lastPersistedActiveConv = chatStore.getState().activeConv;
-    lastPersistedFriends = contactsStore.getState().friends;
+    resetMessageRecency();
+    resetTurnRecency();
+    useAppStore.setState(initialAppState());
   } finally {
     suppressCachePersist = false;
   }
   return {};
 }
 
-// ---------- 跨领域纯函数 & 协调器动作 ----------
+// ---------- 跨领域纯函数 ----------
 
 /** 这个会话此刻是否正打开在会话页上 */
 export function isViewing(
@@ -461,10 +489,6 @@ export function isViewing(
   id: string,
 ): boolean {
   return s.activeConv === id && s.tab === "chats";
-}
-
-export function isViewingConv(id: string): boolean {
-  return chatStore.getState().activeConv === id && authShellStore.getState().tab === "chats";
 }
 
 /**
@@ -564,36 +588,6 @@ export function applyRefreshed(
   };
 }
 
-export function applyRefreshedToStores(convId: string, incoming: MessageView[]): void {
-  if (incoming.length === 0) return;
-  const chat = chatStore.getState();
-  const sup = supervisorStore.getState();
-  const patch = applyRefreshed(
-    {
-      messages: chat.messages,
-      conversations: chat.conversations,
-      replyingTo: chat.replyingTo,
-      localPendingReplies: sup.localPendingReplies,
-      localApprovals: sup.localApprovals,
-    },
-    convId,
-    incoming,
-  );
-  chatStore.setState({
-    ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
-    ...(patch.conversations !== undefined ? { conversations: patch.conversations } : {}),
-    ...(patch.replyingTo !== undefined ? { replyingTo: patch.replyingTo } : {}),
-  });
-  if (patch.localPendingReplies !== undefined || patch.localApprovals !== undefined) {
-    supervisorStore.setState({
-      ...(patch.localPendingReplies !== undefined
-        ? { localPendingReplies: patch.localPendingReplies }
-        : {}),
-      ...(patch.localApprovals !== undefined ? { localApprovals: patch.localApprovals } : {}),
-    });
-  }
-}
-
 /** 生命周期广播（编辑/删除/reaction）唯一合并入口 */
 export function applyUpdatedMessage(
   s: Pick<ChatState, "messages" | "conversations" | "replyingTo"> &
@@ -601,10 +595,6 @@ export function applyUpdatedMessage(
   m: MessageView,
 ): Partial<AppState> {
   return applyRefreshed(s, m.conversation_id, [m]);
-}
-
-export function applyUpdatedMessageToStores(m: MessageView): void {
-  applyRefreshedToStores(m.conversation_id, [m]);
 }
 
 /**
@@ -650,44 +640,6 @@ export function applyLiveMessage(
   };
 }
 
-export function applyLiveMessageToStores(m: MessageView, foreground = true): void {
-  const auth = authShellStore.getState();
-  const chat = chatStore.getState();
-  const presence = presenceStore.getState();
-  const sup = supervisorStore.getState();
-  const patch = applyLiveMessage(
-    {
-      me: auth.me,
-      tab: auth.tab,
-      activeConv: chat.activeConv,
-      conversations: chat.conversations,
-      messages: chat.messages,
-      replyingTo: chat.replyingTo,
-      typing: presence.typing,
-      localPendingReplies: sup.localPendingReplies,
-      localApprovals: sup.localApprovals,
-    },
-    m,
-    foreground,
-  );
-  chatStore.setState({
-    ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
-    ...(patch.conversations !== undefined ? { conversations: patch.conversations } : {}),
-    ...(patch.replyingTo !== undefined ? { replyingTo: patch.replyingTo } : {}),
-  });
-  if (m.conversation_id in presence.typing && patch.typing !== undefined) {
-    presenceStore.setState({ typing: patch.typing });
-  }
-  if (patch.localPendingReplies !== undefined || patch.localApprovals !== undefined) {
-    supervisorStore.setState({
-      ...(patch.localPendingReplies !== undefined
-        ? { localPendingReplies: patch.localPendingReplies }
-        : {}),
-      ...(patch.localApprovals !== undefined ? { localApprovals: patch.localApprovals } : {}),
-    });
-  }
-}
-
 /** 断线补齐。未读以目录刷新为准，这里只补线程和更新的预览。 */
 export function applySyncMessages(
   s: Pick<ChatState, "conversations" | "messages" | "replyingTo"> &
@@ -718,56 +670,6 @@ export function applySyncMessages(
   };
 }
 
-export function applySyncMessagesToStores(
-  conversationId: string,
-  incoming: MessageView[],
-  resolveAckArgs?: { clientMsgId: string | null; real: MessageView },
-): void {
-  if (incoming.length === 0) return;
-  const chat = chatStore.getState();
-  const presence = presenceStore.getState();
-  const sup = supervisorStore.getState();
-  const patch = applySyncMessages(
-    {
-      conversations: chat.conversations,
-      messages: chat.messages,
-      replyingTo: chat.replyingTo,
-      typing: presence.typing,
-      localPendingReplies: sup.localPendingReplies,
-      localApprovals: sup.localApprovals,
-    },
-    conversationId,
-    incoming,
-  );
-  let messages = patch.messages;
-  if (resolveAckArgs && messages) {
-    messages = {
-      ...messages,
-      [conversationId]: resolveAck(
-        messages[conversationId] ?? [],
-        resolveAckArgs.clientMsgId,
-        resolveAckArgs.real,
-      ),
-    };
-  }
-  chatStore.setState({
-    ...(messages !== undefined ? { messages } : {}),
-    ...(patch.conversations !== undefined ? { conversations: patch.conversations } : {}),
-    ...(patch.replyingTo !== undefined ? { replyingTo: patch.replyingTo } : {}),
-  });
-  if (conversationId in presence.typing && patch.typing !== undefined) {
-    presenceStore.setState({ typing: patch.typing });
-  }
-  if (patch.localPendingReplies !== undefined || patch.localApprovals !== undefined) {
-    supervisorStore.setState({
-      ...(patch.localPendingReplies !== undefined
-        ? { localPendingReplies: patch.localPendingReplies }
-        : {}),
-      ...(patch.localApprovals !== undefined ? { localApprovals: patch.localApprovals } : {}),
-    });
-  }
-}
-
 /** 会话不再可访问（refresh 403/404）：丢弃本地消息缓存与滚动状态 */
 export function dropConversationCache(
   s: Pick<ChatState, "messages" | "hasMore" | "historyLoaded"> & Pick<PresenceState, "typing">,
@@ -782,19 +684,6 @@ export function dropConversationCache(
   const typing = { ...s.typing };
   delete typing[convId];
   return { messages, hasMore, historyLoaded, typing };
-}
-
-export function dropConversationCacheToStores(convId: string): void {
-  chatStore.setState((s) => {
-    const messages = { ...s.messages };
-    delete messages[convId];
-    const hasMore = { ...s.hasMore };
-    delete hasMore[convId];
-    const historyLoaded = { ...s.historyLoaded };
-    delete historyLoaded[convId];
-    return { messages, hasMore, historyLoaded };
-  });
-  clearTypingForConv(convId);
 }
 
 /**
@@ -815,26 +704,6 @@ export function applyGroupLeft(
     ...(s.activeConv === convId ? { activeConv: null } : {}),
     ...(s.pendingJump?.convId === convId ? { pendingJump: null } : {}),
   };
-}
-
-export function applyGroupLeftToStores(convId: string): void {
-  chatStore.setState((s) => {
-    const messages = { ...s.messages };
-    delete messages[convId];
-    const hasMore = { ...s.hasMore };
-    delete hasMore[convId];
-    const historyLoaded = { ...s.historyLoaded };
-    delete historyLoaded[convId];
-    return {
-      messages,
-      hasMore,
-      historyLoaded,
-      conversations: s.conversations.filter((c) => c.id !== convId),
-      ...(s.activeConv === convId ? { activeConv: null } : {}),
-      ...(s.pendingJump?.convId === convId ? { pendingJump: null } : {}),
-    };
-  });
-  clearTypingForConv(convId);
 }
 
 export function applyApprovalUpdated(
@@ -918,38 +787,6 @@ export function applyApprovalUpdated(
     ...(localApprovals !== s.localApprovals ? { localApprovals } : {}),
     ...(subagentRuns !== s.subagentRuns ? { subagentRuns } : {}),
   };
-}
-
-export function applyApprovalUpdatedToStores(
-  convId: string,
-  messageId: string | null | undefined,
-  approval: SupervisorApprovalView,
-): void {
-  const chat = chatStore.getState();
-  const sup = supervisorStore.getState();
-  const patch = applyApprovalUpdated(
-    {
-      messages: chat.messages,
-      conversations: chat.conversations,
-      localApprovals: sup.localApprovals,
-      subagentRuns: sup.subagentRuns,
-    },
-    convId,
-    messageId,
-    approval,
-  );
-  if (patch.messages !== undefined || patch.conversations !== undefined) {
-    chatStore.setState({
-      ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
-      ...(patch.conversations !== undefined ? { conversations: patch.conversations } : {}),
-    });
-  }
-  if (patch.localApprovals !== undefined || patch.subagentRuns !== undefined) {
-    supervisorStore.setState({
-      ...(patch.localApprovals !== undefined ? { localApprovals: patch.localApprovals } : {}),
-      ...(patch.subagentRuns !== undefined ? { subagentRuns: patch.subagentRuns } : {}),
-    });
-  }
 }
 
 export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<AppState> {
@@ -1099,77 +936,6 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
   }
 }
 
-export function applyLocalHostEventToStores(ev: HostBridgeEvent): void {
-  switch (ev.type) {
-    case "host_status": {
-      if (!ev.host_id) return;
-      acpStore.setState((s) =>
-        s.acpHosts.some((h) => h.id === ev.host_id && h.online !== ev.online)
-          ? {
-              acpHosts: s.acpHosts.map((h) =>
-                h.id === ev.host_id ? { ...h, online: ev.online } : h,
-              ),
-            }
-          : {},
-      );
-      supervisorStore.setState((s) =>
-        s.supervisors.some((sup) => sup.host_id === ev.host_id && sup.host_online !== ev.online)
-          ? {
-              supervisors: s.supervisors.map((sup) =>
-                sup.host_id === ev.host_id ? { ...sup, host_online: ev.online } : sup,
-              ),
-            }
-          : {},
-      );
-      return;
-    }
-    case "supervisor_step":
-      supervisorStore.setState((s) => applySupervisorActivity(s, ev));
-      return;
-    case "supervisor_local_reply":
-    case "reply_status_updated":
-    case "message_id_bound":
-    case "subagent_upserted":
-    case "subagent_turn":
-    case "brain_run_upserted":
-    case "brain_event":
-    case "direct_session_upserted":
-    case "direct_turn": {
-      const patch = applyLocalHostEvent(getState(), ev);
-      // These events only mutate supervisorStore keys.
-      const supPatch: Partial<SupervisorState> = {};
-      let hasSup = false;
-      for (const k of Object.keys(patch) as Array<keyof SupervisorState>) {
-        if (SUPERVISOR_KEYS.has(k)) {
-          (supPatch as Record<string, unknown>)[k] = patch[k];
-          hasSup = true;
-        }
-      }
-      if (hasSup) supervisorStore.setState(supPatch);
-      return;
-    }
-    case "approval_created":
-    case "approval_updated": {
-      const patch = applyLocalHostEvent(getState(), ev);
-      if (patch.messages !== undefined || patch.conversations !== undefined) {
-        chatStore.setState({
-          ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
-          ...(patch.conversations !== undefined ? { conversations: patch.conversations } : {}),
-        });
-      }
-      if (patch.localApprovals !== undefined || patch.subagentRuns !== undefined) {
-        supervisorStore.setState({
-          ...(patch.localApprovals !== undefined ? { localApprovals: patch.localApprovals } : {}),
-          ...(patch.subagentRuns !== undefined ? { subagentRuns: patch.subagentRuns } : {}),
-        });
-      }
-      return;
-    }
-    default:
-      return;
-  }
-}
-
 export function applyAcpEvent(s: AppState, event: string, raw: unknown): Partial<AppState> {
   const data = (raw ?? {}) as Record<string, unknown>;
   switch (event) {
@@ -1214,72 +980,5 @@ export function applyAcpEvent(s: AppState, event: string, raw: unknown): Partial
     }
     default:
       return applyAcpOnlyEvent(s, event, data);
-  }
-}
-
-export function applyAcpEventToStores(event: string, raw: unknown): void {
-  const data = (raw ?? {}) as Record<string, unknown>;
-  switch (event) {
-    case "host_grants_updated": {
-      const hostId = String(data.host_id ?? "");
-      const grants = data.grants as HostGrantView[] | undefined;
-      if (!hostId || !Array.isArray(grants)) return;
-      supervisorStore.setState((s) => ({
-        hostGrants: { ...s.hostGrants, [hostId]: grants },
-      }));
-      return;
-    }
-    case "supervisor_upserted": {
-      const sup = data.supervisor as SupervisorView | undefined;
-      if (!sup?.bot_user_id) return;
-      supervisorStore.setState((s) => ({
-        supervisors: upsertSupervisor(s.supervisors ?? [], sup),
-      }));
-      acpStore.setState((s) =>
-        s.acpHosts.some((h) => h.id === sup.host_id)
-          ? {
-              acpHosts: s.acpHosts.map((h) =>
-                h.id === sup.host_id
-                  ? {
-                      ...h,
-                      supervisor: {
-                        bot_user_id: sup.bot_user_id,
-                        username: sup.username,
-                        display_name: sup.display_name,
-                        driver_kind: sup.driver_kind,
-                        disabled: Boolean(sup.disabled_at),
-                      },
-                    }
-                  : h,
-              ),
-            }
-          : {},
-      );
-      return;
-    }
-    case "supervisor_deleted": {
-      const botUserId = String(data.bot_user_id ?? "");
-      const hostId = String(data.host_id ?? "");
-      supervisorStore.setState((s) => ({
-        supervisors: (s.supervisors ?? []).filter((x) => x.bot_user_id !== botUserId),
-      }));
-      acpStore.setState((s) =>
-        s.acpHosts.some(
-          (h) => (hostId && h.id === hostId) || h.supervisor?.bot_user_id === botUserId,
-        )
-          ? {
-              acpHosts: s.acpHosts.map((h) =>
-                (hostId && h.id === hostId) || h.supervisor?.bot_user_id === botUserId
-                  ? { ...h, supervisor: null }
-                  : h,
-              ),
-            }
-          : {},
-      );
-      return;
-    }
-    default:
-      acpStore.setState((s) => applyAcpOnlyEvent(s, event, data));
-      return;
   }
 }

@@ -1,5 +1,5 @@
+import type { StateCreator } from "zustand";
 import type { ConversationView, FriendView, RequestsView } from "../types";
-import { createStore } from "./createStore";
 
 export interface ContactsState {
   friends: FriendView[];
@@ -7,15 +7,20 @@ export interface ContactsState {
   requests: RequestsView;
 }
 
-const initialContactsState = (): ContactsState => ({
+export const initialContactsState = (): ContactsState => ({
   friends: [],
   friendsLoaded: false,
   requests: { incoming: [], outgoing: [] },
 });
 
-export const contactsStore = createStore<ContactsState>(initialContactsState);
-
-export const useContactsStore = contactsStore.useStore;
+export function createContactsSlice<S extends ContactsState>(): StateCreator<
+  S,
+  [],
+  [],
+  ContactsState
+> {
+  return () => initialContactsState();
+}
 
 export function isReadonlyDm(
   conv: ConversationView,

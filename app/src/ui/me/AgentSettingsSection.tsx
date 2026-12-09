@@ -13,10 +13,8 @@ import {
   unpairLocalHost,
 } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
-import { acpStore, applyAcpBootstrap } from "../../stores/acpStore";
-import { authShellStore } from "../../stores/authShellStore";
-import { shallowEqual } from "../../stores/createStore";
-import { supervisorStore } from "../../stores/supervisorStore";
+import { useShallow } from "zustand/react/shallow";
+import { applyAcpBootstrap, setState, useAppStore } from "../../store";
 import type {
   AcpHost,
   AcpPermissionPolicy,
@@ -91,21 +89,15 @@ function formatEnvLines(env?: Record<string, string> | null): string {
 }
 
 export default function AgentSettingsSection() {
-  const { acpHosts, acpLoaded, acpSettings } = acpStore.useStore(
-    (s) => ({
-      acpHosts: s.acpHosts,
-      acpLoaded: s.acpLoaded,
-      acpSettings: s.acpSettings,
-    }),
-    shallowEqual,
-  );
-  const { localAgents, localProjects, subagentIdentities } = supervisorStore.useStore(
-    (s) => ({
-      localAgents: s.localAgents,
-      localProjects: s.localProjects,
-      subagentIdentities: s.subagentIdentities,
-    }),
-    shallowEqual,
+  const s = useAppStore(
+    useShallow((st) => ({
+      acpHosts: st.acpHosts,
+      acpLoaded: st.acpLoaded,
+      acpSettings: st.acpSettings,
+      localAgents: st.localAgents,
+      localProjects: st.localProjects,
+      subagentIdentities: st.subagentIdentities,
+    })),
   );
   const idPrefix = useId();
   const desktop = isDesktopShell();
@@ -150,7 +142,7 @@ export default function AgentSettingsSection() {
     if (!desktop) return;
     try {
       const list = await hostBridge.listAgents();
-      supervisorStore.setState({ localAgents: list });
+      setState({ localAgents: list });
     } catch {}
   }, [desktop]);
 
@@ -168,17 +160,17 @@ export default function AgentSettingsSection() {
   }, [desktop, reloadLocalAgents]);
 
   useEffect(() => {
-    if (!acpLoaded) {
+    if (!s.acpLoaded) {
       void acp
         .bootstrap({ includeTurns: false })
-        .then((bs) => acpStore.setState((cur) => applyAcpBootstrap(cur, bs)))
+        .then((bs) => setState((cur) => applyAcpBootstrap(cur, bs)))
         .catch(() => {});
     }
     void supervisors
       .list()
-      .then((list) => supervisorStore.setState({ supervisors: list }))
+      .then((list) => setState({ supervisors: list }))
       .catch(() => {});
-  }, [acpLoaded]);
+  }, [s.acpLoaded]);
 
   const setPolicy = async (policy: AcpPermissionPolicy) => {
     setErr("");
@@ -201,10 +193,10 @@ export default function AgentSettingsSection() {
         setLocalPolicyBusy(false);
       }
     }
-    acpStore.setState({ acpSettings: { default_permission: policy } });
+    setState({ acpSettings: { default_permission: policy } });
     try {
       const saved = await acp.updateSettings(policy);
-      acpStore.setState({ acpSettings: saved });
+      setState({ acpSettings: saved });
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存默认策略失败");
     }
@@ -213,12 +205,12 @@ export default function AgentSettingsSection() {
   useEffect(() => {
     if (!pairCode || pairCode.pairedHostName) return;
     const base = new Set(pairCode.baseHostIds);
-    const added = acpHosts.find((h) => !base.has(h.id));
+    const added = s.acpHosts.find((h) => !base.has(h.id));
     if (!added) return;
     setPairCode((prev) =>
       prev && prev.code === pairCode.code ? { ...prev, pairedHostName: added.name } : prev,
     );
-  }, [acpHosts, pairCode]);
+  }, [s.acpHosts, pairCode]);
 
   useEffect(() => {
     if (!pairCode?.pairedHostName) return;
@@ -238,7 +230,7 @@ export default function AgentSettingsSection() {
       setPairCode({
         code: res.code,
         expiresIn: res.expires_in,
-        baseHostIds: acpHosts.map((h) => h.id),
+        baseHostIds: s.acpHosts.map((h) => h.id),
       });
     } catch (e) {
       setErr(e instanceof Error ? e.message : "生成配对码失败");
@@ -305,7 +297,7 @@ export default function AgentSettingsSection() {
     setErr("");
     try {
       const prev = editingAgentId
-        ? localAgents.find((a) => a.id === editingAgentId) ?? null
+        ? s.localAgents.find((a) => a.id === editingAgentId) ?? null
         : null;
       const pi = isPiPreset(newPreset, newCmd);
       const trimmedModel = newModel.trim();
@@ -323,7 +315,7 @@ export default function AgentSettingsSection() {
         supports_mcp: !pi,
         supports_supervisor: !pi,
       });
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         localAgents: prev
           ? cur.localAgents.map((a) => (a.id === saved.id ? saved : a))
           : [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
@@ -372,7 +364,7 @@ export default function AgentSettingsSection() {
         default_model: nextDefault,
         model_options: mergedModels,
       });
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
       }));
       setInfoMsg(
@@ -399,7 +391,7 @@ export default function AgentSettingsSection() {
         model_options: modelOptions,
         default_model: defaultModel,
       });
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
       }));
     } catch (e) {
@@ -432,7 +424,7 @@ export default function AgentSettingsSection() {
     }
     try {
       await hostBridge.deleteAgent(ag.id);
-      supervisorStore.setState((cur) => ({
+      setState((cur) => ({
         localAgents: cur.localAgents.filter((a) => a.id !== ag.id),
       }));
     } catch (e) {
@@ -451,10 +443,8 @@ export default function AgentSettingsSection() {
     }
     try {
       await acp.deleteHost(hostId);
-      acpStore.setState((cur) => ({
+      setState((cur) => ({
         acpHosts: cur.acpHosts.filter((h) => h.id !== hostId),
-      }));
-      supervisorStore.setState((cur) => ({
         supervisors: cur.supervisors.filter((x) => x.host_id !== hostId),
       }));
     } catch (e) {
@@ -471,7 +461,7 @@ export default function AgentSettingsSection() {
       setPairStatus(next);
       setInfoMsg("本机已配对独立宿主凭据，切换聊天账号不会断开连接。");
       const bs = await acp.bootstrap({ includeTurns: false }).catch(() => null);
-      if (bs) acpStore.setState((cur) => applyAcpBootstrap(cur, bs));
+      if (bs) setState((cur) => applyAcpBootstrap(cur, bs));
     } catch (e) {
       setErr(e instanceof Error ? e.message : "配对本机宿主失败");
     } finally {
@@ -525,7 +515,7 @@ export default function AgentSettingsSection() {
     setErr("");
     try {
       const { conversation_id } = await supervisors.openDm(botUserId);
-      authShellStore.setState({ tab: "chats" });
+      setState({ tab: "chats" });
       openConversation(conversation_id);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "打开主管私聊失败");
@@ -551,7 +541,7 @@ export default function AgentSettingsSection() {
 
         <div className="agent-policy-grid">
           {GLOBAL_POLICIES.map((p) => {
-            const isActive = acpSettings.default_permission === p.v;
+            const isActive = s.acpSettings.default_permission === p.v;
             const degraded = desktop && p.v === "allow_all" && !localAllowAll;
             return (
               <button
@@ -644,10 +634,10 @@ export default function AgentSettingsSection() {
                   void setLocalAllowAll(next)
                     .then(async (v) => {
                       setLocalAllowAllState(v.allow_all_local);
-                      if (!v.allow_all_local && acpSettings.default_permission === "allow_all") {
-                        acpStore.setState({ acpSettings: { default_permission: "auto_read" } });
+                      if (!v.allow_all_local && s.acpSettings.default_permission === "allow_all") {
+                        setState({ acpSettings: { default_permission: "auto_read" } });
                         const saved = await acp.updateSettings("auto_read").catch(() => null);
-                        if (saved) acpStore.setState({ acpSettings: saved });
+                        if (saved) setState({ acpSettings: saved });
                         setInfoMsg("已关闭本机全局放行，默认策略已同步切回 Auto Safe。");
                       }
                     })
@@ -841,7 +831,7 @@ export default function AgentSettingsSection() {
             </div>
           )}
 
-          {localAgents.length === 0 ? (
+          {s.localAgents.length === 0 ? (
             <div className="empty-state" style={{ padding: "20px 16px" }}>
               <CpuIcon size={26} />
               <div className="empty-title">尚未配置本机 Agent</div>
@@ -851,7 +841,7 @@ export default function AgentSettingsSection() {
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {localAgents.map((ag) => {
+              {s.localAgents.map((ag) => {
                 const pm = presetMeta(ag.preset);
                 const pi = !ag.supports_mcp || isPiPreset(ag.preset);
                 return (
@@ -1082,7 +1072,7 @@ export default function AgentSettingsSection() {
           );
         })()}
 
-        {acpHosts.length === 0 ? (
+        {s.acpHosts.length === 0 ? (
           <div className="empty-state" style={{ padding: "24px 16px" }}>
             <CpuIcon size={28} />
             <div className="empty-title">还没有已接入的机器节点</div>
@@ -1094,7 +1084,7 @@ export default function AgentSettingsSection() {
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {acpHosts.map((h) => {
+            {s.acpHosts.map((h) => {
               const open = !collapsedHosts.has(h.id);
               const isOwner = hostRoleRank(h.my_role) >= 3;
               const isLocal = isLocalAcpHost(h.id);
@@ -1233,7 +1223,7 @@ export default function AgentSettingsSection() {
                     <div className="host-group-body">
                       <div className="muted" style={{ paddingTop: 8, fontSize: 12.5 }}>
                         {isLocal
-                          ? `本机 SQLite 已登记 ${localAgents.length} 个 Agent、${subagentIdentities.length} 个子代理身份、${localProjects.length} 个项目。点击「${h.supervisor ? "主管配置" : "开启主管"}」管理身份、常用项目、定时巡检与审批规则。`
+                          ? `本机 SQLite 已登记 ${s.localAgents.length} 个 Agent、${s.subagentIdentities.length} 个子代理身份、${s.localProjects.length} 个项目。点击「${h.supervisor ? "主管配置" : "开启主管"}」管理身份、常用项目、定时巡检与审批规则。`
                           : "远端宿主节点的 Agent 命令、子代理身份与输出仅存储在该宿主的本地 SQLite 中；请直接与其机器主管对话或在对应桌面端配置。"}
                       </div>
                     </div>
@@ -1247,13 +1237,13 @@ export default function AgentSettingsSection() {
 
       {grantsHost && (
         <HostGrantsModal
-          host={acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
+          host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
           onClose={() => setGrantsHost(null)}
         />
       )}
       {supHost && (
         <SupervisorConfigModal
-          host={acpHosts.find((x) => x.id === supHost.id) ?? supHost}
+          host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
           onClose={() => setSupHost(null)}
         />
       )}

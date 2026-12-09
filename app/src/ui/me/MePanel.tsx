@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { auth } from "../../api";
 import { clearRecent } from "../../localCache";
-import { authShellStore, pushToast, useAuthShellStore } from "../../store";
+import { pushToast, setState, useAppStore } from "../../store";
 import { stopWs } from "../../ws";
 import SettingsShell from "../SettingsShell";
 import { BellIcon, BotIcon, CpuIcon, SlidersIcon, UserIcon } from "../icons";
@@ -60,14 +60,14 @@ export default function MePanel() {
 }
 
 function AccountSection() {
-  const me = useAuthShellStore((s) => s.me);
+  const me = useAppStore((s) => s.me);
   const [name, setName] = useState(me?.display_name ?? "");
   const [hint, setHint] = useState("");
 
   const save = async () => {
     try {
       const updated = await auth.updateMe(name.trim());
-      authShellStore.setState({ me: updated });
+      setState({ me: updated });
       setHint("已保存");
     } catch (e) {
       setHint(e instanceof Error ? e.message : "保存失败");

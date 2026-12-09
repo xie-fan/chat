@@ -1,18 +1,16 @@
 import { useEffect, useState } from "react";
 import { convs } from "../../api";
+import { useShallow } from "zustand/react/shallow";
 import {
   absorbAvatarUsers,
-  applyGroupLeftToStores,
+  applyGroupLeft,
   applyPrefUpdate,
-  authShellStore,
-  chatStore,
   convAvatarText,
   convTitle,
   isMuted,
   isPinned,
-  useAuthShellStore,
-  useContactsStore,
-  usePresenceStore,
+  setState,
+  useAppStore,
 } from "../../store";
 import type {
   AttachmentView,
@@ -38,9 +36,9 @@ export default function GroupInfo({
   /** V2 P3-1：文件与图片页签里点缩略图或文件条目 → 外层预览弹窗 */
   onPreview?: (att: AttachmentView, m?: MessageView) => void;
 }) {
-  const me = useAuthShellStore((s) => s.me);
-  const friends = useContactsStore((s) => s.friends);
-  const online = usePresenceStore((s) => s.online);
+  const { me, friends, online } = useAppStore(
+    useShallow((s) => ({ me: s.me, friends: s.friends, online: s.online })),
+  );
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [tab, setTab] = useState<"info" | "media">("info");
   const [renaming, setRenaming] = useState(false);
@@ -62,8 +60,8 @@ export default function GroupInfo({
     if (!isGroup) return;
     const [d, l] = await Promise.all([convs.detail(conv.id), convs.list()]);
     setDetail(d);
-    chatStore.setState({ conversations: l });
-    authShellStore.setState((cur) => ({
+    setState((cur) => ({
+      conversations: l,
       avatars: absorbAvatarUsers(cur.avatars, [
         ...d.members.map((m) => m.user),
         ...l.map((c) => c.peer),
@@ -88,7 +86,7 @@ export default function GroupInfo({
     setPrefBusy(true);
     try {
       const pref = await convs.setPref(conv.id, body);
-      chatStore.setState((cur) => applyPrefUpdate(cur, conv.id, pref));
+      setState((cur) => applyPrefUpdate(cur, conv.id, pref));
     } catch (e) {
       showErr(e);
     } finally {
@@ -137,7 +135,7 @@ export default function GroupInfo({
       showErr(e);
       return;
     }
-    applyGroupLeftToStores(conv.id);
+    setState((cur) => applyGroupLeft(cur, conv.id));
     onClose();
   };
 

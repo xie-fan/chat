@@ -10,14 +10,14 @@ import {
   switchToAccount,
   type SavedAccount,
 } from "../../api";
-import { useAuthShellStore } from "../../store";
+import { useAppStore } from "../../store";
 import Avatar from "../Avatar";
 import { confirmDialog } from "../Modal";
 import { PlusIcon, TrashIcon, XIcon } from "../icons";
 
 /** 账号与安全页的多账号切换卡片：支持同站或跨服务器添加多个账号，一键秒切。 */
 export default function AccountSwitcherCard() {
-  const me = useAuthShellStore((s) => s.me);
+  const me = useAppStore((s) => s.me);
   const [accounts, setAccounts] = useState<SavedAccount[]>(() => savedAccounts());
   const curId = currentAccountId();
   const [modalOpen, setModalOpen] = useState(false);

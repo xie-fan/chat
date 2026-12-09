@@ -1,3 +1,4 @@
+import type { StateCreator } from "zustand";
 import type {
   AcpActivityPhase,
   AcpActivityState,
@@ -11,7 +12,6 @@ import type {
   AcpUsageStats,
   AcpWorkspace,
 } from "../types";
-import { createStore } from "./createStore";
 
 export interface AcpState {
   /** ACP Agent 工作区状态 */
@@ -29,7 +29,7 @@ export interface AcpState {
   acpTurnsLoaded: Record<string, boolean>;
 }
 
-const initialAcpState = (): AcpState => ({
+export const initialAcpState = (): AcpState => ({
   acpSettings: { default_permission: "auto_read" },
   acpHosts: [],
   acpAgents: [],
@@ -43,9 +43,9 @@ const initialAcpState = (): AcpState => ({
   acpTurnsLoaded: {},
 });
 
-export const acpStore = createStore<AcpState>(initialAcpState);
-
-export const useAcpStore = acpStore.useStore;
+export function createAcpSlice<S extends AcpState>(): StateCreator<S, [], [], AcpState> {
+  return () => initialAcpState();
+}
 
 // ---------- ACP Workspace 状态归并与选择器 ----------
 

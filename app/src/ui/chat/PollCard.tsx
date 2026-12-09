@@ -2,10 +2,11 @@ import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, msgs, polls, session } from "../../api";
 import {
-  applyRefreshedToStores,
-  applyUpdatedMessageToStores,
-  chatStore,
-  useAuthShellStore,
+  applyRefreshed,
+  applyUpdatedMessage,
+  getState,
+  setState,
+  useAppStore,
 } from "../../store";
 import type { ConversationView, MemberView, MessageView } from "../../types";
 
@@ -41,7 +42,7 @@ export default function PollCard({
   setBusy: (v: boolean) => void;
   onErr: (msg: string | null) => void;
 }) {
-  const me = useAuthShellStore((s) => s.me);
+  const me = useAppStore((s) => s.me);
   const p = m.poll;
   const gen = session();
   const owner = useRef<object | null>(null);
@@ -54,10 +55,10 @@ export default function PollCard({
     return () => { if (owner.current === token) owner.current = null; };
   }, [m.id, conv.id, gen]);
 
-  const current = (token: object | null) => token != null && owner.current === token && gen === session() && chatStore.getState().activeConv === conv.id;
+  const current = (token: object | null) => token != null && owner.current === token && gen === session() && getState().activeConv === conv.id;
   const refresh = async (token: object | null) => {
     const page = await msgs.refresh(conv.id, [m.id]);
-    if (current(token)) applyRefreshedToStores(conv.id, page.messages);
+    if (current(token)) setState((st) => applyRefreshed(st, conv.id, page.messages));
   };
   useEffect(() => {
     if (!p?.expires_at || p.expired || p.closed_at) return;
@@ -90,7 +91,7 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.vote(m.id, ids, newClientId());
-      if (current(token)) applyUpdatedMessageToStores(v);
+      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
       if (!current(token)) return;
       if (e instanceof ApiError && e.status === 409) {
@@ -122,7 +123,7 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.close(m.id, newClientId());
-      if (current(token)) applyUpdatedMessageToStores(v);
+      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
       if (!current(token)) return;
       if (e instanceof ApiError && e.status === 409) await refresh(token).catch(() => {});

@@ -2,9 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { supervisors as supervisorsApi } from "../../api";
 import { hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
-import { chatStore } from "../../stores/chatStore";
-import { shallowEqual } from "../../stores/createStore";
-import { supervisorStore } from "../../stores/supervisorStore";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type {
   AcpDiffItem,
   AcpTurn,
@@ -212,26 +211,16 @@ export default function SubagentDrawer({
   onOpenConfig,
   onClose,
 }: SubagentDrawerProps) {
-  const {
-    supervisors,
-    brainRuns: liveBrainRuns,
-    brainEvents,
-    subagentRuns,
-    subagentTurns,
-    supervisorActivity,
-  } = supervisorStore.useStore(
-    (s) => ({
-      supervisors: s.supervisors,
-      brainRuns: s.brainRuns,
-      brainEvents: s.brainEvents,
-      subagentRuns: s.subagentRuns,
-      subagentTurns: s.subagentTurns,
-      supervisorActivity: s.supervisorActivity,
-    }),
-    shallowEqual,
-  );
-  const convMessages = chatStore.useStore((s) =>
-    conversationId ? s.messages[conversationId] : undefined,
+  const s = useAppStore(
+    useShallow((st) => ({
+      supervisors: st.supervisors,
+      brainRuns: st.brainRuns,
+      brainEvents: st.brainEvents,
+      subagentRuns: st.subagentRuns,
+      subagentTurns: st.subagentTurns,
+      supervisorActivity: st.supervisorActivity,
+      messages: st.messages,
+    })),
   );
   const titleId = useId();
   const followupInputId = useId();
@@ -244,9 +233,9 @@ export default function SubagentDrawer({
     () =>
       supervisor ??
       (resolvedHostId
-        ? supervisors.find((x) => x.host_id === resolvedHostId) ?? null
+        ? s.supervisors.find((x) => x.host_id === resolvedHostId) ?? null
         : null),
-    [supervisor, resolvedHostId, supervisors],
+    [supervisor, resolvedHostId, s.supervisors],
   );
   const isLocal = isLocalAcpHost(resolvedHostId);
   const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
@@ -305,7 +294,7 @@ export default function SubagentDrawer({
 
   const upsertRuns = useCallback((runs: SubagentRunView[]) => {
     if (runs.length === 0) return;
-    supervisorStore.setState((cur) => {
+    setState((cur) => {
       const map = new Map(cur.subagentRuns.map((r) => [r.id, r]));
       for (const r of runs) map.set(r.id, r);
       const next = Array.from(map.values()).sort(
@@ -384,7 +373,7 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           upsertRuns([detail.run]);
-          supervisorStore.setState((cur) => ({
+          setState((cur) => ({
             subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
           }));
         } else if (resolvedSup) {
@@ -398,7 +387,7 @@ export default function SubagentDrawer({
           );
           setRemoteOffline(false);
           upsertRuns([detail.run]);
-          supervisorStore.setState((cur) => ({
+          setState((cur) => ({
             subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
           }));
         }
@@ -426,7 +415,7 @@ export default function SubagentDrawer({
     if (!selectedRunId) return;
     void loadRunDetail(selectedRunId);
     if (!isLocal && resolvedHostId && hostOnline) {
-      const existing = supervisorStore.getState().subagentTurns[selectedRunId] ?? [];
+      const existing = s.subagentTurns[selectedRunId] ?? [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
       subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
       return () => unsubscribeSubagentRun(resolvedHostId, selectedRunId);
@@ -439,28 +428,28 @@ export default function SubagentDrawer({
   const mergedBrainRuns = useMemo(() => {
     const map = new Map<string, BrainRunDetailView>();
     for (const r of brainRuns) map.set(r.id, r);
-    for (const r of liveBrainRuns) {
+    for (const r of s.brainRuns) {
       if (conversationId && r.conversation_id !== conversationId) continue;
       const prev = map.get(r.id);
       map.set(r.id, {
         ...prev,
         ...r,
-        events: brainEvents[r.id] ?? prev?.events ?? [],
+        events: s.brainEvents[r.id] ?? prev?.events ?? [],
       });
     }
     return Array.from(map.values()).sort(
       (a, b) => Date.parse(b.started_at) - Date.parse(a.started_at),
     );
-  }, [brainRuns, liveBrainRuns, brainEvents, conversationId]);
+  }, [brainRuns, s.brainRuns, s.brainEvents, conversationId]);
 
   const scopedRuns = useMemo(() => {
-    return subagentRuns.filter((r) => {
+    return s.subagentRuns.filter((r) => {
       if (conversationId && r.conversation_id && r.conversation_id !== conversationId) {
         return false;
       }
       return true;
     });
-  }, [subagentRuns, conversationId]);
+  }, [s.subagentRuns, conversationId]);
 
   const filteredRuns = useMemo(() => {
     return scopedRuns.filter((r) => {
@@ -471,11 +460,11 @@ export default function SubagentDrawer({
   }, [scopedRuns, filter]);
 
   const selectedRun = useMemo(
-    () => (selectedRunId ? subagentRuns.find((r) => r.id === selectedRunId) ?? null : null),
-    [subagentRuns, selectedRunId],
+    () => (selectedRunId ? s.subagentRuns.find((r) => r.id === selectedRunId) ?? null : null),
+    [s.subagentRuns, selectedRunId],
   );
   const selectedTurns: AcpTurn[] = useMemo(() => {
-    const raw = selectedRunId ? subagentTurns[selectedRunId] ?? [] : [];
+    const raw = selectedRunId ? s.subagentTurns[selectedRunId] ?? [] : [];
     if (!selectedRun || isSubagentActive(selectedRun.status)) return raw;
     const settledStatus =
       selectedRun.status === "completed"
@@ -491,7 +480,7 @@ export default function SubagentDrawer({
         ? { ...t, status: t.role === "permission" ? "cancelled" : settledStatus }
         : t,
     );
-  }, [subagentTurns, selectedRunId, selectedRun]);
+  }, [s.subagentTurns, selectedRunId, selectedRun]);
   const groupedTurns = useMemo(() => groupTurnsForDisplay(selectedTurns), [selectedTurns]);
   const diffItems = useMemo(() => extractDiffItems(selectedRun?.diff), [selectedRun?.diff]);
   const effectiveDrawerCssWidth = useMemo(() => {
@@ -556,12 +545,12 @@ export default function SubagentDrawer({
     () => scopedRuns.filter((r) => isSubagentActive(r.status)).length,
     [scopedRuns],
   );
-  const currentStep = conversationId ? supervisorActivity[conversationId] ?? null : null;
+  const currentStep = conversationId ? s.supervisorActivity[conversationId] ?? null : null;
 
   // 远端模式：当会话内出现新的 subagent_refs / 审批关联 run_id 或状态变化时自动刷新子代理列表，无需手动点刷新
   const convSyncSig = useMemo(() => {
     if (!conversationId) return "";
-    const list = convMessages ?? [];
+    const list = s.messages[conversationId] ?? [];
     const tokens: string[] = [];
     for (let i = Math.max(0, list.length - 40); i < list.length; i++) {
       const m = list[i];
@@ -576,7 +565,7 @@ export default function SubagentDrawer({
       tokens.push(`step:${currentStep.run_id}:${currentStep.phase}`);
     }
     return tokens.join("|");
-  }, [conversationId, convMessages, currentStep?.run_id, currentStep?.phase]);
+  }, [conversationId, s.messages, currentStep?.run_id, currentStep?.phase]);
 
   useEffect(() => {
     if (isLocal || !hostOnline || topTab !== "subagents" || !convSyncSig) return;

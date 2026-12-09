@@ -1,14 +1,7 @@
 import { useMemo, useState } from "react";
 import { auth, friends } from "../api";
-import {
-  authShellStore,
-  chatStore,
-  contactsStore,
-  shallowEqual,
-  useChatStore,
-  useContactsStore,
-  usePresenceStore,
-} from "../store";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../store";
 import type { FriendView, UserPublic } from "../types";
 import { openConversation } from "../ws";
 import Avatar from "./Avatar";
@@ -82,16 +75,18 @@ export function FoundUserRow({
 
 export async function reloadContacts() {
   const [f, r] = await Promise.all([friends.list(), friends.requests()]);
-  contactsStore.setState({ friends: f, friendsLoaded: true, requests: r });
+  setState({ friends: f, friendsLoaded: true, requests: r });
 }
 
 export default function ContactsPanel() {
-  const conversations = useChatStore((s) => s.conversations);
-  const { friends: friendList, requests } = useContactsStore(
-    (s) => ({ friends: s.friends, requests: s.requests }),
-    shallowEqual,
+  const { conversations, friends: friendList, requests, online } = useAppStore(
+    useShallow((s) => ({
+      conversations: s.conversations,
+      friends: s.friends,
+      requests: s.requests,
+      online: s.online,
+    })),
   );
-  const online = usePresenceStore((s) => s.online);
   const [q, setQ] = useState("");
   const [results, setResults] = useState<UserPublic[] | null>(null);
   const [picked, setPicked] = useState<UserPublic | null>(null);
@@ -136,8 +131,7 @@ export default function ContactsPanel() {
     const c = conversations.find((x) => x.kind === "dm" && x.peer?.id === u.id);
     if (c) openConversation(c.id);
     else {
-      chatStore.setState({ activeConv: null });
-      authShellStore.setState({ tab: "chats" });
+      setState({ activeConv: null, tab: "chats" });
     }
   };
 

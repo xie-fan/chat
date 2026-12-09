@@ -1,12 +1,8 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, msgs as msgsApi, session } from "../../api";
-import {
-  applyLiveMessageToStores,
-  convTitle,
-  useChatStore,
-  useContactsStore,
-} from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { applyLiveMessage, convTitle, setState, useAppStore } from "../../store";
 import type { MessageView } from "../../types";
 import { forwardTargets } from "./forwardTargets";
 import { Z } from "./layers";
@@ -63,8 +59,9 @@ export default function ForwardModal({
   submit?: { title: string; run: (targets: string[]) => Promise<void> };
   onClose: () => void;
 }) {
-  const conversations = useChatStore((s) => s.conversations);
-  const friends = useContactsStore((s) => s.friends);
+  const { conversations, friends } = useAppStore(
+    useShallow((s) => ({ conversations: s.conversations, friends: s.friends })),
+  );
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [err, setErr] = useState("");
@@ -126,7 +123,11 @@ export default function ForwardModal({
       // 成功目标立即并入本地（广播帧到达时按 id 去重，无闪烁）
       const oks = resp.results.filter((r) => r.ok && r.message);
       if (oks.length > 0) {
-        for (const r of oks) applyLiveMessageToStores(r.message!);
+        setState((st) => {
+          let cur = st;
+          for (const r of oks) cur = { ...cur, ...applyLiveMessage(cur, r.message!) };
+          return cur;
+        });
       }
       const byId = new Map(conversations.map((c) => [c.id, c]));
       const fails = resp.results

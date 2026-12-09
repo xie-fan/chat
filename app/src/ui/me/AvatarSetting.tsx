@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { auth } from "../../api";
 import { cropAvatarFile } from "../../avatar";
-import { authShellStore, useAuthShellStore } from "../../store";
+import { setState, useAppStore } from "../../store";
 import Avatar from "../Avatar";
 
 /** 「我」页头像：点击选图 → 预览 → 确认上传，或移除。 */
 export default function AvatarSetting() {
-  const me = useAuthShellStore((s) => s.me);
+  const me = useAppStore((s) => s.me);
   const inputRef = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -48,7 +48,7 @@ export default function AvatarSetting() {
     setErr("");
     try {
       const me = await auth.uploadAvatar(blob);
-      authShellStore.setState({ me });
+      setState({ me });
       clearPreview();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "上传失败");
@@ -62,7 +62,7 @@ export default function AvatarSetting() {
     setErr("");
     try {
       const me = await auth.removeAvatar();
-      authShellStore.setState({ me });
+      setState({ me });
       clearPreview();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "移除失败");

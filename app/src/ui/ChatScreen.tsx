@@ -1,16 +1,13 @@
 import { useEffect, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
+import { useShallow } from "zustand/react/shallow";
 import {
-  authShellStore,
   dismissToast,
   isMuted,
   pendingAcpApprovalsCount,
-  shallowEqual,
-  useAcpStore,
-  useAuthShellStore,
-  useChatStore,
-  useContactsStore,
+  setState,
+  useAppStore,
 } from "../store";
 import {
   readThemeChoice,
@@ -39,19 +36,18 @@ import {
 import MePanel from "./me/MePanel";
 
 export default function ChatScreen() {
-  const { me, tab, wsReady, toasts } = useAuthShellStore(
-    (s) => ({ me: s.me, tab: s.tab, wsReady: s.wsReady, toasts: s.toasts }),
-    shallowEqual,
+  const { me, tab, wsReady, toasts } = useAppStore(
+    useShallow((s) => ({ me: s.me, tab: s.tab, wsReady: s.wsReady, toasts: s.toasts })),
   );
-  const totalUnread = useChatStore((s) =>
+  const totalUnread = useAppStore((s) =>
     s.conversations.reduce(
       (n, c) => (isMuted(c) && !c.has_mention ? n : n + c.unread_count),
       0,
     ),
   );
-  const pendingReq = useContactsStore((s) => s.requests.incoming.length);
+  const pendingReq = useAppStore((s) => s.requests.incoming.length);
   const desktop = isDesktopShell();
-  const pendingApprovals = useAcpStore((s) =>
+  const pendingApprovals = useAppStore((s) =>
     desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0,
   );
   const [isDark, setIsDark] = useState(() =>
@@ -79,7 +75,7 @@ export default function ChatScreen() {
 
   useEffect(() => {
     if (!desktop && tab === "agents") {
-      authShellStore.setState({ tab: "chats" });
+      setState({ tab: "chats" });
     }
   }, [desktop, tab]);
 
@@ -89,7 +85,7 @@ export default function ChatScreen() {
         <button
           type="button"
           className="rail-avatar-btn"
-          onClick={() => authShellStore.setState({ tab: "me" })}
+          onClick={() => setState({ tab: "me" })}
           title={me?.display_name || "个人设置"}
           style={{ border: "none", background: "transparent", padding: 0, cursor: "pointer" }}
         >
@@ -104,7 +100,7 @@ export default function ChatScreen() {
 
         <button
           className={`rail-btn${tab === "chats" ? " on" : ""}`}
-          onClick={() => authShellStore.setState({ tab: "chats" })}
+          onClick={() => setState({ tab: "chats" })}
           data-testid="rail-chats"
         >
           <ChatBubbleIcon />
@@ -116,7 +112,7 @@ export default function ChatScreen() {
 
         <button
           className={`rail-btn${tab === "contacts" ? " on" : ""}`}
-          onClick={() => authShellStore.setState({ tab: "contacts" })}
+          onClick={() => setState({ tab: "contacts" })}
           data-testid="rail-contacts"
         >
           <ContactsIcon />
@@ -127,7 +123,7 @@ export default function ChatScreen() {
         {desktop && (
           <button
             className={`rail-btn${tab === "agents" ? " on" : ""}`}
-            onClick={() => authShellStore.setState({ tab: "agents" })}
+            onClick={() => setState({ tab: "agents" })}
             data-testid="rail-agents"
             title="本机直连 Agent（仅桌面端）"
           >
@@ -141,7 +137,7 @@ export default function ChatScreen() {
 
         <button
           className={`rail-btn${tab === "me" ? " on" : ""}`}
-          onClick={() => authShellStore.setState({ tab: "me" })}
+          onClick={() => setState({ tab: "me" })}
           data-testid="rail-me"
         >
           <GearIcon />
@@ -151,7 +147,7 @@ export default function ChatScreen() {
         {me?.role === "admin" && (
           <button
             className={`rail-btn${tab === "admin" ? " on" : ""}`}
-            onClick={() => authShellStore.setState({ tab: "admin" })}
+            onClick={() => setState({ tab: "admin" })}
             data-testid="rail-admin"
           >
             <ShieldIcon />

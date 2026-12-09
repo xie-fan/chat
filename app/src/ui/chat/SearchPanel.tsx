@@ -1,13 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { searchApi } from "../../api";
 import type { SearchParams } from "../../api";
-import {
-  chatStore,
-  shallowEqual,
-  useAuthShellStore,
-  useChatStore,
-  useContactsStore,
-} from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type { MessageView } from "../../types";
 import { openConversation } from "../../ws";
 import Avatar from "../Avatar";
@@ -39,12 +34,14 @@ function dayAfter(d: string): string | undefined {
 }
 
 export default function SearchPanel({ q }: { q: string }) {
-  const me = useAuthShellStore((s) => s.me);
-  const { conversations, messages } = useChatStore(
-    (s) => ({ conversations: s.conversations, messages: s.messages }),
-    shallowEqual,
+  const { me, conversations, messages, friends } = useAppStore(
+    useShallow((s) => ({
+      me: s.me,
+      conversations: s.conversations,
+      messages: s.messages,
+      friends: s.friends,
+    })),
   );
-  const friends = useContactsStore((s) => s.friends);
   const [kind, setKind] = useState<KindFilter>("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [senderId, setSenderId] = useState("");
@@ -134,7 +131,7 @@ export default function SearchPanel({ q }: { q: string }) {
 
   // 点结果：打开会话并把定位任务交给 ChatView（pendingJump 消费后清空）
   const open = (m: MessageView) => {
-    chatStore.setState({
+    setState({
       pendingJump: { convId: m.conversation_id, messageId: m.id, seq: m.seq },
     });
     openConversation(m.conversation_id);
