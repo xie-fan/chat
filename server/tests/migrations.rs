@@ -96,7 +96,7 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
         include_str!("../migrations/0051_acp_host_grants.sql"),
         include_str!("../migrations/0052_machine_supervisors.sql"),
         include_str!("../migrations/0053_host_first_supervisor.sql"),
-        include_str!("../migrations/0054_record_preview.sql"),
+        include_str!("../migrations/0055_record_preview.sql"),
     ] {
         sqlx::raw_sql(script).execute(&pool).await.unwrap();
     }
@@ -767,9 +767,9 @@ async fn upgrade_0042_acp_workspace() {
     pool.close().await;
 }
 
-/// 0054：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
+/// 0055：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
 #[tokio::test]
-async fn upgrade_0054_record_preview() {
+async fn upgrade_0055_record_preview() {
     let db = testdb::TempDb::create(&format!("chat_t_mig_{}", Uuid::new_v4().simple())).await;
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
     let pool = PgPoolOptions::new()
@@ -785,7 +785,7 @@ async fn upgrade_0054_record_preview() {
     files.sort();
     let (before, after): (Vec<_>, Vec<_>) = files
         .into_iter()
-        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0054");
+        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0055");
     for p in &before {
         sqlx::raw_sql(&std::fs::read_to_string(p).unwrap())
             .execute(&pool)
@@ -795,10 +795,10 @@ async fn upgrade_0054_record_preview() {
 
     let u = Uuid::new_v4();
     let conv = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'mig54','Mig54','x')")
+    sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'mig55','Mig55','x')")
         .bind(u).execute(&pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','G54',$2,10)",
+        "INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','G55',$2,10)",
     )
     .bind(conv)
     .bind(u)
@@ -930,7 +930,7 @@ async fn upgrade_0054_record_preview() {
     .unwrap();
     assert!(!has_record_col, "message_views 不得再投影 messages.record");
 
-    // 0054 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
+    // 0055 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
     // 但 message_views 通过兼容分支已能实时返回与 Rust domain::record_preview 完全一致的摘要，且墓碑掩 NULL。
     for (seq, rec, deleted) in &cases {
         let stored_before: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
@@ -944,7 +944,7 @@ async fn upgrade_0054_record_preview() {
             .unwrap();
         assert!(
             stored_before.is_none(),
-            "seq={seq} 0054 迁移不应同步全表回填 messages.record_preview"
+            "seq={seq} 0055 迁移不应同步全表回填 messages.record_preview"
         );
 
         let expected = rec.as_ref().and_then(domain::record_preview);
@@ -1033,4 +1033,126 @@ async fn upgrade_0054_record_preview() {
     }
 
     pool.close().await;
+}
+
+/// 通过真实 `sqlx::migrate!` 验证空库初始化与 v0.13.0（0001..0053）数据库升级至 0055，
+/// 确保跳过已预留的 0054 编号时 `_sqlx_migrations` 无版本/校验和冲突。
+#[tokio::test]
+async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
+    let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+
+    // 1. 空库直接运行 sqlx::migrate!("./migrations")
+    let empty_db =
+        testdb::TempDb::create(&format!("chat_t_mig_empty_{}", Uuid::new_v4().simple())).await;
+    let empty_pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.clone().database(empty_db.name()))
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&empty_pool)
+        .await
+        .expect("empty DB sqlx::migrate! should succeed");
+    let (max_ver, failed): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(MAX(version), 0), count(*) FILTER (WHERE NOT success) FROM _sqlx_migrations",
+    )
+    .fetch_one(&empty_pool)
+    .await
+    .unwrap();
+    assert_eq!(max_ver, 55);
+    assert_eq!(failed, 0);
+    empty_pool.close().await;
+
+    // 2. 先按 v0.13.0（<= 0053）建立 _sqlx_migrations 并写入历史 chat_record，再升级到当前迁移集（0055）
+    let v013_dir =
+        std::env::temp_dir().join(format!("chat-v013-migs-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&v013_dir).unwrap();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name <= "0053_host_first_supervisor.sql" {
+            std::fs::copy(&path, v013_dir.join(name)).unwrap();
+        }
+    }
+    let v013_migrator = sqlx::migrate::Migrator::new(v013_dir.as_path())
+        .await
+        .unwrap();
+
+    let upg_db =
+        testdb::TempDb::create(&format!("chat_t_mig_v013_{}", Uuid::new_v4().simple())).await;
+    let upg_pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.database(upg_db.name()))
+        .await
+        .unwrap();
+    v013_migrator
+        .run(&upg_pool)
+        .await
+        .expect("v0.13.0 migrator should succeed");
+    let pre_max: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&upg_pool)
+        .await
+        .unwrap();
+    assert_eq!(pre_max, 53);
+
+    // 写入一条 v0.13.0 chat_record
+    let u = Uuid::new_v4();
+    let conv = Uuid::new_v4();
+    let rec = serde_json::json!({
+        "v": 1,
+        "title": "v0.13.0 升级测试",
+        "count": 1,
+        "items": [
+            { "sender_name": "Alice", "kind": "text", "content": "hello from v0.13.0", "attachment": null, "record": null }
+        ]
+    });
+    sqlx::query("INSERT INTO users (id,username,display_name,password_hash) VALUES ($1,'v013u','V013','x')")
+        .bind(u)
+        .execute(&upg_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO conversations (id,type,name,owner_id,last_seq) VALUES ($1,'group','V013G',$2,1)")
+        .bind(conv)
+        .bind(u)
+        .execute(&upg_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO memberships (conversation_id,user_id,role) VALUES ($1,$2,'owner')")
+        .bind(conv)
+        .bind(u)
+        .execute(&upg_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO messages (conversation_id,seq,sender_id,content,kind,record) VALUES ($1,1,$2,'[聊天记录]','chat_record',$3)")
+        .bind(conv)
+        .bind(u)
+        .bind(&rec)
+        .execute(&upg_pool)
+        .await
+        .unwrap();
+
+    // 使用当前迁移集升级到 0055
+    sqlx::migrate!("./migrations")
+        .run(&upg_pool)
+        .await
+        .expect("v0.13.0 -> 0055 sqlx::migrate! should succeed");
+    let post_max: i64 =
+        sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&upg_pool)
+            .await
+            .unwrap();
+    assert_eq!(post_max, 55);
+
+    let view_preview: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
+        sqlx::query_scalar(
+            "SELECT record_preview FROM message_views WHERE conversation_id = $1 AND seq = 1",
+        )
+        .bind(conv)
+        .fetch_one(&upg_pool)
+        .await
+        .unwrap();
+    assert_eq!(view_preview.map(|j| j.0), domain::record_preview(&rec));
+
+    upg_pool.close().await;
+    let _ = std::fs::remove_dir_all(&v013_dir);
 }

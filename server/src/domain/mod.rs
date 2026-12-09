@@ -228,7 +228,7 @@ pub struct MsgViewRow {
     // 撤回（0039）：撤回者 id 与展示名（deleted_by 的 JOIN 展开）
     pub recalled_by: Option<Uuid>,
     pub recalled_by_name: Option<String>,
-    // 聊天记录（0054）：物化的卡片预览（墓碑为 NULL）；完整快照仅直读 messages.record
+    // 聊天记录（0055）：物化的卡片预览（墓碑为 NULL）；完整快照仅直读 messages.record
     pub record_preview: Option<sqlx::types::Json<RecordPreview>>,
 }
 

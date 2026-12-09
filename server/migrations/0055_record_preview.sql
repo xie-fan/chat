@@ -1,4 +1,4 @@
--- 0054：将聊天记录卡片预览（record_preview）在写入时物化到 messages.record_preview，
+-- 0055：将聊天记录卡片预览（record_preview）在写入时物化到 messages.record_preview，
 -- 并重建 message_views 投影 record_preview 而非完整 messages.record（最大 1 MiB）。
 -- 避免列表、历史、WS sync、搜索、Bot 拉取等所有读路径触发 TOAST 解压与全量 JSON 解析。
 --
@@ -64,7 +64,7 @@ SELECT
     -- 撤回（0039）：recalled = deleted_at IS NOT NULL 由读模型派生；撤回者与展示名
     m.deleted_by AS recalled_by,
     du.display_name AS recalled_by_name,
-    -- 聊天记录（0054）：优先读物化的卡片预览（墓碑掩 NULL）；未完成后台回填的历史行
+    -- 聊天记录（0055）：优先读物化的卡片预览（墓碑掩 NULL）；未完成后台回填的历史行
     -- 兼容从 m.record 现算（与 server/src/domain/record.rs 保持完全一致），回填后短路不触碰 TOAST。
     CASE
         WHEN m.deleted_at IS NOT NULL THEN NULL

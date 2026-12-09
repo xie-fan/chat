@@ -67,7 +67,7 @@ pub(super) struct ConvRow {
     // 撤回（0039）：最后一条消息的撤回者与展示名
     m_recalled_by: Option<Uuid>,
     m_recalled_by_name: Option<String>,
-    // 聊天记录（0054）：物化的卡片预览（墓碑为 NULL）
+    // 聊天记录（0055）：物化的卡片预览（墓碑为 NULL）
     m_record_preview: Option<sqlx::types::Json<RecordPreview>>,
     // 本人偏好（conversation_preferences 左连接，无行则全 NULL/false）
     p_pinned_at: Option<DateTime<Utc>>,
