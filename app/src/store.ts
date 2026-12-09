@@ -24,6 +24,7 @@ import type {
   DirectSessionView,
   FriendView,
   HostGrantView,
+  HostRole,
   LocalAgent,
   LocalProject,
   MessageView,
@@ -100,6 +101,8 @@ export interface AppState {
   hostGrants: Record<string, HostGrantView[]>;
   /** host_id -> hostGrants[host_id] 对应的服务端 grant_version；无版本写入（如 HTTP GET）会清除该条目 */
   hostGrantVersions?: Record<string, number>;
+  /** host_id -> 已确认的最高 grant_version 授权角色（不随主管删除清空，随 host_deleted 或会话重置清除） */
+  hostConfirmedRoles?: Record<string, HostConfirmedRole>;
   localAgents: LocalAgent[];
   modelProfiles: ModelProfile[];
   subagentIdentities: SubagentIdentity[];
@@ -122,6 +125,16 @@ export interface AppState {
 export interface AvatarInfo {
   version: number;
   has: boolean;
+}
+
+/** 宿主已确认的最高 grant_version 授权角色快照。 */
+export interface HostConfirmedRole {
+  role?: HostRole;
+  version: number;
+}
+
+function validGrantVersion(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
 const emptySessionData = () => ({
@@ -158,6 +171,7 @@ const emptySessionData = () => ({
   supervisors: [] as SupervisorView[],
   hostGrants: {} as Record<string, HostGrantView[]>,
   hostGrantVersions: {} as Record<string, number>,
+  hostConfirmedRoles: {} as Record<string, HostConfirmedRole>,
   localAgents: [] as LocalAgent[],
   modelProfiles: [] as ModelProfile[],
   subagentIdentities: [] as SubagentIdentity[],
@@ -206,11 +220,58 @@ export function setState(patch: Partial<AppState> | ((s: AppState) => Partial<Ap
     }
     if (nextVersions) hostGrantVersionsPatch = { hostGrantVersions: nextVersions };
   }
+  const nextHostGrants = p.hostGrants ?? state.hostGrants;
+  const nextHostGrantVersions =
+    p.hostGrantVersions ?? hostGrantVersionsPatch?.hostGrantVersions ?? state.hostGrantVersions ?? {};
+  const baseConfirmed = p.hostConfirmedRoles ?? state.hostConfirmedRoles ?? {};
+  let nextConfirmed: Record<string, HostConfirmedRole> | null = null;
+  if (
+    p.supervisors !== undefined ||
+    p.acpHosts !== undefined ||
+    p.hostGrants !== undefined ||
+    p.hostGrantVersions !== undefined
+  ) {
+    const absorbRole = (
+      hostId: string,
+      version: unknown,
+      role: HostRole | undefined,
+      preferOnTie: boolean,
+    ) => {
+      if (!hostId) return;
+      const v = validGrantVersion(version);
+      if (v === null) return;
+      const cur = (nextConfirmed ?? baseConfirmed)[hostId];
+      if (!cur || v > cur.version || (preferOnTie && v === cur.version)) {
+        if (cur && cur.version === v && cur.role === role) return;
+        if (!nextConfirmed) nextConfirmed = { ...baseConfirmed };
+        nextConfirmed[hostId] = role !== undefined ? { role, version: v } : { version: v };
+      }
+    };
+    if (p.supervisors !== undefined) {
+      for (const sup of p.supervisors) {
+        absorbRole(sup.host_id, sup.grant_version, sup.my_role, false);
+      }
+    }
+    if (p.acpHosts !== undefined) {
+      for (const h of p.acpHosts) {
+        absorbRole(h.id, h.grant_version, h.my_role, true);
+      }
+    }
+    if ((p.hostGrants !== undefined || p.hostGrantVersions !== undefined) && me?.id) {
+      for (const [hostId, ver] of Object.entries(nextHostGrantVersions)) {
+        const list = nextHostGrants[hostId];
+        if (!Array.isArray(list)) continue;
+        const mine = list.find((g) => g.user.id === me.id)?.role;
+        absorbRole(hostId, ver, mine, true);
+      }
+    }
+  }
   state = {
     ...state,
     ...p,
     ...(absorbed === avatars ? {} : { avatars: absorbed }),
     ...(hostGrantVersionsPatch ?? {}),
+    ...(nextConfirmed ? { hostConfirmedRoles: nextConfirmed } : {}),
   };
   listeners.forEach((l) => l());
   // 本地快照只关心会话数据变化；typing/online/toast 这类高频变更不落盘
@@ -1311,12 +1372,21 @@ export function applyAcpEvent(
       const acpAgents = s.acpAgents.filter((a) => a.host_id !== hostId);
       const acpSessions = s.acpSessions.filter((x) => !removedWsIds.has(x.workspace_id));
       const acpActivity = pruneAcpActivity(s.acpActivity, acpSessions);
+      let hostConfirmedRolesPatch:
+        | { hostConfirmedRoles: Record<string, HostConfirmedRole> }
+        | undefined;
+      if (hostId && s.hostConfirmedRoles && hostId in s.hostConfirmedRoles) {
+        const next = { ...s.hostConfirmedRoles };
+        delete next[hostId];
+        hostConfirmedRolesPatch = { hostConfirmedRoles: next };
+      }
       return {
         acpHosts,
         acpAgents,
         acpWorkspaces,
         acpSessions,
         ...(acpActivity !== s.acpActivity ? { acpActivity } : {}),
+        ...(hostConfirmedRolesPatch ?? {}),
         ...reconcileAcpSelection({
           ...s,
           acpHosts,

@@ -1418,6 +1418,7 @@ describe("echo-driven store reducers & preview helpers", () => {
       supervisors: [ownerSup],
       hostGrants: {},
       hostGrantVersions: {},
+      hostConfirmedRoles: {},
     });
     const onCloseDeleted = vi.fn();
     const elDeleted = await mount(<SupervisorConfigModal host={ownerHost} onClose={onCloseDeleted} />);
@@ -1541,6 +1542,7 @@ describe("echo-driven store reducers & preview helpers", () => {
       supervisors: [supV3Owner],
       hostGrants: {},
       hostGrantVersions: {},
+      hostConfirmedRoles: {},
     });
     const onCloseRevoked = vi.fn();
     const elRevoked = await mount(
@@ -1561,5 +1563,121 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(revokedDisplayInput.disabled).toBe(true);
     expect(elRevoked.textContent).toContain("访问权限已被撤销");
     expect(onCloseRevoked).toHaveBeenCalled();
+  });
+
+  it("keeps demoted Viewer role read-only after supervisor_deleted instead of falling back to stale Owner host cache", async () => {
+    vi.spyOn(supervisors, "summary").mockResolvedValue({
+      host_online: true,
+      scan_roots_count: 0,
+      agent_count: 0,
+      agents: [],
+      model_profiles: [],
+      identities: [],
+      projects: [],
+      schedules: [],
+      permission_rules: [],
+    });
+
+    const hostV3Owner: AcpHost = {
+      ...baseHost,
+      id: "host-demote-del",
+      name: "DemoteDelHost",
+      my_role: "owner",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-demote-del",
+        username: "sup_demote_del",
+        display_name: "DemoteDel 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV3Owner: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-demote-del",
+      host_id: "host-demote-del",
+      host_name: "DemoteDelHost",
+      my_role: "owner",
+      grant_version: 3,
+    };
+    const supV4Viewer: SupervisorView = {
+      ...supV3Owner,
+      my_role: "viewer",
+      grant_version: 4,
+    };
+
+    // 1. Start as v3 Owner, then supervisor summary updates to v4 Viewer (host cache stays v3 Owner)
+    setState({
+      ...resetSessionState(),
+      acpHosts: [hostV3Owner],
+      supervisors: [supV3Owner],
+    });
+    const onCloseLive = vi.fn();
+    const elLive = await mount(<SupervisorConfigModal host={hostV3Owner} onClose={onCloseLive} />);
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    const displayInput = elLive.querySelector('input[placeholder="如 14X 主管"]') as HTMLInputElement;
+    expect(displayInput.disabled).toBe(false);
+
+    await act(async () => {
+      setState({ supervisors: [supV4Viewer] });
+    });
+    expect(onCloseLive).not.toHaveBeenCalled();
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elLive.textContent).toContain("你当前角色为 viewer");
+    expect(displayInput.disabled).toBe(true);
+
+    // 2. Supervisor is deleted -> supervisors list removes supV4Viewer while acpHosts still caches v3 Owner
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "supervisor_deleted", {
+          bot_user_id: "bot-demote-del",
+          host_id: "host-demote-del",
+        }),
+      );
+    });
+    expect(getState().supervisors).toHaveLength(0);
+    expect(getState().acpHosts.find((h) => h.id === "host-demote-del")?.my_role).toBe("owner");
+    expect(getState().hostConfirmedRoles?.["host-demote-del"]).toEqual({
+      role: "viewer",
+      version: 4,
+    });
+    // Open modal must stay read-only Viewer and MUST NOT show "创建主管"
+    expect(onCloseLive).not.toHaveBeenCalled();
+    expect(elLive.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elLive.textContent).not.toContain("创建主管");
+    expect(elLive.textContent).toContain("你当前角色为 viewer");
+    expect(displayInput.disabled).toBe(true);
+
+    // 3. Re-opening the modal after supervisor_deleted also stays read-only Viewer without "创建主管"
+    const onCloseReopen = vi.fn();
+    const elReopen = await mount(
+      <SupervisorConfigModal host={hostV3Owner} onClose={onCloseReopen} />,
+    );
+    expect(onCloseReopen).not.toHaveBeenCalled();
+    expect(elReopen.querySelector('[data-testid="sup-cfg-save"]')).toBeNull();
+    expect(elReopen.textContent).not.toContain("创建主管");
+    expect(elReopen.textContent).toContain("你当前角色为 viewer");
+
+    // 4. Subsequent promotion to a higher grant_version (v5 Owner) restores "创建主管"
+    await act(async () => {
+      setState((cur) =>
+        applyAcpEvent(cur, "host_upserted", {
+          host: {
+            ...hostV3Owner,
+            supervisor: null,
+            my_role: "owner",
+            grant_version: 5,
+          },
+        }),
+      );
+    });
+    expect(getState().hostConfirmedRoles?.["host-demote-del"]).toEqual({
+      role: "owner",
+      version: 5,
+    });
+    expect(elReopen.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
+    expect(elReopen.textContent).toContain("创建主管");
   });
 });

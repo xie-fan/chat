@@ -132,6 +132,8 @@ export default function SupervisorConfigModal({
   const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[host.id]);
   const hostGrantVer = validGrantVersion(liveHost.grant_version);
   const supGrantVer = validGrantVersion(existing?.grant_version);
+  const confirmedRoleEntry = s.hostConfirmedRoles?.[host.id];
+  const confirmedGrantVer = validGrantVersion(confirmedRoleEntry?.version);
   const grantsKnown = Boolean(s.me?.id && Array.isArray(liveGrants));
   const myGrantRole: HostRole | undefined = grantsKnown
     ? liveGrants!.find((g) => g.user.id === s.me!.id)?.role
@@ -146,6 +148,12 @@ export default function SupervisorConfigModal({
   }
   if (supGrantVer !== null && (!bestVersioned || supGrantVer > bestVersioned.version)) {
     bestVersioned = { version: supGrantVer, role: existing?.my_role };
+  }
+  if (
+    confirmedGrantVer !== null &&
+    (!bestVersioned || confirmedGrantVer > bestVersioned.version)
+  ) {
+    bestVersioned = { version: confirmedGrantVer, role: confirmedRoleEntry?.role };
   }
   const effectiveRole: HostRole | undefined = bestVersioned
     ? bestVersioned.role
