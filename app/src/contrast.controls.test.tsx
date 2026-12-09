@@ -919,7 +919,7 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       }
     });
 
-    it("meets >= 4.5:1 for .sup-step-chip thinking effort badge inside resting and hovered .sup-step-bar", () => {
+    it("meets >= 4.5:1 for .sup-step-chip, .sup-step-link.is-danger (停止), and step text inside resting and hovered .sup-step-bar over --bg-canvas and --dot-grid", () => {
       setTheme(theme, accent);
 
       document.body.innerHTML = `
@@ -927,17 +927,28 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
           <div class="sup-step-bar is-clickable" data-testid="step-bar">
             <span class="sup-step-dot is-pulse" aria-hidden="true"></span>
             <button type="button" class="sup-step-trigger">
-              <span class="sup-step-who">机器主管</span>
-              <span class="sup-step-label">正在思考</span>
+              <span class="sup-step-who" data-testid="step-who">机器主管</span>
+              <span class="sup-step-label" data-testid="step-label">正在思考</span>
             </button>
             <span class="sup-step-chip" data-testid="effort-chip">高</span>
+            <span class="sup-step-elapsed" data-testid="step-elapsed">0:12</span>
+            <span class="sup-step-detail" data-testid="step-detail">正在检索工作区文件</span>
+            <span class="sup-step-actions">
+              <button type="button" class="sup-step-link is-danger" data-testid="step-stop">停止</button>
+            </span>
           </div>
         </div>
       `;
 
       const canvasBg = computedColor(document.querySelector('[data-testid="step-canvas"]')!, "backgroundColor");
+      const dotGrid = parseColor(resolveCssValue("var(--dot-grid)"));
+      const canvasDotBg = compositeOver(dotGrid, canvasBg);
       const bar = document.querySelector('[data-testid="step-bar"]')!;
-      const restingBarBg = compositeOver(computedColor(bar, "backgroundColor"), canvasBg);
+      const restingBarBgRaw = computedColor(bar, "backgroundColor");
+      expect(
+        restingBarBgRaw.a,
+        `${theme}/${accent}: .sup-step-bar resting background must be opaque so --dot-grid cannot bleed through`,
+      ).toBe(1);
 
       const hoverDecls = extractRuleDeclarations(
         ".sup-step-bar.is-clickable:has(.sup-step-trigger:hover)",
@@ -946,26 +957,62 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
         hoverDecls.background,
         ".sup-step-bar.is-clickable:has(.sup-step-trigger:hover) background must exist",
       ).toBeTruthy();
-      const hoverBarBg = compositeOver(parseColor(resolveCssValue(hoverDecls.background)), canvasBg);
+      const hoverBarBgRaw = parseColor(resolveCssValue(hoverDecls.background));
+      expect(
+        hoverBarBgRaw.a,
+        `${theme}/${accent}: .sup-step-bar hover background must be opaque so --dot-grid cannot bleed through`,
+      ).toBe(1);
 
       const chip = bar.querySelector('[data-testid="effort-chip"]')!;
       const chipFg = computedColor(chip, "color");
       const chipBgRaw = computedColor(chip, "backgroundColor");
 
-      const restingChipBg = compositeOver(chipBgRaw, restingBarBg);
-      expect(
-        contrastRatio(chipFg, restingChipBg),
-        `${theme}/${accent}: .sup-step-chip (resting .sup-step-bar)`,
-      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      for (const [surfaceName, baseBg] of [
+        ["--bg-canvas", canvasBg],
+        ["--dot-grid over --bg-canvas", canvasDotBg],
+      ] as const) {
+        const restingBarBg = compositeOver(restingBarBgRaw, baseBg);
+        const hoverBarBg = compositeOver(hoverBarBgRaw, baseBg);
 
-      const hoverChipBg = compositeOver(chipBgRaw, hoverBarBg);
-      expect(
-        contrastRatio(chipFg, hoverChipBg),
-        `${theme}/${accent}: .sup-step-chip (hovered .sup-step-bar)`,
-      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+        const restingChipBg = compositeOver(chipBgRaw, restingBarBg);
+        expect(
+          contrastRatio(chipFg, restingChipBg),
+          `${theme}/${accent}: .sup-step-chip (resting .sup-step-bar over ${surfaceName})`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        const hoverChipBg = compositeOver(chipBgRaw, hoverBarBg);
+        expect(
+          contrastRatio(chipFg, hoverChipBg),
+          `${theme}/${accent}: .sup-step-chip (hovered .sup-step-bar over ${surfaceName})`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        for (const [testId, label] of [
+          ["step-who", ".sup-step-who"],
+          ["step-label", ".sup-step-label"],
+          ["step-elapsed", ".sup-step-elapsed"],
+          ["step-detail", ".sup-step-detail"],
+          ["step-stop", ".sup-step-link.is-danger (停止)"],
+        ] as const) {
+          const el = bar.querySelector(`[data-testid="${testId}"]`)!;
+          const fg = computedColor(el, "color");
+          const opacity = computedOpacity(el);
+
+          const restingFg = applyOpacityOver(fg, restingBarBg, opacity);
+          expect(
+            contrastRatio(restingFg, restingBarBg),
+            `${theme}/${accent}: ${label} (resting .sup-step-bar over ${surfaceName})`,
+          ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+          const hoverFg = applyOpacityOver(fg, hoverBarBg, opacity);
+          expect(
+            contrastRatio(hoverFg, hoverBarBg),
+            `${theme}/${accent}: ${label} (hovered .sup-step-bar over ${surfaceName})`,
+          ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+        }
+      }
     });
 
-    it("meets >= 4.5:1 for .sup-step-detail inside resting and hovered .sup-step-bar.is-error", () => {
+    it("meets >= 4.5:1 for .sup-step-detail, title, and dismiss link inside resting and hovered .sup-step-bar.is-error over --bg-canvas, --dot-grid, and --bg-app", () => {
       setTheme(theme, accent);
 
       document.body.innerHTML = `
@@ -973,18 +1020,27 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
           <div class="sup-step-bar is-error is-clickable" data-testid="err-step-bar">
             <span class="sup-step-dot is-error" aria-hidden="true"></span>
             <button type="button" class="sup-step-trigger">
-              <span class="sup-step-who">机器主管</span>
-              <span class="sup-step-label">执行失败</span>
+              <span class="sup-step-who" data-testid="err-who">机器主管</span>
+              <span class="sup-step-label" data-testid="err-label">执行失败</span>
             </button>
             <span class="sup-step-detail" data-testid="err-detail">上游模型请求超时</span>
+            <span class="sup-step-actions">
+              <button type="button" class="sup-step-link" data-testid="err-dismiss" aria-label="关闭错误提示">✕</button>
+            </span>
           </div>
         </div>
       `;
 
       const canvasBg = computedColor(document.querySelector('[data-testid="err-canvas"]')!, "backgroundColor");
+      const dotGrid = parseColor(resolveCssValue("var(--dot-grid)"));
+      const canvasDotBg = compositeOver(dotGrid, canvasBg);
       const appBg = parseColor(resolveCssValue("var(--bg-app)"));
       const bar = document.querySelector('[data-testid="err-step-bar"]')!;
       const barBgRaw = computedColor(bar, "backgroundColor");
+      expect(
+        barBgRaw.a,
+        `${theme}/${accent}: .sup-step-bar.is-error resting background must be opaque so --dot-grid cannot bleed through`,
+      ).toBe(1);
 
       const hoverDecls = extractRuleDeclarations(
         ".sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover)",
@@ -994,28 +1050,41 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
         ".sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover) background must exist",
       ).toBeTruthy();
       const hoverBarBgRaw = parseColor(resolveCssValue(hoverDecls.background));
-
-      const detail = bar.querySelector('[data-testid="err-detail"]')!;
-      const detailFgRaw = computedColor(detail, "color");
-      const detailOpacity = computedOpacity(detail);
+      expect(
+        hoverBarBgRaw.a,
+        `${theme}/${accent}: .sup-step-bar.is-error hover background must be opaque so --dot-grid cannot bleed through`,
+      ).toBe(1);
 
       for (const [surfaceName, baseBg] of [
         ["--bg-canvas", canvasBg],
+        ["--dot-grid over --bg-canvas", canvasDotBg],
         ["--bg-app", appBg],
       ] as const) {
         const restingBarBg = compositeOver(barBgRaw, baseBg);
-        const restingDetailFg = applyOpacityOver(detailFgRaw, restingBarBg, detailOpacity);
-        expect(
-          contrastRatio(restingDetailFg, restingBarBg),
-          `${theme}/${accent}: .sup-step-bar.is-error .sup-step-detail (resting over ${surfaceName})`,
-        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
-
         const hoverBarBg = compositeOver(hoverBarBgRaw, baseBg);
-        const hoverDetailFg = applyOpacityOver(detailFgRaw, hoverBarBg, detailOpacity);
-        expect(
-          contrastRatio(hoverDetailFg, hoverBarBg),
-          `${theme}/${accent}: .sup-step-bar.is-error .sup-step-detail (hovered over ${surfaceName})`,
-        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        for (const [testId, label] of [
+          ["err-who", ".sup-step-who"],
+          ["err-label", ".sup-step-label"],
+          ["err-detail", ".sup-step-detail"],
+          ["err-dismiss", ".sup-step-link (✕)"],
+        ] as const) {
+          const el = bar.querySelector(`[data-testid="${testId}"]`)!;
+          const fgRaw = computedColor(el, "color");
+          const opacity = computedOpacity(el);
+
+          const restingFg = applyOpacityOver(fgRaw, restingBarBg, opacity);
+          expect(
+            contrastRatio(restingFg, restingBarBg),
+            `${theme}/${accent}: .sup-step-bar.is-error ${label} (resting over ${surfaceName})`,
+          ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+          const hoverFg = applyOpacityOver(fgRaw, hoverBarBg, opacity);
+          expect(
+            contrastRatio(hoverFg, hoverBarBg),
+            `${theme}/${accent}: .sup-step-bar.is-error ${label} (hovered over ${surfaceName})`,
+          ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+        }
       }
     });
 

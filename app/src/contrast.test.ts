@@ -486,6 +486,20 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
     const dotOn = findRule(".dot.on");
     expect(dotOn?.declarations["background"]).toBe("var(--ok-fg)");
 
+    const stepBar = findRule(".sup-step-bar");
+    expect(stepBar?.declarations["background"]).toBe("var(--bg-panel)");
+
+    const stepBarHover = findRule(".sup-step-bar.is-clickable:has(.sup-step-trigger:hover)");
+    expect(stepBarHover?.declarations["background"]).toBe("var(--bg-subtle)");
+
+    const stepBarError = findRule(".sup-step-bar.is-error");
+    expect(stepBarError?.declarations["background"]).toBe("var(--danger-soft-bg)");
+
+    const stepBarErrorHover = findRule(
+      ".sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover)",
+    );
+    expect(stepBarErrorHover?.declarations["background"]).toBe("var(--danger-soft-bg-hover)");
+
     const stepChip = findRule(".sup-step-chip");
     expect(stepChip?.declarations["background"]).toBe("var(--bg-panel)");
     expect(stepChip?.declarations["color"]).toBe("var(--accent-fg)");

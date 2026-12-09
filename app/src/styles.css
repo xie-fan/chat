@@ -28,6 +28,8 @@ html {
 
   --danger-fg: #C81E1E;
   --danger-bg: #C81E1E;
+  --danger-soft-bg: #FEF2F2;
+  --danger-soft-bg-hover: #FDE8E8;
   --ok-fg: #047857;
   --ok-bg: #047857;
   --on-accent: #FFFFFF;
@@ -120,6 +122,8 @@ html {
 
     --danger-fg: #F87171;
     --danger-bg: #C81E1E;
+    --danger-soft-bg: #2A1619;
+    --danger-soft-bg-hover: #351A1E;
     --ok-fg: #34D399;
     --ok-bg: #047857;
 
@@ -178,6 +182,8 @@ html {
 
   --danger-fg: #F87171;
   --danger-bg: #C81E1E;
+  --danger-soft-bg: #2A1619;
+  --danger-soft-bg-hover: #351A1E;
   --ok-fg: #34D399;
   --ok-bg: #047857;
 
@@ -3663,14 +3669,14 @@ button.st-nav-item.on,
   padding: 6px 11px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--panel, var(--surface, var(--bg)));
+  background: var(--bg-panel);
   font-size: 12px;
   color: var(--text);
   max-width: min(560px, calc(100% - 24px));
 }
 .sup-step-bar.is-error {
   border-color: rgba(220, 38, 38, 0.42);
-  background: rgba(220, 38, 38, 0.08);
+  background: var(--danger-soft-bg);
   color: var(--danger-fg);
 }
 .sup-step-bar.is-clickable {
@@ -3681,11 +3687,11 @@ button.st-nav-item.on,
 }
 .sup-step-bar.is-clickable:has(.sup-step-trigger:hover) {
   border-color: var(--accent-ring);
-  background: var(--accent-soft);
+  background: var(--bg-subtle);
 }
 .sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover) {
   border-color: rgba(220, 38, 38, 0.62);
-  background: rgba(220, 38, 38, 0.11);
+  background: var(--danger-soft-bg-hover);
 }
 .sup-step-bar.is-clickable button:not(.sup-step-trigger),
 .sup-step-bar.is-clickable a {
