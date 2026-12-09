@@ -221,4 +221,172 @@ describe("AgentSettingsSection (Host-First)", () => {
     ) as HTMLButtonElement;
     expect(addBtn.disabled).toBe(true);
   });
+
+  it("pins agent draft target host so going offline cannot misdirect writes to another online host", async () => {
+    setDesktop(false);
+    setState({
+      acpLoaded: true,
+      acpHosts: [
+        {
+          id: "host-a",
+          name: "Host-A",
+          os: "macOS",
+          ip: "10.0.0.1",
+          roots: [],
+          online: true,
+          latency_ms: 10,
+          last_seen: "2026-12-08T00:00:00Z",
+          my_role: "owner",
+        },
+        {
+          id: "host-b",
+          name: "Host-B",
+          os: "Linux",
+          ip: "10.0.0.2",
+          roots: [],
+          online: true,
+          latency_ms: 12,
+          last_seen: "2026-12-08T00:00:00Z",
+          my_role: "owner",
+        },
+      ],
+    });
+    vi.spyOn(hostControlApi, "listAgents").mockResolvedValue([]);
+    const upsertSpy = vi.spyOn(hostControlApi, "upsertAgent");
+
+    const el = await mount(<AgentSettingsSection />);
+    const addBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("添加 Agent"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      addBtn.click();
+    });
+    expect(el.textContent).toContain("添加到 @Host-A");
+
+    // Host-A goes offline while Host-B remains online
+    await act(async () => {
+      setState({
+        acpHosts: [
+          {
+            id: "host-a",
+            name: "Host-A",
+            os: "macOS",
+            ip: "10.0.0.1",
+            roots: [],
+            online: false,
+            latency_ms: 0,
+            last_seen: "2026-12-08T00:00:00Z",
+            my_role: "owner",
+          },
+          {
+            id: "host-b",
+            name: "Host-B",
+            os: "Linux",
+            ip: "10.0.0.2",
+            roots: [],
+            online: true,
+            latency_ms: 12,
+            last_seen: "2026-12-08T00:00:00Z",
+            my_role: "owner",
+          },
+        ],
+      });
+    });
+
+    // Save button must be disabled and banner shown for pinned Host-A
+    const saveBtn = el.querySelector(
+      '[data-testid="save-local-agent-btn"]',
+    ) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    expect(el.textContent).toContain("草稿绑定的目标宿主机");
+    expect(el.textContent).toContain("@Host-A");
+    expect(upsertSpy).not.toHaveBeenCalled();
+  });
+
+  it("isolates stale async listAgents responses when switching hosts", async () => {
+    setDesktop(false);
+    setState({
+      acpLoaded: true,
+      acpHosts: [
+        {
+          id: "host-1",
+          name: "Host-1",
+          os: "macOS",
+          ip: "10.0.0.1",
+          roots: [],
+          online: true,
+          latency_ms: 10,
+          last_seen: "2026-12-08T00:00:00Z",
+          my_role: "owner",
+        },
+        {
+          id: "host-2",
+          name: "Host-2",
+          os: "Linux",
+          ip: "10.0.0.2",
+          roots: [],
+          online: true,
+          latency_ms: 10,
+          last_seen: "2026-12-08T00:00:00Z",
+          my_role: "owner",
+        },
+      ],
+    });
+    let resolveHost1!: (list: any[]) => void;
+    vi.spyOn(hostControlApi, "listAgents").mockImplementation((hostId) => {
+      if (hostId === "host-1") {
+        return new Promise((resolve) => {
+          resolveHost1 = resolve;
+        });
+      }
+      return Promise.resolve([
+        {
+          id: "ag-2",
+          preset: "codex",
+          name: "Host2 Codex",
+          cmd: "codex-acp",
+          env: {},
+          default_model: null,
+          model_options: [],
+          supports_mcp: true,
+          supports_supervisor: true,
+          created_at: "2026-12-08T00:00:00Z",
+          updated_at: "2026-12-08T00:00:00Z",
+        },
+      ]);
+    });
+
+    const el = await mount(<AgentSettingsSection />);
+    const select = el.querySelector(
+      '[data-testid="agent-target-host-select"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      select.value = "host-2";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain("Host2 Codex");
+    });
+
+    // Now resolve stale host-1 response; Host2 Codex must remain displayed
+    await act(async () => {
+      resolveHost1([
+        {
+          id: "ag-1",
+          preset: "claude",
+          name: "Stale Host1 Claude",
+          cmd: "claude-acp",
+          env: {},
+          default_model: null,
+          model_options: [],
+          supports_mcp: true,
+          supports_supervisor: true,
+          created_at: "2026-12-08T00:00:00Z",
+          updated_at: "2026-12-08T00:00:00Z",
+        },
+      ]);
+    });
+    expect(el.textContent).toContain("Host2 Codex");
+    expect(el.textContent).not.toContain("Stale Host1 Claude");
+  });
 });

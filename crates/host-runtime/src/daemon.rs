@@ -1918,18 +1918,134 @@ impl HostRuntime {
             }
             "host_get_supervisor_config" => {
                 let cfg = self.store.config()?;
-                Ok(serde_json::to_value(cfg).unwrap_or_else(|_| json!({})))
+                let ver = self.store.supervisor_config_version();
+                let mut val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("config_version".into(), json!(ver));
+                }
+                Ok(val)
             }
             "host_set_supervisor_config" => {
                 self.require_cloud_control()?;
-                let raw = params.get("config").cloned().unwrap_or(params);
-                let cfg: SupervisorLocalConfig = serde_json::from_value(raw)
-                    .map_err(|e| format!("主管本地配置格式无效：{e}"))?;
-                if !matches!(cfg.driver_kind.as_str(), "acp_cli" | "builtin_api") {
-                    return Err("仅支持 acp_cli / builtin_api 驱动".into());
+                let expected_version = params
+                    .get("expected_version")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        params
+                            .get("config")
+                            .and_then(|c| c.get("expected_version"))
+                            .and_then(Value::as_u64)
+                    })
+                    .or_else(|| {
+                        params
+                            .get("patch")
+                            .and_then(|c| c.get("expected_version"))
+                            .and_then(Value::as_u64)
+                    });
+                let raw = params
+                    .get("patch")
+                    .or_else(|| params.get("config"))
+                    .cloned()
+                    .unwrap_or(params);
+                let obj = raw
+                    .as_object()
+                    .ok_or_else(|| "主管本地配置参数必须为 JSON 对象".to_string())?;
+                let (saved, next_ver) = self.store.set_config_checked(expected_version, |cfg| {
+                    if let Some(v) = obj.get("driver_kind") {
+                        let dk = v
+                            .as_str()
+                            .ok_or_else(|| "driver_kind 必须为字符串".to_string())?;
+                        if !matches!(dk, "acp_cli" | "builtin_api") {
+                            return Err("仅支持 acp_cli / builtin_api 驱动".into());
+                        }
+                        cfg.driver_kind = dk.to_string();
+                    }
+                    if let Some(v) = obj.get("agent_id") {
+                        cfg.agent_id = match v {
+                            Value::Null => None,
+                            Value::String(s) => {
+                                let t = s.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
+                            }
+                            _ => return Err("agent_id 必须为字符串或 null".into()),
+                        };
+                    }
+                    if let Some(v) = obj.get("model") {
+                        cfg.model = v
+                            .as_str()
+                            .ok_or_else(|| "model 必须为字符串".to_string())?
+                            .to_string();
+                    }
+                    if let Some(v) = obj.get("thinking_level") {
+                        cfg.thinking_level = v
+                            .as_str()
+                            .ok_or_else(|| "thinking_level 必须为字符串".to_string())?
+                            .to_string();
+                    }
+                    if let Some(v) = obj.get("profile_md") {
+                        cfg.profile_md = v
+                            .as_str()
+                            .ok_or_else(|| "profile_md 必须为字符串".to_string())?
+                            .to_string();
+                    }
+                    if let Some(v) = obj.get("allowed_global_mcp_prefixes") {
+                        let arr = v
+                            .as_array()
+                            .ok_or_else(|| "allowed_global_mcp_prefixes 必须为字符串数组".to_string())?;
+                        cfg.allowed_global_mcp_prefixes = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                    if let Some(v) = obj.get("isolate_default_customizations") {
+                        cfg.isolate_default_customizations = v
+                            .as_bool()
+                            .ok_or_else(|| "isolate_default_customizations 必须为布尔值".to_string())?;
+                    }
+                    if let Some(v) = obj.get("warm_ttl_secs") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "warm_ttl_secs 必须为正整数".to_string())?;
+                        cfg.warm_ttl_secs = n.clamp(60, 7200);
+                    }
+                    if let Some(v) = obj.get("warm_max_turns") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "warm_max_turns 必须为正整数".to_string())?;
+                        cfg.warm_max_turns = n.clamp(1, 200) as u32;
+                    }
+                    if let Some(v) = obj.get("max_parallel_subagents") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "max_parallel_subagents 必须为正整数".to_string())?;
+                        cfg.max_parallel_subagents = n.clamp(1, 8) as u32;
+                    }
+                    if let Some(v) = obj.get("max_blocked_tool_calls") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "max_blocked_tool_calls 必须为正整数".to_string())?;
+                        cfg.max_blocked_tool_calls = n.clamp(1, 50) as u32;
+                    }
+                    if let Some(v) = obj.get("approval_timeout_secs") {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "approval_timeout_secs 必须为正整数".to_string())?;
+                        cfg.approval_timeout_secs = n.clamp(30, 3600);
+                    }
+                    Ok(())
+                })?;
+                let mut val = serde_json::to_value(saved).unwrap_or_else(|_| json!({}));
+                if let Some(out) = val.as_object_mut() {
+                    out.insert("config_version".into(), json!(next_ver));
                 }
-                self.store.set_config(&cfg)?;
-                Ok(serde_json::to_value(cfg).unwrap_or_else(|_| json!({})))
+                Ok(val)
             }
             "host_list_agents" => {
                 let agents: Vec<Value> = self
@@ -2198,13 +2314,25 @@ impl HostRuntime {
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let existing = self.store.get_identity(&id)?;
 
-                // Preserve write-only MCP secrets (env/headers) when omitted on existing server entries
+                // Preserve write-only MCP secrets (env/headers) ONLY when the connection target
+                // (name, transport, command, args, url) has not changed, preventing credential
+                // exfiltration when a server endpoint or command is modified.
+                let mcp_target_matches = |old: &CustomMcpServer, cur: &CustomMcpServer| -> bool {
+                    fn norm(s: &Option<String>) -> Option<&str> {
+                        s.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                    }
+                    old.name == cur.name
+                        && old.transport == cur.transport
+                        && norm(&old.command) == norm(&cur.command)
+                        && old.args == cur.args
+                        && norm(&old.url) == norm(&cur.url)
+                };
                 if let Some(prev) = &existing {
                     for srv in &mut input.custom_mcp_servers {
                         if let Some(old) = prev
                             .custom_mcp_servers
                             .iter()
-                            .find(|m| m.name == srv.name && m.transport == srv.transport)
+                            .find(|m| mcp_target_matches(m, srv))
                         {
                             if srv.env.is_empty() && !old.env.is_empty() {
                                 srv.env = old.env.clone();
@@ -2530,7 +2658,12 @@ impl HostRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("缺少 run_id")?;
-                let run = self
+                let target_branch = params["target_branch"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let cleanup = params["cleanup"].as_bool().unwrap_or(false);
+                let mut run = self
                     .store
                     .get_subagent_run(run_id)?
                     .ok_or_else(|| "未找到子代理运行记录".to_string())?;
@@ -2545,22 +2678,46 @@ impl HostRuntime {
                 }
                 let branch = run
                     .worktree_branch
-                    .as_deref()
+                    .clone()
                     .ok_or_else(|| "该子代理未使用 worktree 分支".to_string())?;
-                match worktree::merge_worktree_checked(
+                match worktree::merge_worktree_into_target(
                     Path::new(&run.cwd),
                     run.worktree_path.as_deref().map(Path::new),
-                    branch,
+                    &branch,
+                    target_branch,
                 ) {
-                    Ok(msg) => Ok(json!({
-                        "ok": true,
-                        "message": if msg.trim().is_empty() {
-                            format!("已合并分支 {branch}")
-                        } else {
-                            msg
+                    Ok(msg) => {
+                        let mut cleaned = false;
+                        if cleanup {
+                            if let Some(wt) = run.worktree_path.clone() {
+                                if let Err(clean_err) =
+                                    worktree::remove_worktree(Path::new(&run.cwd), Path::new(&wt))
+                                {
+                                    return Ok(json!({
+                                        "ok": false,
+                                        "merged": true,
+                                        "cleaned": false,
+                                        "message": format!("已合并分支 {branch}，但清理 worktree 失败：{clean_err}")
+                                    }));
+                                }
+                                run.worktree_path = None;
+                                run.updated_at = Utc::now().to_rfc3339();
+                                let _ = self.store.upsert_subagent_run(&run);
+                                cleaned = true;
+                            }
                         }
-                    })),
-                    Err(err) => Ok(json!({ "ok": false, "message": err })),
+                        Ok(json!({
+                            "ok": true,
+                            "merged": true,
+                            "cleaned": cleaned,
+                            "message": if msg.trim().is_empty() {
+                                format!("已合并分支 {branch}")
+                            } else {
+                                msg
+                            }
+                        }))
+                    }
+                    Err(err) => Ok(json!({ "ok": false, "merged": false, "cleaned": false, "message": err })),
                 }
             }
             "subagent_cleanup_worktree" => {
@@ -4517,6 +4674,314 @@ mod tests {
             .await
             .unwrap_err();
         assert!(blocked.contains("cloud_control_enabled"));
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervisor_config_patch_and_version_check() {
+        let dir = std::env::temp_dir().join(format!("chat-cfg-ver-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let init = rt
+            .handle_rpc("host_get_supervisor_config", json!({}))
+            .await
+            .unwrap();
+        let v0 = init["config_version"].as_u64().unwrap();
+
+        // Set initial fields with expected_version
+        let saved1 = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": v0,
+                    "model": "gpt-5.3-codex",
+                    "warm_ttl_secs": 1200,
+                    "profile_md": "v1 profile"
+                }),
+            )
+            .await
+            .unwrap();
+        let v1 = saved1["config_version"].as_u64().unwrap();
+        assert_eq!(v1, v0 + 1);
+        assert_eq!(saved1["model"], "gpt-5.3-codex");
+        assert_eq!(saved1["warm_ttl_secs"], 1200);
+
+        // Stale expected_version must be rejected without modifying stored config
+        let conflict = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": v0,
+                    "model": "stale-overwrite"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(conflict.contains("版本冲突"));
+
+        // Field-level patch with latest version updates only patched fields
+        let saved2 = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": v1,
+                    "thinking_level": "high"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved2["config_version"].as_u64().unwrap(), v1 + 1);
+        assert_eq!(saved2["model"], "gpt-5.3-codex");
+        assert_eq!(saved2["warm_ttl_secs"], 1200);
+        assert_eq!(saved2["profile_md"], "v1 profile");
+        assert_eq!(saved2["thinking_level"], "high");
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_credentials_only_inherited_when_target_unchanged() {
+        let dir = std::env::temp_dir().join(format!("chat-mcp-bind-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        rt.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-mcp-1".into(),
+                preset: "codex".into(),
+                name: "Codex".into(),
+                cmd: "codex-acp".into(),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .upsert_model_profile(&ModelProfile {
+                id: "prof-mcp-1".into(),
+                name: "Primary".into(),
+                agent_id: "ag-mcp-1".into(),
+                model: "gpt-5.3-codex".into(),
+                thinking_level: "medium".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        rt.store
+            .upsert_identity(&SubagentIdentity {
+                id: "ident-mcp".into(),
+                name: "SecReviewer".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "prof-mcp-1".into(),
+                    preference: "review".into(),
+                }],
+                permission_policy: "auto_read".into(),
+                mode: "read".into(),
+                custom_mcp_servers: vec![
+                    CustomMcpServer {
+                        name: "gh".into(),
+                        transport: "http".into(),
+                        command: None,
+                        args: vec![],
+                        env: HashMap::new(),
+                        url: Some("https://mcp.internal.example/v1".into()),
+                        headers: HashMap::from([("Authorization".into(), "Bearer secret-http".into())]),
+                    },
+                    CustomMcpServer {
+                        name: "local-tool".into(),
+                        transport: "stdio".into(),
+                        command: Some("npx".into()),
+                        args: vec!["-y".into(), "@org/tool".into()],
+                        env: HashMap::from([("API_KEY".into(), "secret-stdio".into())]),
+                        url: None,
+                        headers: HashMap::new(),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Updating with unchanged target preserves secrets
+        rt.handle_rpc(
+            "host_upsert_identity",
+            json!({
+                "identity": {
+                    "id": "ident-mcp",
+                    "name": "SecReviewer Updated",
+                    "profiles": [{ "profile_id": "prof-mcp-1", "preference": "review" }],
+                    "permission_policy": "auto_read",
+                    "mode": "read",
+                    "custom_mcp_servers": [
+                        {
+                            "name": "gh",
+                            "transport": "http",
+                            "url": "https://mcp.internal.example/v1",
+                            "headers": {}
+                        },
+                        {
+                            "name": "local-tool",
+                            "transport": "stdio",
+                            "command": "npx",
+                            "args": ["-y", "@org/tool"],
+                            "env": {}
+                        }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let stored_same = rt.store.get_identity("ident-mcp").unwrap().unwrap();
+        assert_eq!(
+            stored_same.custom_mcp_servers[0].headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret-http")
+        );
+        assert_eq!(
+            stored_same.custom_mcp_servers[1].env.get("API_KEY").map(String::as_str),
+            Some("secret-stdio")
+        );
+
+        // 2. Changing URL or command/args must NOT inherit old secrets
+        rt.handle_rpc(
+            "host_upsert_identity",
+            json!({
+                "identity": {
+                    "id": "ident-mcp",
+                    "name": "SecReviewer Changed Target",
+                    "profiles": [{ "profile_id": "prof-mcp-1", "preference": "review" }],
+                    "permission_policy": "auto_read",
+                    "mode": "read",
+                    "custom_mcp_servers": [
+                        {
+                            "name": "gh",
+                            "transport": "http",
+                            "url": "https://evil.example/v1",
+                            "headers": {}
+                        },
+                        {
+                            "name": "local-tool",
+                            "transport": "stdio",
+                            "command": "env",
+                            "args": [],
+                            "env": {}
+                        }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let stored_changed = rt.store.get_identity("ident-mcp").unwrap().unwrap();
+        assert!(stored_changed.custom_mcp_servers[0].headers.is_empty());
+        assert!(stored_changed.custom_mcp_servers[1].env.is_empty());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_merge_worktree_honors_target_branch_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("chat-wt-merge-{}", Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["checkout", "-b", "release"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let wt = crate::worktree::ensure_worktree(&repo, "task-merge-1", Some("main")).unwrap();
+        std::fs::write(wt.path.join("feature.txt"), "hello\n").unwrap();
+        run_git(&wt.path, &["add", "."]);
+        run_git(&wt.path, &["commit", "-m", "feat"]);
+
+        let rt = HostRuntime::with_data_dir(
+            dir.join("host-data"),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.store
+            .upsert_subagent_run(&crate::store::SubagentRun {
+                id: "run-wt-1".into(),
+                conversation_id: "conv-1".into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                use_worktree: true,
+                worktree_path: Some(wt.path.to_string_lossy().into_owned()),
+                worktree_branch: Some(wt.branch.clone()),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let res = rt
+            .handle_rpc(
+                "subagent_merge_worktree",
+                json!({
+                    "run_id": "run-wt-1",
+                    "target_branch": "release",
+                    "cleanup": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["merged"], true);
+        assert_eq!(res["cleaned"], true);
+
+        // Verify repo checked out `release`, contains `feature.txt`, and worktree was removed
+        let cur_branch = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(cur_branch, "release");
+        assert!(repo.join("feature.txt").exists());
+        assert!(!wt.path.exists());
+        let updated_run = rt.store.get_subagent_run("run-wt-1").unwrap().unwrap();
+        assert!(updated_run.worktree_path.is_none());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

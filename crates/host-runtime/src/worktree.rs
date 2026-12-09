@@ -118,6 +118,15 @@ pub fn merge_worktree_checked(
     worktree_path: Option<&Path>,
     branch: &str,
 ) -> Result<String, String> {
+    merge_worktree_into_target(repo_cwd, worktree_path, branch, None)
+}
+
+pub fn merge_worktree_into_target(
+    repo_cwd: &Path,
+    worktree_path: Option<&Path>,
+    branch: &str,
+    target_branch: Option<&str>,
+) -> Result<String, String> {
     let lock = lock_for(repo_cwd);
     let _guard = lock.lock().map_err(|_| "worktree 锁已损坏".to_string())?;
     if let Some(wt) = worktree_path.filter(|p| p.exists()) {
@@ -130,6 +139,24 @@ pub fn merge_worktree_checked(
     }
     if git(repo_cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
         return Err("主工作区当前已有未完成的合并（MERGE_HEAD），请先处理后再试".into());
+    }
+    if let Some(target) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        if target.starts_with('-') {
+            return Err(format!("无效的目标分支名：{target}"));
+        }
+        let current = git(repo_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?
+            .trim()
+            .to_string();
+        if current != target {
+            let repo_status = git(repo_cwd, &["status", "--porcelain"])?;
+            if !repo_status.trim().is_empty() {
+                return Err(format!(
+                    "主工作区存在未提交改动，无法切换到目标分支 {target}"
+                ));
+            }
+            git(repo_cwd, &["checkout", target])
+                .map_err(|e| format!("切换到目标分支 {target} 失败：{e}"))?;
+        }
     }
     match git(repo_cwd, &["merge", "--no-ff", branch]) {
         Ok(output) => Ok(output),

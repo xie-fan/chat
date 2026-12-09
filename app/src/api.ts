@@ -57,6 +57,7 @@ import type {
   SupervisorDelegationView,
   SupervisorDriverKind,
   SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
   SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
@@ -1588,8 +1589,10 @@ export const supervisors = {
 export const hostControlApi = {
   getSupervisorConfig: (hostId: string) =>
     get<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`),
-  setSupervisorConfig: (hostId: string, config: SupervisorLocalConfig) =>
-    put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
+  setSupervisorConfig: (
+    hostId: string,
+    config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
+  ) => put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
 
   listAgents: (hostId: string) =>
     get<LocalAgent[]>(`/acp/hosts/${hostId}/local-agents`),

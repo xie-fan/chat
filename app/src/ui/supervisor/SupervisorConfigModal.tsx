@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { acp, supervisors as supervisorsApi } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { createHostControl } from "../../hostBridge";
@@ -18,6 +18,7 @@ import type {
   SubagentIdentity,
   SupervisorDriverKind,
   SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
   SupervisorSummaryView,
   SupervisorTriggerPolicy,
   SupervisorView,
@@ -150,8 +151,15 @@ export default function SupervisorConfigModal({
     () => (host.is_team ? "team" : "me"),
   );
 
-  // ---- Local SQLite states (desktop local host only) ----
+  // ---- Local SQLite states (local desktop or online remote owner via Live RPC) ----
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
+  const [loadedLocalCfg, setLoadedLocalCfg] = useState<SupervisorLocalConfig | null>(null);
+  const [localCfgState, setLocalCfgState] = useState<"idle" | "loading" | "loaded" | "error">(
+    "idle",
+  );
+  const loadSeqRef = useRef(0);
+  const activeHostIdRef = useRef(host.id);
+  activeHostIdRef.current = host.id;
   const [mcpPrefixInput, setMcpPrefixInput] = useState("");
   const [agents, setAgents] = useState<LocalAgent[]>([]);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
@@ -195,8 +203,15 @@ export default function SupervisorConfigModal({
   }, [existing]);
 
   const loadLocalData = useCallback(async () => {
-    if (!canManageHost) return;
+    const reqSeq = ++loadSeqRef.current;
+    const reqHostId = host.id;
+    if (!canManageHost) {
+      setLocalCfgState("idle");
+      setLoadedLocalCfg(null);
+      return;
+    }
     setLoadWarn("");
+    setLocalCfgState("loading");
     const labels = [
       "主管运行配置",
       "宿主 Agent",
@@ -217,6 +232,7 @@ export default function SupervisorConfigModal({
       hostControl.listSchedules(),
       hostControl.listPermissionRules(),
     ]);
+    if (loadSeqRef.current !== reqSeq || activeHostIdRef.current !== reqHostId) return;
     const failed: string[] = [];
     const pick = <T,>(idx: number, fallback: T): T => {
       const r = results[idx];
@@ -235,8 +251,14 @@ export default function SupervisorConfigModal({
     const perms = pick<PermissionRuleView[]>(7, []);
 
     if (results[0].status === "fulfilled") {
-      setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
-      setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
+      const mergedCfg: SupervisorLocalConfig = { ...DEFAULT_LOCAL_CFG, ...cfg };
+      setLocalCfg(mergedCfg);
+      setLoadedLocalCfg(mergedCfg);
+      setLocalCfgState("loaded");
+      setMcpPrefixInput((mergedCfg.allowed_global_mcp_prefixes ?? []).join(", "));
+    } else {
+      setLoadedLocalCfg(null);
+      setLocalCfgState("error");
     }
     if (results[1].status === "fulfilled") setAgents(ags);
     if (results[2].status === "fulfilled") setProfiles(profs);
@@ -257,7 +279,7 @@ export default function SupervisorConfigModal({
     if (failed.length > 0) {
       setLoadWarn(`部分宿主配置读取失败：${failed.join("；")}`);
     }
-  }, [canManageHost, hostControl, isLocal]);
+  }, [canManageHost, host.id, hostControl, isLocal]);
 
   const loadRemoteSummary = useCallback(async () => {
     if (canManageHost || !existing) return;
@@ -356,21 +378,104 @@ export default function SupervisorConfigModal({
           upsertSupInStore(savedSup);
         }
       }
+      let skippedHostWrite = false;
       if (canManageHost) {
-        const prefixes = mcpPrefixInput
-          .split(",")
-          .map((x) => x.trim())
-          .filter(Boolean);
-        const nextLocal: SupervisorLocalConfig = {
-          ...localCfg,
-          driver_kind: driverKind,
-          profile_md: profileMd,
-          allowed_global_mcp_prefixes: prefixes,
-        };
-        const saved = await hostControl.setSupervisorConfig(nextLocal);
-        setLocalCfg(saved);
+        if (localCfgState !== "loaded" || !loadedLocalCfg) {
+          skippedHostWrite = true;
+        } else {
+          const prefixes = mcpPrefixInput
+            .split(",")
+            .map((x) => x.trim())
+            .filter(Boolean);
+          const nextLocal: SupervisorLocalConfig = {
+            ...localCfg,
+            driver_kind: driverKind,
+            profile_md: profileMd,
+            allowed_global_mcp_prefixes: prefixes,
+          };
+          if (isLocal) {
+            const saved = await hostControl.setSupervisorConfig(nextLocal);
+            const mergedSaved: SupervisorLocalConfig = { ...DEFAULT_LOCAL_CFG, ...saved };
+            setLocalCfg(mergedSaved);
+            setLoadedLocalCfg(mergedSaved);
+          } else {
+            const patch: SupervisorLocalConfigPatch = {};
+            let hasDiff = false;
+            const eqArr = (a: string[] = [], b: string[] = []) =>
+              a.length === b.length && a.every((v, i) => v === b[i]);
+            if (nextLocal.driver_kind !== loadedLocalCfg.driver_kind) {
+              patch.driver_kind = nextLocal.driver_kind;
+              hasDiff = true;
+            }
+            if ((nextLocal.agent_id ?? null) !== (loadedLocalCfg.agent_id ?? null)) {
+              patch.agent_id = nextLocal.agent_id ?? null;
+              hasDiff = true;
+            }
+            if (nextLocal.model !== loadedLocalCfg.model) {
+              patch.model = nextLocal.model;
+              hasDiff = true;
+            }
+            if (nextLocal.thinking_level !== loadedLocalCfg.thinking_level) {
+              patch.thinking_level = nextLocal.thinking_level;
+              hasDiff = true;
+            }
+            if (nextLocal.profile_md !== loadedLocalCfg.profile_md) {
+              patch.profile_md = nextLocal.profile_md;
+              hasDiff = true;
+            }
+            if (
+              !eqArr(
+                nextLocal.allowed_global_mcp_prefixes,
+                loadedLocalCfg.allowed_global_mcp_prefixes,
+              )
+            ) {
+              patch.allowed_global_mcp_prefixes = nextLocal.allowed_global_mcp_prefixes;
+              hasDiff = true;
+            }
+            if (
+              nextLocal.isolate_default_customizations !==
+              loadedLocalCfg.isolate_default_customizations
+            ) {
+              patch.isolate_default_customizations = nextLocal.isolate_default_customizations;
+              hasDiff = true;
+            }
+            if (nextLocal.warm_ttl_secs !== loadedLocalCfg.warm_ttl_secs) {
+              patch.warm_ttl_secs = nextLocal.warm_ttl_secs;
+              hasDiff = true;
+            }
+            if (nextLocal.warm_max_turns !== loadedLocalCfg.warm_max_turns) {
+              patch.warm_max_turns = nextLocal.warm_max_turns;
+              hasDiff = true;
+            }
+            if (nextLocal.max_parallel_subagents !== loadedLocalCfg.max_parallel_subagents) {
+              patch.max_parallel_subagents = nextLocal.max_parallel_subagents;
+              hasDiff = true;
+            }
+            if (nextLocal.max_blocked_tool_calls !== loadedLocalCfg.max_blocked_tool_calls) {
+              patch.max_blocked_tool_calls = nextLocal.max_blocked_tool_calls;
+              hasDiff = true;
+            }
+            if (nextLocal.approval_timeout_secs !== loadedLocalCfg.approval_timeout_secs) {
+              patch.approval_timeout_secs = nextLocal.approval_timeout_secs;
+              hasDiff = true;
+            }
+            if (hasDiff) {
+              if (typeof loadedLocalCfg.config_version === "number") {
+                patch.expected_version = loadedLocalCfg.config_version;
+              }
+              const saved = await hostControl.setSupervisorConfig(patch);
+              const mergedSaved: SupervisorLocalConfig = { ...DEFAULT_LOCAL_CFG, ...saved };
+              setLocalCfg(mergedSaved);
+              setLoadedLocalCfg(mergedSaved);
+            }
+          }
+        }
       }
-      setNotice("主管配置已保存");
+      if (skippedHostWrite) {
+        setNotice("云端主管配置已保存；宿主机运行配置尚未成功加载，已跳过宿主写入以避免覆盖默认配置");
+      } else {
+        setNotice("主管配置已保存");
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存失败");
     } finally {
@@ -985,8 +1090,27 @@ export default function SupervisorConfigModal({
               )}
 
               {canManageHost && (
-                <fieldset className="sup-fieldset">
+                <fieldset
+                  className="sup-fieldset"
+                  disabled={localCfgState !== "loaded"}
+                  data-testid="sup-runtime-fieldset"
+                >
                   <legend>{isLocal ? "本机运行时设置" : "宿主运行时设置"}</legend>
+                  {localCfgState === "loading" && (
+                    <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                      正在加载宿主机运行时配置…
+                    </div>
+                  )}
+                  {localCfgState === "error" && (
+                    <div
+                      className="sup-offline-banner"
+                      style={{ marginBottom: 8 }}
+                      role="status"
+                      data-testid="sup-local-cfg-load-error"
+                    >
+                      宿主机运行时配置加载失败，已锁定写入以防默认配置覆盖原设置。请点击右上角刷新重试。
+                    </div>
+                  )}
                   <div className="sup-form-grid">
                     <div className="sup-field">
                       <label htmlFor={`${idPrefix}-agent`}>主管 Agent（Pi 不可用）</label>

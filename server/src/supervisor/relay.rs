@@ -83,6 +83,30 @@ pub async fn push_host_grants_sync_for_user(st: &SharedState, user_id: Uuid) {
     }
 }
 
+const SYNC_DRIVER_CONFIG_ALLOWLIST: &[&str] = &[
+    "model",
+    "thinking_level",
+    "warm_ttl_secs",
+    "warm_max_turns",
+    "max_parallel_subagents",
+    "max_blocked_tool_calls",
+    "approval_timeout_secs",
+    "isolate_default_customizations",
+    "allowed_global_mcp_prefixes",
+];
+
+fn sanitize_driver_config_for_sync(raw: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = raw.as_object() {
+        for &key in SYNC_DRIVER_CONFIG_ALLOWLIST {
+            if let Some(val) = obj.get(key) {
+                out.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 /// 推送主管路由策略配置给在线宿主。
 pub async fn push_supervisor_config_sync(st: &SharedState, host_id: Uuid) {
     if !st.acp_hosts.contains_key(&host_id) {
@@ -104,7 +128,7 @@ pub async fn push_supervisor_config_sync(st: &SharedState, host_id: Uuid) {
                 "display_name": s.display_name,
                 "driver_kind": s.driver_kind,
                 "driver_agent_id": s.driver_agent_id,
-                "driver_config": s.driver_config,
+                "driver_config": sanitize_driver_config_for_sync(&s.driver_config),
                 "profile_md": s.profile_md,
                 "profile_version": s.profile_version,
                 "trigger_policy": s.trigger_policy,

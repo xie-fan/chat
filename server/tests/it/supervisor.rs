@@ -945,13 +945,18 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     let (bot_id, _dm_id) = create_sup(&base, &owner, host_id, &uname).await;
     let _create_sync = recv_type(&mut hws, "supervisor_config_sync").await;
 
-    // 1. Patching profile_md & driver_config pushes them in supervisor_config_sync
+    // 1. Patching profile_md & driver_config pushes whitelisted non-sensitive fields in supervisor_config_sync
     http()
         .patch(format!("{base}/v1/supervisors/{bot_id}"))
         .header("authorization", authz(&owner.access))
         .json(&json!({
             "profile_md": "# Remote Persona",
-            "driver_config": { "timeout_secs": 180 },
+            "driver_config": {
+                "model": "claude-sonnet",
+                "warm_ttl_secs": 180,
+                "api_key": "sk-must-not-sync",
+                "secret_token": "tok-must-not-sync"
+            },
         }))
         .send()
         .await
@@ -960,7 +965,10 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
         .unwrap();
     let sync = recv_type(&mut hws, "supervisor_config_sync").await;
     assert_eq!(sync["supervisor"]["profile_md"], "# Remote Persona");
-    assert_eq!(sync["supervisor"]["driver_config"]["timeout_secs"], 180);
+    assert_eq!(sync["supervisor"]["driver_config"]["model"], "claude-sonnet");
+    assert_eq!(sync["supervisor"]["driver_config"]["warm_ttl_secs"], 180);
+    assert!(sync["supervisor"]["driver_config"].get("api_key").is_none());
+    assert!(sync["supervisor"]["driver_config"].get("secret_token").is_none());
 
     // 2. Owner-only host config endpoints reject Operator & Viewer with 403
     for token in [&oper.access, &viewer.access] {

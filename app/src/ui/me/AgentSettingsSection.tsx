@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { acp, isDesktopShell, supervisors } from "../../api";
 
 declare const __CHAT_DEV_API_TARGET__: string | undefined;
@@ -146,15 +146,30 @@ export default function AgentSettingsSection() {
   const [remoteAgentsLoading, setRemoteAgentsLoading] = useState(false);
   const displayedAgents = targetIsLocal ? s.localAgents : remoteAgents;
 
-  // 添加/编辑 Agent 表单（本机直写 SQLite，远端通过安全 RPC 写入宿主 SQLite）
+  const activeTargetKey = targetIsLocal ? "__local__" : effectiveHostId;
+  const activeTargetKeyRef = useRef(activeTargetKey);
+  activeTargetKeyRef.current = activeTargetKey;
+  const reloadSeqRef = useRef(0);
+
+  // 添加/编辑 Agent 表单（本机直写 SQLite，远端通过安全 RPC 写入宿主 SQLite；打开时固定目标宿主）
   const [showAddAgent, setShowAddAgent] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [draftTarget, setDraftTarget] = useState<{
+    hostId: string;
+    isLocal: boolean;
+    hostName: string;
+  } | null>(null);
+  const [draftBaseAgent, setDraftBaseAgent] = useState<LocalAgent | null>(null);
   const [newPreset, setNewPreset] = useState("codex");
   const [newName, setNewName] = useState("Codex CLI");
   const [newCmd, setNewCmd] = useState(() => presetMeta("codex").cmd);
   const [newModel, setNewModel] = useState("");
   const [newEnvText, setNewEnvText] = useState("");
   const [addingAgent, setAddingAgent] = useState(false);
+
+  const draftHostOnline = draftTarget
+    ? draftTarget.isLocal || ownedHosts.some((h) => h.id === draftTarget.hostId && h.online)
+    : targetOnline;
 
   // 一次性配对码（供无头 CLI / 远端桌面端接入）
   const [pairCode, setPairCode] = useState<{
@@ -167,29 +182,37 @@ export default function AgentSettingsSection() {
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
 
   const reloadLocalAgents = useCallback(async () => {
+    const reqSeq = ++reloadSeqRef.current;
+    const reqTargetKey = targetIsLocal ? "__local__" : effectiveHostId;
     if (targetIsLocal) {
       if (!desktop) return;
       try {
         const list = await hostBridge.listAgents();
+        if (reloadSeqRef.current !== reqSeq || activeTargetKeyRef.current !== reqTargetKey) return;
         setState({ localAgents: list });
       } catch {}
       return;
     }
     if (!selectedHost || !selectedHost.online) {
       setRemoteAgents([]);
+      setRemoteAgentsLoading(false);
       return;
     }
     setRemoteAgentsLoading(true);
     try {
       const list = await hostControl.listAgents();
+      if (reloadSeqRef.current !== reqSeq || activeTargetKeyRef.current !== reqTargetKey) return;
       setRemoteAgents(list);
     } catch (e) {
+      if (reloadSeqRef.current !== reqSeq || activeTargetKeyRef.current !== reqTargetKey) return;
       setErr(e instanceof Error ? e.message : "读取远端宿主 Agent 失败");
       setRemoteAgents([]);
     } finally {
-      setRemoteAgentsLoading(false);
+      if (reloadSeqRef.current === reqSeq && activeTargetKeyRef.current === reqTargetKey) {
+        setRemoteAgentsLoading(false);
+      }
     }
-  }, [targetIsLocal, desktop, selectedHost, hostControl]);
+  }, [targetIsLocal, effectiveHostId, desktop, selectedHost, hostControl]);
 
   useEffect(() => {
     if (desktop) {
@@ -314,9 +337,17 @@ export default function AgentSettingsSection() {
   const openAddAgentForm = () => {
     if (showAddAgent && !editingAgentId) {
       setShowAddAgent(false);
+      setDraftTarget(null);
+      setDraftBaseAgent(null);
       return;
     }
     setEditingAgentId(null);
+    setDraftBaseAgent(null);
+    setDraftTarget({
+      hostId: selectedHost?.id ?? "",
+      isLocal: targetIsLocal,
+      hostName: selectedHost?.name ?? (targetIsLocal ? "本机" : "远端"),
+    });
     setNewPreset("codex");
     setNewName("Codex CLI");
     setNewCmd(presetMeta("codex").cmd);
@@ -327,6 +358,12 @@ export default function AgentSettingsSection() {
 
   const openEditAgentForm = (ag: LocalAgent) => {
     setEditingAgentId(ag.id);
+    setDraftBaseAgent(ag);
+    setDraftTarget({
+      hostId: selectedHost?.id ?? "",
+      isLocal: targetIsLocal,
+      hostName: selectedHost?.name ?? (targetIsLocal ? "本机" : "远端"),
+    });
     setNewPreset(ag.preset || "custom");
     setNewName(ag.name);
     setNewCmd(ag.cmd);
@@ -338,19 +375,31 @@ export default function AgentSettingsSection() {
   };
 
   const handleSaveLocalAgent = async () => {
-    if (!targetOnline) {
-      setErr("目标宿主机当前离线，无法保存 Agent");
+    const pinned = draftTarget ?? {
+      hostId: selectedHost?.id ?? "",
+      isLocal: targetIsLocal,
+      hostName: selectedHost?.name ?? (targetIsLocal ? "本机" : "远端"),
+    };
+    const pinnedOnline =
+      pinned.isLocal || ownedHosts.some((h) => h.id === pinned.hostId && h.online);
+    if (!pinnedOnline) {
+      setErr(`目标宿主机 @${pinned.hostName} 当前离线，无法保存 Agent`);
       return;
     }
     if (!newName.trim() || !newCmd.trim()) {
       setErr("请填写 Agent 名称与启动命令");
       return;
     }
+    const pinnedTargetKey = pinned.isLocal ? "__local__" : pinned.hostId;
+    const pinnedControl = createHostControl({
+      hostId: pinned.hostId,
+      isLocal: pinned.isLocal,
+    });
     setAddingAgent(true);
     setErr("");
     try {
       const prev = editingAgentId
-        ? displayedAgents.find((a) => a.id === editingAgentId) ?? null
+        ? draftBaseAgent ?? displayedAgents.find((a) => a.id === editingAgentId) ?? null
         : null;
       const pi = isPiPreset(newPreset, newCmd);
       const trimmedModel = newModel.trim();
@@ -368,17 +417,17 @@ export default function AgentSettingsSection() {
         supports_mcp: !pi,
         supports_supervisor: !pi,
       };
-      if (targetIsLocal || !prev || newEnvText.trim() !== "") {
+      if (pinned.isLocal || !prev || newEnvText.trim() !== "") {
         payload.env = parsedEnv;
       }
-      const saved = await hostControl.upsertAgent(payload);
-      if (targetIsLocal) {
+      const saved = await pinnedControl.upsertAgent(payload);
+      if (pinned.isLocal) {
         setState((cur) => ({
           localAgents: prev
             ? cur.localAgents.map((a) => (a.id === saved.id ? saved : a))
             : [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
         }));
-      } else {
+      } else if (activeTargetKeyRef.current === pinnedTargetKey) {
         setRemoteAgents((cur) =>
           prev
             ? cur.map((a) => (a.id === saved.id ? saved : a))
@@ -387,12 +436,14 @@ export default function AgentSettingsSection() {
       }
       setShowAddAgent(false);
       setEditingAgentId(null);
+      setDraftTarget(null);
+      setDraftBaseAgent(null);
       setNewModel("");
       setNewEnvText("");
       setInfoMsg(
         prev
-          ? `已更新${targetIsLocal ? "本机" : ` @${selectedHost?.name ?? "远端"} `} Agent「${saved.name}」`
-          : `已保存${targetIsLocal ? "本机" : ` @${selectedHost?.name ?? "远端"} `} Agent「${saved.name}」（写入宿主 SQLite）`,
+          ? `已更新${pinned.isLocal ? "本机" : ` @${pinned.hostName} `} Agent「${saved.name}」`
+          : `已保存${pinned.isLocal ? "本机" : ` @${pinned.hostName} `} Agent「${saved.name}」（写入宿主 SQLite）`,
       );
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存 Agent 失败");
@@ -403,18 +454,22 @@ export default function AgentSettingsSection() {
 
   const handleProbeLocalAgent = async (ag: LocalAgent) => {
     if (probingAgents[ag.id] || !targetOnline) return;
+    const reqHostId = selectedHost?.id ?? "";
+    const reqIsLocal = targetIsLocal;
+    const reqTargetKey = reqIsLocal ? "__local__" : reqHostId;
+    const reqControl = createHostControl({ hostId: reqHostId, isLocal: reqIsLocal });
     setErr("");
     setInfoMsg("");
     setProbingAgents((m) => ({ ...m, [ag.id]: true }));
     try {
-      const probed = await hostControl.probeAgent({
+      const probed = await reqControl.probeAgent({
         agentId: ag.id,
         preset: ag.preset,
         cmd: ag.cmd,
         env: ag.env,
       });
       if (probed.error) {
-        setErr(probed.error);
+        if (activeTargetKeyRef.current === reqTargetKey) setErr(probed.error);
         return;
       }
       const mergedModels = Array.from(
@@ -425,26 +480,30 @@ export default function AgentSettingsSection() {
         (ag.default_model && mergedModels.includes(ag.default_model)
           ? ag.default_model
           : mergedModels[0] ?? ag.default_model ?? null);
-      const saved = await hostControl.upsertAgent({
+      const saved = await reqControl.upsertAgent({
         ...ag,
-        env: targetIsLocal ? ag.env : undefined,
+        env: reqIsLocal ? ag.env : undefined,
         default_model: nextDefault,
         model_options: mergedModels,
       });
-      if (targetIsLocal) {
+      if (reqIsLocal) {
         setState((cur) => ({
           localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
         }));
-      } else {
+      } else if (activeTargetKeyRef.current === reqTargetKey) {
         setRemoteAgents((cur) => cur.map((a) => (a.id === saved.id ? saved : a)));
       }
-      setInfoMsg(
-        mergedModels.length > 0
-          ? `探测完成：${saved.name} 发现 ${mergedModels.length} 个模型`
-          : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
-      );
+      if (activeTargetKeyRef.current === reqTargetKey) {
+        setInfoMsg(
+          mergedModels.length > 0
+            ? `探测完成：${saved.name} 发现 ${mergedModels.length} 个模型`
+            : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
+        );
+      }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "探测模型失败");
+      if (activeTargetKeyRef.current === reqTargetKey) {
+        setErr(e instanceof Error ? e.message : "探测模型失败");
+      }
     } finally {
       setProbingAgents((m) => ({ ...m, [ag.id]: false }));
     }
@@ -456,23 +515,29 @@ export default function AgentSettingsSection() {
     defaultModel: string | null,
   ) => {
     if (!targetOnline) return;
+    const reqHostId = selectedHost?.id ?? "";
+    const reqIsLocal = targetIsLocal;
+    const reqTargetKey = reqIsLocal ? "__local__" : reqHostId;
+    const reqControl = createHostControl({ hostId: reqHostId, isLocal: reqIsLocal });
     setErr("");
     try {
-      const saved = await hostControl.upsertAgent({
+      const saved = await reqControl.upsertAgent({
         ...ag,
-        env: targetIsLocal ? ag.env : undefined,
+        env: reqIsLocal ? ag.env : undefined,
         model_options: modelOptions,
         default_model: defaultModel,
       });
-      if (targetIsLocal) {
+      if (reqIsLocal) {
         setState((cur) => ({
           localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
         }));
-      } else {
+      } else if (activeTargetKeyRef.current === reqTargetKey) {
         setRemoteAgents((cur) => cur.map((a) => (a.id === saved.id ? saved : a)));
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "更新模型列表失败");
+      if (activeTargetKeyRef.current === reqTargetKey) {
+        setErr(e instanceof Error ? e.message : "更新模型列表失败");
+      }
     }
   };
 
@@ -492,6 +557,10 @@ export default function AgentSettingsSection() {
 
   const removeLocalAgent = async (ag: LocalAgent) => {
     if (!targetOnline) return;
+    const reqHostId = selectedHost?.id ?? "";
+    const reqIsLocal = targetIsLocal;
+    const reqTargetKey = reqIsLocal ? "__local__" : reqHostId;
+    const reqControl = createHostControl({ hostId: reqHostId, isLocal: reqIsLocal });
     if (
       !(await confirmDialog(`确定移除 Agent「${ag.name}」？`, {
         danger: true,
@@ -501,16 +570,18 @@ export default function AgentSettingsSection() {
       return;
     }
     try {
-      await hostControl.deleteAgent(ag.id);
-      if (targetIsLocal) {
+      await reqControl.deleteAgent(ag.id);
+      if (reqIsLocal) {
         setState((cur) => ({
           localAgents: cur.localAgents.filter((a) => a.id !== ag.id),
         }));
-      } else {
+      } else if (activeTargetKeyRef.current === reqTargetKey) {
         setRemoteAgents((cur) => cur.filter((a) => a.id !== ag.id));
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "移除失败");
+      if (activeTargetKeyRef.current === reqTargetKey) {
+        setErr(e instanceof Error ? e.message : "移除失败");
+      }
     }
   };
 
@@ -827,6 +898,8 @@ export default function AgentSettingsSection() {
                     setSelectedHostId(e.target.value);
                     setShowAddAgent(false);
                     setEditingAgentId(null);
+                    setDraftTarget(null);
+                    setDraftBaseAgent(null);
                     setErr("");
                     setInfoMsg("");
                   }}
@@ -868,19 +941,24 @@ export default function AgentSettingsSection() {
               <div className="row between" style={{ marginBottom: 8 }}>
                 <strong style={{ fontSize: 13 }}>
                   {editingAgentId
-                    ? `编辑${targetIsLocal ? "本机" : ""} Agent：${newName || "未命名"}`
-                    : targetIsLocal
+                    ? `编辑${(draftTarget?.isLocal ?? targetIsLocal) ? "本机" : ` @${draftTarget?.hostName ?? selectedHost?.name ?? "宿主"}`} Agent：${newName || "未命名"}`
+                    : (draftTarget?.isLocal ?? targetIsLocal)
                       ? "添加本机 Agent"
-                      : `添加到 @${selectedHost?.name ?? "宿主"}`}
+                      : `添加到 @${draftTarget?.hostName ?? selectedHost?.name ?? "宿主"}`}
                 </strong>
                 {editingAgentId && (
                   <span className="muted" style={{ fontSize: 11.5 }}>
-                    {targetIsLocal
+                    {(draftTarget?.isLocal ?? targetIsLocal)
                       ? "修改启动命令或环境变量时将触发本机安全确认"
                       : "环境变量留空将保留宿主机原有密钥"}
                   </span>
                 )}
               </div>
+              {draftTarget && !draftHostOnline && (
+                <div className="sup-offline-banner" style={{ marginBottom: 8 }} role="status">
+                  草稿绑定的目标宿主机 <strong>@{draftTarget.hostName}</strong> 已离线，保存已禁用以防误写入其他宿主机。
+                </div>
+              )}
               <div className="sup-form-grid">
                 <div className="sup-field">
                   <label htmlFor={`${idPrefix}-preset`}>预设协议</label>
@@ -954,7 +1032,7 @@ export default function AgentSettingsSection() {
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={addingAgent || !targetOnline}
+                  disabled={addingAgent || !draftHostOnline}
                   data-testid="save-local-agent-btn"
                   onClick={() => void handleSaveLocalAgent()}
                 >
@@ -962,7 +1040,7 @@ export default function AgentSettingsSection() {
                     ? "保存中…"
                     : editingAgentId
                       ? "保存修改"
-                      : targetIsLocal
+                      : (draftTarget?.isLocal ?? targetIsLocal)
                         ? "保存到本机"
                         : "保存到宿主"}
                 </button>
@@ -972,6 +1050,8 @@ export default function AgentSettingsSection() {
                   onClick={() => {
                     setShowAddAgent(false);
                     setEditingAgentId(null);
+                    setDraftTarget(null);
+                    setDraftBaseAgent(null);
                   }}
                 >
                   取消

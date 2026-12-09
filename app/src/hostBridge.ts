@@ -25,6 +25,7 @@ import type {
   SupervisorActivityState,
   SupervisorApprovalView,
   SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
 } from "./types";
 
 export interface LocalPolicyView {
@@ -353,9 +354,11 @@ export function createHostControl(target: HostControlTarget) {
       useLocal
         ? hostBridge.getSupervisorConfig()
         : hostControlApi.getSupervisorConfig(hostId),
-    setSupervisorConfig: (config: SupervisorLocalConfig): Promise<SupervisorLocalConfig> =>
+    setSupervisorConfig: (
+      config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
+    ): Promise<SupervisorLocalConfig> =>
       useLocal
-        ? hostBridge.setSupervisorConfig(config)
+        ? hostBridge.setSupervisorConfig(config as SupervisorLocalConfig)
         : hostControlApi.setSupervisorConfig(hostId, config),
 
     listAgents: (): Promise<LocalAgent[]> =>

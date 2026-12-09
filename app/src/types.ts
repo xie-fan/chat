@@ -1034,7 +1034,15 @@ export interface SupervisorLocalConfig {
   max_parallel_subagents: number;
   max_blocked_tool_calls: number;
   approval_timeout_secs: number;
+  /** 宿主机单调配置版本（用于远端写入乐观并发校验） */
+  config_version?: number;
 }
+
+export type SupervisorLocalConfigPatch = Partial<
+  Omit<SupervisorLocalConfig, "config_version">
+> & {
+  expected_version?: number;
+};
 
 export interface LocalAgent {
   id: string;
