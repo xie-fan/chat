@@ -3,7 +3,9 @@ import { useSyncExternalStore } from "react";
 import { loadSession, serverScope } from "./api";
 import {
   clearSentAiRefs,
+  hasDraftAiFields,
   mergeDraftAi,
+  setDraftText,
   writeDrafts,
   type DraftAiContext,
   type DraftAiPatch,
@@ -501,22 +503,9 @@ export function updateDrafts(fn: (d: Record<string, DraftEntry>) => Record<strin
   draftTimer = setTimeout(flushDrafts, 300);
 }
 
-/** 更新某会话草稿文本；空串清文本但保留复用附件 chip 与 AI 结构化选择 */
+/** 更新某会话草稿文本；空串清文本但保留复用附件 chip 与 AI 结构化选择（若开头自动 @提及已不在正文头部则同步清理） */
 export function setDraft(convId: string, text: string) {
-  updateDrafts((d) => {
-    const next = { ...d };
-    const cur = next[convId];
-    if (text || cur?.reuse || cur?.ai) {
-      next[convId] = {
-        text,
-        ...(cur?.reuse ? { reuse: cur.reuse } : {}),
-        ...(cur?.ai ? { ai: cur.ai } : {}),
-      };
-    } else {
-      delete next[convId];
-    }
-    return next;
-  });
+  updateDrafts((d) => setDraftText(d, convId, text));
 }
 
 /** 挂上/摘掉某会话的「复用附件」chip；chip 独立存在（文字可为空） */
@@ -551,17 +540,7 @@ export function setDraftAi(convId: string, ai: DraftAiContext | null) {
   updateDrafts((d) => {
     const next = { ...d };
     const cur = next[convId] ?? { text: "" };
-    const hasAi = Boolean(
-      ai &&
-        (ai.project_id ||
-          ai.identity_id ||
-          ai.model_override ||
-          ai.thinking_level ||
-          ai.permission_policy ||
-          (ai.referenced_messages && ai.referenced_messages.length > 0) ||
-          ai.reply_to ||
-          ai.pending_action),
-    );
+    const hasAi = hasDraftAiFields(ai ?? undefined);
     if (hasAi && ai) {
       next[convId] = { ...cur, ai };
     } else if (cur.text || cur.reuse) {

@@ -69,6 +69,19 @@ export interface DraftAiContext {
   reply_to?: DraftAiReplyTarget;
   /** 群聊草稿接近字数上限时保留的待恢复目标/选集（单条问主管或批量 AI 总结） */
   pending_action?: DraftAiPendingAction;
+  /** 由 AI 快捷动作（「问主管」/「AI 总结」）自动添加到草稿开头的 @username，切换目标主管时仅替换此处，不误删用户手写 @提及 */
+  auto_mention_username?: string;
+}
+
+/**
+ * 判断草稿开头是否仍保留由 AI 快捷动作自动添加的 `@username`（允许前导水平空白，
+ * 按 `[A-Za-z0-9_]+` 完整账号匹配，与服务端 `parse_mentions` 口径一致）。
+ */
+export function hasLeadingAutoMention(text: string, username?: string | null): boolean {
+  const target = username?.trim() || "";
+  if (!target) return false;
+  const m = /^[ \t]*@([A-Za-z0-9_]+)/.exec(text);
+  return Boolean(m && m[1] === target);
 }
 
 export interface DraftEntry {
@@ -196,6 +209,10 @@ function parseDraftAi(v: unknown): DraftAiContext | undefined {
   const referenced_messages = parseDraftAiRefMsgs(o.referenced_messages);
   const reply_to = parseDraftAiReplyTarget(o.reply_to);
   const pending_action = parseDraftAiPendingAction(o.pending_action);
+  const auto_mention_username =
+    typeof o.auto_mention_username === "string" && o.auto_mention_username.trim()
+      ? o.auto_mention_username.trim()
+      : undefined;
   const out: DraftAiContext = {};
   if (project_id) out.project_id = project_id;
   if (identity_id) out.identity_id = identity_id;
@@ -207,6 +224,7 @@ function parseDraftAi(v: unknown): DraftAiContext | undefined {
   }
   if (reply_to) out.reply_to = reply_to;
   if (pending_action) out.pending_action = pending_action;
+  if (auto_mention_username) out.auto_mention_username = auto_mention_username;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -328,9 +346,10 @@ export type DraftAiPatch = Partial<{
   referenced_messages: DraftAiRefMsg[] | undefined;
   reply_to: DraftAiReplyTarget | undefined;
   pending_action: DraftAiPendingAction | undefined;
+  auto_mention_username: string | undefined;
 }>;
 
-function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext {
+export function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext {
   return Boolean(
     ai &&
       (ai.project_id ||
@@ -340,8 +359,37 @@ function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext 
         ai.permission_policy ||
         (ai.referenced_messages && ai.referenced_messages.length > 0) ||
         ai.reply_to ||
-        ai.pending_action),
+        ai.pending_action ||
+        ai.auto_mention_username),
   );
+}
+
+/**
+ * 更新某会话草稿文本；若草稿开头不再包含已记录的自动 `@username`，同步清除 `auto_mention_username`，
+ * 避免用户清空或改写草稿后再手写同主管 `@username` 时被误判为系统自动添加。
+ */
+export function setDraftText(
+  drafts: Record<string, DraftEntry>,
+  convId: string,
+  text: string,
+): Record<string, DraftEntry> {
+  const next = { ...drafts };
+  const cur = next[convId];
+  let nextAi = cur?.ai;
+  if (nextAi?.auto_mention_username && !hasLeadingAutoMention(text, nextAi.auto_mention_username)) {
+    const { auto_mention_username: _dropped, ...rest } = nextAi;
+    nextAi = hasDraftAiFields(rest) ? rest : undefined;
+  }
+  if (text || cur?.reuse || nextAi) {
+    next[convId] = {
+      text,
+      ...(cur?.reuse ? { reuse: cur.reuse } : {}),
+      ...(nextAi ? { ai: nextAi } : {}),
+    };
+  } else {
+    delete next[convId];
+  }
+  return next;
 }
 
 /**
@@ -396,6 +444,11 @@ export function mergeDraftAi(
     } else {
       delete nextAi.pending_action;
     }
+  }
+  if ("auto_mention_username" in patch) {
+    const v = patch.auto_mention_username?.trim();
+    if (v) nextAi.auto_mention_username = v;
+    else delete nextAi.auto_mention_username;
   }
   const next = { ...drafts };
   if (hasDraftAiFields(nextAi)) {

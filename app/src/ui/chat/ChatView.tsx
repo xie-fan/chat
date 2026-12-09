@@ -203,7 +203,7 @@ import {
   resolveSlashReplacementRange,
   shouldClearReplyAfterSend,
   shouldClearSavedAiReplyForTarget,
-  stripConflictingMentions,
+  stripLeadingAutoMention,
   THINKING_OPTIONS,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
@@ -1905,6 +1905,7 @@ export default function ChatView() {
     refMsgs?: DraftAiRefMsg[];
     replyTo?: DraftAiReplyTarget | null;
     pendingAction?: DraftAiPendingAction | null;
+    autoMentionUsername?: string | null;
   }) => {
     const nextPatch: DraftAiPatch = {};
     if ("projectId" in patch) nextPatch.project_id = patch.projectId?.trim() || undefined;
@@ -1921,6 +1922,9 @@ export default function ChatView() {
     if ("pendingAction" in patch) {
       nextPatch.pending_action = patch.pendingAction ?? undefined;
     }
+    if ("autoMentionUsername" in patch) {
+      nextPatch.auto_mention_username = patch.autoMentionUsername?.trim() || undefined;
+    }
     patchDraftAi(conv.id, nextPatch);
   };
 
@@ -1936,28 +1940,6 @@ export default function ChatView() {
       permission_policy: aiPermissionPolicy || undefined,
       referenced_message_ids: aiRefMsgs.map((m) => m.id),
     });
-  };
-
-  const getConflictingSupervisorUsernames = (targetUsername?: string | null): string[] => {
-    if (conv.kind !== "group") return [];
-    const target = targetUsername?.trim() || "";
-    const seen = new Set<string>();
-    const add = (u?: string | null) => {
-      const trimmed = u?.trim() || "";
-      if (!trimmed || trimmed === target || seen.has(trimmed)) return;
-      seen.add(trimmed);
-    };
-    const supIds = new Set(s.supervisors.map((x) => x.bot_user_id));
-    for (const mem of members) {
-      if (isSupervisorUser(mem.user) || supIds.has(mem.user.id)) {
-        add(mem.user.username);
-      }
-    }
-    if (activeSupervisorTarget) add(activeSupervisorTarget.username);
-    const savedReplyUser = getState().drafts[conv.id]?.ai?.reply_to?.sender_username;
-    if (savedReplyUser) add(savedReplyUser);
-    if (pendingAiAction?.mention_username) add(pendingAiAction.mention_username);
-    return Array.from(seen);
   };
 
   const clearConflictingSavedAiReply = (
@@ -1988,12 +1970,13 @@ export default function ChatView() {
     const wasEditing = Boolean(getState().editingMessage);
     const base = wasEditing ? draftBeforeEdit.current : text;
     const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
-    const conflictingSupervisors = getConflictingSupervisorUsernames(groupMentionUsername);
+    const prevAutoMention =
+      conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
     const planned = planAskSupervisorDraft(
       base,
       groupMentionUsername,
       MAX_CHAT_MESSAGE_CHARS,
-      conflictingSupervisors,
+      prevAutoMention,
     );
     if (
       conv.kind === "group" &&
@@ -2029,11 +2012,14 @@ export default function ChatView() {
       draftRevision.current++;
       draftBeforeEdit.current = "";
     }
+    setText(planned.text);
+    setDraft(conv.id, planned.text);
     if (conv.kind === "group" && supIsAuthor) {
       syncAiDraft({
         refMsgs: refItems,
         replyTo: toDraftAiReplyTarget(m),
         pendingAction: null,
+        autoMentionUsername: planned.autoMentionUsername ?? null,
       });
       setState({ replyingTo: m, editingMessage: null });
     } else {
@@ -2042,14 +2028,13 @@ export default function ChatView() {
       syncAiDraft({
         refMsgs: refItems,
         pendingAction: null,
+        autoMentionUsername: planned.autoMentionUsername ?? null,
         ...(clearSavedReply ? { replyTo: null } : {}),
       });
       if (wasEditing) {
         setState({ editingMessage: null });
       }
     }
-    setText(planned.text);
-    setDraft(conv.id, planned.text);
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
@@ -2073,13 +2058,14 @@ export default function ChatView() {
     const base = wasEditing ? draftBeforeEdit.current : text;
     const groupMentionUsername =
       conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
-    const conflictingSupervisors = getConflictingSupervisorUsernames(groupMentionUsername);
+    const prevAutoMention =
+      conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
     const planned = planSummarizeSelectedDraft(
       base,
       items.length,
       groupMentionUsername,
       MAX_CHAT_MESSAGE_CHARS,
-      conflictingSupervisors,
+      prevAutoMention,
     );
     setMs(null);
     if (wasEditing) {
@@ -2112,16 +2098,20 @@ export default function ChatView() {
     setAiRefMsgs(refItems);
     const clearSavedReply =
       conv.kind === "group" && clearConflictingSavedAiReply(activeSupervisorTarget);
-    syncAiDraft({
-      refMsgs: refItems,
-      pendingAction: null,
-      ...(clearSavedReply ? { replyTo: null } : {}),
-    });
     const preservedDraft = Boolean(
-      stripConflictingMentions(base, conflictingSupervisors).trim(),
+      (prevAutoMention && prevAutoMention !== groupMentionUsername
+        ? stripLeadingAutoMention(base, prevAutoMention)
+        : base
+      ).trim(),
     );
     setText(planned.text);
     setDraft(conv.id, planned.text);
+    syncAiDraft({
+      refMsgs: refItems,
+      pendingAction: null,
+      autoMentionUsername: planned.autoMentionUsername ?? null,
+      ...(clearSavedReply ? { replyTo: null } : {}),
+    });
     if (preservedDraft) {
       showHint(
         capped
@@ -2155,14 +2145,13 @@ export default function ChatView() {
       items.length === pendingAiAction.items.length
         ? pendingAiAction
         : { ...pendingAiAction, items };
-    const conflictingSupervisors = getConflictingSupervisorUsernames(
-      effectivePending.mention_username,
-    );
+    const prevAutoMention =
+      conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
     const planned = planPendingAiAction(
       effectivePending,
       text,
       MAX_CHAT_MESSAGE_CHARS,
-      conflictingSupervisors,
+      prevAutoMention,
     );
     if (conv.kind === "group" && planned.mentionOmittedForLimit) {
       if (effectivePending !== pendingAiAction) {
@@ -2176,7 +2165,10 @@ export default function ChatView() {
       return;
     }
     const preservedDraft = Boolean(
-      stripConflictingMentions(text, conflictingSupervisors).trim(),
+      (prevAutoMention && prevAutoMention !== effectivePending.mention_username
+        ? stripLeadingAutoMention(text, prevAutoMention)
+        : text
+      ).trim(),
     );
     const targetUser = effectivePending.mention_username;
     const targetBotId =
@@ -2188,13 +2180,14 @@ export default function ChatView() {
       clearConflictingSavedAiReply({ bot_user_id: targetBotId, username: targetUser });
     setAiRefMsgs(items);
     setPendingAiAction(null);
+    setText(planned.text);
+    setDraft(conv.id, planned.text);
     syncAiDraft({
       refMsgs: items,
       pendingAction: null,
+      autoMentionUsername: planned.autoMentionUsername ?? null,
       ...(clearSavedReply ? { replyTo: null } : {}),
     });
-    setText(planned.text);
-    setDraft(conv.id, planned.text);
     if (effectivePending.kind === "summarize_selected") {
       if (preservedDraft) {
         showHint(
@@ -4019,7 +4012,7 @@ export default function ChatView() {
                 pendingAiAction,
                 text,
                 MAX_CHAT_MESSAGE_CHARS,
-                getConflictingSupervisorUsernames(pendingAiAction.mention_username),
+                conv.kind === "group" ? s.drafts[conv.id]?.ai?.auto_mention_username : undefined,
               );
               const isBatch = pendingAiAction.kind === "summarize_selected";
               return (

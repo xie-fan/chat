@@ -6,6 +6,7 @@ import {
   failReuseSend,
   mergeDraftAi,
   readDrafts,
+  setDraftText,
   unsentRefMsgs,
   unsentText,
   writeDrafts,
@@ -333,5 +334,29 @@ describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
     // 5. 旧版草稿（无 selection_id）在途发送期间若用户重新点「问主管」产生 sel-2，也不得被无令牌的旧发送误清
     const legacySentCleared = clearSentAiRefs(afterSwitchBack, "g1", ["sup-m1"], { id: "sup-m1" });
     expect(legacySentCleared.g1?.ai?.reply_to).toEqual(reselected);
+  });
+
+  it("auto_mention_username 随草稿持久化，用户编辑移除开头自动提及后自动清除", () => {
+    const st = memStorage();
+    let drafts = setDraftText({}, "g1", "@qa 请对比 @qa 的结论");
+    drafts = mergeDraftAi(drafts, "g1", { auto_mention_username: "qa" });
+    writeDrafts(st, A, "u1", drafts);
+    const reloaded = readDrafts(st, A, "u1");
+    expect(reloaded.g1?.ai?.auto_mention_username).toBe("qa");
+
+    // 继续编辑正文（开头 @qa 仍在）-> 保留 auto_mention_username
+    const editedBody = setDraftText(reloaded, "g1", "@qa 请对比 @qa 和 @ops 的结论");
+    expect(editedBody.g1?.ai?.auto_mention_username).toBe("qa");
+
+    // 用户删掉开头的 @qa（只保留正文中的手写 @qa）-> 立即清除 auto_mention_username
+    const deletedLeading = setDraftText(editedBody, "g1", "请对比 @qa 和 @ops 的结论");
+    expect(deletedLeading.g1?.ai?.auto_mention_username).toBeUndefined();
+    expect(deletedLeading.g1?.ai).toBeUndefined();
+
+    // 用户清空草稿再手写 @qa -> 不再带有 auto_mention_username
+    const cleared = setDraftText(editedBody, "g1", "");
+    expect(cleared).toEqual({});
+    const handTyped = setDraftText(cleared, "g1", "@qa 帮我看下");
+    expect(handTyped.g1?.ai?.auto_mention_username).toBeUndefined();
   });
 });

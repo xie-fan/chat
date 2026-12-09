@@ -25,7 +25,7 @@ import {
   resolveSlashReplacementRange,
   shouldClearReplyAfterSend,
   shouldClearSavedAiReplyForTarget,
-  stripConflictingMentions,
+  stripLeadingAutoMention,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
 } from "./aiComposer";
@@ -300,11 +300,13 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       text: "@bot @bot_admin 已看过",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "bot",
     });
     expect(planAskSupervisorDraft("@bot_admin 已看过", "bot")).toEqual({
       text: "@bot @bot_admin 已看过",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "bot",
     });
     // 满 4000 字且只含 @bot_admin 时，必须判定缺少 @bot 并提示需留出空间
     const longPrefixCollision = `@bot_admin ${"a".repeat(MAX_CHAT_MESSAGE_CHARS - "@bot_admin ".length)}`;
@@ -324,6 +326,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       text: `@supervisor_bot ${withTrailingSpace}`,
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "supervisor_bot",
     });
     expect(Array.from(trailingPlan.text.trim()).length).toBe(MAX_CHAT_MESSAGE_CHARS);
 
@@ -334,6 +337,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       text: `@supervisor_bot ${body3984}  `,
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "supervisor_bot",
     });
     expect(Array.from(leadTrailPlan.text.trim()).length).toBe(MAX_CHAT_MESSAGE_CHARS);
 
@@ -389,6 +393,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       text: `@supervisor_bot ${trimmedDraft}`,
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "supervisor_bot",
     });
 
     // 若用户清空了草稿，继续应用会直接生成默认总结提示
@@ -397,6 +402,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       text: "@supervisor_bot 请总结以上 2 条消息的核心结论、关键风险与后续待办。",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "supervisor_bot",
     });
   });
 
@@ -611,97 +617,139 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
     ).toBe(false);
   });
 
-  it("stripConflictingMentions removes exact conflicting supervisor @mentions while preserving body text and non-matching tokens", () => {
-    // 行首、句中、行尾、多行、连续多个冲突主管 @mention
-    expect(stripConflictingMentions("@sup_a 帮我核对下边界", ["sup_a"])).toBe("帮我核对下边界");
-    expect(stripConflictingMentions("@sup_a @sup_c 帮我核对下", ["sup_a", "sup_c"])).toBe("帮我核对下");
-    expect(stripConflictingMentions("请 @sup_a 帮我看下", ["sup_a"])).toBe("请 帮我看下");
-    expect(stripConflictingMentions("请@sup_a帮我看下", ["sup_a"])).toBe("请帮我看下");
-    expect(stripConflictingMentions("请看下 @sup_a", ["sup_a"])).toBe("请看下");
-    expect(stripConflictingMentions("第一行 @sup_a\n第二行", ["sup_a"])).toBe("第一行\n第二行");
-    expect(stripConflictingMentions("第一行\n@sup_a 请看下", ["sup_a"])).toBe("第一行\n请看下");
-    expect(stripConflictingMentions("@sup_a\n请看下", ["sup_a"])).toBe("请看下");
-    expect(stripConflictingMentions("@sup_a ", ["sup_a"])).toBe("");
-    // 保留普通群成员 @alice 与非冲突主管 @sup_b
-    expect(stripConflictingMentions("@sup_a @alice 帮我看下", ["sup_a"])).toBe("@alice 帮我看下");
-    expect(stripConflictingMentions("@sup_a @sup_b 帮我看下", ["sup_a"])).toBe("@sup_b 帮我看下");
+  it("stripLeadingAutoMention removes only the leading auto-added @mention and preserves hand-written mentions in body", () => {
+    // 仅移除行首自动添加的 @username（允许前导水平空白与换行）
+    expect(stripLeadingAutoMention("@sup_a 帮我核对下边界", "sup_a")).toBe("帮我核对下边界");
+    expect(stripLeadingAutoMention("  @sup_a 帮我核对下边界", "sup_a")).toBe("帮我核对下边界");
+    expect(stripLeadingAutoMention("@sup_a\n请看下", "sup_a")).toBe("请看下");
+    expect(stripLeadingAutoMention("@sup_a ", "sup_a")).toBe("");
+    // 草稿同时包含开头自动提及与正文中用户手写的同名/异名 @提及：仅删开头自动提及，完整保留正文手写内容
+    expect(stripLeadingAutoMention("@qa 请对比 @qa 的结论", "qa")).toBe("请对比 @qa 的结论");
+    expect(stripLeadingAutoMention("@sup_a 请对比 @qa 的结论", "sup_a")).toBe("请对比 @qa 的结论");
+    expect(stripLeadingAutoMention("@sup_a @alice 帮我看下", "sup_a")).toBe("@alice 帮我看下");
+    // 句中或行尾的手写 @提及绝不删除
+    expect(stripLeadingAutoMention("请对比 @qa 的结论", "qa")).toBe("请对比 @qa 的结论");
+    expect(stripLeadingAutoMention("第一行\n@qa 请看下", "qa")).toBe("第一行\n@qa 请看下");
     // 精确匹配：绝不误删前缀碰撞或大小写不同的 @mention
-    expect(stripConflictingMentions("@bot_admin @bot2 @Bot 帮我看下", ["bot"])).toBe(
-      "@bot_admin @bot2 @Bot 帮我看下",
-    );
+    expect(stripLeadingAutoMention("@bot_admin 帮我看下", "bot")).toBe("@bot_admin 帮我看下");
+    expect(stripLeadingAutoMention("@bot2 帮我看下", "bot")).toBe("@bot2 帮我看下");
+    expect(stripLeadingAutoMention("@Bot 帮我看下", "bot")).toBe("@Bot 帮我看下");
   });
 
-  it("switching supervisors in ask_supervisor / summarize_selected strips stale @supervisor_a and replaces with @supervisor_b", () => {
-    // 1. 问主管切换（主管 A -> 主管 B）：替换旧 @sup_a，保留用户正文
+  it("preserves user hand-written @mentions while replacing only tracked auto-mentions when switching supervisors", () => {
+    // 1. 用户纯手写「请对比 @qa 的结论」（无自动提及），点「问主管」选另一位主管 @dev：保留手写 @qa
+    expect(planAskSupervisorDraft("请对比 @qa 的结论", "dev")).toEqual({
+      text: "@dev 请对比 @qa 的结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+    });
+    // 用户手写在句首的「@qa 请对比下结论」（无自动提及），切到 @dev 不静默删除手写 @qa；
+    // 再从 @dev 切到 @ops 时，仅替换刚刚自动添加的 @dev，手写 @qa 仍完好保留
+    const afterDev = planAskSupervisorDraft("@qa 请对比下结论", "dev", MAX_CHAT_MESSAGE_CHARS, undefined);
+    expect(afterDev).toEqual({
+      text: "@dev @qa 请对比下结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+    });
     expect(
-      planAskSupervisorDraft("@sup_a 请核对并发锁", "sup_b", MAX_CHAT_MESSAGE_CHARS, ["sup_a"]),
+      planAskSupervisorDraft(afterDev.text, "ops", MAX_CHAT_MESSAGE_CHARS, afterDev.autoMentionUsername),
     ).toEqual({
-      text: "@sup_b 请核对并发锁",
+      text: "@ops @qa 请对比下结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "ops",
+    });
+
+    // 2. 草稿同时包含开头自动提及 @qa 与正文手写提及 @qa：切换到 @dev 时只替换开头自动提及，保留手写 @qa
+    expect(
+      planAskSupervisorDraft("@qa 请对比 @qa 的结论", "dev", MAX_CHAT_MESSAGE_CHARS, "qa"),
+    ).toEqual({
+      text: "@dev 请对比 @qa 的结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+    });
+    // 批量「AI 总结」同理：草稿同时有开头自动提及 @sup_a 与正文手写 @qa，切到 @dev 时只替换 @sup_a
+    expect(
+      planSummarizeSelectedDraft("@sup_a 请对比 @qa 的结论", 3, "dev", MAX_CHAT_MESSAGE_CHARS, "sup_a"),
+    ).toEqual({
+      text: "@dev 请对比 @qa 的结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+    });
+
+    // 3. 草稿有开头自动提及 @sup_a，正文手写了新目标 @dev：移除旧自动提及 @sup_a，不重复添加 @dev，
+    //    且不把用户手写的 @dev 标为 autoMentionUsername，避免下次切到 @ops 时误删手写 @dev
+    const switchedToHandWrittenTarget = planAskSupervisorDraft(
+      "@sup_a 请对比 @dev 的结论",
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      "sup_a",
+    );
+    expect(switchedToHandWrittenTarget).toEqual({
+      text: "请对比 @dev 的结论",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
     });
-    // 若草稿中已同时包含 @sup_a 和 @sup_b，只清理 @sup_a 且不重复添加 @sup_b
     expect(
-      planAskSupervisorDraft("@sup_a @sup_b 请核对并发锁", "sup_b", MAX_CHAT_MESSAGE_CHARS, [
-        "sup_a",
-        "sup_b",
-      ]),
+      planAskSupervisorDraft(
+        switchedToHandWrittenTarget.text,
+        "ops",
+        MAX_CHAT_MESSAGE_CHARS,
+        switchedToHandWrittenTarget.autoMentionUsername,
+      ),
     ).toEqual({
-      text: "@sup_b 请核对并发锁",
+      text: "@ops 请对比 @dev 的结论",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "ops",
     });
-    // 若草稿仅剩旧的 @sup_a 空白，切换后按空草稿填充默认提示
+
+    // 4. 草稿仅剩旧的自动 @sup_a + 空白：切换后按空草稿填充默认提示
     expect(
-      planAskSupervisorDraft("@sup_a   ", "sup_b", MAX_CHAT_MESSAGE_CHARS, ["sup_a"]),
+      planAskSupervisorDraft("@sup_a   ", "sup_b", MAX_CHAT_MESSAGE_CHARS, "sup_a"),
     ).toEqual({
       text: "@sup_b 请结合这条消息帮我分析/说明：",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "sup_b",
     });
-
-    // 2. 批量「AI 总结」切换目标主管：清理旧 @sup_a，保留用户正文与普通成员 @alice
     expect(
-      planSummarizeSelectedDraft("@sup_a @alice 重点看性能", 3, "sup_b", MAX_CHAT_MESSAGE_CHARS, [
-        "sup_a",
-      ]),
-    ).toEqual({
-      text: "@sup_b @alice 重点看性能",
-      mentionOmittedForLimit: false,
-      charsNeeded: 0,
-    });
-    // 草稿仅含旧 @sup_a 时，批量总结回退到默认总结提示
-    expect(
-      planSummarizeSelectedDraft("@sup_a", 3, "sup_b", MAX_CHAT_MESSAGE_CHARS, ["sup_a"]),
+      planSummarizeSelectedDraft("@sup_a", 3, "sup_b", MAX_CHAT_MESSAGE_CHARS, "sup_a"),
     ).toEqual({
       text: "@sup_b 请总结以上 3 条消息的核心结论、关键风险与后续待办。",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "sup_b",
     });
   });
 
-  it("handles 4000-char limit and pending_action accurately when replacing a stale @supervisor_a mention", () => {
-    // 1. 等长替换：4000 字草稿中含 @sup_a ，切换至等长 @sup_b 后刚好 4000 字，无需触发超限
+  it("handles 4000-char limit and pending_action accurately when replacing a tracked auto-mention", () => {
+    // 1. 等长替换：4000 字草稿中含自动添加的 @sup_a ，切换至等长 @sup_b 后刚好 4000 字，无需触发超限
     const bodyForEqual = "x".repeat(MAX_CHAT_MESSAGE_CHARS - "@sup_a ".length);
     const fullWithSupA = `@sup_a ${bodyForEqual}`;
     expect(Array.from(fullWithSupA).length).toBe(MAX_CHAT_MESSAGE_CHARS);
     expect(
-      planAskSupervisorDraft(fullWithSupA, "sup_b", MAX_CHAT_MESSAGE_CHARS, ["sup_a"]),
+      planAskSupervisorDraft(fullWithSupA, "sup_b", MAX_CHAT_MESSAGE_CHARS, "sup_a"),
     ).toEqual({
       text: `@sup_b ${bodyForEqual}`,
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "sup_b",
     });
 
-    // 2. 短换长超限：草稿 4000 字含 @a （3 字），切换到 @supervisor_beta （17 字）仅超 14 字而非 17 字；
-    //    同时返回的 text 已剥离 @a，确保直接回复主管 B（reply_to_id）时不会因残留 @a 同时唤起主管 A
+    // 2. 短换长超限：草稿 4000 字含自动 @a （3 字），切换到 @supervisor_beta （17 字）仅超 14 字而非 17 字；
+    //    同时返回的 text 已剥离开头自动 @a，且 autoMentionUsername 为 undefined
     const body3997 = "y".repeat(MAX_CHAT_MESSAGE_CHARS - "@a ".length);
     const fullWithShortSupA = `@a ${body3997}`;
     const overPlan = planAskSupervisorDraft(
       fullWithShortSupA,
       "supervisor_beta",
       MAX_CHAT_MESSAGE_CHARS,
-      ["a"],
+      "a",
     );
     expect(overPlan).toEqual({
       text: body3997,
@@ -710,25 +758,26 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
     });
     expect(hasExactMention(overPlan.text, "a")).toBe(false);
 
-    // 3. pending_action 恢复：扣除移除 @a 释放的空间，用户删减 14 字后即可立即应用并替换为 @supervisor_beta
+    // 3. pending_action 恢复：扣除移除开头自动 @a 释放的空间，用户删减 14 字后即可立即应用并替换为 @supervisor_beta
     const pendingBatch = {
       kind: "summarize_selected" as const,
       mention_username: "supervisor_beta",
       items: [{ id: "m1", sender_name: "Alice", content: "消息 1" }],
     };
     expect(
-      planPendingAiAction(pendingBatch, fullWithShortSupA, MAX_CHAT_MESSAGE_CHARS, ["a"]),
+      planPendingAiAction(pendingBatch, fullWithShortSupA, MAX_CHAT_MESSAGE_CHARS, "a"),
     ).toEqual({
       text: body3997,
       mentionOmittedForLimit: true,
       charsNeeded: 14,
     });
     const trimmedBy14 = `@a ${"y".repeat(body3997.length - 14)}`;
-    const applied = planPendingAiAction(pendingBatch, trimmedBy14, MAX_CHAT_MESSAGE_CHARS, ["a"]);
+    const applied = planPendingAiAction(pendingBatch, trimmedBy14, MAX_CHAT_MESSAGE_CHARS, "a");
     expect(applied).toEqual({
       text: `@supervisor_beta ${"y".repeat(body3997.length - 14)}`,
       mentionOmittedForLimit: false,
       charsNeeded: 0,
+      autoMentionUsername: "supervisor_beta",
     });
     expect(Array.from(applied.text).length).toBe(MAX_CHAT_MESSAGE_CHARS);
     expect(hasExactMention(applied.text, "a")).toBe(false);
