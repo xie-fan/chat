@@ -1017,7 +1017,9 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             "type": "rpc_result",
             "req_id": rpc["req_id"],
             "ok": true,
-            "data": [{ "id": "a1", "name": "Claude", "env": {}, "has_env_secrets": true }],
+            "data": {
+                "agents": [{ "id": "a1", "name": "Claude", "env": {}, "has_env_secrets": true }]
+            },
         })
         .to_string()
         .into(),
@@ -1025,6 +1027,7 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     .await
     .unwrap();
     let agents = req_task.await.unwrap();
+    assert!(agents.is_array());
     assert_eq!(agents[0]["id"], "a1");
 
     // 5. Operator worktree merge RPC forwards subagent_merge_worktree

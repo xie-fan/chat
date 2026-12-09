@@ -1086,6 +1086,24 @@ async fn owner_host_rpc(
     Ok(Json(data))
 }
 
+async fn owner_host_rpc_list(
+    st: &SharedState,
+    headers: &HeaderMap,
+    host_id: Uuid,
+    method: &str,
+    params: Value,
+    field: &str,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(st, headers).await?.id;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
+    let data = crate::acp::call_host_rpc(st, uid, host_id, method, params).await?;
+    let list = data
+        .get(field)
+        .cloned()
+        .unwrap_or_else(|| if data.is_array() { data } else { json!([]) });
+    Ok(Json(list))
+}
+
 async fn host_get_local_config(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -1111,7 +1129,15 @@ async fn host_list_local_agents(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_agents", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_agents",
+        json!({}),
+        "agents",
+    )
+    .await
 }
 
 async fn host_upsert_local_agent(
@@ -1163,7 +1189,15 @@ async fn host_list_model_profiles(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_model_profiles", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_model_profiles",
+        json!({}),
+        "profiles",
+    )
+    .await
 }
 
 async fn host_upsert_model_profile(
@@ -1199,7 +1233,15 @@ async fn host_list_identities(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_identities", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_identities",
+        json!({}),
+        "identities",
+    )
+    .await
 }
 
 async fn host_upsert_identity(
@@ -1235,7 +1277,15 @@ async fn host_list_scan_roots(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_scan_roots", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_scan_roots",
+        json!({}),
+        "roots",
+    )
+    .await
 }
 
 async fn host_upsert_scan_root(
@@ -1271,7 +1321,15 @@ async fn host_list_projects(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_projects", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_projects",
+        json!({}),
+        "projects",
+    )
+    .await
 }
 
 async fn host_upsert_project(
@@ -1314,12 +1372,13 @@ async fn host_find_projects(
     Path(host_id): Path<Uuid>,
     Query(query): Query<FindProjectsQuery>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(
+    owner_host_rpc_list(
         &st,
         &headers,
         host_id,
         "host_find_projects",
         json!({ "query": query.q.unwrap_or_default() }),
+        "candidates",
     )
     .await
 }
@@ -1329,7 +1388,15 @@ async fn host_list_schedules(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_schedules", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_schedules",
+        json!({}),
+        "schedules",
+    )
+    .await
 }
 
 async fn host_upsert_schedule(
@@ -1365,7 +1432,15 @@ async fn host_list_permission_rules(
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
-    owner_host_rpc(&st, &headers, host_id, "host_list_permission_rules", json!({})).await
+    owner_host_rpc_list(
+        &st,
+        &headers,
+        host_id,
+        "host_list_permission_rules",
+        json!({}),
+        "rules",
+    )
+    .await
 }
 
 async fn host_delete_permission_rule(
