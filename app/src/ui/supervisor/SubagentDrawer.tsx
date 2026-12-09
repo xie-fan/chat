@@ -52,9 +52,10 @@ export interface SubagentDrawerProps {
   hostId?: string | null;
   initialTab?: TopTab;
   initialRunId?: string | null;
+  initialRunHostId?: string | null;
   initialFallbackRef?: SubagentRefView | null;
   initialFallbackApproval?: SupervisorApprovalView | null;
-  onOpenConfig?: () => void;
+  onOpenConfig?: (hostId: string) => void;
   onClose: () => void;
 }
 
@@ -205,6 +206,7 @@ export default function SubagentDrawer({
   hostId,
   initialTab = "subagents",
   initialRunId = null,
+  initialRunHostId,
   initialFallbackRef = null,
   initialFallbackApproval = null,
   onOpenConfig,
@@ -235,7 +237,7 @@ export default function SubagentDrawer({
   const [runHostById, setRunHostById] = useState<Record<string, string>>({});
   const [detailTab, setDetailTab] = useState<DetailTab>("output");
   const [loading, setLoading] = useState(false);
-  const [remoteOffline, setRemoteOffline] = useState(false);
+  const [remoteOfflineByHost, setRemoteOfflineByHost] = useState<Record<string, boolean>>({});
   const [err, setErr] = useState("");
   const [brainRuns, setBrainRuns] = useState<BrainRunDetailView[]>([]);
   const [delegations, setDelegations] = useState<SupervisorDelegationView[]>([]);
@@ -349,10 +351,24 @@ export default function SubagentDrawer({
     });
   }, []);
 
+  const explicitInitialRunHostId =
+    initialRunHostId !== undefined ? initialRunHostId : (hostId ?? null);
+
+  const setHostOffline = useCallback(
+    (targetHostId: string | null | undefined, offline: boolean) => {
+      const key = targetHostId || "__default__";
+      setRemoteOfflineByHost((prev) =>
+        prev[key] === offline ? prev : { ...prev, [key]: offline },
+      );
+    },
+    [],
+  );
+
   const resolveRunTarget = useCallback(
     (runId: string | null) => {
       const explicitHostId = runId
-        ? (runHostIdMap.get(runId) ?? (runId === initialRunId ? hostId ?? null : null))
+        ? (runHostIdMap.get(runId) ??
+            (runId === initialRunId ? explicitInitialRunHostId : null))
         : null;
       const targetHostId = explicitHostId ?? resolvedSup?.host_id ?? resolvedHostId;
       const targetSup = targetHostId
@@ -367,13 +383,22 @@ export default function SubagentDrawer({
         targetIsLocal || (Boolean(targetSup) && hostRoleRank(targetEffectiveRole) >= 2);
       return {
         hostId: targetHostId,
+        confirmedHostId: explicitHostId,
         sup: targetSup,
         isLocal: targetIsLocal,
         hostOnline: targetHostOnline,
         canOperate: targetCanOperate,
       };
     },
-    [runHostIdMap, initialRunId, hostId, resolvedSup, resolvedHostId, supervisor, s],
+    [
+      runHostIdMap,
+      initialRunId,
+      explicitInitialRunHostId,
+      resolvedSup,
+      resolvedHostId,
+      supervisor,
+      s,
+    ],
   );
 
   const selectedTarget = useMemo(
@@ -381,12 +406,36 @@ export default function SubagentDrawer({
     [resolveRunTarget, selectedRunId],
   );
 
+  const listTargetHostId = resolvedSup?.host_id ?? resolvedHostId;
+  const remoteOffline =
+    topTab === "subagents" && selectedRunId
+      ? selectedTarget.isLocal
+        ? false
+        : Boolean(
+            remoteOfflineByHost[
+              (selectedTarget.sup?.host_id ?? selectedTarget.hostId) || "__default__"
+            ],
+          )
+      : isLocal
+        ? false
+        : Boolean(remoteOfflineByHost[listTargetHostId || "__default__"]);
+
+  const configTargetHostId =
+    topTab === "subagents" && selectedRunId
+      ? selectedTarget.confirmedHostId
+      : listTargetHostId;
+  const canOpenConfig = Boolean(
+    onOpenConfig &&
+      configTargetHostId &&
+      s.acpHosts.some((h) => h.id === configTargetHostId),
+  );
+
   const refreshSubagents = useCallback(async () => {
     setLoading(true);
     setErr("");
     try {
       if (isLocal) {
-        setRemoteOffline(false);
+        setHostOffline(resolvedHostId, false);
         const rows = await hostBridge.listSubagents(conversationId ?? null, 80);
         recordRunHosts(rows, resolvedHostId);
         upsertRuns(rows);
@@ -395,7 +444,7 @@ export default function SubagentDrawer({
           conversationId: conversationId ?? undefined,
           limit: 80,
         });
-        setRemoteOffline(!res.host_online);
+        setHostOffline(resolvedSup.host_id, !res.host_online);
         const rows = res.runs ?? [];
         recordRunHosts(rows, resolvedSup.host_id);
         upsertRuns(rows);
@@ -405,14 +454,14 @@ export default function SubagentDrawer({
     } finally {
       setLoading(false);
     }
-  }, [isLocal, resolvedHostId, resolvedSup, conversationId, recordRunHosts, upsertRuns]);
+  }, [isLocal, resolvedHostId, resolvedSup, conversationId, recordRunHosts, upsertRuns, setHostOffline]);
 
   const refreshBrain = useCallback(async () => {
     setLoading(true);
     setErr("");
     try {
       if (isLocal) {
-        setRemoteOffline(false);
+        setHostOffline(resolvedHostId, false);
         const rows = await hostBridge.listBrainRuns(conversationId ?? null, 40);
         setBrainRuns(rows);
       } else if (resolvedSup) {
@@ -420,7 +469,7 @@ export default function SubagentDrawer({
           conversationId: conversationId ?? undefined,
           limit: 40,
         });
-        setRemoteOffline(!res.host_online);
+        setHostOffline(resolvedSup.host_id, !res.host_online);
         setBrainRuns(res.runs ?? []);
       }
     } catch (e) {
@@ -428,7 +477,7 @@ export default function SubagentDrawer({
     } finally {
       setLoading(false);
     }
-  }, [isLocal, resolvedSup, conversationId]);
+  }, [isLocal, resolvedHostId, resolvedSup, conversationId, setHostOffline]);
 
   const refreshDelegations = useCallback(async () => {
     if (!resolvedSup) return;
@@ -447,11 +496,12 @@ export default function SubagentDrawer({
   const loadRunDetail = useCallback(
     async (runId: string) => {
       const target = resolveRunTarget(runId);
+      const reqHostId = target.sup?.host_id ?? target.hostId;
       setLoading(true);
       setErr("");
       try {
         if (target.isLocal) {
-          setRemoteOffline(false);
+          setHostOffline(reqHostId, false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (detail.run.id === runId) recordRunHosts([detail.run], target.hostId);
           upsertRuns([detail.run]);
@@ -460,14 +510,14 @@ export default function SubagentDrawer({
           }));
         } else if (target.sup) {
           if (!target.sup.host_online) {
-            setRemoteOffline(true);
+            setHostOffline(target.sup.host_id, true);
             return;
           }
           const detail = await supervisorsApi.getSubagentDetail(
             target.sup.bot_user_id,
             runId,
           );
-          setRemoteOffline(false);
+          setHostOffline(target.sup.host_id, false);
           if (detail.run.id === runId) recordRunHosts([detail.run], target.sup.host_id);
           upsertRuns([detail.run]);
           setState((cur) => ({
@@ -477,7 +527,7 @@ export default function SubagentDrawer({
       } catch (e) {
         const msg = e instanceof Error ? e.message : "加载子代理详情失败";
         if (msg.includes("离线") || msg.includes("offline") || msg.includes("503")) {
-          setRemoteOffline(true);
+          setHostOffline(reqHostId, true);
         } else {
           setErr(msg);
         }
@@ -485,7 +535,7 @@ export default function SubagentDrawer({
         setLoading(false);
       }
     },
-    [resolveRunTarget, recordRunHosts, upsertRuns],
+    [resolveRunTarget, recordRunHosts, upsertRuns, setHostOffline],
   );
 
   useEffect(() => {
@@ -876,11 +926,13 @@ export default function SubagentDrawer({
                 {wideDiffMode ? "还原" : "宽屏"}
               </button>
             )}
-            {onOpenConfig && (
+            {canOpenConfig && (
               <button
                 type="button"
                 className="btn-ghost sup-mini-btn"
-                onClick={onOpenConfig}
+                onClick={() => {
+                  if (configTargetHostId) onOpenConfig?.(configTargetHostId);
+                }}
               >
                 配置
               </button>

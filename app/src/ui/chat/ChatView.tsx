@@ -296,7 +296,7 @@ export default function ChatView() {
     tab: "subagents",
     runId: null,
   });
-  const [showSupConfig, setShowSupConfig] = useState(false);
+  const [supConfigHostId, setSupConfigHostId] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
@@ -350,7 +350,7 @@ export default function ChatView() {
 
   useEffect(() => {
     setSupDrawer({ open: false, tab: "subagents", runId: null });
-    setShowSupConfig(false);
+    setSupConfigHostId(null);
   }, [s.activeConv]);
 
   const activeConvObj = s.conversations.find((c) => c.id === s.activeConv) ?? null;
@@ -366,6 +366,14 @@ export default function ChatView() {
     : activeConvObj?.kind === "dm" && activeConvObj.peer
       ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
       : null;
+  const supConfigHost = supConfigHostId
+    ? s.acpHosts.find((h) => h.id === supConfigHostId) ?? null
+    : null;
+  useEffect(() => {
+    if (supConfigHostId && !supConfigHost) {
+      setSupConfigHostId(null);
+    }
+  }, [supConfigHostId, supConfigHost]);
   const isLocalSupDm = Boolean(activeConvObj && isLocalSupervisorDm(activeConvObj.id));
   const activeConvHasSupervisor = Boolean(
     activeConvObj &&
@@ -2186,7 +2194,7 @@ export default function ChatView() {
                   title="主管与子代理身份配置"
                   aria-label="主管与子代理身份配置"
                   data-testid="chat-supervisor-config-btn"
-                  onClick={() => setShowSupConfig(true)}
+                  onClick={() => activeSupervisorHost && setSupConfigHostId(activeSupervisorHost.id)}
                 >
                   <GearIcon />
                 </button>
@@ -2806,11 +2814,7 @@ export default function ChatView() {
                                 open: true,
                                 tab: "subagents",
                                 runId,
-                                hostId:
-                                  approval.host_id ??
-                                  activeSupervisor?.host_id ??
-                                  activeSupervisorHost?.id ??
-                                  null,
+                                hostId: approval.host_id ?? null,
                                 fallbackApproval: approval,
                               })
                             }
@@ -2928,11 +2932,7 @@ export default function ChatView() {
                   open: true,
                   tab: "subagents",
                   runId,
-                  hostId:
-                    approval.host_id ??
-                    activeSupervisor?.host_id ??
-                    activeSupervisorHost?.id ??
-                    null,
+                  hostId: approval.host_id ?? null,
                   fallbackApproval: approval,
                 })
               }
@@ -3558,24 +3558,23 @@ export default function ChatView() {
           }
           initialTab={supDrawer.tab}
           initialRunId={supDrawer.runId}
+          initialRunHostId={supDrawer.runId ? (supDrawer.hostId ?? null) : null}
           initialFallbackRef={supDrawer.fallbackRef ?? null}
           initialFallbackApproval={supDrawer.fallbackApproval ?? null}
-          onOpenConfig={
-            activeSupervisorHost
-              ? () => {
-                  setSupDrawer({ open: false, tab: "subagents", runId: null });
-                  setShowSupConfig(true);
-                }
-              : undefined
-          }
+          onOpenConfig={(targetHostId) => {
+            const targetHost = s.acpHosts.find((h) => h.id === targetHostId) ?? null;
+            if (!targetHost) return;
+            setSupDrawer({ open: false, tab: "subagents", runId: null });
+            setSupConfigHostId(targetHost.id);
+          }}
           onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
         />
       )}
 
-      {showSupConfig && activeSupervisorHost && (
+      {supConfigHost && (
         <SupervisorConfigModal
-          host={activeSupervisorHost}
-          onClose={() => setShowSupConfig(false)}
+          host={supConfigHost}
+          onClose={() => setSupConfigHostId(null)}
         />
       )}
 

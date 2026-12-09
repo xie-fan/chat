@@ -882,6 +882,231 @@ describe("SubagentDrawer", () => {
       expect(cancelSpy).toHaveBeenCalledWith("bot-b", "run-b-running", "用户手动取消");
     });
   });
+
+  it("passes the selected task's hostId to onOpenConfig and hides config when target host is unconfirmed", async () => {
+    const hostA: AcpHost = {
+      ...baseHost,
+      id: "host-a",
+      name: "Host A",
+      my_role: "owner",
+    };
+    const hostB: AcpHost = {
+      ...baseHost,
+      id: "host-b",
+      name: "Host B",
+      my_role: "owner",
+    };
+    const supA: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-a",
+      username: "sup_a",
+      display_name: "主管 A",
+      host_id: "host-a",
+      host_name: "Host A",
+      host_online: true,
+      my_role: "owner",
+    };
+    const supB: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-b",
+      username: "sup_b",
+      display_name: "主管 B",
+      host_id: "host-b",
+      host_name: "Host B",
+      host_online: true,
+      my_role: "owner",
+    };
+    const runB: SubagentRunView = {
+      id: "run-b-cfg",
+      conversation_id: "conv-group",
+      identity_id: "id-b",
+      identity_name: "部署助手",
+      project_name: "chat",
+      cwd: "/repo/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "宿主 B 任务",
+      prompt: "deploy",
+      status: "completed",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+
+    vi.spyOn(supervisors, "listSubagents").mockResolvedValue({ host_online: true, runs: [] });
+    vi.spyOn(supervisors, "getSubagentDetail").mockImplementation(async (botId, runId) => {
+      if (runId === "run-unconfirmed") throw new Error("not found");
+      return { run: runB, turns: [] };
+    });
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({ host_online: true, runs: [] });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+
+    setState({
+      acpHosts: [hostA, hostB],
+      supervisors: [supA, supB],
+      subagentRuns: [runB],
+    });
+
+    const onOpenConfig = vi.fn();
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={supA}
+        hostId="host-b"
+        initialRunHostId="host-b"
+        conversationId="conv-group"
+        initialRunId="run-b-cfg"
+        initialFallbackRef={{
+          ...baseRef,
+          run_id: "run-b-cfg",
+          host_id: "host-b",
+          conversation_id: "conv-group",
+          title: "宿主 B 任务",
+        }}
+        onOpenConfig={onOpenConfig}
+        onClose={() => {}}
+      />,
+    );
+
+    const cfgBtn = Array.from(el.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "配置",
+    );
+    expect(cfgBtn).toBeTruthy();
+    await act(async () => {
+      cfgBtn!.click();
+    });
+    expect(onOpenConfig).toHaveBeenCalledTimes(1);
+    expect(onOpenConfig).toHaveBeenCalledWith("host-b");
+
+    // Unconfirmed task target (initialRunHostId=null, no runHostIdMap entry, detail lookup fails)
+    // must NOT display the config button.
+    const elUnconfirmed = await mount(
+      <SubagentDrawer
+        supervisor={supA}
+        hostId="host-a"
+        initialRunHostId={null}
+        conversationId="conv-group"
+        initialRunId="run-unconfirmed"
+        onOpenConfig={onOpenConfig}
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const unconfirmedCfgBtn = Array.from(elUnconfirmed.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "配置",
+    );
+    expect(unconfirmedCfgBtn).toBeUndefined();
+  });
+
+  it("isolates offline state per target host when another host's list response arrives late", async () => {
+    const hostA: AcpHost = { ...baseHost, id: "host-a", name: "Host A", my_role: "operator" };
+    const hostB: AcpHost = { ...baseHost, id: "host-b", name: "Host B", my_role: "operator" };
+    const supA: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-a",
+      username: "sup_a",
+      display_name: "主管 A",
+      host_id: "host-a",
+      host_name: "Host A",
+      host_online: false,
+      my_role: "operator",
+    };
+    const supB: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-b",
+      username: "sup_b",
+      display_name: "主管 B",
+      host_id: "host-b",
+      host_name: "Host B",
+      host_online: true,
+      my_role: "operator",
+    };
+    const runB: SubagentRunView = {
+      id: "run-b-online",
+      conversation_id: "conv-group",
+      identity_id: "id-b",
+      identity_name: "部署助手",
+      project_name: "chat",
+      cwd: "/repo/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "宿主 B 在线任务",
+      prompt: "deploy",
+      status: "running",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+
+    let resolveLateList!: (v: { host_online: boolean; runs: SubagentRunView[] }) => void;
+    vi.spyOn(supervisors, "listSubagents").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLateList = resolve;
+        }),
+    );
+    vi.spyOn(supervisors, "getSubagentDetail").mockResolvedValue({
+      run: runB,
+      turns: [],
+    });
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({ host_online: true, runs: [] });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+
+    setState({
+      acpHosts: [hostA, hostB],
+      supervisors: [supA, supB],
+      subagentRuns: [runB],
+    });
+
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={supA}
+        hostId="host-b"
+        initialRunHostId="host-b"
+        conversationId="conv-group"
+        initialRunId="run-b-online"
+        initialFallbackRef={{
+          ...baseRef,
+          run_id: "run-b-online",
+          host_id: "host-b",
+          conversation_id: "conv-group",
+          title: "宿主 B 在线任务",
+        }}
+        onClose={() => {}}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain("宿主 B 在线任务");
+    });
+    expect(el.querySelector(".sup-offline-banner")).toBeNull();
+
+    // Host A's listSubagents resolves late with host_online: false
+    await act(async () => {
+      resolveLateList({ host_online: false, runs: [] });
+      await Promise.resolve();
+    });
+
+    // Host B's online detail view must NOT be marked offline by Host A's late list response
+    expect(el.querySelector(".sup-offline-banner")).toBeNull();
+
+    // Returning to Host A's list view should show Host A's offline status
+    const backBtn = el.querySelector<HTMLButtonElement>('button[aria-label="返回子代理列表"]');
+    expect(backBtn).toBeTruthy();
+    await act(async () => {
+      backBtn!.click();
+    });
+    expect(el.querySelector(".sup-offline-banner")).not.toBeNull();
+  });
 });
 
 describe("SupervisorConfigModal", () => {

@@ -893,4 +893,222 @@ describe("ChatView supervisor DM config button on Web/Android", () => {
     expect(cardB!.querySelector(".sup-appr-btns")).not.toBeNull();
     expect(cardB!.textContent).toContain("允许一次");
   });
+
+  it("opens SupervisorConfigModal for the selected task's host in a multi-supervisor group and hides config for unconfirmed target", async () => {
+    const supBotA: UserPublic = {
+      id: "sup-bot-a",
+      username: "sup_host_a",
+      display_name: "Host A 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const supBotB: UserPublic = {
+      id: "sup-bot-b",
+      username: "sup_host_b",
+      display_name: "Host B 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const groupConv: ConversationView = {
+      ...supConv,
+      id: "conv-dual-sup-cfg",
+      kind: "group",
+      peer: null,
+      name: "双主管配置群",
+      member_count: 3,
+    };
+    const supViewA: SupervisorView = {
+      ...supView,
+      bot_user_id: supBotA.id,
+      username: supBotA.username,
+      display_name: supBotA.display_name,
+      host_id: "host-a",
+      host_name: "Host-Alpha",
+      my_role: "owner",
+    };
+    const supViewB: SupervisorView = {
+      ...supView,
+      bot_user_id: supBotB.id,
+      username: supBotB.username,
+      display_name: supBotB.display_name,
+      host_id: "host-b",
+      host_name: "Host-Beta",
+      my_role: "owner",
+    };
+    const hostA: AcpHost = {
+      ...authorizedHost,
+      id: "host-a",
+      name: "Host-Alpha",
+      my_role: "owner",
+      supervisor: {
+        bot_user_id: supViewA.bot_user_id,
+        username: supViewA.username,
+        display_name: supViewA.display_name,
+        driver_kind: supViewA.driver_kind,
+        disabled: false,
+      },
+    };
+    const hostB: AcpHost = {
+      ...authorizedHost,
+      id: "host-b",
+      name: "Host-Beta",
+      my_role: "owner",
+      supervisor: {
+        bot_user_id: supViewB.bot_user_id,
+        username: supViewB.username,
+        display_name: supViewB.display_name,
+        driver_kind: supViewB.driver_kind,
+        disabled: false,
+      },
+    };
+    const msgWithRefs: MessageView = {
+      id: "msg-dual-refs",
+      conversation_id: groupConv.id,
+      seq: 1,
+      sender_id: supBotB.id,
+      sender_username: supBotB.username,
+      sender_name: supBotB.display_name,
+      kind: "text",
+      content: "已完成任务",
+      attachment: null,
+      mentions: [],
+      created_at: "2026-01-01T00:00:01Z",
+      subagent_refs: [
+        {
+          run_id: "run-host-b",
+          host_id: "host-b",
+          conversation_id: groupConv.id,
+          identity_name: "Beta 助手",
+          project_name: "chat",
+          agent_name: "Codex CLI",
+          title: "Beta 任务",
+          status: "completed",
+          can_drill_down: true,
+        },
+        {
+          run_id: "run-no-host",
+          host_id: "",
+          conversation_id: groupConv.id,
+          identity_name: "未知宿主助手",
+          project_name: "chat",
+          agent_name: "Codex CLI",
+          title: "未确认宿主任务",
+          status: "completed",
+          can_drill_down: true,
+        },
+      ],
+    };
+
+    vi.spyOn(convs, "detail").mockResolvedValue({
+      ...groupConv,
+      members: [
+        { user: me, role: "owner", joined_at: "2026-01-01T00:00:00Z" },
+        { user: supBotA, role: "member", joined_at: "2026-01-01T00:00:00Z" },
+        { user: supBotB, role: "member", joined_at: "2026-01-01T00:00:00Z" },
+      ],
+    });
+    vi.spyOn(supervisors, "getSubagentDetail").mockImplementation(async (_botId, runId) => {
+      if (runId === "run-no-host") throw new Error("not found");
+      return {
+        run: {
+          id: "run-host-b",
+          conversation_id: groupConv.id,
+          identity_id: "id-b",
+          identity_name: "Beta 助手",
+          project_name: "chat",
+          cwd: "/repo/chat",
+          agent_name: "Codex CLI",
+          preset: "fast",
+          model: "gpt-5",
+          thinking_requested: "medium",
+          thinking_actual: "medium",
+          mode: "write",
+          use_worktree: false,
+          title: "Beta 任务",
+          prompt: "run",
+          status: "completed",
+          started_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:01Z",
+        },
+        turns: [],
+      };
+    });
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({ host_online: true, runs: [] });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+    vi.spyOn(acp, "listGrants").mockResolvedValue([]);
+
+    setState({
+      me,
+      conversations: [groupConv],
+      activeConv: groupConv.id,
+      // Host A is activeSupervisor (first matching group member)
+      supervisors: [supViewA, supViewB],
+      acpHosts: [hostA, hostB],
+      acpLoaded: true,
+      wsReady: true,
+      historyLoaded: { [groupConv.id]: true },
+      messages: { [groupConv.id]: [msgWithRefs] },
+    });
+
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. Open Host B's task pill -> click「配置」-> must open SupervisorConfigModal for Host-Beta (not Host-Alpha)
+    const pillB = container!.querySelector<HTMLButtonElement>('[data-testid="subagent-ref-run-host-b"]');
+    expect(pillB).not.toBeNull();
+    await act(async () => {
+      pillB!.click();
+    });
+
+    const drawerCfgBtn = await vi.waitFor(() => {
+      const btn = Array.from(container!.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "配置",
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await act(async () => {
+      drawerCfgBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      const modal = container!.querySelector(".sup-modal-dialog");
+      expect(modal).not.toBeNull();
+      expect(modal!.textContent).toContain("Host B 主管");
+      expect(modal!.textContent).not.toContain("Host A 主管");
+    });
+
+    // Close modal
+    const closeModalBtn = container!.querySelector<HTMLButtonElement>(
+      '.sup-modal-dialog button[aria-label="关闭"]',
+    );
+    expect(closeModalBtn).not.toBeNull();
+    await act(async () => {
+      closeModalBtn!.click();
+    });
+
+    // 2. Open task pill without host_id (unconfirmed target, detail fails) -> must NOT render「配置」button
+    const pillNoHost = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="subagent-ref-run-no-host"]',
+    );
+    expect(pillNoHost).not.toBeNull();
+    await act(async () => {
+      pillNoHost!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const unconfirmedCfgBtn = Array.from(container!.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "配置",
+    );
+    expect(unconfirmedCfgBtn).toBeUndefined();
+  });
 });
