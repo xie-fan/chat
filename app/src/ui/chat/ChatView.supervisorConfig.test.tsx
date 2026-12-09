@@ -143,4 +143,166 @@ describe("ChatView supervisor DM config button on Web/Android", () => {
     expect(btn).not.toBeNull();
     expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
   });
+
+  it("loads acp.bootstrap on demand when acpLoaded is already true with only host h1 and user opens supervisor B on host h2", async () => {
+    const supPeerB: UserPublic = {
+      id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const supConvB: ConversationView = {
+      ...supConv,
+      id: "conv-sup-dm-b",
+      peer: supPeerB,
+    };
+    const supViewB: SupervisorView = {
+      ...supView,
+      bot_user_id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      host_id: "host-2",
+      host_name: "LinuxBox",
+    };
+    const authorizedHostB: AcpHost = {
+      ...authorizedHost,
+      id: "host-2",
+      name: "LinuxBox",
+      os: "linux",
+      supervisor: {
+        bot_user_id: supViewB.bot_user_id,
+        username: supViewB.username,
+        display_name: supViewB.display_name,
+        driver_kind: supViewB.driver_kind,
+        disabled: false,
+      },
+    };
+
+    const acpSpy = vi.spyOn(acp, "bootstrap").mockResolvedValue({
+      settings: { default_permission: "ask" },
+      hosts: [authorizedHost, authorizedHostB],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    });
+
+    setState({
+      me,
+      conversations: [supConv, supConvB],
+      activeConv: supConvB.id,
+      supervisors: [supView, supViewB],
+      acpHosts: [authorizedHost],
+      acpLoaded: true,
+      wsReady: true,
+      historyLoaded: { [supConvB.id]: true },
+      messages: { [supConvB.id]: [] },
+    });
+
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+    expect(acpSpy).toHaveBeenCalledWith({ includeTurns: false });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1", "host-2"]);
+
+    const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
+  });
+
+  it("does not infinitely retry acp.bootstrap when a supervisor host remains absent, and retries once after reconnect", async () => {
+    const supPeerB: UserPublic = {
+      id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const supConvB: ConversationView = {
+      ...supConv,
+      id: "conv-sup-dm-b",
+      peer: supPeerB,
+    };
+    const supViewB: SupervisorView = {
+      ...supView,
+      bot_user_id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      host_id: "host-2",
+      host_name: "LinuxBox",
+    };
+    const authorizedHostB: AcpHost = {
+      ...authorizedHost,
+      id: "host-2",
+      name: "LinuxBox",
+      os: "linux",
+      supervisor: {
+        bot_user_id: supViewB.bot_user_id,
+        username: supViewB.username,
+        display_name: supViewB.display_name,
+        driver_kind: supViewB.driver_kind,
+        disabled: false,
+      },
+    };
+
+    const acpSpy = vi
+      .spyOn(acp, "bootstrap")
+      .mockResolvedValueOnce({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      })
+      .mockResolvedValueOnce({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost, authorizedHostB],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+
+    setState({
+      me,
+      conversations: [supConv, supConvB],
+      activeConv: supConvB.id,
+      supervisors: [supView, supViewB],
+      acpHosts: [authorizedHost],
+      acpLoaded: true,
+      wsReady: true,
+      historyLoaded: { [supConv.id]: true, [supConvB.id]: true },
+      messages: { [supConv.id]: [], [supConvB.id]: [] },
+    });
+
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+    expect(container!.querySelector('[data-testid="chat-supervisor-config-btn"]')).toBeNull();
+
+    // Switching away and back within the same connected session does not retry the same missing host
+    await act(async () => {
+      setState({ activeConv: supConv.id });
+    });
+    await act(async () => {
+      setState({ activeConv: supConvB.id });
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+
+    // After WS disconnects and reconnects, missing host can be fetched again
+    await act(async () => {
+      setState({ wsReady: false });
+    });
+    await act(async () => {
+      setState({ wsReady: true });
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(2);
+    expect(container!.querySelector('[data-testid="chat-supervisor-config-btn"]')).not.toBeNull();
+  });
 });

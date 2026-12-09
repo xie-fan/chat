@@ -57,12 +57,6 @@ let stopped = false;
 let catalogGen = 0;
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let bootstrapGen = 0;
-let bootInflight: Promise<void> | null = null;
-let bootInflightSess = -1;
-let bootCompletedSess = -1;
-let bootCompletedAt = 0;
-let bootConsumedByWsOpen = false;
-const BOOT_COALESCE_WINDOW_MS = 10_000;
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
 let heartbeat: ReturnType<typeof setTimeout> | null = null;
@@ -206,11 +200,6 @@ export function stopWs() {
   wsGen = -1; // 使在途连接/回调全部失效（P1-10）
   catalogGen++; // 使在途目录刷新失效
   bootstrapGen++; // 使在途 bootstrap 失效
-  bootInflight = null;
-  bootInflightSess = -1;
-  bootCompletedSess = -1;
-  bootCompletedAt = 0;
-  bootConsumedByWsOpen = false;
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -388,64 +377,33 @@ function applyBootstrapResult(bs: BootstrapResult, catGen: number) {
   if (applyCatalog && bs.conversations !== undefined) flushNotificationRead();
 }
 
-function runBootstrapInternal(): Promise<void> {
+async function runBootstrapInternal(): Promise<void> {
   const sess = session();
-  if (bootInflight && bootInflightSess === sess) return bootInflight;
   const bsGen = ++bootstrapGen;
   const catGen = ++catalogGen;
-  const p = (async () => {
-    try {
-      const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
-      if (bsGen !== bootstrapGen || sess !== session()) return;
-      applyBootstrapResult(bs, catGen);
-      const complete =
-        bs.me !== undefined &&
-        bs.conversations !== undefined &&
-        bs.friends !== undefined &&
-        bs.requests !== undefined;
-      if (complete) {
-        bootCompletedSess = sess;
-        bootCompletedAt = Date.now();
-      }
-    } catch (e: unknown) {
-      console.warn("bootstrap failed", e);
-    } finally {
-      if (bsGen === bootstrapGen) {
-        bootInflight = null;
-        bootInflightSess = -1;
-      }
-    }
-  })();
-  bootInflight = p;
-  bootInflightSess = sess;
-  return p;
+  try {
+    const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
+    if (bsGen !== bootstrapGen || sess !== session()) return;
+    applyBootstrapResult(bs, catGen);
+  } catch (e: unknown) {
+    console.warn("bootstrap failed", e);
+  }
 }
 
-/** 独立发起一次启动/切账号 bootstrap（不阻塞于 WebSocket 握手，并与首次 WS onopen 去重合并） */
+/** 独立发起一次启动/切账号 bootstrap（不阻塞于 WebSocket 握手） */
 export function runBootstrap(): Promise<void> {
-  bootConsumedByWsOpen = false;
   return runBootstrapInternal();
 }
 
 async function afterOpen(sock: WebSocket, gen: number) {
   const alive = () =>
     !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
-  // 启动/重连恢复：单次 /v1/bootstrap 拉取本人资料、目录、主管及（桌面端）ACP 工作区；
-  // 首次 WS 打开时若启动 bootstrap 已在途或刚完成则合并/复用，后续断线重连照常重新拉取
-  if (bootInflight && bootInflightSess === gen) {
-    bootConsumedByWsOpen = true;
-    await bootInflight;
-  } else if (
-    bootCompletedSess === gen &&
-    !bootConsumedByWsOpen &&
-    Date.now() - bootCompletedAt < BOOT_COALESCE_WINDOW_MS
-  ) {
-    bootConsumedByWsOpen = true;
-  } else {
-    bootConsumedByWsOpen = true;
-    await runBootstrapInternal();
-  }
+  // 启动/重连恢复：始终在 WS onopen 之后发起一次全新的 /v1/bootstrap，
+  // 补齐启动期 HTTP 与 WS 注册之间的空档（由 bootstrapGen / catalogGen 保证更新的响应胜出）
+  await runBootstrapInternal();
   if (!alive()) return;
+  // 即使本次 bootstrap 失败或仅部分成功，只要会话已在 store 中，WS 打开后也要补发待发送的通知已读
+  flushNotificationRead();
   const s = getState();
   syncInflight.clear(); // 旧 socket 上的未完成 sync 随连接作废
   for (const conv of new Set([...Object.keys(s.messages), ...syncedSeq.keys()])) {

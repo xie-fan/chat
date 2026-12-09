@@ -572,23 +572,58 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().friendsLoaded).toBe(true);
   });
 
-  it("deduplicates boot runBootstrap with initial WS onopen (both in-flight and completed) while still refreshing on reconnect", async () => {
+  it("runs a fresh post-open bootstrap on WS onopen so conversations created after boot bootstrap become visible and discards stale out-of-order responses", async () => {
+    const newGroup = {
+      ...conversation(),
+      id: "g-new",
+      kind: "group" as const,
+      peer: null,
+      name: "New Group",
+    };
+
+    // Case 1: boot bootstrap finishes BEFORE WS onopen, and a new group is created in the gap
     let bootCount = 0;
-    let deferNextBoot = true;
-    let resolveFirstBoot!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+      if (url.endsWith("/v1/bootstrap")) {
+        bootCount++;
+        return Response.json({
+          me: { ...me, display_name: `Boot ${bootCount}` },
+          conversations: bootCount === 1 ? [conversation()] : [conversation(), newGroup],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    await runBootstrap();
+    expect(bootCount).toBe(1);
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c"]);
+
+    await open();
+    expect(bootCount).toBe(2);
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c", "g-new"]);
+    expect(getState().me?.display_name).toBe("Boot 2");
+
+    // Case 2: pre-open boot bootstrap is still in-flight when WS opens and resolves AFTER post-open bootstrap
+    stopWs();
+    setState({ conversations: [], friends: [], friendsLoaded: false });
+    bootCount = 0;
+    let resolvePreOpen!: (res: Response) => void;
     vi.stubGlobal("fetch", vi.fn((url: string) => {
       if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
       if (url.endsWith("/v1/bootstrap")) {
         bootCount++;
-        if (deferNextBoot) {
-          deferNextBoot = false;
+        if (bootCount === 1) {
           return new Promise<Response>((resolve) => {
-            resolveFirstBoot = resolve;
+            resolvePreOpen = resolve;
           });
         }
         return Promise.resolve(Response.json({
-          me: { ...me, display_name: `Boot ${bootCount}` },
-          conversations: [conversation()],
+          me: { ...me, display_name: "Post-Open Fresh" },
+          conversations: [conversation(), newGroup],
           friends: [],
           requests: { incoming: [], outgoing: [] },
           supervisors: [],
@@ -597,43 +632,70 @@ describe("unified bootstrap in ws.afterOpen", () => {
       return Promise.resolve(new Response("unexpected", { status: 500 }));
     }));
 
-    // Case 1: WS opens while boot bootstrap is still in flight
-    const bootP = runBootstrap();
-    await startWs();
-    const first = Socket.all[Socket.all.length - 1];
-    first.onopen?.();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(bootCount).toBe(1);
+    const preOpenP = runBootstrap();
+    await open();
+    expect(bootCount).toBe(2);
+    expect(getState().me?.display_name).toBe("Post-Open Fresh");
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c", "g-new"]);
 
-    resolveFirstBoot(Response.json({
-      me: { ...me, display_name: "Boot 1" },
+    // Stale pre-open response arrives later and must be discarded
+    resolvePreOpen(Response.json({
+      me: { ...me, display_name: "Stale Pre-Open" },
       conversations: [conversation()],
       friends: [],
       requests: { incoming: [], outgoing: [] },
       supervisors: [],
     }));
-    await bootP;
+    await preOpenP;
     await vi.advanceTimersByTimeAsync(0);
-    expect(bootCount).toBe(1);
-    expect(getState().me?.display_name).toBe("Boot 1");
 
-    // Subsequent WS reconnect MUST refresh via /v1/bootstrap
-    first.close();
-    await vi.advanceTimersByTimeAsync(1_000);
-    const second = Socket.all[Socket.all.length - 1];
-    second.onopen?.();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(bootCount).toBe(2);
-    expect(getState().me?.display_name).toBe("Boot 2");
-
-    // Case 2: boot bootstrap finishes BEFORE initial WS onopen
-    stopWs();
-    bootCount = 0;
-    await runBootstrap();
-    expect(bootCount).toBe(1);
-    await open();
-    expect(bootCount).toBe(1); // initial WS onopen reused just-completed boot bootstrap
+    expect(getState().me?.display_name).toBe("Post-Open Fresh");
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c", "g-new"]);
   });
+
+  it.each([false, true])(
+    "flushes pending notification read once WS opens when clicked after boot bootstrap completes (postOpenFails=%s)",
+    async (postOpenFails) => {
+      const unread = { ...conversation(), last_seq: 9, unread_count: 2, has_mention: true };
+      setState({ conversations: [], friendsLoaded: false });
+      let bootCount = 0;
+      vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+        if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+        if (url.endsWith("/v1/bootstrap")) {
+          bootCount++;
+          if (bootCount > 1 && postOpenFails) {
+            return new Response("server error", { status: 500 });
+          }
+          return Response.json({
+            me,
+            conversations: [bootCount === 1 ? unread : { ...unread, last_seq: 10 }],
+            friends: [],
+            requests: { incoming: [], outgoing: [] },
+            supervisors: [],
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      }));
+
+      // 1. Boot bootstrap completes before WS opens
+      await runBootstrap();
+      expect(getState().wsReady).toBe(false);
+      expect(getState().friendsLoaded).toBe(true);
+      expect(getState().conversations[0].unread_count).toBe(2);
+
+      // 2. User clicks notification while wsReady === false
+      openConversationFromNotification("c");
+      expect(getState().activeConv).toBe("c");
+      expect(getState().conversations[0].unread_count).toBe(2);
+
+      // 3. WS opens -> read frame must be sent and unread cleared
+      const sock = await open();
+      expect(sock.sent.filter((f) => f.type === "read")).toEqual([
+        { type: "read", conversation_id: "c", seq: postOpenFails ? 9 : 10 },
+      ]);
+      expect(getState().conversations[0]).toMatchObject({ unread_count: 0, has_mention: false });
+    },
+  );
 
   it("applies fulfilled domains independently on 404 legacy fallback when /conversations returns 500", async () => {
     setState({ me: { ...me, display_name: "Cached Me" }, supervisors: [], friendsLoaded: false });

@@ -377,22 +377,38 @@ export default function ChatView() {
         )),
   );
 
-  // 非桌面端启动时跳过 ACP 全量拉取；打开主管会话时按需补拉宿主列表，确保「主管与子代理身份配置」按钮立即可用
+  const acpFetchGuardRef = useRef<{ sess: number; prevWsReady: boolean; attempted: Set<string> }>({
+    sess: -1,
+    prevWsReady: s.wsReady,
+    attempted: new Set(),
+  });
+  const missingSupervisorHostId = activeSupervisor?.host_id ?? null;
+
+  // 非桌面端启动时跳过 ACP 全量拉取；打开主管会话时若尚未加载 ACP 或当前主管宿主不在本地快照中，按需补拉宿主列表，
+  // 确保「主管与子代理身份配置」按钮立即可用（同会话内按宿主 ID 去重，避免无权限宿主触发无限重试，重连/切会话时重置）
   useEffect(() => {
-    if (!activeConvHasSupervisor || s.acpLoaded || activeSupervisorHost) return;
-    let alive = true;
     const sess = session();
+    const guard = acpFetchGuardRef.current;
+    if (guard.sess !== sess || (!guard.prevWsReady && s.wsReady)) {
+      guard.sess = sess;
+      guard.attempted.clear();
+    }
+    guard.prevWsReady = s.wsReady;
+
+    if (!activeConvHasSupervisor || activeSupervisorHost) return;
+    if (s.acpLoaded && !missingSupervisorHostId) return;
+    const attemptKey = missingSupervisorHostId ? `host:${missingSupervisorHostId}` : "__initial__";
+    if (guard.attempted.has(attemptKey)) return;
+    guard.attempted.add(attemptKey);
+
     void acp
       .bootstrap({ includeTurns: false })
       .then((bs) => {
-        if (!alive || sess !== session()) return;
+        if (sess !== session()) return;
         setState((cur) => applyAcpBootstrap(cur, bs));
       })
       .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [activeConvHasSupervisor, s.acpLoaded, activeSupervisorHost]);
+  }, [activeConvHasSupervisor, s.acpLoaded, activeSupervisorHost, missingSupervisorHostId, s.wsReady]);
 
   // 打开包含主管的会话时，刷新一次可见子代理摘要（本机走 SQLite IPC，远端在线走 RPC）
   useEffect(() => {
