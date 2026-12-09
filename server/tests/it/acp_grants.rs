@@ -247,6 +247,11 @@ async fn list_host_grants_returns_x_grant_version_matching_db() {
         .and_then(|h| h["grant_version"].as_i64());
     assert_eq!(host_ver, Some(2));
 
+    // 连接被移除成员的 WS，验证撤权推送的 host_deleted 携带本次撤权版本 grant_version = 3
+    let (mut member_ws, _) = tokio_tungstenite::connect_async(ws_url(&base, &member).await)
+        .await
+        .unwrap();
+
     // 删除成员 -> grant_version = 3
     let del = http()
         .delete(format!("{base}/v1/acp/hosts/{host_id}/grants/{}", member.id))
@@ -261,6 +266,27 @@ async fn list_host_grants_returns_x_grant_version_matching_db() {
             .and_then(|v| v.to_str().ok()),
         Some("3")
     );
+
+    let mut received_host_deleted: Option<Value> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, member_ws.next()).await {
+            Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v["type"] == "acp_event" && v["event"] == "host_deleted" {
+                        received_host_deleted = Some(v);
+                        break;
+                    }
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    let deleted_ev = received_host_deleted.expect("expected host_deleted WS event for removed member");
+    assert_eq!(deleted_ev["data"]["host_id"].as_str(), Some(host_id));
+    assert_eq!(deleted_ev["data"]["grant_version"].as_i64(), Some(3));
 
     let res3 = http()
         .get(format!("{base}/v1/acp/hosts/{host_id}/grants"))

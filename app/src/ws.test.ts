@@ -3285,11 +3285,11 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.my_role).toBe("viewer");
     expect(getState().acpHosts[0]?.grant_version).toBe(4);
 
-    // 6. Revoke again at v4, then a strictly newer v5 host_upserted (re-grant) immediately restores h1 with its new role
+    // 6. Revoke again at v4 (versioned), then a strictly newer v5 host_upserted (re-grant) immediately restores h1 with its new role
     sock.frame({
       type: "acp_event",
       event: "host_deleted",
-      data: { host_id: "h1" },
+      data: { host_id: "h1", grant_version: 4 },
     });
     expect(getState().acpHosts).toHaveLength(0);
     sock.frame({
@@ -3500,5 +3500,148 @@ describe("unified bootstrap in ws.afterOpen", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(getCount).toBe(getsBeforeStaleReceipt + 1);
     expect(getState().hostGrants.h1).toEqual(legacyLatestGrants);
+  });
+
+  it("drops delayed pre-revocation host_upserted newer than last-seen version for both versioned and legacy unversioned host_deleted (#7540086597)", async () => {
+    delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+
+    const baseHost = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "viewer" as const,
+      owner_count: 1,
+      is_team: true,
+      grant_version: 1,
+    };
+
+    let acpBootstrapCalls = 0;
+    let bootstrapResponse: "v1" | "fail_500" | "empty" | "regranted_v5" = "v1";
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.includes("/v1/acp/bootstrap")) {
+        acpBootstrapCalls++;
+        if (bootstrapResponse === "v1") {
+          return Promise.resolve(Response.json({
+            settings: { default_permission: "ask" },
+            hosts: [baseHost],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          }));
+        }
+        if (bootstrapResponse === "empty") {
+          return Promise.resolve(Response.json({
+            settings: { default_permission: "ask" },
+            hosts: [],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          }));
+        }
+        if (bootstrapResponse === "regranted_v5") {
+          return Promise.resolve(Response.json({
+            settings: { default_permission: "ask" },
+            hosts: [{ ...baseHost, my_role: "operator", grant_version: 5 }],
+            agents: [],
+            workspaces: [],
+            sessions: [],
+          }));
+        }
+        return Promise.resolve(new Response("acp bootstrap failed", { status: 500 }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // --- Part A: Versioned host_deleted (new server) ---
+    // Client last saw h1 at v1; server updated grant to v2, then revoked at v3
+    const sock = await open();
+    await refreshAcpBootstrap();
+    expect(getState().acpHosts[0]?.grant_version).toBe(1);
+
+    sock.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1", grant_version: 3 },
+    });
+    expect(getState().acpHosts).toHaveLength(0);
+
+    // Delayed v2 host_upserted (newer than last-seen v1, but older than revocation v3) must NOT resurrect h1
+    bootstrapResponse = "fail_500";
+    const callsBeforeV2 = acpBootstrapCalls;
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: { ...baseHost, my_role: "operator", grant_version: 2 } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().acpHosts).toHaveLength(0);
+    expect(acpBootstrapCalls).toBe(callsBeforeV2 + 1);
+
+    // Strictly newer v4 re-grant immediately restores h1
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: { ...baseHost, my_role: "operator", grant_version: 4 } },
+    });
+    expect(getState().acpHosts).toHaveLength(1);
+    expect(getState().acpHosts[0]?.grant_version).toBe(4);
+
+    // --- Part B: Unversioned host_deleted (legacy server) ---
+    // Reset to v1, then receive unversioned host_deleted
+    stopWs();
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    bootstrapResponse = "v1";
+    const sock2 = await open();
+    await refreshAcpBootstrap();
+    expect(getState().acpHosts[0]?.grant_version).toBe(1);
+
+    sock2.frame({
+      type: "acp_event",
+      event: "host_deleted",
+      data: { host_id: "h1" },
+    });
+    expect(getState().acpHosts).toHaveLength(0);
+
+    // Delayed v2 host_upserted (higher than last-seen v1!) MUST NOT restore h1 on its own;
+    // it triggers an authoritative HTTP acp.bootstrap, which confirms h1 is still revoked (empty)
+    bootstrapResponse = "empty";
+    const callsBeforeLegacyV2 = acpBootstrapCalls;
+    sock2.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: { ...baseHost, my_role: "operator", grant_version: 2 } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acpBootstrapCalls).toBe(callsBeforeLegacyV2 + 1);
+    expect(getState().acpHosts).toHaveLength(0);
+
+    // Once user is genuinely re-granted and fresh authoritative HTTP acp.bootstrap returns h1 (v5), h1 is restored
+    bootstrapResponse = "regranted_v5";
+    sock2.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: { ...baseHost, my_role: "operator", grant_version: 5 } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acpBootstrapCalls).toBe(callsBeforeLegacyV2 + 2);
+    expect(getState().acpHosts).toHaveLength(1);
+    expect(getState().acpHosts[0]?.my_role).toBe("operator");
+    expect(getState().acpHosts[0]?.grant_version).toBe(5);
   });
 });

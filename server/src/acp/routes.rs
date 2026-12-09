@@ -504,7 +504,12 @@ async fn delete_host_grant(
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     st.send_to_user(
         user_id,
-        &json!({"type":"acp_event","event":"host_deleted","data":{"host_id":host_id}}).to_string(),
+        &json!({
+            "type": "acp_event",
+            "event": "host_deleted",
+            "data": { "host_id": host_id, "grant_version": version }
+        })
+        .to_string(),
     );
     authz::broadcast_host_acp(
         &st,
@@ -557,14 +562,14 @@ async fn delete_host(
     .fetch_all(&st.pool)
     .await?;
 
-    let affected = sqlx::query("DELETE FROM acp_hosts WHERE id = $1")
-        .bind(host_id)
-        .execute(&st.pool)
-        .await?
-        .rows_affected();
-    if affected == 0 {
+    let deleted_grant_version: Option<i64> =
+        sqlx::query_scalar("DELETE FROM acp_hosts WHERE id = $1 RETURNING grant_version")
+            .bind(host_id)
+            .fetch_optional(&st.pool)
+            .await?;
+    let Some(deleted_grant_version) = deleted_grant_version else {
         return Err(AppError::not_found("host not found"));
-    }
+    };
     cancel_sessions_on_hosts(&st, uid, &running_sessions);
     if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
         let _ = conn.tx.try_send(ConnMsg::Shutdown(
@@ -573,7 +578,12 @@ async fn delete_host(
     }
     st.fail_acp_host_rpcs(host_id);
     delete_acp_attachment_files(&st.cfg.files_dir, &att_paths).await;
-    broadcast_acp(&st, uid, "host_deleted", json!({ "host_id": host_id }));
+    broadcast_acp(
+        &st,
+        uid,
+        "host_deleted",
+        json!({ "host_id": host_id, "grant_version": deleted_grant_version }),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

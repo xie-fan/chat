@@ -78,7 +78,8 @@ const acpHostGrantEventGenById = new Map<string, number>();
 // 与完整成员列表版本（仅由 host_grants_updated 推进），避免同版本摘要挡掉尚未应用的完整成员列表
 const acpHostGrantSummaryVersionById = new Map<string, number>();
 const acpHostKnownRoleById = new Map<string, { role: AcpHost["my_role"]; version: number }>();
-const acpHostDeletedVersionById = new Map<string, number>();
+// null 表示旧服务端无版本撤权通知：恢复显示须以新拉取的权威 HTTP 快照为准
+const acpHostDeletedVersionById = new Map<string, number | null>();
 const acpHostGrantListVersionById = new Map<string, number>();
 let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
@@ -684,6 +685,17 @@ function mergeAcpBootstrapSnapshot(
       const live = currentById.get(id);
       if (live) mergedHosts.push(applyHostGrantOverlay(current, live, host, hostGrantEvGen));
     } else {
+      const deletedVer = acpHostDeletedVersionById.get(id);
+      const incomingVer = validGrantVersion(host.grant_version);
+      if (
+        deletedVer !== undefined &&
+        deletedVer !== null &&
+        incomingVer !== null &&
+        incomingVer <= deletedVer
+      ) {
+        deletedHostIds.add(id);
+        continue;
+      }
       mergedHosts.push(applyHostGrantOverlay(current, host, currentById.get(id), hostGrantEvGen));
     }
   }
@@ -1322,11 +1334,12 @@ function dispatch(f: WsOut) {
             const host = (f.data as { host?: AcpHost }).host;
             if (host?.id) {
               const incomingVer = validGrantVersion(host.grant_version);
-              const deletedVer = acpHostDeletedVersionById.get(host.id);
-              if (deletedVer !== undefined) {
-                if (incomingVer === null || incomingVer <= deletedVer) {
-                  // 宿主已收到 host_deleted：丢弃未超过删除版本水位的迟到 host_upserted，
-                  // 不恢复宿主（也不套用撤权前缓存角色），交由权威 HTTP ACP bootstrap 确认是否仍有权限
+              if (acpHostDeletedVersionById.has(host.id)) {
+                const deletedVer = acpHostDeletedVersionById.get(host.id) ?? null;
+                if (deletedVer === null || incomingVer === null || incomingVer <= deletedVer) {
+                  // 宿主已收到 host_deleted：
+                  // - 无版本撤权通知（旧服务端）无法仅凭 WS host_upserted 判断是否早于撤权，须交由新拉取的权威 HTTP 快照确认；
+                  // - 有版本撤权通知则丢弃未超过撤权版本水位的迟到 host_upserted，并触发权威 HTTP 确认。
                   const connGen = wsGen;
                   void refreshAcpBootstrap({
                     isStale: () => stopped || connGen !== wsGen,
@@ -1349,17 +1362,23 @@ function dispatch(f: WsOut) {
                       (f.data as { version?: unknown }).version,
                   )
                 : null;
-            const prevHostVer = validGrantVersion(
-              getState().acpHosts.find((h) => h.id === hostId)?.grant_version,
-            );
-            const deletedVer = Math.max(
-              acpHostDeletedVersionById.get(hostId) ?? 0,
-              acpHostGrantSummaryVersionById.get(hostId) ?? 0,
-              acpHostGrantListVersionById.get(hostId) ?? 0,
-              prevHostVer ?? 0,
-              rawDeletedVer ?? 0,
-            );
-            acpHostDeletedVersionById.set(hostId, deletedVer);
+            if (rawDeletedVer !== null) {
+              recordHostGrantSummaryVersion(hostId, rawDeletedVer);
+              const prevDeleted = acpHostDeletedVersionById.get(hostId);
+              const prevHostVer = validGrantVersion(
+                getState().acpHosts.find((h) => h.id === hostId)?.grant_version,
+              );
+              const deletedVer = Math.max(
+                typeof prevDeleted === "number" ? prevDeleted : 0,
+                acpHostGrantSummaryVersionById.get(hostId) ?? 0,
+                acpHostGrantListVersionById.get(hostId) ?? 0,
+                prevHostVer ?? 0,
+                rawDeletedVer,
+              );
+              acpHostDeletedVersionById.set(hostId, deletedVer);
+            } else {
+              acpHostDeletedVersionById.set(hostId, null);
+            }
           } else if (f.event === "host_upserted" && f.data && typeof f.data === "object") {
             const host = (f.data as { host?: AcpHost }).host;
             if (host?.id) {
