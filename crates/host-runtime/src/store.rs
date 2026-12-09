@@ -1180,8 +1180,10 @@ impl HostStore {
         let mut next = x.clone();
         self.upsert_subagent_run_monotone(&mut next)
     }
-    /// 在单事务内原子读取现有 `status_rev` 与 `updated_at`，确保两者均严格单调递增后落库，并回写到 `run`。
-    /// 即使并发任务（审批 waiter、主循环、取消、追问）在同一纳秒或持有旧时间戳写入，也不会碰撞或倒退。
+    /// 在单事务内原子读取现有 `status_rev`、`updated_at` 与已绑定的 `source_server_msg_id`，
+    /// 确保版本与时间戳严格单调递增，并在同一来源身份（`conversation_id` + `source_client_msg_id`）下
+    /// 保留并发 ACK 写入的 `source_server_msg_id` 后落库并回写到 `run`。
+    /// 即使并发任务（审批 waiter、主循环、取消、追问、回声 ACK）交错写入，也不会碰撞、倒退或丢失来源引用。
     pub fn upsert_subagent_run_monotone(&self, run: &mut SubagentRun) -> Result<(), String> {
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -1192,6 +1194,50 @@ impl HostStore {
             prev.as_ref().map(|r| r.updated_at.as_str()),
             &run.updated_at,
         );
+        if run
+            .source_server_msg_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            if let Some(cmid) = run
+                .source_client_msg_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                let same_source = prev.as_ref().is_some_and(|p| {
+                    p.conversation_id == run.conversation_id
+                        && p.source_client_msg_id.as_deref() == Some(cmid)
+                });
+                if same_source {
+                    if let Some(bound_id) = prev
+                        .as_ref()
+                        .and_then(|p| p.source_server_msg_id.as_deref())
+                        .filter(|s| !s.is_empty())
+                    {
+                        run.source_server_msg_id = Some(bound_id.to_string());
+                    }
+                }
+                if run
+                    .source_server_msg_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    let bound_from_processed: Option<String> = tx
+                        .query_row(
+                            "SELECT server_msg_id FROM processed_messages WHERE conversation_id=?1 AND client_msg_id=?2 AND server_msg_id IS NOT NULL AND server_msg_id != ''",
+                            params![&run.conversation_id, cmid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(bound_id) = bound_from_processed {
+                        run.source_server_msg_id = Some(bound_id);
+                    }
+                }
+            }
+        }
         put_entity_conn(&tx, "subagent_run", &run.id, run)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -2790,6 +2836,106 @@ mod tests {
                 .source_server_msg_id
                 .as_deref(),
             Some("srv-bind-1")
+        );
+
+        // 相反顺序（先读 -> ACK 绑定 -> 再收尾整行写入）：同一来源身份下在写事务内保留已绑定的 source_server_msg_id
+        let mut running_for_finalize = SubagentRun {
+            id: "run-read-bind-finalize".into(),
+            conversation_id: "conv-rbf".into(),
+            source_client_msg_id: Some("cm-rbf-1".into()),
+            source_server_msg_id: None,
+            status: "running".into(),
+            updated_at: "2026-12-07T00:04:00Z".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_subagent_run_monotone(&mut running_for_finalize)
+            .unwrap();
+        // 1. 先读（模拟收尾前持有未绑定的旧对象）
+        let mut stale_finalizing = store
+            .get_subagent_run("run-read-bind-finalize")
+            .unwrap()
+            .unwrap();
+        assert!(stale_finalizing.source_server_msg_id.is_none());
+        // 2. 并发 ACK 补齐来源 ID
+        assert_eq!(
+            store
+                .bind_subagent_source_server_msg_id("conv-rbf", "cm-rbf-1", "srv-rbf-1")
+                .unwrap(),
+            1
+        );
+        // 3. 再收尾写入（旧对象 source_server_msg_id 仍为 None）
+        stale_finalizing.status = "completed".into();
+        stale_finalizing.summary = Some("done after bind".into());
+        stale_finalizing.finished_at = Some("2026-12-07T00:04:05Z".into());
+        stale_finalizing.updated_at = "2026-12-07T00:04:05Z".into();
+        store
+            .upsert_subagent_run_monotone(&mut stale_finalizing)
+            .unwrap();
+        // 内存对象与持久化记录都必须保留已绑定的 source_server_msg_id
+        assert_eq!(
+            stale_finalizing.source_server_msg_id.as_deref(),
+            Some("srv-rbf-1")
+        );
+        let persisted_rbf = store
+            .get_subagent_run("run-read-bind-finalize")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted_rbf.status, "completed");
+        assert_eq!(persisted_rbf.summary.as_deref(), Some("done after bind"));
+        assert_eq!(
+            persisted_rbf.source_server_msg_id.as_deref(),
+            Some("srv-rbf-1")
+        );
+        assert_eq!(persisted_rbf.status_rev, 2);
+
+        // 不同来源身份（不同 source_client_msg_id 或不同 conversation_id）不得误继承旧的 source_server_msg_id
+        let mut diff_cmid = persisted_rbf.clone();
+        diff_cmid.source_client_msg_id = Some("cm-rbf-other".into());
+        diff_cmid.source_server_msg_id = None;
+        diff_cmid.updated_at = "2026-12-07T00:04:10Z".into();
+        store.upsert_subagent_run_monotone(&mut diff_cmid).unwrap();
+        assert!(diff_cmid.source_server_msg_id.is_none());
+        assert!(store
+            .get_subagent_run("run-read-bind-finalize")
+            .unwrap()
+            .unwrap()
+            .source_server_msg_id
+            .is_none());
+
+        // 若 ACK 先更新了 processed_messages 尚未写到 subagent_run，写事务同样按同一来源身份补齐
+        store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-pm-only".into(),
+                conversation_id: "conv-pm".into(),
+                client_msg_id: Some("cm-pm-only".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: "2026-12-07T00:05:00Z".into(),
+            })
+            .unwrap();
+        store
+            .bind_processed_server_id("cm-pm-only", "srv-pm-only", 42)
+            .unwrap();
+        let mut pm_run = SubagentRun {
+            id: "run-pm-fallback".into(),
+            conversation_id: "conv-pm".into(),
+            source_client_msg_id: Some("cm-pm-only".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            updated_at: "2026-12-07T00:05:01Z".into(),
+            ..Default::default()
+        };
+        store.upsert_subagent_run_monotone(&mut pm_run).unwrap();
+        assert_eq!(pm_run.source_server_msg_id.as_deref(), Some("srv-pm-only"));
+        assert_eq!(
+            store
+                .get_subagent_run("run-pm-fallback")
+                .unwrap()
+                .unwrap()
+                .source_server_msg_id
+                .as_deref(),
+            Some("srv-pm-only")
         );
 
         // upsert_identity_with_profile 身份名冲突时回滚自动新建的档位，不留孤立记录

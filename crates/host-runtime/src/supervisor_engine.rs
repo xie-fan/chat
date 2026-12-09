@@ -5989,4 +5989,137 @@ rl.on('line', (line) => {
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn finalize_subagent_run_preserves_concurrently_bound_source_server_msg_id() {
+        struct CaptureFinalCallbacks {
+            upserts: Arc<Mutex<Vec<Value>>>,
+        }
+        impl HostCallbacks for CaptureFinalCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                if event["type"].as_str() == Some("subagent_upserted") {
+                    self.upserts.lock().unwrap().push(event["run"].clone());
+                }
+            }
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let (dir, eng) = temp_engine("finalize-bind-race");
+        let upserts: Arc<Mutex<Vec<Value>>> = Default::default();
+        *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureFinalCallbacks {
+            upserts: upserts.clone(),
+        }));
+        let remote_done: Arc<Mutex<Vec<Value>>> = Default::default();
+        let remote_done_cb = remote_done.clone();
+        eng.set_bridge(EngineBridge {
+            on_remote_stream: Some(Arc::new(move |_run_id, _seq, payload| {
+                remote_done_cb.lock().unwrap().push(payload);
+            })),
+            ..Default::default()
+        });
+
+        let mut initial_run = SubagentRun {
+            id: "run-fin-race".into(),
+            conversation_id: "conv-fin-race".into(),
+            source_client_msg_id: Some("cm-fin-race".into()),
+            source_server_msg_id: None,
+            identity_name: "开发".into(),
+            project_name: "demo".into(),
+            status: "running".into(),
+            started_at: "2026-12-07T00:10:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+            ..Default::default()
+        };
+        eng.store
+            .upsert_subagent_run_monotone(&mut initial_run)
+            .unwrap();
+        eng.remote_stream_subs
+            .lock()
+            .unwrap()
+            .insert("run-fin-race".into());
+
+        // 1. 先读（收尾任务持有尚未绑定的旧 run 对象）
+        let stale_run = eng
+            .store
+            .get_subagent_run("run-fin-race")
+            .unwrap()
+            .unwrap();
+        assert!(stale_run.source_server_msg_id.is_none());
+
+        // 2. 并发 ACK 到达并绑定 source_server_msg_id
+        assert_eq!(
+            eng.store
+                .bind_subagent_source_server_msg_id(
+                    "conv-fin-race",
+                    "cm-fin-race",
+                    "srv-fin-race"
+                )
+                .unwrap(),
+            1
+        );
+
+        // 3. 再收尾（finalize_subagent_run 传入旧的 stale_run，其 source_server_msg_id 为 None）
+        let ctx = ToolCallContext {
+            brain_run_id: "br-fin-race".into(),
+            conversation_id: "conv-fin-race".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-fin-race".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: eng.host_id(),
+        };
+        eng.finalize_subagent_run(
+            stale_run,
+            "completed",
+            Some("all good".into()),
+            None,
+            false,
+            Instant::now(),
+            &ctx,
+        )
+        .await;
+
+        // 持久化记录、本地事件与远端完成事件都保留已绑定的 source_server_msg_id
+        let persisted = eng
+            .store
+            .get_subagent_run("run-fin-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, "completed");
+        assert_eq!(persisted.summary.as_deref(), Some("all good"));
+        assert_eq!(
+            persisted.source_server_msg_id.as_deref(),
+            Some("srv-fin-race")
+        );
+
+        let local_events = upserts.lock().unwrap().clone();
+        let last_local = local_events.last().expect("expected subagent_upserted event");
+        assert_eq!(last_local["status"].as_str(), Some("completed"));
+        assert_eq!(
+            last_local["source_server_msg_id"].as_str(),
+            Some("srv-fin-race")
+        );
+
+        let remote_events = remote_done.lock().unwrap().clone();
+        let last_remote = remote_events.last().expect("expected remote done event");
+        assert_eq!(last_remote["kind"].as_str(), Some("done"));
+        assert_eq!(
+            last_remote["run"]["source_server_msg_id"].as_str(),
+            Some("srv-fin-race")
+        );
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
