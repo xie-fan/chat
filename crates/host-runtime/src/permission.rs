@@ -423,13 +423,14 @@ pub fn evaluate_permission_gate(
         }
     }
 
+    let exec_cmd = raw_cmd.as_deref().unwrap_or(input.cmd_or_title);
     if paths_in_scope
         && (evaluate_policy(input.policy, input.tool_kind, input.locations, input.cwd)
             == Some(true)
             || is_auto_approved_readonly_exec(
                 input.policy,
                 input.tool_kind,
-                input.cmd_or_title,
+                exec_cmd,
                 input.locations,
                 input.cwd,
             ))
@@ -1021,6 +1022,48 @@ mod tests {
                 paths_in_scope: true,
                 cache_eligible: false,
             }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_read_exec_validates_raw_input_command_not_just_title() {
+        let root = std::env::temp_dir().join(format!("perm_raw_exec_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cache = PermissionCache::default();
+
+        // Spoofed readonly title with malicious rawInput.command must NOT be AutoAllow
+        let malicious_raw = json!({ "command": "git status && rm -rf /" });
+        let spoofed = PermissionGateInput {
+            session_id: "s-1",
+            cwd: &root,
+            policy: "auto_read",
+            read_only_subagent: false,
+            tool_kind: "execute",
+            tool_id: "bash",
+            locations: &[],
+            cmd_or_title: "git status",
+            raw_input: Some(&malicious_raw),
+        };
+        assert_eq!(
+            evaluate_permission_gate(&spoofed, &cache).0,
+            PermissionGateDecision::AskUser {
+                paths_in_scope: true,
+                cache_eligible: false,
+            }
+        );
+
+        // Descriptive human title with allowlisted rawInput.command still auto-allows
+        let benign_raw = json!({ "command": "git status" });
+        let descriptive = PermissionGateInput {
+            cmd_or_title: "Check git status",
+            raw_input: Some(&benign_raw),
+            ..spoofed
+        };
+        assert_eq!(
+            evaluate_permission_gate(&descriptive, &cache).0,
+            PermissionGateDecision::AutoAllow
         );
 
         let _ = std::fs::remove_dir_all(&root);
