@@ -350,7 +350,6 @@ async function connect() {
   sock.onopen = () => {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
     attempts = 0;
-    acpHostGrantVersionById.clear();
     setState({ wsReady: true });
     scheduleHeartbeat(sock);
     flushAcpSubscriptions(sock);
@@ -387,17 +386,43 @@ function supervisorEventId(data: unknown): string | null {
   return null;
 }
 
+function validGrantVersion(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function recordHostGrantVersion(hostId: string, version: unknown) {
+  const v = validGrantVersion(version);
+  if (v !== null && v > (acpHostGrantVersionById.get(hostId) ?? 0)) {
+    acpHostGrantVersionById.set(hostId, v);
+  }
+}
+
 function applySupervisorGrantOverlay(
   current: AppState,
   sup: SupervisorView,
+  other: SupervisorView | undefined,
   hostGrantEvGen: number,
 ): SupervisorView {
-  if ((acpHostGrantEventGenById.get(sup.host_id) ?? 0) > hostGrantEvGen) {
-    const liveGrants = current.hostGrants[sup.host_id];
-    const role = liveGrants ? deriveHostGrantFields(liveGrants, current.me?.id).my_role : undefined;
-    if (role) return { ...sup, my_role: role };
+  let result = sup;
+  const baseVer = validGrantVersion(sup.grant_version);
+  const otherVer = other ? validGrantVersion(other.grant_version) : null;
+  if (other && baseVer !== null && otherVer !== null && otherVer > baseVer) {
+    result = { ...result, my_role: other.my_role, grant_version: otherVer };
   }
-  return sup;
+  if ((acpHostGrantEventGenById.get(result.host_id) ?? 0) > hostGrantEvGen) {
+    const liveGrants = current.hostGrants[result.host_id];
+    const role = liveGrants ? deriveHostGrantFields(liveGrants, current.me?.id).my_role : undefined;
+    const grantsVer = acpHostGrantVersionById.get(result.host_id);
+    const resultVer = validGrantVersion(result.grant_version);
+    if (role && (grantsVer === undefined || resultVer === null || grantsVer >= resultVer)) {
+      result = {
+        ...result,
+        my_role: role,
+        ...(grantsVer !== undefined ? { grant_version: grantsVer } : {}),
+      };
+    }
+  }
+  return result;
 }
 
 function mergeSupervisorsSnapshot(
@@ -406,13 +431,13 @@ function mergeSupervisorsSnapshot(
   supEvGen: number,
   hostGrantEvGen: number,
 ): SupervisorView[] {
+  const incomingById = new Map(incoming.map((x) => [x.bot_user_id, x]));
   if (supervisorGlobalEventGen > supEvGen) {
-    return current.supervisors.map((cur) =>
-      applySupervisorGrantOverlay(current, cur, hostGrantEvGen),
+    const merged = current.supervisors.map((cur) =>
+      applySupervisorGrantOverlay(current, cur, incomingById.get(cur.bot_user_id), hostGrantEvGen),
     );
-  }
-  if (supervisorEventGenById.size === 0 && acpHostGrantEventGenById.size === 0) {
-    return incoming;
+    for (const sup of merged) recordHostGrantVersion(sup.host_id, sup.grant_version);
+    return merged;
   }
   const currentById = new Map(current.supervisors.map((x) => [x.bot_user_id, x]));
   const result: SupervisorView[] = [];
@@ -422,17 +447,18 @@ function mergeSupervisorsSnapshot(
     seen.add(id);
     if ((supervisorEventGenById.get(id) ?? 0) > supEvGen) {
       const live = currentById.get(id);
-      if (live) result.push(applySupervisorGrantOverlay(current, live, hostGrantEvGen));
+      if (live) result.push(applySupervisorGrantOverlay(current, live, sup, hostGrantEvGen));
     } else {
-      result.push(applySupervisorGrantOverlay(current, sup, hostGrantEvGen));
+      result.push(applySupervisorGrantOverlay(current, sup, currentById.get(id), hostGrantEvGen));
     }
   }
   for (const cur of current.supervisors) {
     const id = cur.bot_user_id;
     if (!seen.has(id) && (supervisorEventGenById.get(id) ?? 0) > supEvGen) {
-      result.push(applySupervisorGrantOverlay(current, cur, hostGrantEvGen));
+      result.push(applySupervisorGrantOverlay(current, cur, undefined, hostGrantEvGen));
     }
   }
+  for (const sup of result) recordHostGrantVersion(sup.host_id, sup.grant_version);
   return result;
 }
 
@@ -456,15 +482,34 @@ function acpHostGrantVersion(data: unknown): number | null {
 function applyHostGrantOverlay(
   current: AppState,
   host: AcpHost,
+  other: AcpHost | undefined,
   hostGrantEvGen: number,
 ): AcpHost {
-  if ((acpHostGrantEventGenById.get(host.id) ?? 0) > hostGrantEvGen) {
-    const liveGrants = current.hostGrants[host.id];
-    if (liveGrants) {
-      return { ...host, ...deriveHostGrantFields(liveGrants, current.me?.id) };
+  let result = host;
+  const baseVer = validGrantVersion(host.grant_version);
+  const otherVer = other ? validGrantVersion(other.grant_version) : null;
+  if (other && baseVer !== null && otherVer !== null && otherVer > baseVer) {
+    result = {
+      ...result,
+      ...(other.my_role !== undefined ? { my_role: other.my_role } : {}),
+      ...(other.owner_count !== undefined ? { owner_count: other.owner_count } : {}),
+      ...(other.is_team !== undefined ? { is_team: other.is_team } : {}),
+      grant_version: otherVer,
+    };
+  }
+  if ((acpHostGrantEventGenById.get(result.id) ?? 0) > hostGrantEvGen) {
+    const liveGrants = current.hostGrants[result.id];
+    const grantsVer = acpHostGrantVersionById.get(result.id);
+    const resultVer = validGrantVersion(result.grant_version);
+    if (liveGrants && (grantsVer === undefined || resultVer === null || grantsVer >= resultVer)) {
+      result = {
+        ...result,
+        ...deriveHostGrantFields(liveGrants, current.me?.id),
+        ...(grantsVer !== undefined ? { grant_version: grantsVer } : {}),
+      };
     }
   }
-  return host;
+  return result;
 }
 
 function mergeAcpBootstrapSnapshot(
@@ -473,10 +518,12 @@ function mergeAcpBootstrapSnapshot(
   hostEvGen: number,
   hostGrantEvGen: number,
 ): AcpBootstrap {
+  const incomingById = new Map(incoming.hosts.map((h) => [h.id, h]));
   if (acpHostGlobalEventGen > hostEvGen) {
     const hosts = current.acpHosts.map((cur) =>
-      applyHostGrantOverlay(current, cur, hostGrantEvGen),
+      applyHostGrantOverlay(current, cur, incomingById.get(cur.id), hostGrantEvGen),
     );
+    for (const h of hosts) recordHostGrantVersion(h.id, h.grant_version);
     const liveHostIds = new Set(hosts.map((h) => h.id));
     const workspaces = incoming.workspaces.filter((w) => liveHostIds.has(w.host_id));
     const liveWsIds = new Set(workspaces.map((w) => w.id));
@@ -487,9 +534,6 @@ function mergeAcpBootstrapSnapshot(
       workspaces,
       sessions: incoming.sessions.filter((x) => liveWsIds.has(x.workspace_id)),
     };
-  }
-  if (acpHostEventGenById.size === 0 && acpHostGrantEventGenById.size === 0) {
-    return incoming;
   }
   const currentById = new Map(current.acpHosts.map((h) => [h.id, h]));
   const deletedHostIds = new Set<string>();
@@ -505,17 +549,18 @@ function mergeAcpBootstrapSnapshot(
     seen.add(id);
     if ((acpHostEventGenById.get(id) ?? 0) > hostEvGen) {
       const live = currentById.get(id);
-      if (live) mergedHosts.push(applyHostGrantOverlay(current, live, hostGrantEvGen));
+      if (live) mergedHosts.push(applyHostGrantOverlay(current, live, host, hostGrantEvGen));
     } else {
-      mergedHosts.push(applyHostGrantOverlay(current, host, hostGrantEvGen));
+      mergedHosts.push(applyHostGrantOverlay(current, host, currentById.get(id), hostGrantEvGen));
     }
   }
   for (const cur of current.acpHosts) {
     const id = cur.id;
     if (!seen.has(id) && (acpHostEventGenById.get(id) ?? 0) > hostEvGen) {
-      mergedHosts.push(applyHostGrantOverlay(current, cur, hostGrantEvGen));
+      mergedHosts.push(applyHostGrantOverlay(current, cur, undefined, hostGrantEvGen));
     }
   }
+  for (const h of mergedHosts) recordHostGrantVersion(h.id, h.grant_version);
   if (deletedHostIds.size === 0) {
     return { ...incoming, hosts: mergedHosts };
   }
@@ -982,19 +1027,65 @@ function dispatch(f: WsOut) {
           }
         }
       } else {
+        let eventData = f.data;
         if (f.event === "host_upserted" || f.event === "host_deleted") {
           const evGen = ++acpHostEventGen;
           const hostId = acpHostEventId(f.data);
           if (hostId) acpHostEventGenById.set(hostId, evGen);
           else acpHostGlobalEventGen = evGen;
+          if (f.event === "host_upserted" && f.data && typeof f.data === "object") {
+            const host = (f.data as { host?: AcpHost }).host;
+            if (host?.id) {
+              const incomingVer = validGrantVersion(host.grant_version);
+              const knownVer = acpHostGrantVersionById.get(host.id);
+              if (incomingVer !== null) {
+                recordHostGrantVersion(host.id, incomingVer);
+                if (knownVer !== undefined && incomingVer < knownVer) {
+                  const liveGrants = getState().hostGrants[host.id];
+                  if (liveGrants) {
+                    eventData = {
+                      ...(f.data as Record<string, unknown>),
+                      host: {
+                        ...host,
+                        ...deriveHostGrantFields(liveGrants, getState().me?.id),
+                        grant_version: knownVer,
+                      },
+                    };
+                  }
+                }
+              }
+            }
+          }
         }
         if (f.event.startsWith("supervisor_")) {
           const evGen = ++supervisorEventGen;
           const supId = supervisorEventId(f.data);
           if (supId) supervisorEventGenById.set(supId, evGen);
           else supervisorGlobalEventGen = evGen;
+          if (f.event === "supervisor_upserted" && f.data && typeof f.data === "object") {
+            const sup = (f.data as { supervisor?: SupervisorView }).supervisor;
+            if (sup?.host_id) {
+              const incomingVer = validGrantVersion(sup.grant_version);
+              const knownVer = acpHostGrantVersionById.get(sup.host_id);
+              if (incomingVer !== null) {
+                recordHostGrantVersion(sup.host_id, incomingVer);
+                if (knownVer !== undefined && incomingVer < knownVer) {
+                  const liveGrants = getState().hostGrants[sup.host_id];
+                  const role = liveGrants
+                    ? deriveHostGrantFields(liveGrants, getState().me?.id).my_role
+                    : undefined;
+                  if (role) {
+                    eventData = {
+                      ...(f.data as Record<string, unknown>),
+                      supervisor: { ...sup, my_role: role, grant_version: knownVer },
+                    };
+                  }
+                }
+              }
+            }
+          }
         }
-        setState((cur) => applyAcpEvent(cur, f.event, f.data));
+        setState((cur) => applyAcpEvent(cur, f.event, eventData));
       }
       break;
     case "supervisor_activity":

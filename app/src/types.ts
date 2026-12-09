@@ -611,6 +611,7 @@ export interface AcpHost {
   my_role?: HostRole;
   owner_count?: number;
   is_team?: boolean;
+  grant_version?: number;
   supervisor?: SupervisorBrief | null;
 }
 
@@ -1003,6 +1004,7 @@ export interface SupervisorView {
   host_name: string;
   host_online: boolean;
   my_role: HostRole;
+  grant_version?: number;
   created_by_user_id?: string | null;
   billing_user_id?: string | null;
   driver_kind: SupervisorDriverKind;

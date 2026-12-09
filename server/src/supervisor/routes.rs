@@ -289,7 +289,7 @@ pub(crate) async fn load_supervisors(
     let rows = sqlx::query(
         "SELECT s.bot_user_id, u.username::text AS username, u.display_name,
                 (u.avatar_path IS NOT NULL) AS has_avatar, u.avatar_version,
-                s.host_id, h.name AS host_name, h.online AS host_online,
+                s.host_id, h.name AS host_name, h.online AS host_online, h.grant_version,
                 s.created_by_user_id, s.billing_user_id, s.driver_kind, s.driver_agent_id,
                 s.driver_config, s.trigger_policy, s.allowed_sender_ids, s.notify_conv_ids,
                 s.profile_md, s.profile_version, s.max_parallel_workers, s.max_hop_depth,

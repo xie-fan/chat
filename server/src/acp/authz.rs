@@ -184,7 +184,7 @@ pub async fn set_grant_tx(
     host_id: Uuid,
     user_id: Uuid,
     role: HostRole,
-) -> AppResult<()> {
+) -> AppResult<i64> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(host_id)
         .execute(&mut **tx)
@@ -225,7 +225,13 @@ pub async fn set_grant_tx(
     .bind(role.as_str())
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    let grant_version: i64 = sqlx::query_scalar(
+        "UPDATE acp_hosts SET grant_version = grant_version + 1 WHERE id = $1 RETURNING grant_version",
+    )
+    .bind(host_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(grant_version)
 }
 
 pub async fn set_grant(
@@ -244,7 +250,7 @@ pub async fn remove_grant_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     host_id: Uuid,
     user_id: Uuid,
-) -> AppResult<()> {
+) -> AppResult<i64> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(host_id)
         .execute(&mut **tx)
@@ -272,7 +278,13 @@ pub async fn remove_grant_tx(
         .bind(user_id)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    let grant_version: i64 = sqlx::query_scalar(
+        "UPDATE acp_hosts SET grant_version = grant_version + 1 WHERE id = $1 RETURNING grant_version",
+    )
+    .bind(host_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(grant_version)
 }
 
 pub async fn remove_grant(pool: &PgPool, host_id: Uuid, user_id: Uuid) -> AppResult<()> {

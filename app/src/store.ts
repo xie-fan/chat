@@ -1257,7 +1257,23 @@ export function applyAcpEvent(
     case "host_upserted": {
       const host = data.host as AcpHost | undefined;
       if (!host) return {};
-      const acpHosts = upsertById(s.acpHosts, host);
+      const prev = s.acpHosts.find((h) => h.id === host.id);
+      let mergedHost = host;
+      if (
+        prev &&
+        typeof prev.grant_version === "number" &&
+        typeof host.grant_version === "number" &&
+        prev.grant_version > host.grant_version
+      ) {
+        mergedHost = {
+          ...host,
+          ...(prev.my_role !== undefined ? { my_role: prev.my_role } : {}),
+          ...(prev.owner_count !== undefined ? { owner_count: prev.owner_count } : {}),
+          ...(prev.is_team !== undefined ? { is_team: prev.is_team } : {}),
+          grant_version: prev.grant_version,
+        };
+      }
+      const acpHosts = upsertById(s.acpHosts, mergedHost);
       return {
         acpHosts,
         ...reconcileAcpSelection({ ...s, acpHosts }),
@@ -1412,14 +1428,27 @@ export function applyAcpEvent(
       const hostId = String(data.host_id ?? "");
       const grants = data.grants as HostGrantView[] | undefined;
       if (!hostId || !Array.isArray(grants)) return {};
-      const grantFields = deriveHostGrantFields(grants, s.me?.id);
+      const version =
+        typeof data.version === "number" && Number.isFinite(data.version) && data.version > 0
+          ? data.version
+          : undefined;
+      const grantFields = {
+        ...deriveHostGrantFields(grants, s.me?.id),
+        ...(version !== undefined ? { grant_version: version } : {}),
+      };
       const acpHosts = s.acpHosts.some((h) => h.id === hostId)
         ? s.acpHosts.map((h) => (h.id === hostId ? { ...h, ...grantFields } : h))
         : s.acpHosts;
       const supervisors =
         grantFields.my_role && (s.supervisors ?? []).some((sup) => sup.host_id === hostId)
           ? s.supervisors.map((sup) =>
-              sup.host_id === hostId ? { ...sup, my_role: grantFields.my_role! } : sup,
+              sup.host_id === hostId
+                ? {
+                    ...sup,
+                    my_role: grantFields.my_role!,
+                    ...(version !== undefined ? { grant_version: version } : {}),
+                  }
+                : sup,
             )
           : s.supervisors;
       return {
@@ -1431,7 +1460,21 @@ export function applyAcpEvent(
     case "supervisor_upserted": {
       const sup = data.supervisor as SupervisorView | undefined;
       if (!sup?.bot_user_id) return {};
-      const supervisors = upsertSupervisor(s.supervisors ?? [], sup);
+      const prev = (s.supervisors ?? []).find((x) => x.bot_user_id === sup.bot_user_id);
+      let mergedSup = sup;
+      if (
+        prev &&
+        typeof prev.grant_version === "number" &&
+        typeof sup.grant_version === "number" &&
+        prev.grant_version > sup.grant_version
+      ) {
+        mergedSup = {
+          ...sup,
+          my_role: prev.my_role,
+          grant_version: prev.grant_version,
+        };
+      }
+      const supervisors = upsertSupervisor(s.supervisors ?? [], mergedSup);
       const acpHosts = s.acpHosts.map((h) =>
         h.id === sup.host_id
           ? {

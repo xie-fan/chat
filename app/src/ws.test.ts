@@ -1953,4 +1953,216 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.owner_count).toBe(1);
     expect(getState().supervisors[0]?.my_role).toBe("viewer");
   });
+
+  it("drops delayed lower-version host_grants_updated(v1) arriving after WS reconnect (#4852009012)", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const coOwner = { ...me, id: "u-co-owner", username: "coowner", display_name: "CoOwner" };
+    const hostV2 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "viewer" as const,
+      owner_count: 1,
+      is_team: true,
+      grant_version: 2,
+    };
+    const supV2 = {
+      bot_user_id: "bot-1",
+      username: "sup1",
+      display_name: "Sup 1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "viewer" as const,
+      grant_version: 2,
+      driver_kind: "acp_agent" as const,
+      driver_config: {},
+      trigger_policy: "mention" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      profile_md: "",
+      profile_version: 1,
+      max_parallel_workers: 2,
+      max_hop_depth: 2,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    };
+
+    let bootstrapCount = 0;
+    let resolveReconnectBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        bootstrapCount++;
+        if (bootstrapCount === 1) {
+          return Promise.resolve(Response.json({
+            me,
+            conversations: [conversation()],
+            friends: [],
+            requests: { incoming: [], outgoing: [] },
+            supervisors: [{ ...supV2, my_role: "operator", grant_version: 1 }],
+            acp: {
+              settings: { default_permission: "ask" },
+              hosts: [{ ...hostV2, my_role: "operator", grant_version: 1 }],
+              agents: [],
+              workspaces: [],
+              sessions: [],
+            },
+          }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveReconnectBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // 1. Initial connection receives newer host_grants_updated(viewer, v2)
+    const sock1 = await open();
+    sock1.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 2,
+        grants: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "viewer", created_at: "2026-01-01" },
+        ],
+      },
+    });
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+
+    // 2. WS disconnects and reconnects
+    sock1.close();
+    await vi.advanceTimersByTimeAsync(1_500);
+    const sock2 = Socket.all[Socket.all.length - 1]!;
+    expect(sock2).not.toBe(sock1);
+    sock2.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 3. Delayed host_grants_updated(operator, v1) arrives on the reconnected socket
+    sock2.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: {
+        host_id: "h1",
+        version: 1,
+        grants: [
+          { host_id: "h1", user: coOwner, role: "owner", created_at: "2026-01-01" },
+          { host_id: "h1", user: me, role: "operator", created_at: "2026-01-01" },
+        ],
+      },
+    });
+
+    // 4. Reconnect bootstrap resolves with authoritative viewer (v2)
+    resolveReconnectBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [supV2],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [hostV2],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+    expect(getState().supervisors[0]?.my_role).toBe("viewer");
+    expect(getState().supervisors[0]?.grant_version).toBe(2);
+  });
+
+  it("reconciles delayed host_upserted(renamed, owner, v1) with bootstrap(old_name, viewer, v2) to keep renamed name and viewer role (#4852009017)", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const hostOldNameViewerV2 = {
+      id: "h1",
+      name: "Host 1",
+      os: "macos",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 1,
+      last_seen: "2026-01-01",
+      my_role: "viewer" as const,
+      owner_count: 1,
+      is_team: true,
+      grant_version: 2,
+    };
+    const hostRenamedOwnerV1 = {
+      ...hostOldNameViewerV2,
+      name: "Host 1 Renamed",
+      my_role: "owner" as const,
+      owner_count: 2,
+      grant_version: 1,
+    };
+    setState({ acpHosts: [], supervisors: [], acpLoaded: false });
+
+    let resolveBootstrap!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap?include_acp=1")) {
+        return new Promise<Response>((resolve) => {
+          resolveBootstrap = resolve;
+        });
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(resolveBootstrap).toBeTypeOf("function");
+
+    // 1. Delayed rename_host broadcast (read owner at v1 before demotion committed v2) arrives first
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: hostRenamedOwnerV1 },
+    });
+    expect(getState().acpHosts[0]?.name).toBe("Host 1 Renamed");
+    expect(getState().acpHosts[0]?.my_role).toBe("owner");
+
+    // 2. Reconnect bootstrap resolves with viewer at v2 (older name, newer grant_version)
+    resolveBootstrap(Response.json({
+      me,
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+      acp: {
+        settings: { default_permission: "ask" },
+        hosts: [hostOldNameViewerV2],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().acpHosts[0]?.name).toBe("Host 1 Renamed");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.owner_count).toBe(1);
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+
+    // 3. Even if another delayed host_upserted(v1) arrives after bootstrap, grant_version=2 is preserved
+    sock.frame({
+      type: "acp_event",
+      event: "host_upserted",
+      data: { host: { ...hostRenamedOwnerV1, name: "Host 1 Renamed Again" } },
+    });
+    expect(getState().acpHosts[0]?.name).toBe("Host 1 Renamed Again");
+    expect(getState().acpHosts[0]?.my_role).toBe("viewer");
+    expect(getState().acpHosts[0]?.grant_version).toBe(2);
+  });
 });

@@ -124,8 +124,6 @@ pub struct AppState {
     pub wakeup_msg_counts: DashMap<Uuid, usize>,
     /// 宿主事件流 `host_seq` 去重高水位：(session_id, run_id) -> last_host_seq
     pub host_seq_hwm: DashMap<(Uuid, Uuid), u64>,
-    /// 宿主权限变更广播单调版本号（在宿主 advisory lock 事务内递增，供客户端丢弃乱序到达的旧事件）
-    host_grant_version: AtomicU64,
     /// 可选工具 API 基础 URL 覆盖（集成测试或反向代理场景注入）
     pub supervisor_tool_base_url: tokio::sync::RwLock<Option<String>>,
     /// 是否允许 `builtin_api`/`custom_http` 驱动访问 loopback/私网地址（默认 false 防 SSRF；
@@ -173,7 +171,6 @@ impl AppState {
             wakeup_waiters: DashMap::new(),
             wakeup_msg_counts: DashMap::new(),
             host_seq_hwm: DashMap::new(),
-            host_grant_version: AtomicU64::new(0),
             supervisor_tool_base_url: tokio::sync::RwLock::new(None),
             allow_private_driver_urls: AtomicBool::new(
                 std::env::var("SUPERVISOR_ALLOW_PRIVATE_URLS")
@@ -184,10 +181,6 @@ impl AppState {
 
     pub fn clear_host_seq_for_session(&self, session_id: Uuid) {
         self.host_seq_hwm.retain(|(sid, _), _| *sid != session_id);
-    }
-
-    pub fn next_host_grant_version(&self) -> u64 {
-        self.host_grant_version.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn clear_host_seq_for_sessions(&self, session_ids: &[Uuid]) {

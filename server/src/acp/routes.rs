@@ -454,9 +454,8 @@ async fn upsert_host_grant(
     let role =
         HostRole::from_str(req.role.trim()).ok_or_else(|| AppError::bad_request("invalid role"))?;
     let mut tx = st.pool.begin().await?;
-    authz::set_grant_tx(&mut tx, host_id, user_id, role).await?;
+    let version = authz::set_grant_tx(&mut tx, host_id, user_id, role).await?;
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
-    let version = st.next_host_grant_version();
     tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     authz::broadcast_host_acp(
@@ -481,9 +480,8 @@ async fn delete_host_grant(
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let mut tx = st.pool.begin().await?;
-    authz::remove_grant_tx(&mut tx, host_id, user_id).await?;
+    let version = authz::remove_grant_tx(&mut tx, host_id, user_id).await?;
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
-    let version = st.next_host_grant_version();
     tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     st.send_to_user(
