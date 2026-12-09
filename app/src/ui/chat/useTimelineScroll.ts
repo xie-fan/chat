@@ -30,6 +30,7 @@ export function useTimelineScroll({
   const jumpRequest = useRef(0);
   const alignTokenRef = useRef(0);
   const refineTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpingRef = useRef(false);
   const programmaticScrollRef = useRef(false);
   const lastProgrammaticScrollTopRef = useRef<number | null>(null);
@@ -48,11 +49,38 @@ export function useTimelineScroll({
   const prevConvIdRef = useRef(convId);
   const prevFirstIdRef = useRef<string | null>(displayMsgs[0]?.id ?? null);
 
+  const clearFlashTimer = useCallback(() => {
+    if (flashTimerRef.current !== null) {
+      clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+  }, []);
+
   const cancelPendingJumpAlign = useCallback(() => {
     alignTokenRef.current++;
     if (refineTimersRef.current.length > 0) {
       for (const t of refineTimersRef.current) clearTimeout(t);
       refineTimersRef.current = [];
+    }
+  }, []);
+
+  // 作废尚未完成的跳转请求（含慢历史拉取与待消费目标）并取消延迟二次对齐
+  const cancelPendingJump = useCallback(() => {
+    cancelPendingJumpAlign();
+    if (jumpingRef.current) {
+      jumpRequest.current++;
+      jumpingRef.current = false;
+      clearFlashTimer();
+      setPendingJumpTarget(null);
+      setFlashId(null);
+    }
+  }, [cancelPendingJumpAlign, clearFlashTimer]);
+
+  const applyProgrammaticScrollTop = useCallback((el: HTMLDivElement, nextTop: number) => {
+    const prevTop = el.scrollTop;
+    el.scrollTop = nextTop;
+    if (el.scrollTop !== prevTop) {
+      lastProgrammaticScrollTopRef.current = el.scrollTop;
     }
   }, []);
 
@@ -109,8 +137,7 @@ export function useTimelineScroll({
       programmaticScrollRef.current = true;
       try {
         const adjustedOffset = Math.max(0, offset + (options.adjustments ?? 0));
-        el.scrollTop = adjustedOffset;
-        lastProgrammaticScrollTopRef.current = el.scrollTop;
+        applyProgrammaticScrollTop(el, adjustedOffset);
         el.dispatchEvent(new Event("scroll"));
       } finally {
         programmaticScrollRef.current = false;
@@ -138,19 +165,23 @@ export function useTimelineScroll({
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
     !stickBottom.current && item.start < (instance.scrollOffset ?? 0);
 
-  // 会话切换或卸载时复位贴底状态、高亮并清理延迟跳转对齐定时器
+  // 会话切换或卸载时复位贴底状态、高亮并清理挂起跳转与延迟对齐定时器
   useEffect(() => {
     stickBottom.current = true;
     jumpingRef.current = false;
     jumpRequest.current++;
     cancelPendingJumpAlign();
+    clearFlashTimer();
     lastProgrammaticScrollTopRef.current = null;
     setFlashId(null);
     setPendingJumpTarget(null);
     return () => {
+      jumpRequest.current++;
+      jumpingRef.current = false;
       cancelPendingJumpAlign();
+      clearFlashTimer();
     };
-  }, [convId, cancelPendingJumpAlign]);
+  }, [convId, cancelPendingJumpAlign, clearFlashTimer]);
 
   // 向上 prepend（loadMore）时按新增行数与顶部提示偏移变化即时补偿 scrollTop，保持当前视口锚点不动
   useLayoutEffect(() => {
@@ -194,14 +225,13 @@ export function useTimelineScroll({
     if (!stickBottom.current || !el) return;
     const target = el.scrollHeight > 0 ? el.scrollHeight : totalSize + scrollMarginRef.current;
     if (target > 0) {
-      el.scrollTop = target;
-      lastProgrammaticScrollTopRef.current = el.scrollTop;
+      applyProgrammaticScrollTop(el, target);
     }
-  }, [convId, displayMsgs.length, totalSize, scrollMargin, bottomStickKey]);
+  }, [convId, displayMsgs.length, totalSize, scrollMargin, bottomStickKey, applyProgrammaticScrollTop]);
 
   const scrollToBottom = useCallback(() => {
     stickBottom.current = true;
-    cancelPendingJumpAlign();
+    cancelPendingJump();
     const el = scrollRef.current;
     if (!el) return;
     const lastIdx = displayMsgsRef.current.length - 1;
@@ -210,10 +240,9 @@ export function useTimelineScroll({
     }
     const target = el.scrollHeight > 0 ? el.scrollHeight : virtualizer.getTotalSize() + scrollMarginRef.current;
     if (target > 0) {
-      el.scrollTop = target;
-      lastProgrammaticScrollTopRef.current = el.scrollTop;
+      applyProgrammaticScrollTop(el, target);
     }
-  }, [virtualizer, cancelPendingJumpAlign]);
+  }, [virtualizer, cancelPendingJump, applyProgrammaticScrollTop]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -224,15 +253,17 @@ export function useTimelineScroll({
       Math.abs(el.scrollTop - lastProgrammaticScrollTopRef.current) <= 1;
     lastProgrammaticScrollTopRef.current = null;
     if (!isProgrammaticEcho) {
-      cancelPendingJumpAlign();
+      cancelPendingJump();
     }
     const contentHeight = Math.max(el.scrollHeight, virtualizer.getTotalSize() + scrollMarginRef.current);
     const viewportHeight = el.clientHeight || 600;
-    stickBottom.current = contentHeight - el.scrollTop - viewportHeight < 60;
-    if (el.scrollTop < 40 && hasMore && !loadingMore) {
+    if (!isProgrammaticEcho || !jumpingRef.current) {
+      stickBottom.current = contentHeight - el.scrollTop - viewportHeight < 60;
+    }
+    if (!jumpingRef.current && el.scrollTop < 40 && hasMore && !loadingMore) {
       void onLoadMore();
     }
-  }, [hasMore, loadingMore, onLoadMore, virtualizer, cancelPendingJumpAlign]);
+  }, [hasMore, loadingMore, onLoadMore, virtualizer, cancelPendingJump]);
 
   // 基于虚拟索引滚动到目标消息并在动态行高测量稳定后按固定消息 ID 做二次对齐；
   // 若期间用户手动滚动，则立即失效，避免把视口拉回。
@@ -273,6 +304,7 @@ export function useTimelineScroll({
     async (id: string, seq: number) => {
       const token = ++jumpRequest.current;
       cancelPendingJumpAlign();
+      clearFlashTimer();
       stickBottom.current = false;
       jumpingRef.current = true;
       setPendingJumpTarget(null);
@@ -293,11 +325,12 @@ export function useTimelineScroll({
         return;
       }
 
-      setTimeout(() => {
+      flashTimerRef.current = setTimeout(() => {
+        flashTimerRef.current = null;
         if (token === jumpRequest.current) setFlashId(null);
       }, 2600);
     },
-    [fetchRangeForJump, alignToMessage, cancelPendingJumpAlign],
+    [fetchRangeForJump, alignToMessage, cancelPendingJumpAlign, clearFlashTimer],
   );
 
   return {

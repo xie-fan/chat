@@ -65,7 +65,10 @@ export function useChatPagination(convId: string, lastSeq: number) {
         );
         const stop = cached[0]?.seq ?? lastSeq + 1;
         const got = await fetchForward(
-          (after) => convs.messages(convId, { after_seq: after, limit: 200 }),
+          async (after) => {
+            if (!isStillCurrent()) return { messages: [], has_more: false };
+            return convs.messages(convId, { after_seq: after, limit: 200 });
+          },
           Math.max(0, seq - 25),
           stop,
         );

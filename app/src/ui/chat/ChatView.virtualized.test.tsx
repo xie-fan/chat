@@ -1248,4 +1248,148 @@ describe("ChatView virtualized timeline & isolated typing", () => {
       vi.useRealTimers();
     }
   });
+
+  it("invalidates an in-flight slow history jump when the user manually scrolls away, without hijacking viewport on response", async () => {
+    const conv = makeConv("c1", 1000);
+    const latestMsgs = Array.from({ length: 50 }, (_, i) => makeMessage("c1", 951 + i));
+    const olderPage1 = Array.from({ length: 200 }, (_, i) => makeMessage("c1", 176 + i));
+    const loadMoreMsgs = Array.from({ length: 50 }, (_, i) => makeMessage("c1", 901 + i));
+
+    let resolveSlowHistory!: (res: { messages: MessageView[]; has_more: boolean }) => void;
+    const afterSeqCalls: number[] = [];
+    const messagesSpy = vi.spyOn(convs, "messages").mockImplementation((_id, opts) => {
+      if (opts?.after_seq !== undefined) {
+        afterSeqCalls.push(opts.after_seq);
+        return new Promise((resolve) => {
+          resolveSlowHistory = resolve;
+        });
+      }
+      return Promise.resolve({ messages: loadMoreMsgs, has_more: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        setState({
+          me: { id: "u1", username: "alice", display_name: "Alice", role: "user", last_seen_at: null },
+          conversations: [conv],
+          activeConv: "c1",
+          messages: { c1: latestMsgs },
+          hasMore: { c1: true },
+          historyLoaded: { c1: true },
+        });
+        root.render(<ChatView />);
+      });
+
+      const scrollEl = host.querySelector(".msg-scroll") as HTMLDivElement;
+      expect(scrollEl).not.toBeNull();
+      Object.defineProperty(scrollEl, "clientHeight", { configurable: true, value: 600 });
+      Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, value: 4000 });
+
+      // Trigger jump to an unmounted historical message (starts slow history fetch)
+      await act(async () => {
+        setState({ pendingJump: { convId: "c1", messageId: "m-200", seq: 200 } });
+      });
+      await vi.waitFor(() => expect(afterSeqCalls.length).toBe(1));
+
+      // While history request is still pending, user manually scrolls to read another spot
+      scrollEl.scrollTop = 1200;
+      await act(async () => {
+        scrollEl.dispatchEvent(new Event("scroll"));
+      });
+
+      // Slow history request finally resolves
+      await act(async () => {
+        resolveSlowHistory({ messages: olderPage1, has_more: true });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Viewport must NOT be hijacked, no further jump pages fetched, and target must NOT flash
+      expect(scrollEl.scrollTop).toBe(1200);
+      expect(afterSeqCalls.length).toBe(1);
+      expect(host.querySelector(".bubble.flash")).toBeNull();
+      expect(getState().messages.c1?.length).toBe(50);
+
+      // Subsequent normal upward loadMore must still preserve scroll anchor offset
+      scrollEl.scrollTop = 10;
+      await act(async () => {
+        scrollEl.dispatchEvent(new Event("scroll"));
+      });
+      await vi.waitFor(() =>
+        expect(messagesSpy).toHaveBeenCalledWith("c1", { before_seq: 951, limit: 50 }),
+      );
+      await vi.waitFor(() => expect(getState().messages.c1?.length).toBe(100));
+      await vi.waitFor(() => expect(scrollEl.scrollTop).toBeGreaterThan(1000));
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("keeps an in-flight slow history jump active when only a programmatic scroll echo fires", async () => {
+    const msgs = Array.from({ length: 120 }, (_, i) => makeMessage("c1", i + 1));
+    let resolveFetch!: (found: boolean) => void;
+    let exposedJump: ((id: string, seq: number) => Promise<void>) | null = null;
+    let exposedVirtualizer: ReturnType<typeof useTimelineScroll>["virtualizer"] | null = null;
+
+    function Harness() {
+      const { scrollRef, virtualizer, onScroll, jumpToMessage } = useTimelineScroll({
+        convId: "c1",
+        displayMsgs: msgs,
+        hasMore: false,
+        loadingMore: false,
+        onLoadMore: async () => 0,
+        fetchRangeForJump: (_id, _seq, isStillCurrent) =>
+          new Promise<boolean>((resolve) => {
+            resolveFetch = (found) => resolve(isStillCurrent() ? found : false);
+          }),
+        bottomStickKey: "",
+      });
+      exposedJump = jumpToMessage;
+      exposedVirtualizer = virtualizer;
+      return <div className="msg-scroll" ref={scrollRef} onScroll={onScroll} style={{ height: 600 }} />;
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<Harness />);
+      });
+      const scrollEl = host.querySelector(".msg-scroll") as HTMLDivElement;
+      Object.defineProperty(scrollEl, "clientHeight", { configurable: true, value: 600 });
+      Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, value: 8160 });
+
+      // Simulate a programmatic scroll whose async browser echo arrives while jump fetch is pending
+      await act(async () => {
+        exposedVirtualizer!.scrollToOffset(2400, { align: "start" });
+      });
+      expect(scrollEl.scrollTop).toBe(2400);
+
+      const scrollSpy = vi.spyOn(exposedVirtualizer!, "scrollToIndex");
+
+      let jumpPromise!: Promise<void>;
+      await act(async () => {
+        jumpPromise = exposedJump!("m-20", 20);
+      });
+
+      // Async programmatic scroll echo at the same scrollTop (2400) must NOT cancel the pending jump
+      await act(async () => {
+        scrollEl.dispatchEvent(new Event("scroll"));
+      });
+
+      // Resolve slow history fetch -> jump should still align to m-20 (index 19)
+      await act(async () => {
+        resolveFetch(true);
+        await jumpPromise;
+      });
+      expect(scrollSpy).toHaveBeenCalledWith(19, { align: "center" });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });
