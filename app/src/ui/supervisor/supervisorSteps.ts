@@ -2,6 +2,7 @@ import type {
   AcpHost,
   BrainEventView,
   BrainRunDetailView,
+  BrainRunView,
   MessageView,
   SupervisorActivityState,
   SupervisorView,
@@ -48,6 +49,93 @@ function phaseToKind(phase: string, isError?: boolean): string {
 }
 
 /**
+ * 按事件 ID / 序号合并历史快照与实时增量 `BrainEventView[]`：
+ * - 避免较晚加入会话时仅有 1 条实时 `brain_event` 就盖掉拉取到的完整历史；
+ * - 避免快照之后新到达的实时事件被旧快照丢弃；
+ * - 按 `seq` 升序（相同 `seq` 按 `id` 升序）输出去重结果。
+ */
+export function mergeBrainEvents(
+  snapshotEvents?: BrainEventView[] | null,
+  liveEvents?: BrainEventView[] | null,
+): BrainEventView[] {
+  const snap = snapshotEvents ?? [];
+  const live = liveEvents ?? [];
+  if (snap.length === 0 && live.length === 0) return [];
+  const byKey = new Map<string, BrainEventView>();
+  const keyOf = (ev: BrainEventView) =>
+    ev.id > 0 ? `id:${ev.id}` : `seq:${ev.seq}:${ev.kind}`;
+  const seenSeq = new Set<number>();
+
+  for (const ev of snap) {
+    byKey.set(keyOf(ev), ev);
+    if (Number.isFinite(ev.seq)) seenSeq.add(ev.seq);
+  }
+  for (const ev of live) {
+    const k = keyOf(ev);
+    const prev = byKey.get(k);
+    if (prev) {
+      byKey.set(k, { ...prev, ...ev });
+      continue;
+    }
+    if (ev.id <= 0 && Number.isFinite(ev.seq) && seenSeq.has(ev.seq)) {
+      continue;
+    }
+    byKey.set(k, ev);
+    if (Number.isFinite(ev.seq)) seenSeq.add(ev.seq);
+  }
+
+  return Array.from(byKey.values()).sort((a, b) =>
+    a.seq !== b.seq ? a.seq - b.seq : a.id - b.id,
+  );
+}
+
+/**
+ * 合并当前会话拉取的历史轮次快照与实时推送的 `brainRuns` / `brainEvents`，
+ * 确保每个轮次的 `events` 同时包含历史快照与实时增量，不被任一方覆盖。
+ */
+export function mergeBrainRunsWithLiveEvents(opts: {
+  convId: string;
+  convRuns: BrainRunDetailView[];
+  liveRuns: BrainRunView[];
+  liveEventsByRun: Record<string, BrainEventView[]>;
+  localSupervisorBotId?: string | null;
+}): BrainRunDetailView[] {
+  const map = new Map<string, BrainRunDetailView>();
+  for (const r of opts.convRuns) {
+    if (r.conversation_id !== opts.convId) continue;
+    map.set(r.id, {
+      ...r,
+      events: mergeBrainEvents(r.events, opts.liveEventsByRun[r.id]),
+    });
+  }
+  for (const r of opts.liveRuns) {
+    if (r.conversation_id !== opts.convId) continue;
+    const prev = map.get(r.id);
+    map.set(r.id, {
+      ...prev,
+      ...r,
+      supervisor_bot_id:
+        r.supervisor_bot_id ?? prev?.supervisor_bot_id ?? opts.localSupervisorBotId ?? undefined,
+      events: mergeBrainEvents(prev?.events, opts.liveEventsByRun[r.id]),
+    });
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
+  );
+}
+
+/**
+ * 仅在远端历史接口明确返回 `host_online === true` 且包含 `runs` 数组时提取结果；
+ * 当服务端返回 `200 { host_online: false, runs: [] }` 时返回 `null`，避免清空已缓存的步骤卡。
+ */
+export function extractRemoteBrainHistoryRuns(
+  res: { host_online?: boolean; runs?: BrainRunDetailView[] } | null | undefined,
+): BrainRunDetailView[] | null {
+  if (!res || res.host_online !== true || !Array.isArray(res.runs)) return null;
+  return res.runs;
+}
+
+/**
  * 将持久化的 `BrainEventView[]` 与实时 `SupervisorActivityState[]` 归一化为单一真相的步骤列表：
  * - 连续的 `thought` 增量块合并为一条可读的思考记录（避免逐 token 碎片刷屏）；
  * - 隐藏与 `run.final_text` 重复的 `final_text` 事件；
@@ -63,7 +151,7 @@ export function buildNormalizedSteps(opts: {
   hasReplyMessage?: boolean;
 }): NormalizedExecutionStep[] {
   const run = opts.run ?? null;
-  const rawEvents = opts.events ?? run?.events ?? [];
+  const rawEvents = mergeBrainEvents(run?.events, opts.events);
   const liveTrail = opts.liveTrail ?? [];
   const activeActivity = opts.activeActivity ?? null;
   const hasReplyMessage = Boolean(opts.hasReplyMessage);

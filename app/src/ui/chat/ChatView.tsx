@@ -168,7 +168,10 @@ import SubagentRefPills from "../supervisor/SubagentRefPills";
 import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
 import SupervisorStepBar from "../supervisor/SupervisorStepBar";
 import {
+  extractRemoteBrainHistoryRuns,
   matchBrainRunsToMessages,
+  mergeBrainEvents,
+  mergeBrainRunsWithLiveEvents,
   mergeRefreshedBrainRuns,
   replyDisplaysFinalText,
   resolveLiveRunSupervisor,
@@ -564,11 +567,12 @@ export default function ChatView() {
                   limit: 40,
                 })
                 .catch(() => null);
-              if (res?.runs) {
+              const remoteRuns = extractRemoteBrainHistoryRuns(res);
+              if (remoteRuns) {
                 return {
                   ok: true as const,
                   botId: sup.bot_user_id,
-                  runs: res.runs.map((r) => ({
+                  runs: remoteRuns.map((r) => ({
                     ...r,
                     supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
                   })),
@@ -663,25 +667,13 @@ export default function ChatView() {
 
   const mergedBrainRuns = useMemo(() => {
     if (!activeConvObj) return [] as BrainRunDetailView[];
-    const convRuns = convBrainRunsByConv[activeConvObj.id] ?? [];
-    const map = new Map<string, BrainRunDetailView>();
-    for (const r of convRuns) {
-      if (r.conversation_id === activeConvObj.id) map.set(r.id, r);
-    }
-    for (const r of s.brainRuns) {
-      if (r.conversation_id !== activeConvObj.id) continue;
-      const prev = map.get(r.id);
-      map.set(r.id, {
-        ...prev,
-        ...r,
-        supervisor_bot_id:
-          r.supervisor_bot_id ?? prev?.supervisor_bot_id ?? localSupervisorBotId ?? undefined,
-        events: s.brainEvents[r.id] ?? prev?.events ?? [],
-      });
-    }
-    return Array.from(map.values()).sort(
-      (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
-    );
+    return mergeBrainRunsWithLiveEvents({
+      convId: activeConvObj.id,
+      convRuns: convBrainRunsByConv[activeConvObj.id] ?? [],
+      liveRuns: s.brainRuns,
+      liveEventsByRun: s.brainEvents,
+      localSupervisorBotId,
+    });
   }, [
     activeConvObj?.id,
     convBrainRunsByConv,
@@ -2627,7 +2619,7 @@ export default function ChatView() {
                       key={`${prefix}-${run.id}`}
                       supervisorName={runSupName}
                       run={run}
-                      events={s.brainEvents[run.id] ?? run.events}
+                      events={mergeBrainEvents(run.events, s.brainEvents[run.id])}
                       liveTrail={s.supervisorStepTrails[run.id]}
                       inline
                       hasReplyMessage={replyDisplaysFinalText(replyMsg, run.final_text)}
@@ -3183,7 +3175,7 @@ export default function ChatView() {
                     key={`brain-trailing-${run.id}`}
                     supervisorName={runSupName}
                     run={run}
-                    events={s.brainEvents[run.id] ?? run.events}
+                    events={mergeBrainEvents(run.events, s.brainEvents[run.id])}
                     liveTrail={s.supervisorStepTrails[run.id]}
                     hasReplyMessage={false}
                     loadingSteps={brainRunsLoading && !(run.events?.length)}
@@ -3196,7 +3188,7 @@ export default function ChatView() {
                   supervisorName={liveRunSup.displayName}
                   activity={act}
                   run={activeRunDetail}
-                  events={s.brainEvents[act.run_id] ?? activeRunDetail?.events}
+                  events={mergeBrainEvents(activeRunDetail?.events, s.brainEvents[act.run_id])}
                   liveTrail={s.supervisorStepTrails[act.run_id]}
                   compactError={dupInBubble}
                   loadingSteps={brainRunsLoading}

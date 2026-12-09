@@ -31,7 +31,10 @@ import SupervisorConfigModal from "./SupervisorConfigModal";
 import SupervisorStepBar from "./SupervisorStepBar";
 import {
   buildNormalizedSteps,
+  extractRemoteBrainHistoryRuns,
   matchBrainRunsToMessages,
+  mergeBrainEvents,
+  mergeBrainRunsWithLiveEvents,
   mergeRefreshedBrainRuns,
   replyDisplaysFinalText,
   resolveLiveRunSupervisor,
@@ -858,6 +861,210 @@ describe("SupervisorStepBar", () => {
     expect(resolvedBViewer.botUserId).toBe("sup-b");
     expect(resolvedBViewer.displayName).toBe("主管 B");
     expect(resolvedBViewer.canCancel).toBe(false);
+  });
+
+  it("merges fetched snapshot events with live brainEvents when joining a conversation late and expanding steps", async () => {
+    const ev1 = {
+      id: 101,
+      run_id: "br-late",
+      conversation_id: "conv-1",
+      seq: 1,
+      kind: "step",
+      payload: { label: "步骤 1：扫描代码仓" },
+      created_at: "2026-12-06T08:00:01Z",
+    };
+    const ev2 = {
+      id: 102,
+      run_id: "br-late",
+      conversation_id: "conv-1",
+      seq: 2,
+      kind: "tool_call",
+      payload: { label: "步骤 2：派发代码审查官" },
+      created_at: "2026-12-06T08:00:03Z",
+    };
+    const ev3 = {
+      id: 103,
+      run_id: "br-late",
+      conversation_id: "conv-1",
+      seq: 3,
+      kind: "step",
+      payload: { label: "步骤 3：汇总审查结论" },
+      created_at: "2026-12-06T08:00:05Z",
+    };
+    const ev4 = {
+      id: 104,
+      run_id: "br-late",
+      conversation_id: "conv-1",
+      seq: 4,
+      kind: "step",
+      payload: { label: "步骤 4：验证测试通过" },
+      created_at: "2026-12-06T08:00:07Z",
+    };
+
+    const liveRunBase = {
+      id: "br-late",
+      conversation_id: "conv-1",
+      supervisor_bot_id: "sup-1",
+      trigger_kind: "chat_message",
+      status: "running",
+      resumed: false,
+      model: "m",
+      thinking_requested: "",
+      thinking_actual: "",
+      started_at: "2026-12-06T08:00:00Z",
+    };
+
+    // 较晚加入会话：客户端实时数组只收到了第 3 条事件，快照尚未拉取
+    const initialLiveEvents = { "br-late": [ev3] };
+    const beforeExpandRuns = mergeBrainRunsWithLiveEvents({
+      convId: "conv-1",
+      convRuns: [],
+      liveRuns: [liveRunBase],
+      liveEventsByRun: initialLiveEvents,
+    });
+    expect(beforeExpandRuns[0].events?.map((e) => e.seq)).toEqual([3]);
+
+    // 模拟用户展开步骤条触发刷新，后端返回完整快照 [ev1, ev2, ev3]，同时本地仍保留 liveEvents=[ev3]
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted.push({ root, host });
+
+    let fetchedSnapshot = false;
+    const renderBar = (
+      convRuns: typeof beforeExpandRuns,
+      liveEvents: typeof initialLiveEvents,
+      actLabel = "步骤 3：汇总审查结论",
+      actTs = Date.parse("2026-12-06T08:00:05Z"),
+    ) => {
+      const merged = mergeBrainRunsWithLiveEvents({
+        convId: "conv-1",
+        convRuns,
+        liveRuns: [liveRunBase],
+        liveEventsByRun: liveEvents,
+      });
+      const runDetail = merged[0];
+      return (
+        <SupervisorStepBar
+          supervisorName="14X 主管"
+          activity={{
+            conversation_id: "conv-1",
+            supervisor_bot_id: "sup-1",
+            run_id: "br-late",
+            phase: "tooling",
+            label: actLabel,
+            ts: actTs,
+          }}
+          run={runDetail}
+          events={mergeBrainEvents(runDetail?.events, liveEvents["br-late"])}
+          onExpand={() => {
+            fetchedSnapshot = true;
+          }}
+        />
+      );
+    };
+
+    await act(async () => {
+      root.render(renderBar([], initialLiveEvents));
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!.click();
+    });
+    expect(fetchedSnapshot).toBe(true);
+
+    // 展开后拉回完整快照 [ev1, ev2, ev3]，即使 liveEvents 仅有 [ev3] 也不得盖掉历史步骤
+    const snapshotRuns = [{ ...liveRunBase, events: [ev1, ev2, ev3] }];
+    await act(async () => {
+      root.render(renderBar(snapshotRuns, initialLiveEvents));
+    });
+    const panel = host.querySelector('[data-testid="supervisor-step-panel"]')!;
+    expect(panel.textContent).toContain("步骤 1：扫描代码仓");
+    expect(panel.textContent).toContain("步骤 2：派发代码审查官");
+    expect(panel.textContent).toContain("步骤 3：汇总审查结论");
+    // 确认 seq=3 已去重，不重复展示
+    expect(panel.querySelectorAll(".sup-step-item")).toHaveLength(3);
+
+    // 快照之后又到达新的实时事件 ev4 -> 与快照合并为 [1, 2, 3, 4]
+    await act(async () => {
+      root.render(
+        renderBar(
+          snapshotRuns,
+          { "br-late": [ev3, ev4] },
+          "步骤 4：验证测试通过",
+          Date.parse("2026-12-06T08:00:07Z"),
+        ),
+      );
+    });
+    expect(panel.textContent).toContain("步骤 1：扫描代码仓");
+    expect(panel.textContent).toContain("步骤 4：验证测试通过");
+    expect(panel.querySelectorAll(".sup-step-item")).toHaveLength(4);
+  });
+
+  it("extractRemoteBrainHistoryRuns ignores 200 host_online=false responses so cached runs are not wiped", () => {
+    expect(extractRemoteBrainHistoryRuns({ host_online: false, runs: [] })).toBeNull();
+    expect(extractRemoteBrainHistoryRuns(null)).toBeNull();
+    expect(extractRemoteBrainHistoryRuns(undefined)).toBeNull();
+
+    const onlineRuns = [
+      {
+        id: "br-a-fresh",
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-a",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        started_at: "2026-12-06T08:05:00Z",
+      },
+    ];
+    expect(extractRemoteBrainHistoryRuns({ host_online: true, runs: onlineRuns })).toEqual(
+      onlineRuns,
+    );
+
+    // 模拟刷新时客户端仍认为 B 在线，但后端返回 200 { host_online: false, runs: [] }：
+    // B 不加入 refreshedBotIds，已缓存的 B 步骤卡必须完整保留
+    const existing = [
+      {
+        id: "br-a-old",
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-a",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        started_at: "2026-12-06T08:00:00Z",
+      },
+      {
+        id: "br-b-cached",
+        conversation_id: "conv-grp",
+        supervisor_bot_id: "sup-b",
+        trigger_kind: "chat_message",
+        status: "completed",
+        resumed: false,
+        model: "m",
+        thinking_requested: "",
+        thinking_actual: "",
+        started_at: "2026-12-06T08:01:00Z",
+      },
+    ];
+    const refreshedBotIds = new Set<string>();
+    const fetched = [];
+    const aRuns = extractRemoteBrainHistoryRuns({ host_online: true, runs: onlineRuns });
+    if (aRuns) {
+      refreshedBotIds.add("sup-a");
+      fetched.push(...aRuns);
+    }
+    const bRuns = extractRemoteBrainHistoryRuns({ host_online: false, runs: [] });
+    if (bRuns) {
+      refreshedBotIds.add("sup-b");
+      fetched.push(...bRuns);
+    }
+    const merged = mergeRefreshedBrainRuns(existing, fetched, refreshedBotIds, "conv-grp");
+    expect(merged.map((r) => r.id).sort()).toEqual(["br-a-fresh", "br-b-cached"]);
   });
 });
 
