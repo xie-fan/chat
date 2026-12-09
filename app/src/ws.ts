@@ -926,6 +926,13 @@ export async function refreshHostGrants(
     const currentListVer = acpHostGrantListVersionById.get(hostId) ?? 0;
     const currentSummaryVer = acpHostGrantSummaryVersionById.get(hostId) ?? 0;
     if (version < currentListVer || version < currentSummaryVer) {
+      if (
+        currentListVer < currentSummaryVer &&
+        retriesLeft > 0 &&
+        (hostGrantsLatestReqGenById.get(hostId) ?? 0) === reqGen
+      ) {
+        return await refreshHostGrants(hostId, { ...opts, retriesLeft: retriesLeft - 1 });
+      }
       return null;
     }
     if (version === currentListVer && (hostGrantsFetchGenById.get(hostId) ?? 0) > reqGen) {

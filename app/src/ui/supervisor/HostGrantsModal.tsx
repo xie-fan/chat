@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { acp, ApiError, auth, session } from "../../api";
-import { useApp } from "../../store";
+import { getState, useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import {
   applyLocalHostGrantsPatch,
@@ -27,7 +27,8 @@ export default function HostGrantsModal({
   onClose: () => void;
 }) {
   const s = useApp();
-  const grants: HostGrantView[] = s.hostGrants[host.id] ?? [];
+  const rawGrants: HostGrantView[] | undefined = s.hostGrants[host.id];
+  const grants: HostGrantView[] = rawGrants ?? [];
   const isOwner = hostRoleRank(host.my_role) >= 3;
 
   const [loading, setLoading] = useState(true);
@@ -53,7 +54,10 @@ export default function HostGrantsModal({
     setLoading(true);
     setErr("");
     try {
-      await refreshHostGrants(host.id);
+      const res = await refreshHostGrants(host.id);
+      if (res === null && getState().hostGrants[host.id] === undefined) {
+        setErr("未能同步到最新授权列表，请重试");
+      }
     } catch (e) {
       setErr(formatGrantError(e, "加载授权成员失败"));
     } finally {
@@ -249,12 +253,26 @@ export default function HostGrantsModal({
         )}
 
         <div className="sup-grant-list">
-          {loading && grants.length === 0 ? (
+          {loading && rawGrants === undefined ? (
             <div className="muted sup-empty-pad">正在加载授权列表…</div>
-          ) : grants.length === 0 ? (
+          ) : rawGrants === undefined ? (
+            <div
+              className="muted sup-empty-pad"
+              style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}
+            >
+              <span>未能加载授权列表</span>
+              <button
+                type="button"
+                className="btn-ghost sup-mini-btn"
+                onClick={() => void loadGrants()}
+              >
+                重试
+              </button>
+            </div>
+          ) : rawGrants.length === 0 ? (
             <div className="muted sup-empty-pad">暂无授权记录</div>
           ) : (
-            grants.map((g) => {
+            rawGrants.map((g) => {
               const isMe = g.user.id === s.me?.id;
               const hideDelete = isMe || g.role === "owner";
               return (

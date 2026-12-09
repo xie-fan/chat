@@ -3644,4 +3644,126 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().acpHosts[0]?.my_role).toBe("operator");
     expect(getState().acpHosts[0]?.grant_version).toBe(5);
   });
+
+  it("retries boundedly when versioned refreshHostGrants lags behind currentSummaryVer and keeps hostGrants undefined if retries exhaust (#4852612077)", async () => {
+    delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+
+    const grantV2 = [
+      {
+        user: { ...me, id: "u1", username: "u1", display_name: "Me" },
+        role: "owner" as const,
+        created_at: "2026-01-01",
+      },
+    ];
+    const grantV3 = [
+      {
+        user: { ...me, id: "u1", username: "u1", display_name: "Me" },
+        role: "owner" as const,
+        created_at: "2026-01-01",
+      },
+      {
+        user: { ...me, id: "u2", username: "bob", display_name: "Bob" },
+        role: "operator" as const,
+        created_at: "2026-01-02",
+      },
+    ];
+    const supV3 = {
+      bot_user_id: "bot-1",
+      host_id: "h1",
+      host_name: "Host 1",
+      host_online: true,
+      my_role: "owner" as const,
+      grant_version: 3,
+      display_name: "Sup 1",
+      username: "sup1",
+      avatar_version: 0,
+      has_avatar: false,
+      active_model_alias: null,
+      subagent_count: 0,
+    };
+
+    let getCount = 0;
+    let resolveGet1!: (res: Response) => void;
+    let secondGetVersion: 2 | 3 = 3;
+    let bootstrapPhase: "initial" | "reconnect_v3" = "initial";
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: bootstrapPhase === "reconnect_v3" ? [supV3] : [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        if (getCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveGet1 = resolve;
+          });
+        }
+        const body = secondGetVersion === 3 ? grantV3 : grantV2;
+        return Promise.resolve(new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-grant-version": String(secondGetVersion),
+          },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // --- Part A: Stale v2 GET discarded after reconnect v3 summary -> bounded retry converges to v3 ---
+    await open();
+    expect(getState().hostGrants.h1).toBeUndefined();
+
+    // Start GET #1 (will return stale v2)
+    const fetchPromise = refreshHostGrants("h1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getCount).toBe(1);
+
+    // Reconnect bootstrap delivers v3 supervisor summary (advancing currentSummaryVer to 3 while hostGrants.h1 is still undefined)
+    bootstrapPhase = "reconnect_v3";
+    await runBootstrap();
+    expect(getState().supervisors[0]?.grant_version).toBe(3);
+    expect(getState().hostGrants.h1).toBeUndefined();
+
+    // Now GET #1 resolves with stale v2 -> discarded, bounded retry (GET #2) automatically fetches v3 and hydrates store
+    resolveGet1(new Response(JSON.stringify(grantV2), {
+      status: 200,
+      headers: { "content-type": "application/json", "x-grant-version": "2" },
+    }));
+    const result = await fetchPromise;
+    expect(getCount).toBe(2);
+    expect(result).toEqual(grantV3);
+    expect(getState().hostGrants.h1).toEqual(grantV3);
+    expect(getState().hostGrantVersions?.h1).toBe(3);
+
+    // --- Part B: Retries exhausted on stale v2 -> returns null and leaves hostGrants.h1 undefined (not []) ---
+    stopWs();
+    setState({ acpHosts: [], supervisors: [], hostGrants: {}, hostGrantVersions: {}, acpLoaded: false });
+    getCount = 0;
+    secondGetVersion = 2;
+    bootstrapPhase = "reconnect_v3";
+    await open();
+    expect(getState().supervisors[0]?.grant_version).toBe(3);
+    expect(getState().hostGrants.h1).toBeUndefined();
+
+    const exhaustedPromise = refreshHostGrants("h1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getCount).toBe(1);
+    resolveGet1(new Response(JSON.stringify(grantV2), {
+      status: 200,
+      headers: { "content-type": "application/json", "x-grant-version": "2" },
+    }));
+    const exhaustedResult = await exhaustedPromise;
+    expect(getCount).toBe(2); // initial GET + 1 bounded retry
+    expect(exhaustedResult).toBeNull();
+    expect(getState().hostGrants.h1).toBeUndefined();
+  });
 });
