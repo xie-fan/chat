@@ -29,55 +29,162 @@ const flush = async () => {
 };
 
 describe("LazyErrorBoundary", () => {
-  it("catches lazy chunk load errors, keeps sibling shell intact, and recovers on retry", async () => {
+  it("catches lazy CSS preload errors, removes stale link, reloads CSS on retry, and mounts once loaded", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const cssHref = "/assets/ContactsPanel-test.css";
     let shouldFail = true;
+
+    const staleLink = document.createElement("link");
+    staleLink.rel = "stylesheet";
+    staleLink.href = cssHref;
+    document.head.appendChild(staleLink);
+
+    const appendedLinks: HTMLLinkElement[] = [];
+    const origAppend = document.head.appendChild.bind(document.head);
+    vi.spyOn(document.head, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+      if (node instanceof HTMLLinkElement && node.rel === "stylesheet") {
+        appendedLinks.push(node);
+        return node;
+      }
+      return origAppend(node);
+    });
 
     const LazyPanel = retryableLazy(async () => {
       if (shouldFail) {
-        throw new Error("Unable to preload CSS for /assets/ContactsPanel-test.css");
+        throw new Error(`Unable to preload CSS for ${cssHref}`);
       }
       return {
         default: () => <div data-testid="contacts-loaded">我的好友（0）</div>,
       };
     });
 
+    try {
+      await act(async () => {
+        root.render(
+          <div>
+            <nav data-testid="nav-rail">主导航</nav>
+            <LazyErrorBoundary label="联系人" resetKey="contacts">
+              <Suspense fallback={null}>
+                <LazyPanel />
+              </Suspense>
+            </LazyErrorBoundary>
+          </div>,
+        );
+      });
+      await flush();
+
+      const alert = host.querySelector('[data-testid="lazy-error-panel"]');
+      expect(alert?.textContent).toContain("无法加载联系人");
+      // App shell / nav rail must remain intact
+      expect(host.querySelector('[data-testid="nav-rail"]')?.textContent).toBe("主导航");
+
+      // Simulate network recovery and click retry
+      shouldFail = false;
+      const retryBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent === "重试",
+      );
+      expect(retryBtn).toBeTruthy();
+      await act(async () => {
+        retryBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      await flush();
+
+      // Stale link must be replaced by a fresh <link>, and panel must wait for CSS load
+      expect(staleLink.isConnected).toBe(false);
+      expect(appendedLinks).toHaveLength(1);
+      const freshLink = appendedLinks[0];
+      expect(freshLink.getAttribute("href")).toBe(cssHref);
+      expect(freshLink).not.toBe(staleLink);
+      expect(host.querySelector('[data-testid="contacts-loaded"]')).toBeNull();
+
+      await act(async () => {
+        freshLink.dispatchEvent(new Event("load"));
+      });
+      await flush();
+
+      expect(host.querySelector('[data-testid="contacts-loaded"]')?.textContent).toBe(
+        "我的好友（0）",
+      );
+      expect(warnSpy).toHaveBeenCalled();
+      expect(errSpy).toHaveBeenCalled();
+    } finally {
+      staleLink.remove();
+    }
+  });
+
+  it("stays in error boundary when reloaded CSS still fails, then recovers on next retry", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const cssHref = "/assets/ContactsPanel-retry-err.css";
+    let firstAttempt = true;
+
+    const appendedLinks: HTMLLinkElement[] = [];
+    const origAppend = document.head.appendChild.bind(document.head);
+    vi.spyOn(document.head, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+      if (node instanceof HTMLLinkElement && node.rel === "stylesheet") {
+        appendedLinks.push(node);
+        return node;
+      }
+      return origAppend(node);
+    });
+
+    const LazyPanel = retryableLazy(async () => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        throw new Error(`Unable to preload CSS for ${cssHref}`);
+      }
+      return {
+        default: () => <div data-testid="contacts-recovered">已恢复</div>,
+      };
+    });
+
     await act(async () => {
       root.render(
-        <div>
-          <nav data-testid="nav-rail">主导航</nav>
-          <LazyErrorBoundary label="联系人" resetKey="contacts">
-            <Suspense fallback={null}>
-              <LazyPanel />
-            </Suspense>
-          </LazyErrorBoundary>
-        </div>,
+        <LazyErrorBoundary label="联系人" resetKey="contacts">
+          <Suspense fallback={null}>
+            <LazyPanel />
+          </Suspense>
+        </LazyErrorBoundary>,
       );
     });
     await flush();
+    expect(host.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
 
-    const alert = host.querySelector('[data-testid="lazy-error-panel"]');
-    expect(alert?.textContent).toContain("无法加载联系人");
-    // App shell / nav rail must remain intact
-    expect(host.querySelector('[data-testid="nav-rail"]')?.textContent).toBe("主导航");
-
-    // Simulate network recovery and click retry
-    shouldFail = false;
-    const retryBtn = Array.from(host.querySelectorAll("button")).find(
+    // First retry: CSS still errors
+    const retry1 = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "重试",
     );
-    expect(retryBtn).toBeTruthy();
     await act(async () => {
-      retryBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      retry1!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await flush();
 
-    expect(host.querySelector('[data-testid="contacts-loaded"]')?.textContent).toBe(
-      "我的好友（0）",
+    expect(appendedLinks).toHaveLength(1);
+    await act(async () => {
+      appendedLinks[0].dispatchEvent(new Event("error"));
+    });
+    await flush();
+
+    expect(host.querySelector('[data-testid="contacts-recovered"]')).toBeNull();
+    expect(host.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
+
+    // Second retry: CSS succeeds
+    const retry2 = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent === "重试",
     );
-    expect(warnSpy).toHaveBeenCalled();
-    expect(errSpy).toHaveBeenCalled();
+    await act(async () => {
+      retry2!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+
+    expect(appendedLinks).toHaveLength(2);
+    await act(async () => {
+      appendedLinks[1].dispatchEvent(new Event("load"));
+    });
+    await flush();
+
+    expect(host.querySelector('[data-testid="contacts-recovered"]')?.textContent).toBe("已恢复");
   });
 
   it("resets error state when resetKey changes", async () => {

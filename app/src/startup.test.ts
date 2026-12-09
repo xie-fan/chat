@@ -73,36 +73,41 @@ it("activates non-blocking async stylesheets via startup.js without inline event
   }
 });
 
-it("waits for pending async entry stylesheets before mounting and activates media=all on load", async () => {
-  // No pending async links -> resolves immediately
-  await expect(waitForAsyncStyles(document, 100)).resolves.toBeUndefined();
-
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = "/assets/index-delayed.css";
-  link.media = "print";
-  link.setAttribute("data-async-css", "");
-  document.head.appendChild(link);
-
+it("waits for pending async entry stylesheets even past 5s and activates media=all on load", async () => {
+  vi.useFakeTimers();
   try {
-    let resolved = false;
-    const p = waitForAsyncStyles(document, 2000).then(() => {
-      resolved = true;
-    });
-    await Promise.resolve();
-    expect(resolved).toBe(false);
-    expect(link.media).toBe("print");
+    // No pending async links -> resolves immediately
+    await expect(waitForAsyncStyles(document)).resolves.toBeUndefined();
 
-    link.dispatchEvent(new Event("load"));
-    await p;
-    expect(resolved).toBe(true);
-    expect(link.media).toBe("all");
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "/assets/index-delayed.css";
+    link.media = "print";
+    link.setAttribute("data-async-css", "");
+    document.head.appendChild(link);
+
+    try {
+      let resolved = false;
+      const p = waitForAsyncStyles(document).then(() => {
+        resolved = true;
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(resolved).toBe(false);
+      expect(link.media).toBe("print");
+
+      link.dispatchEvent(new Event("load"));
+      await p;
+      expect(resolved).toBe(true);
+      expect(link.media).toBe("all");
+    } finally {
+      link.remove();
+    }
   } finally {
-    link.remove();
+    vi.useRealTimers();
   }
 });
 
-it("does not hang if an async stylesheet errors or times out", async () => {
+it("resolves waitForAsyncStyles if an async stylesheet fires error before or during wait", async () => {
   const errLink = document.createElement("link");
   errLink.rel = "stylesheet";
   errLink.href = "/assets/index-broken.css";
@@ -110,23 +115,29 @@ it("does not hang if an async stylesheet errors or times out", async () => {
   errLink.setAttribute("data-async-css", "");
   document.head.appendChild(errLink);
   try {
-    const p = waitForAsyncStyles(document, 2000);
+    const p = waitForAsyncStyles(document);
     errLink.dispatchEvent(new Event("error"));
     await expect(p).resolves.toBeUndefined();
+    expect(errLink.hasAttribute("data-async-css-error")).toBe(true);
   } finally {
     errLink.remove();
   }
 
-  const slowLink = document.createElement("link");
-  slowLink.rel = "stylesheet";
-  slowLink.href = "/assets/index-hung.css";
-  slowLink.media = "print";
-  slowLink.setAttribute("data-async-css", "");
-  document.head.appendChild(slowLink);
+  // Error recorded by startup.js before waitForAsyncStyles() runs
+  const preFailedLink = document.createElement("link");
+  preFailedLink.rel = "stylesheet";
+  preFailedLink.href = "/assets/index-early-err.css";
+  preFailedLink.media = "print";
+  preFailedLink.setAttribute("data-async-css", "");
+  document.head.appendChild(preFailedLink);
   try {
-    await expect(waitForAsyncStyles(document, 20)).resolves.toBeUndefined();
+    const run = new Function("window", "navigator", "document", startupScript);
+    run({}, { userAgent: "Linux" }, document);
+    preFailedLink.dispatchEvent(new Event("error"));
+    expect(preFailedLink.getAttribute("data-async-css-error")).toBe("1");
+    await expect(waitForAsyncStyles(document)).resolves.toBeUndefined();
   } finally {
-    slowLink.remove();
+    preFailedLink.remove();
   }
 });
 
@@ -205,6 +216,8 @@ it("collects web-usable lazy chunks for sw.js precache while excluding desktop-o
   });
 
   expect(assets).toEqual([
+    "/assets/AcpTurnView-ggg.css",
+    "/assets/AcpTurnView-ggg.js",
     "/assets/ContactsPanel-bbb.css",
     "/assets/ContactsPanel-bbb.js",
     "/assets/FilePreview-eee.css",
@@ -213,7 +226,7 @@ it("collects web-usable lazy chunks for sw.js precache while excluding desktop-o
     "/assets/MePanel-ccc.js",
     "/assets/SettingsShell-ddd.css",
   ]);
-  expect(assets.some((a) => /AcpWorkspaceView|AcpTurnView|core-hhh/.test(a))).toBe(false);
+  expect(assets.some((a) => /AcpWorkspaceView|core-hhh/.test(a))).toBe(false);
 });
 
 it("precaches injected lazy chunks in sw.js install and serves them offline", async () => {

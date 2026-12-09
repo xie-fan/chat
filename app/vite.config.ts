@@ -66,10 +66,10 @@ interface BundleAssetLike {
 type BundleItemLike = BundleChunkLike | BundleAssetLike;
 
 function isDesktopOnlyChunk(chunk: BundleChunkLike): boolean {
-  if (/(?:^|\/)Acp(?:WorkspaceView|TurnView)-/.test(chunk.fileName)) return true;
+  if (/(?:^|\/)AcpWorkspaceView-/.test(chunk.fileName)) return true;
   if (
     chunk.facadeModuleId &&
-    /[\\/]src[\\/]ui[\\/]acp[\\/]Acp(?:WorkspaceView|TurnView)\./.test(chunk.facadeModuleId)
+    /[\\/]src[\\/]ui[\\/]acp[\\/]AcpWorkspaceView\./.test(chunk.facadeModuleId)
   ) {
     return true;
   }
@@ -112,7 +112,7 @@ export function collectWebPrecacheAssets(
   for (const item of Object.values(bundle)) {
     if (item.type !== "asset" || !item.fileName.endsWith(".css")) continue;
     if (entryCss.has(item.fileName) || excludedCss.has(item.fileName)) continue;
-    if (/(?:^|\/)(?:index|Acp(?:WorkspaceView|TurnView))-/.test(item.fileName)) continue;
+    if (/(?:^|\/)(?:index|AcpWorkspaceView)-/.test(item.fileName)) continue;
     included.add(`/${item.fileName}`);
   }
 

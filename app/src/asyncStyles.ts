@@ -5,14 +5,11 @@
  * This preserves 0 render-blocking CSS and immediate `#startup` FCP while ensuring
  * React never paints unstyled chrome (auth server editor, mobile rail, etc.) on slow networks.
  */
-export function waitForAsyncStyles(
-  doc: Document = document,
-  timeoutMs = 5000,
-): Promise<void> {
+export function waitForAsyncStyles(doc: Document = document): Promise<void> {
   const pending = Array.from(
     doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][data-async-css]'),
   ).filter((link) => {
-    if (link.media === "all") return false;
+    if (link.media === "all" || link.hasAttribute("data-async-css-error")) return false;
     if (link.sheet) {
       link.media = "all";
       return false;
@@ -24,21 +21,15 @@ export function waitForAsyncStyles(
 
   return new Promise((resolve) => {
     let remaining = pending.length;
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve();
+    const onSettled = (e: Event) => {
+      const link = e.currentTarget as HTMLLinkElement | null;
+      if (e.type === "load" && link) link.media = "all";
+      if (e.type === "error" && link) link.setAttribute("data-async-css-error", "1");
+      remaining -= 1;
+      if (remaining <= 0) resolve();
     };
-    const timer = setTimeout(finish, timeoutMs);
 
     for (const link of pending) {
-      const onSettled = (e: Event) => {
-        if (e.type === "load") link.media = "all";
-        remaining -= 1;
-        if (remaining <= 0) finish();
-      };
       link.addEventListener("load", onSettled, { once: true });
       link.addEventListener("error", onSettled, { once: true });
     }

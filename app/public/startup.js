@@ -14,6 +14,13 @@ if (typeof document !== "undefined") {
       activate();
     } else {
       link.addEventListener("load", activate, { once: true });
+      link.addEventListener(
+        "error",
+        () => {
+          link.setAttribute("data-async-css-error", "1");
+        },
+        { once: true },
+      );
     }
   }
 }

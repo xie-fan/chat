@@ -11,10 +11,72 @@ import {
 
 const LazyRetryContext = createContext(0);
 
+const VITE_CSS_PRELOAD_RE = /^Unable to preload CSS for (.+)$/;
+
+function matchesLinkHref(link: HTMLLinkElement, href: string): boolean {
+  return link.getAttribute("href") === href || link.href === href;
+}
+
+function isEmptyOrMissingSheet(link: HTMLLinkElement): boolean {
+  if (!link.sheet) return true;
+  try {
+    return link.sheet.cssRules.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function extractFailedCssUrls(err: unknown, doc: Document): string[] {
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const match = VITE_CSS_PRELOAD_RE.exec(msg);
+  if (!match?.[1]) return [];
+
+  const urls = new Set<string>([match[1].trim()]);
+  for (const link of Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))) {
+    if (link.hasAttribute("data-async-css") || !isEmptyOrMissingSheet(link)) continue;
+    const href = link.getAttribute("href");
+    if (href && !Array.from(urls).some((u) => matchesLinkHref(link, u))) {
+      urls.add(href);
+    }
+  }
+  return Array.from(urls);
+}
+
+function reloadStylesheet(href: string, doc: Document): Promise<void> {
+  const existing = Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).filter(
+    (link) => matchesLinkHref(link, href),
+  );
+  for (const stale of existing) stale.remove();
+
+  return new Promise((resolve, reject) => {
+    const link = doc.createElement("link");
+    link.rel = "stylesheet";
+    link.crossOrigin = "";
+    link.href = href;
+    const cspNonceMeta = doc.querySelector<HTMLMetaElement>("meta[property=csp-nonce]");
+    const cspNonce = cspNonceMeta?.nonce || cspNonceMeta?.getAttribute("nonce");
+    if (cspNonce) link.setAttribute("nonce", cspNonce);
+
+    link.addEventListener("load", () => resolve(), { once: true });
+    link.addEventListener(
+      "error",
+      () => {
+        link.remove();
+        reject(new Error(`Unable to preload CSS for ${href}`));
+      },
+      { once: true },
+    );
+    doc.head.appendChild(link);
+  });
+}
+
 /**
  * Wraps `React.lazy` so a failed dynamic import is re-attempted when
  * `LazyErrorBoundary` retries or resets (incrementing `LazyRetryContext`),
  * without looping during the initial rejection unwind.
+ *
+ * Also reloads any failed Vite-preloaded CSS `<link>` tags on retry, since
+ * Vite marks failed CSS URLs as seen and skips re-fetching them on subsequent imports.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function retryableLazy<T extends ComponentType<any>>(
@@ -22,13 +84,27 @@ export function retryableLazy<T extends ComponentType<any>>(
 ): ComponentType<ComponentProps<T>> {
   let failed = false;
   let lastSeq = 0;
+  let failedCssUrls: string[] = [];
   const make = () =>
-    lazy(() =>
-      loader().catch((err) => {
+    lazy(async () => {
+      try {
+        if (failedCssUrls.length > 0 && typeof document !== "undefined") {
+          const toReload = failedCssUrls;
+          await Promise.all(toReload.map((href) => reloadStylesheet(href, document)));
+          failedCssUrls = [];
+        }
+        return await loader();
+      } catch (err) {
         failed = true;
+        if (typeof document !== "undefined") {
+          const urls = extractFailedCssUrls(err, document);
+          if (urls.length > 0) {
+            failedCssUrls = Array.from(new Set([...failedCssUrls, ...urls]));
+          }
+        }
         throw err;
-      }),
-    );
+      }
+    });
   let Inner = make();
   return function RetryableLazy(props: ComponentProps<T>) {
     const retrySeq = useContext(LazyRetryContext);
