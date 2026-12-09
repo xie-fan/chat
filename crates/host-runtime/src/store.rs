@@ -32,6 +32,7 @@ pub struct HostStore {
     config_version: Arc<AtomicU64>,
     identities_seen_ver: Arc<Mutex<HashMap<String, u64>>>,
     turn_seq_reserved: Arc<Mutex<HashMap<String, i64>>>,
+    prefetched_staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupervisorLocalConfig {
@@ -694,6 +695,10 @@ impl HostStore {
         )
         .map_err(|e| e.to_string())?;
         let initial_ver = read_config_version_conn(&conn).unwrap_or(1);
+        let _ = conn.execute(
+            "DELETE FROM staged_media_pins WHERE owner_id LIKE 'inbox_commit:%'",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             lock: Arc::new(lock),
@@ -701,6 +706,7 @@ impl HostStore {
             config_version: Arc::new(AtomicU64::new(initial_ver)),
             identities_seen_ver: Arc::new(Mutex::new(HashMap::new())),
             turn_seq_reserved: Arc::new(Mutex::new(HashMap::new())),
+            prefetched_staged_paths: Arc::new(Mutex::new(HashSet::new())),
         })
     }
     pub fn config_version(&self) -> u64 {
@@ -1787,6 +1793,18 @@ impl HostStore {
         self.db()
             .execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [owner_id])
             .map_err(|e| e.to_string())
+    }
+    pub fn pin_prefetched_staged_path(&self, path: &Path) {
+        self.prefetched_staged_paths
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf());
+    }
+    pub fn unpin_prefetched_staged_path(&self, path: &Path) {
+        self.prefetched_staged_paths.lock().unwrap().remove(path);
+    }
+    pub fn list_prefetched_staged_paths(&self) -> HashSet<PathBuf> {
+        self.prefetched_staged_paths.lock().unwrap().clone()
     }
     /// Collect all staged media file paths that are still waiting to be uploaded
     /// (pending supervisor replies without `attachment_id`, plus pinned offline user attachments).

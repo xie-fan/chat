@@ -1269,11 +1269,13 @@ impl MessagingCapability {
                 .to_string();
             let mime = crate::media::guess_mime_from_path(&valid_path);
             let protected = self.store.list_protected_staged_paths();
-            let (staged_path, _) = match crate::media::stage_file_copy_preserving(
+            let soft_protected = self.store.list_prefetched_staged_paths();
+            let (staged_path, _) = match crate::media::stage_file_copy_preserving_with_soft(
                 &self.store.data_dir,
                 &valid_path,
                 &fname,
                 &protected,
+                &soft_protected,
             ) {
                 Ok(v) => v,
                 Err(e) => return (400, json!({ "error": e })),

@@ -183,20 +183,28 @@ fn is_path_protected(path: &Path, protected_norm: &HashSet<PathBuf>) -> bool {
 }
 
 /// Ensure there is room for at least 1 new file in `staged_media` without exceeding
-/// `MAX_STAGED_FILES` (counting both protected and unprotected files). Evicts expired and
-/// oldest unprotected files first; rejects the write if protected files alone fill the cap.
+/// `MAX_STAGED_FILES` (counting hard-protected, soft-protected prefetched, and unprotected files).
+/// Evicts expired unprotected files first, then oldest unprotected files, and only evicts
+/// soft-protected prefetched files as a last resort when hard-protected + soft-protected fill the
+/// cap (preventing priority inversion / deadlock when an earlier seq needs a slot held by a later
+/// prefetched seq). Rejects the write if hard-protected files alone fill the cap.
 fn ensure_staging_capacity(
     data_dir: &Path,
     ttl: Duration,
     protected: &HashSet<PathBuf>,
+    soft_protected: &HashSet<PathBuf>,
 ) -> Result<(), String> {
-    cleanup_expired_staged_files_preserving(data_dir, ttl, protected);
+    let mut keep_on_ttl = protected.clone();
+    keep_on_ttl.extend(soft_protected.iter().cloned());
+    cleanup_expired_staged_files_preserving(data_dir, ttl, &keep_on_ttl);
     let dir = data_dir.join("staged_media");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Ok(());
     };
     let protected_norm = build_protected_norm(protected);
+    let soft_norm = build_protected_norm(soft_protected);
     let mut protected_count = 0usize;
+    let mut soft_files: Vec<(SystemTime, PathBuf)> = Vec::new();
     let mut unprotected: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
@@ -210,10 +218,14 @@ fn ensure_staging_capacity(
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            unprotected.push((mtime, path));
+            if is_path_protected(&path, &soft_norm) {
+                soft_files.push((mtime, path));
+            } else {
+                unprotected.push((mtime, path));
+            }
         }
     }
-    let total = protected_count + unprotected.len();
+    let total = protected_count + soft_files.len() + unprotected.len();
     if total < MAX_STAGED_FILES {
         return Ok(());
     }
@@ -225,8 +237,12 @@ fn ensure_staging_capacity(
     }
     let need_free = total - (MAX_STAGED_FILES - 1);
     unprotected.sort_by_key(|(t, _)| *t);
+    soft_files.sort_by_key(|(t, _)| *t);
     let mut freed = 0usize;
-    for (_, path) in unprotected.into_iter().take(need_free) {
+    for (_, path) in unprotected.into_iter().chain(soft_files.into_iter()) {
+        if freed >= need_free {
+            break;
+        }
         if std::fs::remove_file(&path).is_ok() {
             freed += 1;
         }
@@ -248,6 +264,19 @@ pub fn stage_bytes_preserving(
     bytes: &[u8],
     protected: &HashSet<PathBuf>,
 ) -> Result<PathBuf, String> {
+    stage_bytes_preserving_with_soft(data_dir, file_name, bytes, protected, &HashSet::new())
+}
+
+/// Write bytes into `<data_dir>/staged_media/` with `0600` permissions while preserving
+/// `protected` (never evicted) and `soft_protected` (prefetched inbox attachments: never evicted
+/// by TTL or while unprotected files exist, only evicted as a last resort to prevent deadlock).
+pub fn stage_bytes_preserving_with_soft(
+    data_dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    protected: &HashSet<PathBuf>,
+    soft_protected: &HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
     if bytes.len() as u64 > MAX_STAGED_FILE_BYTES {
         return Err(format!(
             "附件超过大小上限（{} MB）",
@@ -255,12 +284,18 @@ pub fn stage_bytes_preserving(
         ));
     }
     let dir = staged_media_dir(data_dir);
-    ensure_staging_capacity(data_dir, Duration::from_secs(STAGED_FILE_TTL_SECS), protected)?;
+    ensure_staging_capacity(
+        data_dir,
+        Duration::from_secs(STAGED_FILE_TTL_SECS),
+        protected,
+        soft_protected,
+    )?;
     let safe = sanitize_file_name(file_name);
     let dest = dir.join(format!("{}_{safe}", Uuid::new_v4().simple()));
     std::fs::write(&dest, bytes).map_err(|e| format!("写入暂存附件失败: {e}"))?;
     restrict_file_owner(&dest);
     let mut keep = protected.clone();
+    keep.extend(soft_protected.iter().cloned());
     keep.insert(dest.clone());
     cleanup_expired_staged_files_preserving(
         data_dir,
@@ -287,6 +322,18 @@ pub fn stage_file_copy_preserving(
     file_name: &str,
     protected: &HashSet<PathBuf>,
 ) -> Result<(PathBuf, u64), String> {
+    stage_file_copy_preserving_with_soft(data_dir, source, file_name, protected, &HashSet::new())
+}
+
+/// Copy an existing local file into `<data_dir>/staged_media/` with `0600` permissions while
+/// preserving `protected` and `soft_protected` staged files during cleanup.
+pub fn stage_file_copy_preserving_with_soft(
+    data_dir: &Path,
+    source: &Path,
+    file_name: &str,
+    protected: &HashSet<PathBuf>,
+    soft_protected: &HashSet<PathBuf>,
+) -> Result<(PathBuf, u64), String> {
     let meta = std::fs::metadata(source).map_err(|e| format!("无法读取文件: {e}"))?;
     if !meta.is_file() {
         return Err("路径不是普通文件".into());
@@ -298,12 +345,18 @@ pub fn stage_file_copy_preserving(
         ));
     }
     let dir = staged_media_dir(data_dir);
-    ensure_staging_capacity(data_dir, Duration::from_secs(STAGED_FILE_TTL_SECS), protected)?;
+    ensure_staging_capacity(
+        data_dir,
+        Duration::from_secs(STAGED_FILE_TTL_SECS),
+        protected,
+        soft_protected,
+    )?;
     let safe = sanitize_file_name(file_name);
     let dest = dir.join(format!("{}_{safe}", Uuid::new_v4().simple()));
     std::fs::copy(source, &dest).map_err(|e| format!("复制暂存文件失败: {e}"))?;
     restrict_file_owner(&dest);
     let mut keep = protected.clone();
+    keep.extend(soft_protected.iter().cloned());
     keep.insert(dest.clone());
     cleanup_expired_staged_files_preserving(
         data_dir,
@@ -900,5 +953,70 @@ mod tests {
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .count();
         assert_eq!(count_after, MAX_STAGED_FILES);
+    }
+
+    #[test]
+    fn staging_preserves_soft_protected_over_unprotected_and_evicts_soft_only_as_last_resort() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hard = HashSet::new();
+        let mut soft = HashSet::new();
+
+        // Fill with 198 hard-protected + 1 soft-protected (older) + 1 unprotected (newer)
+        for i in 0..(MAX_STAGED_FILES - 2) {
+            let p = stage_bytes_preserving_with_soft(
+                dir.path(),
+                &format!("hard_{i}.bin"),
+                b"h",
+                &hard,
+                &soft,
+            )
+            .unwrap();
+            hard.insert(p);
+        }
+        let soft_file = stage_bytes_preserving_with_soft(
+            dir.path(),
+            "soft_prefetch.bin",
+            b"s",
+            &hard,
+            &soft,
+        )
+        .unwrap();
+        soft.insert(soft_file.clone());
+        let unprotected_file = stage_bytes_preserving_with_soft(
+            dir.path(),
+            "unprotected.bin",
+            b"u",
+            &hard,
+            &soft,
+        )
+        .unwrap();
+
+        // Staging another file must evict the unprotected file, preserving soft_file even if older
+        let next = stage_bytes_preserving_with_soft(
+            dir.path(),
+            "next.bin",
+            b"n",
+            &hard,
+            &soft,
+        )
+        .unwrap();
+        assert!(next.exists());
+        assert!(soft_file.exists(), "soft-protected prefetched file must be preserved while unprotected files exist");
+        assert!(!unprotected_file.exists(), "unprotected file must be evicted first");
+
+        // Now mark `next` as hard-protected so 199 hard + 1 soft fill MAX_STAGED_FILES:
+        // staging one more file must evict soft_file as a last resort rather than deadlocking
+        hard.insert(next);
+        let last_resort = stage_bytes_preserving_with_soft(
+            dir.path(),
+            "urgent_seq10.bin",
+            b"10",
+            &hard,
+            &soft,
+        )
+        .unwrap();
+        assert!(last_resort.exists());
+        assert!(!soft_file.exists(), "soft-protected file should be evicted as last resort when 199 hard + 1 soft fill cap");
+        assert!(hard.iter().all(|p| p.exists()));
     }
 }

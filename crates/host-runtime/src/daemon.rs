@@ -314,17 +314,26 @@ enum PreparedInboxItem {
 }
 
 impl PreparedInboxItem {
-    fn cleanup_staged_file(&self) {
+    fn cleanup_staged_file(&self, store: &HostStore) {
         if let Self::Ready(msg) = self {
             if let Some(lp) = msg
                 .staged_attachment
                 .as_ref()
                 .and_then(|a| a.local_path.as_deref())
             {
+                store.unpin_prefetched_staged_path(std::path::Path::new(lp));
                 let _ = std::fs::remove_file(lp);
             }
         }
     }
+}
+
+enum InboxCommitOutcome {
+    Committed {
+        ack: Option<(String, i64)>,
+        was_echo_hit: bool,
+    },
+    TransientFailure(PreparedInboxItem),
 }
 
 #[derive(Default)]
@@ -671,11 +680,13 @@ impl HostRuntime {
         bytes: &[u8],
     ) -> Result<StagedAttachment, String> {
         let protected = self.store.list_protected_staged_paths();
-        let dest = crate::media::stage_bytes_preserving(
+        let soft_protected = self.store.list_prefetched_staged_paths();
+        let dest = crate::media::stage_bytes_preserving_with_soft(
             &self.store.data_dir,
             file_name,
             bytes,
             &protected,
+            &soft_protected,
         )?;
         let resolved_mime = if mime.trim().is_empty() {
             crate::media::guess_mime_from_path(&dest)
@@ -1005,7 +1016,7 @@ impl HostRuntime {
         };
         for conv in drained {
             for (_, item) in conv.ready_commits {
-                item.cleanup_staged_file();
+                item.cleanup_staged_file(&self.store);
             }
         }
     }
@@ -1087,12 +1098,12 @@ impl HostRuntime {
                 if out.is_closed()
                     || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
                 {
-                    prepared.cleanup_staged_file();
+                    prepared.cleanup_staged_file(&rt.store);
                     return;
                 }
                 let mut pipe = rt.inbox_pipeline.lock().unwrap();
                 let Some(entry) = pipe.convs.get_mut(&conv_id) else {
-                    prepared.cleanup_staged_file();
+                    prepared.cleanup_staged_file(&rt.store);
                     return;
                 };
                 entry.ready_commits.insert(seq, prepared);
@@ -1115,6 +1126,7 @@ impl HostRuntime {
             }
 
             let mut highest_acked: Option<i64> = None;
+            let mut commit_retry_attempt = 0usize;
             loop {
                 if out.is_closed()
                     || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
@@ -1149,14 +1161,57 @@ impl HostRuntime {
                 let Some((head_seq, item)) = next_item else {
                     break;
                 };
-                let _ = rt.commit_prepared_inbox_item(&conv_id, item).await;
-                highest_acked = Some(head_seq);
-                if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen {
-                    break;
-                }
-                let mut pipe = rt.inbox_pipeline.lock().unwrap();
-                if let Some(entry) = pipe.convs.get_mut(&conv_id) {
-                    entry.pending_seqs.remove(&head_seq);
+                match rt.commit_prepared_inbox_item(&conv_id, item, false).await {
+                    InboxCommitOutcome::Committed { ack, .. } => {
+                        commit_retry_attempt = 0;
+                        if let Some((_, ack_seq)) = ack {
+                            highest_acked = Some(ack_seq);
+                        }
+                        if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen {
+                            break;
+                        }
+                        let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                        if let Some(entry) = pipe.convs.get_mut(&conv_id) {
+                            entry.pending_seqs.remove(&head_seq);
+                        }
+                    }
+                    InboxCommitOutcome::TransientFailure(item) => {
+                        // 先刷新前面已提交的连续 ACK 水位，再对当前头序号退避重下，绝不跳过或丢弃附件
+                        if let Some(s) = highest_acked.take() {
+                            if !out.is_closed()
+                                && rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst)
+                                    == conn_gen
+                            {
+                                let _ = out
+                                    .send(json!({
+                                        "type": "supervisor_inbox_ack",
+                                        "conversation_id": conv_id,
+                                        "seq": s,
+                                    }))
+                                    .await;
+                            }
+                        }
+                        if out.is_closed()
+                            || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst)
+                                != conn_gen
+                        {
+                            item.cleanup_staged_file(&rt.store);
+                            break;
+                        }
+                        {
+                            let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                            if let Some(entry) = pipe.convs.get_mut(&conv_id) {
+                                entry.ready_commits.insert(head_seq, item);
+                            } else {
+                                item.cleanup_staged_file(&rt.store);
+                                break;
+                            }
+                        }
+                        let delay_ms = rt
+                            .next_inbox_retry_delay_ms(commit_retry_attempt, DEFAULT_RETRY_DELAYS_MS);
+                        commit_retry_attempt = commit_retry_attempt.saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
                 }
             }
 
@@ -1186,7 +1241,14 @@ impl HostRuntime {
         let seq = v["seq"].as_i64().unwrap_or(0);
         match self.prepare_inbox_message_attempt(v, true).await {
             InboxPrepareOutcome::Prepared(item) => {
-                self.commit_prepared_inbox_item(&conv_id, item).await
+                match self.commit_prepared_inbox_item(&conv_id, item, true).await {
+                    InboxCommitOutcome::Committed { ack, was_echo_hit } => (ack, was_echo_hit),
+                    InboxCommitOutcome::TransientFailure(item) => {
+                        item.cleanup_staged_file(&self.store);
+                        self.record_inbox_ack_block(&conv_id, seq);
+                        (None, false)
+                    }
+                }
             }
             InboxPrepareOutcome::TransientFailure => {
                 // 直接同步调用路径：不写入去重表也不 ACK，同时阻止同会话后续更大 seq 推进服务端水位
@@ -1308,24 +1370,28 @@ impl HostRuntime {
         &self,
         conv_id: &str,
         item: PreparedInboxItem,
-    ) -> (Option<(String, i64)>, bool) {
+        allow_inner_retries: bool,
+    ) -> InboxCommitOutcome {
         match item {
             PreparedInboxItem::EchoOrDedupe {
                 msg_id,
                 seq,
                 client_msg_id,
             } => {
-                if let Some(res) = self
+                if let Some((ack, was_echo_hit)) = self
                     .try_handle_inbox_echo_or_dedupe(conv_id, &msg_id, seq, client_msg_id.as_deref())
                     .await
                 {
-                    return res;
+                    return InboxCommitOutcome::Committed { ack, was_echo_hit };
                 }
-                (self.resolve_inbox_ack(conv_id, seq), false)
+                InboxCommitOutcome::Committed {
+                    ack: self.resolve_inbox_ack(conv_id, seq),
+                    was_echo_hit: false,
+                }
             }
-            PreparedInboxItem::Ready(msg) => {
+            PreparedInboxItem::Ready(mut msg) => {
                 // 附件下载/排队等待期间本机 IPC 可能已写入 client_msg_id 并唤醒主管：提交前再次复查去重，防止重复唤醒
-                if let Some(res) = self
+                if let Some((ack, was_echo_hit)) = self
                     .try_handle_inbox_echo_or_dedupe(
                         conv_id,
                         &msg.msg_id,
@@ -1339,11 +1405,72 @@ impl HostRuntime {
                         .as_ref()
                         .and_then(|a| a.local_path.as_deref())
                     {
+                        self.store
+                            .unpin_prefetched_staged_path(std::path::Path::new(lp));
                         let _ = std::fs::remove_file(lp);
                     }
-                    return res;
+                    return InboxCommitOutcome::Committed { ack, was_echo_hit };
                 }
 
+                // 提交与 ACK 前将预取附件升级为硬保护并校验文件仍存在；若排队期间被暂存上限淘汰则重新下载，绝不静默丢弃
+                let commit_pin_owner = format!("inbox_commit:{}", Uuid::new_v4());
+                let mut pinned_commit_path = false;
+                if let Some(ref mut att) = msg.staged_attachment {
+                    if let Some(old_lp) = att.local_path.clone() {
+                        let _ = self.store.pin_staged_media(&old_lp, &commit_pin_owner);
+                        if std::path::Path::new(&old_lp).is_file() {
+                            pinned_commit_path = true;
+                        } else {
+                            let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                            self.store
+                                .unpin_prefetched_staged_path(std::path::Path::new(&old_lp));
+                            if let Some(ref att_id) = att.attachment_id {
+                                let dl_res = if allow_inner_retries {
+                                    self.download_and_stage_attachment(att_id, &att.file_name)
+                                        .await
+                                } else {
+                                    self.download_and_stage_attachment_once(att_id, &att.file_name)
+                                        .await
+                                };
+                                match dl_res {
+                                    AttachmentDownloadResult::Staged(new_path) => {
+                                        let new_lp = new_path.to_string_lossy().into_owned();
+                                        let _ = self
+                                            .store
+                                            .pin_staged_media(&new_lp, &commit_pin_owner);
+                                        if !std::path::Path::new(&new_lp).is_file() {
+                                            let _ = self
+                                                .store
+                                                .unpin_staged_media_by_owner(&commit_pin_owner);
+                                            self.store.unpin_prefetched_staged_path(&new_path);
+                                            return InboxCommitOutcome::TransientFailure(
+                                                PreparedInboxItem::Ready(msg),
+                                            );
+                                        }
+                                        att.local_path = Some(new_lp);
+                                        pinned_commit_path = true;
+                                    }
+                                    AttachmentDownloadResult::TransientFailure => {
+                                        // 保留 old_lp 标记，确保下一次重试仍知道该附件需要重新下载
+                                        return InboxCommitOutcome::TransientFailure(
+                                            PreparedInboxItem::Ready(msg),
+                                        );
+                                    }
+                                    AttachmentDownloadResult::PermanentFailure => {
+                                        att.local_path = None;
+                                    }
+                                }
+                            } else {
+                                att.local_path = None;
+                            }
+                        }
+                    }
+                }
+
+                let staged_local_path = msg
+                    .staged_attachment
+                    .as_ref()
+                    .and_then(|a| a.local_path.clone());
                 let now = Utc::now().to_rfc3339();
                 let brain_run_id = Uuid::new_v4().to_string();
                 let wakeup_req = WakeupRequest {
@@ -1364,8 +1491,18 @@ impl HostRuntime {
                 let request_json = match serde_json::to_string(&wakeup_req) {
                     Ok(s) => s,
                     Err(e) => {
+                        if pinned_commit_path {
+                            let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                        }
+                        if let Some(ref lp) = staged_local_path {
+                            self.store
+                                .unpin_prefetched_staged_path(std::path::Path::new(lp));
+                        }
                         eprintln!("[host-runtime] failed to serialize inbox wakeup: {e}");
-                        return (None, false);
+                        return InboxCommitOutcome::Committed {
+                            ack: None,
+                            was_echo_hit: false,
+                        };
                     }
                 };
                 let inserted = match self.store.commit_inbox_message_with_wakeup(
@@ -1398,15 +1535,38 @@ impl HostRuntime {
                 ) {
                     Ok(inserted) => inserted,
                     Err(e) => {
+                        if pinned_commit_path {
+                            let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                        }
+                        if let Some(ref lp) = staged_local_path {
+                            self.store
+                                .unpin_prefetched_staged_path(std::path::Path::new(lp));
+                        }
                         eprintln!("[host-runtime] failed to persist inbox message + wakeup: {e}");
-                        return (None, false);
+                        return InboxCommitOutcome::Committed {
+                            ack: None,
+                            was_echo_hit: false,
+                        };
                     }
                 };
+                if pinned_commit_path {
+                    let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
+                }
+                if let Some(ref lp) = staged_local_path {
+                    self.store
+                        .unpin_prefetched_staged_path(std::path::Path::new(lp));
+                    if !inserted {
+                        let _ = std::fs::remove_file(lp);
+                    }
+                }
                 if inserted {
                     self.engine
                         .trigger_persisted_wakeup(brain_run_id, wakeup_req);
                 }
-                (self.resolve_inbox_ack(conv_id, msg.seq), false)
+                InboxCommitOutcome::Committed {
+                    ack: self.resolve_inbox_ack(conv_id, msg.seq),
+                    was_echo_hit: false,
+                }
             }
         }
     }
@@ -1476,13 +1636,18 @@ impl HostRuntime {
             return AttachmentDownloadResult::PermanentFailure;
         }
         let protected = self.store.list_protected_staged_paths();
-        match crate::media::stage_bytes_preserving(
+        let soft_protected = self.store.list_prefetched_staged_paths();
+        match crate::media::stage_bytes_preserving_with_soft(
             &self.store.data_dir,
             file_name,
             &bytes,
             &protected,
+            &soft_protected,
         ) {
-            Ok(path) => AttachmentDownloadResult::Staged(path),
+            Ok(path) => {
+                self.store.pin_prefetched_staged_path(&path);
+                AttachmentDownloadResult::Staged(path)
+            }
             Err(_) => AttachmentDownloadResult::TransientFailure,
         }
     }
@@ -7228,6 +7393,284 @@ mod tests {
         );
 
         rt2.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefetched_inbox_attachment_evicted_by_staging_cap_is_redownloaded_before_commit_and_ack(
+    ) {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        struct PayloadVerifyingDriver {
+            recorded: Arc<Mutex<Vec<(String, Vec<(String, Option<Vec<u8>>)>)>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for PayloadVerifyingDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let recorded = self.recorded.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    let atts: Vec<(String, Option<Vec<u8>>)> = input
+                        .attachments
+                        .iter()
+                        .map(|a| {
+                            let bytes = a
+                                .local_path
+                                .as_deref()
+                                .and_then(|lp| std::fs::read(lp).ok());
+                            (a.file_name.clone(), bytes)
+                        })
+                        .collect();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((input.warm_prompt.clone(), atts));
+                    notify.notify_waiters();
+                    Ok(DriverTurnOutput {
+                        final_text: "ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release_seq10_tx, release_seq10_rx) = oneshot::channel::<()>();
+        let (seq10_started_tx, seq10_started_rx) = oneshot::channel::<()>();
+        let (seq11_prefetched_tx, seq11_prefetched_rx) = oneshot::channel::<()>();
+        let seq11_downloads = Arc::new(AtomicUsize::new(0));
+        let seq11_downloads_srv = seq11_downloads.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut release_seq10_rx = Some(release_seq10_rx);
+            let mut seq10_started_tx = Some(seq10_started_tx);
+            let mut seq11_prefetched_tx = Some(seq11_prefetched_tx);
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.contains("/att-slow-10") {
+                    if let Some(tx) = seq10_started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let gate = release_seq10_rx.take();
+                    tokio::spawn(async move {
+                        if let Some(rx) = gate {
+                            let _ = rx.await;
+                        }
+                        let body = b"payload-10";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    });
+                } else if req.contains("/att-fast-11") {
+                    let count = seq11_downloads_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let done_tx = if count == 1 {
+                        seq11_prefetched_tx.take()
+                    } else {
+                        None
+                    };
+                    tokio::spawn(async move {
+                        let body = b"payload-11";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        if let Some(tx) = done_tx {
+                            let _ = tx.send(());
+                        }
+                    });
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-prefetch-evict-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.set_inbox_retry_delays_ms(vec![20, 20, 20]);
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        rt.engine.set_custom_driver(Arc::new(PayloadVerifyingDriver {
+            recorded: recorded.clone(),
+            notify: notify.clone(),
+        }));
+        *rt.auth.lock().unwrap() = Some(HostAuthStore {
+            server_url: format!("http://127.0.0.1:{port}"),
+            host_id: Some("host-1".into()),
+            host_token: Some("tok-secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+        });
+
+        // Pre-populate 199 hard-protected staged files (leaving exactly 1 slot under MAX_STAGED_FILES=200)
+        let mut hard_pins = Vec::with_capacity(199);
+        for i in 0..199 {
+            let protected = rt.store.list_protected_staged_paths();
+            let p = crate::media::stage_bytes_preserving(
+                &rt.store.data_dir,
+                &format!("pin-{i}.bin"),
+                b"pinned",
+                &protected,
+            )
+            .unwrap();
+            rt.store
+                .pin_staged_media(&p.to_string_lossy(), &format!("hard-owner-{i}"))
+                .unwrap();
+            hard_pins.push(p);
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-evict",
+                "conv_type": "dm",
+                "message_id": "srv-evict-10",
+                "seq": 10,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "first-with-slow-attachment",
+                "attachment": {
+                    "id": "att-slow-10",
+                    "file_name": "first.txt",
+                    "mime": "text/plain",
+                    "size": 10
+                }
+            }),
+            out_tx.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), seq10_started_rx)
+            .await
+            .expect("seq=10 download must start")
+            .unwrap();
+
+        // Dispatch seq=11 while seq=10 is blocked; seq=11 prefetches into slot #200 and waits in ready_commits
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-evict",
+                "conv_type": "dm",
+                "message_id": "srv-evict-11",
+                "seq": 11,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "second-with-prefetched-attachment",
+                "attachment": {
+                    "id": "att-fast-11",
+                    "file_name": "second.txt",
+                    "mime": "text/plain",
+                    "size": 10
+                }
+            }),
+            out_tx.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), seq11_prefetched_rx)
+            .await
+            .expect("seq=11 prefetch must complete")
+            .unwrap();
+        // Give seq=11 a brief moment to stage its file and insert into ready_commits
+        let prefetch_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while rt.store.list_prefetched_staged_paths().is_empty()
+            && tokio::time::Instant::now() < prefetch_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            rt.store.list_prefetched_staged_paths().len(),
+            1,
+            "seq=11 prefetched file must be tracked as soft-protected before seq=10 finishes"
+        );
+
+        // Release seq=10: staging seq=10's attachment under 199 hard pins evicts seq=11's prefetched file;
+        // seq=11 must detect the missing file before commit/ACK, re-download it once slot #200 frees up,
+        // and deliver the intact attachment to the supervisor turn.
+        let _ = release_seq10_tx.send(());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().len() < 2 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for both turns; recorded={:?}",
+                recorded.lock().unwrap()
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
+        }
+
+        let mut max_ack = 0i64;
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while max_ack < 11 && tokio::time::Instant::now() < ack_deadline {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+            {
+                if frame["type"] == "supervisor_inbox_ack" {
+                    max_ack = max_ack.max(frame["seq"].as_i64().unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(max_ack, 11, "ACK must advance to seq=11 after re-download");
+
+        let turns = recorded.lock().unwrap().clone();
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].0.contains("first-with-slow-attachment"));
+        assert_eq!(
+            turns[0].1,
+            vec![("first.txt".to_string(), Some(b"payload-10".to_vec()))]
+        );
+        assert!(turns[1].0.contains("second-with-prefetched-attachment"));
+        assert_eq!(
+            turns[1].1,
+            vec![("second.txt".to_string(), Some(b"payload-11".to_vec()))],
+            "seq=11 must deliver intact attachment bytes after eviction + re-download"
+        );
+        assert!(
+            seq11_downloads.load(Ordering::SeqCst) >= 2,
+            "seq=11 attachment must have been re-downloaded after being evicted"
+        );
+        assert!(
+            hard_pins.iter().all(|p| p.is_file()),
+            "all 199 hard-protected staged files must remain intact"
+        );
+
+        server_task.abort();
+        rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
