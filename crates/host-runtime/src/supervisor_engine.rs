@@ -1873,10 +1873,12 @@ impl SupervisorEngine {
             started_at: now.clone(),
             finished_at: None,
             updated_at: now,
+            status_rev: 0,
         };
+        let mut run = run;
         let initial_profile_id = run.profile_id.clone();
         let initial_profile_name = run.profile_name.clone();
-        self.store.upsert_subagent_run(&run)?;
+        self.store.upsert_subagent_run_monotone(&mut run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
         // 记录首条 user prompt turn
@@ -2112,7 +2114,7 @@ impl SupervisorEngine {
         run.error_text = None;
         run.finished_at = None;
         run.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_subagent_run(&run)?;
+        self.store.upsert_subagent_run_monotone(&mut run)?;
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
 
         let seq = self.store.next_subagent_turn_seq(run_id)?;
@@ -2241,7 +2243,7 @@ impl SupervisorEngine {
                 run.error_text = Some(reason.unwrap_or("已取消").to_string());
                 run.finished_at = Some(Utc::now().to_rfc3339());
                 run.updated_at = Utc::now().to_rfc3339();
-                let _ = self.store.upsert_subagent_run(&run);
+                let _ = self.store.upsert_subagent_run_monotone(&mut run);
                 self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                 self.push_remote_run_status(&run);
             }
@@ -2514,7 +2516,7 @@ impl SupervisorEngine {
             run.baseline_dirty_files = base_dirty.clone();
             run.updated_at = Utc::now().to_rfc3339();
             sync_bound_source_server_id(&eng.store, &mut run);
-            let _ = eng.store.upsert_subagent_run(&run);
+            let _ = eng.store.upsert_subagent_run_monotone(&mut run);
 
             // `remote_seq` 跨 attempt 单调递增，避免远程 100ms 限频订阅端序号回退/丢帧。
             let mut remote_seq = 0i64;
@@ -2575,7 +2577,7 @@ impl SupervisorEngine {
                 });
                 run.updated_at = Utc::now().to_rfc3339();
                 sync_bound_source_server_id(&eng.store, &mut run);
-                let _ = eng.store.upsert_subagent_run(&run);
+                let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                 eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                 eng.push_remote_run_status(&run);
 
@@ -2910,7 +2912,7 @@ impl SupervisorEngine {
                             run.thinking_actual = act.to_string();
                             run.updated_at = Utc::now().to_rfc3339();
                             sync_bound_source_server_id(&eng.store, &mut run);
-                            let _ = eng.store.upsert_subagent_run(&run);
+                            let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                             eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                             eng.push_remote_run_status(&run);
                         }
@@ -2984,7 +2986,7 @@ impl SupervisorEngine {
                         let _ = eng.store.upsert_approval(&appr);
                         run.status = "waiting_approval".into();
                         run.updated_at = Utc::now().to_rfc3339();
-                        let _ = eng.store.upsert_subagent_run(&run);
+                        let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                         eng.push_remote_run_status(&run);
                         eng.notify_approval_created(appr).await;
@@ -3044,10 +3046,14 @@ impl SupervisorEngine {
                                     attempt_index,
                                     &Utc::now().to_rfc3339(),
                                 ) {
-                                    eng_wait.emit_local(
-                                        json!({ "type": "subagent_upserted", "run": r }),
-                                    );
-                                    eng_wait.push_remote_run_status(&r);
+                                    if !done_flag.load(Ordering::Acquire)
+                                        && active_ref.load(Ordering::Acquire) == attempt_index
+                                    {
+                                        eng_wait.emit_local(
+                                            json!({ "type": "subagent_upserted", "run": r }),
+                                        );
+                                        eng_wait.push_remote_run_status(&r);
+                                    }
                                 }
                             }
                         });
@@ -3065,7 +3071,7 @@ impl SupervisorEngine {
                         }
                         run.updated_at = Utc::now().to_rfc3339();
                         sync_bound_source_server_id(&eng.store, &mut run);
-                        let _ = eng.store.upsert_subagent_run(&run);
+                        let _ = eng.store.upsert_subagent_run_monotone(&mut run);
                     }
                     for turn in delta.upserted_turns {
                         if turn.role == "tool_call" {
@@ -3308,7 +3314,7 @@ impl SupervisorEngine {
         run.finished_at = Some(now.clone());
         run.updated_at = now;
         sync_bound_source_server_id(&self.store, &mut run);
-        let _ = self.store.upsert_subagent_run(&run);
+        let _ = self.store.upsert_subagent_run_monotone(&mut run);
         self.emit_local(json!({ "type": "subagent_upserted", "run": run }));
         if self.remote_stream_subs.lock().unwrap().contains(&run.id) {
             if let Some(f) = self.bridge.lock().unwrap().on_remote_stream.clone() {
@@ -5674,7 +5680,7 @@ rl.on('line', (line) => {
         }
 
         struct CaptureCallbacks {
-            upserts: Arc<Mutex<Vec<(String, String)>>>,
+            upserts: Arc<Mutex<Vec<(String, String, u64)>>>,
             approvals: Arc<Mutex<Vec<String>>>,
         }
         impl HostCallbacks for CaptureCallbacks {
@@ -5682,14 +5688,15 @@ rl.on('line', (line) => {
             fn on_local_event(&self, event: Value) {
                 match event["type"].as_str() {
                     Some("subagent_upserted") => {
-                        if let (Some(st), Some(ts)) = (
+                        if let (Some(st), Some(ts), Some(rev)) = (
                             event["run"]["status"].as_str(),
                             event["run"]["updated_at"].as_str(),
+                            event["run"]["status_rev"].as_u64(),
                         ) {
                             self.upserts
                                 .lock()
                                 .unwrap()
-                                .push((st.to_string(), ts.to_string()));
+                                .push((st.to_string(), ts.to_string(), rev));
                         }
                     }
                     Some("approval_created") => {
@@ -5711,7 +5718,7 @@ rl.on('line', (line) => {
         let (dir, eng) = temp_engine("seq-appr");
         let work_dir = dir.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
-        let upserts: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+        let upserts: Arc<Mutex<Vec<(String, String, u64)>>> = Default::default();
         let approvals: Arc<Mutex<Vec<String>>> = Default::default();
         *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureCallbacks {
             upserts: upserts.clone(),
@@ -5902,8 +5909,9 @@ rl.on('line', (line) => {
 
         let events = upserts.lock().unwrap().clone();
         // Verify we observed: running -> waiting_approval -> running -> waiting_approval -> ... -> completed
+        // with strictly increasing status_rev on every transition.
         let mut waiting_indices = Vec::new();
-        for (i, (st, _)) in events.iter().enumerate() {
+        for (i, (st, _, _)) in events.iter().enumerate() {
             if st == "waiting_approval" {
                 waiting_indices.push(i);
             }
@@ -5918,6 +5926,10 @@ rl.on('line', (line) => {
         let resumed_running_idx = ((first_wait_idx + 1)..second_wait_idx)
             .find(|&i| events[i].0 == "running")
             .expect("expected a resumed running event between the two waiting_approval events");
+        let completed_idx = events
+            .iter()
+            .rposition(|(st, _, _)| st == "completed")
+            .expect("expected completed event");
 
         let first_wait_ts = chrono::DateTime::parse_from_rfc3339(&events[first_wait_idx].1).unwrap();
         let resumed_running_ts =
@@ -5936,6 +5948,27 @@ rl.on('line', (line) => {
             "second waiting_approval updated_at ({}) must be > resumed running ({})",
             events[second_wait_idx].1,
             events[resumed_running_idx].1
+        );
+        assert!(
+            events[first_wait_idx].2 < events[resumed_running_idx].2
+                && events[resumed_running_idx].2 < events[second_wait_idx].2
+                && events[second_wait_idx].2 < events[completed_idx].2,
+            "status_rev must advance strictly across sequential approvals and completion: {events:?}"
+        );
+        assert_eq!(final_run.status_rev, events[completed_idx].2);
+
+        // Verify follow-up advances status_rev strictly past the prior completed revision
+        let pre_followup_rev = final_run.status_rev;
+        let _ = eng
+            .followup_subagent(&run_id, "continue after approvals", None, None, None)
+            .await
+            .unwrap();
+        let after_followup = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+        assert!(
+            after_followup.status_rev > pre_followup_rev,
+            "follow-up status_rev ({}) must be > prior completed status_rev ({})",
+            after_followup.status_rev,
+            pre_followup_rev
         );
 
         eng.shutdown().await;

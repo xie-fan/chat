@@ -346,20 +346,50 @@ const TERMINAL_SUBAGENT_STATUSES = new Set<string>([
   "timed_out",
 ]);
 
+function latestSubagentAttemptIndex(run: SubagentRunView): number | null {
+  if (!Array.isArray(run.attempts)) return null;
+  let maxIdx = 0;
+  for (const a of run.attempts) {
+    if (typeof a.attempt_index === "number" && a.attempt_index > maxIdx) {
+      maxIdx = a.attempt_index;
+    }
+  }
+  return maxIdx;
+}
+
 /**
- * Pick the fresher `SubagentRunView` on `id` collision using full-precision RFC 3339 `updated_at`
- * (falling back to `started_at`), breaking equal-timestamp ties in favor of terminal status / `finished_at`.
+ * Pick the fresher `SubagentRunView` on `id` collision:
+ * 1. Compare host-assigned monotonic `status_rev` when present on both.
+ * 2. Fall back to full-precision RFC 3339 `updated_at` (or `started_at`).
+ * 3. Fall back to latest `attempt_index` (so a newer follow-up / fallback attempt wins even on equal timestamps).
+ * 4. Break remaining same-attempt ties in favor of terminal status / `finished_at`.
  */
 export function pickFresherSubagentRun(
   existing: SubagentRunView,
   incoming: SubagentRunView,
 ): SubagentRunView {
+  const existingRev =
+    typeof existing.status_rev === "number" && Number.isFinite(existing.status_rev)
+      ? existing.status_rev
+      : undefined;
+  const incomingRev =
+    typeof incoming.status_rev === "number" && Number.isFinite(incoming.status_rev)
+      ? incoming.status_rev
+      : undefined;
+  if (existingRev !== undefined && incomingRev !== undefined && existingRev !== incomingRev) {
+    return existingRev > incomingRev ? existing : incoming;
+  }
   const tsCmp = compareRfc3339(
     existing.updated_at || existing.started_at,
     incoming.updated_at || incoming.started_at,
   );
   if (tsCmp !== null && tsCmp !== 0) {
     return tsCmp > 0 ? existing : incoming;
+  }
+  const existingAttempt = latestSubagentAttemptIndex(existing);
+  const incomingAttempt = latestSubagentAttemptIndex(incoming);
+  if (existingAttempt !== null && incomingAttempt !== null && existingAttempt !== incomingAttempt) {
+    return existingAttempt > incomingAttempt ? existing : incoming;
   }
   const existingTerminal = TERMINAL_SUBAGENT_STATUSES.has(existing.status);
   const incomingTerminal = TERMINAL_SUBAGENT_STATUSES.has(incoming.status);
@@ -499,8 +529,11 @@ export function applySubagentStreamEvent(
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {
-      curRuns = upsertById(curRuns, run, false);
-      runsChanged = true;
+      const nextRuns = mergeSubagentRuns(curRuns, [run]);
+      if (nextRuns !== curRuns) {
+        curRuns = nextRuns;
+        runsChanged = true;
+      }
     }
   }
   const patch: Partial<SupervisorState> = {};

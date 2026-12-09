@@ -1124,8 +1124,10 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
         localPendingReplies: { ...s.localPendingReplies, [convId]: nextList },
       };
     }
-    case "subagent_upserted":
-      return { subagentRuns: upsertById(s.subagentRuns, ev.run, false) };
+    case "subagent_upserted": {
+      const nextRuns = mergeSubagentRuns(s.subagentRuns, [ev.run]);
+      return nextRuns === s.subagentRuns ? {} : { subagentRuns: nextRuns };
+    }
     case "subagent_turn": {
       const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,

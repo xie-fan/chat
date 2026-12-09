@@ -1580,22 +1580,50 @@ describe("bounded eviction caps", () => {
     expect(mergeSubagentRuns([completedTie], [runningTie])[0].status).toBe("completed");
     expect(mergeSubagentRuns([runningTie], [completedTie])[0].status).toBe("completed");
 
-    // 2. Live host push events (subagent_upserted & applySubagentStreamEvent) arrive in host
-    //    emission order and must apply sequential approval transitions directly
-    //    (running -> waiting_approval -> running -> waiting_approval), even if a live
-    //    waiting_approval event carries an older updated_at than the prior resumed running event.
-    const step1Running = makeRun("run-seq-appr", "running", "2026-01-01T00:00:01.000000Z");
+    // 2. Live host push events (subagent_upserted & applySubagentStreamEvent) enforce monotonic
+    //    `status_rev`:
+    //    - Sequential approval transitions advance cleanly (rev 1 -> 2 -> 3 -> 4), even if clocks skew.
+    //    - Out-of-order late `running` (rev 4) arriving after `completed` (rev 5) is rejected.
+    //    - Follow-up restart (rev 6, status="running") after `completed` (rev 5) is accepted,
+    //      while a delayed `completed` (rev 5) cannot regress the follow-up.
+    const step1Running = makeRun("run-seq-appr", "running", "2026-01-01T00:00:01.000000Z", {
+      status_rev: 1,
+    });
     const step2Waiting1 = makeRun(
       "run-seq-appr",
       "waiting_approval",
       "2026-01-01T00:00:02.000000Z",
+      { status_rev: 2 },
     );
-    const step3ResumedRunning = makeRun("run-seq-appr", "running", "2026-01-01T00:00:03.000000Z");
-    // Simulate a live second waiting_approval carrying a stale updated_at (older than step3)
-    const step4Waiting2StaleTs = makeRun(
+    const step3ResumedRunning = makeRun(
+      "run-seq-appr",
+      "running",
+      "2026-01-01T00:00:03.000000Z",
+      { status_rev: 3 },
+    );
+    // Even if updated_at were skewed backward, higher status_rev still applies cleanly
+    const step4Waiting2 = makeRun(
       "run-seq-appr",
       "waiting_approval",
       "2026-01-01T00:00:01.500000Z",
+      { status_rev: 4 },
+    );
+    const step5ResumedRunningLate = makeRun(
+      "run-seq-appr",
+      "running",
+      "2026-01-01T00:00:04.000000Z",
+      { status_rev: 5 },
+    );
+    const step6Completed = makeRun("run-seq-appr", "completed", "2026-01-01T00:00:05.000000Z", {
+      status_rev: 6,
+      finished_at: "2026-01-01T00:00:05.000000Z",
+      summary: "done",
+    });
+    const step7FollowupRunning = makeRun(
+      "run-seq-appr",
+      "running",
+      "2026-01-01T00:00:06.000000Z",
+      { status_rev: 7, finished_at: null },
     );
 
     setState((s) =>
@@ -1616,37 +1644,99 @@ describe("bounded eviction caps", () => {
     expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("running");
 
     setState((s) =>
-      applyLocalHostEvent(s, { type: "subagent_upserted", run: step4Waiting2StaleTs }),
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step4Waiting2 }),
     );
     expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe(
       "waiting_approval",
     );
 
-    // Same sequential approval transitions over remote WS subagent_stream
+    // Completion (rev 6) arrives before the preempted approval waiter's running (rev 5)
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step6Completed }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("completed");
+
+    // Late approval-waiter running (rev 5) must NOT regress completed (rev 6)
+    const beforeLateRunning = getState().subagentRuns;
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step5ResumedRunningLate }),
+    );
+    expect(getState().subagentRuns).toBe(beforeLateRunning);
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("completed");
+
+    // Follow-up restart (rev 7) must transition completed -> running cleanly
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step7FollowupRunning }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("running");
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status_rev).toBe(7);
+
+    // Stale completed (rev 6) from the prior execution must NOT overwrite follow-up (rev 7)
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step6Completed }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("running");
+
+    // Same sequential approvals, out-of-order completed -> late running rejection, and follow-up
+    // over remote WS subagent_stream
     const streamRunId = "run-seq-stream";
     setState((s) =>
       applySubagentStreamEvent(s, streamRunId, {
-        run: makeRun(streamRunId, "running", "2026-01-01T00:00:01.000000Z"),
+        run: makeRun(streamRunId, "running", "2026-01-01T00:00:01.000000Z", { status_rev: 1 }),
       }),
     );
     setState((s) =>
       applySubagentStreamEvent(s, streamRunId, {
-        run: makeRun(streamRunId, "waiting_approval", "2026-01-01T00:00:02.000000Z"),
+        run: makeRun(streamRunId, "waiting_approval", "2026-01-01T00:00:02.000000Z", {
+          status_rev: 2,
+        }),
       }),
     );
     setState((s) =>
       applySubagentStreamEvent(s, streamRunId, {
-        run: makeRun(streamRunId, "running", "2026-01-01T00:00:03.000000Z"),
+        run: makeRun(streamRunId, "running", "2026-01-01T00:00:03.000000Z", { status_rev: 3 }),
       }),
     );
     setState((s) =>
       applySubagentStreamEvent(s, streamRunId, {
-        run: makeRun(streamRunId, "waiting_approval", "2026-01-01T00:00:01.500000Z"),
+        run: makeRun(streamRunId, "waiting_approval", "2026-01-01T00:00:01.500000Z", {
+          status_rev: 4,
+        }),
       }),
     );
     expect(getState().subagentRuns.find((r) => r.id === streamRunId)?.status).toBe(
       "waiting_approval",
     );
+
+    // Remote done (rev 6) arrives before late run_status=running (rev 5)
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        kind: "done",
+        run: makeRun(streamRunId, "completed", "2026-01-01T00:00:05.000000Z", {
+          status_rev: 6,
+          finished_at: "2026-01-01T00:00:05.000000Z",
+        }),
+      }),
+    );
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        kind: "run_status",
+        run: makeRun(streamRunId, "running", "2026-01-01T00:00:04.000000Z", { status_rev: 5 }),
+      }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === streamRunId)?.status).toBe("completed");
+
+    // Remote follow-up (rev 7) starts cleanly
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        kind: "run_status",
+        run: makeRun(streamRunId, "running", "2026-01-01T00:00:06.000000Z", {
+          status_rev: 7,
+          finished_at: null,
+        }),
+      }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === streamRunId)?.status).toBe("running");
 
     // 3. Component-level SubagentDrawer race:
     //    Drawer opens on run-drawer and starts a slow getSubagentDetail; before it resolves,

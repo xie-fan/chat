@@ -311,6 +311,9 @@ pub struct SubagentRun {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub updated_at: String,
+    /// 单调递增的状态修订号：每次落库更新原子递增，用于前端拒绝同一次执行的过期/乱序状态事件。
+    #[serde(default)]
+    pub status_rev: u64,
 }
 impl SubagentRun {
     pub fn to_ref(&self, host_id: &str) -> Value {
@@ -1161,7 +1164,21 @@ impl HostStore {
         rows
     }
     pub fn upsert_subagent_run(&self, x: &SubagentRun) -> Result<(), String> {
-        self.put_entity("subagent_run", &x.id, x)
+        let mut next = x.clone();
+        self.upsert_subagent_run_monotone(&mut next)
+    }
+    /// 在单事务内原子读取现有 `status_rev` 并严格递增后落库，同时回写到 `run.status_rev`。
+    /// 确保并发任务（审批 waiter、主循环、取消、追问）对同一 run 的写入拥有全局单调修订号。
+    pub fn upsert_subagent_run_monotone(&self, run: &mut SubagentRun) -> Result<(), String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let prev_rev = get_entity_conn::<SubagentRun>(&tx, "subagent_run", &run.id)?
+            .map(|r| r.status_rev)
+            .unwrap_or(0);
+        run.status_rev = prev_rev.max(run.status_rev).saturating_add(1);
+        put_entity_conn(&tx, "subagent_run", &run.id, run)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
     pub fn get_subagent_run(&self, id: &str) -> Result<Option<SubagentRun>, String> {
         self.get_entity("subagent_run", id)
@@ -1225,6 +1242,7 @@ impl HostStore {
                 }
             }
             run.updated_at = now.to_string();
+            run.status_rev = run.status_rev.saturating_add(1);
             put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
             // 同步收口该 run 下残留的未终态子轮次与 pending 审批，避免 UI 悬挂。
             for mut turn in list_entities_conn::<SubagentTurn>(&tx, "subagent_turn")? {
@@ -1285,6 +1303,7 @@ impl HostStore {
         }
         run.status = "running".into();
         run.updated_at = updated_at.to_string();
+        run.status_rev = run.status_rev.saturating_add(1);
         put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Some(run))
@@ -2289,6 +2308,7 @@ mod tests {
                 started_at: format!("2026-12-05T10:00:0{i}Z"),
                 finished_at: None,
                 updated_at: ts.clone(),
+                status_rev: 0,
             };
             if i == 0 {
                 run.started_at = "2026-12-05T09:00:00Z".into();
@@ -2652,6 +2672,19 @@ mod tests {
             .unwrap()
             .expect("matching attempt should resume");
         assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.status_rev, 2);
+        // 即使主循环持有旧快照（status_rev 仍为 1），upsert_subagent_run_monotone 仍严格递增至 3
+        let mut stale_snapshot = resumed.clone();
+        stale_snapshot.status = "completed".into();
+        stale_snapshot.status_rev = 1;
+        store
+            .upsert_subagent_run_monotone(&mut stale_snapshot)
+            .unwrap();
+        assert_eq!(stale_snapshot.status_rev, 3);
+        assert_eq!(
+            store.get_subagent_run("run-wait").unwrap().unwrap().status_rev,
+            3
+        );
         assert!(store
             .resume_waiting_approval_run("run-wait", 2, "2026-12-07T00:02:02Z")
             .unwrap()
