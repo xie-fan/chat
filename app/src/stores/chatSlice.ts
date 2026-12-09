@@ -57,12 +57,23 @@ export function resetMessageRecency(): void {
   messageRecency.length = 0;
 }
 
+function isClientMessage(m: MessageView): boolean {
+  return m.id.startsWith("client:");
+}
+
+function hasClientMessage(list: MessageView[] | undefined): boolean {
+  return !!list && list.some(isClientMessage);
+}
+
 /**
  * Enforce deterministic eviction bounds on `messages`:
  * - Active conversation messages are always preserved (never trimmed or evicted).
- * - Non-active conversations are capped at `maxPerConv` latest messages.
+ * - Non-active conversations are capped at `maxPerConv` latest messages, while always
+ *   preserving pending/failed `client:` outbox bubbles and setting `hasMore[id] = true`
+ *   whenever older server messages are trimmed so history remains reachable via pagination.
  * - Total conversation entries are capped at `maxConvs` by evicting least-recently-used
- *   non-active conversations (and pruning their `hasMore`/`historyLoaded` flags).
+ *   non-active conversations that have no pending/failed `client:` bubbles (and pruning
+ *   their `hasMore`/`historyLoaded` flags).
  */
 export function enforceMessageCaps(
   messages: Record<string, MessageView[]>,
@@ -90,13 +101,32 @@ export function enforceMessageCaps(
     if (id === activeConv) continue;
     const list = messages[id];
     if (list && list.length > maxPerConv) {
+      const clientMsgs = list.filter(isClientMessage);
+      let trimmed: MessageView[];
+      let trimmedServerCount: number;
+      if (clientMsgs.length === 0) {
+        trimmed = list.slice(-maxPerConv);
+        trimmedServerCount = list.length - trimmed.length;
+      } else {
+        const serverMsgs = list.filter((m) => !isClientMessage(m));
+        const serverBudget = Math.max(0, maxPerConv - clientMsgs.length);
+        const keptServer = serverBudget > 0 ? serverMsgs.slice(-serverBudget) : [];
+        trimmedServerCount = serverMsgs.length - keptServer.length;
+        if (trimmedServerCount === 0) continue;
+        const keptSet = new Set<MessageView>([...keptServer, ...clientMsgs]);
+        trimmed = list.filter((m) => keptSet.has(m));
+      }
       if (nextMessages === messages) nextMessages = { ...messages };
-      nextMessages[id] = list.slice(-maxPerConv);
+      nextMessages[id] = trimmed;
+      if (trimmedServerCount > 0 && nextHasMore[id] !== true) {
+        if (nextHasMore === hasMore) nextHasMore = { ...hasMore };
+        nextHasMore[id] = true;
+      }
       changed = true;
     }
   }
 
-  // 2. Evict least-recently-used non-active conversations if over maxConvs.
+  // 2. Evict least-recently-used non-active conversations (without client: bubbles) if over maxConvs.
   const currentKeys = Object.keys(nextMessages);
   if (currentKeys.length > maxConvs) {
     // Sync recency list with current keys.
@@ -109,11 +139,12 @@ export function enforceMessageCaps(
     }
 
     let overflow = currentKeys.length - maxConvs;
-    if (nextMessages === messages) nextMessages = { ...messages };
     for (let i = 0; i < messageRecency.length && overflow > 0; i++) {
       const id = messageRecency[i];
       if (id === activeConv) continue;
+      if (hasClientMessage(nextMessages[id])) continue;
       if (id in nextMessages) {
+        if (nextMessages === messages) nextMessages = { ...messages };
         delete nextMessages[id];
         if (id in nextHasMore) {
           if (nextHasMore === hasMore) nextHasMore = { ...hasMore };

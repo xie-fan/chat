@@ -74,6 +74,27 @@ export function createSupervisorSlice<S extends SupervisorState>(): StateCreator
 export const subagentTurnRecency: string[] = [];
 export const directTurnRecency: string[] = [];
 
+let activeSubagentRunId: string | null = null;
+let activeDirectSessionId: string | null = null;
+
+export function setActiveSubagentRunId(runId: string | null): void {
+  activeSubagentRunId = runId;
+  if (runId) touchTurnRecency(subagentTurnRecency, runId);
+}
+
+export function getActiveSubagentRunId(): string | null {
+  return activeSubagentRunId;
+}
+
+export function setActiveDirectSessionId(sessionId: string | null): void {
+  activeDirectSessionId = sessionId;
+  if (sessionId) touchTurnRecency(directTurnRecency, sessionId);
+}
+
+export function getActiveDirectSessionId(): string | null {
+  return activeDirectSessionId;
+}
+
 export function touchTurnRecency(order: string[], key: string): void {
   const idx = order.indexOf(key);
   if (idx >= 0) order.splice(idx, 1);
@@ -83,22 +104,26 @@ export function touchTurnRecency(order: string[], key: string): void {
 export function resetTurnRecency(): void {
   subagentTurnRecency.length = 0;
   directTurnRecency.length = 0;
+  activeSubagentRunId = null;
+  activeDirectSessionId = null;
 }
 
 /**
  * Enforce deterministic size bounds on a `Record<string, AcpTurn[]>`:
- * - Caps each entry to the latest `maxPerKey` turns.
- * - Evicts least-recently-updated keys when total keys exceed `maxKeys`.
+ * - Caps inactive entries to the latest `maxPerKey` turns (preserving any `protectedIds`).
+ * - Evicts least-recently-updated non-protected keys when total keys exceed `maxKeys`.
  */
 export function enforceTurnMapCap(
   map: Record<string, AcpTurn[]>,
   maxKeys: number,
   maxPerKey: number,
   recency?: string[],
+  protectedIds?: ReadonlySet<string>,
 ): Record<string, AcpTurn[]> {
   let next = map;
   const keys = Object.keys(map);
   for (const id of keys) {
+    if (protectedIds?.has(id)) continue;
     const list = map[id];
     if (list && list.length > maxPerKey) {
       if (next === map) next = { ...map };
@@ -107,16 +132,21 @@ export function enforceTurnMapCap(
   }
   const currentKeys = Object.keys(next);
   if (currentKeys.length > maxKeys) {
-    if (next === map) next = { ...map };
     const order = recency ? [...recency] : [...currentKeys];
     const keySet = new Set(currentKeys);
     const filteredOrder = order.filter((k) => keySet.has(k));
     for (const k of currentKeys) {
       if (!filteredOrder.includes(k)) filteredOrder.push(k);
     }
-    const overflow = currentKeys.length - maxKeys;
-    for (let i = 0; i < overflow && i < filteredOrder.length; i++) {
-      delete next[filteredOrder[i]];
+    let overflow = currentKeys.length - maxKeys;
+    for (let i = 0; i < filteredOrder.length && overflow > 0; i++) {
+      const id = filteredOrder[i];
+      if (protectedIds?.has(id)) continue;
+      if (id in next) {
+        if (next === map) next = { ...map };
+        delete next[id];
+        overflow--;
+      }
     }
     if (recency) {
       for (let i = recency.length - 1; i >= 0; i--) {
@@ -216,13 +246,16 @@ export function applySubagentStreamEvent(
   const patch: Partial<SupervisorState> = {};
   if (turnsChanged) {
     const sorted = [...curTurns].sort((a, b) => a.seq - b.seq);
+    const protectedIds = activeSubagentRunId ? new Set([activeSubagentRunId]) : undefined;
     patch.subagentTurns = enforceTurnMapCap(
       {
         ...s.subagentTurns,
-        [runId]: sorted.slice(-MAX_TURNS_PER_SUBAGENT),
+        [runId]: sorted,
       },
       MAX_SUBAGENT_TURN_RUNS,
       MAX_TURNS_PER_SUBAGENT,
+      undefined,
+      protectedIds,
     );
   }
   if (runsChanged) {

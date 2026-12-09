@@ -3,7 +3,12 @@ import { supervisors as supervisorsApi } from "../../api";
 import { hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
-import { setState, useAppStore } from "../../store";
+import {
+  getActiveSubagentRunId,
+  setActiveSubagentRunId,
+  setState,
+  useAppStore,
+} from "../../store";
 import type {
   AcpDiffItem,
   AcpTurn,
@@ -410,6 +415,15 @@ export default function SubagentDrawer({
     else if (topTab === "brain") void refreshBrain();
     else if (topTab === "delegations") void refreshDelegations();
   }, [topTab, refreshSubagents, refreshBrain, refreshDelegations]);
+
+  useEffect(() => {
+    setActiveSubagentRunId(selectedRunId);
+    return () => {
+      if (selectedRunId && getActiveSubagentRunId() === selectedRunId) {
+        setActiveSubagentRunId(null);
+      }
+    };
+  }, [selectedRunId]);
 
   useEffect(() => {
     if (!selectedRunId) return;

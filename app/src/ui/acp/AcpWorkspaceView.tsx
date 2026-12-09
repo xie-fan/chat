@@ -3,7 +3,12 @@ import { isDesktopShell } from "../../api";
 import { getLocalAcpHostId } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { useShallow } from "zustand/react/shallow";
-import { setState, useAppStore } from "../../store";
+import {
+  getActiveDirectSessionId,
+  setActiveDirectSessionId,
+  setState,
+  useAppStore,
+} from "../../store";
 import type { AcpPermissionPolicy, DirectSessionView } from "../../types";
 import {
   CpuIcon,
@@ -122,6 +127,16 @@ export default function AcpWorkspaceView() {
     [activeSession, s.directTurns],
   );
   const grouped = useMemo(() => groupTurnsForDisplay(turns), [turns]);
+
+  useEffect(() => {
+    const id = desktop ? (activeSession?.id ?? null) : null;
+    setActiveDirectSessionId(id);
+    return () => {
+      if (id && getActiveDirectSessionId() === id) {
+        setActiveDirectSessionId(null);
+      }
+    };
+  }, [desktop, activeSession?.id]);
 
   useEffect(() => {
     if (!desktop || !activeSession) return;

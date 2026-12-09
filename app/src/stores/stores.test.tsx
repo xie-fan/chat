@@ -10,6 +10,7 @@ import {
   activeToastTimerCount,
   applyLocalHostEvent,
   applyRefreshed,
+  applySubagentStreamEvent,
   dismissToast,
   enforceMessageCaps,
   enforceTurnMapCap,
@@ -23,6 +24,8 @@ import {
   MAX_TURNS_PER_SUBAGENT,
   pushToast,
   resetSessionState,
+  setActiveDirectSessionId,
+  setActiveSubagentRunId,
   setDraft,
   setState,
   updateToast,
@@ -467,6 +470,129 @@ describe("bounded eviction caps", () => {
       2,
     );
     expect(Object.keys(capped)).toHaveLength(1);
+  });
+
+  it("resets hasMore to true when trimming a non-active conversation that had hasMore=false", () => {
+    const msgs550 = Array.from({ length: MAX_MESSAGES_PER_CONV + 50 }, (_, i) =>
+      makeMessage("conv-a", i + 1),
+    );
+    setState({
+      activeConv: "conv-a",
+      messages: { "conv-a": msgs550 },
+      hasMore: { "conv-a": false },
+      historyLoaded: { "conv-a": true },
+    });
+    expect(getState().messages["conv-a"]).toHaveLength(MAX_MESSAGES_PER_CONV + 50);
+    expect(getState().hasMore["conv-a"]).toBe(false);
+
+    // Switch away and write a message to another conversation, triggering trim on conv-a.
+    setState({ activeConv: "conv-b" });
+    setState((s) => ({
+      messages: { ...s.messages, "conv-b": [makeMessage("conv-b", 1)] },
+    }));
+
+    const state = getState();
+    expect(state.messages["conv-a"]).toHaveLength(MAX_MESSAGES_PER_CONV);
+    expect(state.messages["conv-a"][0].seq).toBe(51);
+    expect(state.hasMore["conv-a"]).toBe(true);
+    expect(state.historyLoaded["conv-a"]).toBe(true);
+  });
+
+  it("preserves failed/pending client: outbox bubbles on cache eviction and trimming", () => {
+    const failedBubble = makeMessage("conv-failed", 999, {
+      id: "client:failed-1",
+      seq: Number.MAX_SAFE_INTEGER - 10,
+      content: "unsent message",
+    });
+    const serverMsgs = Array.from({ length: MAX_MESSAGES_PER_CONV + 20 }, (_, i) =>
+      makeMessage("conv-failed", i + 1),
+    );
+
+    setState({
+      activeConv: "conv-failed",
+      messages: { "conv-failed": [...serverMsgs, failedBubble] },
+      hasMore: { "conv-failed": false },
+      historyLoaded: { "conv-failed": true },
+    });
+
+    // Switch away and cache more than MAX_MESSAGE_CONVS other conversations.
+    setState({ activeConv: "conv-other-0" });
+    const allMsgs: Record<string, MessageView[]> = { ...getState().messages };
+    const allHasMore: Record<string, boolean> = { ...getState().hasMore };
+    const allLoaded: Record<string, boolean> = { ...getState().historyLoaded };
+    for (let i = 0; i < MAX_MESSAGE_CONVS + 10; i++) {
+      const id = `conv-other-${i}`;
+      allMsgs[id] = [makeMessage(id, 1)];
+      allHasMore[id] = false;
+      allLoaded[id] = true;
+    }
+    setState({
+      messages: allMsgs,
+      hasMore: allHasMore,
+      historyLoaded: allLoaded,
+    });
+
+    const state = getState();
+    // conv-failed must NOT be evicted and must keep its client: bubble intact.
+    expect(state.messages["conv-failed"]).toBeDefined();
+    expect(state.messages["conv-failed"].some((m) => m.id === "client:failed-1")).toBe(true);
+    expect(state.messages["conv-failed"]).toHaveLength(MAX_MESSAGES_PER_CONV);
+    expect(state.hasMore["conv-failed"]).toBe(true);
+  });
+
+  it("preserves explicitly fetched and actively viewed full turn details in directTurns and subagentTurns", () => {
+    // 1. Explicitly fetching 450 direct turns preserves all 450 turns (seq 1..450).
+    const direct450 = Array.from({ length: 450 }, (_, i) => makeTurn("ds-detail", i + 1));
+    setState((s) => ({
+      directTurns: { ...s.directTurns, "ds-detail": direct450 },
+    }));
+    expect(getState().directTurns["ds-detail"]).toHaveLength(450);
+    expect(getState().directTurns["ds-detail"][0].seq).toBe(1);
+
+    // 2. Actively viewed direct session survives live turn appends and other sessions' updates.
+    setActiveDirectSessionId("ds-detail");
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "direct_turn",
+        session_id: "ds-detail",
+        turn: makeTurn("ds-detail", 451),
+      }),
+    );
+    expect(getState().directTurns["ds-detail"]).toHaveLength(451);
+    expect(getState().directTurns["ds-detail"][0].seq).toBe(1);
+
+    // Background direct sessions beyond MAX_DIRECT_TURN_SESSIONS still get evicted while active survives.
+    const bgDirect: Record<string, AcpTurn[]> = { ...getState().directTurns };
+    for (let i = 0; i < MAX_DIRECT_TURN_SESSIONS + 5; i++) {
+      bgDirect[`ds-bg-${i}`] = [makeTurn(`ds-bg-${i}`, 1)];
+    }
+    setState({ directTurns: bgDirect });
+    expect(getState().directTurns["ds-detail"]).toHaveLength(451);
+    expect(Object.keys(getState().directTurns)).toHaveLength(MAX_DIRECT_TURN_SESSIONS);
+
+    // 3. Explicitly fetching 480 subagent turns preserves all 480 turns (seq 1..480).
+    const sub480 = Array.from({ length: 480 }, (_, i) => makeTurn("run-detail", i + 1));
+    setState((s) => ({
+      subagentTurns: { ...s.subagentTurns, "run-detail": sub480 },
+    }));
+    expect(getState().subagentTurns["run-detail"]).toHaveLength(480);
+    expect(getState().subagentTurns["run-detail"][0].seq).toBe(1);
+
+    // 4. Actively viewed subagent run survives live stream events without truncation.
+    setActiveSubagentRunId("run-detail");
+    setState((s) =>
+      applySubagentStreamEvent(s, "run-detail", { turn: makeTurn("run-detail", 481) }),
+    );
+    expect(getState().subagentTurns["run-detail"]).toHaveLength(481);
+    expect(getState().subagentTurns["run-detail"][0].seq).toBe(1);
+
+    // 5. Once closed (active ID cleared), subsequent updates cap the inactive run back to MAX_TURNS_PER_SUBAGENT.
+    setActiveSubagentRunId(null);
+    setState((s) =>
+      applySubagentStreamEvent(s, "run-other", { turn: makeTurn("run-other", 1) }),
+    );
+    expect(getState().subagentTurns["run-detail"]).toHaveLength(MAX_TURNS_PER_SUBAGENT);
+    expect(getState().subagentTurns["run-detail"][0].seq).toBe(82);
   });
 });
 

@@ -82,12 +82,16 @@ import {
   createSupervisorSlice,
   directTurnRecency,
   enforceTurnMapCap,
+  getActiveDirectSessionId,
+  getActiveSubagentRunId,
   initialSupervisorState,
   MAX_DIRECT_TURN_SESSIONS,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
   resetTurnRecency,
+  setActiveDirectSessionId,
+  setActiveSubagentRunId,
   subagentTurnRecency,
   touchTurnRecency,
   upsertById,
@@ -133,6 +137,10 @@ export {
   clearSupervisorActivity,
   applySubagentStreamEvent,
   enforceTurnMapCap,
+  setActiveSubagentRunId,
+  getActiveSubagentRunId,
+  setActiveDirectSessionId,
+  getActiveDirectSessionId,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_SUBAGENT,
   MAX_DIRECT_TURN_SESSIONS,
@@ -230,11 +238,24 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
     }
   }
 
-  // 3. Enforce bounded eviction caps on `subagentTurns`.
+  // 3. Enforce bounded eviction caps on `subagentTurns` (preserving active/explicitly-fetched detail).
   if (nextPatch.subagentTurns !== undefined) {
+    const changedIds: string[] = [];
     for (const id of Object.keys(nextPatch.subagentTurns)) {
       if (nextPatch.subagentTurns[id] !== prev.subagentTurns[id]) {
         touchTurnRecency(subagentTurnRecency, id);
+        changedIds.push(id);
+      }
+    }
+    const protectedIds = new Set<string>();
+    const activeRun = getActiveSubagentRunId();
+    if (activeRun) protectedIds.add(activeRun);
+    if (changedIds.length === 1) {
+      const id = changedIds[0];
+      const nextLen = nextPatch.subagentTurns[id]?.length ?? 0;
+      const prevLen = prev.subagentTurns[id]?.length ?? 0;
+      if (nextLen > MAX_TURNS_PER_SUBAGENT && nextLen - prevLen > 1) {
+        protectedIds.add(id);
       }
     }
     const capped = enforceTurnMapCap(
@@ -242,17 +263,31 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
       MAX_SUBAGENT_TURN_RUNS,
       MAX_TURNS_PER_SUBAGENT,
       subagentTurnRecency,
+      protectedIds.size > 0 ? protectedIds : undefined,
     );
     if (capped !== nextPatch.subagentTurns) {
       nextPatch = { ...nextPatch, subagentTurns: capped };
     }
   }
 
-  // 4. Enforce bounded eviction caps on `directTurns`.
+  // 4. Enforce bounded eviction caps on `directTurns` (preserving active/explicitly-fetched detail).
   if (nextPatch.directTurns !== undefined) {
+    const changedIds: string[] = [];
     for (const id of Object.keys(nextPatch.directTurns)) {
       if (nextPatch.directTurns[id] !== prev.directTurns[id]) {
         touchTurnRecency(directTurnRecency, id);
+        changedIds.push(id);
+      }
+    }
+    const protectedIds = new Set<string>();
+    const activeSession = getActiveDirectSessionId();
+    if (activeSession) protectedIds.add(activeSession);
+    if (changedIds.length === 1) {
+      const id = changedIds[0];
+      const nextLen = nextPatch.directTurns[id]?.length ?? 0;
+      const prevLen = prev.directTurns[id]?.length ?? 0;
+      if (nextLen > MAX_TURNS_PER_DIRECT_SESSION && nextLen - prevLen > 1) {
+        protectedIds.add(id);
       }
     }
     const capped = enforceTurnMapCap(
@@ -260,6 +295,7 @@ function transformPatch(prev: AppState, patch: Partial<AppState>): Partial<AppSt
       MAX_DIRECT_TURN_SESSIONS,
       MAX_TURNS_PER_DIRECT_SESSION,
       directTurnRecency,
+      protectedIds.size > 0 ? protectedIds : undefined,
     );
     if (capped !== nextPatch.directTurns) {
       nextPatch = { ...nextPatch, directTurns: capped };
@@ -873,14 +909,17 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
     case "subagent_upserted":
       return { subagentRuns: upsertById(s.subagentRuns, ev.run, false) };
     case "subagent_turn": {
-      const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn)
-        .sort((a, b) => a.seq - b.seq)
-        .slice(-MAX_TURNS_PER_SUBAGENT);
+      const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
+        (a, b) => a.seq - b.seq,
+      );
+      const activeRun = getActiveSubagentRunId();
       return {
         subagentTurns: enforceTurnMapCap(
           { ...s.subagentTurns, [ev.run_id]: nextTurns },
           MAX_SUBAGENT_TURN_RUNS,
           MAX_TURNS_PER_SUBAGENT,
+          undefined,
+          activeRun ? new Set([activeRun]) : undefined,
         ),
       };
     }
@@ -920,14 +959,17 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
     case "direct_session_upserted":
       return { directSessions: upsertById(s.directSessions, ev.session, false) };
     case "direct_turn": {
-      const nextTurns = upsertById(s.directTurns[ev.session_id] ?? [], ev.turn)
-        .sort((a, b) => a.seq - b.seq)
-        .slice(-MAX_TURNS_PER_DIRECT_SESSION);
+      const nextTurns = upsertById(s.directTurns[ev.session_id] ?? [], ev.turn).sort(
+        (a, b) => a.seq - b.seq,
+      );
+      const activeSession = getActiveDirectSessionId();
       return {
         directTurns: enforceTurnMapCap(
           { ...s.directTurns, [ev.session_id]: nextTurns },
           MAX_DIRECT_TURN_SESSIONS,
           MAX_TURNS_PER_DIRECT_SESSION,
+          undefined,
+          activeSession ? new Set([activeSession]) : undefined,
         ),
       };
     }
