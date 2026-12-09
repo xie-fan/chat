@@ -32,6 +32,7 @@ export interface SyncCoordinatorDeps {
   syncTimeoutMs?: number;
   httpPageLimit?: number;
   httpMaxPages?: number;
+  httpContinuationDelayMs?: number;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
 }
@@ -39,6 +40,7 @@ export interface SyncCoordinatorDeps {
 export const DEFAULT_SYNC_TIMEOUT_MS = 10_000;
 export const HTTP_FALLBACK_PAGE_LIMIT = 100;
 export const HTTP_FALLBACK_MAX_PAGES = 5;
+export const HTTP_FALLBACK_CONTINUATION_DELAY_MS = 100;
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 
@@ -73,6 +75,7 @@ export class SyncCoordinator {
   private readonly syncTimeoutMs: number;
   private readonly httpPageLimit: number;
   private readonly httpMaxPages: number;
+  private readonly httpContinuationDelayMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
 
@@ -87,6 +90,8 @@ export class SyncCoordinator {
     this.syncTimeoutMs = deps.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
     this.httpPageLimit = deps.httpPageLimit ?? HTTP_FALLBACK_PAGE_LIMIT;
     this.httpMaxPages = deps.httpMaxPages ?? HTTP_FALLBACK_MAX_PAGES;
+    this.httpContinuationDelayMs =
+      deps.httpContinuationDelayMs ?? HTTP_FALLBACK_CONTINUATION_DELAY_MS;
     this.baseBackoffMs = deps.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = deps.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   }
@@ -320,6 +325,7 @@ export class SyncCoordinator {
 
     const gen = this.generation;
     let cursor = afterSeq;
+    let hasMore = false;
 
     try {
       for (let page = 0; page < this.httpMaxPages; page++) {
@@ -330,23 +336,44 @@ export class SyncCoordinator {
         if (gen !== this.generation || this.states.get(convId) !== entry) {
           return;
         }
+        let advanced = false;
         if (res.messages.length > 0) {
           this.deps.onMessages(convId, res.messages);
           const lastMsg = res.messages[res.messages.length - 1];
-          cursor = Math.max(cursor, lastMsg.seq);
+          if (lastMsg.seq > cursor) {
+            cursor = lastMsg.seq;
+            advanced = true;
+          }
           this.watermarks.set(
             convId,
             Math.max(this.watermarks.get(convId) ?? 0, cursor),
           );
         }
-        if (!res.has_more || res.messages.length === 0) {
+        hasMore = Boolean(res.has_more && res.messages.length > 0 && advanced);
+        if (!hasMore) {
           break;
         }
       }
       if (gen !== this.generation || this.states.get(convId) !== entry) return;
+      entry.backoffMs = undefined;
+      if (hasMore) {
+        // Keep per-cycle cap of `httpMaxPages`, and schedule the next batch from `cursor`.
+        entry.phase = "http_fallback";
+        entry.targetLastSeq = cursor;
+        this.clearTimer(entry);
+        entry.timer = setTimeout(() => {
+          entry.timer = undefined;
+          if (gen !== this.generation || this.states.get(convId) !== entry) return;
+          if (entry.phase !== "http_fallback") return;
+          const resumeSeq = entry.targetLastSeq ?? this.watermarks.get(convId) ?? cursor;
+          entry.phase = "idle";
+          entry.targetLastSeq = undefined;
+          void this.startHttpFallback(convId, resumeSeq);
+        }, this.httpContinuationDelayMs);
+        return;
+      }
       entry.phase = "idle";
       entry.targetLastSeq = undefined;
-      entry.backoffMs = undefined;
     } catch (err) {
       if (gen !== this.generation || this.states.get(convId) !== entry) return;
       if (isPermanentHttpError(err)) {

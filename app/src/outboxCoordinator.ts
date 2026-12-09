@@ -11,6 +11,8 @@ export interface Outgoing {
   /** MM2：true 时发 reuse_attachment_id（撤回重编辑的附件复用），而不是 attachment_id */
   reuse?: boolean;
   replyToId?: string;
+  /** 可选结构化 AI 执行上下文（持久化并在首次发送及重启后重试时透传） */
+  aiContext?: object | null;
   /** UI4：kind=meeting 时服务端落 Meeting Card */
   kind?: string;
   /** 乐观消息原样存：刷新/重启后照它放回列表 */
@@ -21,6 +23,8 @@ export interface Outgoing {
   attemptCount: number;
   /** 状态机当前阶段 */
   status: OutboxStatus;
+  /** 最近一次发送结果未知（如在途断线/重启/超时），重连后需用原 client_msg_id 幂等确认 */
+  unconfirmed?: boolean;
   /** 失败原因（status === "failed" 时展示，等用户重试或删除） */
   error?: string;
   /** 运行态字段（不持久化） */
@@ -28,6 +32,7 @@ export interface Outgoing {
   sentOn?: WebSocket;
   sentAt?: number;
   nextRetryAt?: number;
+  unknownProbeCount?: number;
 }
 
 export interface OutboxEnqueueInput {
@@ -37,6 +42,7 @@ export interface OutboxEnqueueInput {
   attachment?: AttachmentView;
   reuse?: boolean;
   replyToId?: string;
+  aiContext?: object | null;
   kind?: string;
   optimistic: MessageView;
 }
@@ -190,17 +196,20 @@ export class OutboxCoordinator {
               ? Math.floor(x.attemptCount)
               : (migrated = true, 0);
 
+          const wasInFlight = x.status === "sending" || Boolean(x.unconfirmed);
           let status: OutboxStatus;
           let error = x.error;
+          let unconfirmed: boolean | undefined;
           if (error || x.status === "failed") {
             status = "failed";
             error = error ?? "发送失败，请重试";
-          } else if (attemptCount >= this.maxRetryAttempts) {
+          } else if (attemptCount >= this.maxRetryAttempts && !wasInFlight) {
             status = "failed";
             error = "发送失败，请重试";
             migrated = true;
           } else {
             status = "queued";
+            if (wasInFlight) unconfirmed = true;
             if (x.status !== "queued") migrated = true;
           }
 
@@ -217,11 +226,13 @@ export class OutboxCoordinator {
             attachment: x.attachment,
             reuse: x.reuse,
             replyToId: x.replyToId,
+            aiContext: x.aiContext ?? undefined,
             kind: x.kind,
             optimistic,
             localOrder,
             attemptCount,
             status,
+            unconfirmed,
             error: status === "failed" ? error : undefined,
           });
         }
@@ -253,6 +264,7 @@ export class OutboxCoordinator {
       attachment: input.attachment,
       reuse: input.reuse,
       replyToId: input.replyToId,
+      aiContext: input.aiContext ?? undefined,
       kind: input.kind,
       optimistic,
       localOrder,
@@ -277,14 +289,17 @@ export class OutboxCoordinator {
         item.status = "queued";
         item.nextRetryAt = undefined;
       }
-      if (item.attemptCount >= this.maxRetryAttempts) {
+      if (item.attemptCount >= this.maxRetryAttempts && !item.unconfirmed) {
         this.failItem(item, item.error ?? "发送失败，请重试");
         continue;
       }
 
       const requestId = this.newRequestId();
       item.status = "sending";
-      item.attemptCount += 1;
+      if (item.attemptCount < this.maxRetryAttempts) {
+        item.attemptCount += 1;
+      }
+      item.unconfirmed = true;
       item.requestId = requestId;
       item.sentOn = sock;
       item.sentAt = now;
@@ -302,6 +317,7 @@ export class OutboxCoordinator {
           ? { reuse_attachment_id: item.attachment?.id }
           : { attachment_id: item.attachment?.id }),
         reply_to_id: item.replyToId,
+        ...(item.aiContext ? { ai_context: item.aiContext } : {}),
         ...(item.kind ? { kind: item.kind } : {}),
       });
     }
@@ -348,6 +364,9 @@ export class OutboxCoordinator {
 
     if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
     if (frame.request_id) this.requestToClientMsgId.delete(frame.request_id);
+    // Explicit server error frame means the outcome is definite, not unknown.
+    item.unconfirmed = undefined;
+    item.unknownProbeCount = undefined;
 
     if (item.reuse && REUSE_FAIL_CODES.has(frame.code)) {
       this.take(item.clientMsgId);
@@ -361,7 +380,7 @@ export class OutboxCoordinator {
     }
 
     // Non-permanent error (e.g. "internal"): back off and cap at failed without reconnecting
-    this.handleTransientFailure(item, frame.message || "发送失败，请重试");
+    this.handleTransientFailure(item, frame.message || "发送失败，请重试", false);
     return true;
   }
 
@@ -381,26 +400,32 @@ export class OutboxCoordinator {
         now - item.sentAt >= this.ackTimeoutMs
       ) {
         if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
-        this.handleTransientFailure(item, "发送超时，请重试");
+        this.handleTransientFailure(item, "发送超时，请重试", true);
       }
     }
   }
 
   /**
    * Called when the WebSocket closes: items that were `sending` on the closed
-   * socket return to `queued` so the next connection replays them; items in
-   * `backoff` keep their backoff deadline and items in `failed` remain failed.
+   * socket return to `queued` with `unconfirmed = true` so the next connection
+   * replays them idempotently with the same `client_msg_id`; items in `backoff`
+   * keep their backoff deadline and items in `failed` remain failed.
    */
   onSocketClosed() {
+    let changed = false;
     for (const item of this.items) {
       if (item.status === "sending") {
         if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
         item.status = "queued";
+        item.unconfirmed = true;
+        item.unknownProbeCount = undefined;
         item.sentOn = undefined;
         item.sentAt = undefined;
         item.requestId = undefined;
+        changed = true;
       }
     }
+    if (changed) this.save();
   }
 
   /** Manual user retry on a failed bubble: resets attemptCount and re-queues with same client_msg_id. */
@@ -411,6 +436,8 @@ export class OutboxCoordinator {
     if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
     item.attemptCount = 0;
     item.status = "queued";
+    item.unconfirmed = undefined;
+    item.unknownProbeCount = undefined;
     item.error = undefined;
     item.sentOn = undefined;
     item.sentAt = undefined;
@@ -437,14 +464,21 @@ export class OutboxCoordinator {
     this.orderKey = "";
   }
 
-  private handleTransientFailure(item: Outgoing, reason: string) {
+  private handleTransientFailure(item: Outgoing, reason: string, unknownOutcome: boolean) {
     item.sentOn = undefined;
     item.sentAt = undefined;
     item.requestId = undefined;
 
     if (item.attemptCount >= this.maxRetryAttempts) {
-      this.failItem(item, reason);
-      return;
+      if (unknownOutcome && (item.unknownProbeCount ?? 0) < 1) {
+        item.unknownProbeCount = (item.unknownProbeCount ?? 0) + 1;
+        item.unconfirmed = true;
+      } else {
+        this.failItem(item, reason);
+        return;
+      }
+    } else if (!unknownOutcome) {
+      item.unconfirmed = undefined;
     }
 
     const delay = Math.min(
@@ -471,6 +505,8 @@ export class OutboxCoordinator {
     this.clearBackoffTimer(item.clientMsgId);
     if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
     item.status = "failed";
+    item.unconfirmed = undefined;
+    item.unknownProbeCount = undefined;
     item.error = reason;
     item.sentOn = undefined;
     item.sentAt = undefined;
@@ -540,6 +576,7 @@ export class OutboxCoordinator {
             sentAt: _sa,
             requestId: _rid,
             nextRetryAt: _nr,
+            unknownProbeCount: _up,
             ...persisted
           }) => persisted,
         );

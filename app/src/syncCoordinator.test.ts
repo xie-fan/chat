@@ -56,7 +56,7 @@ describe("SyncCoordinator", () => {
     expect(coord.getState("confirmed")?.phase).toBe("inflight");
   });
 
-  it("recovers only the affected conversation via bounded HTTP fallback on correlated error", async () => {
+  it("recovers only the affected conversation via bounded HTTP fallback on correlated error and continues across batches", async () => {
     const sent: { conversation_id: string; last_seq: number; request_id: string }[] = [];
     const applied: Record<string, number[]> = {};
     let seqId = 0;
@@ -69,7 +69,7 @@ describe("SyncCoordinator", () => {
       if (opts.after_seq === 3) {
         return { messages: [msg("c1", 4)], has_more: true };
       }
-      return { messages: [msg("c1", 5)], has_more: true };
+      return { messages: [msg("c1", 5)], has_more: false };
     });
 
     const coord = new SyncCoordinator({
@@ -82,6 +82,7 @@ describe("SyncCoordinator", () => {
       newRequestId: () => `req-${++seqId}`,
       httpMaxPages: 2,
       httpPageLimit: 2,
+      httpContinuationDelayMs: 100,
     });
 
     coord.requestSync("c1", 1);
@@ -99,11 +100,18 @@ describe("SyncCoordinator", () => {
     // c2 remains unaffected
     expect(coord.getState("c2")?.phase).toBe("inflight");
 
-    await vi.waitFor(() => expect(coord.getState("c1")?.phase).toBe("idle"));
-    // Bounded to httpMaxPages=2 even though has_more stayed true
-    expect(fetchMessages).toHaveBeenCalledTimes(2);
+    // Batch 1 is bounded to httpMaxPages=2 and stays in http_fallback until continuation timer fires
+    await vi.waitFor(() => expect(fetchMessages).toHaveBeenCalledTimes(2));
     expect(applied.c1).toEqual([2, 3, 4]);
     expect(coord.getWatermark("c1")).toBe(4);
+    expect(coord.getState("c1")?.phase).toBe("http_fallback");
+
+    // Continuation timer schedules batch 2 from cursor=4 and completes the gap
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.waitFor(() => expect(coord.getState("c1")?.phase).toBe("idle"));
+    expect(fetchMessages).toHaveBeenCalledTimes(3);
+    expect(applied.c1).toEqual([2, 3, 4, 5]);
+    expect(coord.getWatermark("c1")).toBe(5);
 
     // c2 completes normally over WS
     coord.handleSyncMessages({
@@ -114,6 +122,44 @@ describe("SyncCoordinator", () => {
     });
     expect(coord.getState("c2")?.phase).toBe("idle");
     expect(coord.getWatermark("c2")).toBe(11);
+  });
+
+  it("continues HTTP fallback past 5 full pages (seq 1 -> 502) without dropping tail messages", async () => {
+    const applied: number[] = [];
+    const fetchMessages = vi.fn(async (_convId: string, opts: { after_seq: number; limit: number }) => {
+      const start = opts.after_seq + 1;
+      const end = Math.min(502, start + opts.limit - 1);
+      const batch: MessageView[] = [];
+      for (let seq = start; seq <= end; seq++) {
+        batch.push(msg("c1", seq));
+      }
+      return { messages: batch, has_more: end < 502 };
+    });
+
+    const coord = new SyncCoordinator({
+      isOpen: () => true,
+      send: vi.fn(),
+      fetchMessages,
+      onMessages: (_convId, ms) => applied.push(...ms.map((m) => m.seq)),
+      httpPageLimit: 100,
+      httpMaxPages: 5,
+      httpContinuationDelayMs: 100,
+    });
+
+    void coord.startHttpFallback("c1", 1);
+
+    // First batch stops at 5 pages (500 messages: seq 2..501)
+    await vi.waitFor(() => expect(fetchMessages).toHaveBeenCalledTimes(5));
+    expect(coord.getWatermark("c1")).toBe(501);
+    expect(coord.getState("c1")?.phase).toBe("http_fallback");
+
+    // Next scheduled batch fetches seq 502 and transitions to idle
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.waitFor(() => expect(coord.getState("c1")?.phase).toBe("idle"));
+    expect(fetchMessages).toHaveBeenCalledTimes(6);
+    expect(coord.getWatermark("c1")).toBe(502);
+    expect(applied[applied.length - 1]).toBe(502);
+    expect(applied).toHaveLength(501);
   });
 
   it("falls back to HTTP when inflight sync deadline expires and backs off on HTTP failure", async () => {

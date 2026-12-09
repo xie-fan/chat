@@ -460,6 +460,65 @@ describe("WebSocket delivery", () => {
     expect(sock.sent.filter((f) => f.type === "send_message")).toHaveLength(5);
     expect(Socket.all).toEqual([sock]);
   });
+
+  it("re-confirms a 5th-attempt disconnect idempotently on reconnect so no failed bubble lingers", async () => {
+    const first = await open();
+    first.frame({ type: "message", message: message(1) });
+    const cid = sendChat("c", "committed-before-drop")!;
+
+    // First 4 attempts fail with transient internal errors
+    const delays = [1_000, 2_000, 4_000, 8_000];
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const sends = first.sent.filter((f) => f.type === "send_message");
+      expect(sends).toHaveLength(attempt);
+      const last = sends[sends.length - 1];
+      first.frame({
+        type: "error",
+        code: "internal",
+        message: "db error",
+        client_msg_id: last.client_msg_id,
+        request_id: last.request_id,
+      });
+      await vi.advanceTimersByTimeAsync(delays[attempt - 1]);
+    }
+
+    // 5th attempt is sent, server commits it, but socket drops before ACK/echo arrives
+    expect(first.sent.filter((f) => f.type === "send_message")).toHaveLength(5);
+    first.close();
+
+    // Reconnect
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Sync pulls back the already-committed real message (seq 2)
+    const committed = { ...message(2), sender_id: "me", content: "committed-before-drop" };
+    const syncReq = second.sent.find((f) => f.type === "sync");
+    second.frame({
+      type: "sync_messages",
+      conversation_id: "c",
+      request_id: syncReq?.request_id,
+      messages: [committed],
+      has_more: false,
+    });
+
+    // Outbox still resends with the same client_msg_id instead of marking failed
+    const resent = second.sent.filter((f) => f.type === "send_message");
+    expect(resent).toHaveLength(1);
+    expect(resent[0].client_msg_id).toBe(cid);
+    expect(getState().messages.c.some((m) => m.send_error)).toBe(false);
+
+    // Server returns idempotent message_ack -> optimistic bubble is replaced cleanly
+    second.frame({
+      type: "message_ack",
+      client_msg_id: cid,
+      request_id: resent[0].request_id,
+      message: committed,
+    });
+    expect(getState().messages.c.map((m) => m.id)).toEqual(["m1", "m2"]);
+    expect(getState().messages.c.some((m) => m.id.startsWith("client:"))).toBe(false);
+  });
 });
 
 
