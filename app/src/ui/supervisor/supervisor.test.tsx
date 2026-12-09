@@ -3,6 +3,7 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, setServer, supervisors } from "../../api";
+import { hostBridge } from "../../hostBridge";
 import {
   applyAcpEvent,
   applyApprovalUpdated,
@@ -1106,6 +1107,162 @@ describe("SubagentDrawer", () => {
       backBtn!.click();
     });
     expect(el.querySelector(".sup-offline-banner")).not.toBeNull();
+  });
+
+  it("matches config target host with each tab's data-loading host when local task is opened in a group with remote default supervisor", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-local",
+    );
+
+    const hostLocal: AcpHost = {
+      ...baseHost,
+      id: "host-local",
+      name: "Local Host",
+      my_role: "owner",
+    };
+    const hostRemote: AcpHost = {
+      ...baseHost,
+      id: "host-remote",
+      name: "Remote Host",
+      my_role: "owner",
+    };
+    const supLocal: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-local",
+      username: "sup_local",
+      display_name: "本机主管",
+      host_id: "host-local",
+      host_name: "Local Host",
+      host_online: true,
+      my_role: "owner",
+    };
+    const supRemote: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-remote",
+      username: "sup_remote",
+      display_name: "远端主管",
+      host_id: "host-remote",
+      host_name: "Remote Host",
+      host_online: true,
+      my_role: "owner",
+    };
+    const localRun: SubagentRunView = {
+      id: "run-local-1",
+      conversation_id: "conv-group",
+      identity_id: "id-local",
+      identity_name: "本机助手",
+      project_name: "chat",
+      cwd: "/repo/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "本机任务",
+      prompt: "check local",
+      status: "completed",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+
+    const localListSpy = vi.spyOn(hostBridge, "listSubagents").mockResolvedValue([localRun]);
+    const localDetailSpy = vi.spyOn(hostBridge, "getSubagentDetail").mockResolvedValue({
+      run: localRun,
+      turns: [],
+    });
+    const localBrainSpy = vi.spyOn(hostBridge, "listBrainRuns").mockResolvedValue([]);
+    const remoteListSpy = vi
+      .spyOn(supervisors, "listSubagents")
+      .mockResolvedValue({ host_online: true, runs: [] });
+    const remoteBrainSpy = vi
+      .spyOn(supervisors, "getBrainHistory")
+      .mockResolvedValue({ host_online: true, runs: [] });
+    const remoteDelegationsSpy = vi
+      .spyOn(supervisors, "listDelegations")
+      .mockResolvedValue([]);
+
+    setState({
+      acpHosts: [hostLocal, hostRemote],
+      supervisors: [supLocal, supRemote],
+      subagentRuns: [localRun],
+    });
+
+    const onOpenConfig = vi.fn();
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={supRemote}
+        hostId="host-local"
+        initialRunHostId="host-local"
+        conversationId="conv-group"
+        initialRunId="run-local-1"
+        initialFallbackRef={{
+          ...baseRef,
+          run_id: "run-local-1",
+          host_id: "host-local",
+          conversation_id: "conv-group",
+          title: "本机任务",
+        }}
+        onOpenConfig={onOpenConfig}
+        onClose={() => {}}
+      />,
+    );
+
+    const clickConfig = async () => {
+      const btn = Array.from(el.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "配置",
+      );
+      expect(btn).toBeTruthy();
+      await act(async () => {
+        btn!.click();
+      });
+    };
+
+    // 1. Local task detail -> opens local host config
+    await vi.waitFor(() => {
+      expect(localDetailSpy).toHaveBeenCalledWith("run-local-1");
+    });
+    await clickConfig();
+    expect(onOpenConfig).toHaveBeenLastCalledWith("host-local");
+
+    // 2. Back to subagents list (loaded from local host) -> opens local host config
+    const backBtn = el.querySelector<HTMLButtonElement>('button[aria-label="返回子代理列表"]');
+    expect(backBtn).toBeTruthy();
+    await act(async () => {
+      backBtn!.click();
+    });
+    expect(localListSpy).toHaveBeenCalled();
+    expect(remoteListSpy).not.toHaveBeenCalled();
+    await clickConfig();
+    expect(onOpenConfig).toHaveBeenLastCalledWith("host-local");
+
+    // 3. Switch to brain tab (loaded from local host) -> opens local host config
+    const brainTab = el.querySelector<HTMLButtonElement>('[data-testid="drawer-tab-brain"]');
+    expect(brainTab).toBeTruthy();
+    await act(async () => {
+      brainTab!.click();
+    });
+    await vi.waitFor(() => {
+      expect(localBrainSpy).toHaveBeenCalled();
+    });
+    expect(remoteBrainSpy).not.toHaveBeenCalled();
+    await clickConfig();
+    expect(onOpenConfig).toHaveBeenLastCalledWith("host-local");
+
+    // 4. Switch to delegations tab (loaded from remote default supervisor) -> opens remote host config
+    const delTab = el.querySelector<HTMLButtonElement>('[data-testid="drawer-tab-delegations"]');
+    expect(delTab).toBeTruthy();
+    await act(async () => {
+      delTab!.click();
+    });
+    await vi.waitFor(() => {
+      expect(remoteDelegationsSpy).toHaveBeenCalledWith("bot-remote");
+    });
+    await clickConfig();
+    expect(onOpenConfig).toHaveBeenLastCalledWith("host-remote");
   });
 });
 

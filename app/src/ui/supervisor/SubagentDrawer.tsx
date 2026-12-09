@@ -364,13 +364,15 @@ export default function SubagentDrawer({
     [],
   );
 
+  const listTargetHostId = isLocal ? resolvedHostId : (resolvedSup?.host_id ?? resolvedHostId);
+
   const resolveRunTarget = useCallback(
     (runId: string | null) => {
       const explicitHostId = runId
         ? (runHostIdMap.get(runId) ??
             (runId === initialRunId ? explicitInitialRunHostId : null))
         : null;
-      const targetHostId = explicitHostId ?? resolvedSup?.host_id ?? resolvedHostId;
+      const targetHostId = explicitHostId ?? listTargetHostId;
       const targetSup = targetHostId
         ? supervisor?.host_id === targetHostId
           ? supervisor
@@ -394,8 +396,8 @@ export default function SubagentDrawer({
       runHostIdMap,
       initialRunId,
       explicitInitialRunHostId,
+      listTargetHostId,
       resolvedSup,
-      resolvedHostId,
       supervisor,
       s,
     ],
@@ -406,7 +408,6 @@ export default function SubagentDrawer({
     [resolveRunTarget, selectedRunId],
   );
 
-  const listTargetHostId = resolvedSup?.host_id ?? resolvedHostId;
   const remoteOffline =
     topTab === "subagents" && selectedRunId
       ? selectedTarget.isLocal
@@ -423,7 +424,9 @@ export default function SubagentDrawer({
   const configTargetHostId =
     topTab === "subagents" && selectedRunId
       ? selectedTarget.confirmedHostId
-      : listTargetHostId;
+      : topTab === "delegations"
+        ? (resolvedSup?.host_id ?? null)
+        : listTargetHostId;
   const canOpenConfig = Boolean(
     onOpenConfig &&
       configTargetHostId &&
