@@ -2,6 +2,8 @@
 // network-first；安装时预缓存外壳（index + /assets/*），运行中同源 GET 继续补缓存。
 // 服务端停止/不可达时回缓存打开离线界面。/v1 API 一律不缓存（数据由 localStorage 快照兜底）。
 const CACHE = "chat-shell-v1";
+// Build-time injected by Vite plugin (web-usable lazy JS/CSS chunks; excludes desktop-only ACP chunks).
+const PRECACHE_LAZY_ASSETS = [];
 
 // 安装时抓一次 index.html，解析出构建产物地址一并缓存；
 // 否则首访的资源都早于 SW 接管，缓存是空的，离线打开会失败
@@ -16,9 +18,10 @@ self.addEventListener("install", (e) => {
           const html = await res.text();
           const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
           const extras = ["/startup.js"];
-          await Promise.allSettled([...assets, ...extras].map((u) => cache.add(u)));
+          const precache = [...new Set([...assets, ...PRECACHE_LAZY_ASSETS, ...extras])];
+          await Promise.allSettled(precache.map((u) => cache.add(u)));
           // 资源名带内容哈希：上版缓存的 /assets/* 已经过期，清掉避免无限堆积
-          const keep = new Set(["/", "/index.html", ...extras, ...assets]);
+          const keep = new Set(["/", "/index.html", ...precache]);
           const reqs = await cache.keys();
           await Promise.allSettled(
             reqs.map((r) => (keep.has(new URL(r.url).pathname) ? null : cache.delete(r))),

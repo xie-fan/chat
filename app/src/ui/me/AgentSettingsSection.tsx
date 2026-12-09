@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useId, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useState } from "react";
 import { acp, isDesktopShell, supervisors } from "../../api";
 
 declare const __CHAT_DEV_API_TARGET__: string | undefined;
@@ -44,8 +44,10 @@ import {
 import { bindStyles } from "../../styles/cx";
 import styles from "./MePanel.module.css";
 
-const HostGrantsModal = lazy(() => import("../supervisor/HostGrantsModal"));
-const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
+
+const HostGrantsModal = retryableLazy(() => import("../supervisor/HostGrantsModal"));
+const SupervisorConfigModal = retryableLazy(() => import("../supervisor/SupervisorConfigModal"));
 
 const cx = bindStyles(styles);
 
@@ -1231,20 +1233,24 @@ export default function AgentSettingsSection() {
       </section>
 
       {grantsHost && (
-        <Suspense fallback={null}>
-          <HostGrantsModal
-            host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
-            onClose={() => setGrantsHost(null)}
-          />
-        </Suspense>
+        <LazyErrorBoundary label="团队授权" onDismiss={() => setGrantsHost(null)}>
+          <Suspense fallback={null}>
+            <HostGrantsModal
+              host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
+              onClose={() => setGrantsHost(null)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {supHost && (
-        <Suspense fallback={null}>
-          <SupervisorConfigModal
-            host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
-            onClose={() => setSupHost(null)}
-          />
-        </Suspense>
+        <LazyErrorBoundary label="主管配置" onDismiss={() => setSupHost(null)}>
+          <Suspense fallback={null}>
+            <SupervisorConfigModal
+              host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
+              onClose={() => setSupHost(null)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
     </div>
   );

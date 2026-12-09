@@ -1,5 +1,5 @@
 import { newClientId } from "../../clientId";
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
   applyApprovalUpdated,
@@ -167,13 +167,14 @@ import {
 } from "../supervisor/supervisorMeta";
 import { bindStyles } from "../../styles/cx";
 import styles from "./ChatView.module.css";
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 
-const FilePreview = lazy(() => import("../FilePreview"));
-const ApprovalInlineBar = lazy(() => import("../supervisor/ApprovalInlineBar"));
-const SubagentDrawer = lazy(() => import("../supervisor/SubagentDrawer"));
-const SubagentRefPills = lazy(() => import("../supervisor/SubagentRefPills"));
-const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
-const SupervisorStepBar = lazy(() => import("../supervisor/SupervisorStepBar"));
+const FilePreview = retryableLazy(() => import("../FilePreview"));
+const ApprovalInlineBar = retryableLazy(() => import("../supervisor/ApprovalInlineBar"));
+const SubagentDrawer = retryableLazy(() => import("../supervisor/SubagentDrawer"));
+const SubagentRefPills = retryableLazy(() => import("../supervisor/SubagentRefPills"));
+const SupervisorConfigModal = retryableLazy(() => import("../supervisor/SupervisorConfigModal"));
+const SupervisorStepBar = retryableLazy(() => import("../supervisor/SupervisorStepBar"));
 
 const cx = bindStyles(styles);
 
@@ -2719,32 +2720,34 @@ export default function ChatView() {
                             </div>
                           </div>
                         ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
-                          <Suspense fallback={null}>
-                            <ApprovalInlineBar
-                              approval={m.supervisor_approval}
-                              canOperate={
-                                isLocalAcpHost(
-                                  m.supervisor_approval.host_id ??
-                                    activeSupervisor?.host_id ??
-                                    activeSupervisorHost?.id,
-                                ) || hostRoleRank(activeSupervisor?.my_role) >= 2
-                              }
-                              onResolve={handleResolveApproval}
-                              onOpenSubagent={(runId, approval) =>
-                                setSupDrawer({
-                                  open: true,
-                                  tab: "subagents",
-                                  runId,
-                                  hostId:
-                                    approval.host_id ??
-                                    activeSupervisor?.host_id ??
-                                    activeSupervisorHost?.id ??
-                                    null,
-                                  fallbackApproval: approval,
-                                })
-                              }
-                            />
-                          </Suspense>
+                          <LazyErrorBoundary label="审批条" inline>
+                            <Suspense fallback={null}>
+                              <ApprovalInlineBar
+                                approval={m.supervisor_approval}
+                                canOperate={
+                                  isLocalAcpHost(
+                                    m.supervisor_approval.host_id ??
+                                      activeSupervisor?.host_id ??
+                                      activeSupervisorHost?.id,
+                                  ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                                }
+                                onResolve={handleResolveApproval}
+                                onOpenSubagent={(runId, approval) =>
+                                  setSupDrawer({
+                                    open: true,
+                                    tab: "subagents",
+                                    runId,
+                                    hostId:
+                                      approval.host_id ??
+                                      activeSupervisor?.host_id ??
+                                      activeSupervisorHost?.id ??
+                                      null,
+                                    fallbackApproval: approval,
+                                  })
+                                }
+                              />
+                            </Suspense>
+                          </LazyErrorBoundary>
                         ) : m.kind === "poll" && m.poll ? (
                           <PollCard
                             m={m}
@@ -2785,21 +2788,23 @@ export default function ChatView() {
                       </div>
                     )}
                     {visibleSubagentRefs.length > 0 && (
-                      <Suspense fallback={null}>
-                        <SubagentRefPills
-                          refs={visibleSubagentRefs}
-                          liveRuns={s.subagentRuns}
-                          onOpenSubagent={(ref) =>
-                            setSupDrawer({
-                              open: true,
-                              tab: "subagents",
-                              runId: ref.run_id,
-                              hostId: ref.host_id,
-                              fallbackRef: ref,
-                            })
-                          }
-                        />
-                      </Suspense>
+                      <LazyErrorBoundary label="子代理引用" inline>
+                        <Suspense fallback={null}>
+                          <SubagentRefPills
+                            refs={visibleSubagentRefs}
+                            liveRuns={s.subagentRuns}
+                            onOpenSubagent={(ref) =>
+                              setSupDrawer({
+                                open: true,
+                                tab: "subagents",
+                                runId: ref.run_id,
+                                hostId: ref.host_id,
+                                fallbackRef: ref,
+                              })
+                            }
+                          />
+                        </Suspense>
+                      </LazyErrorBoundary>
                     )}
                     {(m.reactions?.length ?? 0) > 0 && (
                       <div className={cx("reactions")}>
@@ -2838,30 +2843,32 @@ export default function ChatView() {
         })()}
         {(s.localApprovals[conv.id] ?? []).map((appr) => (
           <div key={`local-appr-${appr.id}`} className={cx("sup-local-appr-wrap")}>
-            <Suspense fallback={null}>
-              <ApprovalInlineBar
-                approval={appr}
-                canOperate={
-                  isLocalAcpHost(
-                    appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-                  ) || hostRoleRank(activeSupervisor?.my_role) >= 2
-                }
-                onResolve={handleResolveApproval}
-                onOpenSubagent={(runId, approval) =>
-                  setSupDrawer({
-                    open: true,
-                    tab: "subagents",
-                    runId,
-                    hostId:
-                      approval.host_id ??
-                      activeSupervisor?.host_id ??
-                      activeSupervisorHost?.id ??
-                      null,
-                    fallbackApproval: approval,
-                  })
-                }
-              />
-            </Suspense>
+            <LazyErrorBoundary label="审批条" inline>
+              <Suspense fallback={null}>
+                <ApprovalInlineBar
+                  approval={appr}
+                  canOperate={
+                    isLocalAcpHost(
+                      appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
+                    ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                  }
+                  onResolve={handleResolveApproval}
+                  onOpenSubagent={(runId, approval) =>
+                    setSupDrawer({
+                      open: true,
+                      tab: "subagents",
+                      runId,
+                      hostId:
+                        approval.host_id ??
+                        activeSupervisor?.host_id ??
+                        activeSupervisorHost?.id ??
+                        null,
+                      fallbackApproval: approval,
+                    })
+                  }
+                />
+              </Suspense>
+            </LazyErrorBoundary>
           </div>
         ))}
         {s.supervisorActivity[conv.id] && (() => {
@@ -2880,23 +2887,25 @@ export default function ChatView() {
                 (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
           );
           return (
-            <Suspense fallback={null}>
-              <SupervisorStepBar
-                supervisorName={
-                  activeSupervisor?.display_name ??
-                  (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
-                  "机器主管"
-                }
-                activity={act}
-                compactError={dupInBubble}
-                cancelling={cancellingBrain}
-                onCancel={
-                  canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
-                }
-                onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
-                onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
-              />
-            </Suspense>
+            <LazyErrorBoundary label="主管状态栏" inline>
+              <Suspense fallback={null}>
+                <SupervisorStepBar
+                  supervisorName={
+                    activeSupervisor?.display_name ??
+                    (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
+                    "机器主管"
+                  }
+                  activity={act}
+                  compactError={dupInBubble}
+                  cancelling={cancellingBrain}
+                  onCancel={
+                    canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
+                  }
+                  onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
+                  onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+                />
+              </Suspense>
+            </LazyErrorBoundary>
           );
         })()}
         {typingFresh && <div className={cx("msg-sys")}>{typing.user.display_name} 正在输入…</div>}
@@ -3319,71 +3328,20 @@ export default function ChatView() {
 
       {/* 附件预览 / 大图查看器（桌面端居中弹窗，移动端右侧可收起/展开覆盖层；支持已发/已收与待发文件） */}
       {activePreviewTarget && (
-        <Suspense fallback={null}>
-          <FilePreview
-            variant="chat"
-            target={activePreviewTarget}
-            openSeq={previewSeq}
-            onClose={closeAllPreview}
-            shouldIgnoreClick={() => isGhostClick(previewAt.current)}
-            onMobileCollapsedChange={setPreviewCollapsed}
-            toolbarActions={
-              preview ? (
-                preview.rec ? (
-                  /* MF2-C8 记录上下文：恰为 下载 → 转发（关闭在右侧 pv-head 固定位置） */
-                  <>
-                    <button
-                      type="button"
-                      className="pv-act"
-                      data-testid="viewer-download"
-                      onClick={() => {
-                        if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
-                      }}
-                    >
-                      <DownloadIcon />
-                      <span>下载</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pv-act"
-                      data-testid="viewer-forward"
-                      onClick={() => {
-                        if (isGhostClick(previewAt.current)) return;
-                        setFwdRecord({
-                          outerId: preview.rec!.outerId,
-                          attachmentId: preview.rec!.attachmentId,
-                          fileName: preview.att.file_name,
-                        });
-                      }}
-                    >
-                      <ForwardIcon />
-                      <span>转发</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    {preview.m &&
-                      itemsFor(preview.m)
-                        .filter((it) => ["reply", "forward", "recall"].includes(it.action))
-                        .map((it) => (
-                          <button
-                            key={it.action}
-                            type="button"
-                            className={`pv-act${it.danger ? " danger" : ""}`}
-                            data-testid={`viewer-${it.action}`}
-                            title={it.label}
-                            onClick={() => {
-                              if (isGhostClick(previewAt.current)) return;
-                              const m = preview.m!;
-                              closeAllPreview();
-                              runMenuAction(m, it.action);
-                            }}
-                          >
-                            {menuIcon(it.action)}
-                            <span>{it.label}</span>
-                          </button>
-                        ))}
-                    {!preview.att.recalled && (
+        <LazyErrorBoundary label="文件预览" onDismiss={closeAllPreview} resetKey={previewSeq}>
+          <Suspense fallback={null}>
+            <FilePreview
+              variant="chat"
+              target={activePreviewTarget}
+              openSeq={previewSeq}
+              onClose={closeAllPreview}
+              shouldIgnoreClick={() => isGhostClick(previewAt.current)}
+              onMobileCollapsedChange={setPreviewCollapsed}
+              toolbarActions={
+                preview ? (
+                  preview.rec ? (
+                    /* MF2-C8 记录上下文：恰为 下载 → 转发（关闭在右侧 pv-head 固定位置） */
+                    <>
                       <button
                         type="button"
                         className="pv-act"
@@ -3395,13 +3353,66 @@ export default function ChatView() {
                         <DownloadIcon />
                         <span>下载</span>
                       </button>
-                    )}
-                  </>
-                )
-              ) : undefined
-            }
-          />
-        </Suspense>
+                      <button
+                        type="button"
+                        className="pv-act"
+                        data-testid="viewer-forward"
+                        onClick={() => {
+                          if (isGhostClick(previewAt.current)) return;
+                          setFwdRecord({
+                            outerId: preview.rec!.outerId,
+                            attachmentId: preview.rec!.attachmentId,
+                            fileName: preview.att.file_name,
+                          });
+                        }}
+                      >
+                        <ForwardIcon />
+                        <span>转发</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {preview.m &&
+                        itemsFor(preview.m)
+                          .filter((it) => ["reply", "forward", "recall"].includes(it.action))
+                          .map((it) => (
+                            <button
+                              key={it.action}
+                              type="button"
+                              className={`pv-act${it.danger ? " danger" : ""}`}
+                              data-testid={`viewer-${it.action}`}
+                              title={it.label}
+                              onClick={() => {
+                                if (isGhostClick(previewAt.current)) return;
+                                const m = preview.m!;
+                                closeAllPreview();
+                                runMenuAction(m, it.action);
+                              }}
+                            >
+                              {menuIcon(it.action)}
+                              <span>{it.label}</span>
+                            </button>
+                          ))}
+                      {!preview.att.recalled && (
+                        <button
+                          type="button"
+                          className="pv-act"
+                          data-testid="viewer-download"
+                          onClick={() => {
+                            if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
+                          }}
+                        >
+                          <DownloadIcon />
+                          <span>下载</span>
+                        </button>
+                      )}
+                    </>
+                  )
+                ) : undefined
+              }
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
 
       {/* MM2：统一消息菜单（图标+文字）；附件不再有单独的右键菜单 */}
@@ -3469,40 +3480,47 @@ export default function ChatView() {
       )}
 
       {supDrawer.open && (
-        <Suspense fallback={null}>
-          <SubagentDrawer
-            supervisor={activeSupervisor}
-            conversationId={conv.id}
-            hostId={
-              supDrawer.hostId ??
-              activeSupervisor?.host_id ??
-              activeSupervisorHost?.id ??
-              null
-            }
-            initialTab={supDrawer.tab}
-            initialRunId={supDrawer.runId}
-            initialFallbackRef={supDrawer.fallbackRef ?? null}
-            initialFallbackApproval={supDrawer.fallbackApproval ?? null}
-            onOpenConfig={
-              activeSupervisorHost
-                ? () => {
-                    setSupDrawer({ open: false, tab: "subagents", runId: null });
-                    setShowSupConfig(true);
-                  }
-                : undefined
-            }
-            onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
-          />
-        </Suspense>
+        <LazyErrorBoundary
+          label="子代理面板"
+          onDismiss={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
+        >
+          <Suspense fallback={null}>
+            <SubagentDrawer
+              supervisor={activeSupervisor}
+              conversationId={conv.id}
+              hostId={
+                supDrawer.hostId ??
+                activeSupervisor?.host_id ??
+                activeSupervisorHost?.id ??
+                null
+              }
+              initialTab={supDrawer.tab}
+              initialRunId={supDrawer.runId}
+              initialFallbackRef={supDrawer.fallbackRef ?? null}
+              initialFallbackApproval={supDrawer.fallbackApproval ?? null}
+              onOpenConfig={
+                activeSupervisorHost
+                  ? () => {
+                      setSupDrawer({ open: false, tab: "subagents", runId: null });
+                      setShowSupConfig(true);
+                    }
+                  : undefined
+              }
+              onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
 
       {showSupConfig && activeSupervisorHost && (
-        <Suspense fallback={null}>
-          <SupervisorConfigModal
-            host={activeSupervisorHost}
-            onClose={() => setShowSupConfig(false)}
-          />
-        </Suspense>
+        <LazyErrorBoundary label="主管配置" onDismiss={() => setShowSupConfig(false)}>
+          <Suspense fallback={null}>
+            <SupervisorConfigModal
+              host={activeSupervisorHost}
+              onClose={() => setShowSupConfig(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
 
       {/* 轻量操作反馈 */}

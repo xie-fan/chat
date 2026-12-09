@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { isDesktopShell } from "../../api";
 import { getLocalAcpHostId } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
@@ -28,9 +28,11 @@ import {
 import { bindStyles } from "../../styles/cx";
 import styles from "./AcpWorkspaceView.module.css";
 
-const DirPickerModal = lazy(() => import("../supervisor/DirPickerModal"));
-const SubagentDrawer = lazy(() => import("../supervisor/SubagentDrawer"));
-const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
+
+const DirPickerModal = retryableLazy(() => import("../supervisor/DirPickerModal"));
+const SubagentDrawer = retryableLazy(() => import("../supervisor/SubagentDrawer"));
+const SupervisorConfigModal = retryableLazy(() => import("../supervisor/SupervisorConfigModal"));
 
 const cx = bindStyles(styles);
 
@@ -652,32 +654,38 @@ export default function AcpWorkspaceView() {
       </main>
 
       {showSubagents && (
-        <Suspense fallback={null}>
-          <SubagentDrawer
-            hostId={localHost?.id ?? localHostId}
-            onClose={() => setShowSubagents(false)}
-          />
-        </Suspense>
+        <LazyErrorBoundary label="子代理面板" onDismiss={() => setShowSubagents(false)}>
+          <Suspense fallback={null}>
+            <SubagentDrawer
+              hostId={localHost?.id ?? localHostId}
+              onClose={() => setShowSubagents(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {showSupConfig && localHost && (
-        <Suspense fallback={null}>
-          <SupervisorConfigModal
-            host={localHost}
-            initialTab="identities"
-            onClose={() => setShowSupConfig(false)}
-          />
-        </Suspense>
+        <LazyErrorBoundary label="主管配置" onDismiss={() => setShowSupConfig(false)}>
+          <Suspense fallback={null}>
+            <SupervisorConfigModal
+              host={localHost}
+              initialTab="identities"
+              onClose={() => setShowSupConfig(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {showDirPicker && (
-        <Suspense fallback={null}>
-          <DirPickerModal
-            title="选择直连会话工作目录"
-            initialPath={newCwd || s.localProjects[0]?.path || ""}
-            favorites={s.localProjects}
-            onSelect={(p) => setNewCwd(p)}
-            onClose={() => setShowDirPicker(false)}
-          />
-        </Suspense>
+        <LazyErrorBoundary label="目录选择" onDismiss={() => setShowDirPicker(false)}>
+          <Suspense fallback={null}>
+            <DirPickerModal
+              title="选择直连会话工作目录"
+              initialPath={newCwd || s.localProjects[0]?.path || ""}
+              favorites={s.localProjects}
+              onSelect={(p) => setNewCwd(p)}
+              onClose={() => setShowDirPicker(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
     </div>
   );

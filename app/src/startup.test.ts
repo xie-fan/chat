@@ -5,8 +5,11 @@ import { gzipSync } from "node:zlib";
 import { expect, it, vi } from "vitest";
 import html from "../index.html?raw";
 import startupScript from "../public/startup.js?raw";
+import swScript from "../public/sw.js?raw";
 import config from "../src-tauri/tauri.conf.json";
 import macConfig from "../src-tauri/tauri.macos.conf.json";
+import { collectWebPrecacheAssets, injectSwPrecacheList } from "../vite.config";
+import { waitForAsyncStyles } from "./asyncStyles";
 
 const criticalCss = readFileSync(resolve(process.cwd(), "src/styles/critical.css"), "utf8");
 
@@ -68,4 +71,236 @@ it("activates non-blocking async stylesheets via startup.js without inline event
   } finally {
     link.remove();
   }
+});
+
+it("waits for pending async entry stylesheets before mounting and activates media=all on load", async () => {
+  // No pending async links -> resolves immediately
+  await expect(waitForAsyncStyles(document, 100)).resolves.toBeUndefined();
+
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "/assets/index-delayed.css";
+  link.media = "print";
+  link.setAttribute("data-async-css", "");
+  document.head.appendChild(link);
+
+  try {
+    let resolved = false;
+    const p = waitForAsyncStyles(document, 2000).then(() => {
+      resolved = true;
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    expect(link.media).toBe("print");
+
+    link.dispatchEvent(new Event("load"));
+    await p;
+    expect(resolved).toBe(true);
+    expect(link.media).toBe("all");
+  } finally {
+    link.remove();
+  }
+});
+
+it("does not hang if an async stylesheet errors or times out", async () => {
+  const errLink = document.createElement("link");
+  errLink.rel = "stylesheet";
+  errLink.href = "/assets/index-broken.css";
+  errLink.media = "print";
+  errLink.setAttribute("data-async-css", "");
+  document.head.appendChild(errLink);
+  try {
+    const p = waitForAsyncStyles(document, 2000);
+    errLink.dispatchEvent(new Event("error"));
+    await expect(p).resolves.toBeUndefined();
+  } finally {
+    errLink.remove();
+  }
+
+  const slowLink = document.createElement("link");
+  slowLink.rel = "stylesheet";
+  slowLink.href = "/assets/index-hung.css";
+  slowLink.media = "print";
+  slowLink.setAttribute("data-async-css", "");
+  document.head.appendChild(slowLink);
+  try {
+    await expect(waitForAsyncStyles(document, 20)).resolves.toBeUndefined();
+  } finally {
+    slowLink.remove();
+  }
+});
+
+it("collects web-usable lazy chunks for sw.js precache while excluding desktop-only ACP and Tauri chunks", () => {
+  const assets = collectWebPrecacheAssets({
+    "assets/index-aaa.js": {
+      type: "chunk",
+      fileName: "assets/index-aaa.js",
+      isEntry: true,
+      viteMetadata: { importedCss: new Set(["assets/index-aaa.css"]) },
+    },
+    "assets/index-aaa.css": {
+      type: "asset",
+      fileName: "assets/index-aaa.css",
+    },
+    "assets/ContactsPanel-bbb.js": {
+      type: "chunk",
+      fileName: "assets/ContactsPanel-bbb.js",
+      isEntry: false,
+      facadeModuleId: "/app/src/ui/ContactsPanel.tsx",
+      viteMetadata: { importedCss: new Set(["assets/ContactsPanel-bbb.css"]) },
+    },
+    "assets/ContactsPanel-bbb.css": {
+      type: "asset",
+      fileName: "assets/ContactsPanel-bbb.css",
+    },
+    "assets/MePanel-ccc.js": {
+      type: "chunk",
+      fileName: "assets/MePanel-ccc.js",
+      isEntry: false,
+      facadeModuleId: "/app/src/ui/me/MePanel.tsx",
+      viteMetadata: { importedCss: new Set(["assets/MePanel-ccc.css", "assets/SettingsShell-ddd.css"]) },
+    },
+    "assets/MePanel-ccc.css": {
+      type: "asset",
+      fileName: "assets/MePanel-ccc.css",
+    },
+    "assets/SettingsShell-ddd.css": {
+      type: "asset",
+      fileName: "assets/SettingsShell-ddd.css",
+    },
+    "assets/FilePreview-eee.js": {
+      type: "chunk",
+      fileName: "assets/FilePreview-eee.js",
+      isEntry: false,
+      facadeModuleId: "/app/src/ui/FilePreview.tsx",
+      viteMetadata: { importedCss: new Set(["assets/FilePreview-eee.css"]) },
+    },
+    "assets/FilePreview-eee.css": {
+      type: "asset",
+      fileName: "assets/FilePreview-eee.css",
+    },
+    "assets/AcpWorkspaceView-fff.js": {
+      type: "chunk",
+      fileName: "assets/AcpWorkspaceView-fff.js",
+      isEntry: false,
+      facadeModuleId: "/app/src/ui/acp/AcpWorkspaceView.tsx",
+    },
+    "assets/AcpTurnView-ggg.js": {
+      type: "chunk",
+      fileName: "assets/AcpTurnView-ggg.js",
+      isEntry: false,
+      facadeModuleId: "/app/src/ui/acp/AcpTurnView.tsx",
+      viteMetadata: { importedCss: new Set(["assets/AcpTurnView-ggg.css"]) },
+    },
+    "assets/AcpTurnView-ggg.css": {
+      type: "asset",
+      fileName: "assets/AcpTurnView-ggg.css",
+    },
+    "assets/core-hhh.js": {
+      type: "chunk",
+      fileName: "assets/core-hhh.js",
+      isEntry: false,
+      moduleIds: ["/app/node_modules/@tauri-apps/api/core.js"],
+    },
+  });
+
+  expect(assets).toEqual([
+    "/assets/ContactsPanel-bbb.css",
+    "/assets/ContactsPanel-bbb.js",
+    "/assets/FilePreview-eee.css",
+    "/assets/FilePreview-eee.js",
+    "/assets/MePanel-ccc.css",
+    "/assets/MePanel-ccc.js",
+    "/assets/SettingsShell-ddd.css",
+  ]);
+  expect(assets.some((a) => /AcpWorkspaceView|AcpTurnView|core-hhh/.test(a))).toBe(false);
+});
+
+it("precaches injected lazy chunks in sw.js install and serves them offline", async () => {
+  const lazyAssets = [
+    "/assets/ContactsPanel-bbb.css",
+    "/assets/ContactsPanel-bbb.js",
+    "/assets/MePanel-ccc.css",
+  ];
+  const builtSw = injectSwPrecacheList(swScript, lazyAssets);
+
+  const store = new Map<string, Response>([
+    ["https://chat.test/assets/stale-old.js", new Response("stale")],
+  ]);
+  const fakeCache = {
+    put: async (req: Request | string, res: Response) => {
+      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+      store.set(key, res);
+    },
+    add: async (url: string) => {
+      const full = new URL(url, "https://chat.test").href;
+      store.set(full, new Response(`cached:${url}`, { status: 200 }));
+    },
+    match: async (req: Request | string) => {
+      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+      return store.get(key);
+    },
+    keys: async () => Array.from(store.keys()).map((u) => new Request(u)),
+    delete: async (req: Request) => store.delete(req.url),
+  };
+
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: { claim: vi.fn().mockResolvedValue(undefined) },
+  };
+  const fakeCaches = {
+    open: vi.fn().mockResolvedValue(fakeCache),
+    match: (req: Request | string) => fakeCache.match(req),
+    keys: vi.fn().mockResolvedValue(["chat-shell-v1"]),
+    delete: vi.fn().mockResolvedValue(true),
+  };
+
+  let online = true;
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/index.html")) {
+      return new Response(
+        '<script type="module" src="/assets/index-aaa.js"></script><link rel="stylesheet" href="/assets/index-aaa.css" media="print" data-async-css>',
+        { status: 200 },
+      );
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", builtSw);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // Run install event
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+
+  // Verify entry assets, startup.js, and lazy chunks are all cached while stale asset was evicted
+  expect(store.has("https://chat.test/assets/index-aaa.js")).toBe(true);
+  expect(store.has("https://chat.test/assets/index-aaa.css")).toBe(true);
+  expect(store.has("https://chat.test/startup.js")).toBe(true);
+  expect(store.has("https://chat.test/assets/ContactsPanel-bbb.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/ContactsPanel-bbb.js")).toBe(true);
+  expect(store.has("https://chat.test/assets/MePanel-ccc.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/stale-old.js")).toBe(false);
+
+  // Go offline and verify ContactsPanel CSS is served from cache
+  online = false;
+  let fetchResponse: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: new Request("https://chat.test/assets/ContactsPanel-bbb.css"),
+    respondWith: (p: Promise<Response>) => {
+      fetchResponse = p;
+    },
+  });
+  const offlineRes = await fetchResponse;
+  expect(offlineRes?.status).toBe(200);
+  expect(await offlineRes?.text()).toBe("cached:/assets/ContactsPanel-bbb.css");
 });

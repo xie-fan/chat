@@ -606,8 +606,8 @@ body {
     order: 99;
     flex-direction: row;
     width: 100%;
-    height: 56px;
-    padding: 0;
+    height: 58px;
+    padding: 0 4px;
     gap: 0;
   }
 }

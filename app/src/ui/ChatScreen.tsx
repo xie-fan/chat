@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
@@ -31,11 +31,12 @@ import {
 } from "./icons";
 import { bindStyles } from "../styles/cx";
 import styles from "./ChatScreen.module.css";
+import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
 
-const AcpWorkspaceView = lazy(() => import("./acp/AcpWorkspaceView"));
-const AdminPanel = lazy(() => import("./admin/AdminPanel"));
-const ContactsPanel = lazy(() => import("./ContactsPanel"));
-const MePanel = lazy(() => import("./me/MePanel"));
+const AcpWorkspaceView = retryableLazy(() => import("./acp/AcpWorkspaceView"));
+const AdminPanel = retryableLazy(() => import("./admin/AdminPanel"));
+const ContactsPanel = retryableLazy(() => import("./ContactsPanel"));
+const MePanel = retryableLazy(() => import("./me/MePanel"));
 
 const cx = bindStyles(styles);
 
@@ -180,24 +181,32 @@ export default function ChatScreen() {
         </>
       )}
       {s.tab === "contacts" && (
-        <Suspense fallback={null}>
-          <ContactsPanel />
-        </Suspense>
+        <LazyErrorBoundary label="联系人" resetKey={s.tab}>
+          <Suspense fallback={null}>
+            <ContactsPanel />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {s.tab === "agents" && desktop && (
-        <Suspense fallback={null}>
-          <AcpWorkspaceView />
-        </Suspense>
+        <LazyErrorBoundary label="Agent 工作区" resetKey={s.tab}>
+          <Suspense fallback={null}>
+            <AcpWorkspaceView />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {s.tab === "me" && (
-        <Suspense fallback={null}>
-          <MePanel />
-        </Suspense>
+        <LazyErrorBoundary label="设置" resetKey={s.tab}>
+          <Suspense fallback={null}>
+            <MePanel />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {s.tab === "admin" && s.me?.role === "admin" && (
-        <Suspense fallback={null}>
-          <AdminPanel />
-        </Suspense>
+        <LazyErrorBoundary label="管理" resetKey={s.tab}>
+          <Suspense fallback={null}>
+            <AdminPanel />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
 
       <div className={cx("toasts")} aria-live="polite">
