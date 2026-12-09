@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, resetBootstrapFallback, saveSession } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
-import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshCatalogs, retrySend, sendChat, startWs, stopWs } from "./ws";
+import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshCatalogs, retrySend, runBootstrap, sendChat, startWs, stopWs } from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -539,5 +539,151 @@ describe("unified bootstrap in ws.afterOpen", () => {
 
     expect(getState().me?.id).toBe("other");
     expect(getState().me?.display_name).toBe("Other");
+  });
+
+  it("hydrates profile, catalogs, and friendsLoaded via runBootstrap even when WebSocket never opens", async () => {
+    setState({ conversations: [], friends: [], friendsLoaded: false });
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+      if (url.endsWith("/v1/bootstrap")) {
+        return Response.json({
+          me: { ...me, display_name: "HTTP Only Me" },
+          conversations: [conversation()],
+          friends: [{ user: { ...me, id: "f1", username: "f1" }, since: "2026-01-01" }],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    // Kick off bootstrap and WS in parallel; never fire sock.onopen
+    const bootP = runBootstrap();
+    await startWs();
+    await bootP;
+
+    expect(getState().wsReady).toBe(false);
+    expect(urls.filter((u) => u.endsWith("/v1/bootstrap"))).toHaveLength(1);
+    expect(getState().me?.display_name).toBe("HTTP Only Me");
+    expect(getState().conversations).toHaveLength(1);
+    expect(getState().friends).toHaveLength(1);
+    expect(getState().friendsLoaded).toBe(true);
+  });
+
+  it("deduplicates boot runBootstrap with initial WS onopen (both in-flight and completed) while still refreshing on reconnect", async () => {
+    let bootCount = 0;
+    let deferNextBoot = true;
+    let resolveFirstBoot!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        bootCount++;
+        if (deferNextBoot) {
+          deferNextBoot = false;
+          return new Promise<Response>((resolve) => {
+            resolveFirstBoot = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({
+          me: { ...me, display_name: `Boot ${bootCount}` },
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    // Case 1: WS opens while boot bootstrap is still in flight
+    const bootP = runBootstrap();
+    await startWs();
+    const first = Socket.all[Socket.all.length - 1];
+    first.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bootCount).toBe(1);
+
+    resolveFirstBoot(Response.json({
+      me: { ...me, display_name: "Boot 1" },
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+    }));
+    await bootP;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bootCount).toBe(1);
+    expect(getState().me?.display_name).toBe("Boot 1");
+
+    // Subsequent WS reconnect MUST refresh via /v1/bootstrap
+    first.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bootCount).toBe(2);
+    expect(getState().me?.display_name).toBe("Boot 2");
+
+    // Case 2: boot bootstrap finishes BEFORE initial WS onopen
+    stopWs();
+    bootCount = 0;
+    await runBootstrap();
+    expect(bootCount).toBe(1);
+    await open();
+    expect(bootCount).toBe(1); // initial WS onopen reused just-completed boot bootstrap
+  });
+
+  it("applies fulfilled domains independently on 404 legacy fallback when /conversations returns 500", async () => {
+    setState({ me: { ...me, display_name: "Cached Me" }, supervisors: [], friendsLoaded: false });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/ws/ticket")) return Response.json({ ticket: "t" });
+      if (url.includes("/v1/bootstrap")) {
+        return Response.json({ error: "unknown_api" }, { status: 404 });
+      }
+      if (url.endsWith("/users/me")) {
+        return Response.json({ ...me, display_name: "Fresh Me" });
+      }
+      if (url.endsWith("/conversations")) {
+        return new Response("internal error", { status: 500 });
+      }
+      if (url.endsWith("/friends")) return Response.json([]);
+      if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
+      if (url.endsWith("/supervisors")) {
+        return Response.json([
+          {
+            bot_user_id: "sup-1",
+            username: "sup_1",
+            display_name: "Supervisor 1",
+            host_id: "h1",
+            host_name: "Mac",
+            host_online: true,
+            my_role: "owner",
+            driver_kind: "acp_cli",
+            driver_config: {},
+            trigger_policy: "owner_only",
+            allowed_sender_ids: [],
+            notify_conv_ids: [],
+            profile_md: "",
+            profile_version: 1,
+            max_parallel_workers: 2,
+            max_hop_depth: 2,
+            disabled_at: null,
+            created_at: "2026-01-01",
+            updated_at: "2026-01-01",
+          },
+        ]);
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    await open();
+
+    expect(getState().me?.display_name).toBe("Fresh Me");
+    expect(getState().supervisors.map((s) => s.bot_user_id)).toEqual(["sup-1"]);
+    expect(getState().friendsLoaded).toBe(true);
+    // Cached conversations are preserved when /conversations returned 500
+    expect(getState().conversations).toHaveLength(1);
   });
 });

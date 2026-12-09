@@ -795,4 +795,25 @@ describe("unified bootstrap and per-server 404 fallback", () => {
     expect(loggedOut).toBe(true);
     expect(curAuth()).toBeNull();
   });
+
+  it("settles each domain independently on 404 legacy fallback when one endpoint fails with 500", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/v1/bootstrap")) return Response.json({ error: "unknown_api" }, { status: 404 });
+      if (url.endsWith("/users/me")) return Response.json({ ...login("old").user, display_name: "Fresh" });
+      if (url.endsWith("/conversations")) return new Response("boom", { status: 500 });
+      if (url.endsWith("/friends")) return Response.json([]);
+      if (url.endsWith("/friends/requests")) return Response.json({ incoming: [], outgoing: [] });
+      if (url.endsWith("/supervisors")) {
+        return Response.json([{ bot_user_id: "sup-1", host_id: "h1" }]);
+      }
+      return new Response("unexpected", { status: 500 });
+    }));
+
+    const res = await bootstrap.fetch({ includeAcp: false });
+    expect(res.me?.display_name).toBe("Fresh");
+    expect(res.supervisors).toHaveLength(1);
+    expect(res.conversations).toBeUndefined();
+    expect(res.friends).toEqual([]);
+    expect(res.requests).toEqual({ incoming: [], outgoing: [] });
+  });
 });

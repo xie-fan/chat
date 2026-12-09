@@ -1294,3 +1294,13 @@ export interface BootstrapResponse {
   supervisors: SupervisorView[];
   acp?: AcpBootstrap;
 }
+
+/** bootstrap.fetch 返回结果：统一接口返回全部域，404 降级时各域独立结算（仅包含成功域） */
+export interface BootstrapResult {
+  me?: UserPublic;
+  conversations?: ConversationView[];
+  friends?: FriendView[];
+  requests?: RequestsView;
+  supervisors?: SupervisorView[];
+  acp?: AcpBootstrap;
+}

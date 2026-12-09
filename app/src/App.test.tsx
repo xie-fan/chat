@@ -7,11 +7,11 @@ import { draftsKey } from "./drafts";
 import { cacheKey, getRecent, writeLocalCache } from "./localCache";
 import { getState, isReadonlyDm, resetSessionState, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
-import { startWs } from "./ws";
+import { runBootstrap, startWs } from "./ws";
 import App from "./App";
 
 vi.mock("./acpHost", () => ({ startAcpHost: vi.fn(), stopAcpHost: vi.fn() }));
-vi.mock("./ws", () => ({ startWs: vi.fn(), stopWs: vi.fn() }));
+vi.mock("./ws", () => ({ runBootstrap: vi.fn(), startWs: vi.fn(), stopWs: vi.fn() }));
 vi.mock("./notify", () => ({
   syncWindowTitle: vi.fn(),
   unreadTitle: vi.fn(),
@@ -71,6 +71,7 @@ describe("cold-start cache hydration", () => {
     expect(container.textContent).toBe("chat");
     expect(container.querySelector(".boot")).toBeNull();
     expect(authMeSpy).not.toHaveBeenCalled();
+    expect(runBootstrap).toHaveBeenCalledTimes(1);
     expect(startWs).toHaveBeenCalledTimes(1);
     expect(getState().me).toEqual(me);
     expect(getState().drafts.c?.text).toBe("unsent draft");
@@ -83,6 +84,7 @@ describe("cold-start cache hydration", () => {
   });
 
   it("renders AuthScreen without starting WS when skipAutoLoginOnce is set", async () => {
+    vi.mocked(runBootstrap).mockClear();
     vi.mocked(startWs).mockClear();
     skipAutoLoginOnce();
     const container = document.createElement("div");
@@ -91,12 +93,14 @@ describe("cold-start cache hydration", () => {
 
     expect(container.textContent).toBe("auth");
     expect(getState().me).toBeNull();
+    expect(runBootstrap).not.toHaveBeenCalled();
     expect(startWs).not.toHaveBeenCalled();
 
     await act(async () => r.unmount());
   });
 
   it("hydrates the switched account synchronously without a blocking loader", async () => {
+    vi.mocked(runBootstrap).mockClear();
     vi.mocked(startWs).mockClear();
     const container = document.createElement("div");
     const r = createRoot(container);
@@ -119,6 +123,7 @@ describe("cold-start cache hydration", () => {
     expect(container.textContent).toBe("chat");
     expect(container.querySelector(".boot")).toBeNull();
     expect(getState().me?.id).toBe("user2");
+    expect(runBootstrap).toHaveBeenCalledTimes(2);
     expect(startWs).toHaveBeenCalledTimes(2);
 
     await act(async () => {

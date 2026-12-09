@@ -56,6 +56,7 @@ import type {
   AttachmentView,
   AuthResponse,
   BootstrapResponse,
+  BootstrapResult,
   BotView,
   BackupCreated,
   BackupList,
@@ -841,29 +842,47 @@ export function resetBootstrapFallback(srv?: string) {
   else bootstrapFallbackServers.clear();
 }
 
-async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResponse> {
-  const [me, conversations, friendsList, requests, supervisorList, acpData] = await Promise.all([
+async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResult> {
+  const gen = session();
+  const [meRes, convsRes, friendsRes, reqsRes, supRes, acpRes] = await Promise.allSettled([
     auth.me(),
     convs.list(),
     friends.list(),
     friends.requests(),
-    supervisors.list().catch(() => [] as SupervisorView[]),
-    includeAcp
-      ? acp.bootstrap({ includeTurns: false }).catch(() => undefined)
-      : Promise.resolve(undefined),
+    supervisors.list(),
+    includeAcp ? acp.bootstrap({ includeTurns: false }) : Promise.resolve(undefined),
   ]);
-  return {
-    me,
-    conversations,
-    friends: friendsList,
-    requests,
-    supervisors: supervisorList,
-    ...(acpData ? { acp: acpData } : {}),
-  };
+  const settled = includeAcp
+    ? [meRes, convsRes, friendsRes, reqsRes, supRes, acpRes]
+    : [meRes, convsRes, friendsRes, reqsRes, supRes];
+
+  // 若任一请求触发 401/403 denySession 登出，直接上抛认证错误而不是返回残缺数据
+  const authErr = settled.find(
+    (r): r is PromiseRejectedResult =>
+      r.status === "rejected" &&
+      r.reason instanceof ApiError &&
+      (r.reason.status === 401 || r.reason.status === 403) &&
+      !loadSession(),
+  );
+  if (authErr) throw authErr.reason;
+  requireSession(gen);
+
+  if (settled.every((r) => r.status === "rejected")) {
+    throw (settled[0] as PromiseRejectedResult).reason;
+  }
+
+  const result: BootstrapResult = {};
+  if (meRes.status === "fulfilled") result.me = meRes.value;
+  if (convsRes.status === "fulfilled") result.conversations = convsRes.value;
+  if (friendsRes.status === "fulfilled") result.friends = friendsRes.value;
+  if (reqsRes.status === "fulfilled") result.requests = reqsRes.value;
+  if (supRes.status === "fulfilled") result.supervisors = supRes.value;
+  if (acpRes.status === "fulfilled" && acpRes.value) result.acp = acpRes.value;
+  return result;
 }
 
 export const bootstrap = {
-  fetch: async (opts?: { includeAcp?: boolean }): Promise<BootstrapResponse> => {
+  fetch: async (opts?: { includeAcp?: boolean }): Promise<BootstrapResult> => {
     const includeAcp = opts?.includeAcp === true;
     const srv = getServer();
     if (bootstrapFallbackServers.has(srv)) {

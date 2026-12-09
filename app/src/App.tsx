@@ -7,7 +7,7 @@ import { clearReedits, purgeReedits } from "./reedit";
 import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
 import { flushDrafts, getState, resetSessionState, setState, useApp } from "./store";
-import { openConversationFromNotification, startWs, stopWs } from "./ws";
+import { openConversationFromNotification, runBootstrap, startWs, stopWs } from "./ws";
 import AuthScreen from "./ui/AuthScreen";
 import ChatScreen from "./ui/ChatScreen";
 import { DialogHost, dismissAllDialogs } from "./ui/Modal";
@@ -38,6 +38,7 @@ export default function App() {
   useEffect(() => {
     clearSkipAutoLogin();
     if (bootFromSession) {
+      void runBootstrap();
       void startWs();
     }
   }, [bootFromSession]);
@@ -92,6 +93,7 @@ export default function App() {
       void stopAcpHost({ keepPaired: true });
       setState(resetSessionState());
       if (hydrateSavedSession()) {
+        void runBootstrap();
         void startWs();
       }
       setBootSeq((n) => n + 1);

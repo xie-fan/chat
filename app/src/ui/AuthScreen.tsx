@@ -35,7 +35,7 @@ import {
   toggleQuickTheme,
 } from "../theme";
 import type { RegistrationMode } from "../types";
-import { startWs } from "../ws";
+import { runBootstrap, startWs } from "../ws";
 import {
   ChevronDownIcon,
   CpuIcon,
@@ -188,6 +188,7 @@ export default function AuthScreen() {
         me: r.user,
         drafts: readDrafts(localStorage, serverScope(), r.user.id),
       });
+      void runBootstrap();
       void startWs();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : "操作失败");

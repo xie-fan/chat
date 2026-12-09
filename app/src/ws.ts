@@ -48,7 +48,7 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
-import type { AttachmentView, ConversationView, MessageView, WsOut } from "./types";
+import type { AttachmentView, BootstrapResult, ConversationView, MessageView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -56,6 +56,13 @@ let attempts = 0;
 let stopped = false;
 let catalogGen = 0;
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
+let bootstrapGen = 0;
+let bootInflight: Promise<void> | null = null;
+let bootInflightSess = -1;
+let bootCompletedSess = -1;
+let bootCompletedAt = 0;
+let bootConsumedByWsOpen = false;
+const BOOT_COALESCE_WINDOW_MS = 10_000;
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
 let heartbeat: ReturnType<typeof setTimeout> | null = null;
@@ -198,6 +205,12 @@ export function stopWs() {
   stopped = true;
   wsGen = -1; // 使在途连接/回调全部失效（P1-10）
   catalogGen++; // 使在途目录刷新失效
+  bootstrapGen++; // 使在途 bootstrap 失效
+  bootInflight = null;
+  bootInflightSess = -1;
+  bootCompletedSess = -1;
+  bootCompletedAt = 0;
+  bootConsumedByWsOpen = false;
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -315,51 +328,122 @@ async function connect() {
   sock.onerror = () => sock.close();
 }
 
+function applyBootstrapResult(bs: BootstrapResult, catGen: number) {
+  const applyCatalog = catGen === catalogGen;
+  setState((s) => {
+    let next: AppState = { ...s };
+    if (bs.me !== undefined) {
+      next = {
+        ...next,
+        me: bs.me,
+        avatars: absorbAvatarUsers(next.avatars, [bs.me]),
+      };
+    }
+    if (bs.supervisors !== undefined) {
+      next = { ...next, supervisors: bs.supervisors };
+    }
+    if (applyCatalog) {
+      if (bs.conversations !== undefined) {
+        next = {
+          ...next,
+          conversations: mergeConversationLists(s.conversations, bs.conversations),
+          avatars: absorbAvatarUsers(
+            next.avatars,
+            bs.conversations.map((c) => c.peer),
+          ),
+        };
+        for (const c of bs.conversations) {
+          if (c.last_message && s.messages[c.id]) {
+            next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
+          }
+        }
+      }
+      if (bs.friends !== undefined) {
+        next = {
+          ...next,
+          friends: bs.friends,
+          friendsLoaded: true,
+          avatars: absorbAvatarUsers(
+            next.avatars,
+            bs.friends.map((f) => f.user),
+          ),
+        };
+      }
+      if (bs.requests !== undefined) {
+        next = {
+          ...next,
+          requests: bs.requests,
+          avatars: absorbAvatarUsers(next.avatars, [
+            ...bs.requests.incoming.map((r) => r.user),
+            ...bs.requests.outgoing.map((r) => r.user),
+          ]),
+        };
+      }
+    }
+    if (bs.acp !== undefined) {
+      next = { ...next, ...applyAcpBootstrap(next, bs.acp) };
+    }
+    return next;
+  });
+  if (applyCatalog && bs.conversations !== undefined) flushNotificationRead();
+}
+
+function runBootstrapInternal(): Promise<void> {
+  const sess = session();
+  if (bootInflight && bootInflightSess === sess) return bootInflight;
+  const bsGen = ++bootstrapGen;
+  const catGen = ++catalogGen;
+  const p = (async () => {
+    try {
+      const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
+      if (bsGen !== bootstrapGen || sess !== session()) return;
+      applyBootstrapResult(bs, catGen);
+      const complete =
+        bs.me !== undefined &&
+        bs.conversations !== undefined &&
+        bs.friends !== undefined &&
+        bs.requests !== undefined;
+      if (complete) {
+        bootCompletedSess = sess;
+        bootCompletedAt = Date.now();
+      }
+    } catch (e: unknown) {
+      console.warn("bootstrap failed", e);
+    } finally {
+      if (bsGen === bootstrapGen) {
+        bootInflight = null;
+        bootInflightSess = -1;
+      }
+    }
+  })();
+  bootInflight = p;
+  bootInflightSess = sess;
+  return p;
+}
+
+/** 独立发起一次启动/切账号 bootstrap（不阻塞于 WebSocket 握手，并与首次 WS onopen 去重合并） */
+export function runBootstrap(): Promise<void> {
+  bootConsumedByWsOpen = false;
+  return runBootstrapInternal();
+}
+
 async function afterOpen(sock: WebSocket, gen: number) {
   const alive = () =>
     !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
-  // 启动/重连恢复：单次 /v1/bootstrap 拉取本人资料、目录、主管及（桌面端）ACP 工作区
-  const catGen = ++catalogGen;
-  try {
-    const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
-    if (alive()) {
-      const applyCatalog = catGen === catalogGen;
-      setState((s) => {
-        let next: AppState = {
-          ...s,
-          me: bs.me,
-          supervisors: bs.supervisors,
-          avatars: absorbAvatarUsers(s.avatars, [bs.me]),
-        };
-        if (applyCatalog) {
-          next = {
-            ...next,
-            conversations: mergeConversationLists(s.conversations, bs.conversations),
-            friends: bs.friends,
-            friendsLoaded: true,
-            requests: bs.requests,
-            avatars: absorbAvatarUsers(next.avatars, [
-              ...bs.conversations.map((c) => c.peer),
-              ...bs.friends.map((f) => f.user),
-              ...bs.requests.incoming.map((r) => r.user),
-              ...bs.requests.outgoing.map((r) => r.user),
-            ]),
-          };
-          for (const c of bs.conversations) {
-            if (c.last_message && s.messages[c.id]) {
-              next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
-            }
-          }
-        }
-        if (bs.acp) {
-          next = { ...next, ...applyAcpBootstrap(next, bs.acp) };
-        }
-        return next;
-      });
-      if (applyCatalog) flushNotificationRead();
-    }
-  } catch (e: unknown) {
-    console.warn("bootstrap failed", e);
+  // 启动/重连恢复：单次 /v1/bootstrap 拉取本人资料、目录、主管及（桌面端）ACP 工作区；
+  // 首次 WS 打开时若启动 bootstrap 已在途或刚完成则合并/复用，后续断线重连照常重新拉取
+  if (bootInflight && bootInflightSess === gen) {
+    bootConsumedByWsOpen = true;
+    await bootInflight;
+  } else if (
+    bootCompletedSess === gen &&
+    !bootConsumedByWsOpen &&
+    Date.now() - bootCompletedAt < BOOT_COALESCE_WINDOW_MS
+  ) {
+    bootConsumedByWsOpen = true;
+  } else {
+    bootConsumedByWsOpen = true;
+    await runBootstrapInternal();
   }
   if (!alive()) return;
   const s = getState();

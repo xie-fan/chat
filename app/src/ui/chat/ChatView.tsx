@@ -1,7 +1,8 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
+import { acp, ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
+  applyAcpBootstrap,
   applyApprovalUpdated,
   applyLiveMessage,
   applyUpdatedMessage,
@@ -375,6 +376,23 @@ export default function ChatView() {
           (m) => m.kind === "supervisor_approval" || (m.subagent_refs?.length ?? 0) > 0,
         )),
   );
+
+  // 非桌面端启动时跳过 ACP 全量拉取；打开主管会话时按需补拉宿主列表，确保「主管与子代理身份配置」按钮立即可用
+  useEffect(() => {
+    if (!activeConvHasSupervisor || s.acpLoaded || activeSupervisorHost) return;
+    let alive = true;
+    const sess = session();
+    void acp
+      .bootstrap({ includeTurns: false })
+      .then((bs) => {
+        if (!alive || sess !== session()) return;
+        setState((cur) => applyAcpBootstrap(cur, bs));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeConvHasSupervisor, s.acpLoaded, activeSupervisorHost]);
 
   // 打开包含主管的会话时，刷新一次可见子代理摘要（本机走 SQLite IPC，远端在线走 RPC）
   useEffect(() => {
