@@ -92,6 +92,17 @@ fn frame(out: &WsOut) -> String {
     serde_json::to_string(out).unwrap()
 }
 
+/// Stalled-aware direct reply helper mirroring `Conn::push`:
+/// if the outbound queue is full or closed, mark the connection stalled so
+/// the session loop closes the socket and lets the client reconnect cleanly.
+fn try_send_direct(tx: &mpsc::Sender<ConnMsg>, stalled: &AtomicBool, out: &WsOut) -> bool {
+    if tx.try_send(ConnMsg::Frame(frame(out))).is_err() {
+        stalled.store(true, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 /// Process an upgraded socket using the grant validated at the HTTP boundary.
 pub async fn handle_session(
     mut socket: WebSocket,
@@ -132,7 +143,7 @@ pub async fn handle_session(
             online.push(sup_id);
         }
     }
-    let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::PresenceInit { online })));
+    try_send_direct(&tx, &stalled, &WsOut::PresenceInit { online });
 
     let (mut sink, mut stream) = socket.split();
     // V2 P3-3：心跳超时——任何入站帧（含 Pong）都刷新 last_inbound；
@@ -202,7 +213,18 @@ pub async fn handle_session(
                                 let Some(_storage) = crate::backup::storage_operation(&st) else {
                                     continue;
                                 };
-                                if !on_text(&st, uid, conn_id, grant.session_version, grant.sid, &tx, &text).await {
+                                if !on_text(
+                                    &st,
+                                    uid,
+                                    conn_id,
+                                    grant.session_version,
+                                    grant.sid,
+                                    &tx,
+                                    &stalled,
+                                    &text,
+                                )
+                                .await
+                                {
                                     send_timed(&mut sink, Message::Close(None), t).await;
                                     break;
                                 }
@@ -421,6 +443,14 @@ async fn connection_valid(
         && st.conn_alive(uid, conn_id)
 }
 
+#[derive(Default)]
+struct ErrorCtx {
+    client_msg_id: Option<String>,
+    request_id: Option<String>,
+    conversation_id: Option<Uuid>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn on_text(
     st: &SharedState,
     uid: Uuid,
@@ -428,16 +458,17 @@ async fn on_text(
     session_version: i64,
     sid: Option<Uuid>,
     tx: &mpsc::Sender<ConnMsg>,
+    stalled: &AtomicBool,
     text: &str,
 ) -> bool {
     if !connection_valid(st, uid, conn_id, session_version, sid).await {
         return false;
     }
     let parsed: Result<WsIn, _> = serde_json::from_str(text);
-    let (res, client_msg_id) = match parsed {
+    let (res, err_ctx) = match parsed {
         Ok(WsIn::Ping) => {
-            let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::Pong)));
-            (Ok(()), None)
+            try_send_direct(tx, stalled, &WsOut::Pong);
+            (Ok(()), ErrorCtx::default())
         }
         Ok(WsIn::AcpSubscribe { session_id }) => {
             let allowed = crate::acp::authz::require_session_role(
@@ -450,14 +481,17 @@ async fn on_text(
             .is_ok();
             if allowed {
                 st.subscribe_acp(conn_id, session_id);
-                (Ok(()), None)
+                (Ok(()), ErrorCtx::default())
             } else {
-                (Err(ws_err("forbidden", "session not found")), None)
+                (
+                    Err(ws_err("forbidden", "session not found")),
+                    ErrorCtx::default(),
+                )
             }
         }
         Ok(WsIn::AcpUnsubscribe { session_id }) => {
             st.unsubscribe_acp(conn_id, session_id);
-            (Ok(()), None)
+            (Ok(()), ErrorCtx::default())
         }
         Ok(WsIn::SubagentSubscribe {
             host_id,
@@ -483,9 +517,12 @@ async fn on_text(
                         "after_seq": after_seq,
                     }),
                 );
-                (Ok(()), None)
+                (Ok(()), ErrorCtx::default())
             } else {
-                (Err(ws_err("forbidden", "host not found")), None)
+                (
+                    Err(ws_err("forbidden", "host not found")),
+                    ErrorCtx::default(),
+                )
             }
         }
         Ok(WsIn::SubagentUnsubscribe { host_id, run_id }) => {
@@ -504,11 +541,12 @@ async fn on_text(
                     }),
                 );
             }
-            (Ok(()), None)
+            (Ok(()), ErrorCtx::default())
         }
         Ok(WsIn::SendMessage {
             conversation_id,
             client_msg_id,
+            request_id,
             content,
             kind,
             attachment_id,
@@ -521,8 +559,10 @@ async fn on_text(
                 st,
                 uid,
                 tx,
+                stalled,
                 conversation_id,
                 client_msg_id.clone(),
+                request_id.clone(),
                 &content,
                 attachment_id,
                 reuse_attachment_id,
@@ -530,27 +570,69 @@ async fn on_text(
                 meeting,
             )
             .await;
-            (res, client_msg_id)
+            (
+                res,
+                ErrorCtx {
+                    client_msg_id,
+                    request_id,
+                    conversation_id: None,
+                },
+            )
         }
         // 旧客户端仍会上报前台状态；推送已不再看它，收下即可
-        Ok(WsIn::ClientState { .. }) => (Ok(()), None),
-        Ok(WsIn::Typing { conversation_id }) => (typing(st, uid, conversation_id).await, None),
+        Ok(WsIn::ClientState { .. }) => (Ok(()), ErrorCtx::default()),
+        Ok(WsIn::Typing { conversation_id }) => (
+            typing(st, uid, conversation_id).await,
+            ErrorCtx::default(),
+        ),
         Ok(WsIn::Read {
             conversation_id,
             seq,
-        }) => (mark_read(st, uid, conversation_id, seq).await, None),
+        }) => (
+            mark_read(st, uid, conversation_id, seq).await,
+            ErrorCtx::default(),
+        ),
         Ok(WsIn::Sync {
             conversation_id,
             last_seq,
-        }) => (sync(st, uid, tx, conversation_id, last_seq).await, None),
-        Err(_) => (Err(ws_err("bad_frame", "unrecognized frame")), None),
+            request_id,
+        }) => {
+            let res = sync(
+                st,
+                uid,
+                tx,
+                stalled,
+                conversation_id,
+                last_seq,
+                request_id.clone(),
+            )
+            .await;
+            (
+                res,
+                ErrorCtx {
+                    client_msg_id: None,
+                    request_id,
+                    conversation_id: Some(conversation_id),
+                },
+            )
+        }
+        Err(_) => (
+            Err(ws_err("bad_frame", "unrecognized frame")),
+            ErrorCtx::default(),
+        ),
     };
     if let Err((code, message)) = res {
-        let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::Error {
-            code,
-            message,
-            client_msg_id,
-        })));
+        try_send_direct(
+            tx,
+            stalled,
+            &WsOut::Error {
+                code,
+                message,
+                client_msg_id: err_ctx.client_msg_id,
+                request_id: err_ctx.request_id,
+                conversation_id: err_ctx.conversation_id,
+            },
+        );
     }
     true
 }
@@ -562,8 +644,10 @@ async fn send_message(
     st: &SharedState,
     uid: Uuid,
     tx: &mpsc::Sender<ConnMsg>,
+    stalled: &AtomicBool,
     conv: Uuid,
     client_msg_id: Option<String>,
+    request_id: Option<String>,
     content: &str,
     attachment_id: Option<Uuid>,
     reuse_attachment_id: Option<Uuid>,
@@ -586,10 +670,15 @@ async fn send_message(
     .await
     .map_err(domain::PostError::into_ws)?;
     // ack 只回发起连接：携带 client_msg_id 完成乐观替换
-    let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::MessageAck {
-        client_msg_id,
-        message: posted.message,
-    })));
+    try_send_direct(
+        tx,
+        stalled,
+        &WsOut::MessageAck {
+            client_msg_id,
+            request_id,
+            message: posted.message,
+        },
+    );
     Ok(())
 }
 
@@ -661,8 +750,10 @@ async fn sync(
     st: &SharedState,
     uid: Uuid,
     tx: &mpsc::Sender<ConnMsg>,
+    stalled: &AtomicBool,
     conv: Uuid,
     last_seq: i64,
+    request_id: Option<String>,
 ) -> WsResult {
     domain::membership(&st.pool, conv, uid)
         .await
@@ -677,11 +768,16 @@ async fn sync(
         })?;
     let has_more = messages.len() as i64 > SYNC_PAGE;
     messages.truncate(SYNC_PAGE as usize);
-    let _ = tx.try_send(ConnMsg::Frame(frame(&WsOut::SyncMessages {
-        conversation_id: conv,
-        messages,
-        has_more,
-    })));
+    try_send_direct(
+        tx,
+        stalled,
+        &WsOut::SyncMessages {
+            conversation_id: conv,
+            request_id,
+            messages,
+            has_more,
+        },
+    );
     Ok(())
 }
 
@@ -707,4 +803,195 @@ async fn user_public(st: &SharedState, uid: Uuid) -> Result<UserPublic, (&'stati
         },
     )
     .map_err(|_| ws_err("internal", "db error"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MessageView;
+
+    fn sample_message(conv: Uuid) -> MessageView {
+        MessageView {
+            id: Uuid::new_v4(),
+            conversation_id: conv,
+            seq: 1,
+            sender_id: Uuid::new_v4(),
+            sender_username: "alice".to_string(),
+            sender_name: "Alice".to_string(),
+            sender_avatar_version: 0,
+            sender_has_avatar: false,
+            content: "hi".to_string(),
+            kind: "text".to_string(),
+            attachment: None,
+            mentions: vec![],
+            reply_to_id: None,
+            reply_to_preview: None,
+            edited_at: None,
+            edit_version: 0,
+            deleted_at: None,
+            recalled: false,
+            recalled_by: None,
+            recalled_by_name: None,
+            recalled_attachment_id: None,
+            reactions: vec![],
+            poll: None,
+            forwarded_from: None,
+            record_preview: None,
+            subagent_refs: None,
+            supervisor_approval: None,
+            supervisor_card: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn try_send_direct_marks_stalled_when_queue_full_for_all_control_replies() {
+        let conv = Uuid::new_v4();
+        let replies = vec![
+            WsOut::PresenceInit { online: vec![] },
+            WsOut::Pong,
+            WsOut::Error {
+                code: "internal",
+                message: "db error".to_string(),
+                client_msg_id: Some("cm-1".to_string()),
+                request_id: Some("req-err".to_string()),
+                conversation_id: Some(conv),
+            },
+            WsOut::MessageAck {
+                client_msg_id: Some("cm-1".to_string()),
+                request_id: Some("req-ack".to_string()),
+                message: sample_message(conv),
+            },
+            WsOut::SyncMessages {
+                conversation_id: conv,
+                request_id: Some("req-sync".to_string()),
+                messages: vec![],
+                has_more: false,
+            },
+        ];
+
+        for reply in &replies {
+            // Queue has capacity: succeeds and keeps stalled=false
+            let (tx, mut rx) = mpsc::channel::<ConnMsg>(1);
+            let stalled = AtomicBool::new(false);
+            assert!(try_send_direct(&tx, &stalled, reply));
+            assert!(!stalled.load(Ordering::Relaxed));
+            assert!(rx.try_recv().is_ok());
+
+            // Queue is full: fails and sets stalled=true
+            let (tx_full, _rx_full) = mpsc::channel::<ConnMsg>(1);
+            tx_full
+                .try_send(ConnMsg::Frame("occupied".to_string()))
+                .unwrap();
+            let stalled_full = AtomicBool::new(false);
+            assert!(!try_send_direct(&tx_full, &stalled_full, reply));
+            assert!(stalled_full.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn ws_in_and_out_request_id_optional_backward_compatible() {
+        let conv = Uuid::new_v4();
+
+        // WsIn::Sync with and without request_id
+        let sync_with: WsIn = serde_json::from_value(serde_json::json!({
+            "type": "sync",
+            "conversation_id": conv,
+            "last_seq": 42,
+            "request_id": "req-sync-1"
+        }))
+        .unwrap();
+        match sync_with {
+            WsIn::Sync {
+                conversation_id,
+                last_seq,
+                request_id,
+            } => {
+                assert_eq!(conversation_id, conv);
+                assert_eq!(last_seq, 42);
+                assert_eq!(request_id.as_deref(), Some("req-sync-1"));
+            }
+            _ => panic!("expected WsIn::Sync"),
+        }
+
+        let sync_without: WsIn = serde_json::from_value(serde_json::json!({
+            "type": "sync",
+            "conversation_id": conv,
+            "last_seq": 42
+        }))
+        .unwrap();
+        match sync_without {
+            WsIn::Sync { request_id, .. } => assert!(request_id.is_none()),
+            _ => panic!("expected WsIn::Sync"),
+        }
+
+        // WsIn::SendMessage with and without request_id
+        let send_with: WsIn = serde_json::from_value(serde_json::json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-1",
+            "request_id": "req-send-1",
+            "content": "hello"
+        }))
+        .unwrap();
+        match send_with {
+            WsIn::SendMessage { request_id, .. } => {
+                assert_eq!(request_id.as_deref(), Some("req-send-1"));
+            }
+            _ => panic!("expected WsIn::SendMessage"),
+        }
+
+        let send_without: WsIn = serde_json::from_value(serde_json::json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "content": "hello"
+        }))
+        .unwrap();
+        match send_without {
+            WsIn::SendMessage { request_id, .. } => assert!(request_id.is_none()),
+            _ => panic!("expected WsIn::SendMessage"),
+        }
+
+        // WsOut::SyncMessages omits request_id when None, includes when Some
+        let out_none: serde_json::Value = serde_json::to_value(WsOut::SyncMessages {
+            conversation_id: conv,
+            request_id: None,
+            messages: vec![],
+            has_more: false,
+        })
+        .unwrap();
+        assert!(out_none.get("request_id").is_none());
+
+        let out_some: serde_json::Value = serde_json::to_value(WsOut::SyncMessages {
+            conversation_id: conv,
+            request_id: Some("req-1".to_string()),
+            messages: vec![],
+            has_more: false,
+        })
+        .unwrap();
+        assert_eq!(out_some["request_id"], "req-1");
+
+        // WsOut::Error echoes request_id and conversation_id when Some, omits when None
+        let err_sync: serde_json::Value = serde_json::to_value(WsOut::Error {
+            code: "forbidden",
+            message: "not a member".to_string(),
+            client_msg_id: None,
+            request_id: Some("req-2".to_string()),
+            conversation_id: Some(conv),
+        })
+        .unwrap();
+        assert_eq!(err_sync["request_id"], "req-2");
+        assert_eq!(err_sync["conversation_id"], conv.to_string());
+
+        let err_plain: serde_json::Value = serde_json::to_value(WsOut::Error {
+            code: "bad_frame",
+            message: "bad".to_string(),
+            client_msg_id: None,
+            request_id: None,
+            conversation_id: None,
+        })
+        .unwrap();
+        assert!(err_plain.get("request_id").is_none());
+        assert!(err_plain.get("conversation_id").is_none());
+    }
 }

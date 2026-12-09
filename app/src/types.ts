@@ -197,6 +197,8 @@ export interface MessageView {
   local_only_reason?: string | null;
   /** 仅客户端：乐观消息被服务端永久拒绝的原因（显示失败气泡，可重试/删除） */
   send_error?: string;
+  /** 仅客户端：乐观消息持久化单调排序序号（替代伪造的随机 seq） */
+  localOrder?: number;
 }
 
 // ---------- MF1/MF2 聊天记录（chat_record） ----------
@@ -314,7 +316,7 @@ export interface RequestsView {
 // WS 出站帧
 export type WsOut =
   | { type: "message"; message: MessageView; client_msg_id?: string }
-  | { type: "message_ack"; client_msg_id: string | null; message: MessageView }
+  | { type: "message_ack"; client_msg_id: string | null; request_id?: string | null; message: MessageView }
   | { type: "typing"; conversation_id: string; user: UserPublic }
   | { type: "presence"; user_id: string; online: boolean; last_seen_at: string | null }
   | { type: "presence_init"; online: string[] }
@@ -322,6 +324,7 @@ export type WsOut =
   | {
       type: "sync_messages";
       conversation_id: string;
+      request_id?: string | null;
       messages: MessageView[];
       /** 服务端分页：true 表示缺口未完，需要按新水位继续 sync（旧服务端无此字段→视为 false） */
       has_more?: boolean;
@@ -387,6 +390,8 @@ export type WsOut =
       code: string;
       message: string;
       client_msg_id?: string | null;
+      request_id?: string | null;
+      conversation_id?: string | null;
     };
 
 // ---------- 后台管理 ----------

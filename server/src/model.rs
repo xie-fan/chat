@@ -417,6 +417,8 @@ pub enum WsIn {
     SendMessage {
         conversation_id: Uuid,
         client_msg_id: Option<String>,
+        #[serde(default)]
+        request_id: Option<String>,
         content: String,
         #[serde(default)]
         kind: Option<String>,
@@ -444,6 +446,8 @@ pub enum WsIn {
     Sync {
         conversation_id: Uuid,
         last_seq: i64,
+        #[serde(default)]
+        request_id: Option<String>,
     },
 }
 
@@ -458,6 +462,8 @@ pub enum WsOut {
     },
     MessageAck {
         client_msg_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         message: MessageView,
     },
     Typing {
@@ -478,6 +484,8 @@ pub enum WsOut {
     },
     SyncMessages {
         conversation_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         messages: Vec<MessageView>,
         /// 还有更多 seq > 本页末尾 的消息待拉取（超过单页上限时逐页续拉）
         has_more: bool,
@@ -519,6 +527,10 @@ pub enum WsOut {
         code: &'static str,
         message: String,
         client_msg_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<Uuid>,
     },
     SupervisorActivity {
         conversation_id: Uuid,

@@ -46,6 +46,8 @@ import {
   updateDrafts,
   upsertMessage,
 } from "./store";
+import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
+import { SyncCoordinator } from "./syncCoordinator";
 import type { AttachmentView, ConversationView, MessageView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
@@ -69,6 +71,8 @@ function reconnectNow() {
   if (stopped || wsGen !== session()) return;
   connectionAttempt++;
   clearHeartbeat();
+  syncCoordinator.onSocketClosed();
+  outboxCoordinator.onSocketClosed();
   const sock = ws;
   ws = null;
   if (sock) {
@@ -97,96 +101,63 @@ function onOnline() {
   void connect();
 }
 
-// ---- 同步水位（P1-9）：以「最高连续 seq」为准，缺口靠 sync 补齐 ----
-const syncedSeq = new Map<string, number>(); // conv_id → 已确认连续的最大 seq
-const syncInflight = new Set<string>(); // 每会话只允许一个未完成 sync
+// ---- 同步水位与状态机（SyncCoordinator / OutboxCoordinator） ----
 const readSeq = new Map<string, number>(); // conv_id → 已应用的最大 read_sync seq（P2-4 单调）
 
-type Outgoing = {
-  convId: string;
-  clientMsgId: string;
-  content: string;
-  attachment?: AttachmentView;
-  /** MM2：true 时发 reuse_attachment_id（撤回重编辑的附件复用），而不是 attachment_id */
-  reuse?: boolean;
-  replyToId?: string;
-  /** UI4：kind=meeting 时服务端落 Meeting Card */
-  kind?: string;
-  /** 乐观消息原样存：刷新/重启后照它放回列表 */
-  optimistic: MessageView;
-  /** 永久失败的原因：不再自动重发，等用户重试或删除 */
-  error?: string;
-  sentOn?: WebSocket;
-  /** 最近一次写入 socket 的时间（不持久化）：ack 看门狗据此判超时 */
-  sentAt?: number;
-};
+const syncCoordinator = new SyncCoordinator({
+  isOpen: () => wsGen === session() && ws?.readyState === WebSocket.OPEN,
+  send: (frame) => wsSend(frame),
+  fetchMessages: (convId, opts) => convs.messages(convId, opts),
+  onMessages: (convId, messages) => {
+    if (messages.length > 0) {
+      setState((cur) => applySyncMessages(cur, convId, messages));
+    }
+  },
+});
 
-/** ack 看门狗：发出 ACK_TIMEOUT_MS 未确认即重连重放，
- * 看门狗检查未确认的发送，超时后按原幂等键重放。 */
-const ACK_TIMEOUT_MS = 10_000;
-const ACK_WATCHDOG_MS = 3_000;
-let ackWatchdog: number | null = null;
+const outboxCoordinator = new OutboxCoordinator({
+  isOpen: () => wsGen === session() && ws?.readyState === WebSocket.OPEN,
+  currentSocket: () => ws,
+  sendFrame: (frame) => wsSend(frame),
+  onRestoreMessages: (items) => {
+    setState((s) => {
+      const messages = { ...s.messages };
+      for (const item of items) {
+        messages[item.convId] = upsertMessage(messages[item.convId] ?? [], {
+          ...item.optimistic,
+          send_error: item.error,
+        });
+      }
+      return { messages };
+    });
+  },
+  onItemError: (item, sendError) => {
+    setOptimisticError(item, sendError);
+  },
+  onReuseFailed: (item) => {
+    const convId = item.convId;
+    const content = item.content;
+    const attachmentId = item.attachment?.id;
+    setState((cur) => dropOptimistic(cur, convId, item.clientMsgId));
+    updateDrafts((d) => failReuseSend(d, convId, attachmentId, content));
+    // 打开着的会话需要同步 composer 文本态（draft 已改，组件据此回填）
+    window.dispatchEvent(new CustomEvent("chat:composer-restore", { detail: { convId } }));
+  },
+  onItemFailed: (item) => {
+    if (isLocalSupervisorDm(item.convId)) {
+      void hostBridge.discardLocalSupervisorMessage(item.clientMsgId).catch(() => {});
+    }
+  },
+});
 
-/** 未收到 ack 的发送。重连后按原 client_msg_id 重放，服务端幂等。
- * 持久化到 localStorage（按服务器 + 账号），刷新、退出、手机杀进程都不丢。 */
-const outbox: Outgoing[] = [];
-let outboxKey = "";
-
-// ponytail: 同账号多标签页共用一个键、互相覆写；最坏是某页的待发记录没存上（发送本身幂等不重复），需要时按标签页分键再合并
-function saveOutbox() {
-  if (!outboxKey) return;
-  try {
-    if (outbox.length === 0) localStorage.removeItem(outboxKey);
-    else localStorage.setItem(outboxKey, JSON.stringify(outbox.map(({ sentOn: _s, sentAt: _t, ...item }) => item)));
-  } catch {}
-}
-
-/** 登录后取回本账号未发出的消息，放回各会话列表；连上后 flushOutbox 按原 client_msg_id 重发 */
+/** 登录后取回本账号未发出的消息，放回各会话列表；连上后 outboxCoordinator.flush 按原 client_msg_id 重发 */
 function restoreOutbox() {
   const me = getState().me;
-  outboxKey = me ? `chat_outbox:${serverScope()}:${me.id}` : "";
-  outbox.length = 0;
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(outboxKey) || "[]");
-    if (Array.isArray(saved)) outbox.push(...saved.filter((x) => x?.clientMsgId && x.optimistic));
-  } catch {}
-  if (outbox.length === 0) return;
-  setState((s) => {
-    const messages = { ...s.messages };
-    for (const item of outbox) {
-      messages[item.convId] = upsertMessage(messages[item.convId] ?? [], {
-        ...item.optimistic,
-        send_error: item.error,
-      });
-    }
-    return { messages };
-  });
+  const scope = serverScope();
+  const outboxKey = me ? `chat_outbox:${scope}:${me.id}` : "";
+  const orderKey = me ? `chat_outbox_order:${scope}:${me.id}` : "";
+  outboxCoordinator.restore(outboxKey, orderKey);
 }
-
-const SEND_ERROR_TEXT: Record<string, string> = {
-  bad_message: "内容不合法（1–4000 字）",
-  forbidden: "没有权限",
-  not_friends: "对方已不是你的好友",
-  bad_attachment: "附件无效",
-  attachment_expired: "附件已过期",
-  not_found: "会话不存在",
-  bad_request: "内容不合法（1–4000 字）",
-  bad_frame: "客户端版本过旧",
-};
-
-const PERMANENT_SEND_ERRORS = new Set([
-  "bad_message",
-  "forbidden",
-  "not_friends",
-  "bad_attachment",
-  "attachment_expired",
-  "not_found",
-  "bad_request",
-  "bad_frame",
-]);
-
-/** MM2：复用发送被服务端拒收时按这些码走「退回草稿 + chip 过期」路径 */
-const REUSE_FAIL_CODES = new Set(["attachment_expired", "forbidden", "bad_request"]);
 
 export function stopWs() {
   connectionAttempt++;
@@ -198,21 +169,15 @@ export function stopWs() {
   catalogGen++; // 使在途目录刷新失效
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
-  outbox.length = 0;
-  outboxKey = "";
+  outboxCoordinator.stop();
   // P2-7：清理重连定时器并复位计数/水位，避免新会话继承旧状态
   if (reconnectTimer != null) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   attempts = 0;
-  syncedSeq.clear();
-  syncInflight.clear();
+  syncCoordinator.reset();
   readSeq.clear();
-  if (ackWatchdog != null) {
-    clearTimeout(ackWatchdog);
-    ackWatchdog = null;
-  }
   if (ws) {
     ws.onclose = null;
     ws.close();
@@ -227,7 +192,6 @@ export async function startWs() {
   window.addEventListener?.("offline", reconnectNow);
   window.addEventListener?.("online", onOnline);
   restoreOutbox();
-  scheduleAckWatchdog();
   await connect();
 }
 
@@ -308,6 +272,8 @@ async function connect() {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
     setState({ wsReady: false });
     clearHeartbeat();
+    syncCoordinator.onSocketClosed();
+    outboxCoordinator.onSocketClosed();
     if (!stopped) scheduleReconnect(gen);
   };
   sock.onerror = () => sock.close();
@@ -339,21 +305,15 @@ async function afterOpen(sock: WebSocket, gen: number) {
   if (me && alive()) setState({ me });
   if (!alive()) return;
   const s = getState();
-  syncInflight.clear(); // 旧 socket 上的未完成 sync 随连接作废
-  for (const conv of new Set([...Object.keys(s.messages), ...syncedSeq.keys()])) {
-    const last = syncedSeq.get(conv) ?? contiguousSeq(s.messages[conv] ?? []);
-    syncedSeq.set(conv, last);
-    sock.send(
-      JSON.stringify({
-        type: "sync",
-        conversation_id: conv,
-        last_seq: last,
-      }),
-    );
+  const syncedConvs = syncCoordinator.syncOnOpen(
+    Object.keys(s.messages),
+    (conv) => s.messages[conv] ?? [],
+  );
+  for (const conv of syncedConvs) {
     // seq 同步只补新消息；离线期间的编辑/删除/reaction 要靠按 id 回刷缓存补齐
     void refreshCachedMessages(conv, gen);
   }
-  flushOutbox();
+  outboxCoordinator.flush();
 }
 
 /**
@@ -386,49 +346,6 @@ async function refreshCachedMessages(convId: string, gen: number) {
       return;
     }
   }
-}
-
-/** 缓存中已确认连续的最高 seq：从最小观测 seq 向上推进，遇到缺口即停（不含乐观消息）。 */
-function contiguousSeq(msgs: MessageView[]): number {
-  const seqs = msgs
-    .filter((m) => !m.id.startsWith("client:"))
-    .map((m) => m.seq)
-    .sort((a, b) => a - b);
-  if (!seqs.length) return 0;
-  let w = seqs[0];
-  for (const seq of seqs) {
-    if (seq > w + 1) break;
-    if (seq > w) w = seq;
-  }
-  return w;
-}
-
-/**
- * 实时消息计入连续水位（P1-9）：
- * - seq <= 水位：已覆盖，忽略；
- * - seq == 水位+1 或无基线（水位 0）：推进水位；
- * - seq 跳过水位：有缺口 → 发 sync 从水位处补齐。
- */
-function trackIncomingSeq(conv: string, seq: number) {
-  let wm = syncedSeq.get(conv);
-  if (wm === undefined) {
-    wm = contiguousSeq(getState().messages[conv] ?? []);
-    syncedSeq.set(conv, wm);
-  }
-  if (seq <= wm) return;
-  if (seq === wm + 1 || wm === 0) {
-    syncedSeq.set(conv, seq);
-  } else {
-    requestSync(conv, wm);
-  }
-}
-
-/** 从连续水位发起 sync（防抖：同会话只允许一个未完成请求） */
-function requestSync(conv: string, lastSeq: number) {
-  if (syncInflight.has(conv)) return;
-  if (ws?.readyState !== WebSocket.OPEN) return;
-  syncInflight.add(conv);
-  wsSend({ type: "sync", conversation_id: conv, last_seq: lastSeq });
 }
 
 function scheduleReconnect(gen: number) {
@@ -492,11 +409,15 @@ function dispatch(f: WsOut) {
       if (
         f.client_msg_id &&
         msgWithCid.sender_id === s.me?.id &&
-        outbox.some((item) => item.clientMsgId === f.client_msg_id && item.convId === msgWithCid.conversation_id)
+        outboxCoordinator.hasPending(f.client_msg_id, msgWithCid.conversation_id)
       ) {
         resolveSend(f.client_msg_id, msgWithCid);
       } else {
-        trackIncomingSeq(msgWithCid.conversation_id, msgWithCid.seq);
+        syncCoordinator.trackIncomingSeq(
+          msgWithCid.conversation_id,
+          msgWithCid.seq,
+          getState().messages[msgWithCid.conversation_id] ?? [],
+        );
       }
       // 主管发出正式回复后，自动收起非错误态的瞬态步骤条
       const curAct = getState().supervisorActivity[msgWithCid.conversation_id];
@@ -511,26 +432,11 @@ function dispatch(f: WsOut) {
       break;
     }
     case "message_ack": {
-      resolveSend(f.client_msg_id, f.message);
+      resolveSend(f.client_msg_id, f.message, f.request_id);
       break;
     }
     case "sync_messages": {
-      setState((cur) => applySyncMessages(cur, f.conversation_id, f.messages));
-      // 服务端按 last_seq 之后连续有序返回 → 本页末尾即新水位
-      const lastMsg = f.messages[f.messages.length - 1];
-      if (lastMsg) {
-        syncedSeq.set(
-          f.conversation_id,
-          Math.max(syncedSeq.get(f.conversation_id) ?? 0, lastMsg.seq),
-        );
-      }
-      // P2-3：服务端分页（>500 条）→ 按新水位续拉；无 has_more 字段的旧服务端视为完结
-      if (f.has_more && lastMsg) {
-        syncInflight.delete(f.conversation_id);
-        requestSync(f.conversation_id, lastMsg.seq);
-      } else {
-        syncInflight.delete(f.conversation_id);
-      }
+      syncCoordinator.handleSyncMessages(f);
       break;
     }
     case "typing":
@@ -628,21 +534,11 @@ function dispatch(f: WsOut) {
       break;
     }
     case "error": {
-      // MM2：复用发送被拒（attachment_expired/forbidden/bad_request）→
-      // 撤乐观气泡、文字退回草稿、chip 标「附件已过期」，由用户手动重发，绝不自动重发。
-      const item = f.client_msg_id ? outbox.find((x) => x.clientMsgId === f.client_msg_id) : undefined;
-      if (item?.reuse && REUSE_FAIL_CODES.has(f.code)) {
-        takeOutbox(item.clientMsgId);
-        const convId = item.convId;
-        const content = item.content;
-        const attachmentId = item.attachment?.id;
-        setState((cur) => dropOptimistic(cur, convId, item.clientMsgId));
-        updateDrafts((d) => failReuseSend(d, convId, attachmentId, content));
-        // 打开着的会话需要同步 composer 文本态（draft 已改，组件据此回填）
-        window.dispatchEvent(new CustomEvent("chat:composer-restore", { detail: { convId } }));
-      } else if (f.client_msg_id && PERMANENT_SEND_ERRORS.has(f.code)) {
-        markFailed(f.client_msg_id, SEND_ERROR_TEXT[f.code] ?? f.message);
+      if (syncCoordinator.handleError(f)) {
+        console.warn("ws sync error", f.code, f.message);
+        break;
       }
+      outboxCoordinator.handleError(f);
       console.warn("ws error", f.code, f.message);
       break;
     }
@@ -706,47 +602,33 @@ async function refreshByWhat(what: string) {
 /** 服务端以幂等键确认（message_ack 或给发送者的消息广播）：
  * 移出待发队列、按 ack 语义用真身替换乐观气泡。ack 对应条目已不在队列里
  * （如另一标签页清过）也照常并入真身，不丢消息。 */
-function resolveSend(clientMsgId: string | null, real: MessageView) {
-  const item = takeOutbox(clientMsgId);
+function resolveSend(
+  clientMsgId: string | null,
+  real: MessageView,
+  requestId?: string | null,
+) {
+  const item = outboxCoordinator.resolve(clientMsgId, requestId);
   // MM2：复用发送成功 → 摘掉草稿上的「复用附件」chip（一次成功发送才算消耗）
   if (item?.reuse) updateDrafts((d) => clearReuseOnAck(d, item.convId, item.attachment?.id));
   setState((cur) => {
     const merged = { ...cur, ...applySyncMessages(cur, real.conversation_id, [real]) };
-    return { ...merged, messages: { ...merged.messages,
-      [real.conversation_id]: resolveAck(merged.messages[real.conversation_id] ?? [], clientMsgId, real),
-    } };
+    return {
+      ...merged,
+      messages: {
+        ...merged.messages,
+        [real.conversation_id]: resolveAck(
+          merged.messages[real.conversation_id] ?? [],
+          clientMsgId,
+          real,
+        ),
+      },
+    };
   });
-  trackIncomingSeq(real.conversation_id, real.seq);
-}
-
-function scheduleAckWatchdog() {
-  if (stopped || ackWatchdog != null) return;
-  ackWatchdog = window.setTimeout(() => {
-    ackWatchdog = null;
-    checkOutboxAcks();
-    scheduleAckWatchdog();
-  }, ACK_WATCHDOG_MS);
-}
-
-/** 超时后按原幂等键重放。仅凭正文或文件名无法判断是哪次发送。 */
-function checkOutboxAcks() {
-  const sock = ws;
-  if (!sock || sock.readyState !== WebSocket.OPEN) return;
-  const now = Date.now();
-  if (outbox.some((item) =>
-    !item.error && item.sentOn === sock && item.sentAt != null && now - item.sentAt >= ACK_TIMEOUT_MS
-  )) {
-    reconnectNow();
-  }
-}
-
-function takeOutbox(clientMsgId: string | null): Outgoing | undefined {
-  if (!clientMsgId) return;
-  const i = outbox.findIndex((item) => item.clientMsgId === clientMsgId);
-  if (i < 0) return;
-  const [item] = outbox.splice(i, 1);
-  saveOutbox();
-  return item;
+  syncCoordinator.trackIncomingSeq(
+    real.conversation_id,
+    real.seq,
+    getState().messages[real.conversation_id] ?? [],
+  );
 }
 
 function setOptimisticError(item: Outgoing, sendError: string | undefined) {
@@ -761,58 +643,19 @@ function setOptimisticError(item: Outgoing, sendError: string | undefined) {
   }));
 }
 
-function markFailed(clientMsgId: string, reason: string) {
-  const item = outbox.find((x) => x.clientMsgId === clientMsgId);
-  if (!item) return;
-  item.error = reason;
-  item.sentOn = undefined;
-  saveOutbox();
-  setOptimisticError(item, reason);
-  if (isLocalSupervisorDm(item.convId)) {
-    void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
-  }
-}
-
 /** 失败气泡「重试」：同一 client_msg_id 再发（失败的那次没落库，服务端不会重复） */
 export function retrySend(clientMsgId: string) {
-  const item = outbox.find((x) => x.clientMsgId === clientMsgId);
-  if (!item) return;
-  item.error = undefined;
-  saveOutbox();
-  setOptimisticError(item, undefined);
-  flushOutbox();
+  outboxCoordinator.retrySend(clientMsgId);
 }
 
 /** 失败气泡「删除」：放弃这条（若关联离线本机主管回复则降级为仅本机） */
 export function discardSend(clientMsgId: string) {
-  const item = takeOutbox(clientMsgId);
+  const item = outboxCoordinator.discardSend(clientMsgId);
   if (item) {
     setState((s) => dropOptimistic(s, item.convId, clientMsgId));
     if (isLocalSupervisorDm(item.convId)) {
       void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
     }
-  }
-}
-
-function flushOutbox() {
-  if (wsGen !== session() || ws?.readyState !== WebSocket.OPEN) return;
-  for (const item of outbox) {
-    if (item.sentOn === ws || item.error) continue;
-    ws.send(
-      JSON.stringify({
-        type: "send_message",
-        conversation_id: item.convId,
-        client_msg_id: item.clientMsgId,
-        content: item.content,
-        ...(item.reuse
-          ? { reuse_attachment_id: item.attachment?.id } // MM2：撤回件复用（服务端校验上传者/TTL）
-          : { attachment_id: item.attachment?.id }),
-        reply_to_id: item.replyToId,
-        ...(item.kind ? { kind: item.kind } : {}),
-      }),
-    );
-    item.sentOn = ws;
-    item.sentAt = Date.now();
   }
 }
 
@@ -911,7 +754,7 @@ export function sendChat(
   const optimistic: MessageView = {
     id: `client:${clientMsgId}`,
     conversation_id: convId,
-    seq: Number.MAX_SAFE_INTEGER - Math.floor(Math.random() * 1e6),
+    seq: 0,
     sender_id: me.id,
     sender_username: me.username,
     sender_name: me.display_name,
@@ -941,7 +784,7 @@ export function sendChat(
     reactions: [],
     created_at: new Date().toISOString(),
   };
-  outbox.push({
+  const queued = outboxCoordinator.enqueue({
     convId,
     clientMsgId,
     content,
@@ -950,14 +793,13 @@ export function sendChat(
     replyToId: replyTo?.id,
     optimistic,
   });
-  saveOutbox();
   setState((s) => ({
     messages: {
       ...s.messages,
-      [convId]: [...(s.messages[convId] ?? []), optimistic],
+      [convId]: upsertMessage(s.messages[convId] ?? [], queued.optimistic),
     },
   }));
-  flushOutbox();
+  outboxCoordinator.flush();
   // Host-First 回声驱动同步：桌面端给本机主管发纯文本私聊时，同时经 IPC 立即本地唤醒（离线可用；零新发信字段）
   if (!attachment && content.trim() && isLocalSupervisorDm(convId)) {
     const serverReplyId =
@@ -988,7 +830,7 @@ export function sendMeeting(convId: string, url: string): string | undefined {
   const optimistic: MessageView = {
     id: `client:${clientMsgId}`,
     conversation_id: convId,
-    seq: Number.MAX_SAFE_INTEGER - Math.floor(Math.random() * 1e6),
+    seq: 0,
     sender_id: me.id,
     sender_username: me.username,
     sender_name: me.display_name,
@@ -1004,21 +846,20 @@ export function sendMeeting(convId: string, url: string): string | undefined {
     reactions: [],
     created_at: new Date().toISOString(),
   };
-  outbox.push({
+  const queued = outboxCoordinator.enqueue({
     convId,
     clientMsgId,
     content: url,
     kind: "meeting",
     optimistic,
   });
-  saveOutbox();
   setState((s) => ({
     messages: {
       ...s.messages,
-      [convId]: [...(s.messages[convId] ?? []), optimistic],
+      [convId]: upsertMessage(s.messages[convId] ?? [], queued.optimistic),
     },
   }));
-  flushOutbox();
+  outboxCoordinator.flush();
   return clientMsgId;
 }
 
@@ -1043,9 +884,8 @@ export async function leaveGroup(convId: string): Promise<"left" | "already_left
     already = true;
   }
   // 已退出的会话不再参与 seq 同步/回刷：水位与在途 sync 一并作废
-  syncedSeq.delete(convId);
+  syncCoordinator.forget(convId);
   readSeq.delete(convId);
-  syncInflight.delete(convId);
   setState((s) => applyGroupLeft(s, convId));
   return already ? "already_left" : "left";
 }

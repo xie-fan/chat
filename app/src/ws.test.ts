@@ -112,23 +112,33 @@ describe("WebSocket delivery", () => {
     expect(getState().messages.c).toEqual([]); // 删掉的不会被恢复
   });
 
-  it("reconnects and auto-resends an ack timeout with the same id, converging duplicate acks", async () => {
+  it("backs off and auto-resends an ack timeout on the same healthy socket with the same client_msg_id, converging duplicate acks", async () => {
     const sock = await open();
     sendChat("c", "lost-ack");
     const [frame] = sock.sent.filter((f) => f.type === "send_message");
     const cid = frame.client_msg_id as string;
-    // 心跳正常但 ack 丢失，仍需重连重放。
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(getState().wsReady).toBe(false);
+    const firstReqId = frame.request_id as string;
+    expect(firstReqId).toBeTruthy();
+
+    // Heartbeat is healthy, ack is lost -> watchdog triggers backoff + resend on SAME socket (no reconnect)
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(getState().wsReady).toBe(true);
+    expect(Socket.all).toEqual([sock]);
     expect(getState().messages.c[0].send_error).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(1_000);
-    const second = Socket.all[Socket.all.length - 1];
-    second.onopen?.();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(second.sent.filter((f) => f.type === "send_message").map((f) => f.client_msg_id)).toEqual([cid]);
-    const ack = { type: "message_ack", client_msg_id: cid, message: { ...message(1), sender_id: "me", sender_name: "Me" } };
-    second.frame(ack);
-    second.frame(ack);
+
+    const resent = sock.sent.filter((f) => f.type === "send_message");
+    expect(resent).toHaveLength(2);
+    expect(resent[1].client_msg_id).toBe(cid);
+    expect(resent[1].request_id).not.toBe(firstReqId);
+
+    const ack = {
+      type: "message_ack",
+      client_msg_id: cid,
+      request_id: resent[1].request_id,
+      message: { ...message(1), sender_id: "me", sender_name: "Me" },
+    };
+    sock.frame(ack);
+    sock.frame(ack);
     expect(getState().messages.c.map((m) => m.id)).toEqual(["m1"]);
   });
 
@@ -234,15 +244,14 @@ describe("WebSocket delivery", () => {
     await vi.advanceTimersByTimeAsync(3_000);
     expect(getState().messages.c.map((m) => m.id)).toEqual(["m1", `client:${clientMsgId}`]);
     await vi.advanceTimersByTimeAsync(10_000);
-    const second = Socket.all[Socket.all.length - 1];
-    expect(second).not.toBe(sock);
-    second.onopen?.();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(second.sent.filter((f) => f.type === "send_message").map((f) => f.client_msg_id))
-      .toEqual([sent.client_msg_id]);
-    second.frame({
+    // Retries on the same open socket without forcing a reconnect
+    expect(Socket.all).toEqual([sock]);
+    const attempts = sock.sent.filter((f) => f.type === "send_message");
+    expect(attempts.map((f) => f.client_msg_id)).toEqual([sent.client_msg_id, sent.client_msg_id]);
+    sock.frame({
       type: "message_ack",
       client_msg_id: sent.client_msg_id,
+      request_id: attempts[1].request_id,
       message: { ...prior, id: "m2", seq: 2 },
     });
     expect(getState().messages.c.map((m) => m.id)).toEqual(["m1", "m2"]);
@@ -299,6 +308,157 @@ describe("WebSocket delivery", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(getState().messages.c).toEqual([message(1)]);
     expect(getState().historyLoaded.c).toBe(true);
+  });
+
+  it("recovers only the affected conversation via HTTP convs.messages on correlated sync error or timeout", async () => {
+    const c2 = { ...conversation(), id: "c2" };
+    setState({
+      conversations: [conversation(), c2],
+      messages: {
+        c: [message(1)],
+        c2: [{ ...message(10), conversation_id: "c2", id: "c2-m10" }],
+      },
+    });
+    const fetchBefore = fetch;
+    const httpFallbacks: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.includes("/conversations/c/messages?")) {
+          httpFallbacks.push(url);
+          return Response.json({ messages: [message(2), message(3)], has_more: false });
+        }
+        if (url.includes("/conversations/c2/messages?")) {
+          httpFallbacks.push(url);
+          return Response.json({
+            messages: [{ ...message(11), conversation_id: "c2", id: "c2-m11" }],
+            has_more: false,
+          });
+        }
+        return fetchBefore(url);
+      }),
+    );
+
+    const sock = await open();
+    const syncs = sock.sent.filter((f) => f.type === "sync");
+    expect(syncs).toHaveLength(2);
+    const syncC = syncs.find((f) => f.conversation_id === "c")!;
+    const syncC2 = syncs.find((f) => f.conversation_id === "c2")!;
+    expect(syncC.request_id).toBeTruthy();
+    expect(syncC2.request_id).toBeTruthy();
+
+    // Correlated error on c triggers HTTP fallback ONLY for c; c2 stays independent
+    sock.frame({
+      type: "error",
+      code: "internal",
+      message: "db error",
+      request_id: syncC.request_id,
+      conversation_id: "c",
+    });
+    await vi.waitFor(() =>
+      expect(getState().messages.c.map((m) => m.seq)).toEqual([1, 2, 3]),
+    );
+    expect(httpFallbacks).toHaveLength(1);
+    expect(httpFallbacks[0]).toContain("/conversations/c/messages?after_seq=1");
+
+    // c's lock is cleared, so a subsequent gap on c can sync again immediately
+    sock.frame({ type: "message", message: message(5) });
+    const resyncC = sock.sent.filter((f) => f.type === "sync" && f.conversation_id === "c");
+    expect(resyncC).toHaveLength(2);
+    expect(resyncC[1].last_seq).toBe(3);
+
+    // c2's initial sync times out -> triggers HTTP fallback ONLY for c2
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() =>
+      expect(getState().messages.c2.map((m) => m.seq)).toEqual([10, 11]),
+    );
+    expect(httpFallbacks.some((u) => u.includes("/conversations/c2/messages?after_seq=10"))).toBe(true);
+  });
+
+  it("emits zero last_seq: 0 sync frames on reconnect when cache holds only optimistic messages", async () => {
+    const first = await open();
+    first.close(); // offline
+    sendChat("c", "offline-1");
+    sendChat("c", "offline-2");
+    expect(getState().messages.c.every((m) => m.id.startsWith("client:"))).toBe(true);
+
+    // Reconnect
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = Socket.all[Socket.all.length - 1];
+    second.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const syncFrames = second.sent.filter((f) => f.type === "sync");
+    expect(syncFrames).toEqual([]);
+    // Outbox messages are still flushed in creation order
+    const sends = second.sent.filter((f) => f.type === "send_message");
+    expect(sends.map((f) => f.content)).toEqual(["offline-1", "offline-2"]);
+  });
+
+  it("keeps confirmed and optimistic messages strictly ordered across send, refresh, and restoreOutbox", async () => {
+    const first = await open();
+    first.frame({ type: "message", message: message(1) });
+    first.close();
+
+    // Queue three offline sends
+    const id1 = sendChat("c", "opt-1")!;
+    const id2 = sendChat("c", "opt-2")!;
+    const id3 = sendChat("c", "opt-3")!;
+    expect(getState().messages.c.map((m) => m.id)).toEqual([
+      "m1",
+      `client:${id1}`,
+      `client:${id2}`,
+      `client:${id3}`,
+    ]);
+
+    // Simulate reload: restoreOutbox + incoming confirmed messages via sync/live
+    stopWs();
+    setState({ messages: { c: [message(2), message(1)] } });
+    const second = await open();
+    second.frame({ type: "message", message: message(3) });
+
+    expect(getState().messages.c.map((m) => m.id)).toEqual([
+      "m1",
+      "m2",
+      "m3",
+      `client:${id1}`,
+      `client:${id2}`,
+      `client:${id3}`,
+    ]);
+  });
+
+  it("backs off non-permanent internal send errors and caps at failed without calling reconnectNow", async () => {
+    const sock = await open();
+    sendChat("c", "flaky");
+
+    // 5 attempts: 1 initial + 4 backoff retries (1s, 2s, 4s, 8s) -> capped at failed on 5th error
+    const delays = [1_000, 2_000, 4_000, 8_000];
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const sends = sock.sent.filter((f) => f.type === "send_message");
+      expect(sends).toHaveLength(attempt);
+      const last = sends[sends.length - 1];
+      sock.frame({
+        type: "error",
+        code: "internal",
+        message: "db error",
+        client_msg_id: last.client_msg_id,
+        request_id: last.request_id,
+      });
+      if (attempt < 5) {
+        expect(getState().messages.c[0].send_error).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(delays[attempt - 1]);
+      }
+    }
+
+    expect(getState().messages.c[0].send_error).toBe("db error");
+    // Socket stayed connected the entire time: zero reconnects
+    expect(getState().wsReady).toBe(true);
+    expect(Socket.all).toEqual([sock]);
+
+    // No further retries after hitting cap
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sock.sent.filter((f) => f.type === "send_message")).toHaveLength(5);
+    expect(Socket.all).toEqual([sock]);
   });
 });
 

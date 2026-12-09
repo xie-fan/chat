@@ -359,6 +359,35 @@ function selectLast(local: MessageView | null, incoming: MessageView | null): Me
   return incoming.seq > local.seq ? incoming : local;
 }
 
+function isOptimisticMessage(m: MessageView): boolean {
+  return m.id.startsWith("client:");
+}
+
+/**
+ * Partitioned message ordering:
+ * - Confirmed messages sort first by ascending `seq` (tie-broken by `id`).
+ * - Optimistic (`client:*`) messages sort after confirmed messages by ascending
+ *   persisted `localOrder` (falling back to `created_at` / `seq` / `id` for legacy items).
+ */
+export function compareMessages(a: MessageView, b: MessageView): number {
+  const aOpt = isOptimisticMessage(a);
+  const bOpt = isOptimisticMessage(b);
+  if (aOpt !== bOpt) return aOpt ? 1 : -1;
+  if (!aOpt) {
+    return a.seq - b.seq || a.id.localeCompare(b.id);
+  }
+  const aOrder = a.localOrder;
+  const bOrder = b.localOrder;
+  if (aOrder != null && bOrder != null && aOrder !== bOrder) {
+    return aOrder - bOrder;
+  }
+  if (aOrder != null && bOrder == null) return 1;
+  if (aOrder == null && bOrder != null) return -1;
+  const timeDiff = Date.parse(a.created_at) - Date.parse(b.created_at);
+  if (!Number.isNaN(timeDiff) && timeDiff !== 0) return timeDiff;
+  return a.seq - b.seq || a.id.localeCompare(b.id);
+}
+
 export function upsertMessage(list: MessageView[], m: MessageView): MessageView[] {
   const idx = list.findIndex((x) => x.id === m.id);
   if (idx >= 0) {
@@ -366,10 +395,11 @@ export function upsertMessage(list: MessageView[], m: MessageView): MessageView[
     if (selected === list[idx]) return list;
     const next = [...list];
     next[idx] = selected;
+    next.sort(compareMessages);
     return next;
   }
   const next = [...list, m];
-  next.sort((a, b) => a.seq - b.seq);
+  next.sort(compareMessages);
   return next;
 }
 
@@ -668,7 +698,7 @@ export function applyRefreshed(
       : m;
   };
   const ids = new Set([...cached.map((m) => m.id), ...incoming.filter((m) => m.conversation_id === convId).map((m) => m.id)]);
-  const list = [...ids].map((id) => withReply(byId.get(id)!)).sort((a, b) => a.seq - b.seq);
+  const list = [...ids].map((id) => withReply(byId.get(id)!)).sort(compareMessages);
   // 服务端消息回显到达后，清除对应的本机待补传回复与重复审批条目（零重复气泡）
   const convIncoming = incoming.filter((m) => m.conversation_id === convId && !m.id.startsWith("client:"));
   let localPendingReplies = s.localPendingReplies;

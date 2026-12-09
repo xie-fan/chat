@@ -1354,3 +1354,169 @@ async fn unknown_api_is_json_404_with_cors() {
     assert!(pre.status().is_success(), "预检应放行: {}", pre.status());
     assert!(pre.headers().contains_key("access-control-allow-origin"));
 }
+
+#[tokio::test]
+async fn ws_request_id_correlation_on_sync_and_send() {
+    let base = spawn().await;
+    let a = register(&base, &format!("req_a_{}", uniq())).await;
+    let b = register(&base, &format!("req_b_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let conv = dm_conv(&base, &a).await;
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+
+    // send_message with request_id → echoed on message_ack
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-req-1",
+            "request_id": "req-send-1",
+            "content": "hello correlated"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack = next_of(&mut sa, "message_ack").await;
+    assert_eq!(ack["client_msg_id"], "cm-req-1");
+    assert_eq!(ack["request_id"], "req-send-1");
+
+    // send_message without request_id → backward-compatible, omits request_id
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-req-2",
+            "content": "hello legacy"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack2 = next_of(&mut sa, "message_ack").await;
+    assert_eq!(ack2["client_msg_id"], "cm-req-2");
+    assert!(ack2.get("request_id").is_none());
+
+    // send_message error with request_id → echoed on error frame
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-bad",
+            "request_id": "req-send-err",
+            "content": ""
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let send_err = next_of(&mut sa, "error").await;
+    assert_eq!(send_err["client_msg_id"], "cm-bad");
+    assert_eq!(send_err["request_id"], "req-send-err");
+
+    // sync with request_id → echoed on sync_messages
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "sync",
+            "conversation_id": conv,
+            "last_seq": 0,
+            "request_id": "req-sync-1"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sync = next_of(&mut sa, "sync_messages").await;
+    assert_eq!(sync["conversation_id"], conv);
+    assert_eq!(sync["request_id"], "req-sync-1");
+    assert_eq!(sync["messages"].as_array().unwrap().len(), 2);
+
+    // sync without request_id → backward-compatible, omits request_id
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "sync",
+            "conversation_id": conv,
+            "last_seq": 1
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sync2 = next_of(&mut sa, "sync_messages").await;
+    assert_eq!(sync2["conversation_id"], conv);
+    assert!(sync2.get("request_id").is_none());
+    assert_eq!(sync2["messages"].as_array().unwrap().len(), 1);
+
+    // sync error on non-member conversation → echoes request_id and conversation_id
+    let foreign_conv = uuid::Uuid::new_v4().to_string();
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "sync",
+            "conversation_id": foreign_conv,
+            "last_seq": 0,
+            "request_id": "req-sync-err"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sync_err = next_of(&mut sa, "error").await;
+    assert_eq!(sync_err["code"], "forbidden");
+    assert_eq!(sync_err["request_id"], "req-sync-err");
+    assert_eq!(sync_err["conversation_id"], foreign_conv);
+}
+
+#[tokio::test]
+async fn ws_full_conn_queue_marks_stalled_and_closes_socket() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_t_stall_{}", uniq())).await;
+    let a = register(&base, &format!("stall_{}", uniq())).await;
+    let uid = uuid::Uuid::parse_str(&a.id).unwrap();
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+
+    // Fill the outbound queue to capacity via Conn::tx without marking stalled yet,
+    // then trigger a direct control reply (Ping -> Pong) to verify try_send_direct
+    // marks stalled and closes the session.
+    let stalled_flag = {
+        let user_conns = st.conns.get(&uid).expect("user connection registered");
+        let entry = user_conns.iter().next().expect("conn entry");
+        let tx = entry.value().tx.clone();
+        let stalled = entry.value().stalled.clone();
+        for _ in 0..chat_server::state::CONN_QUEUE {
+            let _ = tx.try_send(chat_server::state::ConnMsg::Frame(
+                r#"{"type":"pong"}"#.to_string(),
+            ));
+        }
+        stalled
+    };
+
+    // Send a direct control request while outbound queue is saturated
+    let _ = sa
+        .send(WsMsg::Text(json!({"type": "ping"}).to_string().into()))
+        .await;
+
+    // Connection should be marked stalled and unregistered promptly
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if stalled_flag.load(std::sync::atomic::Ordering::Relaxed) && !st.is_online(uid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stalled connection should close and unregister");
+}
