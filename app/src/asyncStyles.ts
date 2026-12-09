@@ -6,23 +6,28 @@ export type AsyncStyleWaitResult =
 
 interface ResourceTimingLike {
   responseStatus?: number;
+  responseEnd?: number;
 }
 
-function hasHttpErrorTiming(link: HTMLLinkElement, perf?: Performance): boolean {
+function hasFailedResourceTiming(link: HTMLLinkElement, perf?: Performance): boolean {
   if (!perf || typeof perf.getEntriesByName !== "function" || !link.href) return false;
-  const entries = perf.getEntriesByName(link.href) as unknown as ResourceTimingLike[];
+  const entries = perf.getEntriesByName(link.href, "resource") as unknown as ResourceTimingLike[];
   if (entries.length === 0) return false;
   const latest = entries[entries.length - 1];
-  return typeof latest?.responseStatus === "number" && latest.responseStatus >= 400;
+  if (typeof latest?.responseStatus === "number") {
+    return latest.responseStatus === 0 || latest.responseStatus >= 400;
+  }
+  return !link.sheet && (typeof latest?.responseEnd !== "number" || latest.responseEnd > 0);
 }
 
 /**
  * Waits for any non-blocking production entry stylesheets (`link[data-async-css]`)
  * to load and activate (`media = "all"`) before React replaces `#startup`.
  *
- * Uses a bounded timeout (and immediate HTTP >= 400 timing detection when available)
- * so an entry stylesheet that failed before `startup.js` / React attached listeners
- * never leaves `#startup` hanging indefinitely.
+ * Detects already-failed stylesheets via `data-async-css-error`, completed
+ * `PerformanceResourceTiming` entries (HTTP >= 400 / network error / completed
+ * without a sheet), `document.readyState === "complete"` / `window` `"load"`
+ * with `!link.sheet`, and a bounded fallback timeout so `#startup` never hangs.
  */
 export function waitForAsyncStyles(
   doc: Document = document,
@@ -32,20 +37,22 @@ export function waitForAsyncStyles(
   const allLinks = Array.from(
     doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][data-async-css]'),
   );
+  const isDocComplete = doc.readyState === "complete";
   const failedSet = new Set<HTMLLinkElement>();
   const pendingSet = new Set<HTMLLinkElement>();
 
   for (const link of allLinks) {
+    if (link.media === "all") continue;
     const isReloading = link.hasAttribute("data-async-css-reloading");
     if (
       link.hasAttribute("data-async-css-error") ||
-      (!isReloading && hasHttpErrorTiming(link, perf))
+      (!isReloading &&
+        (hasFailedResourceTiming(link, perf) || (isDocComplete && !link.sheet)))
     ) {
       link.setAttribute("data-async-css-error", "1");
       failedSet.add(link);
       continue;
     }
-    if (link.media === "all") continue;
     if (link.sheet) {
       link.removeAttribute("data-async-css-error");
       link.removeAttribute("data-async-css-reloading");
@@ -66,9 +73,13 @@ export function waitForAsyncStyles(
 
   return new Promise((resolve) => {
     let settled = false;
+    const win = doc.defaultView;
     const listeners: Array<{ link: HTMLLinkElement; onLoad: () => void; onError: () => void }> = [];
 
     const cleanup = () => {
+      if (win && typeof win.removeEventListener === "function") {
+        win.removeEventListener("load", onWindowLoad);
+      }
       for (const { link, onLoad, onError } of listeners) {
         link.removeEventListener("load", onLoad);
         link.removeEventListener("error", onError);
@@ -91,6 +102,27 @@ export function waitForAsyncStyles(
         finish({ ok: false, reason: "error", failedLinks: Array.from(failedSet) });
       }
     };
+
+    const onWindowLoad = () => {
+      for (const link of Array.from(pendingSet)) {
+        if (link.hasAttribute("data-async-css-reloading")) continue;
+        if (link.sheet || link.media === "all") {
+          link.removeAttribute("data-async-css-error");
+          link.media = "all";
+          pendingSet.delete(link);
+          failedSet.delete(link);
+        } else {
+          link.setAttribute("data-async-css-error", "1");
+          pendingSet.delete(link);
+          failedSet.add(link);
+        }
+      }
+      checkDone();
+    };
+
+    if (!isDocComplete && win && typeof win.addEventListener === "function") {
+      win.addEventListener("load", onWindowLoad, { once: true });
+    }
 
     const timer = setTimeout(() => {
       const unresolved = Array.from(new Set([...failedSet, ...pendingSet]));

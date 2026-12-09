@@ -61,6 +61,7 @@ it("keeps inline critical CSS well under the 14 KB gzipped budget and covers the
 });
 
 it("activates non-blocking async stylesheets via startup.js without inline event handlers", () => {
+  const readyStateSpy = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
   const link = document.createElement("link");
   link.rel = "stylesheet";
   link.href = "/assets/index-test.css";
@@ -74,12 +75,14 @@ it("activates non-blocking async stylesheets via startup.js without inline event
     link.dispatchEvent(new Event("load"));
     expect(link.media).toBe("all");
   } finally {
+    readyStateSpy.mockRestore();
     link.remove();
   }
 });
 
 it("waits for slow async entry stylesheets past 5s without resolving early, then activates media=all on load", async () => {
   vi.useFakeTimers();
+  const readyStateSpy = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
   try {
     // No pending async links -> resolves ok immediately
     await expect(waitForAsyncStyles(document)).resolves.toEqual({ ok: true });
@@ -109,12 +112,14 @@ it("waits for slow async entry stylesheets past 5s without resolving early, then
       link.remove();
     }
   } finally {
+    readyStateSpy.mockRestore();
     vi.useRealTimers();
   }
 });
 
 it("provides a bounded retryable failure state when entry CSS fails BEFORE startup.js executes", async () => {
   vi.useFakeTimers();
+  const readyStateSpy = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
   const root = document.createElement("div");
   root.id = "root";
   const startup = document.createElement("div");
@@ -189,6 +194,7 @@ it("provides a bounded retryable failure state when entry CSS fails BEFORE start
     expect(mount).toHaveBeenCalledTimes(1);
     freshLink?.remove();
   } finally {
+    readyStateSpy.mockRestore();
     link.remove();
     root.remove();
     vi.useRealTimers();
@@ -235,8 +241,105 @@ it("immediately enters retryable failure state when resource timing reports HTTP
   }
 });
 
+it("detects pre-listener CSS failure immediately on document.readyState === complete, window load, or completed resource timing without responseStatus", async () => {
+  const root = document.createElement("div");
+  root.id = "root";
+  const startup = document.createElement("div");
+  startup.id = "startup";
+  startup.textContent = "正在启动 Chat…";
+  root.appendChild(startup);
+  document.body.appendChild(root);
+
+  // Case 1: completed resource timing entry without responseStatus (e.g. WebKit / network error)
+  const link1 = document.createElement("link");
+  link1.rel = "stylesheet";
+  link1.href = "/assets/index-neterr.css";
+  link1.media = "print";
+  link1.setAttribute("data-async-css", "");
+  document.head.appendChild(link1);
+
+  const interactiveSpy1 = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
+  try {
+    const fakePerf = {
+      getEntriesByName: (name: string, type?: string) =>
+        name === link1.href && type === "resource" ? [{ responseEnd: 42 }] : [],
+    } as unknown as Performance;
+    const res1 = await waitForAsyncStyles(document, 60_000, fakePerf);
+    expect(res1.ok).toBe(false);
+    if (!res1.ok) {
+      expect(res1.reason).toBe("error");
+      expect(res1.failedLinks).toContain(link1);
+    }
+  } finally {
+    interactiveSpy1.mockRestore();
+    link1.remove();
+  }
+
+  // Case 2: document.readyState is already "complete" and !link.sheet -> settles immediately
+  const link2 = document.createElement("link");
+  link2.rel = "stylesheet";
+  link2.href = "/assets/index-complete-fail.css";
+  link2.media = "print";
+  link2.setAttribute("data-async-css", "");
+  document.head.appendChild(link2);
+
+  const readyStateSpy = vi.spyOn(document, "readyState", "get").mockReturnValue("complete");
+  try {
+    const mount = vi.fn();
+    await mountWithAsyncStyles(mount, { doc: document, timeoutMs: 60_000 });
+    expect(mount).not.toHaveBeenCalled();
+    expect(link2.getAttribute("data-async-css-error")).toBe("1");
+    expect(document.querySelector('[data-testid="startup-css-error"]')?.textContent).toContain(
+      "启动样式加载失败",
+    );
+
+    // Clicking Retry while readyState is still "complete" must NOT immediately fail the fresh reloading link
+    const retryBtn = document.querySelector<HTMLButtonElement>('[data-testid="startup-retry"]');
+    retryBtn!.click();
+    const freshLink = document.head.querySelector<HTMLLinkElement>(
+      'link[rel="stylesheet"][data-async-css]',
+    );
+    expect(freshLink).toBeTruthy();
+    expect(freshLink).not.toBe(link2);
+    expect(freshLink!.hasAttribute("data-async-css-error")).toBe(false);
+    freshLink!.dispatchEvent(new Event("load"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledTimes(1);
+    freshLink?.remove();
+  } finally {
+    readyStateSpy.mockRestore();
+    link2.remove();
+  }
+
+  // Case 3: window "load" fires while link still has !link.sheet -> settles immediately without waiting for timeout
+  const link3 = document.createElement("link");
+  link3.rel = "stylesheet";
+  link3.href = "/assets/index-winload-fail.css";
+  link3.media = "print";
+  link3.setAttribute("data-async-css", "");
+  document.head.appendChild(link3);
+
+  const interactiveSpy3 = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
+  try {
+    const waitPromise = waitForAsyncStyles(document, 60_000);
+    window.dispatchEvent(new Event("load"));
+    const res3 = await waitPromise;
+    expect(res3.ok).toBe(false);
+    if (!res3.ok) {
+      expect(res3.reason).toBe("error");
+      expect(res3.failedLinks).toContain(link3);
+    }
+  } finally {
+    interactiveSpy3.mockRestore();
+    link3.remove();
+    root.remove();
+  }
+});
+
 it("auto-mounts if a very slow stylesheet finishes loading after the bounded timeout UI is shown", async () => {
   vi.useFakeTimers();
+  const readyStateSpy = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
   const root = document.createElement("div");
   root.id = "root";
   const startup = document.createElement("div");
@@ -269,6 +372,7 @@ it("auto-mounts if a very slow stylesheet finishes loading after the bounded tim
     expect(link.media).toBe("all");
     expect(mount).toHaveBeenCalledTimes(1);
   } finally {
+    readyStateSpy.mockRestore();
     link.remove();
     root.remove();
     vi.useRealTimers();
