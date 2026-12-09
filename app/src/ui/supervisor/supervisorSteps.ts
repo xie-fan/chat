@@ -57,11 +57,14 @@ export function buildNormalizedSteps(opts: {
   events?: BrainEventView[] | null;
   liveTrail?: SupervisorActivityState[] | null;
   activeActivity?: SupervisorActivityState | null;
+  /** 仅当该轮最终结果已由对应的聊天消息气泡展示时，才对 final_text 去重 */
+  hasReplyMessage?: boolean;
 }): NormalizedExecutionStep[] {
   const run = opts.run ?? null;
   const rawEvents = opts.events ?? run?.events ?? [];
   const liveTrail = opts.liveTrail ?? [];
   const activeActivity = opts.activeActivity ?? null;
+  const hasReplyMessage = Boolean(opts.hasReplyMessage);
   const trimmedFinal = (run?.final_text ?? "").trim();
 
   type RawStep = {
@@ -80,7 +83,8 @@ export function buildNormalizedSteps(opts: {
     for (const ev of sorted) {
       if (ev.kind === "final_text") {
         const evText = String(ev.payload?.text ?? "").trim();
-        if (!evText || (trimmedFinal && evText === trimmedFinal)) continue;
+        if (!evText) continue;
+        if (hasReplyMessage && trimmedFinal && evText === trimmedFinal) continue;
       }
       const tsMs = brainEventTsMs(ev);
       if (ev.kind === "thought") {
@@ -104,20 +108,23 @@ export function buildNormalizedSteps(opts: {
         }
         continue;
       }
-      const mainText = String(
+      const fullText = String(
         ev.payload?.label ??
           ev.payload?.tool ??
           ev.payload?.error ??
           ev.payload?.text ??
           JSON.stringify(ev.payload),
-      )
-        .trim()
-        .slice(0, 260);
+      ).trim();
+      const mainText = fullText.slice(0, 260);
       if (!mainText) continue;
       const rawDetail =
         typeof ev.payload?.detail === "string" ? ev.payload.detail.trim() : "";
       const detail =
-        rawDetail && rawDetail !== mainText ? rawDetail.slice(0, 320) : undefined;
+        rawDetail && rawDetail !== mainText
+          ? rawDetail.slice(0, 320)
+          : ev.kind === "final_text" && fullText.length > 260
+            ? fullText.slice(0, 1200)
+            : undefined;
       items.push({
         key: `ev-${ev.id}-${ev.seq}`,
         kind: ev.kind,
@@ -141,6 +148,25 @@ export function buildNormalizedSteps(opts: {
         tsMs: Number.isFinite(step.ts) ? step.ts : null,
       });
     });
+  }
+
+  // 若该轮未对应聊天回复消息（如不发消息的定时巡检），确保展开后能看到最终结果
+  if (!hasReplyMessage && trimmedFinal) {
+    const finalPrefix = trimmedFinal.slice(0, 260);
+    const hasFinalStep = items.some(
+      (it) => it.kind === "final_text" && it.label === finalPrefix,
+    );
+    if (!hasFinalStep) {
+      const endMs = run?.finished_at ? Date.parse(run.finished_at) : NaN;
+      items.push({
+        key: `final-${run?.id ?? "run"}`,
+        kind: "final_text",
+        label: finalPrefix,
+        detail: trimmedFinal.length > 260 ? trimmedFinal.slice(0, 1200) : undefined,
+        isError: false,
+        tsMs: Number.isFinite(endMs) ? endMs : null,
+      });
+    }
   }
 
   // 若当前仍有实时活动且尚未体现在最后一条步骤中（例如未落库的思考片段），补充为最新步骤
@@ -220,23 +246,42 @@ export function matchBrainRunsToMessages(
   const claimedSupMsgIds = new Set<string>();
   const isSupMessage = (m: MessageView) =>
     supervisorBotIds.has(m.sender_id) && m.kind !== "supervisor_approval";
+  const matchesRunSupervisor = (m: MessageView, run: BrainRunDetailView) => {
+    if (!isSupMessage(m)) return false;
+    if (run.supervisor_bot_id && m.sender_id !== run.supervisor_bot_id) return false;
+    return true;
+  };
 
   for (let i = 0; i < settled.length; i++) {
     const run = settled[i];
-    const nextRunStartMs =
-      i + 1 < settled.length ? Date.parse(settled[i + 1].started_at) : Number.POSITIVE_INFINITY;
+    let nextRunStartMs = Number.POSITIVE_INFINITY;
+    for (let j = i + 1; j < settled.length; j++) {
+      const cand = settled[j];
+      if (
+        run.supervisor_bot_id &&
+        cand.supervisor_bot_id &&
+        cand.supervisor_bot_id !== run.supervisor_bot_id
+      ) {
+        continue;
+      }
+      const candStart = Date.parse(cand.started_at);
+      if (Number.isFinite(candStart)) {
+        nextRunStartMs = candStart;
+        break;
+      }
+    }
     const runStartMs = Date.parse(run.started_at);
     const runEndMs = run.finished_at ? Date.parse(run.finished_at) : runStartMs;
     const trimmedFinal = (run.final_text ?? "").trim();
 
     let targetSupMsg: MessageView | undefined;
 
-    // 1. 精确匹配 reply_to_id === source_server_msg_id
+    // 1. 精确匹配 reply_to_id === source_server_msg_id（群聊多主管场景下同时核对主管身份）
     if (run.source_server_msg_id) {
       targetSupMsg = messages.find(
         (m) =>
           !claimedSupMsgIds.has(m.id) &&
-          isSupMessage(m) &&
+          matchesRunSupervisor(m, run) &&
           m.reply_to_id === run.source_server_msg_id,
       );
     }
@@ -245,7 +290,7 @@ export function matchBrainRunsToMessages(
     if (!targetSupMsg && trimmedFinal) {
       const prefix = trimmedFinal.slice(0, 80);
       targetSupMsg = messages.find((m) => {
-        if (claimedSupMsgIds.has(m.id) || !isSupMessage(m)) return false;
+        if (claimedSupMsgIds.has(m.id) || !matchesRunSupervisor(m, run)) return false;
         const c = (m.content ?? "").trim();
         if (!c) return false;
         const mMs = Date.parse(m.created_at);
@@ -256,14 +301,14 @@ export function matchBrainRunsToMessages(
       });
     }
 
-    // 3. 时间窗口匹配：落在该轮开始后、下一轮开始前（且在结束 +120s 内）的首条主管回复
+    // 3. 时间窗口匹配：落在该轮开始后、同一主管下一轮开始前（且在结束 +120s 内）的首条主管回复
     if (!targetSupMsg && Number.isFinite(runStartMs)) {
       const upper = Math.min(
         nextRunStartMs,
         (Number.isFinite(runEndMs) ? runEndMs : runStartMs) + 120_000,
       );
       targetSupMsg = messages.find((m) => {
-        if (claimedSupMsgIds.has(m.id) || !isSupMessage(m)) return false;
+        if (claimedSupMsgIds.has(m.id) || !matchesRunSupervisor(m, run)) return false;
         const mMs = Date.parse(m.created_at);
         return Number.isFinite(mMs) && mMs >= runStartMs - 2_000 && mMs <= upper;
       });
@@ -288,8 +333,13 @@ export function matchBrainRunsToMessages(
       }
     }
 
-    // 5. 兜底：若为最新一轮且有步骤或错误，挂在消息流末尾
-    if (i === settled.length - 1 && ((run.events?.length ?? 0) > 0 || run.error_text)) {
+    // 5. 兜底：无匹配回复消息且无触发消息（例如静默定时巡检），全部保留在尾部供回看
+    if (
+      (run.events?.length ?? 0) > 0 ||
+      Boolean(run.error_text) ||
+      Boolean(trimmedFinal) ||
+      run.trigger_kind !== "chat_message"
+    ) {
       trailing.push(run);
     }
   }

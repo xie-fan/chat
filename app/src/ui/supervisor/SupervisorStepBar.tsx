@@ -27,6 +27,8 @@ export interface SupervisorStepBarProps {
   compactError?: boolean;
   /** 放在消息流内已完成回复上方时启用更紧凑的内联外边距 */
   inline?: boolean;
+  /** 仅当该轮最终结果已由紧邻的聊天消息气泡展示时为 true（避免重复展示 final_text） */
+  hasReplyMessage?: boolean;
   loadingSteps?: boolean;
   cancelling?: boolean;
   onCancel?: () => void;
@@ -48,6 +50,7 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
   liveTrail = null,
   compactError = false,
   inline = false,
+  hasReplyMessage = false,
   loadingSteps = false,
   cancelling = false,
   onCancel,
@@ -118,8 +121,9 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
         events,
         liveTrail,
         activeActivity: isLive ? activity : null,
+        hasReplyMessage,
       }),
-    [run, events, liveTrail, isLive, activity],
+    [run, events, liveTrail, isLive, activity, hasReplyMessage],
   );
 
   const stMeta = brainStatusMeta(runStatus);

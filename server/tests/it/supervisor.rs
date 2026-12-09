@@ -927,3 +927,88 @@ async fn sup_group_trigger_policy_and_bot_antiloop() {
         .unwrap();
     recv_none(&mut ws2, "supervisor_inbox_msg", 250).await;
 }
+
+#[tokio::test]
+async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() {
+    let base = spawn().await;
+    let owner = register(&base, &format!("supt_{}", uniq())).await;
+    let (host_id, _inst, _tok, mut hws) =
+        pair_and_connect_host(&base, &owner, "BoxTimeout", &["host_first_v1"]).await;
+    let _init_sync = recv_type(&mut hws, "supervisor_config_sync").await;
+
+    // 1. Create rejects non-integer / out-of-range timeout_secs
+    for bad in [json!("900"), json!(300.5), json!(true), json!(null), json!(9), json!(3601)] {
+        let r = http()
+            .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
+            .header("authorization", authz(&owner.access))
+            .json(&json!({
+                "username": format!("st_{}", &uniq()[..8]),
+                "driver_kind": "acp_cli",
+                "driver_config": { "timeout_secs": bad },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "create should reject timeout_secs={bad}"
+        );
+    }
+
+    // 2. Create with valid integer succeeds & syncs driver_config.timeout_secs to host
+    let uname = format!("st_{}", &uniq()[..8]);
+    let created: Value = http()
+        .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({
+            "username": uname,
+            "driver_kind": "acp_cli",
+            "driver_config": { "timeout_secs": 420 },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = created["supervisor"]["bot_user_id"].as_str().unwrap();
+    let create_sync = recv_type(&mut hws, "supervisor_config_sync").await;
+    assert_eq!(create_sync["supervisor"]["driver_config"]["timeout_secs"], 420);
+
+    // 3. Patch rejects string/float/out-of-range timeout_secs
+    for bad in [json!("900"), json!(900.5), json!(5), json!(4000)] {
+        let r = http()
+            .patch(format!("{base}/v1/supervisors/{bot_id}"))
+            .header("authorization", authz(&owner.access))
+            .json(&json!({ "driver_config": { "timeout_secs": bad } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "patch should reject timeout_secs={bad}"
+        );
+    }
+
+    // 4. Patch with valid integer saves and pushes supervisor_config_sync with new timeout_secs
+    let patched: Value = http()
+        .patch(format!("{base}/v1/supervisors/{bot_id}"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({ "driver_config": { "timeout_secs": 900 } }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["driver_config"]["timeout_secs"], 900);
+    let patch_sync = recv_type(&mut hws, "supervisor_config_sync").await;
+    assert_eq!(patch_sync["supervisor"]["driver_config"]["timeout_secs"], 900);
+}
+

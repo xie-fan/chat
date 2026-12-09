@@ -74,10 +74,15 @@ fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -
             validate_http_url(u, allow_private)?;
         }
     }
-    if let Some(t) = cfg.get("timeout_secs").and_then(Value::as_i64) {
+    if let Some(raw_timeout) = cfg.get("timeout_secs") {
+        let Some(t) = raw_timeout.as_i64() else {
+            return Err(AppError::bad_request(
+                "driver_config.timeout_secs must be an integer in 10..=3600",
+            ));
+        };
         if !(10..=3600).contains(&t) {
             return Err(AppError::bad_request(
-                "driver_config.timeout_secs must be 10..=3600",
+                "driver_config.timeout_secs must be an integer in 10..=3600",
             ));
         }
     }
@@ -987,3 +992,48 @@ async fn resolve_approval(
     );
     Ok((StatusCode::OK, Json(appr.for_role(Some(role)))).into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_driver_config_requires_integer_timeout_secs_in_range() {
+        // Omitted timeout_secs is allowed (host falls back to 600s default).
+        assert!(validate_driver_config("acp_cli", &json!({}), false).is_ok());
+
+        // Valid integer boundary and normal values.
+        for valid in [10, 300, 600, 900, 3600] {
+            assert!(
+                validate_driver_config("acp_cli", &json!({ "timeout_secs": valid }), false).is_ok(),
+                "expected {valid} to be accepted"
+            );
+        }
+
+        // Out-of-range integers must be rejected.
+        for oob in [-1, 0, 9, 3601, 99999] {
+            assert!(
+                validate_driver_config("acp_cli", &json!({ "timeout_secs": oob }), false).is_err(),
+                "expected out-of-range {oob} to be rejected"
+            );
+        }
+
+        // Non-integer JSON values (string, float, bool, null, object, array) must be rejected.
+        for bad in [
+            json!("300"),
+            json!("900"),
+            json!(300.5),
+            json!(600.0),
+            json!(true),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(
+                validate_driver_config("acp_cli", &json!({ "timeout_secs": bad }), false).is_err(),
+                "expected non-integer {bad} to be rejected"
+            );
+        }
+    }
+}
+

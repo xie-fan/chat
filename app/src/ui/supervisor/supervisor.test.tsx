@@ -387,7 +387,7 @@ describe("SupervisorStepBar", () => {
       ],
     };
     const el = await mount(
-      <SupervisorStepBar supervisorName="14X 主管" run={completedRun} inline />,
+      <SupervisorStepBar supervisorName="14X 主管" run={completedRun} inline hasReplyMessage />,
     );
     const bar = el.querySelector('[data-testid="supervisor-step-bar"]')!;
     expect(bar.textContent).toContain("已完成");
@@ -497,6 +497,159 @@ describe("SupervisorStepBar", () => {
     );
     expect(matched.beforeMessage["m-sup-1"]?.map((r) => r.id)).toEqual(["br-a"]);
     expect(matched.afterMessage["m-user-2"]?.map((r) => r.id)).toEqual(["br-b"]);
+  });
+
+  it("keeps final_text visible when run has no chat reply message (silent scheduled patrol)", async () => {
+    const silentRun = {
+      id: "br-sched-1",
+      conversation_id: "conv-1",
+      trigger_kind: "schedule",
+      status: "completed",
+      resumed: false,
+      model: "test-model",
+      thinking_requested: "",
+      thinking_actual: "",
+      final_text: "定时巡检正常：所有服务在线",
+      started_at: "2026-12-06T07:00:00Z",
+      finished_at: "2026-12-06T07:00:05Z",
+      events: [
+        {
+          id: 10,
+          run_id: "br-sched-1",
+          conversation_id: "conv-1",
+          seq: 1,
+          kind: "step",
+          payload: { label: "检查服务健康状态" },
+          created_at: "2026-12-06T07:00:02Z",
+        },
+        {
+          id: 11,
+          run_id: "br-sched-1",
+          conversation_id: "conv-1",
+          seq: 2,
+          kind: "final_text",
+          payload: { text: "定时巡检正常：所有服务在线" },
+          created_at: "2026-12-06T07:00:05Z",
+        },
+      ],
+    };
+    const el = await mount(
+      <SupervisorStepBar supervisorName="14X 主管" run={silentRun} hasReplyMessage={false} />,
+    );
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-testid="supervisor-step-trigger"]')!.click();
+    });
+    const panel = el.querySelector('[data-testid="supervisor-step-panel"]')!;
+    expect(panel.textContent).toContain("检查服务健康状态");
+    expect(panel.textContent).toContain("定时巡检正常：所有服务在线");
+  });
+
+  it("matches runs per supervisor in multi-supervisor group chat and retains multiple silent scheduled runs", () => {
+    const matchedGroup = matchBrainRunsToMessages(
+      [
+        {
+          id: "br-sup-a-cancelled",
+          conversation_id: "conv-grp",
+          supervisor_bot_id: "sup-a",
+          trigger_kind: "chat_message",
+          source_server_msg_id: "m-trigger",
+          status: "cancelled",
+          resumed: false,
+          model: "m",
+          thinking_requested: "",
+          thinking_actual: "",
+          started_at: "2026-12-06T08:00:01Z",
+          finished_at: "2026-12-06T08:00:02Z",
+        },
+        {
+          id: "br-sup-b-ok",
+          conversation_id: "conv-grp",
+          supervisor_bot_id: "sup-b",
+          trigger_kind: "chat_message",
+          source_server_msg_id: "m-trigger",
+          status: "completed",
+          resumed: false,
+          model: "m",
+          thinking_requested: "",
+          thinking_actual: "",
+          final_text: "B 已完成",
+          started_at: "2026-12-06T08:00:01Z",
+          finished_at: "2026-12-06T08:00:05Z",
+        },
+      ],
+      [
+        {
+          id: "m-trigger",
+          conversation_id: "conv-grp",
+          seq: 1,
+          sender_id: "u1",
+          sender_username: "alice",
+          sender_name: "Alice",
+          kind: "text",
+          content: "@supA @supB 检查一下",
+          attachment: null,
+          mentions: [],
+          created_at: "2026-12-06T08:00:00Z",
+        },
+        {
+          id: "m-reply-b",
+          conversation_id: "conv-grp",
+          seq: 2,
+          sender_id: "sup-b",
+          sender_username: "sup_b",
+          sender_name: "主管 B",
+          kind: "text",
+          content: "B 已完成",
+          attachment: null,
+          reply_to_id: "m-trigger",
+          mentions: [],
+          created_at: "2026-12-06T08:00:05Z",
+        },
+      ],
+      new Set(["sup-a", "sup-b"]),
+    );
+    // A 被取消且没有回复，必须挂在触发消息下方，绝不能错挂到 B 的回复上
+    expect(matchedGroup.beforeMessage["m-reply-b"]?.map((r) => r.id)).toEqual(["br-sup-b-ok"]);
+    expect(matchedGroup.afterMessage["m-trigger"]?.map((r) => r.id)).toEqual([
+      "br-sup-a-cancelled",
+    ]);
+
+    // 连续两次静默定时巡检（无回复消息、无触发消息），两条都必须保留在 trailing 中
+    const matchedSched = matchBrainRunsToMessages(
+      [
+        {
+          id: "br-patrol-1",
+          conversation_id: "conv-1",
+          supervisor_bot_id: "sup-1",
+          trigger_kind: "schedule",
+          status: "completed",
+          resumed: false,
+          model: "m",
+          thinking_requested: "",
+          thinking_actual: "",
+          final_text: "巡检 #1 正常",
+          started_at: "2026-12-06T09:00:00Z",
+          finished_at: "2026-12-06T09:00:04Z",
+        },
+        {
+          id: "br-patrol-2",
+          conversation_id: "conv-1",
+          supervisor_bot_id: "sup-1",
+          trigger_kind: "schedule",
+          status: "completed",
+          resumed: true,
+          model: "m",
+          thinking_requested: "",
+          thinking_actual: "",
+          final_text: "巡检 #2 正常",
+          started_at: "2026-12-06T10:00:00Z",
+          finished_at: "2026-12-06T10:00:04Z",
+        },
+      ],
+      [],
+      new Set(["sup-1"]),
+    );
+    expect(matchedSched.trailing.map((r) => r.id)).toEqual(["br-patrol-1", "br-patrol-2"]);
   });
 });
 

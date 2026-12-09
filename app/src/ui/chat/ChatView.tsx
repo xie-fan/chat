@@ -45,6 +45,7 @@ import type {
   MemberView,
   MessageView,
   SupervisorSummaryView,
+  SupervisorView,
   PinEntry,
   ReplyPreview,
   SubagentRefView,
@@ -479,43 +480,139 @@ export default function ChatView() {
 
   const [cancellingBrain, setCancellingBrain] = useState(false);
   const [starterSummary, setStarterSummary] = useState<SupervisorSummaryView | null>(null);
-  const [convBrainRuns, setConvBrainRuns] = useState<BrainRunDetailView[]>([]);
+  const [convBrainRunsByConv, setConvBrainRunsByConv] = useState<
+    Record<string, BrainRunDetailView[]>
+  >({});
   const [brainRunsLoading, setBrainRunsLoading] = useState(false);
+  const brainRunsReqSeqRef = useRef<Record<string, number>>({});
+  const activeConvIdRef = useRef<string | null>(activeConvObj?.id ?? null);
+  activeConvIdRef.current = activeConvObj?.id ?? null;
   const prevActiveRunIdRef = useRef<string | null>(null);
   const activeConvMsgCount = activeConvObj ? (s.messages[activeConvObj.id]?.length ?? 0) : 0;
+
+  const convSupervisors = useMemo(() => {
+    if (!activeConvObj) return [] as SupervisorView[];
+    if (activeConvObj.kind === "dm" && activeConvObj.peer) {
+      const found = s.supervisors.find((x) => x.bot_user_id === activeConvObj.peer!.id);
+      return found ? [found] : [];
+    }
+    const byBot = new Map<string, SupervisorView>();
+    for (const m of members) {
+      const sup = s.supervisors.find((x) => x.bot_user_id === m.user.id);
+      if (sup) byBot.set(sup.bot_user_id, sup);
+    }
+    if (byBot.size === 0 && activeSupervisor) {
+      byBot.set(activeSupervisor.bot_user_id, activeSupervisor);
+    }
+    return Array.from(byBot.values());
+  }, [
+    activeConvObj?.id,
+    activeConvObj?.kind,
+    activeConvObj?.peer?.id,
+    members,
+    s.supervisors,
+    activeSupervisor,
+  ]);
+
+  const localSupervisorBotId = useMemo(
+    () =>
+      s.acpHosts.find((h) => isLocalAcpHost(h.id))?.supervisor?.bot_user_id ??
+      (activeSupervisor && isLocalAcpHost(activeSupervisor.host_id)
+        ? activeSupervisor.bot_user_id
+        : null),
+    [s.acpHosts, activeSupervisor?.host_id, activeSupervisor?.bot_user_id],
+  );
 
   const refreshConvBrainRuns = useCallback(async () => {
     if (!activeConvObj || !activeConvHasSupervisor) return;
     const convId = activeConvObj.id;
-    const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
+    const reqSeq = (brainRunsReqSeqRef.current[convId] ?? 0) + 1;
+    brainRunsReqSeqRef.current[convId] = reqSeq;
     setBrainRunsLoading(true);
     try {
-      if (hostId && isLocalAcpHost(hostId)) {
-        const rows = await hostBridge.listBrainRuns(convId, 40).catch(() => []);
-        setConvBrainRuns(rows);
-      } else if (activeSupervisor && activeSupervisor.host_online) {
-        const res = await supervisors
-          .getBrainHistory(activeSupervisor.bot_user_id, {
-            conversationId: convId,
-            limit: 40,
-          })
-          .catch(() => null);
-        if (res?.runs) setConvBrainRuns(res.runs);
+      const targets = convSupervisors;
+      const fetched: BrainRunDetailView[] = [];
+      let hadSource = false;
+
+      if (targets.length > 0) {
+        const results = await Promise.all(
+          targets.map(async (sup) => {
+            if (isLocalAcpHost(sup.host_id)) {
+              hadSource = true;
+              const rows = await hostBridge.listBrainRuns(convId, 40).catch(() => []);
+              return rows.map((r) => ({
+                ...r,
+                supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
+              }));
+            }
+            if (sup.host_online) {
+              hadSource = true;
+              const res = await supervisors
+                .getBrainHistory(sup.bot_user_id, {
+                  conversationId: convId,
+                  limit: 40,
+                })
+                .catch(() => null);
+              return (res?.runs ?? []).map((r) => ({
+                ...r,
+                supervisor_bot_id: r.supervisor_bot_id ?? sup.bot_user_id,
+              }));
+            }
+            return [] as BrainRunDetailView[];
+          }),
+        );
+        for (const list of results) fetched.push(...list);
+      } else {
+        const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
+        if (hostId && isLocalAcpHost(hostId)) {
+          hadSource = true;
+          const fallbackBotId =
+            activeSupervisor?.bot_user_id ??
+            activeSupervisorHost?.supervisor?.bot_user_id ??
+            (activeConvObj.kind === "dm" ? activeConvObj.peer?.id ?? null : null);
+          const rows = await hostBridge.listBrainRuns(convId, 40).catch(() => []);
+          fetched.push(
+            ...rows.map((r) => ({
+              ...r,
+              supervisor_bot_id: r.supervisor_bot_id ?? fallbackBotId,
+            })),
+          );
+        }
+      }
+
+      if (brainRunsReqSeqRef.current[convId] !== reqSeq) return;
+      if (hadSource) {
+        const dedup = new Map<string, BrainRunDetailView>();
+        for (const r of fetched) {
+          if (r.conversation_id === convId) dedup.set(r.id, r);
+        }
+        setConvBrainRunsByConv((prev) => ({
+          ...prev,
+          [convId]: Array.from(dedup.values()),
+        }));
       }
     } finally {
-      setBrainRunsLoading(false);
+      if (
+        activeConvIdRef.current === convId &&
+        brainRunsReqSeqRef.current[convId] === reqSeq
+      ) {
+        setBrainRunsLoading(false);
+      }
     }
   }, [
     activeConvObj?.id,
+    activeConvObj?.kind,
+    activeConvObj?.peer?.id,
     activeConvHasSupervisor,
+    convSupervisors,
     activeSupervisor?.bot_user_id,
     activeSupervisor?.host_id,
-    activeSupervisor?.host_online,
     activeSupervisorHost?.id,
+    activeSupervisorHost?.supervisor?.bot_user_id,
   ]);
 
   useEffect(() => {
-    setConvBrainRuns([]);
+    setBrainRunsLoading(false);
     if (!activeConvObj || !activeConvHasSupervisor) return;
     void refreshConvBrainRuns();
   }, [activeConvObj?.id, activeConvHasSupervisor, refreshConvBrainRuns]);
@@ -534,8 +631,9 @@ export default function ChatView() {
 
   const mergedBrainRuns = useMemo(() => {
     if (!activeConvObj) return [] as BrainRunDetailView[];
+    const convRuns = convBrainRunsByConv[activeConvObj.id] ?? [];
     const map = new Map<string, BrainRunDetailView>();
-    for (const r of convBrainRuns) {
+    for (const r of convRuns) {
       if (r.conversation_id === activeConvObj.id) map.set(r.id, r);
     }
     for (const r of s.brainRuns) {
@@ -544,13 +642,21 @@ export default function ChatView() {
       map.set(r.id, {
         ...prev,
         ...r,
+        supervisor_bot_id:
+          r.supervisor_bot_id ?? prev?.supervisor_bot_id ?? localSupervisorBotId ?? undefined,
         events: s.brainEvents[r.id] ?? prev?.events ?? [],
       });
     }
     return Array.from(map.values()).sort(
       (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
     );
-  }, [activeConvObj?.id, convBrainRuns, s.brainRuns, s.brainEvents]);
+  }, [
+    activeConvObj?.id,
+    convBrainRunsByConv,
+    s.brainRuns,
+    s.brainEvents,
+    localSupervisorBotId,
+  ]);
 
   useEffect(() => {
     setCancellingBrain(false);
@@ -2447,20 +2553,32 @@ export default function ChatView() {
                 s.supervisorActivity[conv.id]?.run_id ?? null,
               )
             : { beforeMessage: {}, afterMessage: {}, trailing: [] };
-          const renderSettledRuns = (runs: BrainRunDetailView[], prefix: string) =>
+          const renderSettledRuns = (
+            runs: BrainRunDetailView[],
+            prefix: string,
+            hasReplyMessage: boolean,
+          ) =>
             !msMode && runs.length > 0
-              ? runs.map((run) => (
-                  <SupervisorStepBar
-                    key={`${prefix}-${run.id}`}
-                    supervisorName={supervisorDisplayName}
-                    run={run}
-                    events={s.brainEvents[run.id] ?? run.events}
-                    liveTrail={s.supervisorStepTrails[run.id]}
-                    inline
-                    loadingSteps={brainRunsLoading && !(run.events?.length)}
-                    onExpand={() => void refreshConvBrainRuns()}
-                  />
-                ))
+              ? runs.map((run) => {
+                  const runSupName =
+                    (run.supervisor_bot_id
+                      ? s.supervisors.find((x) => x.bot_user_id === run.supervisor_bot_id)
+                          ?.display_name
+                      : undefined) ?? supervisorDisplayName;
+                  return (
+                    <SupervisorStepBar
+                      key={`${prefix}-${run.id}`}
+                      supervisorName={runSupName}
+                      run={run}
+                      events={s.brainEvents[run.id] ?? run.events}
+                      liveTrail={s.supervisorStepTrails[run.id]}
+                      inline
+                      hasReplyMessage={hasReplyMessage}
+                      loadingSteps={brainRunsLoading && !(run.events?.length)}
+                      onExpand={() => void refreshConvBrainRuns()}
+                    />
+                  );
+                })
               : null;
           return displayMsgs.map((m, i) => {
           const mine = isOwnMessage(m, s.me?.id);
@@ -2500,7 +2618,7 @@ export default function ChatView() {
               {showTime && (
                 <div className="msg-sys">{new Date(m.created_at).toLocaleString()}</div>
               )}
-              {renderSettledRuns(matchedRuns.beforeMessage[m.id] ?? [], "brain-before")}
+              {renderSettledRuns(matchedRuns.beforeMessage[m.id] ?? [], "brain-before", true)}
               {/* MF2 多选：整行任意位置点击切换勾选——捕获阶段拦掉内层所有动作
                   （卡片/⋯/链接/附件预览/语音播放），只剩勾选切换。日期分隔条在行外不带勾选 */}
               <div
@@ -2922,7 +3040,7 @@ export default function ChatView() {
                 </div>
                 </div>
               </div>
-              {renderSettledRuns(matchedRuns.afterMessage[m.id] ?? [], "brain-after")}
+              {renderSettledRuns(matchedRuns.afterMessage[m.id] ?? [], "brain-after", false)}
             </div>
           );
           });
@@ -2989,17 +3107,25 @@ export default function ChatView() {
           );
           return (
             <>
-              {trailingRuns.map((run) => (
-                <SupervisorStepBar
-                  key={`brain-trailing-${run.id}`}
-                  supervisorName={supervisorDisplayName}
-                  run={run}
-                  events={s.brainEvents[run.id] ?? run.events}
-                  liveTrail={s.supervisorStepTrails[run.id]}
-                  loadingSteps={brainRunsLoading && !(run.events?.length)}
-                  onExpand={() => void refreshConvBrainRuns()}
-                />
-              ))}
+              {trailingRuns.map((run) => {
+                const runSupName =
+                  (run.supervisor_bot_id
+                    ? s.supervisors.find((x) => x.bot_user_id === run.supervisor_bot_id)
+                        ?.display_name
+                    : undefined) ?? supervisorDisplayName;
+                return (
+                  <SupervisorStepBar
+                    key={`brain-trailing-${run.id}`}
+                    supervisorName={runSupName}
+                    run={run}
+                    events={s.brainEvents[run.id] ?? run.events}
+                    liveTrail={s.supervisorStepTrails[run.id]}
+                    hasReplyMessage={false}
+                    loadingSteps={brainRunsLoading && !(run.events?.length)}
+                    onExpand={() => void refreshConvBrainRuns()}
+                  />
+                );
+              })}
               {act && (
                 <SupervisorStepBar
                   supervisorName={supervisorDisplayName}
