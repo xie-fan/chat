@@ -2923,6 +2923,153 @@ describe("bounded eviction caps", () => {
       expect(host.textContent).toContain("待审批");
       expect(host.textContent).not.toContain("运行中");
       expect(staleRefreshBtn!.disabled).toBe(false);
+
+      // Step 5b: Once 2nd approval is granted and run resumes with running(t3) (t3 > floor t2),
+      // incoming running(t3) must advance status back to "running".
+      const staleRefreshResumedT3 = makeLegacyRun(raceStaleRefreshRunId, "running", t3);
+      await act(async () => {
+        setState((s) => ({
+          subagentRuns: mergeSubagentRuns(s.subagentRuns, [staleRefreshResumedT3]),
+        }));
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceStaleRefreshRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+
+      // 14. Devin #4852866647 — Manual refresh (loadRunDetail) starts FIRST while run is running(t2).
+      //     Legacy WS waiting_approval(t1) triggers reconcileLegacyApproval which resolves FIRST
+      //     with waiting_approval(t1) (drawer shows "待审批"). Then approval succeeds and the
+      //     already-in-flight manual refresh resolves with a newer completed(t3) + final turn ->
+      //     drawer MUST apply the newer snapshot (show "已完成", display the final turn, and
+      //     re-enable "刷新") instead of discarding it due to request-order invalidation.
+      const raceNewerRefreshRunId = "run-legacy-newer-refresh-after-reconcile";
+      const newerRefreshRunningT2 = makeLegacyRun(raceNewerRefreshRunId, "running", t2);
+      const newerRefreshWaitingT1 = makeLegacyRun(raceNewerRefreshRunId, "waiting_approval", t1);
+      const newerRefreshCompletedT3 = makeLegacyRun(raceNewerRefreshRunId, "completed", t3, {
+        finished_at: t3,
+      });
+      const newerRefreshTurn1: AcpTurn = {
+        ...makeTurn(raceNewerRefreshRunId, 1),
+        updated_at: t1,
+      };
+      const newerRefreshApprovalTurn: AcpTurn = {
+        ...makeTurn(raceNewerRefreshRunId, 2),
+        role: "permission",
+        status: "pending",
+        payload: { text: "second approval requested" },
+        updated_at: t1,
+      };
+      const newerRefreshFinalTurn: AcpTurn = {
+        ...makeTurn(raceNewerRefreshRunId, 3),
+        payload: { text: "manual refresh completed after approval" },
+        updated_at: t3,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [newerRefreshRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: newerRefreshRunningT2,
+        turns: [newerRefreshTurn1],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={raceNewerRefreshRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceNewerRefreshRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+
+      const newerRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(newerRefreshBtn).not.toBeNull();
+      expect(newerRefreshBtn!.disabled).toBe(false);
+
+      // Prepare controlled HTTP responses in call order:
+      // 1) Foreground manual refresh loadRunDetail (in-flight, resolves SECOND with completed(t3) + final turn)
+      // 2) Background reconcileLegacyApproval (resolves FIRST with confirmed waiting_approval(t1))
+      let resolveNewerManualRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      let resolveNewerReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const newerManualRefreshPromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolveNewerManualRefresh = resolve;
+      });
+      const newerReconcilePromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolveNewerReconcile = resolve;
+      });
+      detailSpy
+        .mockReturnValueOnce(newerManualRefreshPromise)
+        .mockReturnValueOnce(newerReconcilePromise);
+
+      // Step 1: User clicks "刷新" -> starts foreground loadRunDetail (in-flight)
+      await act(async () => {
+        newerRefreshBtn!.click();
+        await Promise.resolve();
+      });
+      expect(newerRefreshBtn!.disabled).toBe(true);
+
+      // Step 2: Legacy WS delivers genuine second waiting_approval(t1) -> triggers reconcileLegacyApproval
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, raceNewerRefreshRunId, {
+            kind: "run_status",
+            run: newerRefreshWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 3: reconcileLegacyApproval resolves FIRST and confirms waiting_approval(t1)
+      await act(async () => {
+        resolveNewerReconcile({
+          run: newerRefreshWaitingT1,
+          turns: [newerRefreshTurn1, newerRefreshApprovalTurn],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceNewerRefreshRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Step 4: In-flight manual refresh resolves SECOND with newer completed(t3) + final turn
+      await act(async () => {
+        resolveNewerManualRefresh({
+          run: newerRefreshCompletedT3,
+          turns: [newerRefreshTurn1, newerRefreshApprovalTurn, newerRefreshFinalTurn],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Step 5: Drawer MUST update to "已完成", display the final turn, and re-enable "刷新"
+      expect(getState().subagentRuns.find((r) => r.id === raceNewerRefreshRunId)?.status).toBe(
+        "completed",
+      );
+      expect(
+        getState().subagentTurns[raceNewerRefreshRunId]?.some(
+          (t) => t.id === newerRefreshFinalTurn.id,
+        ),
+      ).toBe(true);
+      expect(host.textContent).toContain("已完成");
+      expect(host.textContent).toContain("manual refresh completed after approval");
+      expect(newerRefreshBtn!.disabled).toBe(false);
     } finally {
       await act(async () => {
         root.unmount();

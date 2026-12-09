@@ -91,6 +91,7 @@ let directDetailGen = 0;
 let brainDetailGen = 0;
 const evictedBrainRunMeta = new Map<string, BrainRunView>();
 const lastLiveSubagentUpdatedAt = new Map<string, string>();
+const legacyApprovalFloor = new Map<string, string>();
 const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
 const legacyApprovalReconcileListeners = new Set<(runId: string) => void>();
 
@@ -129,6 +130,22 @@ export function noteLiveSubagentTimestamp(runId: string, ts: string): void {
     const oldestKey = lastLiveSubagentUpdatedAt.keys().next().value;
     if (oldestKey === undefined) break;
     lastLiveSubagentUpdatedAt.delete(oldestKey);
+  }
+}
+
+export function noteLegacyApprovalFloor(runId: string, ts: string): void {
+  if (!runId || !ts) return;
+  const prev = legacyApprovalFloor.get(runId);
+  if (prev !== undefined) {
+    const cmp = compareRfc3339(ts, prev);
+    if (cmp !== null && cmp <= 0) return;
+    legacyApprovalFloor.delete(runId);
+  }
+  legacyApprovalFloor.set(runId, ts);
+  while (legacyApprovalFloor.size > MAX_LIVE_SUBAGENT_WATERMARKS) {
+    const oldestKey = legacyApprovalFloor.keys().next().value;
+    if (oldestKey === undefined) break;
+    legacyApprovalFloor.delete(oldestKey);
   }
 }
 
@@ -235,6 +252,7 @@ export function resetTurnRecency(): void {
   brainDetailGen = 0;
   evictedBrainRunMeta.clear();
   lastLiveSubagentUpdatedAt.clear();
+  legacyApprovalFloor.clear();
 }
 
 /**
@@ -446,6 +464,26 @@ export function pickFresherSubagentRun(
       return incoming;
     }
   }
+  const floorTs =
+    !hasBothRevs && existing.status === "waiting_approval"
+      ? legacyApprovalFloor.get(existing.id)
+      : undefined;
+  if (
+    floorTs !== undefined &&
+    (existingAttempt === null || incomingAttempt === null || existingAttempt === incomingAttempt)
+  ) {
+    if (TERMINAL_SUBAGENT_STATUSES.has(incoming.status)) {
+      return incoming;
+    }
+    const existingTs = existing.updated_at || existing.started_at;
+    const floorCmp = compareRfc3339(floorTs, existingTs);
+    const effectiveExistingTs = floorCmp !== null && floorCmp > 0 ? floorTs : existingTs;
+    const incomingTs = incoming.updated_at || incoming.started_at;
+    const incomingVsFloor = compareRfc3339(incomingTs, effectiveExistingTs);
+    if (incomingVsFloor !== null) {
+      return incomingVsFloor <= 0 ? existing : incoming;
+    }
+  }
   const tsCmp = compareRfc3339(
     existing.updated_at || existing.started_at,
     incoming.updated_at || incoming.started_at,
@@ -485,6 +523,44 @@ export function mergeSubagentRuns(
     const chosen = cur ? pickFresherSubagentRun(cur, run, opts) : run;
     if (opts?.live) {
       noteLiveSubagentTimestamp(run.id, run.updated_at || run.started_at);
+    }
+    if (cur && chosen === run) {
+      const curRev =
+        typeof cur.status_rev === "number" && Number.isFinite(cur.status_rev)
+          ? cur.status_rev
+          : undefined;
+      const runRev =
+        typeof run.status_rev === "number" && Number.isFinite(run.status_rev)
+          ? run.status_rev
+          : undefined;
+      const hasBothRevs = curRev !== undefined && runRev !== undefined;
+      if (
+        !hasBothRevs &&
+        opts?.live &&
+        cur.status === "running" &&
+        run.status === "waiting_approval"
+      ) {
+        const observedTs = cur.updated_at || cur.started_at;
+        if (observedTs) {
+          noteLegacyApprovalFloor(run.id, observedTs);
+        }
+      } else {
+        const curAtt = latestSubagentAttemptIndex(cur);
+        const runAtt = latestSubagentAttemptIndex(run);
+        if (
+          chosen.status !== "waiting_approval" ||
+          runRev !== undefined ||
+          (curAtt !== null && runAtt !== null && runAtt > curAtt)
+        ) {
+          legacyApprovalFloor.delete(run.id);
+        }
+      }
+    } else if (
+      !cur &&
+      (chosen.status !== "waiting_approval" ||
+        (typeof chosen.status_rev === "number" && Number.isFinite(chosen.status_rev)))
+    ) {
+      legacyApprovalFloor.delete(run.id);
     }
     if (!cur || chosen !== cur) {
       byId.set(run.id, chosen);

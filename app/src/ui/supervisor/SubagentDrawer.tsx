@@ -9,6 +9,7 @@ import {
   getSubagentDetailGen,
   mergeSubagentRuns,
   nextSubagentDetailRequestGen,
+  noteLegacyApprovalFloor,
   noteLiveSubagentTimestamp,
   onLegacyApprovalReconcile,
   setActiveBrainRunIds,
@@ -423,16 +424,15 @@ export default function SubagentDrawer({
           (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
           currentUpdatedAt === observedUpdatedAt
         ) {
-          const commitGen = nextSubagentDetailRequestGen();
           noteLiveSubagentTimestamp(runId, observedUpdatedAt);
+          noteLegacyApprovalFloor(runId, observedUpdatedAt);
           setState((cur) => ({
             subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
           }));
-          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: commitGen });
         } else {
           upsertRuns([detail.run]);
-          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
         }
+        setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
       } catch {
         // 静默补拉失败不影响当前界面展示
       } finally {
