@@ -1,19 +1,41 @@
 import { useEffect, useState } from "react";
 import { files, session, type AttachmentAccess } from "../../api";
+import {
+  getPendingLocalPreviewUrl,
+  isLocalAttachmentId,
+  loadPendingLocalBlob,
+} from "../../ws";
 
 export function useAttachmentAccess(id: string | undefined, thumb = false): AttachmentAccess | undefined {
   const generation = session();
+  const isLocal = isLocalAttachmentId(id);
+  const syncLocalUrl = isLocal ? getPendingLocalPreviewUrl(id) : undefined;
   const key = id ? `${generation}:${id}:${thumb}` : undefined;
   const [ready, setReady] = useState<{ key: string; access: AttachmentAccess }>();
 
   useEffect(() => {
     if (!id || !key) return;
+    if (isLocal) {
+      if (syncLocalUrl) return;
+      let current = true;
+      void loadPendingLocalBlob(id).then((blob) => {
+        if (!current || !blob) return;
+        const url = getPendingLocalPreviewUrl(id);
+        if (url) {
+          setReady({ key, access: { url, expiresAt: Number.MAX_SAFE_INTEGER } });
+        }
+      });
+      return () => { current = false; };
+    }
     let current = true;
     void files.access(id, { thumb }).then((access) => {
       if (current) setReady({ key, access });
     }).catch(() => {});
     return () => { current = false; };
-  }, [id, key, thumb]);
+  }, [id, isLocal, key, syncLocalUrl, thumb]);
 
+  if (isLocal && syncLocalUrl) {
+    return { url: syncLocalUrl, expiresAt: Number.MAX_SAFE_INTEGER };
+  }
   return ready?.key === key ? ready?.access : undefined;
 }

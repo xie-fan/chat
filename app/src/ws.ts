@@ -126,13 +126,90 @@ type Outgoing = {
   stagedMime?: string;
   stagedSize?: number;
   clientUploadId?: string;
+  /** 离线待发项在上传前使用的虚拟附件 ID（local:...），用于本地预览及确认/清理时释放资源 */
+  localAttachmentId?: string;
 };
 
 const pendingLocalFiles = new Map<string, File>();
+const pendingLocalPreviewUrls = new Map<string, string>();
 const uploadingOutboxIds = new Set<string>();
 const UPLOAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
 const uploadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const uploadRetryAttempts = new Map<string, number>();
+
+export function isLocalAttachmentId(id: string | undefined | null): id is string {
+  return Boolean(id && id.startsWith("local:"));
+}
+
+function findOutboxByLocalAttachmentId(attachmentId: string): Outgoing | undefined {
+  return outbox.find(
+    (item) => item.localAttachmentId === attachmentId || item.attachment?.id === attachmentId,
+  );
+}
+
+function revokeLocalPreview(attachmentId: string | undefined) {
+  if (!attachmentId) return;
+  const url = pendingLocalPreviewUrls.get(attachmentId);
+  if (url) {
+    pendingLocalPreviewUrls.delete(attachmentId);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(url);
+    }
+  }
+}
+
+function revokeAllLocalPreviews() {
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    for (const url of pendingLocalPreviewUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+  }
+  pendingLocalPreviewUrls.clear();
+}
+
+/** 发送确认前获取当前待发项持有的本地 File（若有）。 */
+export function getPendingLocalFile(attachmentId: string): File | undefined {
+  if (!isLocalAttachmentId(attachmentId)) return undefined;
+  const item = findOutboxByLocalAttachmentId(attachmentId);
+  if (!item) return undefined;
+  return pendingLocalFiles.get(item.clientMsgId);
+}
+
+/** 获取/懒创建当前待发项的本地 Object URL，由 ws.ts 在发送确认、取消或清理时统一 revoke。 */
+export function getPendingLocalPreviewUrl(attachmentId: string): string | undefined {
+  if (!isLocalAttachmentId(attachmentId)) return undefined;
+  const cached = pendingLocalPreviewUrls.get(attachmentId);
+  if (cached) return cached;
+  const file = getPendingLocalFile(attachmentId);
+  if (!file) return undefined;
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return undefined;
+  const url = URL.createObjectURL(file);
+  pendingLocalPreviewUrls.set(attachmentId, url);
+  return url;
+}
+
+/** 异步读取离线待发项本地文件：优先命中内存 File，刷新重启后回退读取宿主机暂存文件。 */
+export async function loadPendingLocalBlob(attachmentId: string): Promise<File | null> {
+  if (!isLocalAttachmentId(attachmentId)) return null;
+  const mem = getPendingLocalFile(attachmentId);
+  if (mem) return mem;
+  const item = findOutboxByLocalAttachmentId(attachmentId);
+  if (!item?.stagedLocalPath) return null;
+  try {
+    const b64 = await hostBridge.readStagedAttachment(item.stagedLocalPath);
+    const file = base64ToFile(
+      b64,
+      item.stagedFileName || item.attachment?.file_name || "attachment",
+      item.stagedMime || item.attachment?.mime || "application/octet-stream",
+    );
+    if (outbox.includes(item)) {
+      pendingLocalFiles.set(item.clientMsgId, file);
+    }
+    return file;
+  } catch {
+    return null;
+  }
+}
 
 function clearUploadRetry(clientMsgId: string) {
   const timer = uploadRetryTimers.get(clientMsgId);
@@ -233,6 +310,7 @@ export function stopWs() {
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
   outboxKey = "";
+  revokeAllLocalPreviews();
   pendingLocalFiles.clear();
   uploadingOutboxIds.clear();
   clearAllUploadRetryTimers();
@@ -785,6 +863,11 @@ function takeOutbox(clientMsgId: string | null): Outgoing | undefined {
   const i = outbox.findIndex((item) => item.clientMsgId === clientMsgId);
   if (i < 0) return;
   const [item] = outbox.splice(i, 1);
+  pendingLocalFiles.delete(clientMsgId);
+  revokeLocalPreview(item.localAttachmentId);
+  if (isLocalAttachmentId(item.attachment?.id)) {
+    revokeLocalPreview(item.attachment.id);
+  }
   saveOutbox();
   return item;
 }
@@ -867,7 +950,6 @@ async function uploadStagedOutboxItem(item: Outgoing) {
     item.stagedMime = undefined;
     item.stagedSize = undefined;
     item.clientUploadId = undefined;
-    pendingLocalFiles.delete(item.clientMsgId);
     saveOutbox();
     setState((s) => {
       const list = s.messages[item.convId];
@@ -1101,6 +1183,7 @@ export function sendChat(
     stagedMime: localStaged?.staged.mime,
     stagedSize: localStaged?.staged.size,
     clientUploadId,
+    localAttachmentId: isLocalAttachmentId(attachment?.id) ? attachment.id : undefined,
   });
   saveOutbox();
   setState((s) => ({

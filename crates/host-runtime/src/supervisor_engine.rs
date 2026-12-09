@@ -2584,20 +2584,68 @@ impl SupervisorEngine {
         ctx: &ToolCallContext,
         args: Option<&Value>,
     ) -> (Vec<String>, Vec<AttachmentPayload>) {
-        let mut files: Vec<String> = args
-            .and_then(|a| a.get("files"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.collect_subagent_media_with_limits(
+            ctx,
+            args,
+            crate::media::MAX_SUBAGENT_FILES,
+            crate::media::MAX_SUBAGENT_ATTACHMENTS,
+            crate::media::MAX_SUBAGENT_TOTAL_ATTACHMENT_BYTES,
+        )
+    }
+
+    fn collect_subagent_media_with_limits(
+        &self,
+        ctx: &ToolCallContext,
+        args: Option<&Value>,
+        max_files: usize,
+        max_attachments: usize,
+        max_total_bytes: u64,
+    ) -> (Vec<String>, Vec<AttachmentPayload>) {
+        let mut files: Vec<String> = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        if let Some(arr) = args.and_then(|a| a.get("files")).and_then(Value::as_array) {
+            for item in arr {
+                if files.len() >= max_files {
+                    break;
+                }
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if seen_files.insert(s.to_owned()) {
+                    files.push(s.to_owned());
+                }
+            }
+        }
 
         let mut attachments: Vec<AttachmentPayload> = Vec::new();
+        if max_attachments == 0 {
+            return (files, attachments);
+        }
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut total_bytes: u64 = 0;
+
+        let mut try_push_attachment = |candidate: &StagedAttachment| -> bool {
+            if attachments.len() >= max_attachments {
+                return false;
+            }
+            let Some(local) = candidate.local_path.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return true;
+            };
+            let dedupe_key =
+                std::fs::canonicalize(local).unwrap_or_else(|_| PathBuf::from(local));
+            if !seen_paths.insert(dedupe_key) {
+                return true;
+            }
+            let remaining = max_total_bytes.saturating_sub(total_bytes);
+            if let Some((payload, raw_len)) =
+                crate::media::load_attachment_payload_with_budget(candidate, remaining)
+            {
+                total_bytes = total_bytes.saturating_add(raw_len);
+                attachments.push(payload);
+            }
+            attachments.len() < max_attachments
+        };
+
         let explicit_atts = args
             .and_then(|a| a.get("attachments"))
             .and_then(Value::as_array);
@@ -2611,8 +2659,8 @@ impl SupervisorEngine {
                         || a.attachment_id.as_deref() == Some(raw)
                         || a.file_name == raw
                 }) {
-                    if let Some(payload) = crate::media::load_attachment_payload(matched) {
-                        attachments.push(payload);
+                    if !try_push_attachment(matched) {
+                        break;
                     }
                     continue;
                 }
@@ -2631,8 +2679,8 @@ impl SupervisorEngine {
                         duration_ms: None,
                         local_path: Some(valid_path.to_string_lossy().into_owned()),
                     };
-                    if let Some(payload) = crate::media::load_attachment_payload(&staged) {
-                        attachments.push(payload);
+                    if !try_push_attachment(&staged) {
+                        break;
                     }
                 }
             }
@@ -2642,14 +2690,12 @@ impl SupervisorEngine {
                 .and_then(Value::as_bool);
             if forward_flag != Some(false) {
                 for att in &ctx.attachments {
-                    if let Some(payload) = crate::media::load_attachment_payload(att) {
-                        attachments.push(payload);
+                    if !try_push_attachment(att) {
+                        break;
                     }
                 }
             }
         }
-        files.truncate(32);
-        attachments.truncate(8);
         (files, attachments)
     }
 
@@ -6013,6 +6059,54 @@ rl.on('line', (line) => {
         assert!(files_sel.is_empty());
         assert_eq!(payloads_sel.len(), 1);
         assert_eq!(payloads_sel[0].file_name, "spec.pdf");
+
+        // Dedup, count limit, and total byte budget enforced before reading
+        let small_a = crate::media::stage_bytes(&dir, "a.txt", b"123456").unwrap(); // 6 bytes
+        let big_b = crate::media::stage_bytes(&dir, "b.txt", b"12345678901234567890").unwrap(); // 20 bytes
+        let small_c = crate::media::stage_bytes(&dir, "c.txt", b"1234").unwrap(); // 4 bytes
+        let small_d = crate::media::stage_bytes(&dir, "d.txt", b"12").unwrap(); // 2 bytes
+        let make_att = |name: &str, p: &std::path::Path, size: i64| StagedAttachment {
+            attachment_id: None,
+            file_name: name.into(),
+            mime: "text/plain".into(),
+            size,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_path: Some(p.to_string_lossy().into_owned()),
+        };
+        let budget_ctx = ToolCallContext {
+            attachments: vec![
+                make_att("a.txt", &small_a, 6),
+                make_att("a.txt", &small_a, 6), // duplicate path
+                make_att("b.txt", &big_b, 20),  // exceeds remaining budget (10 - 6 = 4)
+                make_att("c.txt", &small_c, 4), // fits exactly (6 + 4 = 10)
+                make_att("d.txt", &small_d, 2), // exceeds remaining budget (0)
+            ],
+            ..ctx.clone()
+        };
+        let (dedup_files, budgeted_payloads) = eng.collect_subagent_media_with_limits(
+            &budget_ctx,
+            Some(&json!({ "files": ["a.rs", "a.rs", "b.rs", "c.rs"] })),
+            2,  // max_files
+            8,  // max_attachments
+            10, // max_total_bytes
+        );
+        assert_eq!(dedup_files, vec!["a.rs".to_string(), "b.rs".to_string()]);
+        assert_eq!(budgeted_payloads.len(), 2);
+        assert_eq!(budgeted_payloads[0].file_name, "a.txt");
+        assert_eq!(budgeted_payloads[1].file_name, "c.txt");
+
+        // Count cap stops before reading further attachments
+        let (_, capped_payloads) = eng.collect_subagent_media_with_limits(
+            &budget_ctx,
+            Some(&json!({})),
+            10,
+            1,   // max_attachments = 1
+            100, // plenty of byte budget
+        );
+        assert_eq!(capped_payloads.len(), 1);
+        assert_eq!(capped_payloads[0].file_name, "a.txt");
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

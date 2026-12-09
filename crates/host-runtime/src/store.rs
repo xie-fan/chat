@@ -527,6 +527,8 @@ CREATE TABLE IF NOT EXISTS direct_sessions(id TEXT PRIMARY KEY,agent_id TEXT NOT
 CREATE TABLE IF NOT EXISTS direct_turns(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,seq INTEGER NOT NULL,role TEXT NOT NULL,status TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entity_json(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(kind,id));
 CREATE TABLE IF NOT EXISTS cached_messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL,sender_id TEXT NOT NULL,sender_name TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS staged_media_pins(local_path TEXT PRIMARY KEY,owner_id TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_staged_media_pins_owner ON staged_media_pins(owner_id);
 CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at);
 "#;
 
@@ -1493,7 +1495,60 @@ impl HostStore {
         Ok(n > 0)
     }
     pub fn bind_processed_server_id(&self, c: &str, s: &str, seq: i64) -> Result<bool, String> {
-        Ok(self.db().execute("UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",params![c,s,seq]).map_err(|e|e.to_string())?>0)
+        let db = self.db();
+        let updated = db
+            .execute(
+                "UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",
+                params![c, s, seq],
+            )
+            .map_err(|e| e.to_string())?
+            > 0;
+        let _ = db.execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [c]);
+        Ok(updated)
+    }
+    pub fn pin_staged_media(&self, local_path: &str, owner_id: &str) -> Result<(), String> {
+        if local_path.trim().is_empty() || owner_id.trim().is_empty() {
+            return Ok(());
+        }
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO staged_media_pins(local_path, owner_id, created_at) VALUES(?1, ?2, ?3)",
+                params![local_path, owner_id, now()],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    pub fn unpin_staged_media_by_owner(&self, owner_id: &str) -> Result<usize, String> {
+        self.db()
+            .execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [owner_id])
+            .map_err(|e| e.to_string())
+    }
+    /// Collect all staged media file paths that are still waiting to be uploaded
+    /// (pending supervisor replies without `attachment_id`, plus pinned offline user attachments).
+    pub fn list_protected_staged_paths(&self) -> HashSet<PathBuf> {
+        let mut out = HashSet::new();
+        let db = self.db();
+        if let Ok(mut st) = db.prepare(
+            "SELECT attachment_path FROM pending_replies WHERE attachment_path IS NOT NULL AND attachment_id IS NULL AND status IN ('waiting_echo','ready')",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    if !p.trim().is_empty() {
+                        out.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare("SELECT local_path FROM staged_media_pins") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    if !p.trim().is_empty() {
+                        out.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        out
     }
     pub fn clear_grants_cache(&self) -> Result<(), String> {
         let db = self.db();

@@ -1203,11 +1203,16 @@ impl MessagingCapability {
                 .unwrap_or("attachment")
                 .to_string();
             let mime = crate::media::guess_mime_from_path(&valid_path);
-            let (staged_path, _) =
-                match crate::media::stage_file_copy(&self.store.data_dir, &valid_path, &fname) {
-                    Ok(v) => v,
-                    Err(e) => return (400, json!({ "error": e })),
-                };
+            let protected = self.store.list_protected_staged_paths();
+            let (staged_path, _) = match crate::media::stage_file_copy_preserving(
+                &self.store.data_dir,
+                &valid_path,
+                &fname,
+                &protected,
+            ) {
+                Ok(v) => v,
+                Err(e) => return (400, json!({ "error": e })),
+            };
             Some((staged_path.to_string_lossy().into_owned(), fname, mime))
         } else {
             None

@@ -5,6 +5,8 @@ use crate::acp_client::{restrict_dir_owner, restrict_file_owner, AttachmentPaylo
 use crate::store::{HostStore, StagedAttachment};
 use base64::Engine;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -15,6 +17,15 @@ pub const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Maximum staged file size accepted from remote downloads, local staging, or outbound uploads (50 MiB).
 pub const MAX_STAGED_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Maximum number of file references forwarded to a subagent turn.
+pub const MAX_SUBAGENT_FILES: usize = 32;
+
+/// Maximum number of inlined attachments forwarded to a subagent turn.
+pub const MAX_SUBAGENT_ATTACHMENTS: usize = 8;
+
+/// Maximum combined raw byte budget across all inlined attachments forwarded to a subagent turn (16 MiB).
+pub const MAX_SUBAGENT_TOTAL_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum age for staged files before cleanup (24 hours).
 pub const STAGED_FILE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -145,6 +156,17 @@ pub fn stage_bytes(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
+    stage_bytes_preserving(data_dir, file_name, bytes, &HashSet::new())
+}
+
+/// Write bytes into `<data_dir>/staged_media/` with `0600` permissions while preserving
+/// any unuploaded staged files listed in `protected` during cleanup.
+pub fn stage_bytes_preserving(
+    data_dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    protected: &HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
     if bytes.len() as u64 > MAX_STAGED_FILE_BYTES {
         return Err(format!(
             "附件超过大小上限（{} MB）",
@@ -156,7 +178,13 @@ pub fn stage_bytes(
     let dest = dir.join(format!("{}_{safe}", Uuid::new_v4().simple()));
     std::fs::write(&dest, bytes).map_err(|e| format!("写入暂存附件失败: {e}"))?;
     restrict_file_owner(&dest);
-    cleanup_expired_staged_files(data_dir, Duration::from_secs(STAGED_FILE_TTL_SECS));
+    let mut keep = protected.clone();
+    keep.insert(dest.clone());
+    cleanup_expired_staged_files_preserving(
+        data_dir,
+        Duration::from_secs(STAGED_FILE_TTL_SECS),
+        &keep,
+    );
     Ok(dest)
 }
 
@@ -165,6 +193,17 @@ pub fn stage_file_copy(
     data_dir: &Path,
     source: &Path,
     file_name: &str,
+) -> Result<(PathBuf, u64), String> {
+    stage_file_copy_preserving(data_dir, source, file_name, &HashSet::new())
+}
+
+/// Copy an existing local file into `<data_dir>/staged_media/` with `0600` permissions while
+/// preserving any unuploaded staged files listed in `protected` during cleanup.
+pub fn stage_file_copy_preserving(
+    data_dir: &Path,
+    source: &Path,
+    file_name: &str,
+    protected: &HashSet<PathBuf>,
 ) -> Result<(PathBuf, u64), String> {
     let meta = std::fs::metadata(source).map_err(|e| format!("无法读取文件: {e}"))?;
     if !meta.is_file() {
@@ -181,22 +220,56 @@ pub fn stage_file_copy(
     let dest = dir.join(format!("{}_{safe}", Uuid::new_v4().simple()));
     std::fs::copy(source, &dest).map_err(|e| format!("复制暂存文件失败: {e}"))?;
     restrict_file_owner(&dest);
-    cleanup_expired_staged_files(data_dir, Duration::from_secs(STAGED_FILE_TTL_SECS));
+    let mut keep = protected.clone();
+    keep.insert(dest.clone());
+    cleanup_expired_staged_files_preserving(
+        data_dir,
+        Duration::from_secs(STAGED_FILE_TTL_SECS),
+        &keep,
+    );
     Ok((dest, meta.len()))
 }
 
 /// Remove staged files older than `ttl` and enforce a maximum file count cap.
 pub fn cleanup_expired_staged_files(data_dir: &Path, ttl: Duration) -> usize {
+    cleanup_expired_staged_files_preserving(data_dir, ttl, &HashSet::new())
+}
+
+/// Remove staged files older than `ttl` and enforce a maximum file count cap,
+/// while never deleting any file present in `protected` (e.g. unuploaded pending attachments).
+pub fn cleanup_expired_staged_files_preserving(
+    data_dir: &Path,
+    ttl: Duration,
+    protected: &HashSet<PathBuf>,
+) -> usize {
     let dir = data_dir.join("staged_media");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return 0;
+    };
+    let mut protected_norm: HashSet<PathBuf> = HashSet::with_capacity(protected.len() * 2);
+    for p in protected {
+        protected_norm.insert(p.clone());
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            protected_norm.insert(canon);
+        }
+    }
+    let is_protected = |path: &Path| -> bool {
+        if protected_norm.is_empty() {
+            return false;
+        }
+        if protected_norm.contains(path) {
+            return true;
+        }
+        std::fs::canonicalize(path)
+            .map(|c| protected_norm.contains(&c))
+            .unwrap_or(false)
     };
     let now = SystemTime::now();
     let mut removed = 0usize;
     let mut survivors: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_file() || is_protected(&path) {
             continue;
         }
         let mtime = entry
@@ -295,41 +368,64 @@ pub fn validate_outbound_file_path(store: &HostStore, raw_path: &str) -> Result<
     Err("file_path 不在已授权项目工作区或子代理输出目录内".into())
 }
 
-/// Build an `AttachmentPayload` from a `StagedAttachment` (reading from `local_path`).
-/// Respects `MAX_INLINE_IMAGE_BYTES` for images and `MAX_STAGED_FILE_BYTES` for other files.
-pub fn load_attachment_payload(att: &StagedAttachment) -> Option<AttachmentPayload> {
+/// Build an `AttachmentPayload` from a `StagedAttachment` (reading from `local_path`),
+/// checking both the per-file cap and the caller's remaining byte budget BEFORE reading the file.
+/// Returns the encoded payload alongside the raw byte count read.
+pub fn load_attachment_payload_with_budget(
+    att: &StagedAttachment,
+    max_bytes: u64,
+) -> Option<(AttachmentPayload, u64)> {
     let local = att.local_path.as_deref()?;
     let path = Path::new(local);
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
-    let cap = if att.mime.starts_with("image/") {
+    let resolved_mime = if att.mime.is_empty() {
+        guess_mime_from_path(path)
+    } else {
+        att.mime.clone()
+    };
+    let per_file_cap = if resolved_mime.starts_with("image/") {
         MAX_INLINE_IMAGE_BYTES
     } else {
         MAX_STAGED_FILE_BYTES
     };
-    if meta.len() > cap {
+    let allowed = per_file_cap.min(max_bytes);
+    if meta.len() > allowed {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len().min(allowed) as usize);
+    file.take(allowed.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > allowed {
+        return None;
+    }
+    let raw_len = bytes.len() as u64;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Some(AttachmentPayload {
-        file_name: if att.file_name.is_empty() {
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("attachment")
-                .to_string()
-        } else {
-            att.file_name.clone()
+    Some((
+        AttachmentPayload {
+            file_name: if att.file_name.is_empty() {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("attachment")
+                    .to_string()
+            } else {
+                att.file_name.clone()
+            },
+            mime: resolved_mime,
+            data_base64: Some(b64),
         },
-        mime: if att.mime.is_empty() {
-            guess_mime_from_path(path)
-        } else {
-            att.mime.clone()
-        },
-        data_base64: Some(b64),
-    })
+        raw_len,
+    ))
+}
+
+/// Build an `AttachmentPayload` from a `StagedAttachment` (reading from `local_path`).
+/// Respects `MAX_INLINE_IMAGE_BYTES` for images and `MAX_STAGED_FILE_BYTES` for other files.
+pub fn load_attachment_payload(att: &StagedAttachment) -> Option<AttachmentPayload> {
+    load_attachment_payload_with_budget(att, MAX_STAGED_FILE_BYTES).map(|(p, _)| p)
 }
 
 /// Build ACP `session/prompt` content blocks for a warm/cold supervisor turn.
@@ -589,5 +685,84 @@ mod tests {
         assert!(staged.exists());
         let fname = staged.file_name().unwrap().to_string_lossy();
         assert!(fname.len() <= 255, "staged filename too long: {} bytes", fname.len());
+    }
+
+    #[test]
+    fn cleanup_preserves_protected_unuploaded_files_until_released() {
+        use crate::store::{PendingReply, ProcessedMessage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path()).unwrap();
+
+        // 1. Outbound pending reply attachment without attachment_id
+        let pending_reply_file = stage_bytes(dir.path(), "pending_reply.png", b"reply-bytes").unwrap();
+        store
+            .insert_pending_reply(&PendingReply {
+                id: "pr-keep".into(),
+                conversation_id: "conv-1".into(),
+                source_client_msg_id: "cm-src".into(),
+                reply_to_server_msg_id: None,
+                server_msg_id: None,
+                reply_client_msg_id: "sup-keep".into(),
+                content: "".into(),
+                subagent_refs: Value::Null,
+                attachment_path: Some(pending_reply_file.to_string_lossy().into_owned()),
+                attachment_name: Some("pending_reply.png".into()),
+                attachment_mime: Some("image/png".into()),
+                attachment_id: None,
+                status: "ready".into(),
+                error_text: None,
+                attempts: 0,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        // 2. Offline desktop user attachment pinned by client_msg_id
+        let offline_user_file = stage_bytes(dir.path(), "offline_user.png", b"user-bytes").unwrap();
+        store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-offline".into(),
+                conversation_id: "conv-1".into(),
+                client_msg_id: Some("cm-offline".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .pin_staged_media(&offline_user_file.to_string_lossy(), "cm-offline")
+            .unwrap();
+
+        // 3. Regular unprotected staged file
+        let unprotected_file = stage_bytes(dir.path(), "old.txt", b"temp").unwrap();
+
+        // Even with ttl=0, protected files must survive while unprotected file is removed
+        let protected = store.list_protected_staged_paths();
+        let removed =
+            cleanup_expired_staged_files_preserving(dir.path(), Duration::from_secs(0), &protected);
+        assert_eq!(removed, 1);
+        assert!(pending_reply_file.exists(), "unuploaded pending reply file must be preserved");
+        assert!(offline_user_file.exists(), "pinned offline user file must be preserved");
+        assert!(!unprotected_file.exists(), "unprotected expired file should be removed");
+
+        // Once pending reply finishes uploading (attachment_id set) and offline user message is confirmed,
+        // both files are no longer protected and can be cleaned up
+        store
+            .set_pending_reply_attachment_id("pr-keep", "srv-att-1")
+            .unwrap();
+        store
+            .bind_processed_server_id("cm-offline", "srv-msg-1", 42)
+            .unwrap();
+        let protected_after = store.list_protected_staged_paths();
+        assert!(protected_after.is_empty());
+        let removed_after = cleanup_expired_staged_files_preserving(
+            dir.path(),
+            Duration::from_secs(0),
+            &protected_after,
+        );
+        assert_eq!(removed_after, 2);
+        assert!(!pending_reply_file.exists());
+        assert!(!offline_user_file.exists());
     }
 }

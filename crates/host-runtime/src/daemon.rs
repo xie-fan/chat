@@ -529,7 +529,13 @@ impl HostRuntime {
         mime: &str,
         bytes: &[u8],
     ) -> Result<StagedAttachment, String> {
-        let dest = crate::media::stage_bytes(&self.store.data_dir, file_name, bytes)?;
+        let protected = self.store.list_protected_staged_paths();
+        let dest = crate::media::stage_bytes_preserving(
+            &self.store.data_dir,
+            file_name,
+            bytes,
+            &protected,
+        )?;
         let resolved_mime = if mime.trim().is_empty() {
             crate::media::guess_mime_from_path(&dest)
         } else {
@@ -646,6 +652,13 @@ impl HostRuntime {
             reply_to_preview: reply_to_preview.clone(),
             created_at: now,
         });
+        if let Some(ref att) = validated_att {
+            if att.attachment_id.is_none() {
+                if let Some(ref lp) = att.local_path {
+                    let _ = self.store.pin_staged_media(lp, client_msg_id);
+                }
+            }
+        }
         let attachments = validated_att.into_iter().collect();
         let brain_run_id = self.engine.trigger_wakeup(WakeupRequest {
             conversation_id: conversation_id.to_string(),
@@ -666,6 +679,7 @@ impl HostRuntime {
     }
 
     pub fn discard_local_supervisor_message(&self, client_msg_id: &str) -> Result<(), String> {
+        let _ = self.store.unpin_staged_media_by_owner(client_msg_id);
         let updated = self
             .store
             .mark_replies_local_only_for_source(client_msg_id, "源消息已取消发送，仅保留本机")?;
@@ -941,7 +955,13 @@ impl HostRuntime {
         if bytes.len() as u64 > crate::media::MAX_STAGED_FILE_BYTES {
             return AttachmentDownloadResult::PermanentFailure;
         }
-        match crate::media::stage_bytes(&self.store.data_dir, file_name, &bytes) {
+        let protected = self.store.list_protected_staged_paths();
+        match crate::media::stage_bytes_preserving(
+            &self.store.data_dir,
+            file_name,
+            &bytes,
+            &protected,
+        ) {
             Ok(path) => AttachmentDownloadResult::Staged(path),
             Err(_) => AttachmentDownloadResult::TransientFailure,
         }

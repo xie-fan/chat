@@ -40,6 +40,10 @@ export async function saveAttachment(
   a: AttachmentView,
   deps: SaveAttachmentDeps = {},
 ): Promise<void> {
+  if (a.id.startsWith("local:")) {
+    pushToast({ title: "附件尚未上传完成", text: a.file_name });
+    return;
+  }
   if (!(deps.tauri ?? inTauri())) {
     try {
       const { url } = await files.access(a.id, { dl: true });

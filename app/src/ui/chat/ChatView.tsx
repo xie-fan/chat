@@ -49,8 +49,16 @@ import type {
   SubagentRefView,
   SupervisorApprovalView,
 } from "../../types";
-import { discardSend, retrySend, sendChat,
-  sendMeeting, sendTyping } from "../../ws";
+import {
+  discardSend,
+  getPendingLocalFile,
+  isLocalAttachmentId,
+  loadPendingLocalBlob,
+  retrySend,
+  sendChat,
+  sendMeeting,
+  sendTyping,
+} from "../../ws";
 import { confirmDialog } from "../Modal";
 import RichText from "../../richText";
 import { AcpMarkdown } from "../acp/AcpMarkdown";
@@ -319,6 +327,8 @@ export default function ChatView() {
   const [preview, setPreview] = useState<{
     att: AttachmentView;
     m: MessageView | null;
+    /** 离线待发项在发送确认前持有的本地 File（避免虚拟 ID 查服务端） */
+    localFile?: File;
     /** MF2：从聊天记录查看页打开的附件（工具栏恰为 下载/转发/关闭） */
     rec?: { outerId: string; attachmentId: string };
   } | null>(null);
@@ -1977,7 +1987,8 @@ export default function ChatView() {
   const openPreview = (att: AttachmentView, m?: MessageView, rec?: { outerId: string; attachmentId: string }) => {
     previewAt.current = { at: Date.now(), touch: lastPointer.current.type === "touch" };
     setStagedPreview(null);
-    setPreview({ att, m: m ?? null, rec });
+    const localFile = isLocalAttachmentId(att.id) ? getPendingLocalFile(att.id) : undefined;
+    setPreview({ att, m: m ?? null, localFile, rec });
     setPreviewSeq((n) => n + 1);
   };
 
@@ -2001,16 +2012,41 @@ export default function ChatView() {
   };
 
   const activePreviewTarget: FilePreviewTarget | null = preview
-    ? {
-        kind: "chat-attachment",
-        key: `att:${preview.att.id}:${preview.rec?.outerId ?? ""}:${preview.att.recalled ? (reuseUrls[preview.att.id] ?? "pending") : "pub"}`,
-        fileName: preview.att.file_name,
-        mime: preview.att.mime,
-        size: preview.att.size,
-        ...(preview.att.recalled
-          ? { url: reuseUrls[preview.att.id] }
-          : { loadUrl: async () => (await files.access(preview.att.id)).url }),
-      }
+    ? isLocalAttachmentId(preview.att.id)
+      ? (() => {
+          const localFile = preview.localFile ?? getPendingLocalFile(preview.att.id);
+          if (localFile) {
+            return {
+              kind: "local-file" as const,
+              key: `local-att:${preview.att.id}`,
+              file: localFile,
+              badge: "待发送",
+            };
+          }
+          return {
+            kind: "chat-attachment" as const,
+            key: `local-att:${preview.att.id}`,
+            fileName: preview.att.file_name,
+            mime: preview.att.mime,
+            size: preview.att.size,
+            badge: "待发送",
+            loadBlob: async () => {
+              const blob = await loadPendingLocalBlob(preview.att.id);
+              if (!blob) throw new Error("本地待发附件暂不可预览");
+              return blob;
+            },
+          };
+        })()
+      : {
+          kind: "chat-attachment",
+          key: `att:${preview.att.id}:${preview.rec?.outerId ?? ""}:${preview.att.recalled ? (reuseUrls[preview.att.id] ?? "pending") : "pub"}`,
+          fileName: preview.att.file_name,
+          mime: preview.att.mime,
+          size: preview.att.size,
+          ...(preview.att.recalled
+            ? { url: reuseUrls[preview.att.id] }
+            : { loadUrl: async () => (await files.access(preview.att.id)).url }),
+        }
     : stagedPreview?.kind === "pending"
       ? {
           kind: "local-file",
@@ -3429,7 +3465,7 @@ export default function ChatView() {
                           <span>{it.label}</span>
                         </button>
                       ))}
-                  {!preview.att.recalled && (
+                  {!preview.att.recalled && !isLocalAttachmentId(preview.att.id) && (
                     <button
                       type="button"
                       className="pv-act"

@@ -2,7 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, saveSession } from "./api";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
-import { discardSend, kickReasonText, leaveGroup, openConversationFromNotification, refreshCatalogs, retrySend, sendChat, startWs, stopWs } from "./ws";
+import {
+  discardSend,
+  getPendingLocalFile,
+  getPendingLocalPreviewUrl,
+  isLocalAttachmentId,
+  kickReasonText,
+  leaveGroup,
+  openConversationFromNotification,
+  refreshCatalogs,
+  retrySend,
+  sendChat,
+  startWs,
+  stopWs,
+} from "./ws";
 
 const me = { id: "me", username: "me", display_name: "Me", role: "user" as const, last_seen_at: null };
 const message = (seq: number, mentions: string[] = []): MessageView => ({ id: `m${seq}`, seq, conversation_id: "c", sender_id: "other", sender_username: "other", sender_name: "Other", content: "hello", kind: "text", attachment: null, mentions, created_at: "2026-01-01T00:00:00Z" });
@@ -724,5 +737,74 @@ describe("offline staged attachment outbox", () => {
       expect(sent[2].content).toBe("trailing text");
       expect(sent[2].attachment_id).toBeUndefined();
     });
+  });
+
+  it("provides local preview for offline queued attachments and revokes URLs on confirmation or discard", async () => {
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      const url = `blob:mock-${createdUrls.length + 1}`;
+      createdUrls.push(url);
+      return url;
+    });
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation((url) => {
+      revokedUrls.push(url);
+    });
+    try {
+      const first = await open();
+      first.close(); // offline
+
+      const fileA = new File([new Uint8Array([1, 2, 3])], "a.png", { type: "image/png" });
+      const fileB = new File([new Uint8Array([4, 5, 6])], "b.png", { type: "image/png" });
+      const cidA = sendChat(
+        "c",
+        "",
+        { id: "local:att-a", file_name: "a.png", mime: "image/png", size: 3, width: null, height: null, duration_ms: null },
+        undefined,
+        false,
+        { file: fileA, staged: { file_name: "a.png", mime: "image/png", size: 3, local_path: "/tmp/staged/a.png" } },
+      )!;
+      const cidB = sendChat(
+        "c",
+        "",
+        { id: "local:att-b", file_name: "b.png", mime: "image/png", size: 3, width: null, height: null, duration_ms: null },
+        undefined,
+        false,
+        { file: fileB, staged: { file_name: "b.png", mime: "image/png", size: 3, local_path: "/tmp/staged/b.png" } },
+      )!;
+
+      expect(isLocalAttachmentId("local:att-a")).toBe(true);
+      expect(getPendingLocalFile("local:att-a")).toBe(fileA);
+      const urlA = getPendingLocalPreviewUrl("local:att-a");
+      expect(urlA).toBe("blob:mock-1");
+      // Second call reuses cached object URL instead of allocating a duplicate
+      expect(getPendingLocalPreviewUrl("local:att-a")).toBe("blob:mock-1");
+      const urlB = getPendingLocalPreviewUrl("local:att-b");
+      expect(urlB).toBe("blob:mock-2");
+
+      // Discarding item B immediately revokes its object URL and releases its File
+      discardSend(cidB);
+      expect(revokedUrls).toEqual(["blob:mock-2"]);
+      expect(getPendingLocalFile("local:att-b")).toBeUndefined();
+      expect(getPendingLocalPreviewUrl("local:att-b")).toBeUndefined();
+
+      // Confirming item A via message_ack revokes its object URL and releases its File
+      first.frame({
+        type: "message_ack",
+        client_msg_id: cidA,
+        message: {
+          ...message(99),
+          id: "srv-msg-99",
+          client_msg_id: cidA,
+          attachment: { id: "srv-att-99", file_name: "a.png", mime: "image/png", size: 3, width: null, height: null, duration_ms: null },
+        },
+      });
+      expect(revokedUrls).toEqual(["blob:mock-2", "blob:mock-1"]);
+      expect(getPendingLocalFile("local:att-a")).toBeUndefined();
+      expect(getPendingLocalPreviewUrl("local:att-a")).toBeUndefined();
+    } finally {
+      createSpy.mockRestore();
+      revokeSpy.mockRestore();
+    }
   });
 });

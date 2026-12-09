@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { files } from "../../api";
 import type { AttachmentView } from "../../types";
+import {
+  getPendingLocalPreviewUrl,
+  isLocalAttachmentId,
+  loadPendingLocalBlob,
+} from "../../ws";
 import { useAttachmentAccess } from "./attachmentAccess";
 import { audioBubbleWidth, formatVoiceDuration } from "./voice";
 
@@ -59,7 +64,14 @@ export default function AudioBubble({ att, recalledUrl }: { att: AttachmentView;
     try {
       // 通常已有预取的票据，可在点击事件内直接调用 play。停留过久则临时续签。
       let url = att.recalled ? recalledUrl : cached;
-      if (!att.recalled && !url) url = (await files.access(att.id)).url;
+      if (!att.recalled && !url) {
+        if (isLocalAttachmentId(att.id)) {
+          const blob = await loadPendingLocalBlob(att.id);
+          url = blob ? getPendingLocalPreviewUrl(att.id) : undefined;
+        } else {
+          url = (await files.access(att.id)).url;
+        }
+      }
       if (!url || audioRef.current !== el) return;
       if (el.src !== url) {
         const time = el.currentTime;
