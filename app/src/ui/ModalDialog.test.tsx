@@ -469,6 +469,11 @@ describe("ModalDialog primitive and migrated modals", () => {
     expect(drawer.open).toBe(true);
     expect(mobileOnClose).not.toHaveBeenCalled();
 
+    // Escape fallback is also blocked BEFORE closing while shouldIgnoreClick() is true
+    pressEsc();
+    expect(drawer.open).toBe(true);
+    expect(mobileOnClose).not.toHaveBeenCalled();
+
     // Once native <dialog> actually closes, onClose MUST run even while shouldIgnoreClick() is true
     act(() => {
       drawer.close();

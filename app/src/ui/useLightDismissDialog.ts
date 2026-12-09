@@ -178,6 +178,7 @@ export function useLightDismissDialog(
 
     const dismiss = () => {
       if (closedEmitted) return;
+      if (shouldIgnoreLightDismissRef.current?.()) return;
       if (typeof dialog.close === "function" && dialog.open) {
         dialog.close();
       } else {
@@ -195,7 +196,6 @@ export function useLightDismissDialog(
     const handlePointerUp = (event: PointerEvent) => {
       if (pressedOutside !== true || !isOutside(event)) return;
       pressedOutside = null;
-      if (shouldIgnoreLightDismissRef.current?.()) return;
       dismiss();
     };
     const handleClick = (event: MouseEvent) => {
@@ -206,7 +206,6 @@ export function useLightDismissDialog(
       const outside = isOutside(event);
       pressedOutside = null;
       if (!outside) return;
-      if (shouldIgnoreLightDismissRef.current?.()) return;
       dismiss();
     };
 
