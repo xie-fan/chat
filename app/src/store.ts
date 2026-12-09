@@ -84,6 +84,7 @@ import {
   clearSupervisorActivity,
   createSupervisorSlice,
   directTurnRecency,
+  enforceBrainRunsCap,
   enforceTurnMapCap,
   getActiveBrainRunIds,
   getActiveDirectSessionId,
@@ -305,24 +306,88 @@ function transformPatch(
     }
   }
 
-  // 5. Enforce bounded eviction caps on `brainEvents` (preserving active/viewed/explicitly-fetched runs).
-  if (nextPatch.brainEvents !== undefined) {
-    for (const id of Object.keys(nextPatch.brainEvents)) {
-      if (nextPatch.brainEvents[id] !== prev.brainEvents[id]) {
-        touchTurnRecency(brainEventRecency, id);
-      }
-    }
+  // 5. Enforce bounded eviction caps on `brainEvents` & `brainRuns` in tandem
+  //    (preserving active/viewed/explicitly-fetched runs so UI never shows a stale run row
+  //    whose "执行步骤" events were evicted).
+  if (nextPatch.brainEvents !== undefined || nextPatch.brainRuns !== undefined) {
     const protectedIds = new Set<string>(getActiveBrainRunIds());
     if (opts?.preserveBrainRunId) protectedIds.add(opts.preserveBrainRunId);
-    const capped = enforceTurnMapCap(
-      nextPatch.brainEvents,
-      MAX_BRAIN_EVENT_RUNS,
-      MAX_EVENTS_PER_BRAIN_RUN,
-      brainEventRecency,
-      protectedIds.size > 0 ? protectedIds : undefined,
-    );
-    if (capped !== nextPatch.brainEvents) {
-      nextPatch = { ...nextPatch, brainEvents: capped };
+
+    if (nextPatch.brainRuns !== undefined) {
+      const prevById = new Map(prev.brainRuns.map((r) => [r.id, r]));
+      // Iterate tail-to-head because `brainRuns` is ordered newest-first.
+      for (let i = nextPatch.brainRuns.length - 1; i >= 0; i--) {
+        const r = nextPatch.brainRuns[i];
+        if (prevById.get(r.id) !== r) {
+          touchTurnRecency(brainEventRecency, r.id);
+        }
+      }
+    }
+
+    if (nextPatch.brainEvents !== undefined) {
+      for (const id of Object.keys(nextPatch.brainEvents)) {
+        if (nextPatch.brainEvents[id] !== prev.brainEvents[id]) {
+          touchTurnRecency(brainEventRecency, id);
+        }
+      }
+    }
+
+    const evictedBrainIds = new Set<string>();
+
+    if (nextPatch.brainEvents !== undefined) {
+      const capped = enforceTurnMapCap(
+        nextPatch.brainEvents,
+        MAX_BRAIN_EVENT_RUNS,
+        MAX_EVENTS_PER_BRAIN_RUN,
+        brainEventRecency,
+        protectedIds.size > 0 ? protectedIds : undefined,
+      );
+      if (capped !== nextPatch.brainEvents) {
+        for (const id of Object.keys(nextPatch.brainEvents)) {
+          if (!(id in capped)) evictedBrainIds.add(id);
+        }
+        nextPatch = { ...nextPatch, brainEvents: capped };
+      }
+    }
+
+    const baseBrainRuns = nextPatch.brainRuns ?? prev.brainRuns;
+    let nextBrainRuns =
+      evictedBrainIds.size > 0
+        ? baseBrainRuns.filter((r) => !evictedBrainIds.has(r.id))
+        : baseBrainRuns;
+
+    if (nextBrainRuns.length > MAX_BRAIN_EVENT_RUNS) {
+      const cappedRuns = enforceBrainRunsCap(
+        nextBrainRuns,
+        MAX_BRAIN_EVENT_RUNS,
+        brainEventRecency,
+        protectedIds.size > 0 ? protectedIds : undefined,
+      );
+      if (cappedRuns !== nextBrainRuns) {
+        const keptRunIds = new Set(cappedRuns.map((r) => r.id));
+        for (const r of nextBrainRuns) {
+          if (!keptRunIds.has(r.id)) evictedBrainIds.add(r.id);
+        }
+        nextBrainRuns = cappedRuns;
+      }
+    }
+
+    if (nextBrainRuns !== baseBrainRuns) {
+      nextPatch = { ...nextPatch, brainRuns: nextBrainRuns };
+    }
+
+    if (evictedBrainIds.size > 0) {
+      const baseBrainEvents = nextPatch.brainEvents ?? prev.brainEvents;
+      let nextBrainEvents = baseBrainEvents;
+      for (const id of evictedBrainIds) {
+        if (id in nextBrainEvents) {
+          if (nextBrainEvents === baseBrainEvents) nextBrainEvents = { ...baseBrainEvents };
+          delete nextBrainEvents[id];
+        }
+      }
+      if (nextBrainEvents !== baseBrainEvents) {
+        nextPatch = { ...nextPatch, brainEvents: nextBrainEvents };
+      }
     }
   }
 

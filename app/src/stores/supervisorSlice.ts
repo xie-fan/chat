@@ -176,6 +176,46 @@ export function enforceTurnMapCap<T = AcpTurn>(
   return next;
 }
 
+/**
+ * Enforce deterministic size bounds on `brainRuns` in tandem with `brainEvents`:
+ * - Evicts least-recently-accessed non-protected runs when total runs exceed `maxRuns`.
+ */
+export function enforceBrainRunsCap(
+  runs: BrainRunView[],
+  maxRuns: number,
+  recency?: string[],
+  protectedIds?: ReadonlySet<string>,
+): BrainRunView[] {
+  if (runs.length <= maxRuns) return runs;
+  const idSet = new Set(runs.map((r) => r.id));
+  const tracked = recency ? recency.filter((k) => idSet.has(k)) : [];
+  const trackedSet = new Set(tracked);
+  const untracked: string[] = [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const id = runs[i].id;
+    if (!trackedSet.has(id)) untracked.push(id);
+  }
+  const evictionOrder = [...untracked, ...tracked];
+  const toEvict = new Set<string>();
+  let overflow = runs.length - maxRuns;
+  for (let i = 0; i < evictionOrder.length && overflow > 0; i++) {
+    const id = evictionOrder[i];
+    if (protectedIds?.has(id)) continue;
+    if (!toEvict.has(id)) {
+      toEvict.add(id);
+      overflow--;
+    }
+  }
+  if (toEvict.size === 0) return runs;
+  const next = runs.filter((r) => !toEvict.has(r.id));
+  if (recency) {
+    for (let i = recency.length - 1; i >= 0; i--) {
+      if (toEvict.has(recency[i])) recency.splice(i, 1);
+    }
+  }
+  return next;
+}
+
 // ---------- Supervisor 领域纯函数 ----------
 
 export function upsertById<T extends { id: string }>(list: T[], item: T, append = true): T[] {

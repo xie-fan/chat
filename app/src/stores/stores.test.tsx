@@ -40,6 +40,7 @@ import {
 import type {
   AcpTurn,
   BrainEventView,
+  BrainRunView,
   ConversationView,
   MessageView,
   PendingReplyView,
@@ -929,6 +930,97 @@ describe("bounded eviction caps", () => {
     expect(getState().brainEvents["brain-0"][0].seq).toBe(52);
     expect(getState().brainEvents["brain-51"]).toHaveLength(1);
     expect(getState().brainEvents["brain-2"]).toBeUndefined();
+  });
+
+  it("prunes brainRuns in tandem when brainEvents evicts inactive runs on the 51st brain run", () => {
+    const makeBrainRun = (id: string, idx: number): BrainRunView => ({
+      id,
+      conversation_id: "c1",
+      trigger_kind: "user_message",
+      status: "completed",
+      resumed: false,
+      model: "claude-sonnet",
+      thinking_requested: "default",
+      thinking_actual: "default",
+      started_at: new Date(1_700_000_000_000 + idx * 1000).toISOString(),
+      finished_at: new Date(1_700_000_000_500 + idx * 1000).toISOString(),
+    });
+
+    // Seed MAX_BRAIN_EVENT_RUNS (50) runs in both brainRuns (newest-first) and brainEvents.
+    const runs: BrainRunView[] = [];
+    const events: Record<string, BrainEventView[]> = {};
+    for (let i = 0; i < MAX_BRAIN_EVENT_RUNS; i++) {
+      runs.unshift(makeBrainRun(`brain-${i}`, i));
+      events[`brain-${i}`] = [makeBrainEvent(`brain-${i}`, 1)];
+    }
+    setState({ brainRuns: runs, brainEvents: events });
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(Object.keys(getState().brainEvents)).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+
+    // 51st brain run arrives via brain_run_upserted + brain_event with no expanded runs:
+    // oldest inactive run (brain-0) must be evicted from BOTH brainRuns and brainEvents.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_run_upserted",
+        run: makeBrainRun("brain-50", 50),
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-50",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-50", 1),
+      }),
+    );
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(Object.keys(getState().brainEvents)).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(getState().brainRuns.some((r) => r.id === "brain-0")).toBe(false);
+    expect(getState().brainEvents["brain-0"]).toBeUndefined();
+    expect(getState().brainRuns.some((r) => r.id === "brain-50")).toBe(true);
+    expect(getState().brainEvents["brain-50"]).toHaveLength(1);
+    // Every remaining brainRuns entry still has its brainEvents intact (no stale rows).
+    for (const r of getState().brainRuns) {
+      expect(getState().brainEvents[r.id]?.length).toBeGreaterThan(0);
+    }
+
+    // Expand an older run (brain-1) so it is protected, then deliver the 52nd run:
+    // brain-1 stays in BOTH brainRuns and brainEvents; brain-2 is evicted from both.
+    setActiveBrainRunIds(["brain-1"]);
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_run_upserted",
+        run: makeBrainRun("brain-51", 51),
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-51",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-51", 1),
+      }),
+    );
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(getState().brainRuns.some((r) => r.id === "brain-1")).toBe(true);
+    expect(getState().brainEvents["brain-1"]).toHaveLength(1);
+    expect(getState().brainRuns.some((r) => r.id === "brain-2")).toBe(false);
+    expect(getState().brainEvents["brain-2"]).toBeUndefined();
+
+    // Deliver a 53rd run via brain_event alone (without brain_run_upserted):
+    // brain-3 is evicted from brainEvents AND pruned from brainRuns in tandem.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-52",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-52", 1),
+      }),
+    );
+    expect(getState().brainEvents["brain-3"]).toBeUndefined();
+    expect(getState().brainRuns.some((r) => r.id === "brain-3")).toBe(false);
+    expect(getState().brainRuns.some((r) => r.id === "brain-1")).toBe(true);
+    expect(getState().brainEvents["brain-1"]).toHaveLength(1);
   });
 });
 
