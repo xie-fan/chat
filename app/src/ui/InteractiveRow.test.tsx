@@ -455,7 +455,7 @@ describe("ChatView accessibility", () => {
     expect(confirmedActions.querySelector('button[aria-label="更多"]')).not.toBeNull();
   });
 
-  it("makes the checkbox the sole focusable action per row in multi-select mode", async () => {
+  it("makes the checkbox the sole focusable action per row in multi-select mode with distinguishable labels", async () => {
     setState({
       me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
       conversations: [sampleConv],
@@ -465,6 +465,7 @@ describe("ChatView accessibility", () => {
           sampleMsg({ id: "m-ms-1", content: "普通文本消息" }),
           sampleMsg({
             id: "m-ms-2",
+            seq: 2,
             kind: "file",
             content: "[文件] spec.pdf",
             attachment: {
@@ -481,6 +482,9 @@ describe("ChatView accessibility", () => {
     });
 
     const el = await mount(<ChatView />);
+    const fileBtnBefore = el.querySelector<HTMLButtonElement>("button.msg-file")!;
+    expect(fileBtnBefore.getAttribute("tabindex")).toBeNull();
+
     const moreBtn = el.querySelector<HTMLButtonElement>(
       '[data-testid="msg-hover-actions"] button[aria-label="更多"]',
     )!;
@@ -491,7 +495,8 @@ describe("ChatView accessibility", () => {
       multiItem.click();
     });
 
-    // Multi-select mode active: hover actions hidden, msg-row marked inert, checkbox focusable
+    // Multi-select mode active: hover actions hidden, msg-row NOT inert (content stays in a11y tree),
+    // nested interactive controls removed from Tab order, checkboxes have distinguishable labels + aria-describedby
     expect(el.querySelector('[data-testid="msg-hover-actions"]')).toBeNull();
     const wraps = [...el.querySelectorAll<HTMLElement>(".ms-wrap.on")];
     expect(wraps.length).toBe(2);
@@ -500,19 +505,65 @@ describe("ChatView accessibility", () => {
       expect(cb).not.toBeNull();
       expect(cb.getAttribute("tabindex")).toBeNull();
       expect(cb.disabled).toBe(false);
+      expect(cb.readOnly).toBe(false);
       const row = wrap.querySelector<HTMLElement>(".msg-row")!;
-      expect(row.hasAttribute("inert")).toBe(true);
+      expect(row.hasAttribute("inert")).toBe(false);
+      const describedId = cb.getAttribute("aria-describedby")!;
+      expect(describedId).toBeTruthy();
+      expect(wrap.querySelector(`#${CSS.escape(describedId)}`)).toBe(
+        wrap.querySelector(".msg-body"),
+      );
     }
 
-    // First message starts checked; activating second row's checkbox toggles it
+    const fileBtnDuring = el.querySelector<HTMLButtonElement>("button.msg-file")!;
+    expect(fileBtnDuring.getAttribute("tabindex")).toBe("-1");
+
     const cbs = [...el.querySelectorAll<HTMLInputElement>('[data-testid="ms-checkbox"]')];
+    expect(cbs[0].getAttribute("aria-label")).toContain("Alice");
+    expect(cbs[0].getAttribute("aria-label")).toContain("普通文本消息");
+    expect(cbs[1].getAttribute("aria-label")).toContain("Alice");
+    expect(cbs[1].getAttribute("aria-label")).toContain("spec.pdf");
+    expect(cbs[0].getAttribute("aria-label")).not.toBe(cbs[1].getAttribute("aria-label"));
+
+    // First message starts checked; native click on second checkbox must NOT be defaultPrevented
+    // and must keep checked state and .ms-count in sync on both select and deselect
+    const countEl = () => el.querySelector(".ms-count")?.textContent;
     expect(cbs[0].checked).toBe(true);
     expect(cbs[1].checked).toBe(false);
+    expect(countEl()).toBe("已选 1 条");
+
+    let clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true });
     await act(async () => {
       cbs[1].focus();
-      cbs[1].click();
+      cbs[1].dispatchEvent(clickEvt);
+    });
+    expect(clickEvt.defaultPrevented).toBe(false);
+    expect(cbs[1].checked).toBe(true);
+    expect(countEl()).toBe("已选 2 条");
+
+    // Deselecting via checkbox click keeps checked and count in sync
+    clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true });
+    await act(async () => {
+      cbs[1].dispatchEvent(clickEvt);
+    });
+    expect(clickEvt.defaultPrevented).toBe(false);
+    expect(cbs[1].checked).toBe(false);
+    expect(countEl()).toBe("已选 1 条");
+
+    // Clicking the row body (nested file button) still toggles selection via capture
+    await act(async () => {
+      fileBtnDuring.click();
     });
     expect(cbs[1].checked).toBe(true);
+    expect(countEl()).toBe("已选 2 条");
+
+    // Exiting multi-select restores nested button's original tabindex
+    const cancelBtn = el.querySelector<HTMLButtonElement>('[data-testid="ms-cancel"]')!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    expect(el.querySelector('[data-testid="ms-bar"]')).toBeNull();
+    expect(el.querySelector<HTMLButtonElement>("button.msg-file")!.getAttribute("tabindex")).toBeNull();
   });
 
   it("targets outgoing bubble focus-visible styles to focusable buttons rather than .record-card shell", async () => {

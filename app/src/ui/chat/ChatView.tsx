@@ -1,5 +1,5 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
   applyApprovalUpdated,
@@ -79,6 +79,7 @@ import { pushBackLayer, resetBackLayers } from "./backStack";
 import { recordLabel } from "./chatRecord";
 import {
   enterMultiSelect,
+  multiSelectLabel,
   orderedSelectedIds,
   pruneSelection,
   selectable,
@@ -659,6 +660,40 @@ export default function ChatView() {
   const msMode = !!ms && !!conv && ms.convId === conv.id;
   const readonly = !!conv && isReadonlyDm(conv, s);
   const fileDropBlocked = !!(readonly || msMode || s.editingMessage);
+
+  // 多选态仅禁用 .msg-row 内嵌套交互控件的 Tab 焦点，不设 inert，避免把消息正文与附件名移出无障碍树
+  useLayoutEffect(() => {
+    const container = scrollRef.current;
+    if (!msMode || !container) return;
+    const INTERACTIVE =
+      "a[href], button, input, select, textarea, summary, audio[controls], video[controls], [tabindex]";
+    const PREV_ATTR = "data-ms-prev-tabindex";
+    const NONE = "__none__";
+    const disableNested = () => {
+      for (const row of container.querySelectorAll<HTMLElement>(".msg-row")) {
+        for (const el of row.querySelectorAll<HTMLElement>(INTERACTIVE)) {
+          if (!el.hasAttribute(PREV_ATTR)) {
+            el.setAttribute(PREV_ATTR, el.getAttribute("tabindex") ?? NONE);
+          }
+          if (el.getAttribute("tabindex") !== "-1") {
+            el.setAttribute("tabindex", "-1");
+          }
+        }
+      }
+    };
+    disableNested();
+    const obs = new MutationObserver(disableNested);
+    obs.observe(container, { childList: true, subtree: true });
+    return () => {
+      obs.disconnect();
+      for (const el of container.querySelectorAll<HTMLElement>(`[${PREV_ATTR}]`)) {
+        const prev = el.getAttribute(PREV_ATTR);
+        el.removeAttribute(PREV_ATTR);
+        if (!prev || prev === NONE) el.removeAttribute("tabindex");
+        else el.setAttribute("tabindex", prev);
+      }
+    };
+  }, [msMode, msgs]);
   const recordDead = (outerId: string) => !!msgs.find((x) => x.id === outerId)?.deleted_at;
   const current = (token: object | null) => token != null && token === viewOwner.current && gen === session() && getState().activeConv === conv?.id;
 
@@ -2396,18 +2431,29 @@ export default function ChatView() {
               </div>
             );
           }
+          const msgTimeText = new Date(m.created_at).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          const msgBodyId = `msg-row-body-${m.id.replace(/\s+/g, "-")}`;
           return (
             <div key={m.id}>
               {showTime && (
                 <div className="msg-sys">{new Date(m.created_at).toLocaleString()}</div>
               )}
               {/* MF2 多选：整行任意位置点击切换勾选——捕获阶段拦掉内层所有动作
-                  （卡片/⋯/链接/附件预览/语音播放），只剩勾选切换。日期分隔条在行外不带勾选 */}
+                  （卡片/⋯/链接/附件预览/语音播放），只剩勾选切换；复选框自身交由原生 onChange 处理以免空格键被 preventDefault 回滚 */}
               <div
                 className={`ms-wrap${msMode ? " on" : ""}${msSelected ? " sel" : ""}`}
                 onClickCapture={
                   msMode
                     ? (e) => {
+                        if (
+                          e.target instanceof HTMLInputElement &&
+                          e.target.classList.contains("ms-checkbox")
+                        ) {
+                          return;
+                        }
                         e.preventDefault();
                         e.stopPropagation();
                         toggleMs(m);
@@ -2423,18 +2469,13 @@ export default function ChatView() {
                       data-testid="ms-checkbox"
                       checked={msSelected}
                       disabled={!selectable(m)}
-                      readOnly
-                      aria-label="选择此消息"
+                      onChange={() => toggleMs(m)}
+                      aria-label={multiSelectLabel(m, msgTimeText)}
+                      aria-describedby={msgBodyId}
                     />
                   </span>
                 )}
                 <div
-                  ref={(el) => {
-                    if (!el) return;
-                    el.inert = msMode;
-                    if (msMode) el.setAttribute("inert", "");
-                    else el.removeAttribute("inert");
-                  }}
                   className={`msg-row ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${msSelected ? "ms-sel" : ""}`}
                   data-mid={m.id}
                   data-grouped={grouped ? "1" : "0"}
@@ -2461,6 +2502,7 @@ export default function ChatView() {
                   )
                 )}
                 <div
+                  id={msgBodyId}
                   className="msg-body"
                   onPointerDown={onBubblePointerDown}
                   onPointerUp={onBubblePointerUp}
@@ -2501,7 +2543,7 @@ export default function ChatView() {
                       </div>
                     )}
                     <div className="msg-time" data-testid="msg-hover-time">
-                      {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      {msgTimeText}
                     </div>
                     {/* MM2：悬停工具栏已下线（FEATURE_HOVER_TOOLBAR），代码保留 */}
                     {!msMode && FEATURE_HOVER_TOOLBAR && (canActMsg(m) || canForwardMsg(m) || canPinMsg(m)) && (
