@@ -13,6 +13,10 @@ import {
   pickRecorderMime,
   voiceTooShort,
 } from "./voice";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 interface Props {
   convId: string;
@@ -153,13 +157,13 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
 
   if (recording) {
     return (
-      <div className="voice-bar" role="status" aria-label="正在录音">
-        <span className="voice-dot" aria-hidden />
-        <span className="voice-timer">{formatVoiceDuration(elapsed, "timer")}</span>
-        <button type="button" className="voice-cancel" onClick={() => stop("cancel")}>
+      <div className={cx("voice-bar")} role="status" aria-label="正在录音">
+        <span className={cx("voice-dot")} aria-hidden />
+        <span className={cx("voice-timer")}>{formatVoiceDuration(elapsed, "timer")}</span>
+        <button type="button" className={cx("voice-cancel")} onClick={() => stop("cancel")}>
           取消
         </button>
-        <button type="button" className="voice-send" aria-label="发送语音消息" onClick={() => stop("send")}>
+        <button type="button" className={cx("voice-send")} aria-label="发送语音消息" onClick={() => stop("send")}>
           发送
         </button>
       </div>
@@ -169,7 +173,7 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
   return (
     <button
       type="button"
-      className="icon-btn voice-btn"
+      className={cx("icon-btn voice-btn")}
       title={supported ? "发送语音" : MIC_UNAVAILABLE}
       aria-label="发送语音"
       disabled={!supported || disabled}

@@ -97,6 +97,54 @@ fn parse_field(raw: &str, min: u32, max: u32) -> Result<Vec<u32>, String> {
     }
     Ok(out)
 }
+pub const MIN_SCHEDULE_INTERVAL_SECS: i64 = 60;
+pub const MAX_SCHEDULE_INTERVAL_SECS: i64 = 30 * 86_400;
+
+/// Validate and normalize schedule fields for local/remote `upsert_schedule` entrypoints,
+/// matching the 60s..=30d guardrail bounds.
+/// Returns `(normalized_interval_secs, normalized_cron_expr, next_run_at_rfc3339)`.
+pub fn normalize_schedule_input(
+    schedule_kind: &str,
+    interval_secs: Option<i64>,
+    cron_expr: Option<&str>,
+    next_run_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(Option<i64>, Option<String>, String), String> {
+    match schedule_kind {
+        "cron" => {
+            let expr = cron_expr
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "cron 模式需要 cron_expr".to_string())?;
+            let next = CronExpr::parse(expr)?
+                .next_after(now)
+                .ok_or_else(|| "无法计算下次触发时间".to_string())?
+                .to_rfc3339();
+            Ok((None, Some(expr.to_string()), next))
+        }
+        "interval" => {
+            let secs = interval_secs.unwrap_or(300);
+            if !(MIN_SCHEDULE_INTERVAL_SECS..=MAX_SCHEDULE_INTERVAL_SECS).contains(&secs) {
+                return Err(format!(
+                    "interval_secs 必须在 {}..={} 之间",
+                    MIN_SCHEDULE_INTERVAL_SECS, MAX_SCHEDULE_INTERVAL_SECS
+                ));
+            }
+            let next = (now + Duration::seconds(secs)).to_rfc3339();
+            Ok((Some(secs), None, next))
+        }
+        "once" => {
+            let next = next_run_at
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| (now + Duration::minutes(5)).to_rfc3339());
+            Ok((None, None, next))
+        }
+        _ => Err("schedule_kind 仅支持 once / interval / cron".to_string()),
+    }
+}
+
 pub fn next_trigger(spec: &ScheduleSpec, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     match spec {
         ScheduleSpec::Once(t) if *t > now => Some(*t),

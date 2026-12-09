@@ -1,7 +1,10 @@
+import { bindStyles } from "../../styles/cx";
+import styles from "./ConvList.module.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { searchApi } from "../../api";
 import type { SearchParams } from "../../api";
-import { setState, useApp } from "../../store";
+import { useShallow } from "zustand/react/shallow";
+import { setState, useAppStore } from "../../store";
 import type { MessageView } from "../../types";
 import { openConversation } from "../../ws";
 import Avatar from "../Avatar";
@@ -13,6 +16,8 @@ import {
   snippetOf,
 } from "./searchSnippets";
 import { fmtTime } from "./fmtTime";
+
+const cx = bindStyles(styles);
 
 // ===== V2 P3-1 =====
 // 会话列表搜索态：上半「会话」本地过滤、下半「聊天记录」走 /v1/search（300ms 防抖）。
@@ -33,7 +38,14 @@ function dayAfter(d: string): string | undefined {
 }
 
 export default function SearchPanel({ q }: { q: string }) {
-  const s = useApp();
+  const { me, conversations, messages, friends } = useAppStore(
+    useShallow((s) => ({
+      me: s.me,
+      conversations: s.conversations,
+      messages: s.messages,
+      friends: s.friends,
+    })),
+  );
   const [kind, setKind] = useState<KindFilter>("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [senderId, setSenderId] = useState("");
@@ -48,13 +60,13 @@ export default function SearchPanel({ q }: { q: string }) {
 
   // 上半部分「会话」：本地标题过滤即时更新（不走服务端）
   const convMatches = useMemo(
-    () => matchConvsByTitle(s.conversations, q, s.me?.id),
-    [s.conversations, q, s.me?.id],
+    () => matchConvsByTitle(conversations, q, me?.id),
+    [conversations, q, me?.id],
   );
   // 「更多筛选」发送者候选：好友 + 会话目录 peer + 已缓存消息里出现过的人
   const senders = useMemo(
-    () => senderOptions(s.friends, s.conversations, s.messages),
-    [s.friends, s.conversations, s.messages],
+    () => senderOptions(friends, conversations, messages),
+    [friends, conversations, messages],
   );
 
   const buildParams = (page?: { before: string; before_id: string }): SearchParams => ({
@@ -137,26 +149,26 @@ export default function SearchPanel({ q }: { q: string }) {
   ];
 
   return (
-    <div className="conv-scroll search-mode" ref={scrollRef} onScroll={onScroll}>
-      <div className="gs-chips">
+    <div className={cx("conv-scroll search-mode")} ref={scrollRef} onScroll={onScroll}>
+      <div className={cx("gs-chips")}>
         {kindChips.map((c) => (
           <button
             key={c.label}
-            className={`gs-chip ${kind === c.v ? "on" : ""}`}
+            className={cx(`gs-chip ${kind === c.v ? "on" : ""}`)}
             onClick={() => setKind(c.v)}
           >
             {c.label}
           </button>
         ))}
         <button
-          className={`gs-chip ${moreOpen || senderId || fromD || toD ? "on" : ""}`}
+          className={cx(`gs-chip ${moreOpen || senderId || fromD || toD ? "on" : ""}`)}
           onClick={() => setMoreOpen(!moreOpen)}
         >
           更多筛选
         </button>
       </div>
       {moreOpen && (
-        <div className="gs-filters">
+        <div className={cx("gs-filters")}>
           <select
             value={senderId}
             onChange={(e) => setSenderId(e.target.value)}
@@ -175,7 +187,7 @@ export default function SearchPanel({ q }: { q: string }) {
             onChange={(e) => setFromD(e.target.value)}
             aria-label="开始日期"
           />
-          <span className="muted">至</span>
+          <span className={cx("muted")}>至</span>
           <input
             type="date"
             value={toD}
@@ -186,12 +198,13 @@ export default function SearchPanel({ q }: { q: string }) {
       )}
 
       {convMatches.length > 0 && (
-        <div className="gs-sec">
-          <div className="gs-sec-title">会话</div>
+        <div className={cx("gs-sec")}>
+          <div className={cx("gs-sec-title")}>会话</div>
           {convMatches.map((c) => (
-            <div
+            <button
               key={c.id}
-              className="conv-item"
+              type="button"
+              className={cx("conv-item")}
               onClick={() => openConversation(c.id)}
             >
               {c.kind === "dm" && c.peer ? (
@@ -202,46 +215,46 @@ export default function SearchPanel({ q }: { q: string }) {
                   hasAvatar={c.peer.has_avatar}
                 />
               ) : (
-                <div className={`avatar ${c.kind === "self" ? "self-avatar" : ""}`}>
-                  {c.kind === "self" ? "🗂" : convTitleOf([c], c.id, s.me?.id)[0]}
+                <div className={cx(`avatar ${c.kind === "self" ? "self-avatar" : ""}`)}>
+                  {c.kind === "self" ? "🗂" : convTitleOf([c], c.id, me?.id)[0]}
                 </div>
               )}
-              <div className="conv-mid">
-                <div className="conv-title">
-                  {convTitleOf(s.conversations, c.id, s.me?.id)}
+              <div className={cx("conv-mid")}>
+                <div className={cx("conv-title")}>
+                  {convTitleOf(conversations, c.id, me?.id)}
                 </div>
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
 
-      <div className="gs-sec">
-        <div className="gs-sec-title">聊天记录</div>
-        {err && <div className="ctx-err">{err}</div>}
+      <div className={cx("gs-sec")}>
+        <div className={cx("gs-sec-title")}>聊天记录</div>
+        {err && <div className={cx("ctx-err")}>{err}</div>}
         {res.map((m) => (
-          <div key={m.id} className="sr-item" onClick={() => open(m)}>
-            <div className="gs-item-main">
-              <div className="gs-item-top">
-                <span className="gs-conv">
-                  {convTitleOf(s.conversations, m.conversation_id, s.me?.id)}
+          <button key={m.id} type="button" className={cx("sr-item")} onClick={() => open(m)}>
+            <div className={cx("gs-item-main")}>
+              <div className={cx("gs-item-top")}>
+                <span className={cx("gs-conv")}>
+                  {convTitleOf(conversations, m.conversation_id, me?.id)}
                 </span>
-                <span className="sr-sender">{m.sender_name}</span>
-                <span className="sr-time">{fmtTime(m.created_at)}</span>
+                <span className={cx("sr-sender")}>{m.sender_name}</span>
+                <span className={cx("sr-time")}>{fmtTime(m.created_at)}</span>
               </div>
-              <div className="sr-content">
+              <div className={cx("sr-content")}>
                 {highlightParts(snippetOf(m), q).map((p, i) =>
                   p.hit ? <mark key={i}>{p.text}</mark> : <span key={i}>{p.text}</span>,
                 )}
               </div>
             </div>
-          </div>
+          </button>
         ))}
         {!loading && !err && res.length === 0 && (
-          <div className="gs-empty">没有匹配的聊天记录</div>
+          <div className={cx("gs-empty")}>没有匹配的聊天记录</div>
         )}
-        {loading && <div className="msg-sys">搜索中…</div>}
-        {!loading && hasMore && <div className="msg-sys">下拉加载更多</div>}
+        {loading && <div className={cx("msg-sys")}>搜索中…</div>}
+        {!loading && hasMore && <div className={cx("msg-sys")}>下拉加载更多</div>}
       </div>
     </div>
   );

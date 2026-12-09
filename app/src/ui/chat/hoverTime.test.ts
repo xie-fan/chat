@@ -5,8 +5,8 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 // HS1：悬停时间必须是脱离文档流的绝对定位覆盖层，
 // 悬停显隐永远不改变消息行/列表的布局高度。
-const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
-const chatView = readFileSync(resolve(process.cwd(), "src/ui/chat/ChatView.tsx"), "utf8");
+const css = readFileSync(resolve(process.cwd(), "src/ui/chat/ChatView.module.css"), "utf8");
+const messageRow = readFileSync(resolve(process.cwd(), "src/ui/chat/MessageRow.tsx"), "utf8");
 
 const mountRow = (mine = false) => {
   document.body.innerHTML = `
@@ -84,8 +84,8 @@ describe("悬停时间零布局位移（HS1）", () => {
     }
   });
 
-  it("真实 ChatView 里 .msg-time 仍在 .bubble-wrap 内（定位上下文契约）", () => {
-    expect(/className="bubble-wrap"[\s\S]*?data-testid="msg-hover-time"/.test(chatView)).toBe(true);
-    expect(/className="msg-time"[\s\S]*?data-testid="msg-hover-time"/.test(chatView)).toBe(true);
+  it("真实 MessageRow 里 .msg-time 仍在 .bubble-wrap 内（定位上下文契约）", () => {
+    expect(/className=\{cx\("bubble-wrap"\)\}[\s\S]*?data-testid="msg-hover-time"/.test(messageRow)).toBe(true);
+    expect(/className=\{cx\("msg-time"\)\}[\s\S]*?data-testid="msg-hover-time"/.test(messageRow)).toBe(true);
   });
 });

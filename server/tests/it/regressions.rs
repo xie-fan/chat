@@ -1354,3 +1354,728 @@ async fn unknown_api_is_json_404_with_cors() {
     assert!(pre.status().is_success(), "预检应放行: {}", pre.status());
     assert!(pre.headers().contains_key("access-control-allow-origin"));
 }
+
+/// 回归：set-based list_conversations + friendships 索引改造后，
+/// 未读 @提及、撤回末条消息、删好友后（有无共群）DM presence 隐藏与好友列表双向查询保持严格一致。
+#[tokio::test]
+async fn list_conversations_parity_mentions_recall_and_unfriend_presence() {
+    let base = spawn().await;
+    let a = register(&base, &format!("lca_{}", uniq())).await;
+    let b = register(&base, &format!("lcb_{}", uniq())).await;
+    let d = register(&base, &format!("lcd_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    befriend(&base, &a, &d).await;
+    let c = http();
+
+    // 1. 双向 GET /v1/friends（覆盖 friendships.user_a 与 user_b 两个分支）
+    let friends_a: Value = c
+        .get(format!("{base}/v1/friends"))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let friends_b: Value = c
+        .get(format!("{base}/v1/friends"))
+        .header("authorization", authz(&b.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names_a: Vec<&str> = friends_a
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["user"]["username"].as_str().unwrap())
+        .collect();
+    let mut sorted_a = names_a.clone();
+    sorted_a.sort();
+    assert_eq!(names_a, sorted_a, "GET /v1/friends 必须按 username 排序");
+    assert_eq!(names_a.len(), 2);
+    assert!(friends_b
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["user"]["id"] == a.id.as_str()));
+
+    // 2. 建 3 人群聊（同时验证 ensure_friends）
+    let grp: Value = c
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&a.access))
+        .json(&json!({"name": "ParityGrp", "member_ids": [b.id, d.id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["id"].as_str().unwrap().to_string();
+
+    // 3. 未读 @提及：b 在群里 @a -> has_mention=true；a 已读 -> has_mention=false；
+    //    b 再发无提及消息 -> unread_count=1 且 has_mention=false（历史已读提及不误报）
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+
+    let mention_msg = ws_send(
+        &mut sb,
+        &grp_id,
+        json!({
+            "client_msg_id": "lc-mention-1",
+            "content": format!("hey @{}", a.username),
+            "mentions": [a.id],
+        }),
+    )
+    .await;
+    let mention_seq = mention_msg["seq"].as_i64().unwrap();
+
+    let get_conv = |tok: &str, conv_id: &str| {
+        let base = base.clone();
+        let tok = tok.to_string();
+        let conv_id = conv_id.to_string();
+        async move {
+            let list: Value = http()
+                .get(format!("{base}/v1/conversations"))
+                .header("authorization", authz(&tok))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == conv_id.as_str())
+                .unwrap()
+                .clone()
+        }
+    };
+
+    let item = get_conv(&a.access, &grp_id).await;
+    assert_eq!(item["member_count"], 3);
+    assert_eq!(item["has_mention"], true);
+    assert!(item["unread_count"].as_i64().unwrap() >= 1);
+
+    // a 标记已读
+    sa.send(WsMsg::Text(
+        json!({"type": "read", "conversation_id": grp_id, "seq": mention_seq})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    next_of(&mut sa, "read_sync").await;
+    let item = get_conv(&a.access, &grp_id).await;
+    assert_eq!(item["unread_count"], 0);
+    assert_eq!(item["has_mention"], false);
+
+    // b 发一条不含 @a 的新消息
+    ws_send(
+        &mut sb,
+        &grp_id,
+        json!({"client_msg_id": "lc-plain-2", "content": "plain follow-up"}),
+    )
+    .await;
+    let item = get_conv(&a.access, &grp_id).await;
+    assert_eq!(item["unread_count"], 1);
+    assert_eq!(
+        item["has_mention"], false,
+        "历史已读 @提及不得在后续普通未读消息中误报"
+    );
+
+    // 4. 撤回末条消息：在 a-b 的 DM 中 b 发消息并撤回，列表返回墓碑视图且不泄 recalled_attachment_id
+    let list_a: Value = c
+        .get(format!("{base}/v1/conversations"))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dm_ab_id = list_a
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "dm" && x["peer"]["id"] == b.id.as_str())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dm_msg = ws_send(
+        &mut sb,
+        &dm_ab_id,
+        json!({"client_msg_id": "lc-dm-recall", "content": "to be recalled"}),
+    )
+    .await;
+    let dm_msg_id = dm_msg["id"].as_str().unwrap();
+    let recall_resp = c
+        .post(format!("{base}/v1/messages/{dm_msg_id}/recall"))
+        .header("authorization", authz(&b.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recall_resp.status(), 200);
+
+    let dm_item = get_conv(&a.access, &dm_ab_id).await;
+    assert_eq!(dm_item["last_message"]["id"], dm_msg_id);
+    assert_eq!(dm_item["last_message"]["recalled"], true);
+    assert!(dm_item["last_message"]["deleted_at"].is_string());
+    assert_eq!(dm_item["last_message"]["content"], "消息已撤回");
+    assert_eq!(dm_item["last_message"]["recalled_by"], b.id.as_str());
+    assert!(dm_item["last_message"]["recalled_attachment_id"].is_null());
+
+    // 5. 删好友后 DM presence：b 下线产生 last_seen_at -> 删好友但仍共群时仍可见 -> b 退群后必须隐藏
+    sb.close(None).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let dm_before = get_conv(&a.access, &dm_ab_id).await;
+    assert!(
+        dm_before["peer"]["last_seen_at"].is_string(),
+        "好友期间应可见对方 last_seen_at"
+    );
+
+    let del = c
+        .delete(format!("{base}/v1/friends/{}", b.id))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 204);
+    let dm_shared_group = get_conv(&a.access, &dm_ab_id).await;
+    assert!(
+        dm_shared_group["peer"]["last_seen_at"].is_string(),
+        "删好友但仍共群时 presence 仍应对对方可见"
+    );
+
+    let leave = c
+        .delete(format!("{base}/v1/conversations/{grp_id}/members/me"))
+        .header("authorization", authz(&b.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave.status(), 204);
+    let dm_after_leave = get_conv(&a.access, &dm_ab_id).await;
+    assert!(
+        dm_after_leave["peer"]["last_seen_at"].is_null(),
+        "既非好友又无共群时，DM 必须隐藏对方 last_seen_at"
+    );
+}
+
+/// 回归：list_conversations 的 has_mention 与 last_seq / unread_count / last_message.seq 必须同快照一致。
+/// 并发发送 @mention 时，绝不能在 last_seq 尚未包含该 @消息 的快照里提前返回 has_mention=true。
+#[tokio::test]
+async fn list_conversations_has_mention_snapshot_consistency() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let base = spawn().await;
+    let a = register(&base, &format!("sca_{}", uniq())).await;
+    let b = register(&base, &format!("scb_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let c = http();
+
+    let grp: Value = c
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&a.access))
+        .json(&json!({"name": "SnapGrp", "member_ids": [b.id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["id"].as_str().unwrap().to_string();
+    let mut cur_seq = grp["last_seq"].as_i64().unwrap();
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+
+    for round in 0..15 {
+        // 1. 从第 2 轮起，a 标记上一轮消息已读（第 0 轮建群者自身已读）
+        if round > 0 {
+            sa.send(WsMsg::Text(
+                json!({"type": "read", "conversation_id": grp_id, "seq": cur_seq})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            next_of(&mut sa, "read_sync").await;
+        }
+
+        // 2. b 发 1 条不含 @a 的普通未读消息（使该会话进入 unread 分支）
+        let plain = ws_send(
+            &mut sb,
+            &grp_id,
+            json!({
+                "client_msg_id": format!("snap-plain-{round}"),
+                "content": format!("plain {round}"),
+            }),
+        )
+        .await;
+        let plain_seq = plain["seq"].as_i64().unwrap();
+        let mention_seq = plain_seq + 1;
+
+        // 3. 并发高频轮询 GET /v1/conversations，同时 b 通过 WS 发送 @a 消息
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = done.clone();
+        let base_reader = base.clone();
+        let tok_reader = a.access.clone();
+        let grp_reader = grp_id.clone();
+
+        let poller = tokio::spawn(async move {
+            let client = http();
+            let mut polls = 0usize;
+            while !done_reader.load(Ordering::Acquire) || polls < 3 {
+                let list: Value = client
+                    .get(format!("{base_reader}/v1/conversations"))
+                    .header("authorization", authz(&tok_reader))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let item = list
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["id"] == grp_reader.as_str())
+                    .unwrap();
+                let last_seq = item["last_seq"].as_i64().unwrap();
+                let unread_count = item["unread_count"].as_i64().unwrap();
+                let has_mention = item["has_mention"].as_bool().unwrap();
+                let lm_seq = item["last_message"]["seq"].as_i64().unwrap();
+
+                assert_eq!(
+                    lm_seq, last_seq,
+                    "round {round}: last_message.seq({lm_seq}) must match last_seq({last_seq})"
+                );
+                if last_seq == plain_seq {
+                    assert_eq!(unread_count, 1, "round {round}: unread_count at plain_seq");
+                    assert!(
+                        !has_mention,
+                        "round {round}: inconsistent snapshot: last_seq={last_seq}, unread_count={unread_count}, lm_seq={lm_seq}, has_mention=true (leaked future seq={mention_seq})"
+                    );
+                } else {
+                    assert_eq!(last_seq, mention_seq, "round {round}: unexpected last_seq");
+                    assert_eq!(unread_count, 2, "round {round}: unread_count at mention_seq");
+                    assert!(
+                        has_mention,
+                        "round {round}: has_mention must be true once last_seq includes mention_seq={mention_seq}"
+                    );
+                }
+                polls += 1;
+            }
+        });
+
+        let mention = ws_send(
+            &mut sb,
+            &grp_id,
+            json!({
+                "client_msg_id": format!("snap-mention-{round}"),
+                "content": format!("ping @{} round {round}", a.username),
+                "mentions": [a.id],
+            }),
+        )
+        .await;
+        cur_seq = mention["seq"].as_i64().unwrap();
+        assert_eq!(cur_seq, mention_seq);
+
+        done.store(true, Ordering::Release);
+        poller.await.unwrap();
+    }
+}
+
+/// 回归：list_conversations 的会话头（has_mention / last_seq / unread_count）与
+/// last_message 必须来自同一个只读一致性快照。
+/// 并发编辑（移除/恢复 @mention）或撤回最后一条未读消息时，绝不能出现
+/// has_mention=true 同时 last_message.recalled=true 或 mentions=[] 等跨快照撕裂状态。
+#[tokio::test]
+async fn list_conversations_last_message_edit_and_recall_snapshot_consistency() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let base = spawn().await;
+    let a = register(&base, &format!("sre_a_{}", uniq())).await;
+    let b = register(&base, &format!("sre_b_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let c = http();
+
+    let grp: Value = c
+        .post(format!("{base}/v1/conversations/group"))
+        .header("authorization", authz(&a.access))
+        .json(&json!({"name": "SnapEditRecallGrp", "member_ids": [b.id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["id"].as_str().unwrap().to_string();
+    let mut cur_seq = grp["last_seq"].as_i64().unwrap();
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+
+    for round in 0..12 {
+        if round > 0 {
+            sa.send(WsMsg::Text(
+                json!({"type": "read", "conversation_id": grp_id, "seq": cur_seq})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            next_of(&mut sa, "read_sync").await;
+        }
+
+        // 1. b 发送本轮唯一一条未读 @a 消息
+        let msg = ws_send(
+            &mut sb,
+            &grp_id,
+            json!({
+                "client_msg_id": format!("snap-er-{round}"),
+                "content": format!("hello @{} round {round}", a.username),
+                "mentions": [a.id],
+            }),
+        )
+        .await;
+        let msg_id = msg["id"].as_str().unwrap().to_string();
+        let msg_seq = msg["seq"].as_i64().unwrap();
+        cur_seq = msg_seq;
+
+        // 2. 并发高频轮询 GET /v1/conversations，同时 b 依次编辑（去 @、加回 @）再撤回该消息
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = done.clone();
+        let base_reader = base.clone();
+        let tok_reader = a.access.clone();
+        let grp_reader = grp_id.clone();
+        let a_id_reader = a.id.clone();
+        let msg_id_reader = msg_id.clone();
+
+        let poller = tokio::spawn(async move {
+            let client = http();
+            let mut polls = 0usize;
+            while !done_reader.load(Ordering::Acquire) || polls < 3 {
+                let list: Value = client
+                    .get(format!("{base_reader}/v1/conversations"))
+                    .header("authorization", authz(&tok_reader))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let item = list
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["id"] == grp_reader.as_str())
+                    .unwrap();
+                let last_seq = item["last_seq"].as_i64().unwrap();
+                let unread_count = item["unread_count"].as_i64().unwrap();
+                let has_mention = item["has_mention"].as_bool().unwrap();
+                let lm = item["last_message"]
+                    .as_object()
+                    .expect("last_message must be present");
+
+                assert_eq!(last_seq, msg_seq);
+                assert_eq!(unread_count, 1);
+                assert_eq!(lm["id"].as_str().unwrap(), msg_id_reader.as_str());
+                assert_eq!(lm["seq"].as_i64().unwrap(), msg_seq);
+
+                let recalled = lm["recalled"].as_bool().unwrap();
+                let edit_version = lm["edit_version"].as_i64().unwrap();
+                let mentions: Vec<&str> = lm["mentions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                let mentions_a = mentions.contains(&a_id_reader.as_str());
+
+                // 本轮仅此一条未读消息，因此 has_mention 必须与 last_message 的状态严格同快照一致
+                if recalled {
+                    assert!(
+                        !has_mention,
+                        "round {round}: torn snapshot: recalled=true with has_mention=true"
+                    );
+                    assert!(
+                        mentions.is_empty(),
+                        "round {round}: recalled last_message must have empty mentions"
+                    );
+                    assert_eq!(lm["content"].as_str().unwrap(), "消息已撤回");
+                } else {
+                    assert_eq!(
+                        has_mention, mentions_a,
+                        "round {round}: torn snapshot at edit_version={edit_version}: has_mention={has_mention}, mentions_a={mentions_a}"
+                    );
+                    match edit_version {
+                        0 => assert!(has_mention, "round {round}: v0 must have mention"),
+                        1 => assert!(!has_mention, "round {round}: v1 edited without mention"),
+                        2 => assert!(has_mention, "round {round}: v2 edited back with mention"),
+                        v => panic!("round {round}: unexpected edit_version {v}"),
+                    }
+                }
+                polls += 1;
+            }
+        });
+
+        // 编辑 v0 -> v1：去掉 @a
+        let edit1 = c
+            .patch(format!("{base}/v1/messages/{msg_id}"))
+            .header("authorization", authz(&b.access))
+            .json(&json!({
+                "content": format!("plain edited round {round}"),
+                "expected_version": 0,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit1.status(), 200);
+
+        // 编辑 v1 -> v2：重新加上 @a
+        let edit2 = c
+            .patch(format!("{base}/v1/messages/{msg_id}"))
+            .header("authorization", authz(&b.access))
+            .json(&json!({
+                "content": format!("re-ping @{} round {round}", a.username),
+                "expected_version": 1,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit2.status(), 200);
+
+        // 撤回该消息
+        let recall = c
+            .post(format!("{base}/v1/messages/{msg_id}/recall"))
+            .header("authorization", authz(&b.access))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recall.status(), 200);
+
+        done.store(true, Ordering::Release);
+        poller.await.unwrap();
+
+        // 最终态验证：撤回后 has_mention=false 且 last_message.recalled=true
+        let final_list: Value = c
+            .get(format!("{base}/v1/conversations"))
+            .header("authorization", authz(&a.access))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let final_item = final_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == grp_id.as_str())
+            .unwrap();
+        assert_eq!(final_item["has_mention"], false);
+        assert_eq!(final_item["last_message"]["recalled"], true);
+        assert_eq!(final_item["last_message"]["mentions"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn ws_request_id_correlation_on_sync_and_send() {
+    let base = spawn().await;
+    let a = register(&base, &format!("req_a_{}", uniq())).await;
+    let b = register(&base, &format!("req_b_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let conv = dm_conv(&base, &a).await;
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+
+    // send_message with request_id → echoed on message_ack
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-req-1",
+            "request_id": "req-send-1",
+            "content": "hello correlated"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack = next_of(&mut sa, "message_ack").await;
+    assert_eq!(ack["client_msg_id"], "cm-req-1");
+    assert_eq!(ack["request_id"], "req-send-1");
+
+    // send_message without request_id → backward-compatible, omits request_id
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-req-2",
+            "content": "hello legacy"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack2 = next_of(&mut sa, "message_ack").await;
+    assert_eq!(ack2["client_msg_id"], "cm-req-2");
+    assert!(ack2.get("request_id").is_none());
+
+    // send_message error with request_id → echoed on error frame
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "send_message",
+            "conversation_id": conv,
+            "client_msg_id": "cm-bad",
+            "request_id": "req-send-err",
+            "content": ""
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let send_err = next_of(&mut sa, "error").await;
+    assert_eq!(send_err["client_msg_id"], "cm-bad");
+    assert_eq!(send_err["request_id"], "req-send-err");
+
+    // sync with request_id → echoed on sync_messages
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "sync",
+            "conversation_id": conv,
+            "last_seq": 0,
+            "request_id": "req-sync-1"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sync = next_of(&mut sa, "sync_messages").await;
+    assert_eq!(sync["conversation_id"], conv);
+    assert_eq!(sync["request_id"], "req-sync-1");
+    assert_eq!(sync["messages"].as_array().unwrap().len(), 2);
+
+    // sync without request_id → backward-compatible, omits request_id
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "sync",
+            "conversation_id": conv,
+            "last_seq": 1
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sync2 = next_of(&mut sa, "sync_messages").await;
+    assert_eq!(sync2["conversation_id"], conv);
+    assert!(sync2.get("request_id").is_none());
+    assert_eq!(sync2["messages"].as_array().unwrap().len(), 1);
+
+    // sync error on non-member conversation → echoes request_id and conversation_id
+    let foreign_conv = uuid::Uuid::new_v4().to_string();
+    sa.send(WsMsg::Text(
+        json!({
+            "type": "sync",
+            "conversation_id": foreign_conv,
+            "last_seq": 0,
+            "request_id": "req-sync-err"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sync_err = next_of(&mut sa, "error").await;
+    assert_eq!(sync_err["code"], "forbidden");
+    assert_eq!(sync_err["request_id"], "req-sync-err");
+    assert_eq!(sync_err["conversation_id"], foreign_conv);
+}
+
+#[tokio::test]
+async fn ws_full_conn_queue_marks_stalled_and_closes_socket() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_t_stall_{}", uniq())).await;
+    let a = register(&base, &format!("stall_{}", uniq())).await;
+    let uid = uuid::Uuid::parse_str(&a.id).unwrap();
+
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    next_of(&mut sa, "presence_init").await;
+
+    // Reserve all outbound queue capacity via Conn::tx without pushing messages into rx
+    // or marking stalled yet. Because rx has no queued frames to drain in select!, the
+    // channel deterministically remains at zero capacity when handle_session processes
+    // the incoming Ping frame and calls try_send_direct.
+    let (tx, stalled_flag) = {
+        let user_conns = st.conns.get(&uid).expect("user connection registered");
+        let entry = user_conns.iter().next().expect("conn entry");
+        (entry.value().tx.clone(), entry.value().stalled.clone())
+    };
+    let mut permits = Vec::with_capacity(chat_server::state::CONN_QUEUE);
+    while let Ok(permit) = tx.try_reserve() {
+        permits.push(permit);
+    }
+    assert_eq!(tx.capacity(), 0, "outbound queue should be full");
+    assert!(
+        !stalled_flag.load(std::sync::atomic::Ordering::Relaxed),
+        "stalled should not be set before direct reply fails"
+    );
+
+    // Send a direct control request while outbound queue is deterministically saturated
+    sa.send(WsMsg::Text(json!({"type": "ping"}).to_string().into()))
+        .await
+        .unwrap();
+
+    // Connection should be marked stalled and unregistered promptly
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if stalled_flag.load(std::sync::atomic::Ordering::Relaxed) && !st.is_online(uid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stalled connection should close and unregister");
+
+    drop(permits);
+}

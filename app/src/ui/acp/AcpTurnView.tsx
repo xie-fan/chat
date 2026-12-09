@@ -19,6 +19,10 @@ import {
 } from "../icons";
 import { parseFileReference, type ParsedFileRef } from "../filePathRef";
 import { AcpMarkdown } from "./AcpMarkdown";
+import { bindStyles } from "../../styles/cx";
+import styles from "./AcpWorkspaceView.module.css";
+
+const cx = bindStyles(styles);
 
 export type AcpDisplayEntry =
   | { kind: "turn"; turn: AcpTurn }
@@ -160,17 +164,17 @@ function UserTurnCard({
     ? (turn.payload.attachments as AcpAttachment[])
     : [];
   return (
-    <div className="acp-turn-user">
+    <div className={cx("acp-turn-user")}>
       {text && <div>{text}</div>}
       {(files.length > 0 || atts.length > 0) && (
-        <div className="acp-composer-pills" style={{ marginTop: 8 }}>
+        <div className={cx("acp-composer-pills")} style={{ marginTop: 8 }}>
           {files.map((f, i) => (
             <button
               key={`${f}-${i}`}
               type="button"
               onClick={() => onPreviewFilePath?.(toFileRef(f))}
               title={onPreviewFilePath ? `预览文件：${f}` : f}
-              className="acp-chip mono-code"
+              className={cx("acp-chip mono-code")}
               style={{
                 background: "rgba(255,255,255,0.16)",
                 color: "#fff",
@@ -191,7 +195,7 @@ function UserTurnCard({
                   ? onPreviewAttachment(a)
                   : onDownloadAttachment(a.id, a.file_name)
               }
-              className="acp-chip"
+              className={cx("acp-chip")}
               style={{
                 background: "rgba(255,255,255,0.16)",
                 color: "#fff",
@@ -225,35 +229,35 @@ function ThoughtTurnCard({ turn }: { turn: AcpTurn }) {
 
   return (
     <details
-      className={`acp-accordion acp-thought-card${streaming ? " is-streaming" : ""}`}
+      className={cx(`acp-accordion acp-thought-card${streaming ? " is-streaming" : ""}`)}
       onToggle={(e) => setIsOpen(e.currentTarget.open)}
     >
-      <summary className="acp-acc-summary">
-        <ChevronRightIcon size={14} className="acp-acc-chevron" />
-        <SparklesIcon size={14} className="acp-thought-icon" />
-        <span className="acp-acc-label">
+      <summary className={cx("acp-acc-summary")}>
+        <ChevronRightIcon size={14} className={cx("acp-acc-chevron")} />
+        <SparklesIcon size={14} className={cx("acp-thought-icon")} />
+        <span className={cx("acp-acc-label")}>
           {streaming ? "正在思考…" : "思考过程"}
         </span>
         {preview && (
-          <span className="acp-acc-preview" title={preview}>
+          <span className={cx("acp-acc-preview")} title={preview}>
             {preview}
           </span>
         )}
-        <span className="acp-tool-summary-right">
+        <span className={cx("acp-tool-summary-right")}>
           {streaming ? (
-            <span className="acp-mini-badge is-live">推理中</span>
+            <span className={cx("acp-mini-badge is-live")}>推理中</span>
           ) : durationLabel ? (
-            <span className="acp-mini-badge">{durationLabel}</span>
+            <span className={cx("acp-mini-badge")}>{durationLabel}</span>
           ) : null}
         </span>
       </summary>
-      <div className="acp-acc-body" style={{ paddingTop: 8 }}>
+      <div className={cx("acp-acc-body")} style={{ paddingTop: 8 }}>
         {text ? (
-          <div className="acp-tool-sec-head">
-            <span className="acp-tool-sec-label">推理内容</span>
+          <div className={cx("acp-tool-sec-head")}>
+            <span className={cx("acp-tool-sec-label")}>推理内容</span>
             <button
               type="button"
-              className="acp-inline-icon-btn"
+              className={cx("acp-inline-icon-btn")}
               aria-label="复制思考过程"
               title="复制思考过程"
               onClick={() =>
@@ -268,7 +272,7 @@ function ThoughtTurnCard({ turn }: { turn: AcpTurn }) {
             </button>
           </div>
         ) : null}
-        <pre ref={preRef} className="acp-thought-pre">
+        <pre ref={preRef} className={cx("acp-thought-pre")}>
           {text || "…"}
         </pre>
       </div>
@@ -284,20 +288,20 @@ function ToolDiffPreview({
   onPreviewFilePath?: (ref: ParsedFileRef) => void;
 }) {
   return (
-    <div className="acp-tool-diffs">
+    <div className={cx("acp-tool-diffs")}>
       {diffs.map((d, idx) => {
         const oldLines = d.old_text ? d.old_text.split(/\r?\n/) : [];
         const newLines = d.new_text ? d.new_text.split(/\r?\n/) : [];
         const previewCap = 120;
         const truncated = oldLines.length + newLines.length > previewCap;
         return (
-          <div key={`${d.path}-${idx}`} className="acp-tool-diff-file">
-            <div className="acp-tool-diff-path mono-code">
+          <div key={`${d.path}-${idx}`} className={cx("acp-tool-diff-file")}>
+            <div className={cx("acp-tool-diff-path mono-code")}>
               <FileTextIcon size={12} />
               {onPreviewFilePath ? (
                 <button
                   type="button"
-                  className="acp-file-link-btn mono-code"
+                  className={cx("acp-file-link-btn mono-code")}
                   title={`预览文件：${d.path}`}
                   onClick={() => onPreviewFilePath(toFileRef(d.path))}
                 >
@@ -306,28 +310,28 @@ function ToolDiffPreview({
               ) : (
                 <span>{d.path}</span>
               )}
-              <span className="acp-diff-stat">
+              <span className={cx("acp-diff-stat")}>
                 {oldLines.length > 0 && (
-                  <span className="acp-diff-del-num">-{oldLines.length}</span>
+                  <span className={cx("acp-diff-del-num")}>-{oldLines.length}</span>
                 )}
                 {newLines.length > 0 && (
-                  <span className="acp-diff-add-num">+{newLines.length}</span>
+                  <span className={cx("acp-diff-add-num")}>+{newLines.length}</span>
                 )}
               </span>
             </div>
-            <pre className="acp-tool-diff-pre mono-code">
+            <pre className={cx("acp-tool-diff-pre mono-code")}>
               {oldLines.slice(0, 60).map((line, i) => (
-                <div key={`o-${i}`} className="acp-diff-line is-del">
+                <div key={`o-${i}`} className={cx("acp-diff-line is-del")}>
                   - {line}
                 </div>
               ))}
               {newLines.slice(0, 60).map((line, i) => (
-                <div key={`n-${i}`} className="acp-diff-line is-add">
+                <div key={`n-${i}`} className={cx("acp-diff-line is-add")}>
                   + {line}
                 </div>
               ))}
               {truncated && (
-                <div className="acp-diff-line is-meta">… 变更行数较多，已截断预览 …</div>
+                <div className={cx("acp-diff-line is-meta")}>… 变更行数较多，已截断预览 …</div>
               )}
             </pre>
           </div>
@@ -372,53 +376,53 @@ function ToolCallCard({
 
   return (
     <details
-      className={`acp-accordion acp-tool-card${isRunning ? " is-running" : ""}${isFailed ? " is-failed" : ""}`}
+      className={cx(`acp-accordion acp-tool-card${isRunning ? " is-running" : ""}${isFailed ? " is-failed" : ""}`)}
       onToggle={(e) => setIsOpen(e.currentTarget.open)}
     >
-      <summary className="acp-acc-summary">
-        <ChevronRightIcon size={14} className="acp-acc-chevron" />
-        <span className="acp-tool-state-icon" aria-hidden="true">
+      <summary className={cx("acp-acc-summary")}>
+        <ChevronRightIcon size={14} className={cx("acp-acc-chevron")} />
+        <span className={cx("acp-tool-state-icon")} aria-hidden="true">
           {isRunning ? (
-            <span className="acp-tool-spinner" />
+            <span className={cx("acp-tool-spinner")} />
           ) : isFailed ? (
-            <AlertCircleIcon size={14} className="acp-status-err" />
+            <AlertCircleIcon size={14} className={cx("acp-status-err")} />
           ) : (
-            <CheckIcon size={14} className="acp-status-ok" />
+            <CheckIcon size={14} className={cx("acp-status-ok")} />
           )}
         </span>
-        <span className={`acp-tool-kind-badge kind-${kind}`}>
+        <span className={cx(`acp-tool-kind-badge kind-${kind}`)}>
           <WrenchIcon size={11} />
           {kindLabel}
         </span>
-        <span className="acp-acc-label mono-code" title={title}>
+        <span className={cx("acp-acc-label mono-code")} title={title}>
           {title}
         </span>
-        <span className="acp-tool-summary-right">
+        <span className={cx("acp-tool-summary-right")}>
           {isRunning ? (
-            <span className="acp-mini-badge is-live">执行中</span>
+            <span className={cx("acp-mini-badge is-live")}>执行中</span>
           ) : isFailed ? (
             <>
-              <span className="acp-mini-badge is-err">失败</span>
+              <span className={cx("acp-mini-badge is-err")}>失败</span>
               {durationLabel && (
-                <span className="acp-mini-badge">{durationLabel}</span>
+                <span className={cx("acp-mini-badge")}>{durationLabel}</span>
               )}
             </>
           ) : durationLabel ? (
-            <span className="acp-mini-badge">{durationLabel}</span>
+            <span className={cx("acp-mini-badge")}>{durationLabel}</span>
           ) : null}
         </span>
       </summary>
 
       {hasBody ? (
-        <div className="acp-acc-body">
+        <div className={cx("acp-acc-body")}>
           {locations.length > 0 && (
-            <div className="acp-tool-locs">
+            <div className={cx("acp-tool-locs")}>
               {locations.map((loc, i) =>
                 onPreviewFilePath ? (
                   <button
                     key={`${loc}-${i}`}
                     type="button"
-                    className="acp-chip acp-chip-clickable mono-code"
+                    className={cx("acp-chip acp-chip-clickable mono-code")}
                     title={`预览文件：${loc}`}
                     onClick={() => onPreviewFilePath(toFileRef(loc))}
                   >
@@ -426,7 +430,7 @@ function ToolCallCard({
                     {loc}
                   </button>
                 ) : (
-                  <span key={`${loc}-${i}`} className="acp-chip mono-code" title={loc}>
+                  <span key={`${loc}-${i}`} className={cx("acp-chip mono-code")} title={loc}>
                     <FileTextIcon size={11} />
                     {loc}
                   </span>
@@ -436,26 +440,26 @@ function ToolCallCard({
           )}
 
           {input && (
-            <div className="acp-tool-sec">
-              <div className="acp-tool-sec-label">参数 / 命令</div>
-              <pre className="acp-tool-input-pre mono-code">{input}</pre>
+            <div className={cx("acp-tool-sec")}>
+              <div className={cx("acp-tool-sec-label")}>参数 / 命令</div>
+              <pre className={cx("acp-tool-input-pre mono-code")}>{input}</pre>
             </div>
           )}
 
           {diffs.length > 0 && (
-            <div className="acp-tool-sec">
-              <div className="acp-tool-sec-label">文件变更预览</div>
+            <div className={cx("acp-tool-sec")}>
+              <div className={cx("acp-tool-sec-label")}>文件变更预览</div>
               <ToolDiffPreview diffs={diffs} onPreviewFilePath={onPreviewFilePath} />
             </div>
           )}
 
           {output && (
-            <div className="acp-tool-sec">
-              <div className="acp-tool-sec-head">
-                <span className="acp-tool-sec-label">输出</span>
+            <div className={cx("acp-tool-sec")}>
+              <div className={cx("acp-tool-sec-head")}>
+                <span className={cx("acp-tool-sec-label")}>输出</span>
                 <button
                   type="button"
-                  className="acp-inline-icon-btn"
+                  className={cx("acp-inline-icon-btn")}
                   aria-label="复制工具输出"
                   onClick={() =>
                     copyClipboard(output, () => {
@@ -468,15 +472,15 @@ function ToolCallCard({
                   <span>{copiedOut ? "已复制" : "复制"}</span>
                 </button>
               </div>
-              <pre ref={outPreRef} className="acp-term-pre">
+              <pre ref={outPreRef} className={cx("acp-term-pre")}>
                 {output}
               </pre>
             </div>
           )}
         </div>
       ) : (
-        <div className="acp-acc-body">
-          <div className="acp-acc-empty">
+        <div className={cx("acp-acc-body")}>
+          <div className={cx("acp-acc-empty")}>
             {isRunning ? "正在执行，等待返回输出…" : "无额外参数或输出"}
           </div>
         </div>
@@ -499,8 +503,8 @@ function AgentTextTurn({
 
   if (isError) {
     return (
-      <div className="acp-turn-agent is-error">
-        <div className="acp-err-line">
+      <div className={cx("acp-turn-agent is-error")}>
+        <div className={cx("acp-err-line")}>
           <AlertCircleIcon size={15} />
           <span>{text}</span>
         </div>
@@ -509,17 +513,17 @@ function AgentTextTurn({
   }
 
   return (
-    <div className="acp-turn-agent">
+    <div className={cx("acp-turn-agent")}>
       <AcpMarkdown
         text={text}
         streaming={isStreaming}
         onOpenFilePath={onPreviewFilePath}
       />
       {text && !isStreaming ? (
-        <div className="acp-agent-actions">
+        <div className={cx("acp-agent-actions")}>
           <button
             type="button"
-            className="acp-inline-icon-btn"
+            className={cx("acp-inline-icon-btn")}
             aria-label="复制回复"
             onClick={() =>
               copyClipboard(text, () => {
@@ -562,28 +566,28 @@ function PermissionTurnCard({
   if (!pending) {
     const summaryLabel = cmd || reason || "授权操作";
     return (
-      <details className="acp-accordion acp-perm-resolved-card">
-        <summary className="acp-acc-summary">
-          <ChevronRightIcon size={14} className="acp-acc-chevron" />
-          <span className="acp-chip">{kindLabel}</span>
-          <span className="acp-acc-label mono-code" title={summaryLabel}>
+      <details className={cx("acp-accordion acp-perm-resolved-card")}>
+        <summary className={cx("acp-acc-summary")}>
+          <ChevronRightIcon size={14} className={cx("acp-acc-chevron")} />
+          <span className={cx("acp-chip")}>{kindLabel}</span>
+          <span className={cx("acp-acc-label mono-code")} title={summaryLabel}>
             {summaryLabel}
           </span>
-          <span className="acp-tool-summary-right">
-            <span className="acp-mini-badge">{resultLabel}</span>
+          <span className={cx("acp-tool-summary-right")}>
+            <span className={cx("acp-mini-badge")}>{resultLabel}</span>
           </span>
         </summary>
-        <div className="acp-acc-body" style={{ paddingTop: 10 }}>
+        <div className={cx("acp-acc-body")} style={{ paddingTop: 10 }}>
           {reason && (
             <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{reason}</div>
           )}
           {cwd && (
-            <div className="muted mono-code" style={{ fontSize: 11.5 }}>
+            <div className={cx("muted mono-code")} style={{ fontSize: 11.5 }}>
               目录：{cwd}
             </div>
           )}
-          {cmd && <pre className="acp-term-pre">{cmd}</pre>}
-          <div className="muted" style={{ fontSize: 12 }}>
+          {cmd && <pre className={cx("acp-term-pre")}>{cmd}</pre>}
+          <div className={cx("muted")} style={{ fontSize: 12 }}>
             结果：{resultLabel}
           </div>
         </div>
@@ -592,43 +596,43 @@ function PermissionTurnCard({
   }
 
   return (
-    <div className="acp-turn-card acp-perm-card">
-      <div className="row between" style={{ marginBottom: 6 }}>
+    <div className={cx("acp-turn-card acp-perm-card")}>
+      <div className={cx("row between")} style={{ marginBottom: 6 }}>
         <b style={{ fontSize: 13 }}>⚠️ 需要授权执行操作</b>
-        <span className="acp-chip">{kindLabel}</span>
+        <span className={cx("acp-chip")}>{kindLabel}</span>
       </div>
       <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{reason}</div>
       {cwd && (
-        <div className="muted mono-code" style={{ fontSize: 11.5, marginTop: 4 }}>
+        <div className={cx("muted mono-code")} style={{ fontSize: 11.5, marginTop: 4 }}>
           目录：{cwd}
         </div>
       )}
-      {cmd && <pre className="acp-term-pre">{cmd}</pre>}
-      <div className="acp-perm-actions">
+      {cmd && <pre className={cx("acp-term-pre")}>{cmd}</pre>}
+      <div className={cx("acp-perm-actions")}>
         <button
           type="button"
-          className="btn-accent"
+          className={cx("btn-accent")}
           onClick={() => onReply(turn.id, "allow_once")}
         >
           允许一次
         </button>
         <button
           type="button"
-          className="btn-ghost"
+          className={cx("btn-ghost")}
           onClick={() => onReply(turn.id, "allow_always")}
         >
           始终允许
         </button>
         <button
           type="button"
-          className="btn-danger-soft"
+          className={cx("btn-danger-soft")}
           onClick={() => onReply(turn.id, "reject_once")}
         >
           拒绝一次
         </button>
         <button
           type="button"
-          className="btn-danger-soft"
+          className={cx("btn-danger-soft")}
           onClick={() => onReply(turn.id, "reject_always")}
         >
           始终拒绝
@@ -646,26 +650,26 @@ function PlanTurnCard({ turn }: { turn: AcpTurn }) {
   const activeStep = steps.find((st) => st.state === "active");
 
   return (
-    <details className="acp-accordion acp-plan-card">
-      <summary className="acp-acc-summary">
-        <ChevronRightIcon size={14} className="acp-acc-chevron" />
-        <span className="acp-acc-label">
+    <details className={cx("acp-accordion acp-plan-card")}>
+      <summary className={cx("acp-acc-summary")}>
+        <ChevronRightIcon size={14} className={cx("acp-acc-chevron")} />
+        <span className={cx("acp-acc-label")}>
           执行计划 ({doneCount}/{steps.length})
         </span>
         {activeStep && (
-          <span className="acp-acc-preview" title={activeStep.label}>
+          <span className={cx("acp-acc-preview")} title={activeStep.label}>
             {activeStep.label}
           </span>
         )}
-        <span className="acp-tool-summary-right">
-          <span className="acp-mini-badge">
+        <span className={cx("acp-tool-summary-right")}>
+          <span className={cx("acp-mini-badge")}>
             {doneCount}/{steps.length}
           </span>
         </span>
       </summary>
-      <div className="acp-acc-body" style={{ paddingTop: 10 }}>
+      <div className={cx("acp-acc-body")} style={{ paddingTop: 10 }}>
         {steps.length === 0 ? (
-          <div className="acp-acc-empty" style={{ paddingTop: 0 }}>
+          <div className={cx("acp-acc-empty")} style={{ paddingTop: 0 }}>
             暂无执行步骤
           </div>
         ) : (
@@ -681,9 +685,9 @@ function PlanTurnCard({ turn }: { turn: AcpTurn }) {
                     textAlign: "center",
                     color:
                       st.state === "done"
-                        ? "var(--ok)"
+                        ? "var(--ok-fg)"
                         : st.state === "active"
-                          ? "var(--accent)"
+                          ? "var(--accent-fg)"
                           : "var(--text-muted)",
                   }}
                 >
@@ -712,27 +716,27 @@ function TerminalOutTurnCard({ turn }: { turn: AcpTurn }) {
   const [copied, setCopied] = useState(false);
 
   return (
-    <details className="acp-accordion acp-term-card">
-      <summary className="acp-acc-summary">
-        <ChevronRightIcon size={14} className="acp-acc-chevron" />
+    <details className={cx("acp-accordion acp-term-card")}>
+      <summary className={cx("acp-acc-summary")}>
+        <ChevronRightIcon size={14} className={cx("acp-acc-chevron")} />
         <TerminalIcon size={14} />
-        <span className="acp-acc-label mono-code" title={cmd}>
+        <span className={cx("acp-acc-label mono-code")} title={cmd}>
           {cmd}
         </span>
-        <span className="acp-tool-summary-right">
-          <span className={`acp-mini-badge${exit !== 0 ? " is-err" : ""}`}>
+        <span className={cx("acp-tool-summary-right")}>
+          <span className={cx(`acp-mini-badge${exit !== 0 ? " is-err" : ""}`)}>
             exit {exit}
           </span>
         </span>
       </summary>
-      <div className="acp-acc-body" style={{ paddingTop: 8 }}>
+      <div className={cx("acp-acc-body")} style={{ paddingTop: 8 }}>
         {output ? (
           <>
-            <div className="acp-tool-sec-head">
-              <span className="acp-tool-sec-label">终端输出</span>
+            <div className={cx("acp-tool-sec-head")}>
+              <span className={cx("acp-tool-sec-label")}>终端输出</span>
               <button
                 type="button"
-                className="acp-inline-icon-btn"
+                className={cx("acp-inline-icon-btn")}
                 aria-label="复制终端输出"
                 onClick={() =>
                   copyClipboard(output, () => {
@@ -745,10 +749,10 @@ function TerminalOutTurnCard({ turn }: { turn: AcpTurn }) {
                 <span>{copied ? "已复制" : "复制"}</span>
               </button>
             </div>
-            <pre className="acp-term-pre">{output}</pre>
+            <pre className={cx("acp-term-pre")}>{output}</pre>
           </>
         ) : (
-          <div className="acp-acc-empty" style={{ paddingTop: 0 }}>
+          <div className={cx("acp-acc-empty")} style={{ paddingTop: 0 }}>
             无终端输出
           </div>
         )}
@@ -803,7 +807,7 @@ export const AcpTurnItem = memo(function AcpTurnItem({
           : "系统事件";
       return (
         <div
-          className={`acp-system-note${kind === "fallback_switch" ? " is-fallback" : kind === "mcp_skipped" ? " is-warn" : ""}`}
+          className={cx(`acp-system-note${kind === "fallback_switch" ? " is-fallback" : kind === "mcp_skipped" ? " is-warn" : ""}`)}
           data-testid={`system-turn-${kind}`}
           role="status"
         >
@@ -924,45 +928,45 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
 
   return (
     <details
-      className={`acp-accordion acp-process-group${hasRunning ? " is-running" : ""}${!hasRunning && failedCount > 0 ? " is-failed" : ""}`}
+      className={cx(`acp-accordion acp-process-group${hasRunning ? " is-running" : ""}${!hasRunning && failedCount > 0 ? " is-failed" : ""}`)}
     >
-      <summary className="acp-acc-summary acp-group-summary">
-        <ChevronRightIcon size={14} className="acp-acc-chevron" />
-        <span className="acp-tool-state-icon" aria-hidden="true">
+      <summary className={cx("acp-acc-summary acp-group-summary")}>
+        <ChevronRightIcon size={14} className={cx("acp-acc-chevron")} />
+        <span className={cx("acp-tool-state-icon")} aria-hidden="true">
           {hasRunning ? (
-            <span className="acp-tool-spinner" />
+            <span className={cx("acp-tool-spinner")} />
           ) : failedCount > 0 ? (
-            <AlertCircleIcon size={14} className="acp-status-err" />
+            <AlertCircleIcon size={14} className={cx("acp-status-err")} />
           ) : (
-            <ActivityIcon size={14} className="acp-group-icon" />
+            <ActivityIcon size={14} className={cx("acp-group-icon")} />
           )}
         </span>
-        <span className="acp-acc-label">
+        <span className={cx("acp-acc-label")}>
           {hasRunning
             ? `执行中 · ${summaryParts || "处理中"}`
             : `执行过程 · ${summaryParts || `${turns.length} 项`}`}
         </span>
         {hasRunning && livePreview && (
-          <span className="acp-acc-preview" title={livePreview}>
+          <span className={cx("acp-acc-preview")} title={livePreview}>
             {livePreview}
           </span>
         )}
-        <span className="acp-tool-summary-right">
+        <span className={cx("acp-tool-summary-right")}>
           {hasRunning ? (
-            <span className="acp-mini-badge is-live">进行中</span>
+            <span className={cx("acp-mini-badge is-live")}>进行中</span>
           ) : (
             <>
               {failedCount > 0 && (
-                <span className="acp-mini-badge is-err">{failedCount} 项失败</span>
+                <span className={cx("acp-mini-badge is-err")}>{failedCount} 项失败</span>
               )}
               {totalDurationLabel && (
-                <span className="acp-mini-badge">{totalDurationLabel}</span>
+                <span className={cx("acp-mini-badge")}>{totalDurationLabel}</span>
               )}
             </>
           )}
         </span>
       </summary>
-      <div className="acp-acc-body acp-group-body">
+      <div className={cx("acp-acc-body acp-group-body")}>
         {turns.map((t) => (
           <AcpTurnItem
             key={t.id}

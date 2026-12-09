@@ -14,6 +14,7 @@ import {
   resolveAck,
   shouldNotify,
   sortConversations,
+  upsertMessage,
   type AppState,
 } from "./store";
 import type {
@@ -111,6 +112,7 @@ function state(patch: Partial<AppState> = {}): AppState {
     brainRuns: [],
     brainEvents: {},
     supervisorActivity: {},
+    supervisorStepTrails: {},
     localPendingReplies: {},
     localApprovals: {},
     directSessions: [],
@@ -639,5 +641,35 @@ describe("退群本地收口（applyGroupLeft）", () => {
     expect(next.historyLoaded).toEqual({ dm: true });
     expect(next.typing).toEqual({ dm: { user: u, ts: 2 } });
     expect(next.pendingJump).toBeNull();
+  });
+});
+
+describe("partitioned confirmed vs optimistic ordering", () => {
+  it("sorts confirmed messages by ascending seq before client:* optimistic messages by ascending localOrder across upsertMessage and applyRefreshed", () => {
+    const opt2 = msg({ id: "client:b", seq: 0, localOrder: 2, content: "opt2" });
+    const opt1 = msg({ id: "client:a", seq: 0, localOrder: 1, content: "opt1" });
+    const c1 = msg({ id: "m1", seq: 1, content: "c1" });
+    const c2 = msg({ id: "m2", seq: 2, content: "c2" });
+    const c3 = msg({ id: "m3", seq: 3, content: "c3" });
+
+    let list: MessageView[] = [];
+    list = upsertMessage(list, opt2);
+    list = upsertMessage(list, c2);
+    list = upsertMessage(list, opt1);
+    list = upsertMessage(list, c1);
+    expect(list.map((m) => m.id)).toEqual(["m1", "m2", "client:a", "client:b"]);
+
+    const s = state({ messages: { [CONV]: list } });
+    const refreshed = applyRefreshed(s, CONV, [c3, { ...c1, content: "c1-edited", edit_version: 1 }]);
+    expect(refreshed.messages?.[CONV].map((m) => m.id)).toEqual([
+      "m1",
+      "m2",
+      "m3",
+      "client:a",
+      "client:b",
+    ]);
+
+    const afterAck = resolveAck(refreshed.messages?.[CONV] ?? [], "a", msg({ id: "m4", seq: 4, content: "opt1" }));
+    expect(afterAck.map((m) => m.id)).toEqual(["m1", "m2", "m3", "m4", "client:b"]);
   });
 });

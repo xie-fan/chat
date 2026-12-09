@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import MePanel from "./MePanel";
 import UpdateSetting from "./UpdateSetting";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -239,5 +240,57 @@ describe("非 Android 平台不变", () => {
     await flush();
     expect(openUrl).toHaveBeenCalledWith(expect.stringContaining(`/v1/client/download/${name}`));
     expect(callsOf("install_update")).toHaveLength(0);
+  });
+});
+
+describe("Web 浏览器端下载客户端入口", () => {
+  beforeEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it("服务端有发布安装包时显示推荐平台与全部平台下载链接，不调用任何 Tauri API", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        ...LATEST,
+        assets: [
+          ...LATEST.assets,
+          { name: "Chat_0.7.1_universal.dmg", size: 1 },
+          { name: "Chat_0.7.1_amd64.AppImage", size: 1 },
+        ],
+      }),
+    } as Response);
+
+    await renderOn(UA.windows);
+
+    expect(host.textContent).toContain("下载客户端");
+    expect(host.textContent).toContain("最新版本 0.7.1");
+    const recommended = link("下载 Windows 版");
+    expect(recommended?.getAttribute("href")).toContain("/v1/client/download/Chat_0.7.1_x64-setup.exe");
+    expect(link("Android")?.getAttribute("href")).toContain(`/v1/client/download/${APK_NAME}`);
+    expect(link("macOS")?.getAttribute("href")).toContain("/v1/client/download/Chat_0.7.1_universal.dmg");
+    expect(link("Linux（AppImage）")?.getAttribute("href")).toContain("/v1/client/download/Chat_0.7.1_amd64.AppImage");
+    expect(host.textContent).not.toContain(".sig");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("MePanel 通用设置页在 Web 场景下渲染下载客户端入口", async () => {
+    vi.stubGlobal("navigator", { userAgent: UA.windows });
+    root = createRoot(host);
+    act(() => root.render(<MePanel />));
+    await flush();
+
+    expect(host.textContent).toContain("下载客户端");
+    expect(link("下载 Windows 版")?.getAttribute("href")).toContain(
+      "/v1/client/download/Chat_0.7.1_x64-setup.exe",
+    );
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("服务端未发布安装包时不显示下载客户端入口", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: false } as Response);
+    await renderOn(UA.windows);
+    expect(host.textContent).toBe("");
   });
 });

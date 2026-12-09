@@ -42,6 +42,8 @@ pub struct PostMessage<'a> {
     /// 转发保留 Reply Quote：允许 reply_to_id 指向其他会话的消息（仍须存在）。
     /// 普通发送保持同会话校验。
     pub allow_foreign_reply: bool,
+    /// 可选结构化 AI 执行上下文（随消息落库并透传给机器主管宿主）。
+    pub ai_context: Option<AiContext>,
 }
 
 /// 聊天记录写入负载：json 里的 attachment.id 仍是源侧 id，
@@ -76,6 +78,7 @@ impl<'a> PostMessage<'a> {
             supervisor_card: false,
             supervisor_approval: false,
             allow_foreign_reply: false,
+            ai_context: None,
         }
     }
 }
@@ -369,12 +372,16 @@ pub(crate) async fn write_message(
     // id 一律在 Rust 生成：记录路径要先拿它做克隆行的 record_message_id
     // （attachments.record_message_id → messages(id) 是即刻校验的 FK，
     //   所以消息行先落库、克隆后至、record 再 UPDATE 回填）。
+    let ai_context_json = msg
+        .ai_context
+        .as_ref()
+        .and_then(|c| serde_json::to_value(c).ok());
     let message_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO messages
             (id, conversation_id, seq, sender_id, content, kind, attachment_id,
-             client_msg_id, reply_to_id, forwarded_from)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+             client_msg_id, reply_to_id, forwarded_from, ai_context)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(message_id)
     .bind(msg.conversation_id)
@@ -386,6 +393,7 @@ pub(crate) async fn write_message(
     .bind(client_msg_id)
     .bind(msg.reply_to_id)
     .bind(msg.forwarded_from)
+    .bind(ai_context_json)
     .execute(&mut **tx)
     .await?;
 
@@ -402,9 +410,11 @@ pub(crate) async fn write_message(
         }
         let mut json = rec.json.clone();
         rewrite_attachment_ids(&mut json, &map);
-        sqlx::query("UPDATE messages SET record = $2 WHERE id = $1")
+        let preview = record_preview(&json).map(sqlx::types::Json);
+        sqlx::query("UPDATE messages SET record = $2, record_preview = $3 WHERE id = $1")
             .bind(message_id)
             .bind(&json)
+            .bind(preview)
             .execute(&mut **tx)
             .await?;
     }
@@ -731,7 +741,7 @@ pub(crate) async fn view_by_id(
     viewer: Uuid,
     id: Uuid,
 ) -> Result<MessageView, sqlx::Error> {
-    let row = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(id)
         .fetch_one(executor)
         .await?;

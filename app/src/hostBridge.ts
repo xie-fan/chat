@@ -1,4 +1,10 @@
-import { isDesktopShell } from "./api";
+import {
+  acp,
+  hostControlApi,
+  isDesktopShell,
+  supervisors,
+  type HostOperationStatus,
+} from "./api";
 import type {
   AcpDirListing,
   AcpHostFileContent,
@@ -18,14 +24,28 @@ import type {
   PendingReplyView,
   PermissionRuleView,
   ProjectCandidate,
+  ReplyPreview,
   ScanRoot,
   SubagentDetailView,
   SubagentIdentity,
   SubagentRunView,
   SupervisorActivityState,
   SupervisorApprovalView,
+  SupervisorConfigCasResult,
   SupervisorLocalConfig,
+  SupervisorLocalConfigPatch,
 } from "./types";
+
+export interface StagedAttachmentPayload {
+  attachment_id?: string | null;
+  file_name: string;
+  mime: string;
+  size: number;
+  width?: number | null;
+  height?: number | null;
+  duration_ms?: number | null;
+  local_path?: string | null;
+}
 
 export interface LocalPolicyView {
   allow_all_local: boolean;
@@ -81,26 +101,28 @@ export type HostBridgeEvent =
   | { type: "direct_turn"; session_id: string; turn: AcpTurn };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isDesktopShell()) {
-    throw new Error("仅桌面客户端支持本机宿主直连操作");
+  if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
+    const core = await import("@tauri-apps/api/core");
+    return core.invoke<T>(cmd, args);
   }
-  const core = await import("@tauri-apps/api/core");
-  return core.invoke<T>(cmd, args);
+  throw new Error("仅桌面客户端支持本机宿主直连操作");
 }
 
 export async function listenHostEvents(
   handler: (event: HostBridgeEvent) => void,
 ): Promise<() => void> {
-  if (!isDesktopShell()) return () => {};
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<HostBridgeEvent>("host:event", (ev) => {
-    if (ev.payload && typeof ev.payload.type === "string") {
-      handler(ev.payload);
-    }
-  });
+  if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<HostBridgeEvent>("host:event", (ev) => {
+      if (ev.payload && typeof ev.payload.type === "string") {
+        handler(ev.payload);
+      }
+    });
+  }
+  return () => {};
 }
 
-export const hostBridge = {
+const desktopHostBridge = {
   // ---- Pairing & lifecycle ----
   pairStatus: (): Promise<HostPairStatus> =>
     isDesktopShell()
@@ -213,6 +235,14 @@ export const hostBridge = {
   getSupervisorConfig: () => invoke<SupervisorLocalConfig>("host_get_supervisor_config"),
   setSupervisorConfig: (config: SupervisorLocalConfig) =>
     invoke<SupervisorLocalConfig>("host_set_supervisor_config", { config }),
+  compareAndSwapSupervisorConfig: (
+    expectedVersion: number,
+    config: SupervisorLocalConfig,
+  ) =>
+    invoke<SupervisorConfigCasResult>("host_compare_and_swap_supervisor_config", {
+      expectedVersion,
+      config,
+    }),
 
   listSchedules: (conversationId?: string) =>
     invoke<LocalScheduleView[]>("host_list_schedules", {
@@ -239,7 +269,19 @@ export const hostBridge = {
     senderUserId: string;
     senderName: string;
     replyToId?: string | null;
+    attachment?: StagedAttachmentPayload | null;
+    replyToPreview?: ReplyPreview | null;
+    aiContext?: import("./types").AiContext | null;
   }) => invoke<{ brain_run_id: string }>("host_supervisor_send_local", args),
+
+  stageLocalAttachment: (args: {
+    fileName: string;
+    mime: string;
+    dataBase64: string;
+  }) => invoke<StagedAttachmentPayload>("host_stage_local_attachment", args),
+
+  readStagedAttachment: (localPath: string) =>
+    invoke<string>("host_read_staged_attachment", { localPath }),
 
   discardLocalSupervisorMessage: (clientMsgId: string) =>
     invoke<void>("host_supervisor_discard_local", { clientMsgId }),
@@ -326,3 +368,226 @@ export const hostBridge = {
   replyDirectPermission: (reqId: string, optionId: string) =>
     invoke<void>("host_direct_permission_reply", { reqId, optionId }),
 };
+
+const WEB_HOST_BRIDGE_STUB = new Proxy({} as typeof desktopHostBridge, {
+  get() {
+    return () => Promise.reject(new Error("仅桌面客户端支持本机宿主直连"));
+  },
+});
+
+export const hostBridge: typeof desktopHostBridge = __IS_DESKTOP_TARGET__
+  ? desktopHostBridge
+  : WEB_HOST_BRIDGE_STUB;
+
+export interface HostControlTarget {
+  hostId: string;
+  isLocal: boolean;
+  supervisorBotId?: string;
+}
+
+export interface RemoteOpWaitOptions {
+  onPending?: (opId: string) => void;
+  pollIntervalMs?: number;
+  maxWaitMs?: number;
+}
+
+function isPendingHostOp<T>(value: unknown): value is HostOperationStatus<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).status === "pending_confirmation" &&
+    typeof (value as Record<string, unknown>).op_id === "string"
+  );
+}
+
+async function awaitRemoteOperation<T>(
+  hostId: string,
+  initial: T | HostOperationStatus<T>,
+  opts?: RemoteOpWaitOptions,
+): Promise<T> {
+  if (!isPendingHostOp<T>(initial)) {
+    return initial as T;
+  }
+  const opId = initial.op_id;
+  opts?.onPending?.(opId);
+  const pollIntervalMs = opts?.pollIntervalMs ?? 1000;
+  const maxWaitMs = opts?.maxWaitMs ?? 65_000;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    const status = await hostControlApi.getOperation<T>(hostId, opId);
+    if (status.status === "completed") {
+      if (status.result != null) return status.result;
+      throw new Error("宿主机操作已完成，但未返回结果");
+    }
+    if (status.status === "rejected" || status.status === "failed") {
+      throw new Error(status.error || "宿主机拒绝或未能完成配置变更");
+    }
+  }
+  throw new Error("等待宿主机桌面端确认超时，请稍后刷新查看最新状态");
+}
+
+/**
+ * 统一的宿主控制面传输适配器：
+ * - 当目标宿主就是当前桌面端本机宿主（`isLocal === true` 且处于桌面壳）时，直走 Tauri IPC (`hostBridge`)；
+ * - 否则（Web / Android / 跨机控制其它在线宿主），走服务端 REST -> WebSocket Live RPC (`hostControlApi` / `acp` / `supervisors`)。
+ */
+export function createHostControl(target: HostControlTarget) {
+  const useLocal = target.isLocal && isDesktopShell();
+  const { hostId, supervisorBotId } = target;
+
+  return {
+    isLocal: useLocal,
+    hostId,
+
+    listDir: (path = ""): Promise<AcpDirListing> =>
+      useLocal ? hostBridge.listDir(path) : acp.listDirs(hostId, path),
+
+    getSupervisorConfig: (): Promise<SupervisorLocalConfig> =>
+      useLocal
+        ? hostBridge.getSupervisorConfig()
+        : hostControlApi.getSupervisorConfig(hostId),
+    setSupervisorConfig: (
+      config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
+    ): Promise<SupervisorLocalConfig> =>
+      useLocal
+        ? hostBridge.setSupervisorConfig(config as SupervisorLocalConfig)
+        : hostControlApi.setSupervisorConfig(hostId, config),
+
+    listAgents: (): Promise<LocalAgent[]> =>
+      useLocal ? hostBridge.listAgents() : hostControlApi.listAgents(hostId),
+    upsertAgent: async (
+      agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
+      opts?: RemoteOpWaitOptions,
+    ): Promise<LocalAgent> => {
+      if (useLocal) return hostBridge.upsertAgent(agent);
+      const res = await hostControlApi.upsertAgent(hostId, agent);
+      return awaitRemoteOperation<LocalAgent>(hostId, res, opts);
+    },
+    deleteAgent: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteAgent(id) : hostControlApi.deleteAgent(hostId, id),
+    probeAgent: (args: {
+      agentId?: string;
+      preset: string;
+      cmd: string;
+      env?: Record<string, string>;
+    }): Promise<ProbedAgentResult> => {
+      if (useLocal) {
+        return hostBridge.probeAgent({
+          preset: args.preset,
+          cmd: args.cmd,
+          env: args.env,
+        });
+      }
+      if (!args.agentId) {
+        return Promise.reject(new Error("远端探测需要先保存 Agent 后再点击探测模型"));
+      }
+      return hostControlApi.probeAgent(hostId, args.agentId);
+    },
+
+    listModelProfiles: (): Promise<ModelProfile[]> =>
+      useLocal ? hostBridge.listModelProfiles() : hostControlApi.listModelProfiles(hostId),
+    upsertModelProfile: (profile: {
+      id?: string;
+      name: string;
+      description?: string;
+      agent_id: string;
+      model: string;
+      thinking_level: string;
+    }): Promise<ModelProfile> =>
+      useLocal
+        ? hostBridge.upsertModelProfile(profile)
+        : hostControlApi.upsertModelProfile(hostId, profile),
+    deleteModelProfile: (id: string): Promise<void> =>
+      useLocal
+        ? hostBridge.deleteModelProfile(id)
+        : hostControlApi.deleteModelProfile(hostId, id),
+
+    listIdentities: (): Promise<SubagentIdentity[]> =>
+      useLocal ? hostBridge.listIdentities() : hostControlApi.listIdentities(hostId),
+    upsertIdentity: async (
+      identity: Partial<SubagentIdentity> & {
+        name: string;
+        profiles: IdentityProfileBinding[];
+        permission_policy: AcpPermissionPolicy;
+        mode: "read" | "write";
+      },
+      opts?: RemoteOpWaitOptions,
+    ): Promise<SubagentIdentity> => {
+      if (useLocal) return hostBridge.upsertIdentity(identity);
+      const res = await hostControlApi.upsertIdentity(hostId, identity);
+      return awaitRemoteOperation<SubagentIdentity>(hostId, res, opts);
+    },
+    deleteIdentity: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteIdentity(id) : hostControlApi.deleteIdentity(hostId, id),
+
+    listScanRoots: (): Promise<ScanRoot[]> =>
+      useLocal ? hostBridge.listScanRoots() : hostControlApi.listScanRoots(hostId),
+    upsertScanRoot: (root: { id?: string; path: string; label?: string }): Promise<ScanRoot> =>
+      useLocal ? hostBridge.upsertScanRoot(root) : hostControlApi.upsertScanRoot(hostId, root),
+    deleteScanRoot: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteScanRoot(id) : hostControlApi.deleteScanRoot(hostId, id),
+
+    listProjects: (): Promise<LocalProject[]> =>
+      useLocal ? hostBridge.listProjects() : hostControlApi.listProjects(hostId),
+    upsertProject: (project: {
+      id?: string;
+      name: string;
+      path: string;
+      description?: string;
+      is_favorite?: boolean;
+    }): Promise<LocalProject> =>
+      useLocal ? hostBridge.upsertProject(project) : hostControlApi.upsertProject(hostId, project),
+    deleteProject: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteProject(id) : hostControlApi.deleteProject(hostId, id),
+    findProjects: (query: string, allowScanRoots = true): Promise<ProjectCandidate[]> =>
+      useLocal
+        ? hostBridge.findProjects(query, allowScanRoots)
+        : hostControlApi.findProjects(hostId, query),
+
+    listSchedules: (conversationId?: string): Promise<LocalScheduleView[]> =>
+      useLocal
+        ? hostBridge.listSchedules(conversationId)
+        : hostControlApi.listSchedules(hostId),
+    upsertSchedule: (
+      schedule: Partial<LocalScheduleView> & {
+        conversation_id: string;
+        name: string;
+        schedule_kind: "once" | "interval" | "cron";
+        prompt: string;
+      },
+    ): Promise<LocalScheduleView> =>
+      useLocal
+        ? hostBridge.upsertSchedule(schedule)
+        : hostControlApi.upsertSchedule(hostId, schedule),
+    deleteSchedule: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteSchedule(id) : hostControlApi.deleteSchedule(hostId, id),
+
+    listPermissionRules: (): Promise<PermissionRuleView[]> =>
+      useLocal
+        ? hostBridge.listPermissionRules()
+        : hostControlApi.listPermissionRules(hostId),
+    deletePermissionRule: (id: string): Promise<void> =>
+      useLocal
+        ? hostBridge.deletePermissionRule(id)
+        : hostControlApi.deletePermissionRule(hostId, id),
+
+    mergeWorktree: (
+      runId: string,
+      opts?: { target_branch?: string; cleanup?: boolean },
+    ): Promise<{ ok: boolean; message?: string; merged?: boolean }> => {
+      if (useLocal) return hostBridge.mergeWorktree(runId);
+      if (!supervisorBotId) {
+        return Promise.reject(new Error("缺少主管标识，无法执行远端合并"));
+      }
+      return supervisors.mergeWorktree(supervisorBotId, runId, opts);
+    },
+    cleanupWorktree: (runId: string): Promise<void> => {
+      if (useLocal) return hostBridge.cleanupWorktree(runId);
+      if (!supervisorBotId) {
+        return Promise.reject(new Error("缺少主管标识，无法执行远端清理"));
+      }
+      return supervisors.cleanupWorktree(supervisorBotId, runId).then(() => undefined);
+    },
+  };
+}

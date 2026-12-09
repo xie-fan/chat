@@ -278,3 +278,92 @@ pub fn attachment_placeholder(kind: &str, file_name: Option<&str>) -> String {
         _ => format!("[文件] {}", file_name.unwrap_or_default()),
     }
 }
+
+/// 单批 `messages.record_preview` 回填进度（按 id 键集分页）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecordPreviewBackfillBatch {
+    pub scanned: usize,
+    pub updated: usize,
+    pub last_id: Option<Uuid>,
+}
+
+/// 按 id 键集分页回填一小批 `record_preview IS NULL AND record IS NOT NULL` 的历史消息。
+/// 每次仅处理 `batch_size` 行并带 `AND m.record_preview IS NULL` 幂等守卫，避免大表长时间锁表。
+pub async fn backfill_record_previews_batch(
+    conn: &mut sqlx::PgConnection,
+    after_id: Option<Uuid>,
+    batch_size: i64,
+) -> AppResult<RecordPreviewBackfillBatch> {
+    let rows: Vec<(Uuid, sqlx::types::Json<Value>)> = sqlx::query_as(
+        "SELECT id, record FROM messages
+          WHERE record_preview IS NULL
+            AND record IS NOT NULL
+            AND ($1::uuid IS NULL OR id > $1)
+          ORDER BY id
+          LIMIT $2",
+    )
+    .bind(after_id)
+    .bind(batch_size)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(RecordPreviewBackfillBatch {
+            scanned: 0,
+            updated: 0,
+            last_id: after_id,
+        });
+    }
+
+    let scanned = rows.len();
+    let last_id = rows.last().map(|(id, _)| *id);
+    let mut ids = Vec::with_capacity(scanned);
+    let mut previews = Vec::with_capacity(scanned);
+    for (id, record) in rows {
+        if let Some(preview) = record_preview(&record.0) {
+            ids.push(id);
+            previews.push(serde_json::to_value(preview).map_err(AppError::internal)?);
+        }
+    }
+
+    let updated = if !ids.is_empty() {
+        sqlx::query(
+            "UPDATE messages AS m
+                SET record_preview = v.preview
+               FROM UNNEST($1::uuid[], $2::jsonb[]) AS v(id, preview)
+              WHERE m.id = v.id
+                AND m.record_preview IS NULL",
+        )
+        .bind(&ids)
+        .bind(&previews)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected() as usize
+    } else {
+        0
+    };
+
+    Ok(RecordPreviewBackfillBatch {
+        scanned,
+        updated,
+        last_id,
+    })
+}
+
+/// 在既有事务内分批回填所有缺失的 `messages.record_preview`（供旧备份恢复复用）。
+pub async fn backfill_record_previews_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> AppResult<usize> {
+    const BATCH_SIZE: i64 = 100;
+    let mut last_id: Option<Uuid> = None;
+    let mut total_updated = 0;
+    loop {
+        let batch = backfill_record_previews_batch(&mut *tx, last_id, BATCH_SIZE).await?;
+        total_updated += batch.updated;
+        if (batch.scanned as i64) < BATCH_SIZE {
+            break;
+        }
+        last_id = batch.last_id;
+    }
+    Ok(total_updated)
+}

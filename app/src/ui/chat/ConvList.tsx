@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ConvList.module.css";
+import { memo, useEffect, useMemo, useState } from "react";
 import { convs } from "../../api";
+import { useShallow } from "zustand/react/shallow";
 import {
   applyPrefUpdate,
   convAvatarText,
@@ -7,12 +10,15 @@ import {
   isMuted,
   isPinned,
   setState,
+  shallowEqual,
   sortConversations,
-  useApp,
+  useAppSelector,
 } from "../../store";
+import type { DraftEntry } from "../../drafts";
 import type { ConversationView, PrefUpdate } from "../../types";
 import { openConversation } from "../../ws";
 import Avatar from "../Avatar";
+import InteractiveRow from "../InteractiveRow";
 import EmptyState from "../EmptyState";
 import Skeleton from "../Skeleton";
 import { BotIcon, CpuIcon, FolderSyncIcon, PlusIcon, SearchIcon } from "../icons";
@@ -22,6 +28,8 @@ import { convPreview } from "./convPreview";
 import { fmtTime } from "./fmtTime";
 import NewGroupModal from "./NewGroupModal";
 import SearchPanel from "./SearchPanel";
+
+const cx = bindStyles(styles);
 
 /** 静音状态的悬浮说明 */
 function muteLabel(c: ConversationView): string {
@@ -33,18 +41,34 @@ function muteLabel(c: ConversationView): string {
   return "已静音";
 }
 
-export default function ConvList() {
-  const s = useApp();
+const ConvList = memo(function ConvList() {
+  const conversations = useAppSelector((s) => s.conversations);
+  const meId = useAppSelector((s) => s.me?.id);
+  const wsReady = useAppSelector((s) => s.wsReady);
+  const activeConv = useAppSelector((s) => s.activeConv);
+  const online = useAppSelector((s) => s.online);
+  const typingMap = useAppSelector((s) => s.typing);
+  // 忽略当前激活会话的草稿变化（convPreview 对 active 会话隐藏草稿）
+  const inactiveDrafts = useAppSelector(
+    (s) => {
+      const out: Record<string, (typeof s.drafts)[string]> = {};
+      for (const [k, v] of Object.entries(s.drafts)) {
+        if (k !== s.activeConv) out[k] = v;
+      }
+      return out;
+    },
+    shallowEqual,
+  );
   const [q, setQ] = useState("");
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number; c: ConversationView } | null>(null);
   const [menuBusy, setMenuBusy] = useState(false);
   const [menuErr, setMenuErr] = useState<string | null>(null);
 
-  const chats = useMemo(() => sortConversations(s.conversations), [s.conversations]);
+  const chats = useMemo(() => sortConversations(conversations), [conversations]);
 
   const list = chats.filter((c) => {
-    const title = convTitle(c, s.me?.id);
+    const title = convTitle(c, meId);
     return !q.trim() || title.toLowerCase().includes(q.trim().toLowerCase());
   });
 
@@ -88,19 +112,19 @@ export default function ConvList() {
   };
 
   return (
-    <aside className="conv-list">
-      <div className="conv-header-wrap">
-        <div className="conv-head-top">
-          <div className="conv-head-title-row">
-            <h2 className="conv-head-title">消息会话</h2>
-            <span className={`status-pill${s.wsReady ? " online" : ""}`}>
-              <i className={`dot${s.wsReady ? " on" : ""}`} />
-              <span>{s.wsReady ? "在线" : "重连中"}</span>
+    <aside className={cx("conv-list")} data-testid="conv-list">
+      <div className={cx("conv-header-wrap")}>
+        <div className={cx("conv-head-top")}>
+          <div className={cx("conv-head-title-row")}>
+            <h2 className={cx("conv-head-title")}>消息会话</h2>
+            <span className={cx(`status-pill${wsReady ? " online" : ""}`)}>
+              <i className={cx(`dot${wsReady ? " on" : ""}`)} />
+              <span>{wsReady ? "在线" : "重连中"}</span>
             </span>
           </div>
           <button
             type="button"
-            className="conv-new-btn"
+            className={cx("conv-new-btn")}
             title="发起群聊"
             onClick={() => setShowNewGroup(true)}
           >
@@ -109,12 +133,12 @@ export default function ConvList() {
           </button>
         </div>
 
-        <div className="conv-search-bar">
-          <span className="conv-search-icon">
+        <div className={cx("conv-search-bar")}>
+          <span className={cx("conv-search-icon")}>
             <SearchIcon size={14} />
           </span>
           <input
-            className="search"
+            className={cx("search")}
             placeholder="搜索会话或聊天记录"
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -122,37 +146,57 @@ export default function ConvList() {
         </div>
       </div>
 
-      {!s.wsReady && <div className="offline-banner">离线，正在重连…</div>}
+      {!wsReady && <div className={cx("offline-banner")}>离线，正在重连…</div>}
 
       {q.trim() ? (
         <SearchPanel q={q} />
       ) : (
-        <div className="conv-scroll">
-          {list.length === 0 && !s.wsReady && <Skeleton rows={5} />}
-          {list.length === 0 && s.wsReady && (
+        <div className={cx("conv-scroll")}>
+          {list.length === 0 && !wsReady && <Skeleton rows={5} />}
+          {list.length === 0 && wsReady && (
             <EmptyState
               title="还没有会话"
               detail="去「联系人」加好友或点击右上角发起群聊"
             />
           )}
           {list.map((c) => {
-            const title = convTitle(c, s.me?.id);
-            const peerOnline = c.kind === "dm" && c.peer && s.online[c.peer.id];
-            const typing = s.typing[c.id];
+            const title = convTitle(c, meId);
+            const peerOnline = c.kind === "dm" && c.peer && online[c.peer.id];
+            const typing = typingMap[c.id];
             const typingFresh = typing && Date.now() - typing.ts < 5000;
             const muted = isMuted(c);
             const pv = convPreview(c, {
-              draft: s.drafts[c.id],
-              active: s.activeConv === c.id,
+              draft: inactiveDrafts[c.id],
+              active: activeConv === c.id,
               typing: !!typingFresh,
-              meId: s.me?.id,
+              meId,
             });
             return (
-              <div
+              <InteractiveRow
                 key={c.id}
-                className={`conv-item${s.activeConv === c.id ? " on" : ""}`}
-                onClick={() => openConversation(c.id)}
+                className={cx(`conv-item${activeConv === c.id ? " on" : ""}${menu?.c.id === c.id ? " menu-open" : ""}`)}
+                triggerClassName={cx("conv-item-trigger")}
+                triggerProps={{ "data-testid": "conv-item-trigger" }}
+                data-testid="conv-item"
+                data-active={activeConv === c.id ? "true" : undefined}
+                onActivate={() => openConversation(c.id)}
                 onContextMenu={(e) => openMenu(e, c)}
+                actions={
+                  <button
+                    type="button"
+                    className={cx(`icon-btn conv-menu-btn${menu?.c.id === c.id ? " open" : ""}`)}
+                    title="会话操作"
+                    aria-label="会话操作"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setMenuErr(null);
+                      setMenu({ x: r.right, y: r.bottom, c });
+                    }}
+                  >
+                    ⋯
+                  </button>
+                }
               >
                 {c.kind === "dm" && c.peer && !c.peer.is_bot ? (
                   <Avatar
@@ -161,77 +205,62 @@ export default function ConvList() {
                     avatarVersion={c.peer.avatar_version}
                     hasAvatar={c.peer.has_avatar}
                   >
-                    {peerOnline && <i className="online-dot" />}
+                    {peerOnline && <i className={cx("online-dot")} />}
                   </Avatar>
                 ) : c.kind === "self" ? (
-                  <div className="avatar self-avatar">
+                  <div className={cx("avatar self-avatar")}>
                     <FolderSyncIcon size={20} />
                   </div>
                 ) : c.kind === "dm" && isSupervisorUser(c.peer) ? (
-                  <div className="avatar sup-avatar">
+                  <div className={cx("avatar sup-avatar")}>
                     <CpuIcon size={18} />
-                    {peerOnline && <i className="online-dot" />}
+                    {peerOnline && <i className={cx("online-dot")} />}
                   </div>
                 ) : c.kind === "dm" && c.peer?.is_bot ? (
-                  <div className="avatar bot-avatar">
+                  <div className={cx("avatar bot-avatar")}>
                     <BotIcon />
                   </div>
                 ) : (
-                  <div className="avatar">{convAvatarText(c)}</div>
+                  <div className={cx("avatar")}>{convAvatarText(c)}</div>
                 )}
 
-                <div className="conv-mid">
-                  <div className="conv-title-row">
+                <div className={cx("conv-mid")}>
+                  <div className={cx("conv-title-row")}>
                     {isPinned(c) && (
-                      <span className="conv-flag" title="已置顶">
+                      <span className={cx("conv-flag")} title="已置顶">
                         📌
                       </span>
                     )}
-                    <span className="conv-title">{title}</span>
+                    <span className={cx("conv-title")}>{title}</span>
                     {c.kind === "dm" && isSupervisorUser(c.peer) && (
-                      <span className="sup-inline-badge">主管</span>
+                      <span className={cx("sup-inline-badge")}>主管</span>
                     )}
                     {muted && (
-                      <span className="conv-flag" title={muteLabel(c)}>
+                      <span className={cx("conv-flag")} title={muteLabel(c)}>
                         🔕
                       </span>
                     )}
                   </div>
-                  <div className="conv-sub">
+                  <div className={cx("conv-sub")}>
                     {c.has_mention && c.unread_count > 0 && (
-                      <span className="mention-tag">[有人@我]</span>
+                      <span className={cx("mention-tag")}>[有人@我]</span>
                     )}
-                    {pv.kind === "draft" && <span className="draft-tag">[草稿]</span>}
+                    {pv.kind === "draft" && <span className={cx("draft-tag")}>[草稿]</span>}
                     {pv.text}
                   </div>
                 </div>
 
-                <div className="conv-right">
-                  <div className="conv-time">
+                <div className={cx("conv-right")}>
+                  <div className={cx("conv-time")}>
                     {fmtTime(c.last_message?.created_at ?? c.created_at)}
                   </div>
                   {c.unread_count > 0 && (
-                    <div className={`unread ${muted ? "muted" : ""}`}>
+                    <div className={cx(`unread ${muted ? "muted" : ""}`)}>
                       {c.unread_count > 99 ? "99+" : c.unread_count}
                     </div>
                   )}
                 </div>
-
-                <button
-                  type="button"
-                  className="icon-btn conv-menu-btn"
-                  title="会话操作"
-                  aria-label="会话操作"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setMenuErr(null);
-                    setMenu({ x: r.right, y: r.bottom, c });
-                  }}
-                >
-                  ⋯
-                </button>
-              </div>
+              </InteractiveRow>
             );
           })}
         </div>
@@ -240,10 +269,11 @@ export default function ConvList() {
       {showNewGroup && <NewGroupModal onClose={() => setShowNewGroup(false)} />}
 
       {menu && (
-        <CtxMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
+        <CtxMenu x={menu.x} y={menu.y} label="会话操作" onClose={() => setMenu(null)}>
           <button
             type="button"
-            className="ctx-item"
+            role="menuitem"
+            className={cx("ctx-item")}
             disabled={menuBusy}
             onClick={() => void submitPref(menu.c.id, { pinned: !isPinned(menu.c) })}
           >
@@ -253,7 +283,8 @@ export default function ConvList() {
             (isMuted(menu.c) ? (
               <button
                 type="button"
-                className="ctx-item"
+                role="menuitem"
+                className={cx("ctx-item")}
                 disabled={menuBusy}
                 onClick={() => void submitPref(menu.c.id, { mute: { mode: "none" } })}
               >
@@ -263,7 +294,8 @@ export default function ConvList() {
               <>
                 <button
                   type="button"
-                  className="ctx-item"
+                  role="menuitem"
+                  className={cx("ctx-item")}
                   disabled={menuBusy}
                   onClick={() =>
                     void submitPref(menu.c.id, {
@@ -275,7 +307,8 @@ export default function ConvList() {
                 </button>
                 <button
                   type="button"
-                  className="ctx-item"
+                  role="menuitem"
+                  className={cx("ctx-item")}
                   disabled={menuBusy}
                   onClick={() =>
                     void submitPref(menu.c.id, {
@@ -287,7 +320,8 @@ export default function ConvList() {
                 </button>
                 <button
                   type="button"
-                  className="ctx-item"
+                  role="menuitem"
+                  className={cx("ctx-item")}
                   disabled={menuBusy}
                   onClick={() =>
                     void submitPref(menu.c.id, { mute: { mode: "forever" } })
@@ -297,9 +331,11 @@ export default function ConvList() {
                 </button>
               </>
             ))}
-          {menuErr && <div className="ctx-err">{menuErr}</div>}
+          {menuErr && <div className={cx("ctx-err")}>{menuErr}</div>}
         </CtxMenu>
       )}
     </aside>
   );
-}
+});
+
+export default ConvList;

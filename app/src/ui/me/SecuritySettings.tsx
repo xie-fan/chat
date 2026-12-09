@@ -4,6 +4,10 @@ import type { SessionView } from "../../types";
 import { startWs, stopWs } from "../../ws";
 import { confirmDialog } from "../Modal";
 import SetRow from "./SetRow";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+
+const cx = bindStyles(styles);
 
 const fmtTime = (s: string) => new Date(s).toLocaleString();
 
@@ -104,7 +108,7 @@ export default function SecuritySettings() {
       <SetRow
         label="密码"
         desc={
-          pwMsg?.ok ? <span className="ok-hint">{pwMsg.text}</span> : "修改后其他设备会退出登录"
+          pwMsg?.ok ? <span className={cx("ok-hint")}>{pwMsg.text}</span> : "修改后其他设备会退出登录"
         }
       >
         <button
@@ -117,7 +121,7 @@ export default function SecuritySettings() {
         </button>
       </SetRow>
       {pwOpen && (
-        <form className="set-block set-form" onSubmit={changePw}>
+        <form className={cx("set-block set-form")} onSubmit={changePw}>
           <input
             type="password"
             placeholder="当前密码"
@@ -142,8 +146,8 @@ export default function SecuritySettings() {
             autoComplete="new-password"
             required
           />
-          {pwMsg && !pwMsg.ok && <div className="auth-err">{pwMsg.text}</div>}
-          <button className="primary" disabled={pwBusy}>
+          {pwMsg && !pwMsg.ok && <div className={cx("auth-err")}>{pwMsg.text}</div>}
+          <button className={cx("primary")} disabled={pwBusy}>
             {pwBusy ? "提交中…" : "确认修改"}
           </button>
         </form>
@@ -151,11 +155,11 @@ export default function SecuritySettings() {
 
       <SetRow
         label="登录设备"
-        desc={listMsg ? <span className="auth-err">{listMsg}</span> : !sessions && "加载中…"}
+        desc={listMsg ? <span className={cx("auth-err")}>{listMsg}</span> : !sessions && "加载中…"}
       >
         {sessions?.some((sv) => !sv.current) && (
           <button
-            className="danger"
+            className={cx("danger")}
             disabled={busyId === "others"}
             onClick={() => void revokeOthers()}
           >
@@ -164,21 +168,21 @@ export default function SecuritySettings() {
         )}
       </SetRow>
       {sessions?.map((sv) => (
-        <div className="set-row sess-row" key={sv.id}>
-          <div className="set-main">
-            <div className="sess-head">
-              <span className={`dot${sv.online ? " on" : ""}`} />
+        <div className={cx("set-row sess-row")} key={sv.id}>
+          <div className={cx("set-main")}>
+            <div className={cx("sess-head")}>
+              <span className={cx(`dot${sv.online ? " on" : ""}`)} />
               <b>{sv.device_label || "未命名设备"}</b>
-              {sv.current && <span className="sess-current">本设备</span>}
+              {sv.current && <span className={cx("sess-current")}>本设备</span>}
             </div>
-            <div className="muted sess-ua" title={sv.user_agent}>
+            <div className={cx("muted sess-ua")} title={sv.user_agent}>
               {sv.user_agent || "未知 UA"}
             </div>
-            <div className="muted">最近活动 {fmtTime(sv.last_used_at)}</div>
+            <div className={cx("muted")}>最近活动 {fmtTime(sv.last_used_at)}</div>
           </div>
           {!sv.current && (
             <button
-              className="danger"
+              className={cx("danger")}
               disabled={busyId === sv.id}
               onClick={() => void revoke(sv.id)}
             >

@@ -40,6 +40,10 @@ export async function saveAttachment(
   a: AttachmentView,
   deps: SaveAttachmentDeps = {},
 ): Promise<void> {
+  if (a.id.startsWith("local:")) {
+    pushToast({ title: "附件尚未上传完成", text: a.file_name });
+    return;
+  }
   if (!(deps.tauri ?? inTauri())) {
     try {
       const { url } = await files.access(a.id, { dl: true });
@@ -56,9 +60,14 @@ export async function saveAttachment(
   );
   try {
     const { url } = await files.access(a.id, { dl: true });
-    const invoke: Invoke =
+    const invoke: Invoke | undefined =
       deps.invoke ??
-      (await import("@tauri-apps/api/core")).invoke as Invoke;
+      (__IS_DESKTOP_TARGET__
+        ? ((await import("@tauri-apps/api/core")).invoke as Invoke)
+        : undefined);
+    if (!invoke) {
+      throw new Error("Tauri runtime unavailable");
+    }
     const r = await invoke("download_to_downloads", {
       url,
       fileName: a.file_name,
@@ -80,6 +89,7 @@ export async function saveAttachment(
 
 /** 成功 toast 点击（桌面）：在文件管理器中显示；平台不支持/权限被拒就静默 */
 export async function revealDownloaded(path: string): Promise<void> {
+  if (!__IS_DESKTOP_TARGET__) return;
   try {
     const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
     await revealItemInDir(path);

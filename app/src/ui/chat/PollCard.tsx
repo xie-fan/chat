@@ -1,8 +1,12 @@
 import { newClientId } from "../../clientId";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, msgs, polls, session } from "../../api";
-import { applyRefreshed, applyUpdatedMessage, getState, setState, useApp } from "../../store";
+import { applyRefreshed, applyUpdatedMessage, getState, setState, useAppSelector } from "../../store";
 import type { ConversationView, MemberView, MessageView } from "../../types";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 export function schedulePollDeadline(expiresAt: string, onExpire: () => void): () => void {
   let timer: ReturnType<typeof setTimeout>;
@@ -28,6 +32,9 @@ export default function PollCard({
   busy,
   setBusy,
   onErr,
+  visitId,
+  isVisitActive,
+  interactive = true,
 }: {
   m: MessageView;
   conv: ConversationView;
@@ -35,8 +42,12 @@ export default function PollCard({
   busy: boolean;
   setBusy: (v: boolean) => void;
   onErr: (msg: string | null) => void;
+  visitId?: number;
+  isVisitActive?: (id: number) => boolean;
+  interactive?: boolean;
 }) {
-  const s = useApp();
+  const meId = useAppSelector((s) => s.me?.id);
+  const meDisplayName = useAppSelector((s) => s.me?.display_name);
   const p = m.poll;
   const gen = session();
   const owner = useRef<object | null>(null);
@@ -47,12 +58,21 @@ export default function PollCard({
     owner.current = token;
     inflight.current = false;
     return () => { if (owner.current === token) owner.current = null; };
-  }, [m.id, conv.id, gen]);
+  }, [m.id, conv.id, gen, visitId]);
 
-  const current = (token: object | null) => token != null && owner.current === token && gen === session() && getState().activeConv === conv.id;
+  const isSameVisit = (reqVisitId: number | undefined) =>
+    gen === session() &&
+    getState().activeConv === conv.id &&
+    (isVisitActive && reqVisitId !== undefined ? isVisitActive(reqVisitId) : true);
+  const current = (token: object | null) =>
+    token != null && owner.current === token && isSameVisit(visitId);
   const refresh = async (token: object | null) => {
     const page = await msgs.refresh(conv.id, [m.id]);
     if (current(token)) setState((st) => applyRefreshed(st, conv.id, page.messages));
+  };
+  const refreshForVisit = async (reqVisitId: number | undefined) => {
+    const page = await msgs.refresh(conv.id, [m.id]);
+    if (isSameVisit(reqVisitId)) setState((st) => applyRefreshed(st, conv.id, page.messages));
   };
   useEffect(() => {
     if (!p?.expires_at || p.expired || p.closed_at) return;
@@ -62,10 +82,9 @@ export default function PollCard({
       setNow(Date.now());
       void refresh(token).catch(() => {});
     });
-  }, [m.id, conv.id, gen, p?.expires_at, p?.expired, p?.closed_at]);
+  }, [m.id, conv.id, gen, visitId, p?.expires_at, p?.expired, p?.closed_at]);
 
   if (!p) return null;
-  const meId = s.me?.id;
   const expired = p.expired || (!!p.expires_at && Date.parse(p.expires_at) <= Math.max(now, Date.now()));
   const closed = !!p.closed_at || expired;
   const mySet = new Set(p.my_option_ids);
@@ -73,11 +92,12 @@ export default function PollCard({
 
   const nameOf = (id: string) =>
     id === meId
-      ? (s.me?.display_name ?? "我")
+      ? (meDisplayName ?? "我")
       : (members.find((x) => x.user.id === id)?.user.display_name ?? "成员");
 
   const submit = async (ids: string[]) => {
     const token = owner.current;
+    const reqVisitId = visitId;
     if (busy || inflight.current || closed || !current(token)) return;
     if (p.expires_at && Date.parse(p.expires_at) <= Date.now()) { setNow(Date.now()); return; }
     inflight.current = true;
@@ -85,15 +105,16 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.vote(m.id, ids, newClientId());
-      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
+      if (isSameVisit(reqVisitId)) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
-      if (!current(token)) return;
+      if (!isSameVisit(reqVisitId)) return;
       if (e instanceof ApiError && e.status === 409) {
-        await refresh(token).catch(() => {});
+        await refreshForVisit(reqVisitId).catch(() => {});
       }
-      if (current(token)) onErr(e instanceof Error ? e.message : "投票失败");
+      if (isSameVisit(reqVisitId)) onErr(e instanceof Error ? e.message : "投票失败");
     } finally {
-      if (current(token)) { inflight.current = false; setBusy(false); }
+      if (owner.current === token) inflight.current = false;
+      if (isSameVisit(reqVisitId)) setBusy(false);
     }
   };
 
@@ -110,6 +131,7 @@ export default function PollCard({
 
   const close = async () => {
     const token = owner.current;
+    const reqVisitId = visitId;
     if (busy || inflight.current || closed || !current(token)) return;
     if (!window.confirm("关闭投票？关闭后不可再投，结果仍可查看")) return;
     inflight.current = true;
@@ -117,23 +139,24 @@ export default function PollCard({
     onErr(null);
     try {
       const v = await polls.close(m.id, newClientId());
-      if (current(token)) setState((st) => applyUpdatedMessage(st, v));
+      if (isSameVisit(reqVisitId)) setState((st) => applyUpdatedMessage(st, v));
     } catch (e) {
-      if (!current(token)) return;
-      if (e instanceof ApiError && e.status === 409) await refresh(token).catch(() => {});
-      if (current(token)) onErr(e instanceof Error ? e.message : "关闭失败");
+      if (!isSameVisit(reqVisitId)) return;
+      if (e instanceof ApiError && e.status === 409) await refreshForVisit(reqVisitId).catch(() => {});
+      if (isSameVisit(reqVisitId)) onErr(e instanceof Error ? e.message : "关闭失败");
     } finally {
-      if (current(token)) { inflight.current = false; setBusy(false); }
+      if (owner.current === token) inflight.current = false;
+      if (isSameVisit(reqVisitId)) setBusy(false);
     }
   };
 
   return (
-    <div className="poll-card">
-      <div className="poll-q">
-        <span className="poll-ic">🗳</span>
+    <div className={cx("poll-card")}>
+      <div className={cx("poll-q")}>
+        <span className={cx("poll-ic")}>🗳</span>
         {p.question}
       </div>
-      <div className="poll-meta">
+      <div className={cx("poll-meta")}>
         {p.allow_multiple ? "多选" : "单选"}
         {p.anonymous && " · 匿名"}
         {p.expires_at && ` · 截止 ${new Date(p.expires_at).toLocaleString()}`}
@@ -142,39 +165,53 @@ export default function PollCard({
         const mine = mySet.has(o.id);
         const pct =
           p.total_voters > 0 ? Math.round((o.count / p.total_voters) * 100) : 0;
+        const optTitle =
+          !p.anonymous && o.voters.length > 0
+            ? o.voters.map(nameOf).join("、")
+            : undefined;
+        const optContent = (
+          <>
+            <span className={cx("poll-fill")} style={{ width: `${pct}%` }} />
+            <span className={cx("poll-label")}>
+              {p.allow_multiple ? (mine ? "☑" : "☐") : mine ? "●" : "○"} {o.label}
+            </span>
+            <span className={cx("poll-count")}>
+              {o.count} 票{p.total_voters > 0 ? ` ${pct}%` : ""}
+            </span>
+          </>
+        );
+        if (!interactive) {
+          return (
+            <div key={o.id} className={cx(`poll-opt ${mine ? "mine" : ""}`)} title={optTitle}>
+              {optContent}
+            </div>
+          );
+        }
         return (
           <button
             key={o.id}
-            className={`poll-opt ${mine ? "mine" : ""}`}
+            type="button"
+            className={cx(`poll-opt ${mine ? "mine" : ""}`)}
             disabled={busy || closed}
-            title={
-              !p.anonymous && o.voters.length > 0
-                ? o.voters.map(nameOf).join("、")
-                : undefined
-            }
+            title={optTitle}
             onClick={() => toggle(o.id)}
           >
-            <span className="poll-fill" style={{ width: `${pct}%` }} />
-            <span className="poll-label">
-              {p.allow_multiple ? (mine ? "☑" : "☐") : mine ? "●" : "○"} {o.label}
-            </span>
-            <span className="poll-count">
-              {o.count} 票{p.total_voters > 0 ? ` ${pct}%` : ""}
-            </span>
+            {optContent}
           </button>
         );
       })}
-      <div className="poll-foot">
+      <div className={cx("poll-foot")}>
         <span>{p.total_voters} 人已投</span>
         {p.closed_at ? (
-          <span className="muted">已关闭</span>
+          <span className={cx("muted")}>已关闭</span>
         ) : expired ? (
-          <span className="muted">已截止</span>
-        ) : (
+          <span className={cx("muted")}>已截止</span>
+        ) : interactive ? (
           <>
             {mySet.size > 0 && (
               <button
-                className="poll-act"
+                type="button"
+                className={cx("poll-act")}
                 disabled={busy}
                 onClick={() => void submit([])}
               >
@@ -183,7 +220,8 @@ export default function PollCard({
             )}
             {canClose && (
               <button
-                className="poll-act"
+                type="button"
+                className={cx("poll-act")}
                 disabled={busy}
                 onClick={() => void close()}
               >
@@ -191,7 +229,7 @@ export default function PollCard({
               </button>
             )}
           </>
-        )}
+        ) : null}
       </div>
     </div>
   );

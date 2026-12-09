@@ -42,7 +42,7 @@ use messages::*;
 use users::*;
 
 /// multipart 边界/表单字段/文件头的额外余量；文件本体仍由流式检查卡 upload_max_bytes
-const UPLOAD_BODY_MARGIN: usize = 1024 * 1024;
+pub(crate) const UPLOAD_BODY_MARGIN: usize = 1024 * 1024;
 
 /// 头像上限。路由单独设 body 上限，不复用附件的 25MB。
 pub(crate) const AVATAR_MAX_BYTES: usize = 1024 * 1024;
@@ -56,6 +56,7 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         .route("/auth/login", post(login))
         .route("/auth/refresh", post(refresh))
         .route("/auth/logout", post(logout))
+        .route("/bootstrap", get(get_bootstrap))
         .route("/users/me", get(get_me).patch(update_me))
         .route("/users/me/storage", get(my_storage))
         .route(
@@ -245,12 +246,121 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         )
         .nest("/acp", crate::acp::routes::router(cfg))
         .merge(crate::supervisor::routes::router())
-        .nest("/host-runtime", crate::supervisor::host_api::router())
+        .nest("/host-runtime", crate::supervisor::host_api::router(cfg))
     // （维护模式闸在 build_router 里 .layer 到 /v1 子路由上：from_fn_with_state 需要 state）
 }
 
 async fn uid_of(headers: &HeaderMap, st: &SharedState) -> AppResult<Uuid> {
     Ok(auth::require_user(st, headers).await?.id)
+}
+
+#[derive(Deserialize, Default)]
+struct BootstrapQuery {
+    include_acp: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct BootstrapView {
+    me: UserPublic,
+    conversations: Vec<ConversationView>,
+    friends: Vec<FriendView>,
+    requests: FriendRequestsView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supervisors: Option<Vec<crate::supervisor::SupervisorView>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acp: Option<crate::acp::AcpBootstrapView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    degraded: Vec<&'static str>,
+}
+
+type CoreBootstrap = (
+    UserPublic,
+    Vec<ConversationView>,
+    Vec<FriendView>,
+    FriendRequestsView,
+);
+
+/// 在同一个 REPEATABLE READ READ ONLY 快照内读取相互依赖的核心目录，
+/// 防止并发好友通过事务提交在两次查询之间导致「既是好友又有待处理申请」的撕裂快照。
+async fn load_core_bootstrap(st: &SharedState, uid: Uuid) -> AppResult<CoreBootstrap> {
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let me = load_me_with(&mut *tx, uid).await?;
+    let mut conversations = load_conversations_raw(&mut *tx, uid).await?;
+    let friends = load_friends_with(&mut *tx, uid).await?;
+    let requests = load_requests_with(&mut *tx, uid).await?;
+    tx.commit().await?;
+    hydrate_conversation_last_message_cards(st, uid, &mut conversations).await;
+    Ok((me, conversations, friends, requests))
+}
+
+async fn assemble_bootstrap<FCore, FSup, FAcp>(
+    core_fut: FCore,
+    sup_fut: FSup,
+    acp_fut: Option<FAcp>,
+    uid: Uuid,
+) -> AppResult<BootstrapView>
+where
+    FCore: std::future::Future<Output = AppResult<CoreBootstrap>>,
+    FSup: std::future::Future<Output = AppResult<Vec<crate::supervisor::SupervisorView>>>,
+    FAcp: std::future::Future<Output = AppResult<crate::acp::AcpBootstrapView>>,
+{
+    let acp_opt_fut = async {
+        match acp_fut {
+            Some(f) => Some(f.await),
+            None => None,
+        }
+    };
+    let (core_res, sup_res, acp_res) = tokio::join!(core_fut, sup_fut, acp_opt_fut);
+    let (me, conversations, friends, requests) = core_res?;
+
+    let mut degraded = Vec::new();
+    let supervisors = match sup_res {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(%uid, error = ?e, "bootstrap optional supervisors query failed; degrading");
+            degraded.push("supervisors");
+            None
+        }
+    };
+    let acp = match acp_res {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => {
+            tracing::warn!(%uid, error = ?e, "bootstrap optional acp query failed; degrading");
+            degraded.push("acp");
+            None
+        }
+        None => None,
+    };
+
+    Ok(BootstrapView {
+        me,
+        conversations,
+        friends,
+        requests,
+        supervisors,
+        acp,
+        degraded,
+    })
+}
+
+async fn get_bootstrap(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<BootstrapQuery>,
+) -> AppResult<Json<BootstrapView>> {
+    let uid = uid_of(&headers, &st).await?;
+    let include_acp = q.include_acp == Some(1);
+    let view = assemble_bootstrap(
+        load_core_bootstrap(&st, uid),
+        crate::supervisor::routes::load_supervisors(&st, uid),
+        include_acp.then(|| crate::acp::load_bootstrap(&st, uid, false)),
+        uid,
+    )
+    .await?;
+    Ok(Json(view))
 }
 
 async fn self_public(_st: &SharedState, row: &UserRow) -> AppResult<UserPublic> {
@@ -347,6 +457,113 @@ mod forwarded_ip_tests {
         assert_eq!(super::forwarded_ip(&h), Some("10.0.0.7".parse().unwrap()));
         h.insert("x-forwarded-for", "junk".parse().unwrap());
         assert_eq!(super::forwarded_ip(&h), None);
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_degrade_tests {
+    use super::*;
+
+    fn sample_user(id: Uuid) -> UserPublic {
+        UserPublic {
+            id,
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            role: "user".into(),
+            last_seen_at: None,
+            avatar_version: 0,
+            has_avatar: false,
+            is_bot: false,
+            account_kind: "human".into(),
+        }
+    }
+
+    fn sample_core(uid: Uuid) -> CoreBootstrap {
+        (
+            sample_user(uid),
+            vec![],
+            vec![],
+            FriendRequestsView {
+                incoming: vec![],
+                outgoing: vec![],
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn healthy_core_survives_acp_failure_and_marks_degraded() {
+        let uid = Uuid::new_v4();
+        let view = assemble_bootstrap(
+            async { Ok(sample_core(uid)) },
+            async { Ok(vec![]) },
+            Some(async { Err(AppError::internal("acp db timeout")) }),
+            uid,
+        )
+        .await
+        .expect("core bootstrap should succeed even when acp fails");
+
+        assert_eq!(view.me.id, uid);
+        assert!(view.supervisors.is_some());
+        assert!(view.acp.is_none());
+        assert_eq!(view.degraded, vec!["acp"]);
+
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("acp").is_none());
+        assert_eq!(json["degraded"], serde_json::json!(["acp"]));
+        assert_eq!(json["supervisors"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn healthy_core_survives_both_optional_section_failures() {
+        let uid = Uuid::new_v4();
+        let view = assemble_bootstrap(
+            async { Ok(sample_core(uid)) },
+            async { Err(AppError::internal("supervisors down")) },
+            Some(async { Err(AppError::internal("acp down")) }),
+            uid,
+        )
+        .await
+        .expect("core bootstrap should succeed when all optional sections fail");
+
+        assert!(view.supervisors.is_none());
+        assert!(view.acp.is_none());
+        assert_eq!(view.degraded, vec!["supervisors", "acp"]);
+
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("supervisors").is_none());
+        assert!(json.get("acp").is_none());
+        assert_eq!(json["degraded"], serde_json::json!(["supervisors", "acp"]));
+    }
+
+    #[tokio::test]
+    async fn healthy_response_omits_degraded_field() {
+        let uid = Uuid::new_v4();
+        let view = assemble_bootstrap::<_, _, std::future::Ready<AppResult<crate::acp::AcpBootstrapView>>>(
+            async { Ok(sample_core(uid)) },
+            async { Ok(vec![]) },
+            None,
+            uid,
+        )
+        .await
+        .unwrap();
+
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("degraded").is_none());
+        assert!(json.get("acp").is_none());
+        assert_eq!(json["supervisors"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn core_failure_still_propagates_error() {
+        let uid = Uuid::new_v4();
+        let res = assemble_bootstrap::<_, _, std::future::Ready<AppResult<crate::acp::AcpBootstrapView>>>(
+            async { Err(AppError::internal("core db failure")) },
+            async { Ok(vec![]) },
+            None,
+            uid,
+        )
+        .await;
+        assert!(res.is_err());
     }
 }
 

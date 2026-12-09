@@ -8,6 +8,7 @@ import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { resetSessionState, setState } from "../../store";
 import type { ConversationView } from "../../types";
 import ChatView from "./ChatView";
+import chatStyles from "./ChatView.module.css";
 
 const escapedLink = "https://example.org/?q=one%26two%23three#section";
 const wryLink = "https://example.org/?q=one&two#three#section";
@@ -108,7 +109,10 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
       root.render(<ChatView />);
     });
     const names = ["header.txt", "composer.txt"];
-    const targets = [".chat-head .chat-head-main", ".composer textarea"];
+    const targets = [
+      `.${chatStyles["chat-head"]} .${chatStyles["chat-head-main"]}`,
+      `.${chatStyles.composer} textarea`,
+    ];
     if (platform === "html") act(() => {
       for (const [i, selector] of targets.entries()) {
         const target = host.querySelector(selector)!;
@@ -143,7 +147,12 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
       expect(invoke).toHaveBeenLastCalledWith("take_dropped_link", { path: wryLink });
       expect(invoke).toHaveBeenCalledTimes(4);
     }
-    expect(Array.from(host.querySelectorAll(".pending-files .pf-name"), (el) => el.textContent))
+    expect(
+      Array.from(
+        host.querySelectorAll(`.${chatStyles["pending-files"]} .${chatStyles["pf-name"]}`),
+        (el) => el.textContent,
+      ),
+    )
       .toEqual(names);
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/v1/files"))).toBe(false);
   } finally {
@@ -151,6 +160,145 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
     if (platform === "linux") expect(unlisten).toHaveBeenCalled();
     host.remove();
     uninstall();
+    setState(resetSessionState());
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  }
+});
+
+it.each(["tmp:cm-ack-1", "client:cm-ack-1"])("updates open offline attachment preview from 待发送 to confirmed attachment on message ACK (%s)", async (optimisticId) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.endsWith("/pins")) return Response.json([]);
+      if (s.endsWith("/ticket")) return Response.json({ ticket: "tok-1", expires_in: 60 });
+      return new Response(new Uint8Array([104, 105]), {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    }),
+  );
+  const conv: ConversationView = {
+    id: "self-ack",
+    kind: "self",
+    name: "文件传输助手",
+    owner_id: null,
+    peer: null,
+    member_count: 1,
+    last_seq: 1,
+    unread_count: 0,
+    has_mention: false,
+    last_message: null,
+    created_at: "",
+  };
+  const optimisticMsg = {
+    id: optimisticId,
+    conversation_id: conv.id,
+    seq: 1,
+    client_msg_id: optimisticId.startsWith("client:") ? undefined : "cm-ack-1",
+    sender_id: "me",
+    sender_name: "Me",
+    sender_username: "me",
+    kind: "file" as const,
+    content: "",
+    mentions: [],
+    attachment: {
+      id: "local:att-1",
+      file_name: "note.txt",
+      mime: "text/plain",
+      size: 2,
+      width: null,
+      height: null,
+      duration_ms: null,
+    },
+    reply_to: null,
+    reactions: [],
+    created_at: "2026-01-01T00:00:00Z",
+    recalled_at: null,
+  };
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      setState({
+        me: { id: "me", username: "me", display_name: "Me", role: "user", last_seen_at: null },
+        activeConv: conv.id,
+        conversations: [conv],
+        historyLoaded: { [conv.id]: true },
+        messages: { [conv.id]: [optimisticMsg] },
+      });
+      root.render(<ChatView />);
+    });
+
+    // Click the file attachment card to open preview
+    const fileCard = host.querySelector(`.${chatStyles["file-meta"]}`) as HTMLElement | null;
+    expect(fileCard).not.toBeNull();
+    await act(async () => {
+      fileCard!.click();
+    });
+
+    // Wait for the lazy preview to mount; verify the pending state before ACK.
+    await act(async () => { await import("../FilePreview"); });
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("待发送");
+      expect(document.querySelector('[data-testid="viewer-download"]')).toBeNull();
+    });
+
+    // Simulate upload completing on optimistic message (no client_msg_id on optimistic, matching sendChat)
+    await act(async () => {
+      setState((s) => ({
+        messages: {
+          ...s.messages,
+          [conv.id]: [
+            {
+              ...optimisticMsg,
+              client_msg_id: undefined,
+              attachment: {
+                ...optimisticMsg.attachment,
+                id: "srv-att-1",
+              },
+            },
+          ],
+        },
+      }));
+    });
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).not.toContain("待发送");
+      expect(document.querySelector('[data-testid="viewer-download"]')).not.toBeNull();
+    });
+
+    // Simulate WS message_ack replacing client:<id> with confirmed server message id
+    await act(async () => {
+      setState((s) => ({
+        messages: {
+          ...s.messages,
+          [conv.id]: [
+            {
+              ...optimisticMsg,
+              id: "srv-msg-1",
+              client_msg_id: undefined,
+              attachment: {
+                ...optimisticMsg.attachment,
+                id: "srv-att-1",
+              },
+            },
+          ],
+        },
+      }));
+    });
+
+    // Open preview must switch to the confirmed message and expose the forward button
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="viewer-download"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="viewer-forward"]')).not.toBeNull();
+    });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
     setState(resetSessionState());
     vi.unstubAllGlobals();
     vi.restoreAllMocks();

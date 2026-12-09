@@ -148,7 +148,9 @@ pub fn prepare_launch_args(
     }
 
     let policy = effective_policy(&msg.permission_policy);
-    let gate_token = if policy != "allow_all" {
+    let read_only_subagent =
+        permission::is_read_only_subagent_mode(msg.supervisor_mode, msg.subagent_mode.as_deref());
+    let gate_token = if policy != "allow_all" || read_only_subagent {
         let gate_path = ensure_permission_gate_script(data_dir)?;
         out.push("-e".to_string());
         out.push(gate_path.to_string_lossy().to_string());
@@ -191,6 +193,7 @@ struct PiDriver<W> {
     session_id: String,
     cwd: PathBuf,
     policy: String,
+    read_only_subagent: bool,
     writer: W,
     rx: mpsc::UnboundedReceiver<Option<Value>>,
     next_id: u64,
@@ -249,6 +252,10 @@ where
         session_id: msg.session_id.clone(),
         cwd: dir.to_path_buf(),
         policy: effective_policy(&msg.permission_policy).to_string(),
+        read_only_subagent: permission::is_read_only_subagent_mode(
+            msg.supervisor_mode,
+            msg.subagent_mode.as_deref(),
+        ),
         writer,
         rx,
         next_id: 1,
@@ -526,6 +533,7 @@ where
         session_id: String::new(),
         cwd: PathBuf::new(),
         policy: "ask".to_string(),
+        read_only_subagent: false,
         writer,
         rx,
         next_id: 1,
@@ -1387,6 +1395,7 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
     async fn evaluate_and_confirm_tool(&mut self, payload_json: &str) -> bool {
         let parsed: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
         let tool_name = parsed["toolName"].as_str().unwrap_or("tool");
+        let tool_kind = normalize_pi_tool_kind(tool_name);
         let input = &parsed["input"];
 
         let mut locations = Vec::new();
@@ -1400,35 +1409,37 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
             locations.push(self.cwd.to_string_lossy().to_string());
         }
 
-        let paths_in_scope = locations
-            .iter()
-            .all(|loc| permission::path_inside_root(loc, &self.cwd));
-
         let display_cmd = tool_display_cmd(tool_name, input);
         let cmd_str = if !display_cmd.is_empty() {
             display_cmd
         } else {
             format!("{tool_name} {}", locations.join(" "))
         };
-        let key = permission::cache_key(&self.session_id, &self.cwd, tool_name, &cmd_str);
+        let gate_input = permission::PermissionGateInput {
+            session_id: &self.session_id,
+            cwd: &self.cwd,
+            policy: &self.policy,
+            read_only_subagent: self.read_only_subagent,
+            tool_kind,
+            tool_id: tool_name,
+            locations: &locations,
+            cmd_or_title: &cmd_str,
+            raw_input: Some(input),
+        };
+        let (decision, key) = {
+            let cache = self.perm_cache.lock().unwrap();
+            permission::evaluate_permission_gate(&gate_input, &cache)
+        };
 
-        if paths_in_scope {
-            if let Some(cached) = self.perm_cache.lock().unwrap().get(&key) {
-                return cached;
-            }
-            if permission::evaluate_policy(&self.policy, tool_name, &locations, &self.cwd)
-                == Some(true)
-                || permission::is_auto_approved_readonly_exec(
-                    &self.policy,
-                    tool_name,
-                    &cmd_str,
-                    &locations,
-                    &self.cwd,
-                )
-            {
-                return true;
-            }
-        }
+        let (paths_in_scope, cache_eligible) = match decision {
+            permission::PermissionGateDecision::DenyReadOnly => return false,
+            permission::PermissionGateDecision::Cached(cached) => return cached,
+            permission::PermissionGateDecision::AutoAllow => return true,
+            permission::PermissionGateDecision::AskUser {
+                paths_in_scope,
+                cache_eligible,
+            } => (paths_in_scope, cache_eligible),
+        };
 
         let reason = if paths_in_scope {
             format!("Agent 请求执行 {tool_name}")
@@ -1452,9 +1463,12 @@ impl<W: AsyncWrite + Unpin + Send> PiDriver<W> {
             &reason,
         )
         .await;
-        if paths_in_scope {
-            self.perm_cache.lock().unwrap().record(key, &choice);
-        }
+        permission::record_permission_gate_choice(
+            &mut self.perm_cache.lock().unwrap(),
+            cache_eligible,
+            key,
+            &choice,
+        );
         let allowed = choice.starts_with("allow");
         if allowed {
             self.emit_activity("tooling", &cmd_str, None).await;
@@ -1499,6 +1513,7 @@ fn normalize_pi_tool_kind(tool_name: &str) -> &'static str {
     match tool_name.trim().to_ascii_lowercase().as_str() {
         "read" | "read_file" => "read",
         "edit" | "write" | "write_file" => "edit",
+        "delete" | "delete_file" => "delete",
         "grep" | "find" | "ls" | "glob" | "search" => "search",
         "bash" | "powershell" | "sh" | "cmd" | "terminal" => "execute",
         _ => "other",
@@ -2453,6 +2468,201 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e["kind"] == "text_delta" && e["delta"] == "Patched!"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_readonly_subagent_blocks_writes_and_skips_metachar_perm_cache() {
+        let dir = std::env::temp_dir().join(format!("pi_rpc_ro_gate_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) prepare_launch_args injects gate script when subagent_mode=Some("read") even under allow_all
+        let mut ro_allow_msg = sample_msg("allow_all", None);
+        ro_allow_msg.subagent_mode = Some("read".into());
+        let (ro_args, ro_tok) = prepare_launch_args(&[], &ro_allow_msg, &dir).unwrap();
+        assert!(ro_tok.is_some(), "read-only subagent must always inject permission gate");
+        assert!(ro_args.iter().any(|a| a == "-e"));
+
+        // 2) Drive Pi RPC in read-only mode: edit/write/write_file/delete must be rejected without prompting,
+        //    and shell metachar commands must skip perm_cache reads & writes.
+        let (agent_read, client_write) = tokio::io::duplex(16384);
+        let (client_read, mut agent_write) = tokio::io::duplex(16384);
+
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(64);
+        let pending_perms: PendingPerms = Arc::new(Mutex::new(HashMap::new()));
+        let pending_clone = pending_perms.clone();
+        let perm_cache = Arc::new(Mutex::new(PermissionCache::default()));
+        let perm_cache_clone = perm_cache.clone();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let gate_token = "tok-ro-gate";
+        let expected_marker = format!("__CHAT_PERM_GATE__{gate_token}");
+
+        // Pre-seed perm_cache for the metachar command to verify cache READ is skipped!
+        let meta_cmd = "git status && echo pwn";
+        let meta_key = permission::cache_key("sess-1", &dir, "execute", meta_cmd);
+        perm_cache.lock().unwrap().record(meta_key.clone(), "allow_always");
+
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+
+            // get_state
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "id": r1["id"],
+                            "type": "response",
+                            "command": "get_state",
+                            "success": true,
+                            "data": { "sessionId": "pi-ro", "thinkingLevel": "medium" }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // prompt
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r2["type"], "prompt");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"id": r2["id"], "type": "response", "command": "prompt", "success": true})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Read-only write/edit/write_file/delete must all be rejected immediately (confirmed: false)
+            for (idx, tool) in ["edit", "write", "write_file", "delete"].iter().enumerate() {
+                let req_id = format!("ui-ro-{idx}");
+                agent_write
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({
+                                "type": "extension_ui_request",
+                                "id": req_id,
+                                "method": "confirm",
+                                "title": expected_marker,
+                                "message": json!({"toolName": tool, "input": {"path": "src/lib.rs"}}).to_string()
+                            })
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let resp: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(resp["id"], req_id);
+                assert_eq!(
+                    resp["confirmed"], false,
+                    "read-only Pi RPC subagent must reject {tool}"
+                );
+            }
+
+            // Metachar bash command: must NOT hit pre-seeded cache, must prompt user twice
+            for idx in 1..=2 {
+                let req_id = format!("ui-meta-{idx}");
+                agent_write
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({
+                                "type": "extension_ui_request",
+                                "id": req_id,
+                                "method": "confirm",
+                                "title": expected_marker,
+                                "message": json!({"toolName": "bash", "input": {"command": meta_cmd}}).to_string()
+                            })
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let resp: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(resp["id"], req_id);
+                assert_eq!(resp["confirmed"], true);
+            }
+
+            agent_write
+                .write_all(
+                    format!("{}\n", json!({"type": "agent_settled", "aborted": false})).as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let user_responder = tokio::spawn(async move {
+            let mut perm_prompts = Vec::new();
+            while let Some(ev) = sink_rx.recv().await {
+                if ev["kind"] == "permission_request" {
+                    let req_id = ev["req_id"].as_str().unwrap().to_string();
+                    let tool_kind = ev["tool_kind"].as_str().unwrap_or("").to_string();
+                    perm_prompts.push(tool_kind);
+                    if let Some(tx) = pending_clone.lock().unwrap().remove(&req_id) {
+                        let _ = tx.send("allow_always".to_string());
+                    }
+                }
+            }
+            perm_prompts
+        });
+
+        let mut msg = sample_msg("auto_read", None);
+        msg.cwd = dir.to_string_lossy().into();
+        msg.thinking_level.clear();
+        msg.subagent_mode = Some("read".into());
+        drive_stdio(
+            client_read,
+            client_write,
+            &msg,
+            &dir,
+            sink_tx,
+            pending_perms,
+            perm_cache_clone,
+            cancel_rx,
+            Some(gate_token),
+        )
+        .await
+        .unwrap();
+
+        agent_task.await.unwrap();
+        let prompts = user_responder.await.unwrap();
+        // Zero prompts for edit/write/write_file/delete; two prompts for metachar bash (neither cached)
+        assert_eq!(prompts, vec!["bash".to_string(), "bash".to_string()]);
+
+        // Verify a fresh cache also does not record metachar choices
+        let mut clean_cache = PermissionCache::default();
+        let gate_in = permission::PermissionGateInput {
+            session_id: "sess-1",
+            cwd: &dir,
+            policy: "auto_read",
+            read_only_subagent: true,
+            tool_kind: normalize_pi_tool_kind("bash"),
+            tool_id: "bash",
+            locations: &[],
+            cmd_or_title: meta_cmd,
+            raw_input: None,
+        };
+        let (dec, key) = permission::evaluate_permission_gate(&gate_in, &clean_cache);
+        assert_eq!(
+            dec,
+            permission::PermissionGateDecision::AskUser {
+                paths_in_scope: true,
+                cache_eligible: false,
+            }
+        );
+        permission::record_permission_gate_choice(&mut clean_cache, false, key.clone(), "allow_always");
+        assert_eq!(clean_cache.get(&key), None);
 
         let _ = std::fs::remove_dir_all(dir);
     }

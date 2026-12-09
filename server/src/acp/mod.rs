@@ -47,6 +47,8 @@ pub struct AcpHostView {
     pub owner_count: i64,
     #[serde(default)]
     pub is_team: bool,
+    #[serde(default)]
+    pub grant_version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<crate::supervisor::SupervisorBrief>,
 }
@@ -441,6 +443,7 @@ fn host_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> AcpHostView {
             .unwrap_or_else(|_| "owner".to_string()),
         owner_count,
         is_team: has_team_grant || owner_count > 1,
+        grant_version: row.try_get("grant_version").unwrap_or(0),
         supervisor: None,
     }
 }
@@ -452,6 +455,7 @@ pub(crate) async fn load_host(
 ) -> AppResult<AcpHostView> {
     let row = sqlx::query(
         "SELECT h.id, h.name, h.os, h.ip, h.roots_json, h.online, h.latency_ms, h.last_seen,
+                h.grant_version,
                 g.role AS my_role, (SELECT count(*) FROM acp_host_grants og WHERE og.host_id = h.id AND og.role = 'owner')::bigint AS owner_count,
                  EXISTS (SELECT 1 FROM acp_host_grants tg WHERE tg.host_id = h.id AND tg.role <> 'owner') AS is_team
            FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id
@@ -828,6 +832,7 @@ pub(crate) async fn load_bootstrap(
 
     let host_rows = sqlx::query(
         "SELECT h.id, h.name, h.os, h.ip, h.roots_json, h.online, h.latency_ms, h.last_seen,
+                h.grant_version,
                 g.role AS my_role, (SELECT count(*) FROM acp_host_grants og WHERE og.host_id = h.id AND og.role = 'owner')::bigint AS owner_count,
                  EXISTS (SELECT 1 FROM acp_host_grants tg WHERE tg.host_id = h.id AND tg.role <> 'owner') AS is_team
            FROM acp_hosts h JOIN acp_host_grants g ON g.host_id = h.id AND g.user_id = $1

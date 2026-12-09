@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acp, setServer } from "./api";
+import { acp, setServer, supervisors } from "./api";
 import {
   hydrateLocalHostState,
   isLocalAcpHost,
@@ -8,6 +8,7 @@ import {
   pairLocalHost,
   setCloudControlEnabled,
   setLocalAcpHostId,
+  startAcpHost,
   unpairLocalHost,
 } from "./acpHost";
 import { getState, resetSessionState, setState } from "./store";
@@ -200,5 +201,24 @@ describe("Host-First acpHost bridge", () => {
     const unpaired = await unpairLocalHost();
     expect(unpaired.paired).toBe(false);
     expect(isLocalAcpHost("host-1")).toBe(false);
+  });
+
+  it("does not issue an independent supervisors.list() request in startAcpHost", async () => {
+    const supSpy = vi.spyOn(supervisors, "list").mockResolvedValue([]);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "acp_host_info") {
+        return { install_id: "inst-1", name: "14X", os: "Windows", roots: [] };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
+      }
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      return [];
+    });
+
+    await startAcpHost("http://127.0.0.1:18080");
+    expect(supSpy).not.toHaveBeenCalled();
   });
 });

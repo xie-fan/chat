@@ -16,42 +16,60 @@ pub(super) struct FriendRow {
     account_kind: String,
 }
 
+pub(super) async fn load_friends_with<'e, E>(executor: E, uid: Uuid) -> AppResult<Vec<FriendView>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let rows = sqlx::query_as::<_, FriendRow>(
+        "WITH my_friends AS (
+             SELECT user_b AS friend_id, created_at AS since
+               FROM friendships
+              WHERE user_a = $1
+             UNION ALL
+             SELECT user_a AS friend_id, created_at AS since
+               FROM friendships
+              WHERE user_b = $1
+         )
+         SELECT u.id, u.username::text AS username, u.display_name, u.role, u.last_seen_at,
+                mf.since, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
+                (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
+                u.account_kind
+           FROM my_friends mf
+           JOIN users u ON u.id = mf.friend_id
+          ORDER BY u.username",
+    )
+    .bind(uid)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| FriendView {
+            user: UserPublic {
+                id: r.id,
+                username: r.username,
+                display_name: r.display_name,
+                role: r.role,
+                last_seen_at: r.last_seen_at,
+                avatar_version: r.avatar_version,
+                has_avatar: r.has_avatar,
+                is_bot: r.is_bot,
+                account_kind: r.account_kind,
+            },
+            since: r.since,
+        })
+        .collect())
+}
+
+pub(super) async fn load_friends(st: &SharedState, uid: Uuid) -> AppResult<Vec<FriendView>> {
+    load_friends_with(&st.pool, uid).await
+}
+
 pub(super) async fn list_friends(
     State(st): State<SharedState>,
     headers: HeaderMap,
 ) -> AppResult<Json<Vec<FriendView>>> {
     let uid = uid_of(&headers, &st).await?;
-    let rows = sqlx::query_as::<_, FriendRow>(
-        "SELECT u.id, u.username::text AS username, u.display_name, u.role, u.last_seen_at,
-                f.created_at AS since, u.avatar_version, u.avatar_path IS NOT NULL AS has_avatar,
-                (u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,
-                u.account_kind
-           FROM friendships f
-           JOIN users u ON u.id = CASE WHEN f.user_a = $1 THEN f.user_b ELSE f.user_a END
-          WHERE f.user_a = $1 OR f.user_b = $1
-          ORDER BY u.username",
-    )
-    .bind(uid)
-    .fetch_all(&st.pool)
-    .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| FriendView {
-                user: UserPublic {
-                    id: r.id,
-                    username: r.username,
-                    display_name: r.display_name,
-                    role: r.role,
-                    last_seen_at: r.last_seen_at,
-                    avatar_version: r.avatar_version,
-                    has_avatar: r.has_avatar,
-                    is_bot: r.is_bot,
-                    account_kind: r.account_kind,
-                },
-                since: r.since,
-            })
-            .collect(),
-    ))
+    Ok(Json(load_friends(&st, uid).await?))
 }
 
 pub(super) async fn delete_friend(
@@ -88,36 +106,7 @@ pub(super) struct ReqRow {
     cp_has_avatar: bool,
 }
 
-pub(super) async fn list_requests(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Value>> {
-    let uid = uid_of(&headers, &st).await?;
-    let incoming = sqlx::query_as::<_, ReqRow>(
-        "SELECT r.id, r.message, r.created_at,
-                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
-                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
-                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
-           FROM friend_requests r JOIN users u ON u.id = r.from_user
-          WHERE r.to_user = $1 AND r.status = 'pending'
-          ORDER BY r.created_at DESC",
-    )
-    .bind(uid)
-    .fetch_all(&st.pool)
-    .await?;
-    let outgoing = sqlx::query_as::<_, ReqRow>(
-        "SELECT r.id, r.message, r.created_at,
-                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
-                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
-                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
-           FROM friend_requests r JOIN users u ON u.id = r.to_user
-          WHERE r.from_user = $1 AND r.status = 'pending'
-          ORDER BY r.created_at DESC",
-    )
-    .bind(uid)
-    .fetch_all(&st.pool)
-    .await?;
-
+fn map_friend_requests(incoming: Vec<ReqRow>, outgoing: Vec<ReqRow>) -> FriendRequestsView {
     let map = |rows: Vec<ReqRow>, dir: &'static str| -> Vec<FriendRequestView> {
         rows.into_iter()
             .map(|r| FriendRequestView {
@@ -139,10 +128,63 @@ pub(super) async fn list_requests(
             })
             .collect()
     };
-    Ok(Json(json!({
-        "incoming": map(incoming, "in"),
-        "outgoing": map(outgoing, "out"),
-    })))
+    FriendRequestsView {
+        incoming: map(incoming, "in"),
+        outgoing: map(outgoing, "out"),
+    }
+}
+
+const INCOMING_REQUESTS_SQL: &str = "SELECT r.id, r.message, r.created_at,
+                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
+                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
+                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
+           FROM friend_requests r JOIN users u ON u.id = r.from_user
+          WHERE r.to_user = $1 AND r.status = 'pending'
+          ORDER BY r.created_at DESC";
+
+const OUTGOING_REQUESTS_SQL: &str = "SELECT r.id, r.message, r.created_at,
+                u.id AS cp_id, u.username::text AS cp_username, u.display_name AS cp_display,
+                u.role AS cp_role, u.last_seen_at AS cp_last_seen,
+                u.avatar_version AS cp_avatar_version, u.avatar_path IS NOT NULL AS cp_has_avatar
+           FROM friend_requests r JOIN users u ON u.id = r.to_user
+          WHERE r.from_user = $1 AND r.status = 'pending'
+          ORDER BY r.created_at DESC";
+
+pub(super) async fn load_requests_with(
+    conn: &mut sqlx::PgConnection,
+    uid: Uuid,
+) -> AppResult<FriendRequestsView> {
+    let incoming = sqlx::query_as::<_, ReqRow>(INCOMING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&mut *conn)
+        .await?;
+    let outgoing = sqlx::query_as::<_, ReqRow>(OUTGOING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(map_friend_requests(incoming, outgoing))
+}
+
+pub(super) async fn load_requests(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<FriendRequestsView> {
+    let incoming_fut = sqlx::query_as::<_, ReqRow>(INCOMING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&st.pool);
+    let outgoing_fut = sqlx::query_as::<_, ReqRow>(OUTGOING_REQUESTS_SQL)
+        .bind(uid)
+        .fetch_all(&st.pool);
+    let (incoming, outgoing) = tokio::try_join!(incoming_fut, outgoing_fut)?;
+    Ok(map_friend_requests(incoming, outgoing))
+}
+
+pub(super) async fn list_requests(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<FriendRequestsView>> {
+    let uid = uid_of(&headers, &st).await?;
+    Ok(Json(load_requests(&st, uid).await?))
 }
 
 pub(super) async fn create_request(

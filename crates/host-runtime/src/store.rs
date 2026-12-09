@@ -8,7 +8,7 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -16,6 +16,19 @@ use uuid::Uuid;
 
 fn now() -> String {
     Utc::now().to_rfc3339()
+}
+fn ensure_monotonic_updated_at(prev_updated_at: Option<&str>, candidate: &str) -> String {
+    let prev_dt = prev_updated_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let cand_dt = chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
+        .map(|d| d.with_timezone(&Utc));
+    match (prev_dt, cand_dt) {
+        (Some(p), Some(c)) if c <= p => (p + chrono::Duration::nanoseconds(1)).to_rfc3339(),
+        (Some(p), None) => (p + chrono::Duration::nanoseconds(1)).to_rfc3339(),
+        _ => candidate.to_string(),
+    }
 }
 fn encode<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
@@ -32,8 +45,9 @@ pub struct HostStore {
     config_version: Arc<AtomicU64>,
     identities_seen_ver: Arc<Mutex<HashMap<String, u64>>>,
     turn_seq_reserved: Arc<Mutex<HashMap<String, i64>>>,
+    prefetched_staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorLocalConfig {
     #[serde(default = "driver")]
     pub driver_kind: String,
@@ -58,6 +72,21 @@ pub struct SupervisorLocalConfig {
     pub max_blocked_tool_calls: u32,
     #[serde(default = "approval")]
     pub approval_timeout_secs: u64,
+    /// Local-only OpenAI-compatible API base URL for `builtin_api` driver (never synced to server).
+    #[serde(default)]
+    pub api_base_url: String,
+    /// Local-only API key for `builtin_api` driver (stored ONLY in host SQLite, never synced to server).
+    #[serde(default)]
+    pub api_key: String,
+    /// Per-request / turn timeout in seconds for `builtin_api` driver (`None` = unset, falls back to env var / default 120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_timeout_secs: Option<u64>,
+    /// Maximum ReAct tool-calling steps per turn for `builtin_api` driver (`None` = unset, falls back to env var / default 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_max_steps: Option<u32>,
+    /// Monotonic optimistic-concurrency version persisted in host SQLite (`kv_meta`).
+    #[serde(default)]
+    pub config_version: u64,
 }
 fn driver() -> String {
     "acp_cli".into()
@@ -80,6 +109,12 @@ fn blocked() -> u32 {
 fn approval() -> u64 {
     600
 }
+fn api_timeout() -> u64 {
+    120
+}
+fn api_max_steps() -> u32 {
+    16
+}
 impl Default for SupervisorLocalConfig {
     fn default() -> Self {
         Self {
@@ -95,6 +130,96 @@ impl Default for SupervisorLocalConfig {
             max_parallel_subagents: 3,
             max_blocked_tool_calls: 5,
             approval_timeout_secs: 600,
+            api_base_url: String::new(),
+            api_key: String::new(),
+            api_timeout_secs: None,
+            api_max_steps: None,
+            config_version: 0,
+        }
+    }
+}
+
+/// Result of a transactional compare-and-swap write on `supervisor_config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SupervisorConfigCasResult {
+    Updated {
+        config: SupervisorLocalConfig,
+        previous: SupervisorLocalConfig,
+    },
+    Conflict {
+        current: SupervisorLocalConfig,
+    },
+}
+
+/// Effective `builtin_api` runtime settings after applying environment variable fallbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBuiltinApiConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub timeout_secs: u64,
+    pub max_steps: u32,
+}
+
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl SupervisorLocalConfig {
+    /// Resolves `builtin_api` settings with precedence: local SQLite config -> env vars -> defaults.
+    pub fn resolve_builtin_api(&self) -> ResolvedBuiltinApiConfig {
+        let base_url = if !self.api_base_url.trim().is_empty() {
+            self.api_base_url.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_BASE_URL", "OPENAI_BASE_URL"])
+                .unwrap_or_else(|| "https://api.openai.com/v1".into())
+        };
+        let api_key = if !self.api_key.trim().is_empty() {
+            self.api_key.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_KEY", "OPENAI_API_KEY"]).unwrap_or_default()
+        };
+        let model = if !self.model.trim().is_empty() {
+            self.model.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"]).unwrap_or_default()
+        };
+        let timeout_secs = self
+            .api_timeout_secs
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                first_non_empty_env(&["CHAT_SUPERVISOR_API_TIMEOUT_SECS"])
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or_else(api_timeout)
+            .clamp(10, 600);
+        let max_steps = self
+            .api_max_steps
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                first_non_empty_env(&["CHAT_SUPERVISOR_API_MAX_STEPS"])
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or_else(api_max_steps)
+            .clamp(1, 64);
+
+        ResolvedBuiltinApiConfig {
+            base_url,
+            api_key,
+            model,
+            timeout_secs,
+            max_steps,
         }
     }
 }
@@ -311,6 +436,9 @@ pub struct SubagentRun {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub updated_at: String,
+    /// 单调递增的状态修订号：每次落库更新原子递增，用于前端拒绝同一次执行的过期/乱序状态事件。
+    #[serde(default)]
+    pub status_rev: u64,
 }
 impl SubagentRun {
     pub fn to_ref(&self, host_id: &str) -> Value {
@@ -366,6 +494,30 @@ pub struct ApprovalRequest {
     pub created_at: String,
     pub decided_at: Option<String>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct StagedAttachment {
+    pub attachment_id: Option<String>,
+    pub file_name: String,
+    pub mime: String,
+    pub size: i64,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_ms: Option<i32>,
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuotedMessagePreview {
+    pub message_id: String,
+    pub seq: i64,
+    pub sender_name: String,
+    pub excerpt: String,
+    pub kind: String,
+    pub deleted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CachedMessage {
@@ -375,6 +527,8 @@ pub struct CachedMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub content: String,
+    pub attachment: Option<StagedAttachment>,
+    pub reply_to_preview: Option<QuotedMessagePreview>,
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -382,12 +536,17 @@ pub struct CachedMessage {
 pub struct PendingReply {
     pub id: String,
     pub conversation_id: String,
+    pub brain_run_id: Option<String>,
     pub source_client_msg_id: String,
     pub reply_to_server_msg_id: Option<String>,
     pub server_msg_id: Option<String>,
     pub reply_client_msg_id: String,
     pub content: String,
     pub subagent_refs: Value,
+    pub attachment_path: Option<String>,
+    pub attachment_name: Option<String>,
+    pub attachment_mime: Option<String>,
+    pub attachment_id: Option<String>,
     pub status: String,
     pub error_text: Option<String>,
     pub attempts: i64,
@@ -402,6 +561,15 @@ pub struct ProcessedMessage {
     pub client_msg_id: Option<String>,
     pub server_msg_id: Option<String>,
     pub server_seq: Option<i64>,
+    pub created_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PendingWakeup {
+    pub id: String,
+    pub conversation_id: String,
+    pub seq: i64,
+    pub request_json: String,
     pub created_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -497,7 +665,14 @@ CREATE TABLE IF NOT EXISTS direct_sessions(id TEXT PRIMARY KEY,agent_id TEXT NOT
 CREATE TABLE IF NOT EXISTS direct_turns(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,seq INTEGER NOT NULL,role TEXT NOT NULL,status TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entity_json(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(kind,id));
 CREATE TABLE IF NOT EXISTS cached_messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL,sender_id TEXT NOT NULL,sender_name TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at);
+CREATE TABLE IF NOT EXISTS staged_media_pins(local_path TEXT PRIMARY KEY,owner_id TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_staged_media_pins_owner ON staged_media_pins(owner_id);
+CREATE TABLE IF NOT EXISTS pending_wakeups(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL DEFAULT 0,request_json TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_pending_wakeups_conv_seq ON pending_wakeups(conversation_id,seq,created_at);
+CREATE TABLE IF NOT EXISTS supervisor_context_epochs(conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,system_prompt TEXT NOT NULL,system_prompt_hash TEXT NOT NULL,tools_hash TEXT NOT NULL,summary_prefix TEXT,status TEXT NOT NULL DEFAULT 'active',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(conversation_id,epoch));
+CREATE TABLE IF NOT EXISTS supervisor_context_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,turn_index INTEGER NOT NULL DEFAULT 0,role TEXT NOT NULL,content TEXT,reasoning_content TEXT,tool_calls_json TEXT,tool_call_id TEXT,tool_name TEXT,approx_tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,UNIQUE(conversation_id,epoch,seq));
+CREATE TABLE IF NOT EXISTS supervisor_compaction_drafts(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,source_epoch INTEGER NOT NULL,from_turn INTEGER NOT NULL,to_turn INTEGER NOT NULL,summary_text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'staged',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at); CREATE INDEX IF NOT EXISTS idx_sup_ctx_msgs ON supervisor_context_messages(conversation_id,epoch,seq); CREATE INDEX IF NOT EXISTS idx_sup_compact_drafts ON supervisor_compaction_drafts(conversation_id,source_epoch,status);
 "#;
 
 impl HostStore {
@@ -518,6 +693,19 @@ impl HostStore {
             "ALTER TABLE pending_replies ADD COLUMN server_msg_id TEXT",
             [],
         );
+        for sql in [
+            "ALTER TABLE pending_replies ADD COLUMN attachment_path TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN attachment_name TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN attachment_mime TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN attachment_id TEXT",
+            "ALTER TABLE pending_replies ADD COLUMN brain_run_id TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_replies_brain_run ON pending_replies(brain_run_id)",
+            "ALTER TABLE cached_messages ADD COLUMN attachment_json TEXT",
+            "ALTER TABLE cached_messages ADD COLUMN reply_to_preview_json TEXT",
+            "ALTER TABLE supervisor_context_messages ADD COLUMN reasoning_content TEXT",
+        ] {
+            let _ = conn.execute(sql, []);
+        }
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?1)",
             [now()],
@@ -537,12 +725,30 @@ impl HostStore {
                 eprintln!("[host-runtime] 警告：schema v2 模型档位迁移跳过（不阻塞启动）：{e}");
             }
         }
+        let has_v3 = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .is_some();
+        if !has_v3 {
+            if let Err(e) = migrate_v3_schedule_min_interval(&conn) {
+                eprintln!("[host-runtime] 警告：schema v3 定时任务最小间隔迁移跳过（不阻塞启动）：{e}");
+            }
+        }
         conn.execute(
             "INSERT OR IGNORE INTO kv_meta(key, value) VALUES (?1, '1')",
             [CONFIG_VERSION_KV_KEY],
         )
         .map_err(|e| e.to_string())?;
         let initial_ver = read_config_version_conn(&conn).unwrap_or(1);
+        let _ = conn.execute(
+            "DELETE FROM staged_media_pins WHERE owner_id LIKE 'inbox_commit:%'",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             lock: Arc::new(lock),
@@ -550,6 +756,7 @@ impl HostStore {
             config_version: Arc::new(AtomicU64::new(initial_ver)),
             identities_seen_ver: Arc::new(Mutex::new(HashMap::new())),
             turn_seq_reserved: Arc::new(Mutex::new(HashMap::new())),
+            prefetched_staged_paths: Arc::new(Mutex::new(HashSet::new())),
         })
     }
     pub fn config_version(&self) -> u64 {
@@ -634,10 +841,83 @@ impl HostStore {
             .unwrap_or_default())
     }
     pub fn config(&self) -> Result<SupervisorLocalConfig, String> {
-        self.get_json("supervisor_config")
+        let db = self.db();
+        read_supervisor_config_conn(&db)
+    }
+    pub fn supervisor_config_version(&self) -> u64 {
+        let Ok(db) = self.conn.lock() else {
+            return 0;
+        };
+        db.query_row(
+            "SELECT value FROM kv_meta WHERE key = ?1",
+            params!["supervisor_config_version"],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
     }
     pub fn set_config(&self, value: &SupervisorLocalConfig) -> Result<(), String> {
-        self.put_kv("supervisor_config", &encode(value))
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let current = read_supervisor_config_conn(&tx)?;
+        let next_ver = current.config_version.saturating_add(1);
+        write_supervisor_config_conn(&tx, value, next_ver)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn compare_and_swap_config(
+        &self,
+        expected_version: u64,
+        value: &SupervisorLocalConfig,
+    ) -> Result<SupervisorConfigCasResult, String> {
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let current = read_supervisor_config_conn(&tx)?;
+        if current.config_version != expected_version {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(SupervisorConfigCasResult::Conflict { current });
+        }
+        let next_ver = current.config_version.saturating_add(1);
+        let updated = write_supervisor_config_conn(&tx, value, next_ver)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(SupervisorConfigCasResult::Updated {
+            config: updated,
+            previous: current,
+        })
+    }
+    pub fn set_config_checked<F>(
+        &self,
+        expected_version: Option<u64>,
+        update: F,
+    ) -> Result<(SupervisorLocalConfig, u64), String>
+    where
+        F: FnOnce(&mut SupervisorLocalConfig) -> Result<(), String>,
+    {
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut cfg = read_supervisor_config_conn(&tx)?;
+        let current_ver = cfg.config_version;
+        if let Some(expected) = expected_version {
+            if expected != current_ver {
+                return Err(format!(
+                    "主管本地配置版本冲突（期望 v{expected}，当前 v{current_ver}），请刷新后重试"
+                ));
+            }
+        }
+        update(&mut cfg)?;
+        let next_ver = current_ver.saturating_add(1);
+        let updated = write_supervisor_config_conn(&tx, &cfg, next_ver)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((updated, next_ver))
     }
     pub fn local_policy(&self) -> Result<LocalPolicy, String> {
         self.get_json("local_policy")
@@ -765,7 +1045,25 @@ impl HostStore {
     }
 
     pub fn record_cached_message(&self, m: &CachedMessage) -> Result<(), String> {
-        self.db().execute("INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![m.id,m.conversation_id,m.seq,m.sender_id,m.sender_name,m.content,m.created_at]).map(|_|()).map_err(|e|e.to_string())
+        let att_json = m.attachment.as_ref().map(encode);
+        let quote_json = m.reply_to_preview.as_ref().map(encode);
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    m.id,
+                    m.conversation_id,
+                    m.seq,
+                    m.sender_id,
+                    m.sender_name,
+                    m.content,
+                    m.created_at,
+                    att_json,
+                    quote_json
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     pub fn list_cached_messages(
         &self,
@@ -773,9 +1071,13 @@ impl HostStore {
         limit: usize,
     ) -> Result<Vec<CachedMessage>, String> {
         let db = self.db();
-        let mut st=db.prepare("SELECT id,conversation_id,seq,sender_id,sender_name,content,created_at FROM cached_messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2").map_err(|e|e.to_string())?;
+        let mut st = db
+            .prepare("SELECT id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json FROM cached_messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2")
+            .map_err(|e| e.to_string())?;
         let mut v = st
             .query_map(params![conversation_id, limit as i64], |r| {
+                let att_raw: Option<String> = r.get(7)?;
+                let quote_raw: Option<String> = r.get(8)?;
                 Ok(CachedMessage {
                     id: r.get(0)?,
                     conversation_id: r.get(1)?,
@@ -784,6 +1086,8 @@ impl HostStore {
                     sender_name: r.get(4)?,
                     content: r.get(5)?,
                     created_at: r.get(6)?,
+                    attachment: att_raw.as_deref().and_then(|s| decode(s).ok()),
+                    reply_to_preview: quote_raw.as_deref().and_then(|s| decode(s).ok()),
                 })
             })
             .map_err(|e| e.to_string())?
@@ -842,9 +1146,45 @@ impl HostStore {
     pub fn get_agent(&self, id: &str) -> Result<Option<LocalAgent>, String> {
         self.get_entity("agent", id)
     }
+    pub fn get_agent_snapshot(&self, id: &str) -> Result<Option<(LocalAgent, String)>, String> {
+        let db = self.db();
+        let raw = get_entity_raw_conn(&db, "agent", id)?;
+        match raw {
+            Some(payload) => Ok(Some((decode(&payload)?, payload))),
+            None => Ok(None),
+        }
+    }
     pub fn upsert_agent(&self, a: &LocalAgent) -> Result<(), String> {
+        self.upsert_agent_checked_inner(a, None)
+    }
+    pub fn upsert_agent_checked(
+        &self,
+        a: &LocalAgent,
+        expected_snapshot: Option<&str>,
+    ) -> Result<(), String> {
+        self.upsert_agent_checked_inner(a, Some(expected_snapshot))
+    }
+    fn upsert_agent_checked_inner(
+        &self,
+        a: &LocalAgent,
+        expected_snapshot: Option<Option<&str>>,
+    ) -> Result<(), String> {
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(expected) = expected_snapshot {
+            let current = get_entity_raw_conn(&tx, "agent", &a.id)?;
+            if current.as_deref() != expected {
+                return Err(match (expected, current) {
+                    (Some(_), None) => {
+                        "Agent 配置在等待确认期间已被删除，请重新加载后再试".into()
+                    }
+                    (None, Some(_)) => {
+                        "Agent 配置在等待确认期间已被其他窗口创建，请重新加载后再试".into()
+                    }
+                    _ => "Agent 配置在等待确认期间已被其他窗口修改，请重新加载后再保存".into(),
+                });
+            }
+        }
         put_entity_conn(&tx, "agent", &a.id, a)?;
         let ver = bump_config_version_conn(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -1005,6 +1345,17 @@ impl HostStore {
     pub fn get_identity(&self, id: &str) -> Result<Option<SubagentIdentity>, String> {
         self.get_entity("identity", id)
     }
+    pub fn get_identity_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<Option<(SubagentIdentity, String)>, String> {
+        let db = self.db();
+        let raw = get_entity_raw_conn(&db, "identity", id)?;
+        match raw {
+            Some(payload) => Ok(Some((decode(&payload)?, payload))),
+            None => Ok(None),
+        }
+    }
     pub fn find_identity_by_name(&self, name: &str) -> Result<Option<SubagentIdentity>, String> {
         Ok(self
             .list_identities()?
@@ -1012,13 +1363,28 @@ impl HostStore {
             .find(|x| x.name.trim().eq_ignore_ascii_case(name.trim())))
     }
     pub fn upsert_identity(&self, x: &SubagentIdentity) -> Result<(), String> {
-        self.upsert_identity_with_profile(None, x)
+        self.upsert_identity_with_profile_checked(None, x, None)
+    }
+    pub fn upsert_identity_checked(
+        &self,
+        x: &SubagentIdentity,
+        expected_snapshot: Option<&str>,
+    ) -> Result<(), String> {
+        self.upsert_identity_with_profile_checked(None, x, Some(expected_snapshot))
     }
     /// 在同一 SQLite 事务内可选新建模型档位并保存子代理身份，防止身份校验失败时残留孤立档位。
     pub fn upsert_identity_with_profile(
         &self,
         new_profile: Option<&ModelProfile>,
         x: &SubagentIdentity,
+    ) -> Result<(), String> {
+        self.upsert_identity_with_profile_checked(new_profile, x, None)
+    }
+    fn upsert_identity_with_profile_checked(
+        &self,
+        new_profile: Option<&ModelProfile>,
+        x: &SubagentIdentity,
+        expected_snapshot: Option<Option<&str>>,
     ) -> Result<(), String> {
         let name = x.name.trim();
         if name.is_empty() {
@@ -1029,6 +1395,20 @@ impl HostStore {
         }
         let db = self.db();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(expected) = expected_snapshot {
+            let current = get_entity_raw_conn(&tx, "identity", &x.id)?;
+            if current.as_deref() != expected {
+                return Err(match (expected, current) {
+                    (Some(_), None) => {
+                        "子代理身份配置在等待确认期间已被删除，请重新加载后再试".into()
+                    }
+                    (None, Some(_)) => {
+                        "子代理身份配置在等待确认期间已被其他窗口创建，请重新加载后再试".into()
+                    }
+                    _ => "子代理身份配置在等待确认期间已被其他窗口修改，请重新加载后再保存".into(),
+                });
+            }
+        }
         if let Some(p) = new_profile {
             upsert_model_profile_conn(&tx, p)?;
         }
@@ -1161,7 +1541,70 @@ impl HostStore {
         rows
     }
     pub fn upsert_subagent_run(&self, x: &SubagentRun) -> Result<(), String> {
-        self.put_entity("subagent_run", &x.id, x)
+        let mut next = x.clone();
+        self.upsert_subagent_run_monotone(&mut next)
+    }
+    /// 在单事务内原子读取现有 `status_rev`、`updated_at` 与已绑定的 `source_server_msg_id`，
+    /// 确保版本与时间戳严格单调递增，并在同一来源身份（`conversation_id` + `source_client_msg_id`）下
+    /// 保留并发 ACK 写入的 `source_server_msg_id` 后落库并回写到 `run`。
+    /// 即使并发任务（审批 waiter、主循环、取消、追问、回声 ACK）交错写入，也不会碰撞、倒退或丢失来源引用。
+    pub fn upsert_subagent_run_monotone(&self, run: &mut SubagentRun) -> Result<(), String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let prev = get_entity_conn::<SubagentRun>(&tx, "subagent_run", &run.id)?;
+        let prev_rev = prev.as_ref().map(|r| r.status_rev).unwrap_or(0);
+        run.status_rev = prev_rev.max(run.status_rev).saturating_add(1);
+        run.updated_at = ensure_monotonic_updated_at(
+            prev.as_ref().map(|r| r.updated_at.as_str()),
+            &run.updated_at,
+        );
+        if run
+            .source_server_msg_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            if let Some(cmid) = run
+                .source_client_msg_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                let same_source = prev.as_ref().is_some_and(|p| {
+                    p.conversation_id == run.conversation_id
+                        && p.source_client_msg_id.as_deref() == Some(cmid)
+                });
+                if same_source {
+                    if let Some(bound_id) = prev
+                        .as_ref()
+                        .and_then(|p| p.source_server_msg_id.as_deref())
+                        .filter(|s| !s.is_empty())
+                    {
+                        run.source_server_msg_id = Some(bound_id.to_string());
+                    }
+                }
+                if run
+                    .source_server_msg_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    let bound_from_processed: Option<String> = tx
+                        .query_row(
+                            "SELECT server_msg_id FROM processed_messages WHERE conversation_id=?1 AND client_msg_id=?2 AND server_msg_id IS NOT NULL AND server_msg_id != ''",
+                            params![&run.conversation_id, cmid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(bound_id) = bound_from_processed {
+                        run.source_server_msg_id = Some(bound_id);
+                    }
+                }
+            }
+        }
+        put_entity_conn(&tx, "subagent_run", &run.id, run)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
     pub fn get_subagent_run(&self, id: &str) -> Result<Option<SubagentRun>, String> {
         self.get_entity("subagent_run", id)
@@ -1224,7 +1667,8 @@ impl HostStore {
                     }
                 }
             }
-            run.updated_at = now.to_string();
+            run.updated_at = ensure_monotonic_updated_at(Some(&run.updated_at), now);
+            run.status_rev = run.status_rev.saturating_add(1);
             put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
             // 同步收口该 run 下残留的未终态子轮次与 pending 审批，避免 UI 悬挂。
             for mut turn in list_entities_conn::<SubagentTurn>(&tx, "subagent_turn")? {
@@ -1284,10 +1728,30 @@ impl HostStore {
             return Ok(None);
         }
         run.status = "running".into();
-        run.updated_at = updated_at.to_string();
+        run.updated_at = ensure_monotonic_updated_at(Some(&run.updated_at), updated_at);
+        run.status_rev = run.status_rev.saturating_add(1);
         put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Some(run))
+    }
+    /// 在单事务内按 `conversation_id` 与 `source_client_msg_id` 仅绑定未绑定的 `source_server_msg_id`。
+    /// 绝不修改 `status`、输出、`attempts`、`updated_at` 或 `status_rev`，避免拿旧快照覆盖并发完成的任务。
+    pub fn bind_subagent_source_server_msg_id(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        server_msg_id: &str,
+    ) -> Result<usize, String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let updated = bind_subagent_source_server_msg_id_conn(
+            &tx,
+            conversation_id,
+            client_msg_id,
+            server_msg_id,
+        )?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
     pub fn upsert_subagent_turn(&self, x: &SubagentTurn) -> Result<(), String> {
         let db = self.db();
@@ -1428,8 +1892,410 @@ impl HostStore {
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
+    /// Atomically persist inbox deduplication state, cached message, and the durable
+    /// `pending_wakeups` entry in a single SQLite transaction so an ACKed message can
+    /// never be lost across a host restart even if its wakeup was still queued in memory.
+    pub fn commit_inbox_message_with_wakeup(
+        &self,
+        processed: &ProcessedMessage,
+        cached: &CachedMessage,
+        wakeup: &PendingWakeup,
+    ) -> Result<bool, String> {
+        let att_json = cached.attachment.as_ref().map(encode);
+        let quote_json = cached.reply_to_preview.as_ref().map(encode);
+        let mut db = self.db();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let already_processed_by_client = if processed.dedupe_key.starts_with("server:") {
+            if let Some(cmid) = processed
+                .client_msg_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tx.query_row(
+                    "SELECT 1 FROM processed_messages WHERE client_msg_id=?1 LIMIT 1",
+                    [cmid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let inserted = if already_processed_by_client {
+            false
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO processed_messages VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    processed.dedupe_key,
+                    processed.conversation_id,
+                    processed.client_msg_id,
+                    processed.server_msg_id,
+                    processed.server_seq,
+                    processed.created_at
+                ],
+            )
+            .map_err(|e| e.to_string())?
+                > 0
+        };
+        if inserted {
+            tx.execute(
+                "INSERT OR REPLACE INTO cached_messages(id,conversation_id,seq,sender_id,sender_name,content,created_at,attachment_json,reply_to_preview_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    cached.id,
+                    cached.conversation_id,
+                    cached.seq,
+                    cached.sender_id,
+                    cached.sender_name,
+                    cached.content,
+                    cached.created_at,
+                    att_json,
+                    quote_json
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_wakeups(id,conversation_id,seq,request_json,created_at) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    wakeup.id,
+                    wakeup.conversation_id,
+                    wakeup.seq,
+                    wakeup.request_json,
+                    wakeup.created_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+    pub fn list_pending_wakeups(&self) -> Result<Vec<PendingWakeup>, String> {
+        let db = self.db();
+        let mut st = db
+            .prepare("SELECT id,conversation_id,seq,request_json,created_at FROM pending_wakeups ORDER BY conversation_id ASC, seq ASC, created_at ASC, rowid ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(PendingWakeup {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    request_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+    pub fn delete_pending_wakeup(&self, id: &str) -> Result<usize, String> {
+        self.db()
+            .execute("DELETE FROM pending_wakeups WHERE id=?1", [id])
+            .map_err(|e| e.to_string())
+    }
+    /// Check whether a durable wakeup (`pending_wakeups.id == brain_run.id`) has already
+    /// persisted an explicit terminal `BrainRun` state, so restart recovery stays idempotent
+    /// without misclassifying mid-turn `post_message` progress replies as full completion.
+    pub fn is_wakeup_already_finalized(&self, wakeup_id: &str) -> Result<bool, String> {
+        let db = self.db();
+        if let Some(run) = get_entity_conn::<BrainRun>(&db, "brain_run", wakeup_id)? {
+            if run.status == "completed" {
+                return Ok(true);
+            }
+            if run.status == "failed" && run.error_text.as_deref() != Some("宿主重启，推理已中断")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Atomically persist `post_message` reply chunks (with echo check and `INSERT OR IGNORE`
+    /// on deterministic `reply_client_msg_id`) and write the `tool_idempotency` cache record
+    /// in a single SQLite transaction. Returns `(inserted_chunk_indices, cached_response_json)`.
+    pub fn persist_post_message_replies(
+        &self,
+        idempotency_key: &str,
+        brain_run_id: &str,
+        replies: &mut [PendingReply],
+    ) -> Result<(Vec<usize>, Value), String> {
+        let mut db = self.db();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let mut inserted_indices = Vec::new();
+        let mut reply_ids = Vec::with_capacity(replies.len());
+        let mut still_waiting = false;
+        for (idx, reply) in replies.iter_mut().enumerate() {
+            if insert_pending_reply_with_echo_check_conn(&tx, reply)? {
+                inserted_indices.push(idx);
+                if reply.status == "waiting_echo" {
+                    still_waiting = true;
+                }
+                reply_ids.push(reply.id.clone());
+            } else if let Some((existing_id, existing_status)) = tx
+                .query_row(
+                    "SELECT id, status FROM pending_replies WHERE reply_client_msg_id=?1",
+                    [&reply.reply_client_msg_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                reply.id = existing_id.clone();
+                reply.status = existing_status.clone();
+                if existing_status == "waiting_echo" {
+                    still_waiting = true;
+                }
+                reply_ids.push(existing_id);
+            } else {
+                reply_ids.push(reply.id.clone());
+            }
+        }
+        let resp = serde_json::json!({
+            "status": if still_waiting { "waiting_echo" } else { "queued" },
+            "posted_count": reply_ids.len(),
+            "reply_ids": reply_ids,
+        });
+        tx.execute(
+            "INSERT INTO tool_idempotency VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO UPDATE SET response_json=excluded.response_json",
+            params![idempotency_key, brain_run_id, "post_message", encode(&resp), now()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((inserted_indices, resp))
+    }
+    /// Atomically persist the terminal `BrainRun`, optional `final_text` brain event,
+    /// any auto-generated `PendingReply` rows (with echo check and `INSERT OR IGNORE`),
+    /// and (when `delete_pending_wakeup` is true) delete the matching `pending_wakeups`
+    /// row in a single SQLite transaction. Returns the indices of newly inserted replies.
+    pub fn finalize_brain_run_with_replies(
+        &self,
+        run: &BrainRun,
+        final_text_event: Option<&str>,
+        replies: &mut [PendingReply],
+        delete_pending_wakeup: bool,
+    ) -> Result<Vec<usize>, String> {
+        self.finalize_brain_run_with_replies_cancellable(
+            run,
+            final_text_event,
+            replies,
+            delete_pending_wakeup,
+            None,
+        )
+    }
+
+    pub fn finalize_brain_run_with_replies_cancellable(
+        &self,
+        run: &BrainRun,
+        final_text_event: Option<&str>,
+        replies: &mut [PendingReply],
+        delete_pending_wakeup: bool,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Vec<usize>, String> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
+        let mut db = self.db();
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        put_entity_conn(&tx, "brain_run", &run.id, run)?;
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
+        if let Some(text) = final_text_event.filter(|t| !t.trim().is_empty()) {
+            let ts = now();
+            let seq = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq),0)+1 FROM brain_events WHERE run_id=?1",
+                    [&run.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO brain_events(run_id,conversation_id,seq,kind,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    run.id,
+                    run.conversation_id,
+                    seq,
+                    "final_text",
+                    encode(&serde_json::json!({ "text": text })),
+                    ts
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut inserted_indices = Vec::new();
+        for (idx, reply) in replies.iter_mut().enumerate() {
+            if insert_pending_reply_with_echo_check_conn(&tx, reply)? {
+                inserted_indices.push(idx);
+            }
+        }
+        if delete_pending_wakeup {
+            tx.execute("DELETE FROM pending_wakeups WHERE id=?1", [&run.id])
+                .map_err(|e| e.to_string())?;
+        }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("supervisor engine shutting down".into());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted_indices)
+    }
+
+    #[cfg(test)]
+    pub fn set_busy_timeout_ms(&self, ms: u64) -> Result<(), String> {
+        self.db()
+            .execute_batch(&format!("PRAGMA busy_timeout = {ms};"))
+            .map_err(|e| e.to_string())
+    }
     pub fn bind_processed_server_id(&self, c: &str, s: &str, seq: i64) -> Result<bool, String> {
-        Ok(self.db().execute("UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",params![c,s,seq]).map_err(|e|e.to_string())?>0)
+        let db = self.db();
+        let updated = db
+            .execute(
+                "UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",
+                params![c, s, seq],
+            )
+            .map_err(|e| e.to_string())?
+            > 0;
+        let _ = db.execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [c]);
+        Ok(updated)
+    }
+    /// 在单事务内原子持久化本机回显绑定：
+    /// 1. 绑定 `processed_messages.server_msg_id` 与 `server_seq`（若无对应 `client_msg_id` 返回 `Ok(None)`）；
+    /// 2. 清理该 `client_msg_id` 对应的 `staged_media_pins`；
+    /// 3. 仅更新匹配子代理未绑定的 `source_server_msg_id`（不覆盖并发完成的状态/输出/版本）；
+    /// 4. 将 `waiting_echo` 待发回复推进为 `ready` 并返回该来源下的全部 `ready` 待发回复。
+    /// 任一步骤写错均回滚事务并返回 `Err`，确保调用方只在完整持久化后才 ACK。
+    pub fn commit_inbox_echo_binding(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        server_msg_id: &str,
+        server_seq: i64,
+    ) -> Result<Option<Vec<PendingReply>>, String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let updated = tx
+            .execute(
+                "UPDATE processed_messages SET server_msg_id=?2,server_seq=?3 WHERE client_msg_id=?1",
+                params![client_msg_id, server_msg_id, server_seq],
+            )
+            .map_err(|e| e.to_string())?
+            > 0;
+        if !updated {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM staged_media_pins WHERE owner_id=?1",
+            [client_msg_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        bind_subagent_source_server_msg_id_conn(
+            &tx,
+            conversation_id,
+            client_msg_id,
+            server_msg_id,
+        )?;
+
+        tx.execute(
+            "UPDATE pending_replies SET reply_to_server_msg_id=?2,status='ready',updated_at=?3 WHERE source_client_msg_id=?1 AND status='waiting_echo'",
+            params![client_msg_id, server_msg_id, now()],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let ready = {
+            let mut st = tx
+                .prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id,brain_run_id FROM pending_replies WHERE source_client_msg_id=?1 AND status='ready' ORDER BY created_at ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map([client_msg_id], Self::row_reply)
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(ready))
+    }
+    pub fn pin_staged_media(&self, local_path: &str, owner_id: &str) -> Result<(), String> {
+        if local_path.trim().is_empty() || owner_id.trim().is_empty() {
+            return Ok(());
+        }
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO staged_media_pins(local_path, owner_id, created_at) VALUES(?1, ?2, ?3)",
+                params![local_path, owner_id, now()],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    pub fn unpin_staged_media_by_owner(&self, owner_id: &str) -> Result<usize, String> {
+        self.db()
+            .execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [owner_id])
+            .map_err(|e| e.to_string())
+    }
+    pub fn pin_prefetched_staged_path(&self, path: &Path) {
+        self.prefetched_staged_paths
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf());
+    }
+    pub fn unpin_prefetched_staged_path(&self, path: &Path) {
+        self.prefetched_staged_paths.lock().unwrap().remove(path);
+    }
+    pub fn list_prefetched_staged_paths(&self) -> HashSet<PathBuf> {
+        self.prefetched_staged_paths.lock().unwrap().clone()
+    }
+    /// Collect all staged media file paths that are still waiting to be uploaded
+    /// (pending supervisor replies without `attachment_id`, plus pinned offline user attachments).
+    pub fn list_protected_staged_paths(&self) -> HashSet<PathBuf> {
+        let mut out = HashSet::new();
+        let db = self.db();
+        if let Ok(mut st) = db.prepare(
+            "SELECT attachment_path FROM pending_replies WHERE attachment_path IS NOT NULL AND attachment_id IS NULL AND status IN ('waiting_echo','ready')",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    if !p.trim().is_empty() {
+                        out.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare("SELECT local_path FROM staged_media_pins") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    if !p.trim().is_empty() {
+                        out.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare("SELECT request_json FROM pending_wakeups") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(atts) = v.get("attachments").and_then(|a| a.as_array()) {
+                            for att in atts {
+                                if let Some(lp) = att.get("local_path").and_then(|s| s.as_str()) {
+                                    if !lp.trim().is_empty() {
+                                        out.insert(PathBuf::from(lp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
     pub fn clear_grants_cache(&self) -> Result<(), String> {
         let db = self.db();
@@ -1453,41 +2319,7 @@ impl HostStore {
         x: &mut PendingReply,
     ) -> Result<(), String> {
         let db = self.db();
-        if x.status == "waiting_echo" && !x.source_client_msg_id.is_empty() {
-            let bound: Option<String> = db
-                .query_row(
-                    "SELECT server_msg_id FROM processed_messages WHERE client_msg_id=?1 AND server_msg_id IS NOT NULL LIMIT 1",
-                    [&x.source_client_msg_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(sid) = bound.filter(|s| !s.is_empty()) {
-                x.status = "ready".into();
-                if x.reply_to_server_msg_id.is_none() {
-                    x.reply_to_server_msg_id = Some(sid);
-                }
-            }
-        }
-        db.execute(
-            "INSERT INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
-            params![
-                x.id,
-                x.conversation_id,
-                x.source_client_msg_id,
-                x.reply_to_server_msg_id,
-                x.server_msg_id,
-                x.reply_client_msg_id,
-                x.content,
-                encode(&x.subagent_refs),
-                x.status,
-                x.error_text,
-                x.attempts,
-                x.created_at
-            ],
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        insert_pending_reply_with_echo_check_conn(&db, x).map(|_| ())
     }
     fn row_reply(r: &Row<'_>) -> rusqlite::Result<PendingReply> {
         Ok(PendingReply {
@@ -1504,6 +2336,11 @@ impl HostStore {
             attempts: r.get(10)?,
             created_at: r.get(11)?,
             updated_at: r.get(12)?,
+            attachment_path: r.get(13)?,
+            attachment_name: r.get(14)?,
+            attachment_mime: r.get(15)?,
+            attachment_id: r.get(16)?,
+            brain_run_id: r.get(17)?,
         })
     }
     pub fn list_pending_replies(
@@ -1512,7 +2349,9 @@ impl HostStore {
         status: Option<&str>,
     ) -> Result<Vec<PendingReply>, String> {
         let db = self.db();
-        let mut st=db.prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at FROM pending_replies ORDER BY created_at ASC").map_err(|e|e.to_string())?;
+        let mut st = db
+            .prepare("SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id,brain_run_id FROM pending_replies ORDER BY created_at ASC")
+            .map_err(|e| e.to_string())?;
         let rows = st
             .query_map([], Self::row_reply)
             .map_err(|e| e.to_string())?;
@@ -1548,6 +2387,19 @@ impl HostStore {
             .into_iter()
             .filter(|r| r.source_client_msg_id == src)
             .collect())
+    }
+    pub fn set_pending_reply_attachment_id(
+        &self,
+        id: &str,
+        attachment_id: &str,
+    ) -> Result<(), String> {
+        self.db()
+            .execute(
+                "UPDATE pending_replies SET attachment_id=?2,updated_at=?3 WHERE id=?1",
+                params![id, attachment_id, now()],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     pub fn update_pending_reply_status(
         &self,
@@ -1601,8 +2453,45 @@ impl HostStore {
         Ok(self
             .list_schedules(None)?
             .into_iter()
-            .filter(|x| x.enabled && x.next_run_at.as_str() <= now_iso)
+            .filter(|x| {
+                if !x.enabled {
+                    return false;
+                }
+                if let Some(exp) = x
+                    .expires_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if crate::guardrails::rfc3339_lte(exp, now_iso) {
+                        return false;
+                    }
+                }
+                crate::guardrails::rfc3339_lte(&x.next_run_at, now_iso)
+            })
             .collect())
+    }
+
+    pub fn disable_expired_schedules(&self, now_iso: &str) -> Result<usize, String> {
+        let mut disabled = 0;
+        for mut sched in self.list_schedules(None)? {
+            if !sched.enabled {
+                continue;
+            }
+            let expired = sched
+                .expires_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|exp| crate::guardrails::rfc3339_lte(exp, now_iso));
+            if expired {
+                sched.enabled = false;
+                sched.updated_at = now_iso.to_string();
+                self.upsert_schedule(&sched)?;
+                disabled += 1;
+            }
+        }
+        Ok(disabled)
     }
 
     pub fn list_direct_sessions(&self) -> Result<Vec<DirectSession>, String> {
@@ -1759,11 +2648,11 @@ fn put_entity_conn<T: Serialize>(
     .map_err(|e| e.to_string())
 }
 
-fn get_entity_conn<T: DeserializeOwned>(
+fn get_entity_raw_conn(
     conn: &Connection,
     kind: &str,
     id: &str,
-) -> Result<Option<T>, String> {
+) -> Result<Option<String>, String> {
     conn.query_row(
         "SELECT payload FROM entity_json WHERE kind=?1 AND id=?2",
         params![kind, id],
@@ -1771,7 +2660,59 @@ fn get_entity_conn<T: DeserializeOwned>(
     )
     .optional()
     .map_err(|e| e.to_string())
-    .and_then(|v| v.map(|s| decode(&s)).transpose())
+}
+
+fn get_entity_conn<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+) -> Result<Option<T>, String> {
+    get_entity_raw_conn(conn, kind, id)?.map(|s| decode(&s)).transpose()
+}
+
+fn bind_subagent_source_server_msg_id_conn(
+    conn: &Connection,
+    conversation_id: &str,
+    client_msg_id: &str,
+    server_msg_id: &str,
+) -> Result<usize, String> {
+    // 先在 SQL 层限定到当前 conversation_id、source_client_msg_id 且未绑定 source_server_msg_id 的记录，
+    // 用 CASE WHEN json_valid(payload) 隔离其他会话/来源的损坏或无法解码的旧记录，避免堵死当前回显事务。
+    let payloads = {
+        let mut st = conn
+            .prepare(
+                "SELECT payload FROM entity_json
+                 WHERE kind = 'subagent_run'
+                   AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.conversation_id') END = ?1
+                   AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.source_client_msg_id') END = ?2
+                   AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.source_server_msg_id') END IS NULL
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![conversation_id, client_msg_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out
+    };
+    let mut updated = 0usize;
+    for raw in payloads {
+        let mut run: SubagentRun = decode(&raw)?;
+        if run.conversation_id == conversation_id
+            && run.source_client_msg_id.as_deref() == Some(client_msg_id)
+            && run.source_server_msg_id.is_none()
+        {
+            run.source_server_msg_id = Some(server_msg_id.to_string());
+            put_entity_conn(conn, "subagent_run", &run.id, &run)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 fn list_entities_conn<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<Vec<T>, String> {
@@ -1820,7 +2761,101 @@ fn delete_entity_conn(conn: &Connection, kind: &str, id: &str) -> Result<(), Str
     .map_err(|e| e.to_string())
 }
 
+fn insert_pending_reply_with_echo_check_conn(
+    conn: &Connection,
+    x: &mut PendingReply,
+) -> Result<bool, String> {
+    if x.status == "waiting_echo" && !x.source_client_msg_id.is_empty() {
+        let bound: Option<String> = conn
+            .query_row(
+                "SELECT server_msg_id FROM processed_messages WHERE client_msg_id=?1 AND server_msg_id IS NOT NULL LIMIT 1",
+                [&x.source_client_msg_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(sid) = bound.filter(|s| !s.is_empty()) {
+            x.status = "ready".into();
+            if x.reply_to_server_msg_id.is_none() {
+                x.reply_to_server_msg_id = Some(sid);
+            }
+        }
+    }
+    let n = conn
+        .execute(
+            "INSERT OR IGNORE INTO pending_replies(id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,created_at,updated_at,attachment_path,attachment_name,attachment_mime,attachment_id,brain_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16,?17)",
+            params![
+                x.id,
+                x.conversation_id,
+                x.source_client_msg_id,
+                x.reply_to_server_msg_id,
+                x.server_msg_id,
+                x.reply_client_msg_id,
+                x.content,
+                encode(&x.subagent_refs),
+                x.status,
+                x.error_text,
+                x.attempts,
+                x.created_at,
+                x.attachment_path,
+                x.attachment_name,
+                x.attachment_mime,
+                x.attachment_id,
+                x.brain_run_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
 const CONFIG_VERSION_KV_KEY: &str = "config_version";
+const SUPERVISOR_CONFIG_KV_KEY: &str = "supervisor_config";
+const SUPERVISOR_CONFIG_VERSION_KV_KEY: &str = "supervisor_config_version";
+
+fn read_supervisor_config_conn(conn: &Connection) -> Result<SupervisorLocalConfig, String> {
+    let (raw_cfg, raw_ver): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT
+                (SELECT value FROM kv_meta WHERE key = ?1),
+                (SELECT value FROM kv_meta WHERE key = ?2)",
+            params![SUPERVISOR_CONFIG_KV_KEY, SUPERVISOR_CONFIG_VERSION_KV_KEY],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut cfg: SupervisorLocalConfig = raw_cfg
+        .map(|v| decode(&v))
+        .transpose()?
+        .unwrap_or_default();
+    let ver = raw_ver
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(cfg.config_version);
+    cfg.config_version = ver;
+    Ok(cfg)
+}
+
+fn write_supervisor_config_conn(
+    conn: &Connection,
+    value: &SupervisorLocalConfig,
+    next_version: u64,
+) -> Result<SupervisorLocalConfig, String> {
+    let mut stored = value.clone();
+    stored.config_version = next_version;
+    let encoded = encode(&stored);
+    conn.execute(
+        "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SUPERVISOR_CONFIG_KV_KEY, encoded],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SUPERVISOR_CONFIG_VERSION_KV_KEY, next_version.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(stored)
+}
 
 fn read_config_version_conn(conn: &Connection) -> Result<u64, String> {
     let raw: Option<String> = conn
@@ -2125,6 +3160,40 @@ fn migrate_v2_model_profiles(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// 单事务幂等迁移（schema v3）：将历史低于最低间隔（60s）的 `interval` 定时任务
+/// 升级为 `MIN_SCHEDULE_INTERVAL_SECS`（60s），使持久化周期、界面展示与实际执行保持一致。
+fn migrate_v3_schedule_min_interval(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let schedules: Vec<Schedule> = list_entities_conn_tolerant(&tx, "schedule")?;
+    let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
+    let ts = now();
+    let mut migrated = 0usize;
+
+    for mut sched in schedules {
+        if sched.schedule_kind == "interval"
+            && sched.interval_secs.is_none_or(|secs| secs < min_secs)
+        {
+            sched.interval_secs = Some(min_secs);
+            sched.updated_at = ts.clone();
+            put_entity_conn(&tx, "schedule", &sched.id, &sched)?;
+            migrated += 1;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+        [ts],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if migrated > 0 {
+        eprintln!(
+            "[host-runtime] schema v3 迁移完成：已将 {migrated} 个低于 {min_secs}s 的定时任务周期提升至 {min_secs}s。"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2196,6 +3265,7 @@ mod tests {
                 attempts: 0,
                 created_at: ts.clone(),
                 updated_at: ts.clone(),
+                ..Default::default()
             })
             .unwrap();
         let ready = store
@@ -2289,6 +3359,7 @@ mod tests {
                 started_at: format!("2026-12-05T10:00:0{i}Z"),
                 finished_at: None,
                 updated_at: ts.clone(),
+                status_rev: 0,
             };
             if i == 0 {
                 run.started_at = "2026-12-05T09:00:00Z".into();
@@ -2652,11 +3723,203 @@ mod tests {
             .unwrap()
             .expect("matching attempt should resume");
         assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.status_rev, 2);
+        // 即使主循环持有旧快照（status_rev 仍为 1 且 updated_at 相同或更旧），
+        // upsert_subagent_run_monotone 仍严格递增 status_rev 至 3 并推进 updated_at（至少 +1ns）
+        let mut stale_snapshot = resumed.clone();
+        stale_snapshot.status = "completed".into();
+        stale_snapshot.status_rev = 1;
+        stale_snapshot.updated_at = "2026-12-07T00:02:01Z".into();
+        store
+            .upsert_subagent_run_monotone(&mut stale_snapshot)
+            .unwrap();
+        assert_eq!(stale_snapshot.status_rev, 3);
+        let resumed_ts = chrono::DateTime::parse_from_rfc3339(&resumed.updated_at).unwrap();
+        let completed_ts =
+            chrono::DateTime::parse_from_rfc3339(&stale_snapshot.updated_at).unwrap();
+        assert!(
+            completed_ts > resumed_ts,
+            "updated_at must advance strictly even on same-instant write: {} vs {}",
+            stale_snapshot.updated_at,
+            resumed.updated_at
+        );
+        assert_eq!(
+            store.get_subagent_run("run-wait").unwrap().unwrap().status_rev,
+            3
+        );
         assert!(store
             .resume_waiting_approval_run("run-wait", 2, "2026-12-07T00:02:02Z")
             .unwrap()
             .is_none());
 
+        // bind_subagent_source_server_msg_id 仅原子更新 source_server_msg_id，
+        // 绝不修改已完成任务的 status / summary / finished_at / updated_at / attempts / status_rev
+        let mut completed_run = SubagentRun {
+            id: "run-bind-done".into(),
+            conversation_id: "conv-bind".into(),
+            source_client_msg_id: Some("cm-bind-1".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            summary: Some("final output".into()),
+            finished_at: Some("2026-12-07T00:03:00Z".into()),
+            updated_at: "2026-12-07T00:03:00Z".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_subagent_run_monotone(&mut completed_run)
+            .unwrap();
+        let rev_before = completed_run.status_rev;
+        let updated_before = completed_run.updated_at.clone();
+        let mut other_conv_run = SubagentRun {
+            id: "run-bind-other-conv".into(),
+            conversation_id: "conv-other".into(),
+            source_client_msg_id: Some("cm-bind-1".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            updated_at: "2026-12-07T00:03:00Z".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_subagent_run_monotone(&mut other_conv_run)
+            .unwrap();
+        let bound_count = store
+            .bind_subagent_source_server_msg_id("conv-bind", "cm-bind-1", "srv-bind-1")
+            .unwrap();
+        assert_eq!(bound_count, 1);
+        let after_bind = store.get_subagent_run("run-bind-done").unwrap().unwrap();
+        assert_eq!(
+            after_bind.source_server_msg_id.as_deref(),
+            Some("srv-bind-1")
+        );
+        assert_eq!(after_bind.status, "completed");
+        assert_eq!(after_bind.summary.as_deref(), Some("final output"));
+        assert_eq!(
+            after_bind.finished_at.as_deref(),
+            Some("2026-12-07T00:03:00Z")
+        );
+        assert_eq!(after_bind.updated_at, updated_before);
+        assert_eq!(after_bind.status_rev, rev_before);
+        // 不同会话的同名 client_msg_id 不得误绑定
+        assert!(store
+            .get_subagent_run("run-bind-other-conv")
+            .unwrap()
+            .unwrap()
+            .source_server_msg_id
+            .is_none());
+        // 幂等：已绑定后再次调用不会覆盖或改动
+        let bound_again = store
+            .bind_subagent_source_server_msg_id("conv-bind", "cm-bind-1", "srv-bind-other")
+            .unwrap();
+        assert_eq!(bound_again, 0);
+        assert_eq!(
+            store
+                .get_subagent_run("run-bind-done")
+                .unwrap()
+                .unwrap()
+                .source_server_msg_id
+                .as_deref(),
+            Some("srv-bind-1")
+        );
+
+        // 相反顺序（先读 -> ACK 绑定 -> 再收尾整行写入）：同一来源身份下在写事务内保留已绑定的 source_server_msg_id
+        let mut running_for_finalize = SubagentRun {
+            id: "run-read-bind-finalize".into(),
+            conversation_id: "conv-rbf".into(),
+            source_client_msg_id: Some("cm-rbf-1".into()),
+            source_server_msg_id: None,
+            status: "running".into(),
+            updated_at: "2026-12-07T00:04:00Z".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_subagent_run_monotone(&mut running_for_finalize)
+            .unwrap();
+        // 1. 先读（模拟收尾前持有未绑定的旧对象）
+        let mut stale_finalizing = store
+            .get_subagent_run("run-read-bind-finalize")
+            .unwrap()
+            .unwrap();
+        assert!(stale_finalizing.source_server_msg_id.is_none());
+        // 2. 并发 ACK 补齐来源 ID
+        assert_eq!(
+            store
+                .bind_subagent_source_server_msg_id("conv-rbf", "cm-rbf-1", "srv-rbf-1")
+                .unwrap(),
+            1
+        );
+        // 3. 再收尾写入（旧对象 source_server_msg_id 仍为 None）
+        stale_finalizing.status = "completed".into();
+        stale_finalizing.summary = Some("done after bind".into());
+        stale_finalizing.finished_at = Some("2026-12-07T00:04:05Z".into());
+        stale_finalizing.updated_at = "2026-12-07T00:04:05Z".into();
+        store
+            .upsert_subagent_run_monotone(&mut stale_finalizing)
+            .unwrap();
+        // 内存对象与持久化记录都必须保留已绑定的 source_server_msg_id
+        assert_eq!(
+            stale_finalizing.source_server_msg_id.as_deref(),
+            Some("srv-rbf-1")
+        );
+        let persisted_rbf = store
+            .get_subagent_run("run-read-bind-finalize")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted_rbf.status, "completed");
+        assert_eq!(persisted_rbf.summary.as_deref(), Some("done after bind"));
+        assert_eq!(
+            persisted_rbf.source_server_msg_id.as_deref(),
+            Some("srv-rbf-1")
+        );
+        assert_eq!(persisted_rbf.status_rev, 2);
+
+        // 不同来源身份（不同 source_client_msg_id 或不同 conversation_id）不得误继承旧的 source_server_msg_id
+        let mut diff_cmid = persisted_rbf.clone();
+        diff_cmid.source_client_msg_id = Some("cm-rbf-other".into());
+        diff_cmid.source_server_msg_id = None;
+        diff_cmid.updated_at = "2026-12-07T00:04:10Z".into();
+        store.upsert_subagent_run_monotone(&mut diff_cmid).unwrap();
+        assert!(diff_cmid.source_server_msg_id.is_none());
+        assert!(store
+            .get_subagent_run("run-read-bind-finalize")
+            .unwrap()
+            .unwrap()
+            .source_server_msg_id
+            .is_none());
+
+        // 若 ACK 先更新了 processed_messages 尚未写到 subagent_run，写事务同样按同一来源身份补齐
+        store
+            .record_processed_message(&ProcessedMessage {
+                dedupe_key: "client:cm-pm-only".into(),
+                conversation_id: "conv-pm".into(),
+                client_msg_id: Some("cm-pm-only".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: "2026-12-07T00:05:00Z".into(),
+            })
+            .unwrap();
+        store
+            .bind_processed_server_id("cm-pm-only", "srv-pm-only", 42)
+            .unwrap();
+        let mut pm_run = SubagentRun {
+            id: "run-pm-fallback".into(),
+            conversation_id: "conv-pm".into(),
+            source_client_msg_id: Some("cm-pm-only".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            updated_at: "2026-12-07T00:05:01Z".into(),
+            ..Default::default()
+        };
+        store.upsert_subagent_run_monotone(&mut pm_run).unwrap();
+        assert_eq!(pm_run.source_server_msg_id.as_deref(), Some("srv-pm-only"));
+        assert_eq!(
+            store
+                .get_subagent_run("run-pm-fallback")
+                .unwrap()
+                .unwrap()
+                .source_server_msg_id
+                .as_deref(),
+            Some("srv-pm-only")
+        );
         // upsert_identity_with_profile 身份名冲突时回滚自动新建的档位，不留孤立记录
         let before_profs = store.list_model_profiles().unwrap().len();
         let dup_res = store.upsert_identity_with_profile(
@@ -2696,6 +3959,222 @@ mod tests {
         let reopened = HostStore::open(&dir).unwrap();
         assert_eq!(reopened.config_version(), cur_ver + 3);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v3_upgrades_legacy_sub_60s_interval_schedules() {
+        let dir = temp_dir("migrate-v3-schedules");
+        let store = HostStore::open(&dir).unwrap();
+        let ts = now();
+
+        // Simulate legacy pre-v3 schedules (30s, 59s, valid 120s, and cron)
+        let mk = |id: &str, kind: &str, interval: Option<i64>, cron: Option<&str>| Schedule {
+            id: id.into(),
+            conversation_id: "conv-1".into(),
+            name: id.into(),
+            schedule_kind: kind.into(),
+            interval_secs: interval,
+            cron_expr: cron.map(str::to_owned),
+            prompt: "check".into(),
+            enabled: true,
+            max_runs: None,
+            run_count: 0,
+            next_run_at: ts.clone(),
+            last_run_at: None,
+            expires_at: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        };
+        store.upsert_schedule(&mk("s-30", "interval", Some(30), None)).unwrap();
+        store.upsert_schedule(&mk("s-59", "interval", Some(59), None)).unwrap();
+        store.upsert_schedule(&mk("s-120", "interval", Some(120), None)).unwrap();
+        store
+            .upsert_schedule(&mk("s-cron", "cron", None, Some("*/5 * * * *")))
+            .unwrap();
+
+        // Remove schema_migrations version 3 so reopening triggers v3 migration
+        store
+            .db()
+            .execute("DELETE FROM schema_migrations WHERE version = 3", [])
+            .unwrap();
+        drop(store);
+
+        let migrated = HostStore::open(&dir).unwrap();
+        let list = migrated.list_schedules(Some("conv-1")).unwrap();
+        let by_id = |id: &str| list.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(by_id("s-30").interval_secs, Some(60));
+        assert_eq!(by_id("s-59").interval_secs, Some(60));
+        assert_eq!(by_id("s-120").interval_secs, Some(120));
+        assert_eq!(by_id("s-cron").interval_secs, None);
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_builtin_api_distinguishes_explicit_defaults_from_unset_env_fallback() {
+        let prev_timeout = std::env::var("CHAT_SUPERVISOR_API_TIMEOUT_SECS").ok();
+        let prev_steps = std::env::var("CHAT_SUPERVISOR_API_MAX_STEPS").ok();
+
+        std::env::set_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS", "45");
+        std::env::set_var("CHAT_SUPERVISOR_API_MAX_STEPS", "6");
+
+        // 1. Unset (`None`) falls back to environment variables
+        let unset_cfg: SupervisorLocalConfig = serde_json::from_str(r#"{"driver_kind":"builtin_api"}"#).unwrap();
+        assert_eq!(unset_cfg.api_timeout_secs, None);
+        assert_eq!(unset_cfg.api_max_steps, None);
+        let resolved_unset = unset_cfg.resolve_builtin_api();
+        assert_eq!(resolved_unset.timeout_secs, 45);
+        assert_eq!(resolved_unset.max_steps, 6);
+
+        // 2. Explicitly saved `120` / `16` (the default numbers) must NOT be overridden by env vars
+        let explicit_cfg: SupervisorLocalConfig = serde_json::from_str(
+            r#"{"driver_kind":"builtin_api","api_timeout_secs":120,"api_max_steps":16}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_cfg.api_timeout_secs, Some(120));
+        assert_eq!(explicit_cfg.api_max_steps, Some(16));
+        let resolved_explicit = explicit_cfg.resolve_builtin_api();
+        assert_eq!(resolved_explicit.timeout_secs, 120);
+        assert_eq!(resolved_explicit.max_steps, 16);
+
+        // 3. When env vars are cleared, unset falls back to defaults (120 / 16)
+        std::env::remove_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS");
+        std::env::remove_var("CHAT_SUPERVISOR_API_MAX_STEPS");
+        let resolved_default = unset_cfg.resolve_builtin_api();
+        assert_eq!(resolved_default.timeout_secs, 120);
+        assert_eq!(resolved_default.max_steps, 16);
+
+        // Restore original env vars
+        match prev_timeout {
+            Some(v) => std::env::set_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS", v),
+            None => std::env::remove_var("CHAT_SUPERVISOR_API_TIMEOUT_SECS"),
+        }
+        match prev_steps {
+            Some(v) => std::env::set_var("CHAT_SUPERVISOR_API_MAX_STEPS", v),
+            None => std::env::remove_var("CHAT_SUPERVISOR_API_MAX_STEPS"),
+        }
+    }
+
+    #[test]
+    fn compare_and_swap_config_enforces_version_and_preserves_concurrent_writes() {
+        let dir = std::env::temp_dir().join(format!("chat_cas_cfg_{}", Uuid::new_v4()));
+        let store = HostStore::open(&dir).unwrap();
+
+        // Initial default config starts at version 0
+        let init = store.config().unwrap();
+        assert_eq!(init.config_version, 0);
+        assert_eq!(init.driver_kind, "acp_cli");
+
+        // First CAS with matching base version 0 succeeds -> v1
+        let mut first_cfg = init.clone();
+        first_cfg.driver_kind = "builtin_api".into();
+        first_cfg.model = "deepseek-chat".into();
+        let res1 = store.compare_and_swap_config(0, &first_cfg).unwrap();
+        let (saved_v1, prev_v0) = match res1 {
+            SupervisorConfigCasResult::Updated { config, previous } => (config, previous),
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(saved_v1.config_version, 1);
+        assert_eq!(saved_v1.model, "deepseek-chat");
+        assert_eq!(prev_v0.config_version, 0);
+        assert_eq!(prev_v0.driver_kind, "acp_cli");
+
+        // Stale form (still at base version 0) must conflict and NOT overwrite v1
+        let mut stale_cfg = init.clone();
+        stale_cfg.model = "stale-model".into();
+        match store.compare_and_swap_config(0, &stale_cfg).unwrap() {
+            SupervisorConfigCasResult::Conflict { current } => {
+                assert_eq!(current.config_version, 1);
+                assert_eq!(current.model, "deepseek-chat");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Another window saves on top of v1 -> v2
+        let mut other_win_cfg = saved_v1.clone();
+        other_win_cfg.model = "gpt-4o-other-window".into();
+        let res2 = store.compare_and_swap_config(1, &other_win_cfg).unwrap();
+        let saved_v2 = match res2 {
+            SupervisorConfigCasResult::Updated { config, .. } => config,
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(saved_v2.config_version, 2);
+
+        // Compensating rollback from first save expects v1 -> MUST conflict and preserve v2
+        match store.compare_and_swap_config(1, &prev_v0).unwrap() {
+            SupervisorConfigCasResult::Conflict { current } => {
+                assert_eq!(current.config_version, 2);
+                assert_eq!(current.model, "gpt-4o-other-window");
+            }
+            other => panic!("expected Conflict on rollback, got {other:?}"),
+        }
+        assert_eq!(store.config().unwrap().model, "gpt-4o-other-window");
+
+        // Unconditional set_config (e.g. CLI) also bumps version -> v3
+        let mut cli_cfg = saved_v2.clone();
+        cli_cfg.model = "cli-override".into();
+        store.set_config(&cli_cfg).unwrap();
+        let after_cli = store.config().unwrap();
+        assert_eq!(after_cli.config_version, 3);
+        assert_eq!(after_cli.model, "cli-override");
+
+        // CAS expecting v2 now conflicts with CLI's v3
+        match store.compare_and_swap_config(2, &prev_v0).unwrap() {
+            SupervisorConfigCasResult::Conflict { current } => {
+                assert_eq!(current.config_version, 3);
+                assert_eq!(current.model, "cli-override");
+            }
+            other => panic!("expected Conflict after set_config, got {other:?}"),
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_and_swap_config_serializes_concurrent_writers_in_sqlite_tx() {
+        let dir = std::env::temp_dir().join(format!("chat_cas_race_{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let base = store.config().unwrap();
+        assert_eq!(base.config_version, 0);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let st = store.clone();
+            let bar = barrier.clone();
+            let mut candidate = base.clone();
+            candidate.driver_kind = "builtin_api".into();
+            candidate.model = format!("model-writer-{idx}");
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                st.compare_and_swap_config(0, &candidate).unwrap()
+            }));
+        }
+
+        let results: Vec<SupervisorConfigCasResult> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let updated_count = results
+            .iter()
+            .filter(|r| matches!(r, SupervisorConfigCasResult::Updated { .. }))
+            .count();
+        let conflict_count = results
+            .iter()
+            .filter(|r| matches!(r, SupervisorConfigCasResult::Conflict { .. }))
+            .count();
+        assert_eq!(updated_count, 1, "exactly one concurrent CAS writer must win");
+        assert_eq!(conflict_count, 1, "the other concurrent CAS writer must conflict");
+
+        let final_cfg = store.config().unwrap();
+        assert_eq!(final_cfg.config_version, 1);
+        for res in results {
+            if let SupervisorConfigCasResult::Conflict { current } = res {
+                assert_eq!(current, final_cfg);
+            }
+        }
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

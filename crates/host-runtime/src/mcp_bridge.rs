@@ -18,6 +18,65 @@ pub const SUPERVISOR_TOOL_NAMES: &[&str] = &[
 ];
 pub const WORKER_TOOL_NAMES: &[&str] = &["report_progress"];
 
+/// Shared consecutive blocked-tool guard used by both ACP CLI (`acp_client`)
+/// and embedded direct API (`direct_api_driver`) supervisor drivers so threshold
+/// clamping, consecutive-streak counting, and reset-on-allowed rules stay identical.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockedToolTracker {
+    max_blocked_tool_calls: u32,
+    consecutive_blocked: u32,
+    blocked_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedToolRecord {
+    pub count: u32,
+    pub max: u32,
+    pub reached_limit: bool,
+}
+
+impl BlockedToolTracker {
+    pub fn new(max_blocked_tool_calls: u32) -> Self {
+        Self {
+            max_blocked_tool_calls: max_blocked_tool_calls.max(1),
+            consecutive_blocked: 0,
+            blocked_tools: Vec::new(),
+        }
+    }
+
+    pub fn set_limit(&mut self, max_blocked_tool_calls: u32) {
+        self.max_blocked_tool_calls = max_blocked_tool_calls.max(1);
+    }
+
+    pub fn reset_turn(&mut self) {
+        self.consecutive_blocked = 0;
+        self.blocked_tools.clear();
+    }
+
+    pub fn record_allowed(&mut self) {
+        self.consecutive_blocked = 0;
+    }
+
+    pub fn record_blocked(&mut self, tool_label: impl Into<String>) -> BlockedToolRecord {
+        self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
+        self.blocked_tools.push(tool_label.into());
+        let max = self.max_blocked_tool_calls.max(1);
+        BlockedToolRecord {
+            count: self.consecutive_blocked,
+            max,
+            reached_limit: self.consecutive_blocked >= max,
+        }
+    }
+
+    pub fn take_blocked_tools(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.blocked_tools)
+    }
+
+    pub fn into_blocked_tools(self) -> Vec<String> {
+        self.blocked_tools
+    }
+}
+
 pub fn maybe_run_mcp_bridge() -> bool {
     let args: Vec<String> = std::env::args().collect();
     if !args.iter().any(|arg| arg == "--mcp-bridge") {
@@ -100,7 +159,11 @@ async fn handle_request(request: &Value, proxy: &str, mode: &str, nonce: &str) -
     })
 }
 
-fn tool_definitions(mode: &str) -> Vec<Value> {
+pub fn supervisor_tool_definitions() -> Vec<Value> {
+    tool_definitions("supervisor")
+}
+
+pub fn tool_definitions(mode: &str) -> Vec<Value> {
     let supervisor = SUPERVISOR_TOOL_NAMES
         .iter()
         .map(|name| tool_schema(name))
@@ -133,13 +196,13 @@ fn tool_schema(name: &str) -> Value {
             json!(["query"]),
         ),
         "dispatch_subagent" => (
-            "派发子代理。传入 identity_name/identity_id 选用身份；可选传 profile_name/profile_id 优先选用该身份已绑定的某个模型档位（按用户点名或偏好描述匹配），不传时按列表从上到下自动主备回退；no_fallback=true 时仅尝试指定档位不回退。传入身份时禁止再传裸 agent_id/model/thinking_level 覆写。",
-            json!({"prompt":{"type":"string"},"title":{"type":"string"},"identity_id":{"type":"string"},"identity_name":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"no_fallback":{"type":"boolean"},"agent_id":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"},"project_id":{"type":"string"},"cwd":{"type":"string"},"mode":{"type":"string","enum":["read","write"]},"use_worktree":{"type":"boolean"},"base_branch":{"type":"string"},"permission_policy":{"type":"string","enum":["ask","auto_read","allow_all"]},"confirm_write_new_dir":{"type":"boolean"}}),
+            "派发子代理。传入 identity_name/identity_id 选用身份；可选传 profile_name/profile_id 优先选用该身份已绑定的某个模型档位（按用户点名或偏好描述匹配），不传时按列表从上到下自动主备回退；no_fallback=true 时仅尝试指定档位不回退。传入身份时禁止再传裸 agent_id/model/thinking_level 覆写。可传 attachments（暂存附件路径）或 files（项目内文件）转发给子代理。",
+            json!({"prompt":{"type":"string"},"title":{"type":"string"},"identity_id":{"type":"string"},"identity_name":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"no_fallback":{"type":"boolean"},"agent_id":{"type":"string"},"model":{"type":"string"},"thinking_level":{"type":"string"},"project_id":{"type":"string"},"cwd":{"type":"string"},"mode":{"type":"string","enum":["read","write"]},"use_worktree":{"type":"boolean"},"base_branch":{"type":"string"},"permission_policy":{"type":"string","enum":["ask","auto_read","allow_all"]},"confirm_write_new_dir":{"type":"boolean"},"files":{"type":"array","items":{"type":"string"}},"attachments":{"type":"array","items":{"type":"string"}},"forward_attachments":{"type":"boolean"}}),
             json!(["prompt"]),
         ),
         "followup_subagent" => (
             "追加 subagent 指令。已有会话沿用原接管档位续聊（不自动跨 Harness 回退）；若前次任务无会话且全部失败，可传 profile_id/profile_name 指定首选档位重试，默认失败后按剩余档位回退，no_fallback=true 时仅尝试指定档位。",
-            json!({"run_id":{"type":"string"},"task_id":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"no_fallback":{"type":"boolean"},"model":{"type":"string"},"thinking_level":{"type":"string"}}),
+            json!({"run_id":{"type":"string"},"task_id":{"type":"string"},"prompt":{"type":"string"},"profile_id":{"type":"string"},"profile_name":{"type":"string"},"no_fallback":{"type":"boolean"},"model":{"type":"string"},"thinking_level":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"attachments":{"type":"array","items":{"type":"string"}},"forward_attachments":{"type":"boolean"}}),
             json!(["prompt"]),
         ),
         "get_subagent" => (
@@ -163,8 +226,8 @@ fn tool_schema(name: &str) -> Value {
             json!([]),
         ),
         "post_message" => (
-            "发送消息。",
-            json!({"content":{"type":"string"},"text":{"type":"string"},"conversation_id":{"type":"string"},"reply_to_id":{"type":"string"},"subagent_run_ids":{"type":"array","items":{"type":"string"}},"dedupe_key":{"type":"string"}}),
+            "发送消息（可选附带项目工作区或子代理输出目录内的 file_path 上传为聊天附件）。",
+            json!({"content":{"type":"string"},"text":{"type":"string"},"file_path":{"type":"string"},"conversation_id":{"type":"string"},"reply_to_id":{"type":"string"},"subagent_run_ids":{"type":"array","items":{"type":"string"}},"dedupe_key":{"type":"string"}}),
             json!([]),
         ),
         "request_approval" => (
@@ -237,7 +300,7 @@ async fn call_tool(params: &Value, proxy: &str, mode: &str, nonce: &str) -> Resu
     )
 }
 
-fn canonical_name(name: &str) -> &str {
+pub fn canonical_name(name: &str) -> &str {
     match name {
         "get_capabilities" => "list_capabilities",
         "get_identities" => "list_identities",
@@ -250,7 +313,8 @@ fn canonical_name(name: &str) -> &str {
         _ => name,
     }
 }
-fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), String> {
+
+pub fn supervisor_tool_path(name: &str) -> Result<String, String> {
     let path = match canonical_name(name) {
         "list_capabilities" => "list-capabilities",
         "list_identities" => "list-identities",
@@ -268,9 +332,13 @@ fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), S
         "report_progress" => "report-progress",
         _ => return Err("未知工具".into()),
     };
+    Ok(format!("/v1/supervisor-tools/{path}"))
+}
+
+fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), String> {
     Ok((
         reqwest::Method::POST,
-        format!("/v1/supervisor-tools/{path}"),
+        supervisor_tool_path(name)?,
         args.clone(),
     ))
 }
