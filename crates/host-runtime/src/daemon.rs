@@ -721,17 +721,10 @@ impl HostRuntime {
                     "server_msg_id": msg_id,
                     "server_seq": seq,
                 }));
-                // 同步绑定活跃子代理的 source_server_msg_id，便于完成后准确引用
-                if let Ok(runs) = self.store.list_active_subagent_runs(Some(&conv_id)) {
-                    for mut r in runs {
-                        if r.source_client_msg_id.as_deref() == Some(cmid.as_str())
-                            && r.source_server_msg_id.is_none()
-                        {
-                            r.source_server_msg_id = Some(msg_id.clone());
-                            let _ = self.store.upsert_subagent_run(&r);
-                        }
-                    }
-                }
+                // 同步绑定子代理的 source_server_msg_id（单事务仅更新绑定字段，绝不覆盖并发完成的状态/输出/版本）
+                let _ = self
+                    .store
+                    .bind_subagent_source_server_msg_id(&conv_id, cmid, &msg_id);
                 if let Ok(ready) = self.store.mark_replies_ready_for_source(cmid, &msg_id) {
                     for reply in ready {
                         self.emit_reply_status(&reply);
@@ -3047,6 +3040,60 @@ mod tests {
             .unwrap();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].reply_to_server_msg_id.as_deref(), Some("srv-msg-1"));
+
+        // Echo ACK binding on a subagent run that already completed must bind source_server_msg_id
+        // without reverting status/output/updated_at or bumping status_rev.
+        rt.store
+            .record_processed_message(&crate::store::ProcessedMessage {
+                dedupe_key: "client:cm-echo-done".into(),
+                conversation_id: "conv-1".into(),
+                client_msg_id: Some("cm-echo-done".into()),
+                server_msg_id: None,
+                server_seq: None,
+                created_at: "2026-12-07T00:00:00Z".into(),
+            })
+            .unwrap();
+        let mut done_run = crate::store::SubagentRun {
+            id: "run-echo-done".into(),
+            conversation_id: "conv-1".into(),
+            source_client_msg_id: Some("cm-echo-done".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            summary: Some("finished cleanly".into()),
+            finished_at: Some("2026-12-07T00:01:00Z".into()),
+            updated_at: "2026-12-07T00:01:00Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut done_run).unwrap();
+        let rev_before = done_run.status_rev;
+        let updated_before = done_run.updated_at.clone();
+
+        let (ack2, is_echo2) = rt
+            .handle_inbox_message(&json!({
+                "conversation_id": "conv-1",
+                "message_id": "srv-msg-done",
+                "seq": 43,
+                "client_msg_id": "cm-echo-done",
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "hi",
+            }))
+            .await;
+        assert!(is_echo2);
+        assert_eq!(ack2, Some(("conv-1".into(), 43)));
+        let stored_done = rt.store.get_subagent_run("run-echo-done").unwrap().unwrap();
+        assert_eq!(
+            stored_done.source_server_msg_id.as_deref(),
+            Some("srv-msg-done")
+        );
+        assert_eq!(stored_done.status, "completed");
+        assert_eq!(stored_done.summary.as_deref(), Some("finished cleanly"));
+        assert_eq!(
+            stored_done.finished_at.as_deref(),
+            Some("2026-12-07T00:01:00Z")
+        );
+        assert_eq!(stored_done.updated_at, updated_before);
+        assert_eq!(stored_done.status_rev, rev_before);
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

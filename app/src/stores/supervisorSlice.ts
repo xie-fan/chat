@@ -90,6 +90,24 @@ let subagentDetailGen = 0;
 let directDetailGen = 0;
 let brainDetailGen = 0;
 const evictedBrainRunMeta = new Map<string, BrainRunView>();
+const lastLiveSubagentUpdatedAt = new Map<string, string>();
+const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
+
+function noteLiveSubagentTimestamp(runId: string, ts: string): void {
+  if (!runId || !ts) return;
+  const prev = lastLiveSubagentUpdatedAt.get(runId);
+  if (prev !== undefined) {
+    const cmp = compareRfc3339(ts, prev);
+    if (cmp !== null && cmp <= 0) return;
+    lastLiveSubagentUpdatedAt.delete(runId);
+  }
+  lastLiveSubagentUpdatedAt.set(runId, ts);
+  while (lastLiveSubagentUpdatedAt.size > MAX_LIVE_SUBAGENT_WATERMARKS) {
+    const oldestKey = lastLiveSubagentUpdatedAt.keys().next().value;
+    if (oldestKey === undefined) break;
+    lastLiveSubagentUpdatedAt.delete(oldestKey);
+  }
+}
 
 export function cacheEvictedBrainRun(run: BrainRunView): void {
   if (evictedBrainRunMeta.has(run.id)) {
@@ -193,6 +211,7 @@ export function resetTurnRecency(): void {
   directDetailGen = 0;
   brainDetailGen = 0;
   evictedBrainRunMeta.clear();
+  lastLiveSubagentUpdatedAt.clear();
 }
 
 /**
@@ -362,8 +381,10 @@ function latestSubagentAttemptIndex(run: SubagentRunView): number | null {
  * 1. Compare host-assigned monotonic `status_rev` when present on both.
  * 2. Legacy-host live compatibility: when `status_rev` is absent and `opts?.live` is true,
  *    allow a same-attempt `running` -> `waiting_approval` transition even if the legacy host
- *    did not bump `updated_at` on the second permission request (terminal `existing` runs
- *    still reject older/equal-timestamp non-terminal frames).
+ *    did not bump `updated_at` on the second permission request, ONLY once the live stream
+ *    has already observed `updated_at >= existing.updated_at` (so a stale queued
+ *    `waiting_approval(t1)` arriving after an HTTP detail snapshot `running(t2)` is rejected,
+ *    and terminal `existing` runs still reject older/equal-timestamp non-terminal frames).
  * 3. Fall back to full-precision RFC 3339 `updated_at` (or `started_at`).
  * 4. Fall back to latest `attempt_index` (so a newer follow-up / fallback attempt wins even on equal timestamps).
  * 5. Break remaining same-attempt ties in favor of terminal status / `finished_at`.
@@ -394,7 +415,13 @@ export function pickFresherSubagentRun(
     incoming.status === "waiting_approval" &&
     (existingAttempt === null || incomingAttempt === null || existingAttempt === incomingAttempt)
   ) {
-    return incoming;
+    const liveWatermark = lastLiveSubagentUpdatedAt.get(incoming.id);
+    const liveReachedExisting =
+      liveWatermark !== undefined &&
+      (compareRfc3339(liveWatermark, existing.updated_at || existing.started_at) ?? -1) >= 0;
+    if (liveReachedExisting) {
+      return incoming;
+    }
   }
   const tsCmp = compareRfc3339(
     existing.updated_at || existing.started_at,
@@ -433,6 +460,9 @@ export function mergeSubagentRuns(
   for (const run of incoming) {
     const cur = byId.get(run.id);
     const chosen = cur ? pickFresherSubagentRun(cur, run, opts) : run;
+    if (opts?.live) {
+      noteLiveSubagentTimestamp(run.id, run.updated_at || run.started_at);
+    }
     if (!cur || chosen !== cur) {
       byId.set(run.id, chosen);
       changed = true;

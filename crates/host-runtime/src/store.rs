@@ -1324,6 +1324,31 @@ impl HostStore {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Some(run))
     }
+    /// 在单事务内按 `conversation_id` 与 `source_client_msg_id` 仅绑定未绑定的 `source_server_msg_id`。
+    /// 绝不修改 `status`、输出、`attempts`、`updated_at` 或 `status_rev`，避免拿旧快照覆盖并发完成的任务。
+    pub fn bind_subagent_source_server_msg_id(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        server_msg_id: &str,
+    ) -> Result<usize, String> {
+        let db = self.db();
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let runs: Vec<SubagentRun> = list_entities_conn(&tx, "subagent_run")?;
+        let mut updated = 0usize;
+        for mut run in runs {
+            if run.conversation_id == conversation_id
+                && run.source_client_msg_id.as_deref() == Some(client_msg_id)
+                && run.source_server_msg_id.is_none()
+            {
+                run.source_server_msg_id = Some(server_msg_id.to_string());
+                put_entity_conn(&tx, "subagent_run", &run.id, &run)?;
+                updated += 1;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
     pub fn upsert_subagent_turn(&self, x: &SubagentTurn) -> Result<(), String> {
         let db = self.db();
         put_entity_conn(&db, "subagent_turn", &x.id, x)?;
@@ -2716,6 +2741,56 @@ mod tests {
             .resume_waiting_approval_run("run-wait", 2, "2026-12-07T00:02:02Z")
             .unwrap()
             .is_none());
+
+        // bind_subagent_source_server_msg_id 仅原子更新 source_server_msg_id，
+        // 绝不修改已完成任务的 status / result / finished_at / updated_at / status_rev
+        let mut completed_run = SubagentRun {
+            id: "run-bind-done".into(),
+            conversation_id: "conv-bind".into(),
+            source_client_msg_id: Some("cm-bind-1".into()),
+            source_server_msg_id: None,
+            status: "completed".into(),
+            summary: Some("final output".into()),
+            finished_at: Some("2026-12-07T00:03:00Z".into()),
+            updated_at: "2026-12-07T00:03:00Z".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_subagent_run_monotone(&mut completed_run)
+            .unwrap();
+        let rev_before = completed_run.status_rev;
+        let updated_before = completed_run.updated_at.clone();
+        let bound_count = store
+            .bind_subagent_source_server_msg_id("conv-bind", "cm-bind-1", "srv-bind-1")
+            .unwrap();
+        assert_eq!(bound_count, 1);
+        let after_bind = store.get_subagent_run("run-bind-done").unwrap().unwrap();
+        assert_eq!(
+            after_bind.source_server_msg_id.as_deref(),
+            Some("srv-bind-1")
+        );
+        assert_eq!(after_bind.status, "completed");
+        assert_eq!(after_bind.summary.as_deref(), Some("final output"));
+        assert_eq!(
+            after_bind.finished_at.as_deref(),
+            Some("2026-12-07T00:03:00Z")
+        );
+        assert_eq!(after_bind.updated_at, updated_before);
+        assert_eq!(after_bind.status_rev, rev_before);
+        // 幂等：已绑定后再次调用不会覆盖或改动
+        let bound_again = store
+            .bind_subagent_source_server_msg_id("conv-bind", "cm-bind-1", "srv-bind-other")
+            .unwrap();
+        assert_eq!(bound_again, 0);
+        assert_eq!(
+            store
+                .get_subagent_run("run-bind-done")
+                .unwrap()
+                .unwrap()
+                .source_server_msg_id
+                .as_deref(),
+            Some("srv-bind-1")
+        );
 
         // upsert_identity_with_profile 身份名冲突时回滚自动新建的档位，不留孤立记录
         let before_profs = store.list_model_profiles().unwrap().len();

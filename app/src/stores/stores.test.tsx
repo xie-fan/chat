@@ -2128,6 +2128,67 @@ describe("bounded eviction caps", () => {
       expect(afterStaleLegacyWs?.status).toBe("completed");
       expect(afterStaleLegacyWs?.updated_at).toBe(t3);
       expect(host.textContent).toContain("已完成");
+
+      // 5. Mounted remote drawer with HTTP running(t2) arriving BEFORE queued WS
+      //    waiting_approval(t1) from the already-resolved first approval:
+      //    - queued WS waiting_approval(t1) must be rejected (drawer stays "运行中")
+      //    - once WS delivers running(t2), live watermark catches up to t2
+      //    - a subsequent genuine 2nd approval WS waiting_approval(t1) is accepted ("待审批")
+      const raceRunId = "run-legacy-http-before-ws";
+      const raceRunningT2 = makeLegacyRun(raceRunId, "running", t2);
+      listSpy.mockResolvedValue({ host_online: true, runs: [raceRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: raceRunningT2,
+        turns: [makeTurn(raceRunId, 1)],
+      });
+
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={raceRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // Queued WS waiting_approval(t1) from the first approval arrives after HTTP running(t2)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, raceRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(raceRunId, "waiting_approval", t1),
+          }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // WS catches up with running(t2), then emits a genuine 2nd waiting_approval(t1)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, raceRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(raceRunId, "running", t2),
+          }),
+        );
+        setState((s) =>
+          applySubagentStreamEvent(s, raceRunId, {
+            kind: "run_status",
+            run: makeLegacyRun(raceRunId, "waiting_approval", t1),
+          }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === raceRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
     } finally {
       await act(async () => {
         root.unmount();
