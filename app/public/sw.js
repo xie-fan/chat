@@ -7,6 +7,7 @@
 // - 普通发布若仅更新资源与清单（/sw.js 字节不变），在线导航触发后台按清单摘要原子更新，失败不覆盖旧壳且下次可重试。
 // 服务端停止/不可达时回缓存打开离线界面。/v1 API 一律不缓存（数据由 localStorage 快照兜底）。
 const LEGACY_CACHE = "chat-shell-v1";
+const LEGACY_CACHES = new Set([LEGACY_CACHE]);
 const META_CACHE = "chat-shell-meta-v1";
 const VERSION_CACHE_PREFIX = "chat-shell-release-";
 const ACTIVE_VERSION_URL = "/__sw_active_version__";
@@ -53,6 +54,29 @@ function manifestVersionKey(manifest, precache, manifestAssets) {
 function versionCacheName(version) {
   const safe = String(version).replace(/[^a-zA-Z0-9._-]/g, "_");
   return `${VERSION_CACHE_PREFIX}${safe}`;
+}
+
+function isOwnedCacheName(cacheName) {
+  return (
+    typeof cacheName === "string" &&
+    (cacheName === META_CACHE ||
+      LEGACY_CACHES.has(cacheName) ||
+      cacheName.startsWith(VERSION_CACHE_PREFIX))
+  );
+}
+
+async function cleanupStaleOwnedCaches(activeCacheName) {
+  if (typeof caches.keys !== "function" || typeof caches.delete !== "function") {
+    return;
+  }
+  const keepCaches = new Set([META_CACHE]);
+  if (activeCacheName) keepCaches.add(activeCacheName);
+  const keys = await caches.keys();
+  await Promise.allSettled(
+    keys
+      .filter((k) => isOwnedCacheName(k) && !keepCaches.has(k))
+      .map((k) => caches.delete(k)),
+  );
 }
 
 function cloneResponse(res) {
@@ -250,15 +274,8 @@ async function runSyncPrecache() {
     throw err;
   }
 
-  // 4. 活动版本已切换后，再清理旧版本与遗留缓存
-  if (typeof caches.keys === "function" && typeof caches.delete === "function") {
-    const allCacheKeys = await caches.keys();
-    await Promise.allSettled(
-      allCacheKeys
-        .filter((k) => k !== META_CACHE && k !== stageCacheName)
-        .map((k) => caches.delete(k)),
-    );
-  }
+  // 4. 活动版本已切换后，仅清理本应用旧版本与历史缓存，不触碰同域其他应用缓存
+  await cleanupStaleOwnedCaches(stageCacheName);
   return true;
 }
 
@@ -286,12 +303,7 @@ self.addEventListener("activate", (e) => {
   e.waitUntil(
     (async () => {
       const active = await readActiveRelease();
-      const keepCaches = new Set([META_CACHE]);
-      if (active?.cacheName) keepCaches.add(active.cacheName);
-      const keys = await caches.keys();
-      await Promise.allSettled(
-        keys.filter((k) => !keepCaches.has(k)).map((k) => caches.delete(k)),
-      );
+      await cleanupStaleOwnedCaches(active?.cacheName);
       await self.clients.claim();
     })(),
   );

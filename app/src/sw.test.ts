@@ -769,6 +769,86 @@ describe("Service Worker app-shell precache", () => {
       "v2:/assets/index-v2.js",
     );
   });
+
+  it("preserves unrelated same-origin caches during version switch and activate cleanup", async () => {
+    let releaseVersion = "digest-v1-000001";
+    const makeHtml = (v: string) =>
+      `<!doctype html><script src="/startup.js"></script><script type="module" src="/assets/index-${v}.js"></script>`;
+    const makeManifest = (v: string) =>
+      JSON.stringify({
+        version: v,
+        precache: [`/assets/AuthScreen-${v}.js`, `/assets/ChatScreen-${v}.js`, `/assets/index-${v}.js`],
+        assets: [`/assets/AuthScreen-${v}.js`, `/assets/ChatScreen-${v}.js`, `/assets/index-${v}.js`],
+      });
+
+    const harness = createSwHarness({
+      initialCaches: {
+        // Legacy & stale caches owned by this app (should be cleaned up)
+        "chat-shell-v1": new Map([["https://chat.test/index.html", "legacy-html"]]),
+        "chat-shell-release-stale-0000": new Map([["https://chat.test/index.html", "stale-html"]]),
+        // Unrelated caches from other apps on the same origin (MUST be preserved)
+        "other-app-cache-v1": new Map([["https://chat.test/other/index.html", "other-app-html"]]),
+        "workbox-precache-v2": new Map([["https://chat.test/docs/app.js", "docs-js"]]),
+        "chat-shell-other": new Map([["https://chat.test/sidecar/index.html", "sidecar-html"]]),
+      },
+      fetchImpl: async (input) => {
+        const pathname = input.startsWith("http") ? new URL(input).pathname : input;
+        if (pathname === "/" || pathname === "/index.html") {
+          return makeResponse(makeHtml(releaseVersion), "text/html; charset=utf-8");
+        }
+        if (pathname === "/sw-precache.json") {
+          return makeResponse(makeManifest(releaseVersion), "application/json");
+        }
+        if (pathname === "/startup.js") {
+          return makeResponse(`startup-${releaseVersion}`, "application/javascript");
+        }
+        return makeResponse(`asset:${pathname}`, "application/javascript");
+      },
+    });
+
+    // 1. Install switches to v1: owned legacy/stale caches are evicted, unrelated caches remain untouched
+    await harness.triggerInstall();
+    expect(harness.buckets.has("chat-shell-release-digest-v1-000001")).toBe(true);
+    expect(harness.buckets.has("chat-shell-meta-v1")).toBe(true);
+    expect(harness.buckets.has("chat-shell-v1")).toBe(false);
+    expect(harness.buckets.has("chat-shell-release-stale-0000")).toBe(false);
+    expect(harness.buckets.get("other-app-cache-v1")?.get("https://chat.test/other/index.html")).toBe(
+      "other-app-html",
+    );
+    expect(harness.buckets.get("workbox-precache-v2")?.get("https://chat.test/docs/app.js")).toBe("docs-js");
+    expect(harness.buckets.get("chat-shell-other")?.get("https://chat.test/sidecar/index.html")).toBe(
+      "sidecar-html",
+    );
+
+    // 2. Activate cleanup: evicts orphaned owned release/legacy caches, preserves unrelated caches
+    harness.buckets.set("chat-shell-release-orphan-9999", new Map([["https://chat.test/index.html", "orphan"]]));
+    harness.buckets.set("chat-shell-v1", new Map([["https://chat.test/index.html", "legacy-again"]]));
+    await harness.triggerActivate();
+    expect(harness.buckets.has("chat-shell-release-digest-v1-000001")).toBe(true);
+    expect(harness.buckets.has("chat-shell-meta-v1")).toBe(true);
+    expect(harness.buckets.has("chat-shell-release-orphan-9999")).toBe(false);
+    expect(harness.buckets.has("chat-shell-v1")).toBe(false);
+    expect(harness.buckets.get("other-app-cache-v1")?.get("https://chat.test/other/index.html")).toBe(
+      "other-app-html",
+    );
+    expect(harness.buckets.get("workbox-precache-v2")?.get("https://chat.test/docs/app.js")).toBe("docs-js");
+    expect(harness.buckets.get("chat-shell-other")?.get("https://chat.test/sidecar/index.html")).toBe(
+      "sidecar-html",
+    );
+
+    // 3. Background version switch (v1 -> v2 via online navigation) also preserves unrelated caches
+    releaseVersion = "digest-v2-000002";
+    await harness.triggerFetch({ url: "https://chat.test/", mode: "navigate" });
+    expect(harness.buckets.has("chat-shell-release-digest-v2-000002")).toBe(true);
+    expect(harness.buckets.has("chat-shell-release-digest-v1-000001")).toBe(false);
+    expect(harness.buckets.get("other-app-cache-v1")?.get("https://chat.test/other/index.html")).toBe(
+      "other-app-html",
+    );
+    expect(harness.buckets.get("workbox-precache-v2")?.get("https://chat.test/docs/app.js")).toBe("docs-js");
+    expect(harness.buckets.get("chat-shell-other")?.get("https://chat.test/sidecar/index.html")).toBe(
+      "sidecar-html",
+    );
+  });
 });
 
 describe("swPrecacheManifestPlugin (unified #56 + #61 manifest)", () => {
