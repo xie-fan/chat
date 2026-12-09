@@ -1042,11 +1042,12 @@ async fn upgrade_0055_record_preview() {
 
 /// 通过真实 `sqlx::migrate!` 验证空库初始化与 v0.13.0（0001..0053）数据库升级至包含 0055 的最新迁移集，
 /// 断言指定版本 `55` 成功入账、无失败记录且最终读模型正常（不硬编码 `MAX(version)`，兼容后续 #62/#51 合入）；
-/// 同时验证 v0.13.0（0001..0053）迁移器启动校验会在已升至 0055 的库上返回 `VersionMissing(55)`，
+/// 同时验证 v0.13.0（0001..0053）迁移器启动校验会在已升级库上返回 `VersionMissing(<最早的 >53 版本>)`，
 /// 明确不支持仅回滚旧二进制。
 #[tokio::test]
 async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+    let latest_migrator = sqlx::migrate!("./migrations");
 
     // 1. 空库直接运行 sqlx::migrate!("./migrations")
     let empty_db =
@@ -1056,7 +1057,7 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
         .connect_with(options.clone().database(empty_db.name()))
         .await
         .unwrap();
-    sqlx::migrate!("./migrations")
+    latest_migrator
         .run(&empty_pool)
         .await
         .expect("empty DB sqlx::migrate! should succeed");
@@ -1149,7 +1150,7 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
         .unwrap();
 
     // 使用当前迁移集升级（含 0055）
-    sqlx::migrate!("./migrations")
+    latest_migrator
         .run(&upg_pool)
         .await
         .expect("v0.13.0 -> latest sqlx::migrate! should succeed");
@@ -1199,15 +1200,30 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
         assert_eq!(batch.updated, 1);
     }
 
-    // 3. 验证旧版 v0.13.0（0001..0053）启动迁移校验会因 VersionMissing(55) 拒绝启动：
+    // 3. 验证旧版 v0.13.0（0001..0053）启动迁移校验会拒绝已升级库：
+    //    SQLx 按版本号升序校验，遇到第一个 > 0053 的已应用版本即返回 VersionMissing(earliest_unsupported)
+    //    （单测本 PR 时为 55，与 #59 的 0054 合并后为 54）。
     //    明确不能仅回滚旧二进制，必须先恢复升级前数据库备份或手工回退迁移。
+    let earliest_unsupported = latest_migrator
+        .iter()
+        .map(|m| m.version)
+        .filter(|&v| v > pre_max)
+        .min()
+        .expect("latest migrator must include at least one migration newer than v0.13.0 (0053)");
+    assert!(
+        earliest_unsupported <= 55,
+        "earliest unsupported version > {pre_max} must be <= 55, got {earliest_unsupported}"
+    );
     let rollback_err = v013_migrator
         .run(&upg_pool)
         .await
-        .expect_err("v0.13.0 migrator must reject DB upgraded past 0053 with VersionMissing(55)");
+        .expect_err("v0.13.0 migrator must reject DB upgraded past 0053 with VersionMissing");
     assert!(
-        matches!(rollback_err, sqlx::migrate::MigrateError::VersionMissing(55)),
-        "expected MigrateError::VersionMissing(55), got: {rollback_err:?}"
+        matches!(
+            rollback_err,
+            sqlx::migrate::MigrateError::VersionMissing(v) if v == earliest_unsupported
+        ),
+        "expected MigrateError::VersionMissing({earliest_unsupported}), got: {rollback_err:?}"
     );
 
     upg_pool.close().await;
