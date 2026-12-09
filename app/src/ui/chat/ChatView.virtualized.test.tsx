@@ -4,7 +4,8 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 import { convs, files, polls } from "../../api";
-import { getDraft, getState, resetSessionState, setState } from "../../store";
+import { failReuseSend } from "../../drafts";
+import { getDraft, getState, resetSessionState, setDraftReuse, setState, updateDrafts } from "../../store";
 import type { AttachmentView, ConversationView, MessageView } from "../../types";
 import ChatScreen from "../ChatScreen";
 import AudioBubble, { stopActiveAudio } from "./AudioBubble";
@@ -357,6 +358,11 @@ describe("ChatView virtualized timeline & isolated typing", () => {
               </Profiler>
             </>,
           );
+        });
+
+        // Let initial mount async effects (e.g. /info, /friends) settle before capturing baseline render counts
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
         });
 
         const baseApp = appRenders;
@@ -818,6 +824,60 @@ describe("ChatView virtualized timeline & isolated typing", () => {
       });
       expect(audio.paused).toBe(true);
       expect(remountedBtn.textContent).toBe("播放");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("restores merged text into ChatComposer on chat:composer-restore after failReuseSend during active typing", async () => {
+    const conv = makeConv("c1", 1);
+    const msgs = [makeMessage("c1", 1)];
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        setState({
+          me: { id: "u1", username: "alice", display_name: "Alice", role: "user", last_seen_at: null },
+          conversations: [conv],
+          activeConv: "c1",
+          messages: { c1: msgs },
+          hasMore: { c1: false },
+          historyLoaded: { c1: true },
+        });
+        setDraftReuse("c1", {
+          attachment_id: "att-1",
+          file_name: "a.png",
+          mime: "image/png",
+          size: 123,
+          kind: "image",
+          conversation_id: "c1",
+          pendingClientMsgId: "cm-1",
+        });
+        root.render(<ChatView />);
+      });
+
+      const ta = host.querySelector(".composer textarea") as HTMLTextAreaElement;
+      expect(ta).not.toBeNull();
+
+      // User types new text (staged in pendingDraftText) before server rejects reused attachment
+      await act(async () => {
+        setNativeTextareaValue(ta, "新输入");
+      });
+      expect(ta.value).toBe("新输入");
+      expect(getDraft("c1")?.text).toBe("新输入");
+
+      // Server rejects reused attachment send and dispatches chat:composer-restore
+      await act(async () => {
+        updateDrafts((d) => failReuseSend(d, "c1", "att-1", "原消息文字"));
+        window.dispatchEvent(new CustomEvent("chat:composer-restore", { detail: { convId: "c1" } }));
+      });
+
+      expect(ta.value).toBe("新输入\n原消息文字");
+      expect(getDraft("c1")?.text).toBe("新输入\n原消息文字");
+      expect(getDraft("c1")?.reuse?.expired).toBe(true);
     } finally {
       await act(async () => root.unmount());
       host.remove();
