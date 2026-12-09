@@ -40,7 +40,7 @@ import {
   isSubagentActive,
   subagentStateMeta,
 } from "./supervisorMeta";
-import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "../useLightDismissDialog";
 
 type TopTab = "subagents" | "brain" | "delegations";
 type FilterTab = "all" | "active" | "done";

@@ -3,6 +3,8 @@ import { copyPlainText } from "../clipboard";
 import type { AcpAttachment, AcpHostFileContent } from "../types";
 import { AcpMarkdown } from "./acp/AcpMarkdown";
 import { Z } from "./chat/layers";
+import ModalDialog from "./ModalDialog";
+import { useLightDismissDialog } from "./useLightDismissDialog";
 import {
   CheckIcon,
   ChevronLeftIcon,
@@ -460,7 +462,6 @@ export default function FilePreview({
 
   const sheetRef = useRef<HTMLDivElement>(null);
   const codeBodyRef = useRef<HTMLDivElement>(null);
-  const pressedOutsideRef = useRef<boolean | null>(null);
   const gestureRef = useRef<{
     mode: "collapse" | "expand";
     source: "touch" | "pointer";
@@ -980,6 +981,12 @@ export default function FilePreview({
     onClose();
   }, [onClose, shouldIgnoreClick]);
 
+  const mobileDialogRef = useLightDismissDialog(handleClose, {
+    nonModal: collapsed,
+    enabled: layoutMode === "mobile-drawer",
+    escapeDismiss: !collapsed,
+  });
+
   const copyContent = async () => {
     if (!data.textContent) return;
     if (await copyPlainText(data.textContent)) {
@@ -1376,10 +1383,13 @@ export default function FilePreview({
 
     return (
       <>
-        <div
+        <dialog
+          ref={mobileDialogRef}
           className={`pv-mobile-layer${collapsed && !isDragging ? " is-collapsed" : ""}`}
           data-testid="pv-mobile-drawer"
           data-collapsed={collapsed ? "1" : "0"}
+          aria-label={data.fileName}
+          aria-hidden={collapsed && !isDragging ? true : undefined}
           style={{ zIndex: Z.modal }}
         >
           <div
@@ -1395,10 +1405,6 @@ export default function FilePreview({
           <div
             ref={sheetRef}
             className={`pv-mobile-sheet${isDragging ? " is-dragging" : ""}`}
-            role="dialog"
-            aria-modal={!collapsed}
-            aria-hidden={collapsed && !isDragging}
-            aria-label={data.fileName}
             style={{ transform: sheetTransform }}
             onClick={(e) => e.stopPropagation()}
             onTouchStart={(e) => {
@@ -1433,7 +1439,7 @@ export default function FilePreview({
             {renderHeader()}
             <div className="pv-body is-drawer">{renderBody()}</div>
           </div>
-        </div>
+        </dialog>
 
         {collapsed && (
           <div
@@ -1498,33 +1504,15 @@ export default function FilePreview({
 
   // ==================== 模式 3：桌面端 & 桌面 Web 聊天中央弹窗 ====================
   return (
-    <div
-      className="modal-mask pv-modal-mask"
+    <ModalDialog
+      label={data.fileName}
+      onClose={handleClose}
       data-testid="file-preview-modal"
-      style={{ zIndex: Z.modal }}
-      onPointerDown={(e) => {
-        pressedOutsideRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (e.target !== e.currentTarget) return;
-        if (pressedOutsideRef.current === false) {
-          pressedOutsideRef.current = null;
-          return;
-        }
-        pressedOutsideRef.current = null;
-        handleClose();
-      }}
     >
-      <div
-        className="pv-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={data.fileName}
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="pv-modal">
         {renderHeader()}
         <div className="pv-body">{renderBody()}</div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

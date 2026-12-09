@@ -1,4 +1,5 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useId, useSyncExternalStore } from "react";
+import ModalDialog from "./ModalDialog";
 
 /**
  * 应用内 Modal（GLOSSARY: In-app Modal）——替代 window.confirm/alert。
@@ -17,12 +18,14 @@ export interface DialogOptions {
 }
 
 export interface PendingDialog {
+  id: number;
   kind: "confirm" | "alert";
   message: string;
   opts: DialogOptions;
   resolve: (ok: boolean) => void;
 }
 
+let nextDialogId = 1;
 let current: PendingDialog | null = null;
 const queue: PendingDialog[] = [];
 const listeners = new Set<() => void>();
@@ -38,7 +41,7 @@ function pump() {
 
 function enqueue(kind: PendingDialog["kind"], message: string, opts: DialogOptions) {
   return new Promise<boolean>((resolve) => {
-    queue.push({ kind, message, opts, resolve });
+    queue.push({ id: nextDialogId++, kind, message, opts, resolve });
     const had = current;
     pump();
     if (current !== had) emit();
@@ -84,27 +87,18 @@ export function dismissAllDialogs() {
 
 export function DialogHost() {
   const d = useSyncExternalStore(subscribeDialogs, getDialogSnapshot, () => null);
-
-  useEffect(() => {
-    if (!d) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") resolveDialog(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [d]);
+  const titleId = useId();
 
   if (!d) return null;
   return (
-    <div className="dlg-mask" data-testid="modal-mask" onClick={() => resolveDialog(false)}>
-      <div
-        className="dlg"
-        role="dialog"
-        aria-modal="true"
-        data-testid="modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="dlg-title" data-testid="modal-title">
+    <ModalDialog
+      key={d.id}
+      labelledBy={titleId}
+      onClose={() => resolveDialog(false)}
+      data-testid="modal"
+    >
+      <div className="dlg">
+        <div id={titleId} className="dlg-title" data-testid="modal-title">
           {d.opts.title ?? (d.kind === "confirm" ? "请确认" : "提示")}
         </div>
         <div className="dlg-msg" data-testid="modal-message">
@@ -112,11 +106,12 @@ export function DialogHost() {
         </div>
         <div className="dlg-actions">
           {d.kind === "confirm" && (
-            <button data-testid="modal-cancel" onClick={() => resolveDialog(false)}>
+            <button type="button" data-testid="modal-cancel" onClick={() => resolveDialog(false)}>
               {d.opts.cancelText ?? "取消"}
             </button>
           )}
           <button
+            type="button"
             className={d.opts.danger ? "danger-fill" : "primary"}
             data-testid="modal-ok"
             autoFocus
@@ -126,6 +121,6 @@ export function DialogHost() {
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

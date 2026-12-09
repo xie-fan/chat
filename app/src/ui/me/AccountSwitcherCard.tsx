@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   addAccount,
   currentAccountId,
@@ -13,11 +13,13 @@ import {
 import { useApp } from "../../store";
 import Avatar from "../Avatar";
 import { confirmDialog } from "../Modal";
+import ModalDialog from "../ModalDialog";
 import { PlusIcon, TrashIcon, XIcon } from "../icons";
 
 /** 账号与安全页的多账号切换卡片：支持同站或跨服务器添加多个账号，一键秒切。 */
 export default function AccountSwitcherCard() {
   const { me } = useApp();
+  const addTitleId = useId();
   const [accounts, setAccounts] = useState<SavedAccount[]>(() => savedAccounts());
   const curId = currentAccountId();
   const [modalOpen, setModalOpen] = useState(false);
@@ -142,17 +144,10 @@ export default function AccountSwitcherCard() {
       </div>
 
       {modalOpen && (
-        <div className="acp-modal-mask" onClick={() => setModalOpen(false)}>
-          <form
-            className="acp-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="添加切换账号"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={onAdd}
-          >
+        <ModalDialog labelledBy={addTitleId} onClose={() => setModalOpen(false)}>
+          <form className="acp-modal" onSubmit={onAdd}>
             <div className="st-card-head">
-              <h3>添加登录账号</h3>
+              <h3 id={addTitleId}>添加登录账号</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -227,7 +222,7 @@ export default function AccountSwitcherCard() {
               </button>
             </div>
           </form>
-        </div>
+        </ModalDialog>
       )}
     </section>
   );

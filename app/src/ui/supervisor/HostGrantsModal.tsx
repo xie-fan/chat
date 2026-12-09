@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { acp, ApiError, auth } from "../../api";
 import { setState, useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
 import Avatar from "../Avatar";
+import ModalDialog from "../ModalDialog";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
 import { hostRoleLabel, hostRoleRank } from "./supervisorMeta";
 
@@ -21,6 +22,7 @@ export default function HostGrantsModal({
   onClose: () => void;
 }) {
   const s = useApp();
+  const titleId = useId();
   const grants: HostGrantView[] = s.hostGrants[host.id] ?? [];
   const isOwner = hostRoleRank(host.my_role) >= 3;
 
@@ -31,17 +33,6 @@ export default function HostGrantsModal({
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<UserPublic[] | null>(null);
   const [newRole, setNewRole] = useState<HostRole>("operator");
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const loadGrants = useCallback(async () => {
     setLoading(true);
@@ -138,18 +129,11 @@ export default function HostGrantsModal({
   };
 
   return (
-    <div className="acp-modal-mask" onClick={onClose}>
-      <div
-        className="acp-modal sup-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`@${host.name} 团队授权`}
-        data-testid="host-grants-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <ModalDialog labelledBy={titleId} onClose={onClose} data-testid="host-grants-modal">
+      <div className="acp-modal sup-modal">
         <div className="st-card-head">
           <div>
-            <h3>团队授权 · @{host.name}</h3>
+            <h3 id={titleId}>团队授权 · @{host.name}</h3>
             <div className="st-card-sub">
               Owner 可管理授权/主管/凭据；Operator 可执行任务与审批；Viewer 仅可查看过程
             </div>
@@ -304,6 +288,6 @@ export default function HostGrantsModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

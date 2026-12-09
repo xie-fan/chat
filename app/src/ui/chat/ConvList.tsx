@@ -243,6 +243,7 @@ export default function ConvList() {
         <CtxMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
           <button
             type="button"
+            role="menuitem"
             className="ctx-item"
             disabled={menuBusy}
             onClick={() => void submitPref(menu.c.id, { pinned: !isPinned(menu.c) })}
@@ -253,6 +254,7 @@ export default function ConvList() {
             (isMuted(menu.c) ? (
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item"
                 disabled={menuBusy}
                 onClick={() => void submitPref(menu.c.id, { mute: { mode: "none" } })}
@@ -263,6 +265,7 @@ export default function ConvList() {
               <>
                 <button
                   type="button"
+                  role="menuitem"
                   className="ctx-item"
                   disabled={menuBusy}
                   onClick={() =>
@@ -275,6 +278,7 @@ export default function ConvList() {
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="ctx-item"
                   disabled={menuBusy}
                   onClick={() =>
@@ -287,6 +291,7 @@ export default function ConvList() {
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="ctx-item"
                   disabled={menuBusy}
                   onClick={() =>

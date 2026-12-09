@@ -29,7 +29,7 @@ import SubagentDrawer, { parseDiffLinesWithNumbers } from "./SubagentDrawer";
 import SubagentRefPills from "./SubagentRefPills";
 import SupervisorConfigModal from "./SupervisorConfigModal";
 import SupervisorStepBar from "./SupervisorStepBar";
-import { useLightDismissDialog } from "./useLightDismissDialog";
+import { useLightDismissDialog } from "../useLightDismissDialog";
 import {
   formatThinkingBadge,
   isPiPreset,

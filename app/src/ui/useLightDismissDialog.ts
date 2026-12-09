@@ -1,0 +1,244 @@
+import { useEffect, useRef } from "react";
+
+export interface DialogBehaviorOptions {
+  /** 为 true 时以非模态 `show()` 打开，不阻断背后聊天输入与滚动 */
+  nonModal?: boolean;
+  /** 为 false 时挂起 dialog 生命周期（例如组件切到非 dialog 布局时），默认 true */
+  enabled?: boolean;
+  /** 为 false 时非模态下不响应 Escape 关闭（如移动端已收起的抽屉），默认 true */
+  escapeDismiss?: boolean;
+}
+
+/**
+ * 追踪当前已打开的模态 `<dialog>` 栈，供嵌套弹窗按顶层顺序响应 Escape，
+ * 也让外层快捷键（如 ChatView）在存在模态对话框时主动让路（同时兼容 happy-dom，
+ * 因 happy-dom 不支持 `:modal` 伪类也不会在 Escape keydown 时自动关闭 dialog）。
+ */
+const modalStack: HTMLDialogElement[] = [];
+
+function pushModal(dialog: HTMLDialogElement) {
+  const idx = modalStack.indexOf(dialog);
+  if (idx !== -1) modalStack.splice(idx, 1);
+  modalStack.push(dialog);
+}
+
+function removeModal(dialog: HTMLDialogElement) {
+  const idx = modalStack.indexOf(dialog);
+  if (idx !== -1) modalStack.splice(idx, 1);
+}
+
+export function hasOpenModalDialog(): boolean {
+  if (modalStack.length > 0) return true;
+  if (typeof document === "undefined") return false;
+  try {
+    return document.querySelector("dialog:modal") !== null;
+  } catch {
+    return false;
+  }
+}
+
+function restoreFocusIfSafe(prev: HTMLElement | null, dialog: HTMLDialogElement) {
+  if (!prev || !prev.isConnected || dialog.contains(prev)) return;
+  const topModal = modalStack[modalStack.length - 1];
+  if (topModal && !topModal.contains(prev)) return;
+  try {
+    prev.focus();
+  } catch {}
+}
+
+/**
+ * 为原生 `<dialog>` 提供：
+ * - 模态 `showModal()` / 非模态 `show()` 挂载与 `close` 事件同步
+ * - 打开前捕获 `document.activeElement`，关闭或卸载时安全归还焦点
+ * - 嵌套模态栈与顶层优先的 `Escape` 关闭（兼容浏览器原生与 happy-dom）
+ * - 对尚不支持 `HTMLDialogElement.prototype.closedBy` 的浏览器提供
+ *   pointerdown + pointerup 框外轻触关闭回退（避免文本拖选误关）
+ * - 兼容无 `showModal`/`show` 的测试环境（降级为 `open` 属性）
+ */
+export function useLightDismissDialog(
+  onClose: () => void,
+  options: DialogBehaviorOptions = {},
+) {
+  const { nonModal = false, enabled = true, escapeDismiss = true } = options;
+  const ref = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // 在首次渲染挂载前捕获触发元素，避免 StrictMode 双挂载覆盖原始焦点
+  const prevFocusRef = useRef<HTMLElement | null | undefined>(undefined);
+  if (prevFocusRef.current === undefined && typeof document !== "undefined") {
+    const active = document.activeElement;
+    prevFocusRef.current = active instanceof HTMLElement ? active : null;
+  }
+
+  useEffect(() => {
+    if (!enabled) return;
+    const dialog = ref.current;
+    if (!dialog) return;
+
+    // 若上一次焦点尚未记录或已断开，尝试在打开前补充捕获
+    if (!prevFocusRef.current || !prevFocusRef.current.isConnected) {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && !dialog.contains(active)) {
+        prevFocusRef.current = active;
+      }
+    }
+
+    let closingFromUnmount = false;
+    let closedEmitted = false;
+    let focusRestored = false;
+
+    const restoreOnce = () => {
+      if (focusRestored) return;
+      focusRestored = true;
+      restoreFocusIfSafe(prevFocusRef.current ?? null, dialog);
+    };
+
+    const handleClose = () => {
+      // 原生 dialog.close() 会按 HTML 规范异步入队 close 事件：
+      // React StrictMode 双挂载或 nonModal 切换重跑 effect 时，前一次 cleanup 的
+      // 延迟 close 事件到达时当前 dialog 已被重新打开（dialog.open === true），必须忽略。
+      if (closingFromUnmount || dialog.open || closedEmitted) {
+        return;
+      }
+      closedEmitted = true;
+      removeModal(dialog);
+      dialog.returnValue = "";
+      restoreOnce();
+      onCloseRef.current();
+    };
+    dialog.addEventListener("close", handleClose);
+
+    const hasShowModal = typeof dialog.showModal === "function";
+    const hasShow = typeof dialog.show === "function";
+
+    if (dialog.open && typeof dialog.close === "function") {
+      closingFromUnmount = true;
+      try {
+        dialog.close();
+      } catch {}
+      closingFromUnmount = false;
+    }
+
+    if (nonModal) {
+      removeModal(dialog);
+      if (hasShow) {
+        try {
+          dialog.show();
+        } catch {
+          dialog.setAttribute("open", "");
+        }
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    } else {
+      if (hasShowModal) {
+        try {
+          dialog.showModal();
+        } catch {
+          dialog.setAttribute("open", "");
+        }
+      } else {
+        dialog.setAttribute("open", "");
+      }
+      pushModal(dialog);
+    }
+
+    const supportsClosedBy =
+      typeof HTMLDialogElement !== "undefined" &&
+      "closedBy" in HTMLDialogElement.prototype;
+
+    const isOutside = (event: MouseEvent | PointerEvent) => {
+      const rect = dialog.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return event.target === dialog;
+      }
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      );
+    };
+
+    const dismiss = () => {
+      if (closedEmitted) return;
+      if (typeof dialog.close === "function" && dialog.open) {
+        dialog.close();
+      } else {
+        closedEmitted = true;
+        removeModal(dialog);
+        restoreOnce();
+        onCloseRef.current();
+      }
+    };
+
+    let pressedOutside: boolean | null = null;
+    const handlePointerDown = (event: PointerEvent) => {
+      pressedOutside = isOutside(event);
+    };
+    const handlePointerUp = (event: PointerEvent) => {
+      if (pressedOutside !== true || !isOutside(event)) return;
+      pressedOutside = null;
+      dismiss();
+    };
+    const handleClick = (event: MouseEvent) => {
+      if (pressedOutside === false) {
+        pressedOutside = null;
+        return;
+      }
+      const outside = isOutside(event);
+      pressedOutside = null;
+      if (!outside) return;
+      dismiss();
+    };
+
+    const handleKeyFallback = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== "Escape") return;
+      if (nonModal) {
+        if (!escapeDismiss || hasOpenModalDialog()) return;
+      } else {
+        if (modalStack[modalStack.length - 1] !== dialog) return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    };
+
+    const needBackdropFallback = !nonModal && !supportsClosedBy;
+    const needEscListener = !nonModal || escapeDismiss;
+
+    if (needBackdropFallback) {
+      dialog.addEventListener("pointerdown", handlePointerDown);
+      dialog.addEventListener("pointerup", handlePointerUp);
+      dialog.addEventListener("click", handleClick);
+    }
+    if (needEscListener) {
+      window.addEventListener("keydown", handleKeyFallback);
+    }
+
+    return () => {
+      closingFromUnmount = true;
+      removeModal(dialog);
+      dialog.removeEventListener("close", handleClose);
+      if (needBackdropFallback) {
+        dialog.removeEventListener("pointerdown", handlePointerDown);
+        dialog.removeEventListener("pointerup", handlePointerUp);
+        dialog.removeEventListener("click", handleClick);
+      }
+      if (needEscListener) {
+        window.removeEventListener("keydown", handleKeyFallback);
+      }
+      if (typeof dialog.close === "function" && dialog.open) {
+        try {
+          dialog.close();
+        } catch {}
+      }
+      restoreOnce();
+    };
+  }, [nonModal, enabled, escapeDismiss]);
+
+  return ref;
+}
+
+export const LIGHT_DISMISS_PROPS = { closedby: "any" } as Record<string, string>;

@@ -34,13 +34,17 @@ const pressEsc = () =>
   });
 
 describe("In-app Modal（替代 window.confirm/alert）", () => {
-  it("confirmDialog 打开：消息、中文「确定」「取消」、稳定 testid", () => {
+  it("confirmDialog 打开：原生 dialog、aria-labelledby、中文「确定」「取消」、稳定 testid", () => {
     act(() => {
       void confirmDialog("退出该群？");
     });
-    const modal = $('[data-testid="modal"]');
+    const modal = $<HTMLDialogElement>('[data-testid="modal"]');
+    const title = $('[data-testid="modal-title"]');
     expect(modal).toBeTruthy();
-    expect(modal!.getAttribute("role")).toBe("dialog");
+    expect(modal!.tagName).toBe("DIALOG");
+    expect(modal!.open).toBe(true);
+    expect(title!.id).toBeTruthy();
+    expect(modal!.getAttribute("aria-labelledby")).toBe(title!.id);
     expect($('[data-testid="modal-message"]')!.textContent).toBe("退出该群？");
     expect($('[data-testid="modal-ok"]')!.textContent).toBe("确定");
     expect($('[data-testid="modal-cancel"]')!.textContent).toBe("取消");
@@ -56,25 +60,40 @@ describe("In-app Modal（替代 window.confirm/alert）", () => {
     expect($('[data-testid="modal"]')).toBeNull();
   });
 
-  it("点「取消」/ Esc / 点遮罩 → resolve(false)", async () => {
-    let p!: Promise<boolean>;
-    act(() => {
-      p = confirmDialog("解散群聊？");
-    });
-    click($('[data-testid="modal-cancel"]'));
-    await expect(p).resolves.toBe(false);
+  it("点「取消」/ Esc / 点遮罩 → resolve(false) 且归还触发焦点", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "触发按钮";
+    document.body.appendChild(trigger);
+    try {
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
 
-    act(() => {
-      p = confirmDialog("解散群聊？");
-    });
-    pressEsc();
-    await expect(p).resolves.toBe(false);
+      let p!: Promise<boolean>;
+      act(() => {
+        p = confirmDialog("解散群聊？");
+      });
+      click($('[data-testid="modal-cancel"]'));
+      await expect(p).resolves.toBe(false);
+      expect(document.activeElement).toBe(trigger);
 
-    act(() => {
-      p = confirmDialog("解散群聊？");
-    });
-    click($('[data-testid="modal-mask"]'));
-    await expect(p).resolves.toBe(false);
+      trigger.focus();
+      act(() => {
+        p = confirmDialog("解散群聊？");
+      });
+      pressEsc();
+      await expect(p).resolves.toBe(false);
+      expect(document.activeElement).toBe(trigger);
+
+      trigger.focus();
+      act(() => {
+        p = confirmDialog("解散群聊？");
+      });
+      click($('[data-testid="modal"]'));
+      await expect(p).resolves.toBe(false);
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
   });
 
   it("alertDialog：只有「确定」无「取消」", async () => {

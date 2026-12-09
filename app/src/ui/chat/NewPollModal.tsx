@@ -1,8 +1,9 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ApiError, polls, session } from "../../api";
 import { applyLiveMessage, getState, setState } from "../../store";
 import type { CreatePollReq } from "../../types";
+import ModalDialog from "../ModalDialog";
 
 export function preparePollSubmission(draft: CreatePollReq, previous: CreatePollReq | null): CreatePollReq {
   const payload = { question: draft.question.trim(), options: [...new Set(draft.options.map((o) => o.trim()).filter(Boolean))], allow_multiple: draft.allow_multiple, anonymous: draft.anonymous, expires_at: draft.expires_at ?? null };
@@ -25,6 +26,7 @@ export default function NewPollModal({
   convId: string;
   onClose: () => void;
 }) {
+  const titleId = useId();
   const [question, setQuestion] = useState("");
   const [options, setOptions] = useState<string[]>(["", ""]);
   const [multi, setMulti] = useState(false);
@@ -80,9 +82,9 @@ export default function NewPollModal({
   };
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>发起投票</h3>
+    <ModalDialog labelledBy={titleId} onClose={onClose}>
+      <div className="modal">
+        <h3 id={titleId}>发起投票</h3>
         <input
           autoFocus
           placeholder="投票问题（1–200 字）"
@@ -158,6 +160,6 @@ export default function NewPollModal({
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

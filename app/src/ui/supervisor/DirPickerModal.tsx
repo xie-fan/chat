@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useState } from "react";
 import { hostBridge } from "../../hostBridge";
 import type { AcpDirListing, LocalProject } from "../../types";
 import { ChevronLeftIcon, FolderIcon, RefreshIcon, XIcon } from "../icons";
-import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "../useLightDismissDialog";
 
 export interface DirPickerModalProps {
   title?: string;

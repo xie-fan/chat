@@ -34,7 +34,7 @@ import {
   isPiPreset,
   THINKING_LEVEL_OPTIONS,
 } from "./supervisorMeta";
-import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "./useLightDismissDialog";
+import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "../useLightDismissDialog";
 
 type TabKey = "general" | "profiles" | "identities" | "projects" | "schedules" | "rules";
 

@@ -1,10 +1,10 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ApiError, msgs as msgsApi, session } from "../../api";
 import { applyLiveMessage, convTitle, getState, setState, useApp } from "../../store";
 import type { MessageView } from "../../types";
+import ModalDialog from "../ModalDialog";
 import { forwardTargets } from "./forwardTargets";
-import { Z } from "./layers";
 
 const MAX_TARGETS = 10;
 
@@ -59,6 +59,7 @@ export default function ForwardModal({
   onClose: () => void;
 }) {
   const s = useApp();
+  const titleId = useId();
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [err, setErr] = useState("");
@@ -184,10 +185,9 @@ export default function ForwardModal({
   const onConfirm = submit ? submitDelegated : submitSingle;
 
   return (
-    // Z.forwardModal：高过查看器/预览（记录内打开时预览不关，同层 DOM 序会盖住弹窗）
-    <div className="modal-mask" style={{ zIndex: Z.forwardModal }} onClick={onClose}>
-      <div className="modal fwd-modal" onClick={(e) => e.stopPropagation()}>
-        <h3>{submit?.title ?? "转发消息"}</h3>
+    <ModalDialog labelledBy={titleId} onClose={onClose}>
+      <div className="modal fwd-modal">
+        <h3 id={titleId}>{submit?.title ?? "转发消息"}</h3>
         {done ? (
           <div className="fwd-result">
             {done.ok > 0 && (
@@ -258,6 +258,6 @@ export default function ForwardModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

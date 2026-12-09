@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { convs } from "../../api";
 import { setState, useApp } from "../../store";
 import Avatar from "../Avatar";
+import ModalDialog from "../ModalDialog";
 
 export default function NewGroupModal({ onClose }: { onClose: () => void }) {
   const s = useApp();
+  const titleId = useId();
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [err, setErr] = useState("");
@@ -36,9 +38,9 @@ export default function NewGroupModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>发起群聊</h3>
+    <ModalDialog labelledBy={titleId} onClose={onClose}>
+      <div className="modal">
+        <h3 id={titleId}>发起群聊</h3>
         <input
           placeholder="群名称（可留空）"
           value={name}
@@ -66,6 +68,6 @@ export default function NewGroupModal({ onClose }: { onClose: () => void }) {
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

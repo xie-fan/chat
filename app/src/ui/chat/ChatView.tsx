@@ -69,6 +69,7 @@ import PollCard from "./PollCard";
 import ChatRecordView, { ChatRecordCard, type RecordViewState } from "./ChatRecordView";
 import { imageBubbleSize } from "../mediaFormat";
 import FilePreview, { type FilePreviewTarget } from "../FilePreview";
+import { hasOpenModalDialog } from "../useLightDismissDialog";
 import EmptyState from "../EmptyState";
 import Skeleton from "../Skeleton";
 import Avatar from "../Avatar";
@@ -1027,13 +1028,13 @@ export default function ChatView() {
     [fwdOpen],
   );
 
-  // Esc 编排（document 捕获阶段）：ForwardModal → 查看器/预览 → 记录查看页(逐层) → 多选。
-  // 右键菜单/动作面板各自挂了捕获 Esc（escClose + stopPropagation），这里让路；
-  // composer 的 Esc 在 textarea 目标阶段，捕获拦截后事件不下沉，不会连发。
+  // Esc 编排（document 捕获阶段）：记录查看页(逐层) → 多选。
+  // 右键菜单/动作面板以及原生模态 `<dialog>`（DialogHost / ForwardModal / FilePreview / NewPollModal 等）
+  // 各自负责自己的 Esc 关闭，这里让路；composer 的 Esc 在 textarea 目标阶段，捕获拦截后事件不下沉。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (msgMenu || sheet) return; // 浮层自己的 Esc 处理器负责
+      if (msgMenu || sheet || hasOpenModalDialog()) return;
       const closeTop = fwdMsg || fwdBatch || fwdRecord
         ? () => {
             setFwdMsg(null);
@@ -3397,8 +3398,10 @@ export default function ChatView() {
           }}
         >
           {itemsFor(msgMenu.m).map((it) => (
-            <div
+            <button
               key={it.action}
+              type="button"
+              role="menuitem"
               className={`ctx-item ${it.danger ? "danger" : ""}`}
               data-testid={`msg-menu-${it.action}`}
               onClick={() => {
@@ -3407,7 +3410,7 @@ export default function ChatView() {
             >
               {menuIcon(it.action)}
               <span>{it.label}</span>
-            </div>
+            </button>
           ))}
         </CtxMenu>
       )}

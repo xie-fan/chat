@@ -368,8 +368,9 @@ input:focus, textarea:focus { border-color: var(--green); }
 .conv-item:hover .conv-menu-btn,
 .conv-menu-btn:focus-visible { display: block; }
 .ctx-item { display: block; width: 100%; }
-button.ctx-item { border: none; background: transparent; text-align: left; }
+button.ctx-item { border: none; background: transparent; text-align: left; color: inherit; font: inherit; }
 button.ctx-item:hover { background: var(--bg); }
+button.ctx-item:focus-visible { background: var(--bg); outline: 2px solid var(--accent); outline-offset: -2px; }
 .ctx-err { color: var(--danger); font-size: 12px; padding: 6px 14px; }
 
 /* ---------- 应用内新消息提示（点击打开会话） ---------- */
@@ -514,6 +515,24 @@ button.ctx-item:hover { background: var(--bg); }
 /* ---------- 弹窗 ---------- */
 /* 层级数值以 ui/chat/layers.ts 为唯一事实来源（这里保留与 Z.modal 相同的兜底值；
    转发弹窗等需要更上层的浮层在组件里用 Z.* 内联覆盖） */
+.modal-dialog {
+  margin: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  max-width: 100vw;
+  max-height: 100dvh;
+  overflow: visible;
+}
+.modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+.modal-dialog::backdrop {
+  background: var(--overlay);
+  backdrop-filter: blur(4px);
+  overscroll-behavior: contain;
+}
 .modal-mask {
   position: fixed; inset: 0; background: var(--overlay); backdrop-filter: blur(4px);
   display: grid; place-items: center; z-index: 100;
@@ -3109,7 +3128,21 @@ button.st-nav-item.on,
 .pv-mobile-layer {
   position: fixed;
   inset: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  width: 100vw;
+  height: 100vh;
+  height: 100svh;
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
   overscroll-behavior: contain;
+}
+.pv-mobile-layer::backdrop {
+  background: transparent;
 }
 
 .pv-mobile-layer.is-collapsed {
