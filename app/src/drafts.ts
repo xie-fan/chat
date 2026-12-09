@@ -33,6 +33,24 @@ export interface DraftAiRefMsg {
   content: string;
 }
 
+export interface DraftAiReplyTarget {
+  id: string;
+  conversation_id: string;
+  seq: number;
+  sender_id: string;
+  sender_username: string;
+  sender_name: string;
+  content: string;
+  kind: string;
+}
+
+export interface DraftAiPendingAction {
+  kind: "ask_supervisor" | "summarize_selected";
+  mention_username: string;
+  items: DraftAiRefMsg[];
+  capped?: boolean;
+}
+
 export interface DraftAiContext {
   project_id?: string;
   identity_id?: string;
@@ -40,6 +58,10 @@ export interface DraftAiContext {
   thinking_level?: string;
   permission_policy?: "ask" | "auto_read" | "allow_all";
   referenced_messages?: DraftAiRefMsg[];
+  /** 群聊「问主管」回复主管消息时保留的回复目标，切换会话后可恢复直到成功送出或取消 */
+  reply_to?: DraftAiReplyTarget;
+  /** 群聊草稿接近字数上限时保留的待恢复目标/选集（单条问主管或批量 AI 总结） */
+  pending_action?: DraftAiPendingAction;
 }
 
 export interface DraftEntry {
@@ -80,6 +102,72 @@ function parseReuse(v: unknown): DraftReuse | undefined {
   };
 }
 
+function parseDraftAiRefMsgs(list: unknown): DraftAiRefMsg[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const seen = new Set<string>();
+  const out = list
+    .filter(
+      (m): m is DraftAiRefMsg =>
+        Boolean(m) &&
+        typeof m === "object" &&
+        typeof (m as DraftAiRefMsg).id === "string" &&
+        (m as DraftAiRefMsg).id.trim().length > 0 &&
+        !seen.has((m as DraftAiRefMsg).id.trim()) &&
+        (seen.add((m as DraftAiRefMsg).id.trim()), true),
+    )
+    .slice(0, 20)
+    .map((m) => ({
+      id: m.id.trim(),
+      sender_name: typeof m.sender_name === "string" ? m.sender_name : "",
+      content: typeof m.content === "string" ? m.content.slice(0, 400) : "",
+    }));
+  return out.length > 0 ? out : undefined;
+}
+
+function parseDraftAiReplyTarget(v: unknown): DraftAiReplyTarget | undefined {
+  const o = v as Partial<DraftAiReplyTarget> | null;
+  if (
+    !o ||
+    typeof o !== "object" ||
+    Array.isArray(o) ||
+    typeof o.id !== "string" ||
+    !o.id.trim() ||
+    typeof o.conversation_id !== "string" ||
+    !o.conversation_id.trim() ||
+    typeof o.sender_id !== "string" ||
+    !o.sender_id.trim()
+  ) {
+    return undefined;
+  }
+  return {
+    id: o.id.trim(),
+    conversation_id: o.conversation_id.trim(),
+    seq: typeof o.seq === "number" && Number.isFinite(o.seq) ? o.seq : 0,
+    sender_id: o.sender_id.trim(),
+    sender_username: typeof o.sender_username === "string" ? o.sender_username : "",
+    sender_name: typeof o.sender_name === "string" ? o.sender_name : "",
+    content: typeof o.content === "string" ? o.content.slice(0, 400) : "",
+    kind: typeof o.kind === "string" && o.kind.trim() ? o.kind.trim() : "text",
+  };
+}
+
+function parseDraftAiPendingAction(v: unknown): DraftAiPendingAction | undefined {
+  const o = v as Partial<DraftAiPendingAction> | null;
+  if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
+  if (o.kind !== "ask_supervisor" && o.kind !== "summarize_selected") return undefined;
+  const mention_username =
+    typeof o.mention_username === "string" ? o.mention_username.trim() : "";
+  if (!mention_username) return undefined;
+  const items = parseDraftAiRefMsgs(o.items);
+  if (!items || items.length === 0) return undefined;
+  return {
+    kind: o.kind,
+    mention_username,
+    items,
+    ...(o.capped === true ? { capped: true } : {}),
+  };
+}
+
 function parseDraftAi(v: unknown): DraftAiContext | undefined {
   const o = v as Partial<DraftAiContext> | null;
   if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
@@ -93,25 +181,9 @@ function parseDraftAi(v: unknown): DraftAiContext | undefined {
     o.permission_policy === "allow_all"
       ? o.permission_policy
       : undefined;
-  const seen = new Set<string>();
-  const referenced_messages = Array.isArray(o.referenced_messages)
-    ? o.referenced_messages
-        .filter(
-          (m): m is DraftAiRefMsg =>
-            Boolean(m) &&
-            typeof m === "object" &&
-            typeof (m as DraftAiRefMsg).id === "string" &&
-            (m as DraftAiRefMsg).id.trim().length > 0 &&
-            !seen.has((m as DraftAiRefMsg).id.trim()) &&
-            (seen.add((m as DraftAiRefMsg).id.trim()), true),
-        )
-        .slice(0, 20)
-        .map((m) => ({
-          id: m.id.trim(),
-          sender_name: typeof m.sender_name === "string" ? m.sender_name : "",
-          content: typeof m.content === "string" ? m.content.slice(0, 400) : "",
-        }))
-    : undefined;
+  const referenced_messages = parseDraftAiRefMsgs(o.referenced_messages);
+  const reply_to = parseDraftAiReplyTarget(o.reply_to);
+  const pending_action = parseDraftAiPendingAction(o.pending_action);
   const out: DraftAiContext = {};
   if (project_id) out.project_id = project_id;
   if (identity_id) out.identity_id = identity_id;
@@ -121,6 +193,8 @@ function parseDraftAi(v: unknown): DraftAiContext | undefined {
   if (referenced_messages && referenced_messages.length > 0) {
     out.referenced_messages = referenced_messages;
   }
+  if (reply_to) out.reply_to = reply_to;
+  if (pending_action) out.pending_action = pending_action;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -240,6 +314,8 @@ export type DraftAiPatch = Partial<{
   thinking_level: string | undefined;
   permission_policy: "ask" | "auto_read" | "allow_all" | undefined;
   referenced_messages: DraftAiRefMsg[] | undefined;
+  reply_to: DraftAiReplyTarget | undefined;
+  pending_action: DraftAiPendingAction | undefined;
 }>;
 
 function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext {
@@ -250,7 +326,9 @@ function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext 
         ai.model_override ||
         ai.thinking_level ||
         ai.permission_policy ||
-        (ai.referenced_messages && ai.referenced_messages.length > 0)),
+        (ai.referenced_messages && ai.referenced_messages.length > 0) ||
+        ai.reply_to ||
+        ai.pending_action),
   );
 }
 
@@ -296,6 +374,17 @@ export function mergeDraftAi(
       delete nextAi.referenced_messages;
     }
   }
+  if ("reply_to" in patch) {
+    if (patch.reply_to) nextAi.reply_to = patch.reply_to;
+    else delete nextAi.reply_to;
+  }
+  if ("pending_action" in patch) {
+    if (patch.pending_action && patch.pending_action.items.length > 0) {
+      nextAi.pending_action = patch.pending_action;
+    } else {
+      delete nextAi.pending_action;
+    }
+  }
   const next = { ...drafts };
   if (hasDraftAiFields(nextAi)) {
     next[convId] = { ...cur, ai: nextAi };
@@ -308,21 +397,31 @@ export function mergeDraftAi(
 }
 
 /**
- * 发送完成后基于最新草稿仅移除本次已发出的引用消息，
- * 保留发送期间新增的引用，且绝不覆盖权限、模型、项目、身份等已修改选项。
+ * 发送完成后基于最新草稿仅移除本次已发出的引用消息与回复目标，
+ * 保留发送期间新增的引用/回复，且绝不覆盖权限、模型、项目、身份等已修改选项。
  */
 export function clearSentAiRefs(
   drafts: Record<string, DraftEntry>,
   convId: string,
   sentIds: readonly string[],
+  sentReplyId?: string,
 ): Record<string, DraftEntry> {
-  if (sentIds.length === 0) return drafts;
   const cur = drafts[convId];
-  const curRefs = cur?.ai?.referenced_messages;
-  if (!cur?.ai || !curRefs || curRefs.length === 0) return drafts;
-  const remaining = unsentRefMsgs(curRefs, sentIds);
-  if (remaining.length === curRefs.length) return drafts;
-  return mergeDraftAi(drafts, convId, {
-    referenced_messages: remaining.length > 0 ? remaining : undefined,
-  });
+  if (!cur?.ai) return drafts;
+  const patch: DraftAiPatch = {};
+  let changed = false;
+  const curRefs = cur.ai.referenced_messages;
+  if (sentIds.length > 0 && curRefs && curRefs.length > 0) {
+    const remaining = unsentRefMsgs(curRefs, sentIds);
+    if (remaining.length !== curRefs.length) {
+      patch.referenced_messages = remaining.length > 0 ? remaining : undefined;
+      changed = true;
+    }
+  }
+  if (sentReplyId && cur.ai.reply_to?.id === sentReplyId) {
+    patch.reply_to = undefined;
+    changed = true;
+  }
+  if (!changed) return drafts;
+  return mergeDraftAi(drafts, convId, patch);
 }

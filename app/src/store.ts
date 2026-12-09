@@ -535,10 +535,14 @@ export function patchDraftAi(convId: string, patch: DraftAiPatch) {
   updateDrafts((d) => mergeDraftAi(d, convId, patch));
 }
 
-/** 发送完成后基于最新草稿仅清理本次发送快照中的引用消息，保留上传期间修改的其他 AI 选项与新引用 */
-export function clearDraftAiSentRefs(convId: string, sentIds: readonly string[]) {
-  if (sentIds.length === 0) return;
-  updateDrafts((d) => clearSentAiRefs(d, convId, sentIds));
+/** 发送完成后基于最新草稿仅清理本次发送快照中的引用消息与回复目标，保留上传期间修改的其他 AI 选项与新引用 */
+export function clearDraftAiSentRefs(
+  convId: string,
+  sentIds: readonly string[],
+  sentReplyId?: string,
+) {
+  if (sentIds.length === 0 && !sentReplyId) return;
+  updateDrafts((d) => clearSentAiRefs(d, convId, sentIds, sentReplyId));
 }
 
 /** 更新某会话草稿中的 AI 结构化选择（项目/身份/模型/思考/权限/引用消息） */
@@ -553,7 +557,9 @@ export function setDraftAi(convId: string, ai: DraftAiContext | null) {
           ai.model_override ||
           ai.thinking_level ||
           ai.permission_policy ||
-          (ai.referenced_messages && ai.referenced_messages.length > 0)),
+          (ai.referenced_messages && ai.referenced_messages.length > 0) ||
+          ai.reply_to ||
+          ai.pending_action),
     );
     if (hasAi && ai) {
       next[convId] = { ...cur, ai };

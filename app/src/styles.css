@@ -5330,6 +5330,27 @@ button.sup-diff-ln.is-quoteable:hover {
   color: var(--text-main);
 }
 
+.ai-pending-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 12px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 45%, var(--border-subtle));
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, var(--bg-panel));
+  font-size: 12px;
+  color: var(--text-main);
+}
+
+.ai-pending-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .ai-ref-text {
   min-width: 0;
   overflow: hidden;

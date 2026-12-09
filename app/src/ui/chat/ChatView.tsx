@@ -27,7 +27,15 @@ import { isLocalAcpHost, isLocalSupervisorDm } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
-import { unsentRefMsgs, unsentText, type DraftAiPatch, type DraftAiRefMsg, type DraftReuse } from "../../drafts";
+import {
+  unsentRefMsgs,
+  unsentText,
+  type DraftAiPatch,
+  type DraftAiPendingAction,
+  type DraftAiRefMsg,
+  type DraftAiReplyTarget,
+  type DraftReuse,
+} from "../../drafts";
 import { isLinuxDesktop, isManagedFileDrag, listenForNativeDrops, readNativeDropFile, takeNativeDropLink } from "../../fileDrop";
 import {
   REEDIT_WINDOW_MS,
@@ -186,10 +194,13 @@ import {
   MAX_CHAT_MESSAGE_CHARS,
   PERMISSION_OPTIONS,
   planAskSupervisorDraft,
+  planPendingAiAction,
   planSummarizeSelectedDraft,
   renderTemplateBody,
+  resolveDraftReplyTarget,
   resolveSlashReplacementRange,
   THINKING_OPTIONS,
+  toDraftAiReplyTarget,
   upsertPromptTemplate,
   type PromptTemplate,
   type SlashCommandItem,
@@ -537,6 +548,9 @@ export default function ChatView() {
   const [aiRefMsgs, setAiRefMsgs] = useState<DraftAiRefMsg[]>(() =>
     s.activeConv ? (getState().drafts[s.activeConv]?.ai?.referenced_messages ?? []) : [],
   );
+  const [pendingAiAction, setPendingAiAction] = useState<DraftAiPendingAction | null>(() =>
+    s.activeConv ? (getState().drafts[s.activeConv]?.ai?.pending_action ?? null) : null,
+  );
   // `/` 斜杠指令与模板库面板状态
   const [slash, setSlash] = useState<{ start: number; query: string } | null>(null);
   const [slashTab, setSlashTab] = useState<"templates" | "commands">("templates");
@@ -570,6 +584,7 @@ export default function ChatView() {
     setAiThinkingLevel(saved?.thinking_level ?? "");
     setAiPermissionPolicy(saved?.permission_policy ?? "");
     setAiRefMsgs(saved?.referenced_messages ?? []);
+    setPendingAiAction(saved?.pending_action ?? null);
     setSlash(null);
     setShowTemplates(false);
     setEditingTpl(null);
@@ -811,8 +826,13 @@ export default function ChatView() {
       draftBeforeEdit.current = "";
     }
     prevConv.current = conv?.id ?? null;
-    // 切换会话时退出回复/编辑态（目标属于旧会话）
-    setState({ replyingTo: null, editingMessage: null });
+    // 切换会话时退出编辑态，并从目标会话草稿恢复持久化的「回复主管」目标（避免超限依赖回复时切走丢失）
+    const savedReply = conv ? getState().drafts[conv.id]?.ai?.reply_to : undefined;
+    const restoredReply =
+      conv && savedReply
+        ? resolveDraftReplyTarget(savedReply, getState().messages[conv.id] ?? [])
+        : null;
+    setState({ replyingTo: restoredReply, editingMessage: null });
     setShowEmoji(false);
     setShowCode(false);
     setText(conv ? (getState().drafts[conv.id]?.text ?? "") : "");
@@ -1698,8 +1718,21 @@ export default function ChatView() {
 
   // ---------- 生命周期动作 ----------
 
+  const restoreDraftReplyForConv = (convId: string): MessageView | null => {
+    const savedReply = getState().drafts[convId]?.ai?.reply_to;
+    return savedReply
+      ? resolveDraftReplyTarget(savedReply, getState().messages[convId] ?? [])
+      : null;
+  };
+
+  const clearReplyTarget = () => {
+    setState({ replyingTo: null });
+    patchDraftAi(conv.id, { reply_to: undefined });
+  };
+
   const startReply = (m: MessageView) => {
     setState({ replyingTo: m, editingMessage: null });
+    patchDraftAi(conv.id, { reply_to: undefined });
     setMutErr(null);
     taRef.current?.focus();
   };
@@ -1715,7 +1748,7 @@ export default function ChatView() {
 
   const cancelEdit = () => {
     draftRevision.current++;
-    setState({ editingMessage: null });
+    setState({ editingMessage: null, replyingTo: restoreDraftReplyForConv(conv.id) });
     setText(draftBeforeEdit.current);
     draftBeforeEdit.current = "";
     setMutErr(null);
@@ -1767,7 +1800,12 @@ export default function ChatView() {
           ...st.messages,
           [conv.id]: upsertMessage(st.messages[conv.id] ?? [], updated),
         },
-        ...(own ? { editingMessage: null } : {}),
+        ...(own
+          ? {
+              editingMessage: null,
+              replyingTo: restoreDraftReplyForConv(conv.id),
+            }
+          : {}),
       }));
       if (own) {
         editSubmission.current = null;
@@ -1859,6 +1897,8 @@ export default function ChatView() {
     thinkingLevel?: string;
     permissionPolicy?: "" | "ask" | "auto_read" | "allow_all";
     refMsgs?: DraftAiRefMsg[];
+    replyTo?: DraftAiReplyTarget | null;
+    pendingAction?: DraftAiPendingAction | null;
   }) => {
     const nextPatch: DraftAiPatch = {};
     if ("projectId" in patch) nextPatch.project_id = patch.projectId?.trim() || undefined;
@@ -1868,6 +1908,12 @@ export default function ChatView() {
     if ("permissionPolicy" in patch) nextPatch.permission_policy = patch.permissionPolicy || undefined;
     if ("refMsgs" in patch) {
       nextPatch.referenced_messages = patch.refMsgs && patch.refMsgs.length > 0 ? patch.refMsgs : undefined;
+    }
+    if ("replyTo" in patch) {
+      nextPatch.reply_to = patch.replyTo ?? undefined;
+    }
+    if ("pendingAction" in patch) {
+      nextPatch.pending_action = patch.pendingAction ?? undefined;
     }
     patchDraftAi(conv.id, nextPatch);
   };
@@ -1910,6 +1956,13 @@ export default function ChatView() {
       planned.mentionOmittedForLimit &&
       groupMentionUsername
     ) {
+      const pending: DraftAiPendingAction = {
+        kind: "ask_supervisor",
+        mention_username: groupMentionUsername,
+        items: refItems,
+      };
+      setPendingAiAction(pending);
+      syncAiDraft({ pendingAction: pending });
       if (wasEditing) {
         draftRevision.current++;
         draftBeforeEdit.current = "";
@@ -1918,23 +1971,31 @@ export default function ChatView() {
         setDraft(conv.id, base);
       }
       showHint(
-        `草稿接近 ${MAX_CHAT_MESSAGE_CHARS} 字上限，无法添加 @${groupMentionUsername} 唤醒主管，请先删减至少 ${planned.charsNeeded} 字后重试`,
+        `草稿接近 ${MAX_CHAT_MESSAGE_CHARS} 字上限，无法添加 @${groupMentionUsername} 唤醒主管，已保留目标消息，请先删减至少 ${planned.charsNeeded} 字后继续`,
       );
       setSlash(null);
       setShowTemplates(false);
       window.requestAnimationFrame(() => taRef.current?.focus());
       return;
     }
+    setPendingAiAction(null);
     setAiRefMsgs(refItems);
-    syncAiDraft({ refMsgs: refItems });
     if (wasEditing) {
       draftRevision.current++;
       draftBeforeEdit.current = "";
     }
     if (conv.kind === "group" && supIsAuthor) {
+      syncAiDraft({
+        refMsgs: refItems,
+        replyTo: toDraftAiReplyTarget(m),
+        pendingAction: null,
+      });
       setState({ replyingTo: m, editingMessage: null });
-    } else if (wasEditing) {
-      setState({ editingMessage: null });
+    } else {
+      syncAiDraft({ refMsgs: refItems, pendingAction: null });
+      if (wasEditing) {
+        setState({ editingMessage: null });
+      }
     }
     setText(planned.text);
     setDraft(conv.id, planned.text);
@@ -1952,6 +2013,11 @@ export default function ChatView() {
       .filter((x): x is MessageView => Boolean(x));
     const { items, capped } = capReferencedMessages(selectedMsgs, MAX_AI_REFERENCED_MESSAGES);
     if (items.length === 0) return;
+    const refItems: DraftAiRefMsg[] = items.map((x) => ({
+      id: x.id,
+      sender_name: x.sender_name,
+      content: x.content.slice(0, 400),
+    }));
     const wasEditing = Boolean(getState().editingMessage);
     const base = wasEditing ? draftBeforeEdit.current : text;
     const groupMentionUsername =
@@ -1964,25 +2030,29 @@ export default function ChatView() {
       setState({ editingMessage: null });
     }
     if (conv.kind === "group" && planned.mentionOmittedForLimit && groupMentionUsername) {
+      const pending: DraftAiPendingAction = {
+        kind: "summarize_selected",
+        mention_username: groupMentionUsername,
+        items: refItems,
+        ...(capped ? { capped: true } : {}),
+      };
+      setPendingAiAction(pending);
+      syncAiDraft({ pendingAction: pending });
       if (wasEditing) {
         setText(base);
         setDraft(conv.id, base);
       }
       showHint(
-        `草稿接近 ${MAX_CHAT_MESSAGE_CHARS} 字上限，无法添加 @${groupMentionUsername} 唤醒主管，请先删减至少 ${planned.charsNeeded} 字后重试`,
+        `草稿接近 ${MAX_CHAT_MESSAGE_CHARS} 字上限，无法添加 @${groupMentionUsername} 唤醒主管，已保留 ${refItems.length} 条选中消息，删减至少 ${planned.charsNeeded} 字后可继续总结`,
       );
       setSlash(null);
       setShowTemplates(false);
       window.requestAnimationFrame(() => taRef.current?.focus());
       return;
     }
-    const refItems: DraftAiRefMsg[] = items.map((x) => ({
-      id: x.id,
-      sender_name: x.sender_name,
-      content: x.content.slice(0, 400),
-    }));
+    setPendingAiAction(null);
     setAiRefMsgs(refItems);
-    syncAiDraft({ refMsgs: refItems });
+    syncAiDraft({ refMsgs: refItems, pendingAction: null });
     const preservedDraft = Boolean(base.trim());
     setText(planned.text);
     setDraft(conv.id, planned.text);
@@ -1998,6 +2068,52 @@ export default function ChatView() {
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
+  const applyPendingAiAction = () => {
+    if (!pendingAiAction || !activeConvHasSupervisor || readonly) return;
+    const planned = planPendingAiAction(pendingAiAction, text);
+    if (conv.kind === "group" && planned.mentionOmittedForLimit) {
+      showHint(
+        `还需删减至少 ${planned.charsNeeded} 字才能添加 @${pendingAiAction.mention_username} 唤醒主管`,
+      );
+      window.requestAnimationFrame(() => taRef.current?.focus());
+      return;
+    }
+    const items = pendingAiAction.items;
+    const preservedDraft = Boolean(text.trim());
+    setAiRefMsgs(items);
+    setPendingAiAction(null);
+    syncAiDraft({ refMsgs: items, pendingAction: null });
+    setText(planned.text);
+    setDraft(conv.id, planned.text);
+    if (pendingAiAction.kind === "summarize_selected") {
+      if (preservedDraft) {
+        showHint(
+          pendingAiAction.capped
+            ? `最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息，已附加引用并保留原草稿`
+            : `已附加 ${items.length} 条引用消息并保留原草稿`,
+        );
+      } else if (pendingAiAction.capped) {
+        showHint(`最多引用前 ${MAX_AI_REFERENCED_MESSAGES} 条消息以保护上下文长度`);
+      }
+    }
+    setSlash(null);
+    setShowTemplates(false);
+    window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
+  const restorePendingSelection = () => {
+    if (!pendingAiAction || pendingAiAction.kind !== "summarize_selected") return;
+    setMs({
+      convId: conv.id,
+      ids: new Set(pendingAiAction.items.map((x) => x.id)),
+    });
+  };
+
+  const cancelPendingAiAction = () => {
+    setPendingAiAction(null);
+    syncAiDraft({ pendingAction: null });
   };
 
   const insertTemplatePrompt = (tpl: PromptTemplate, replaceSlashRange?: { start: number; end: number }) => {
@@ -2098,6 +2214,7 @@ export default function ChatView() {
     const sentFiles = pendingFiles;
     const sentRefIds = aiRefMsgs.map((m) => m.id);
     const rt0 = s.replyingTo;
+    const sentReplyId = rt0?.id;
     const aiCtx = buildCurrentAiContext();
   const still = () => gen === session() && getState().activeConv === conv.id;
     try {
@@ -2114,7 +2231,7 @@ export default function ChatView() {
         };
         sendChat(conv.id, t, attView, rt0 ?? undefined, true, { aiContext: aiCtx });
         setDraft(conv.id, "");
-        clearDraftAiSentRefs(conv.id, sentRefIds);
+        clearDraftAiSentRefs(conv.id, sentRefIds, sentReplyId);
         if (still()) {
           setText("");
           setAc(null);
@@ -2164,7 +2281,7 @@ export default function ChatView() {
       if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, { aiContext: aiCtx });
       const draft = getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
-      clearDraftAiSentRefs(conv.id, sentRefIds);
+      clearDraftAiSentRefs(conv.id, sentRefIds, sentReplyId);
       if (getState().replyingTo === rt0) setState({ replyingTo: null });
       if (still()) {
         setText((cur) => unsentText(cur, sentText));
@@ -3411,7 +3528,7 @@ export default function ChatView() {
                   className="icon-btn"
                   title="取消回复"
                   aria-label="取消回复"
-                  onClick={() => setState({ replyingTo: null })}
+                  onClick={clearReplyTarget}
                 >
                   ✕
                 </button>
@@ -3759,6 +3876,54 @@ export default function ChatView() {
                 )}
               </div>
             )}
+            {activeConvHasSupervisor && pendingAiAction && !s.editingMessage && (() => {
+              const pendingPlan = planPendingAiAction(pendingAiAction, text);
+              const isBatch = pendingAiAction.kind === "summarize_selected";
+              return (
+                <div className="ai-pending-bar" data-testid="ai-pending-bar">
+                  <span className="ai-ref-text">
+                    {pendingPlan.mentionOmittedForLimit
+                      ? isBatch
+                        ? `待「AI 总结」已保留 ${pendingAiAction.items.length} 条消息 · 还需删减 ${pendingPlan.charsNeeded} 字以添加 @${pendingAiAction.mention_username}`
+                        : `待「问主管」已保留目标消息 · 还需删减 ${pendingPlan.charsNeeded} 字以添加 @${pendingAiAction.mention_username}`
+                      : isBatch
+                        ? `已保留 ${pendingAiAction.items.length} 条待总结消息，现可添加 @${pendingAiAction.mention_username}`
+                        : `已保留目标消息，现可添加 @${pendingAiAction.mention_username}`}
+                  </span>
+                  <span className="ai-pending-actions">
+                    <button
+                      type="button"
+                      className="btn-xs primary"
+                      data-testid="ai-pending-apply"
+                      disabled={pendingPlan.mentionOmittedForLimit}
+                      onClick={applyPendingAiAction}
+                    >
+                      {isBatch ? "继续 AI 总结" : "继续问主管"}
+                    </button>
+                    {isBatch && (
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        data-testid="ai-pending-reselect"
+                        onClick={restorePendingSelection}
+                      >
+                        返回多选
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      data-testid="ai-pending-cancel"
+                      title="取消待处理操作"
+                      aria-label="取消待处理操作"
+                      onClick={cancelPendingAiAction}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                </div>
+              );
+            })()}
             {activeConvHasSupervisor && aiRefMsgs.length > 0 && (
               <div className="ai-ref-bar" data-testid="ai-ref-bar">
                 <span className="ai-ref-text">
@@ -3940,7 +4105,7 @@ export default function ChatView() {
                     } else if (ac) setAc(null);
                     else if (emojiPick) setEmojiPick(null);
                     else if (s.editingMessage) cancelEdit();
-                    else if (s.replyingTo) setState({ replyingTo: null });
+                    else if (s.replyingTo) clearReplyTarget();
                   }
                 }}
                 rows={3}

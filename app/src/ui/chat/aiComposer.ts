@@ -1,4 +1,5 @@
 import type { AiContext, MessageView } from "../../types";
+import type { DraftAiPendingAction, DraftAiReplyTarget } from "../../drafts";
 
 export const MAX_AI_REFERENCED_MESSAGES = 20;
 
@@ -477,4 +478,74 @@ export function buildSummarizeSelectedDraft(
   maxChars = MAX_CHAT_MESSAGE_CHARS,
 ): string {
   return planSummarizeSelectedDraft(base, count, mentionUsername, maxChars).text;
+}
+
+export function toDraftAiReplyTarget(m: MessageView): DraftAiReplyTarget {
+  return {
+    id: m.id,
+    conversation_id: m.conversation_id,
+    seq: m.seq,
+    sender_id: m.sender_id,
+    sender_username: m.sender_username,
+    sender_name: m.sender_name,
+    content: m.content.slice(0, 400),
+    kind: m.kind,
+  };
+}
+
+/**
+ * 切回会话时从草稿恢复「回复主管」目标：
+ * 优先复用已加载列表中的实时消息对象，若该消息尚未在当前分页中加载，则用快照构造可发送的最小 MessageView。
+ */
+export function resolveDraftReplyTarget(
+  saved: DraftAiReplyTarget,
+  loadedMsgs: readonly MessageView[],
+): MessageView {
+  const live = loadedMsgs.find((m) => m.id === saved.id);
+  if (live) return live;
+  return {
+    id: saved.id,
+    conversation_id: saved.conversation_id,
+    seq: saved.seq,
+    sender_id: saved.sender_id,
+    sender_username: saved.sender_username,
+    sender_name: saved.sender_name,
+    content: saved.content,
+    kind: saved.kind,
+    attachment: null,
+    mentions: [],
+    reply_to_id: null,
+    reply_to_preview: null,
+    edited_at: null,
+    edit_version: 0,
+    deleted_at: null,
+    reactions: [],
+    created_at: "",
+    sender_avatar_version: 0,
+    sender_has_avatar: false,
+    forwarded_from: null,
+    recalled_by: null,
+    recalled_by_name: null,
+    ai_context: null,
+  };
+}
+
+/**
+ * 针对因字数上限暂存的群聊 AI 入口（单条「问主管」/ 批量「AI 总结」），
+ * 按当前草稿实时重新评估是否已腾出 `@主管 ` 空间。
+ */
+export function planPendingAiAction(
+  action: DraftAiPendingAction,
+  currentDraft: string,
+  maxChars = MAX_CHAT_MESSAGE_CHARS,
+): SupervisorDraftResult {
+  if (action.kind === "ask_supervisor") {
+    return planAskSupervisorDraft(currentDraft, action.mention_username, maxChars);
+  }
+  return planSummarizeSelectedDraft(
+    currentDraft,
+    action.items.length,
+    action.mention_username,
+    maxChars,
+  );
 }

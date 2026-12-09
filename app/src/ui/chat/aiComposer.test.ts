@@ -16,10 +16,13 @@ import {
   hasExactMention,
   loadPromptTemplates,
   planAskSupervisorDraft,
+  planPendingAiAction,
   planSummarizeSelectedDraft,
   promptTemplatesKey,
   renderTemplateBody,
+  resolveDraftReplyTarget,
   resolveSlashReplacementRange,
+  toDraftAiReplyTarget,
   upsertPromptTemplate,
 } from "./aiComposer";
 import { memStorage } from "../../testStorage";
@@ -335,6 +338,60 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       text: overByOneWithSpaces,
       mentionOmittedForLimit: true,
       charsNeeded: 1,
+    });
+  });
+
+  it("toDraftAiReplyTarget & resolveDraftReplyTarget recover supervisor reply target across conv switches", () => {
+    const supMsg = makeMsg("sup-m1", {
+      conversation_id: "g1",
+      seq: 18,
+      sender_id: "sup-1",
+      sender_username: "supervisor_bot",
+      sender_name: "架构主管",
+      content: "请核对并发锁",
+    });
+    const saved = toDraftAiReplyTarget(supMsg);
+    // 切回会话且该消息在已加载列表中：直接复用实时对象
+    const updatedLive = { ...supMsg, content: "请核对并发锁（已编辑）" };
+    expect(resolveDraftReplyTarget(saved, [updatedLive])).toBe(updatedLive);
+    // 切回会话但该历史消息尚未加载在当前页：仍能还原可发送的回复目标
+    const fallback = resolveDraftReplyTarget(saved, []);
+    expect(fallback.id).toBe("sup-m1");
+    expect(fallback.conversation_id).toBe("g1");
+    expect(fallback.sender_id).toBe("sup-1");
+    expect(fallback.sender_name).toBe("架构主管");
+    expect(fallback.content).toBe("请核对并发锁");
+  });
+
+  it("planPendingAiAction tracks remaining chars until user trims draft and can apply preserved selection", () => {
+    const pendingBatch = {
+      kind: "summarize_selected" as const,
+      mention_username: "supervisor_bot",
+      items: [
+        { id: "m1", sender_name: "Alice", content: "消息 1" },
+        { id: "m2", sender_name: "Bob", content: "消息 2" },
+      ],
+    };
+    const overDraft = "x".repeat(MAX_CHAT_MESSAGE_CHARS - 2);
+    const blocked = planPendingAiAction(pendingBatch, overDraft);
+    expect(blocked.mentionOmittedForLimit).toBe(true);
+    expect(blocked.charsNeeded).toBe("@supervisor_bot ".length - 2);
+
+    // 用户删减足够字数后，无需重新多选即可直接恢复应用
+    const trimmedDraft = "x".repeat(MAX_CHAT_MESSAGE_CHARS - "@supervisor_bot ".length);
+    const ready = planPendingAiAction(pendingBatch, trimmedDraft);
+    expect(ready).toEqual({
+      text: `@supervisor_bot ${trimmedDraft}`,
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+
+    // 若用户清空了草稿，继续应用会直接生成默认总结提示
+    const emptyReady = planPendingAiAction(pendingBatch, "");
+    expect(emptyReady).toEqual({
+      text: "@supervisor_bot 请总结以上 2 条消息的核心结论、关键风险与后续待办。",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
     });
   });
 });

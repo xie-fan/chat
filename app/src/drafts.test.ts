@@ -231,4 +231,54 @@ describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
     const onlyRef = mergeDraftAi({}, "c2", { referenced_messages: [m1] });
     expect(clearSentAiRefs(onlyRef, "c2", ["m1"])).toEqual({});
   });
+
+  it("reply_to 与 pending_action 随草稿持久化并在发送或取消后精确清理", () => {
+    const st = memStorage();
+    const replyTarget = {
+      id: "sup-m1",
+      conversation_id: "g1",
+      seq: 42,
+      sender_id: "sup-u1",
+      sender_username: "supervisor_bot",
+      sender_name: "架构主管",
+      content: "上一轮分析结论",
+      kind: "text",
+    };
+    const pendingBatch = {
+      kind: "summarize_selected" as const,
+      mention_username: "supervisor_bot",
+      items: [
+        { id: "m1", sender_name: "Alice", content: "第一条" },
+        { id: "m2", sender_name: "Bob", content: "第二条" },
+      ],
+      capped: true,
+    };
+
+    let drafts = mergeDraftAi({}, "g1", {
+      reply_to: replyTarget,
+      referenced_messages: [{ id: "sup-m1", sender_name: "架构主管", content: "上一轮分析结论" }],
+      pending_action: pendingBatch,
+    });
+    writeDrafts(st, A, "u1", drafts);
+    const reloaded = readDrafts(st, A, "u1");
+    expect(reloaded.g1?.ai?.reply_to).toEqual(replyTarget);
+    expect(reloaded.g1?.ai?.pending_action).toEqual(pendingBatch);
+
+    // 发送完成后仅清理本次发出的引用与 reply_to，不影响尚未取消的 pending_action
+    const afterSend = clearSentAiRefs(reloaded, "g1", ["sup-m1"], "sup-m1");
+    expect(afterSend.g1?.ai?.reply_to).toBeUndefined();
+    expect(afterSend.g1?.ai?.referenced_messages).toBeUndefined();
+    expect(afterSend.g1?.ai?.pending_action).toEqual(pendingBatch);
+
+    // 上传期间若切换成回复另一条消息 sup-m2，旧发送完成不得清掉新的 reply_to
+    const withNewReply = mergeDraftAi(reloaded, "g1", {
+      reply_to: { ...replyTarget, id: "sup-m2", seq: 43 },
+    });
+    const afterOldSend = clearSentAiRefs(withNewReply, "g1", ["sup-m1"], "sup-m1");
+    expect(afterOldSend.g1?.ai?.reply_to?.id).toBe("sup-m2");
+
+    // 取消 pending_action 后若无其他字段则清理整条空草稿
+    const cleared = mergeDraftAi(afterSend, "g1", { pending_action: undefined });
+    expect(cleared).toEqual({});
+  });
 });
