@@ -11,6 +11,7 @@ import type {
   PendingReplyView,
   ScanRoot,
   SubagentIdentity,
+  SubagentRunStatus,
   SubagentRunView,
   SupervisorActivityState,
   SupervisorApprovalView,
@@ -24,6 +25,11 @@ export const MAX_DIRECT_TURN_SESSIONS = 30;
 export const MAX_TURNS_PER_DIRECT_SESSION = 400;
 export const MAX_BRAIN_EVENT_RUNS = 50;
 export const MAX_EVENTS_PER_BRAIN_RUN = 400;
+export const MAX_EVICTED_BRAIN_RUN_META = 200;
+
+export function isActiveSubagentStatus(status: SubagentRunStatus | string): boolean {
+  return status === "pending" || status === "running" || status === "waiting_approval";
+}
 
 export interface SupervisorState {
   /** Machine Supervisor Agent (ADR-003 Host-First) */
@@ -80,6 +86,27 @@ export const brainEventRecency: string[] = [];
 let activeSubagentRunId: string | null = null;
 let activeDirectSessionId: string | null = null;
 let activeBrainRunIds: Set<string> = new Set();
+const evictedBrainRunMeta = new Map<string, BrainRunView>();
+
+export function cacheEvictedBrainRun(run: BrainRunView): void {
+  if (evictedBrainRunMeta.has(run.id)) {
+    evictedBrainRunMeta.delete(run.id);
+  }
+  evictedBrainRunMeta.set(run.id, run);
+  while (evictedBrainRunMeta.size > MAX_EVICTED_BRAIN_RUN_META) {
+    const oldestKey = evictedBrainRunMeta.keys().next().value;
+    if (oldestKey === undefined) break;
+    evictedBrainRunMeta.delete(oldestKey);
+  }
+}
+
+export function getEvictedBrainRun(runId: string): BrainRunView | undefined {
+  return evictedBrainRunMeta.get(runId);
+}
+
+export function dropEvictedBrainRun(runId: string): void {
+  evictedBrainRunMeta.delete(runId);
+}
 
 export function setActiveSubagentRunId(runId: string | null): void {
   activeSubagentRunId = runId;
@@ -126,6 +153,7 @@ export function resetTurnRecency(): void {
   activeSubagentRunId = null;
   activeDirectSessionId = null;
   activeBrainRunIds = new Set();
+  evictedBrainRunMeta.clear();
 }
 
 /**

@@ -7,6 +7,7 @@ import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache"
 import type {
   AcpTurn,
   BrainEventView,
+  BrainRunView,
   HostGrantView,
   MessageView,
   SupervisorApprovalView,
@@ -81,15 +82,19 @@ import {
   applySubagentStreamEvent,
   applySupervisorActivity,
   brainEventRecency,
+  cacheEvictedBrainRun,
   clearSupervisorActivity,
   createSupervisorSlice,
   directTurnRecency,
+  dropEvictedBrainRun,
   enforceBrainRunsCap,
   enforceTurnMapCap,
   getActiveBrainRunIds,
   getActiveDirectSessionId,
   getActiveSubagentRunId,
+  getEvictedBrainRun,
   initialSupervisorState,
+  isActiveSubagentStatus,
   MAX_BRAIN_EVENT_RUNS,
   MAX_DIRECT_TURN_SESSIONS,
   MAX_EVENTS_PER_BRAIN_RUN,
@@ -307,17 +312,25 @@ function transformPatch(
   }
 
   // 5. Enforce bounded eviction caps on `brainEvents` & `brainRuns` in tandem
-  //    (preserving active/viewed/explicitly-fetched runs so UI never shows a stale run row
-  //    whose "执行步骤" events were evicted).
+  //    (preserving active/viewed/explicitly-fetched runs and parent runs with active
+  //    child subagentRuns so UI never loses live subagent progress or shows a stale
+  //    run row whose "执行步骤" events were evicted).
   if (nextPatch.brainEvents !== undefined || nextPatch.brainRuns !== undefined) {
     const protectedIds = new Set<string>(getActiveBrainRunIds());
     if (opts?.preserveBrainRunId) protectedIds.add(opts.preserveBrainRunId);
+    const currentSubagentRuns = nextPatch.subagentRuns ?? prev.subagentRuns;
+    for (const sr of currentSubagentRuns) {
+      if (sr.brain_run_id && isActiveSubagentStatus(sr.status)) {
+        protectedIds.add(sr.brain_run_id);
+      }
+    }
 
     if (nextPatch.brainRuns !== undefined) {
       const prevById = new Map(prev.brainRuns.map((r) => [r.id, r]));
       // Iterate tail-to-head because `brainRuns` is ordered newest-first.
       for (let i = nextPatch.brainRuns.length - 1; i >= 0; i--) {
         const r = nextPatch.brainRuns[i];
+        dropEvictedBrainRun(r.id);
         if (prevById.get(r.id) !== r) {
           touchTurnRecency(brainEventRecency, r.id);
         }
@@ -351,10 +364,13 @@ function transformPatch(
     }
 
     const baseBrainRuns = nextPatch.brainRuns ?? prev.brainRuns;
-    let nextBrainRuns =
-      evictedBrainIds.size > 0
-        ? baseBrainRuns.filter((r) => !evictedBrainIds.has(r.id))
-        : baseBrainRuns;
+    let nextBrainRuns = baseBrainRuns;
+    if (evictedBrainIds.size > 0) {
+      for (const r of baseBrainRuns) {
+        if (evictedBrainIds.has(r.id)) cacheEvictedBrainRun(r);
+      }
+      nextBrainRuns = baseBrainRuns.filter((r) => !evictedBrainIds.has(r.id));
+    }
 
     if (nextBrainRuns.length > MAX_BRAIN_EVENT_RUNS) {
       const cappedRuns = enforceBrainRunsCap(
@@ -366,7 +382,10 @@ function transformPatch(
       if (cappedRuns !== nextBrainRuns) {
         const keptRunIds = new Set(cappedRuns.map((r) => r.id));
         for (const r of nextBrainRuns) {
-          if (!keptRunIds.has(r.id)) evictedBrainIds.add(r.id);
+          if (!keptRunIds.has(r.id)) {
+            evictedBrainIds.add(r.id);
+            cacheEvictedBrainRun(r);
+          }
         }
         nextBrainRuns = cappedRuns;
       }
@@ -1048,7 +1067,25 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
       const cur = s.brainEvents[ev.run_id] ?? [];
       if (cur.some((e) => e.id === ev.event.id && e.seq === ev.event.seq)) return {};
       const next = [...cur, ev.event].sort((a, b) => a.seq - b.seq);
-      return { brainEvents: { ...s.brainEvents, [ev.run_id]: next } };
+      const patch: Partial<AppState> = {
+        brainEvents: { ...s.brainEvents, [ev.run_id]: next },
+      };
+      if (!s.brainRuns.some((r) => r.id === ev.run_id)) {
+        const restored = getEvictedBrainRun(ev.run_id);
+        const runRow: BrainRunView = restored ?? {
+          id: ev.run_id,
+          conversation_id: ev.conversation_id || ev.event.conversation_id,
+          trigger_kind: "subagent_done",
+          status: "completed",
+          resumed: false,
+          model: "",
+          thinking_requested: "",
+          thinking_actual: "",
+          started_at: ev.event.created_at || new Date().toISOString(),
+        };
+        patch.brainRuns = upsertById(s.brainRuns, runRow, false);
+      }
+      return patch;
     }
     case "approval_created":
     case "approval_updated": {

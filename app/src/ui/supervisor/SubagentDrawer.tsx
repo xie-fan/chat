@@ -449,15 +449,34 @@ export default function SubagentDrawer({
 
   // 合并 store 中实时推送的本地 brainRuns
   const mergedBrainRuns = useMemo(() => {
+    const mergeEvents = (
+      fetched?: BrainRunDetailView["events"],
+      live?: BrainRunDetailView["events"],
+    ) => {
+      if (!live?.length) return fetched ?? [];
+      if (!fetched?.length) return live;
+      const merged = [...fetched];
+      for (const ev of live) {
+        if (!merged.some((e) => e.id === ev.id && e.seq === ev.seq)) {
+          merged.push(ev);
+        }
+      }
+      return merged.sort((a, b) => a.seq - b.seq);
+    };
     const map = new Map<string, BrainRunDetailView>();
-    for (const r of brainRuns) map.set(r.id, r);
+    for (const r of brainRuns) {
+      map.set(r.id, {
+        ...r,
+        events: mergeEvents(r.events, s.brainEvents[r.id]),
+      });
+    }
     for (const r of s.brainRuns) {
       if (conversationId && r.conversation_id !== conversationId) continue;
       const prev = map.get(r.id);
+      const isFallback = !r.model && !r.thinking_requested && !r.thinking_actual && !r.finished_at;
       map.set(r.id, {
-        ...prev,
-        ...r,
-        events: s.brainEvents[r.id] ?? prev?.events ?? [],
+        ...(isFallback && prev ? { ...r, ...prev } : { ...prev, ...r }),
+        events: mergeEvents(prev?.events, s.brainEvents[r.id]),
       });
     }
     return Array.from(map.values()).sort(

@@ -44,6 +44,7 @@ import type {
   ConversationView,
   MessageView,
   PendingReplyView,
+  SubagentRunView,
   SupervisorApprovalView,
 } from "../types";
 import Avatar from "../ui/Avatar";
@@ -1021,6 +1022,146 @@ describe("bounded eviction caps", () => {
     expect(getState().brainRuns.some((r) => r.id === "brain-3")).toBe(false);
     expect(getState().brainRuns.some((r) => r.id === "brain-1")).toBe(true);
     expect(getState().brainEvents["brain-1"]).toHaveLength(1);
+  });
+
+  it("protects parent brainRuns with active subagentRuns and restores evicted brainRuns on late brain_event", () => {
+    const makeBrainRun = (id: string, idx: number): BrainRunView => ({
+      id,
+      conversation_id: "c1",
+      trigger_kind: "chat_message",
+      status: "completed",
+      resumed: false,
+      model: `model-${idx}`,
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      started_at: new Date(1_700_000_000_000 + idx * 1000).toISOString(),
+      finished_at: new Date(1_700_000_000_500 + idx * 1000).toISOString(),
+    });
+
+    const makeSubagentRun = (
+      id: string,
+      brainRunId: string,
+      status: SubagentRunView["status"],
+    ): SubagentRunView => ({
+      id,
+      conversation_id: "c1",
+      brain_run_id: brainRunId,
+      identity_name: "coder",
+      agent_name: "claude",
+      preset: "default",
+      project_name: "chat",
+      cwd: "/tmp/chat",
+      mode: "write",
+      use_worktree: false,
+      title: "background task",
+      prompt: "do work",
+      model: "claude-sonnet",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      status,
+      started_at: new Date(1_700_000_000_000).toISOString(),
+      updated_at: new Date(1_700_000_000_000).toISOString(),
+    });
+
+    // Seed 50 completed brainRuns + brainEvents, with brain-0 owning an active child subagentRun.
+    const runs: BrainRunView[] = [];
+    const events: Record<string, BrainEventView[]> = {};
+    for (let i = 0; i < MAX_BRAIN_EVENT_RUNS; i++) {
+      runs.unshift(makeBrainRun(`brain-${i}`, i));
+      events[`brain-${i}`] = [makeBrainEvent(`brain-${i}`, 1)];
+    }
+    setState({
+      brainRuns: runs,
+      brainEvents: events,
+      subagentRuns: [makeSubagentRun("sub-1", "brain-0", "running")],
+    });
+
+    // 51st run arrives: brain-0 is protected by its active child subagent, so brain-1 is evicted instead.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_run_upserted",
+        run: makeBrainRun("brain-50", 50),
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-50",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-50", 1),
+      }),
+    );
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(getState().brainRuns.some((r) => r.id === "brain-0")).toBe(true);
+    expect(getState().brainEvents["brain-0"]).toHaveLength(1);
+    expect(getState().brainRuns.some((r) => r.id === "brain-1")).toBe(false);
+    expect(getState().brainEvents["brain-1"]).toBeUndefined();
+
+    // Late subagent progress brain_event arrives for already-evicted brain-1 (no brain_run_upserted):
+    // brain-1's original metadata must be restored into brainRuns alongside its new event,
+    // while keeping brainRuns and brainEvents strictly bounded at MAX_BRAIN_EVENT_RUNS.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-1",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-1", 2),
+      }),
+    );
+    const restored = getState().brainRuns.find((r) => r.id === "brain-1");
+    expect(restored).toBeDefined();
+    expect(restored?.model).toBe("model-1");
+    expect(restored?.trigger_kind).toBe("chat_message");
+    expect(getState().brainEvents["brain-1"]).toHaveLength(1);
+    expect(getState().brainEvents["brain-1"][0].seq).toBe(2);
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(Object.keys(getState().brainEvents)).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    // brain-0 is still protected by its active child subagent.
+    expect(getState().brainRuns.some((r) => r.id === "brain-0")).toBe(true);
+    expect(getState().brainRuns.some((r) => r.id === "brain-2")).toBe(false);
+
+    // Late brain_event for a run never seen in brainRuns (e.g. older than fetched 40-run window):
+    // synthesizes a fallback BrainRunView so the event is not orphaned, still bounded at 50.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-ancient",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-ancient", 9),
+      }),
+    );
+    const fallback = getState().brainRuns.find((r) => r.id === "brain-ancient");
+    expect(fallback).toBeDefined();
+    expect(fallback?.conversation_id).toBe("c1");
+    expect(getState().brainEvents["brain-ancient"]).toHaveLength(1);
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+    expect(Object.keys(getState().brainEvents)).toHaveLength(MAX_BRAIN_EVENT_RUNS);
+
+    // Once sub-1 finishes (terminal status), brain-0 is no longer protected and can be evicted
+    // when newer runs arrive, preventing unbounded retention.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_upserted",
+        run: makeSubagentRun("sub-1", "brain-0", "completed"),
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_run_upserted",
+        run: makeBrainRun("brain-51", 51),
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "brain_event",
+        run_id: "brain-51",
+        conversation_id: "c1",
+        event: makeBrainEvent("brain-51", 1),
+      }),
+    );
+    expect(getState().brainRuns.some((r) => r.id === "brain-0")).toBe(false);
+    expect(getState().brainEvents["brain-0"]).toBeUndefined();
+    expect(getState().brainRuns).toHaveLength(MAX_BRAIN_EVENT_RUNS);
   });
 });
 
