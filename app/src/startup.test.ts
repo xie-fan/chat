@@ -1170,3 +1170,169 @@ it("rejects mid-deploy skew when v2 manifest arrives before v2 HTML (unchanged a
   expect(body).toContain("--bg:#f8fafc");
   expect(body).not.toContain("--bg:#ffffff");
 });
+
+it("preserves v1 release cache during byte-changed sw.js install + activate when 2 window clients are open, and evicts once only 1 client remains", async () => {
+  const v1Manifest = {
+    version: "1111eeee1111eeee",
+    precache: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+    assets: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+  };
+  const v2Manifest = {
+    version: "2222ffff2222ffff",
+    precache: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+    assets: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+  };
+
+  // Seed shared CacheStorage with an already-installed v1 release cache and active pointer
+  const v1Store = new Map<string, Response>([
+    [
+      "https://chat.test/index.html",
+      new Response(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v1.js"></script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      ),
+    ],
+    [
+      "https://chat.test/",
+      new Response(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v1.js"></script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      ),
+    ],
+    [
+      "https://chat.test/sw-precache.json",
+      new Response(JSON.stringify(v1Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ],
+    ["https://chat.test/startup.js", new Response("startup-v1", { status: 200 })],
+    ["https://chat.test/assets/index-v1.js", new Response("body:/assets/index-v1.js", { status: 200 })],
+    [
+      "https://chat.test/assets/ContactsPanel-v1.css",
+      new Response("body:/assets/ContactsPanel-v1.css", { status: 200 }),
+    ],
+  ]);
+  const metaStore = new Map<string, Response>([
+    [
+      "https://chat.test/__sw_active_version__",
+      new Response(
+        JSON.stringify({
+          version: v1Manifest.version,
+          cacheName: `chat-shell-release-${v1Manifest.version}`,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    ],
+  ]);
+  const { buckets, fakeCaches } = createMultiCacheStorage({
+    [`chat-shell-release-${v1Manifest.version}`]: v1Store,
+    "chat-shell-meta-v1": metaStore,
+  });
+
+  // Simulate a newly installing byte-changed sw.js (not yet controlling any clients until claim())
+  let claimed = false;
+  let online = true;
+  let openClients = [{ id: "tab-v1" }, { id: "tab-v2" }];
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn(async () => {
+        claimed = true;
+      }),
+      matchAll: vi.fn(async (opts?: { type?: string; includeUncontrolled?: boolean }) => {
+        if (!claimed && !opts?.includeUncontrolled) return [];
+        return openClients;
+      }),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(
+        '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v2.js"></script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(v2Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Byte-changed v2 SW installs while 2 uncontrolled window clients (v1 & v2 tabs) are open
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+  expect(fakeSelf.skipWaiting).toHaveBeenCalledTimes(1);
+  expect(fakeSelf.clients.matchAll).toHaveBeenCalledWith({
+    type: "window",
+    includeUncontrolled: true,
+  });
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 2. v2 SW activates (still pre-claim when evictStaleCaches runs) -> v1 release cache MUST remain
+  let activatePromise: Promise<unknown> | undefined;
+  listeners.get("activate")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      activatePromise = p;
+    },
+  });
+  await activatePromise;
+  expect(fakeSelf.clients.claim).toHaveBeenCalledTimes(1);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 3. Offline: v1 tab can still load v1 lazy CSS and v2 tab can load v2 lazy CSS
+  online = false;
+  for (const cssPath of ["/assets/ContactsPanel-v1.css", "/assets/ContactsPanel-v2.css"]) {
+    let resPromise: Promise<Response> | undefined;
+    listeners.get("fetch")?.({
+      request: new Request(`https://chat.test${cssPath}`),
+      respondWith: (p: Promise<Response>) => {
+        resPromise = p;
+      },
+    });
+    const res = await resPromise;
+    expect(res?.status).toBe(200);
+    expect(await res?.text()).toBe(`body:${cssPath}`);
+  }
+
+  // 4. Close v1 tab so only 1 window client remains -> next online navigation evicts v1 cache
+  online = true;
+  openClients = [{ id: "tab-v2" }];
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  let navRes: Promise<Response> | undefined;
+  const waitUntilSingle: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilSingle.push(p);
+    },
+  });
+  await navRes;
+  await Promise.all(waitUntilSingle);
+
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+});

@@ -49,7 +49,7 @@ async function evictStaleCaches(activeCacheName) {
   if (typeof caches.keys !== "function" || typeof caches.delete !== "function") return;
   const windowClients =
     self.clients && typeof self.clients.matchAll === "function"
-      ? await self.clients.matchAll({ type: "window" })
+      ? await self.clients.matchAll({ type: "window", includeUncontrolled: true })
       : [];
   if (windowClients.length > 1) return;
   const allCacheKeys = await caches.keys();
@@ -411,12 +411,7 @@ self.addEventListener("activate", (e) => {
   e.waitUntil(
     (async () => {
       const active = await readActiveRelease();
-      const keepCaches = new Set([META_CACHE]);
-      if (active?.cacheName) keepCaches.add(active.cacheName);
-      const keys = await caches.keys();
-      await Promise.allSettled(
-        keys.filter((k) => !keepCaches.has(k)).map((k) => caches.delete(k)),
-      );
+      await evictStaleCaches(active?.cacheName);
       await self.clients.claim();
     })(),
   );
