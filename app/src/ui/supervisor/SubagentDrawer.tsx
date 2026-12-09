@@ -5,6 +5,7 @@ import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
   getActiveSubagentRunId,
+  getLegacyApprovalEpoch,
   getState,
   getSubagentDetailGen,
   mergeSubagentRuns,
@@ -306,12 +307,15 @@ export default function SubagentDrawer({
     setWorktreeMsg("");
   }, [initialRunId]);
 
-  const upsertRuns = useCallback((runs: SubagentRunView[]) => {
-    if (runs.length === 0) return;
-    setState((cur) => ({
-      subagentRuns: mergeSubagentRuns(cur.subagentRuns, runs),
-    }));
-  }, []);
+  const upsertRuns = useCallback(
+    (runs: SubagentRunView[], opts?: { legacyApprovalEpoch?: number }) => {
+      if (runs.length === 0) return;
+      setState((cur) => ({
+        subagentRuns: mergeSubagentRuns(cur.subagentRuns, runs, opts),
+      }));
+    },
+    [],
+  );
 
   const refreshSubagents = useCallback(async () => {
     setLoading(true);
@@ -457,6 +461,7 @@ export default function SubagentDrawer({
       if (selectedRunIdRef.current !== runId) return null;
       const fgGen = ++foregroundLoadGenRef.current;
       const reqGen = nextSubagentDetailRequestGen();
+      const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
       const isCurrent = () =>
         getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
       const isLatestForeground = () =>
@@ -468,7 +473,7 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (!isCurrent()) return null;
-          upsertRuns([detail.run]);
+          upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
           return detail.run;
         } else if (resolvedSup) {
@@ -482,7 +487,7 @@ export default function SubagentDrawer({
           );
           if (!isCurrent()) return null;
           setRemoteOffline(false);
-          upsertRuns([detail.run]);
+          upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
           return detail.run;
         }

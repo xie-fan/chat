@@ -3070,6 +3070,160 @@ describe("bounded eviction caps", () => {
       expect(host.textContent).toContain("已完成");
       expect(host.textContent).toContain("manual refresh completed after approval");
       expect(newerRefreshBtn!.disabled).toBe(false);
+
+      // 15. Devin #4852941302 (live WS) — Legacy host clock rollback (t1 < tRollback < t2)
+      //     after 2nd waiting_approval(t1) is confirmed with pre-approval floor t2:
+      //     exact replay of pre-approval floor running(t2) is still rejected, while a live WS
+      //     running(tRollback) (t1 < tRollback < t2) transitions the drawer from "待审批" to "运行中".
+      const tRollback = "2026-01-01T00:00:01.500000Z";
+      const wsRollbackRunId = "run-legacy-ntp-rollback-ws";
+      const wsRollbackRunningT2 = makeLegacyRun(wsRollbackRunId, "running", t2);
+      const wsRollbackWaitingT1 = makeLegacyRun(wsRollbackRunId, "waiting_approval", t1);
+      const wsRollbackRunningT3 = makeLegacyRun(wsRollbackRunId, "running", tRollback);
+      listSpy.mockResolvedValue({ host_online: true, runs: [wsRollbackRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: wsRollbackRunningT2,
+        turns: [{ ...makeTurn(wsRollbackRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={wsRollbackRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === wsRollbackRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // Confirm 2nd waiting_approval(t1) via reconcileLegacyApproval (records floor t2 + epoch)
+      detailSpy.mockResolvedValueOnce({
+        run: wsRollbackWaitingT1,
+        turns: [{ ...makeTurn(wsRollbackRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, wsRollbackRunId, {
+            kind: "run_status",
+            run: wsRollbackWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === wsRollbackRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Exact live WS replay of pre-approval floor running(t2) must still be rejected
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, wsRollbackRunId, {
+            kind: "run_status",
+            run: wsRollbackRunningT2,
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === wsRollbackRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Live WS running(tRollback) with t1 < tRollback < t2 (NTP rollback) must advance to "运行中"
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, wsRollbackRunId, {
+            kind: "run_status",
+            run: wsRollbackRunningT3,
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === wsRollbackRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+      expect(host.textContent).not.toContain("待审批");
+
+      // 16. Devin #4852941302 (manual Refresh) — Under the same t1 < tRollback < t2 NTP clock
+      //     rollback, clicking "刷新" (initiated AFTER waiting_approval(t1) was confirmed) and
+      //     receiving running(tRollback) must transition the drawer from "待审批" to "运行中".
+      const refreshRollbackRunId = "run-legacy-ntp-rollback-refresh";
+      const refreshRollbackRunningT2 = makeLegacyRun(refreshRollbackRunId, "running", t2);
+      const refreshRollbackWaitingT1 = makeLegacyRun(refreshRollbackRunId, "waiting_approval", t1);
+      const refreshRollbackRunningT3 = makeLegacyRun(refreshRollbackRunId, "running", tRollback);
+      listSpy.mockResolvedValue({ host_online: true, runs: [refreshRollbackRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: refreshRollbackRunningT2,
+        turns: [{ ...makeTurn(refreshRollbackRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={refreshRollbackRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === refreshRollbackRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+
+      // Confirm 2nd waiting_approval(t1) via reconcileLegacyApproval (records floor t2 + epoch)
+      detailSpy.mockResolvedValueOnce({
+        run: refreshRollbackWaitingT1,
+        turns: [{ ...makeTurn(refreshRollbackRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, refreshRollbackRunId, {
+            kind: "run_status",
+            run: refreshRollbackWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === refreshRollbackRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Click "刷新" after waiting_approval(t1) was confirmed -> returns running(tRollback)
+      const rollbackRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(rollbackRefreshBtn).not.toBeNull();
+      expect(rollbackRefreshBtn!.disabled).toBe(false);
+      detailSpy.mockResolvedValueOnce({
+        run: refreshRollbackRunningT3,
+        turns: [{ ...makeTurn(refreshRollbackRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        rollbackRefreshBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === refreshRollbackRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+      expect(host.textContent).not.toContain("待审批");
+      expect(rollbackRefreshBtn!.disabled).toBe(false);
     } finally {
       await act(async () => {
         root.unmount();

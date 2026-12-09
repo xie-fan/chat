@@ -89,9 +89,15 @@ let activeBrainRunIds: Set<string> = new Set();
 let subagentDetailGen = 0;
 let directDetailGen = 0;
 let brainDetailGen = 0;
+interface LegacyApprovalFloorEntry {
+  floorTs: string;
+  epoch: number;
+}
+
 const evictedBrainRunMeta = new Map<string, BrainRunView>();
 const lastLiveSubagentUpdatedAt = new Map<string, string>();
-const legacyApprovalFloor = new Map<string, string>();
+const legacyApprovalFloor = new Map<string, LegacyApprovalFloorEntry>();
+let legacyApprovalEpochSeq = 0;
 const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
 const legacyApprovalReconcileListeners = new Set<(runId: string) => void>();
 
@@ -133,15 +139,20 @@ export function noteLiveSubagentTimestamp(runId: string, ts: string): void {
   }
 }
 
+export function getLegacyApprovalEpoch(runId: string): number {
+  return legacyApprovalFloor.get(runId)?.epoch ?? 0;
+}
+
 export function noteLegacyApprovalFloor(runId: string, ts: string): void {
   if (!runId || !ts) return;
   const prev = legacyApprovalFloor.get(runId);
   if (prev !== undefined) {
-    const cmp = compareRfc3339(ts, prev);
+    const cmp = compareRfc3339(ts, prev.floorTs);
     if (cmp !== null && cmp <= 0) return;
     legacyApprovalFloor.delete(runId);
   }
-  legacyApprovalFloor.set(runId, ts);
+  legacyApprovalEpochSeq += 1;
+  legacyApprovalFloor.set(runId, { floorTs: ts, epoch: legacyApprovalEpochSeq });
   while (legacyApprovalFloor.size > MAX_LIVE_SUBAGENT_WATERMARKS) {
     const oldestKey = legacyApprovalFloor.keys().next().value;
     if (oldestKey === undefined) break;
@@ -253,6 +264,7 @@ export function resetTurnRecency(): void {
   evictedBrainRunMeta.clear();
   lastLiveSubagentUpdatedAt.clear();
   legacyApprovalFloor.clear();
+  legacyApprovalEpochSeq = 0;
 }
 
 /**
@@ -433,7 +445,7 @@ function latestSubagentAttemptIndex(run: SubagentRunView): number | null {
 export function pickFresherSubagentRun(
   existing: SubagentRunView,
   incoming: SubagentRunView,
-  opts?: { live?: boolean },
+  opts?: { live?: boolean; legacyApprovalEpoch?: number },
 ): SubagentRunView {
   const existingRev =
     typeof existing.status_rev === "number" && Number.isFinite(existing.status_rev)
@@ -464,21 +476,37 @@ export function pickFresherSubagentRun(
       return incoming;
     }
   }
-  const floorTs =
+  const floorEntry =
     !hasBothRevs && existing.status === "waiting_approval"
       ? legacyApprovalFloor.get(existing.id)
       : undefined;
   if (
-    floorTs !== undefined &&
+    floorEntry !== undefined &&
     (existingAttempt === null || incomingAttempt === null || existingAttempt === incomingAttempt)
   ) {
     if (TERMINAL_SUBAGENT_STATUSES.has(incoming.status)) {
       return incoming;
     }
     const existingTs = existing.updated_at || existing.started_at;
-    const floorCmp = compareRfc3339(floorTs, existingTs);
-    const effectiveExistingTs = floorCmp !== null && floorCmp > 0 ? floorTs : existingTs;
     const incomingTs = incoming.updated_at || incoming.started_at;
+    if (opts?.live) {
+      if (
+        incomingTs === floorEntry.floorTs ||
+        compareRfc3339(incomingTs, floorEntry.floorTs) === 0
+      ) {
+        return existing;
+      }
+      const incomingVsExisting = compareRfc3339(incomingTs, existingTs);
+      if (incomingVsExisting !== null) {
+        return incomingVsExisting > 0 ? incoming : existing;
+      }
+    }
+    if (opts?.legacyApprovalEpoch !== undefined && opts.legacyApprovalEpoch >= floorEntry.epoch) {
+      return incoming;
+    }
+    const floorCmp = compareRfc3339(floorEntry.floorTs, existingTs);
+    const effectiveExistingTs =
+      floorCmp !== null && floorCmp > 0 ? floorEntry.floorTs : existingTs;
     const incomingVsFloor = compareRfc3339(incomingTs, effectiveExistingTs);
     if (incomingVsFloor !== null) {
       return incomingVsFloor <= 0 ? existing : incoming;
@@ -513,7 +541,7 @@ export function pickFresherSubagentRun(
 export function mergeSubagentRuns(
   existing: SubagentRunView[],
   incoming: SubagentRunView[],
-  opts?: { live?: boolean },
+  opts?: { live?: boolean; legacyApprovalEpoch?: number },
 ): SubagentRunView[] {
   if (incoming.length === 0) return existing;
   const byId = new Map<string, SubagentRunView>(existing.map((r) => [r.id, r]));
