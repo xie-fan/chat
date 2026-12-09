@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { supervisors as supervisorsApi } from "../../api";
 import { hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
-import { resolveEffectiveHostRole, setState, useApp } from "../../store";
+import { mergeSubagentRunHosts, resolveEffectiveHostRole, setState, useApp } from "../../store";
 import type {
   AcpDiffItem,
   AcpTurn,
@@ -234,7 +234,6 @@ export default function SubagentDrawer({
   const [topTab, setTopTab] = useState<TopTab>(initialTab);
   const [filter, setFilter] = useState<FilterTab>("all");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
-  const [runHostById, setRunHostById] = useState<Record<string, string>>({});
   const [detailTab, setDetailTab] = useState<DetailTab>("output");
   const [loading, setLoading] = useState(false);
   const [remoteOfflineByHost, setRemoteOfflineByHost] = useState<Record<string, boolean>>({});
@@ -283,7 +282,7 @@ export default function SubagentDrawer({
     setWorktreeMsg("");
   }, [initialRunId]);
 
-  const upsertRuns = useCallback((runs: SubagentRunView[]) => {
+  const upsertRuns = useCallback((runs: SubagentRunView[], ownerHostId?: string | null) => {
     if (runs.length === 0) return;
     setState((cur) => {
       const map = new Map(cur.subagentRuns.map((r) => [r.id, r]));
@@ -291,15 +290,16 @@ export default function SubagentDrawer({
       const next = Array.from(map.values()).sort(
         (a, b) => Date.parse(b.updated_at || b.started_at) - Date.parse(a.updated_at || a.started_at),
       );
-      return { subagentRuns: next };
+      const subagentRunHosts = mergeSubagentRunHosts(cur.subagentRunHosts, runs, ownerHostId);
+      return {
+        subagentRuns: next,
+        ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
+      };
     });
   }, []);
 
   const runHostIdMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const [id, hId] of Object.entries(runHostById)) {
-      if (hId) map.set(id, hId);
-    }
     if (conversationId) {
       for (const m of s.messages[conversationId] ?? []) {
         if (m.subagent_refs) {
@@ -326,30 +326,18 @@ export default function SubagentDrawer({
     if (initialFallbackApproval?.subagent_run_id && initialFallbackApproval.host_id) {
       map.set(initialFallbackApproval.subagent_run_id, initialFallbackApproval.host_id);
     }
+    for (const [id, hId] of Object.entries(s.subagentRunHosts ?? {})) {
+      if (hId) map.set(id, hId);
+    }
     return map;
   }, [
-    runHostById,
+    s.subagentRunHosts,
     conversationId,
     s.messages,
     s.localApprovals,
     initialFallbackRef,
     initialFallbackApproval,
   ]);
-
-  const recordRunHosts = useCallback((runs: SubagentRunView[], ownerHostId: string | null) => {
-    if (!ownerHostId || runs.length === 0) return;
-    setRunHostById((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const r of runs) {
-        if (next[r.id] !== ownerHostId) {
-          next[r.id] = ownerHostId;
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, []);
 
   const explicitInitialRunHostId =
     initialRunHostId !== undefined ? initialRunHostId : (hostId ?? null);
@@ -440,8 +428,7 @@ export default function SubagentDrawer({
       if (isLocal) {
         setHostOffline(resolvedHostId, false);
         const rows = await hostBridge.listSubagents(conversationId ?? null, 80);
-        recordRunHosts(rows, resolvedHostId);
-        upsertRuns(rows);
+        upsertRuns(rows, resolvedHostId);
       } else if (resolvedSup) {
         const res = await supervisorsApi.listSubagents(resolvedSup.bot_user_id, {
           conversationId: conversationId ?? undefined,
@@ -449,15 +436,14 @@ export default function SubagentDrawer({
         });
         setHostOffline(resolvedSup.host_id, !res.host_online);
         const rows = res.runs ?? [];
-        recordRunHosts(rows, resolvedSup.host_id);
-        upsertRuns(rows);
+        upsertRuns(rows, resolvedSup.host_id);
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "加载子代理列表失败");
     } finally {
       setLoading(false);
     }
-  }, [isLocal, resolvedHostId, resolvedSup, conversationId, recordRunHosts, upsertRuns, setHostOffline]);
+  }, [isLocal, resolvedHostId, resolvedSup, conversationId, upsertRuns, setHostOffline]);
 
   const refreshBrain = useCallback(async () => {
     setLoading(true);
@@ -506,8 +492,7 @@ export default function SubagentDrawer({
         if (target.isLocal) {
           setHostOffline(reqHostId, false);
           const detail = await hostBridge.getSubagentDetail(runId);
-          if (detail.run.id === runId) recordRunHosts([detail.run], target.hostId);
-          upsertRuns([detail.run]);
+          upsertRuns([detail.run], detail.run.id === runId ? target.hostId : null);
           setState((cur) => ({
             subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
           }));
@@ -521,8 +506,7 @@ export default function SubagentDrawer({
             runId,
           );
           setHostOffline(target.sup.host_id, false);
-          if (detail.run.id === runId) recordRunHosts([detail.run], target.sup.host_id);
-          upsertRuns([detail.run]);
+          upsertRuns([detail.run], detail.run.id === runId ? target.sup.host_id : null);
           setState((cur) => ({
             subagentTurns: { ...cur.subagentTurns, [runId]: detail.turns ?? [] },
           }));
@@ -538,7 +522,7 @@ export default function SubagentDrawer({
         setLoading(false);
       }
     },
-    [resolveRunTarget, recordRunHosts, upsertRuns, setHostOffline],
+    [resolveRunTarget, upsertRuns, setHostOffline],
   );
 
   useEffect(() => {
@@ -583,9 +567,12 @@ export default function SubagentDrawer({
       if (conversationId && r.conversation_id && r.conversation_id !== conversationId) {
         return false;
       }
+      if (isLocal && !runHostIdMap.has(r.id)) {
+        return false;
+      }
       return true;
     });
-  }, [s.subagentRuns, conversationId]);
+  }, [s.subagentRuns, conversationId, isLocal, runHostIdMap]);
 
   const filteredRuns = useMemo(() => {
     return scopedRuns.filter((r) => {

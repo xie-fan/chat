@@ -1264,6 +1264,227 @@ describe("SubagentDrawer", () => {
     await clickConfig();
     expect(onOpenConfig).toHaveBeenLastCalledWith("host-remote");
   });
+
+  it("preserves confirmed remote host for cached runs after closing and reopening drawer from a local task, and hides unknown-origin cached runs in local view", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-local",
+    );
+
+    const hostLocal: AcpHost = {
+      ...baseHost,
+      id: "host-local",
+      name: "Local Host",
+      my_role: "owner",
+    };
+    const hostRemote: AcpHost = {
+      ...baseHost,
+      id: "host-remote",
+      name: "Remote Host",
+      my_role: "operator",
+    };
+    const supLocal: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-local",
+      username: "sup_local",
+      display_name: "本机主管",
+      host_id: "host-local",
+      host_name: "Local Host",
+      host_online: true,
+      my_role: "owner",
+    };
+    const supRemote: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-remote",
+      username: "sup_remote",
+      display_name: "远端主管",
+      host_id: "host-remote",
+      host_name: "Remote Host",
+      host_online: true,
+      my_role: "operator",
+    };
+    const remoteRun: SubagentRunView = {
+      id: "run-remote-cached",
+      conversation_id: "conv-group",
+      identity_id: "id-remote",
+      identity_name: "远端助手",
+      project_name: "chat",
+      cwd: "/remote/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "远端缓存任务",
+      prompt: "run remote",
+      status: "running",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:02:00Z",
+    };
+    const localRun: SubagentRunView = {
+      ...remoteRun,
+      id: "run-local-cached",
+      identity_id: "id-local",
+      identity_name: "本机助手",
+      cwd: "/local/chat",
+      title: "本机任务",
+      status: "completed",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+    const unknownRun: SubagentRunView = {
+      ...remoteRun,
+      id: "run-unknown-origin",
+      title: "来源未知任务",
+      status: "running",
+      updated_at: "2026-12-09T08:03:00Z",
+    };
+
+    const remoteListSpy = vi
+      .spyOn(supervisors, "listSubagents")
+      .mockResolvedValue({ host_online: true, runs: [remoteRun] });
+    const remoteDetailSpy = vi.spyOn(supervisors, "getSubagentDetail").mockResolvedValue({
+      run: remoteRun,
+      turns: [],
+    });
+    const remoteCancelSpy = vi.spyOn(supervisors, "cancelSubagent").mockResolvedValue({
+      ok: true,
+      run_id: remoteRun.id,
+    } as never);
+    const localListSpy = vi.spyOn(hostBridge, "listSubagents").mockResolvedValue([localRun]);
+    const localDetailSpy = vi.spyOn(hostBridge, "getSubagentDetail").mockResolvedValue({
+      run: localRun,
+      turns: [],
+    });
+    const localCancelSpy = vi.spyOn(hostBridge, "cancelSubagent").mockResolvedValue({
+      ok: true,
+      run_id: localRun.id,
+    } as never);
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({ host_online: true, runs: [] });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+    vi.spyOn(hostBridge, "listBrainRuns").mockResolvedValue([]);
+
+    // No messages referencing run-remote-cached are loaded in s.messages["conv-group"].
+    setState({
+      acpHosts: [hostLocal, hostRemote],
+      supervisors: [supLocal, supRemote],
+      messages: { "conv-group": [] },
+    });
+
+    // 1. Open drawer on remote supervisor list, caching remoteRun into global store
+    const firstEl = await mount(
+      <SubagentDrawer
+        supervisor={supRemote}
+        hostId="host-remote"
+        conversationId="conv-group"
+        onClose={() => {}}
+      />,
+    );
+    await vi.waitFor(() => {
+      expect(remoteListSpy).toHaveBeenCalledWith("bot-remote", {
+        conversationId: "conv-group",
+        limit: 80,
+      });
+      expect(firstEl.querySelector('[data-testid="subagent-row-run-remote-cached"]')).toBeTruthy();
+    });
+    expect(getState().subagentRunHosts?.["run-remote-cached"]).toBe("host-remote");
+
+    // 2. Close (unmount) remote drawer
+    const firstMounted = mounted.pop()!;
+    await act(async () => {
+      firstMounted.root.unmount();
+    });
+    firstMounted.host.remove();
+
+    // Seed an untagged cached run with unknown source host
+    setState((cur) => ({
+      subagentRuns: [...cur.subagentRuns, unknownRun],
+    }));
+
+    // 3. Reopen drawer from a local task (same group chat, remote default supervisor)
+    const onOpenConfig = vi.fn();
+    const reopenedEl = await mount(
+      <>
+        <DialogHost />
+        <SubagentDrawer
+          supervisor={supRemote}
+          hostId="host-local"
+          initialRunHostId="host-local"
+          conversationId="conv-group"
+          initialRunId="run-local-cached"
+          initialFallbackRef={{
+            ...baseRef,
+            run_id: "run-local-cached",
+            host_id: "host-local",
+            conversation_id: "conv-group",
+            title: "本机任务",
+          }}
+          onOpenConfig={onOpenConfig}
+          onClose={() => {}}
+        />
+      </>,
+    );
+    await vi.waitFor(() => {
+      expect(localListSpy).toHaveBeenCalledWith("conv-group", 80);
+      expect(localDetailSpy).toHaveBeenCalledWith("run-local-cached");
+    });
+
+    // 4. Return to subagents list: cached remote run & local run appear; unknown-origin run is hidden
+    const backBtn = reopenedEl.querySelector<HTMLButtonElement>('button[aria-label="返回子代理列表"]');
+    expect(backBtn).toBeTruthy();
+    await act(async () => {
+      backBtn!.click();
+    });
+    expect(reopenedEl.querySelector('[data-testid="subagent-row-run-local-cached"]')).toBeTruthy();
+    const remoteRow = reopenedEl.querySelector<HTMLButtonElement>(
+      '[data-testid="subagent-row-run-remote-cached"]',
+    );
+    expect(remoteRow).toBeTruthy();
+    expect(reopenedEl.querySelector('[data-testid="subagent-row-run-unknown-origin"]')).toBeNull();
+
+    // 5. Click cached remote run -> detail, config, and cancel MUST all target host-remote (NOT hostBridge)
+    localDetailSpy.mockClear();
+    await act(async () => {
+      remoteRow!.click();
+    });
+    await vi.waitFor(() => {
+      expect(remoteDetailSpy).toHaveBeenCalledWith("bot-remote", "run-remote-cached");
+    });
+    expect(localDetailSpy).not.toHaveBeenCalled();
+
+    const cfgBtn = Array.from(reopenedEl.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "配置",
+    );
+    expect(cfgBtn).toBeTruthy();
+    await act(async () => {
+      cfgBtn!.click();
+    });
+    expect(onOpenConfig).toHaveBeenLastCalledWith("host-remote");
+
+    const cancelBtn = Array.from(reopenedEl.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "取消",
+    );
+    expect(cancelBtn).toBeTruthy();
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    const confirmBtn = await vi.waitFor(() => {
+      const btn = Array.from(document.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "取消执行",
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(remoteCancelSpy).toHaveBeenCalledWith("bot-remote", "run-remote-cached", "用户手动取消");
+    });
+    expect(localCancelSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("SupervisorConfigModal", () => {

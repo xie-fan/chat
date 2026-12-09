@@ -1835,7 +1835,7 @@ function dispatch(f: WsOut) {
       );
       break;
     case "subagent_stream":
-      setState((cur) => applySubagentStreamEvent(cur, f.run_id, f.event));
+      setState((cur) => applySubagentStreamEvent(cur, f.run_id, f.event, f.host_id));
       break;
     case "force_logout": {
       // 被踢下线（禁用/重置密码/改密/移出设备）：记本服务器的原因 → 停连接 → 回登录页

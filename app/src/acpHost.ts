@@ -5,7 +5,7 @@ import {
   type ExecConfirmPayload,
   type LocalPolicyView,
 } from "./hostBridge";
-import { applyLocalHostEvent, getState, setState } from "./store";
+import { applyLocalHostEvent, getState, mergeSubagentRunHosts, setState } from "./store";
 import type {
   AcpDirListing,
   AcpHost,
@@ -122,7 +122,7 @@ async function ensureHostEventBridge(): Promise<void> {
       if (ev.type === "host_status" && ev.host_id) {
         setLocalAcpHostId(ev.host_id);
       }
-      setState((cur) => applyLocalHostEvent(cur, ev));
+      setState((cur) => applyLocalHostEvent(cur, ev, getLocalAcpHostId()));
     });
   } catch {}
 }
@@ -161,16 +161,21 @@ export async function hydrateLocalHostState(): Promise<void> {
     for (const a of approvals) {
       (localApprovals[a.conversation_id] ??= []).push(a);
     }
-    setState({
-      localAgents: agents,
-      modelProfiles,
-      subagentIdentities: identities,
-      localProjects: projects,
-      scanRoots,
-      subagentRuns: subagents,
-      localPendingReplies,
-      localApprovals,
-      directSessions,
+    const localHostId = getLocalAcpHostId();
+    setState((cur) => {
+      const subagentRunHosts = mergeSubagentRunHosts(cur.subagentRunHosts, subagents, localHostId);
+      return {
+        localAgents: agents,
+        modelProfiles,
+        subagentIdentities: identities,
+        localProjects: projects,
+        scanRoots,
+        subagentRuns: subagents,
+        ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
+        localPendingReplies,
+        localApprovals,
+        directSessions,
+      };
     });
   } catch {}
 }

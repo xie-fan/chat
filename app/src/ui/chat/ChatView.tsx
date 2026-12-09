@@ -12,6 +12,7 @@ import {
   fetchForward,
   isOwnMessage,
   isReadonlyDm,
+  mergeSubagentRunHosts,
   prependMessages,
   pushToast,
   replyPreview,
@@ -481,10 +482,12 @@ export default function ChatView() {
           const localOnlyApprs = approvals.filter(
             (a) => !seenApprs.has(a.id) && !(a.server_approval_id && seenApprs.has(a.server_approval_id)),
           );
+          const subagentRunHosts = mergeSubagentRunHosts(cur.subagentRunHosts, runs, hostId);
           return {
             subagentRuns: Array.from(byId.values()).sort(
               (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
             ),
+            ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
             localPendingReplies: { ...cur.localPendingReplies, [activeConvObj.id]: unsynced },
             localApprovals: { ...cur.localApprovals, [activeConvObj.id]: localOnlyApprs },
           };
@@ -501,10 +504,16 @@ export default function ChatView() {
           setState((cur) => {
             const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
             for (const r of res.runs) byId.set(r.id, r);
+            const subagentRunHosts = mergeSubagentRunHosts(
+              cur.subagentRunHosts,
+              res.runs,
+              activeSupervisor.host_id,
+            );
             return {
               subagentRuns: Array.from(byId.values()).sort(
                 (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
               ),
+              ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
             };
           });
         })

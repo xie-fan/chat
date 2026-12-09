@@ -109,6 +109,8 @@ export interface AppState {
   localProjects: LocalProject[];
   scanRoots: ScanRoot[];
   subagentRuns: SubagentRunView[];
+  /** run_id -> 已确认的来源 host_id（跨 SubagentDrawer 关闭/重开保留，会话重置时清空） */
+  subagentRunHosts?: Record<string, string>;
   subagentTurns: Record<string, AcpTurn[]>;
   brainRuns: BrainRunView[];
   brainEvents: Record<string, BrainEventView[]>;
@@ -217,6 +219,23 @@ export function resolveEffectiveHostRole(
   return resolveEffectiveHostRoleInfo(s, hostOrId, fallbackSup).role;
 }
 
+export function mergeSubagentRunHosts(
+  prev: Record<string, string> | undefined,
+  runs: readonly { id: string }[],
+  hostId: string | null | undefined,
+): Record<string, string> | undefined {
+  if (!hostId || runs.length === 0) return prev;
+  let next: Record<string, string> | null = null;
+  for (const r of runs) {
+    if (!r.id) continue;
+    if (prev?.[r.id] !== hostId) {
+      if (!next) next = { ...(prev ?? {}) };
+      next[r.id] = hostId;
+    }
+  }
+  return next ?? prev;
+}
+
 const emptySessionData = () => ({
   me: null as UserPublic | null,
   conversations: [] as ConversationView[],
@@ -258,6 +277,7 @@ const emptySessionData = () => ({
   localProjects: [] as LocalProject[],
   scanRoots: [] as ScanRoot[],
   subagentRuns: [] as SubagentRunView[],
+  subagentRunHosts: {} as Record<string, string>,
   subagentTurns: {} as Record<string, AcpTurn[]>,
   brainRuns: [] as BrainRunView[],
   brainEvents: {} as Record<string, BrainEventView[]>,
@@ -1184,8 +1204,12 @@ export function applyApprovalUpdated(
     : s.localApprovals;
   // 审批状态变更后同步更新对应 subagentRun 的 waiting_approval ↔ running，避免远端 UI 角标滞留
   let subagentRuns = s.subagentRuns;
+  let subagentRunHosts = s.subagentRunHosts;
   const runId = approval.subagent_run_id;
   if (runId) {
+    if (approval.host_id) {
+      subagentRunHosts = mergeSubagentRunHosts(subagentRunHosts, [{ id: runId }], approval.host_id);
+    }
     const target = s.subagentRuns.find((r) => r.id === runId);
     if (target) {
       if (approval.status === "pending" && (target.status === "running" || target.status === "pending")) {
@@ -1216,6 +1240,7 @@ export function applyApprovalUpdated(
     ...(conversations !== s.conversations ? { conversations } : {}),
     ...(localApprovals !== s.localApprovals ? { localApprovals } : {}),
     ...(subagentRuns !== s.subagentRuns ? { subagentRuns } : {}),
+    ...(subagentRunHosts !== s.subagentRunHosts ? { subagentRunHosts } : {}),
   };
 }
 
@@ -1223,6 +1248,7 @@ export function applySubagentStreamEvent(
   s: AppState,
   runId: string,
   rawEvent: unknown,
+  hostId?: string | null,
 ): Partial<AppState> {
   if (!runId || !rawEvent || typeof rawEvent !== "object") return {};
   const ev = rawEvent as Record<string, unknown>;
@@ -1233,6 +1259,9 @@ export function applySubagentStreamEvent(
   let turnsChanged = false;
   let curRuns = s.subagentRuns;
   let runsChanged = false;
+  let curRunHosts = hostId
+    ? mergeSubagentRunHosts(s.subagentRunHosts, [{ id: runId }], hostId)
+    : s.subagentRunHosts;
   for (const item of items) {
     const turn = (item.turn ?? (item.role && item.id ? item : null)) as AcpTurn | null;
     if (turn && typeof turn.id === "string") {
@@ -1243,6 +1272,9 @@ export function applySubagentStreamEvent(
     if (run && typeof run.id === "string") {
       curRuns = upsertById(curRuns, run, false);
       runsChanged = true;
+      if (hostId) {
+        curRunHosts = mergeSubagentRunHosts(curRunHosts, [run], hostId);
+      }
     }
   }
   const patch: Partial<AppState> = {};
@@ -1255,10 +1287,17 @@ export function applySubagentStreamEvent(
   if (runsChanged) {
     patch.subagentRuns = curRuns;
   }
+  if (curRunHosts !== s.subagentRunHosts) {
+    patch.subagentRunHosts = curRunHosts;
+  }
   return patch;
 }
 
-export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<AppState> {
+export function applyLocalHostEvent(
+  s: AppState,
+  ev: HostBridgeEvent,
+  localHostId?: string | null,
+): Partial<AppState> {
   switch (ev.type) {
     case "host_status": {
       if (!ev.host_id) return {};
@@ -1342,8 +1381,13 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
         localPendingReplies: { ...s.localPendingReplies, [convId]: nextList },
       };
     }
-    case "subagent_upserted":
-      return { subagentRuns: upsertById(s.subagentRuns, ev.run, false) };
+    case "subagent_upserted": {
+      const subagentRunHosts = mergeSubagentRunHosts(s.subagentRunHosts, [ev.run], localHostId);
+      return {
+        subagentRuns: upsertById(s.subagentRuns, ev.run, false),
+        ...(subagentRunHosts !== s.subagentRunHosts ? { subagentRunHosts } : {}),
+      };
+    }
     case "subagent_turn": {
       const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,
