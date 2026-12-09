@@ -393,7 +393,9 @@ export default function SubagentDrawer({
   const reconcileRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const reconcileRetryCountsRef = useRef<Map<string, number>>(new Map());
   const reconcileSuccessSeqRef = useRef<number>(0);
-  const detailSuccessSeqByRunRef = useRef<Map<string, number>>(new Map());
+  const detailStartSeqRef = useRef<number>(0);
+  const latestSucceededDetailStartSeqByRunRef = useRef<Map<string, number>>(new Map());
+  const latestReconcileStartSeqByRunRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
 
   const clearReconcileRetryTimer = useCallback((runId?: string) => {
@@ -419,7 +421,9 @@ export default function SubagentDrawer({
       clearReconcileRetryTimer();
       reconcileRetryCountsRef.current.clear();
       reconcileSuccessSeqRef.current = 0;
-      detailSuccessSeqByRunRef.current.clear();
+      detailStartSeqRef.current = 0;
+      latestSucceededDetailStartSeqByRunRef.current.clear();
+      latestReconcileStartSeqByRunRef.current.clear();
       errSourceRef.current = null;
     };
   }, [clearReconcileRetryTimer]);
@@ -450,13 +454,14 @@ export default function SubagentDrawer({
       }
       const observedStatus = beforeRun.status;
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
-      const startDetailSuccessSeq = detailSuccessSeqByRunRef.current.get(runId) ?? 0;
-      const isInvalidatedByDetailSuccess = () =>
-        (detailSuccessSeqByRunRef.current.get(runId) ?? 0) !== startDetailSuccessSeq;
+      const reconcileStartSeq = ++detailStartSeqRef.current;
+      latestReconcileStartSeqByRunRef.current.set(runId, reconcileStartSeq);
+      const isSupersededByNewerDetailSuccess = () =>
+        (latestSucceededDetailStartSeqByRunRef.current.get(runId) ?? 0) > reconcileStartSeq;
       reconcileInflightRef.current.add(runId);
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
-        if (!mountedRef.current || isInvalidatedByDetailSuccess()) return;
+        if (!mountedRef.current || isSupersededByNewerDetailSuccess()) return;
         const isSelectedNow = selectedRunIdRef.current === runId;
         reconcileRetryCountsRef.current.delete(runId);
         if (isSelectedNow) {
@@ -495,7 +500,7 @@ export default function SubagentDrawer({
         const retryCount = reconcileRetryCountsRef.current.get(runId) ?? 0;
         if (
           mountedRef.current &&
-          !isInvalidatedByDetailSuccess() &&
+          !isSupersededByNewerDetailSuccess() &&
           !reconcilePendingRef.current.has(runId) &&
           retryCount < MAX_LEGACY_RECONCILE_RETRIES
         ) {
@@ -525,6 +530,7 @@ export default function SubagentDrawer({
     async (runId: string): Promise<SubagentRunView | null> => {
       if (selectedRunIdRef.current !== runId) return null;
       const fgGen = ++foregroundLoadGenRef.current;
+      const myStartSeq = ++detailStartSeqRef.current;
       const reqGen = nextSubagentDetailRequestGen();
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
       const startReconcileSuccessSeq = reconcileSuccessSeqRef.current;
@@ -539,12 +545,14 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (!isCurrent()) return null;
-          detailSuccessSeqByRunRef.current.set(
-            runId,
-            (detailSuccessSeqByRunRef.current.get(runId) ?? 0) + 1,
-          );
-          clearReconcileRetryTimer(runId);
-          reconcileRetryCountsRef.current.delete(runId);
+          const prevSucceededSeq = latestSucceededDetailStartSeqByRunRef.current.get(runId) ?? 0;
+          if (myStartSeq > prevSucceededSeq) {
+            latestSucceededDetailStartSeqByRunRef.current.set(runId, myStartSeq);
+          }
+          if (myStartSeq > (latestReconcileStartSeqByRunRef.current.get(runId) ?? 0)) {
+            clearReconcileRetryTimer(runId);
+            reconcileRetryCountsRef.current.delete(runId);
+          }
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
           return detail.run;
@@ -558,12 +566,14 @@ export default function SubagentDrawer({
             runId,
           );
           if (!isCurrent()) return null;
-          detailSuccessSeqByRunRef.current.set(
-            runId,
-            (detailSuccessSeqByRunRef.current.get(runId) ?? 0) + 1,
-          );
-          clearReconcileRetryTimer(runId);
-          reconcileRetryCountsRef.current.delete(runId);
+          const prevSucceededSeq = latestSucceededDetailStartSeqByRunRef.current.get(runId) ?? 0;
+          if (myStartSeq > prevSucceededSeq) {
+            latestSucceededDetailStartSeqByRunRef.current.set(runId, myStartSeq);
+          }
+          if (myStartSeq > (latestReconcileStartSeqByRunRef.current.get(runId) ?? 0)) {
+            clearReconcileRetryTimer(runId);
+            reconcileRetryCountsRef.current.delete(runId);
+          }
           setRemoteOffline(false);
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
