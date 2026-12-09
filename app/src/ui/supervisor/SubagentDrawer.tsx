@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { supervisors as supervisorsApi } from "../../api";
 import { hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
-import { setState, useApp } from "../../store";
+import { resolveEffectiveHostRole, setState, useApp } from "../../store";
 import type {
   AcpDiffItem,
   AcpTurn,
@@ -228,7 +228,8 @@ export default function SubagentDrawer({
   );
   const isLocal = isLocalAcpHost(resolvedHostId);
   const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
-  const canOperate = isLocal || hostRoleRank(resolvedSup?.my_role) >= 2;
+  const effectiveRole = resolveEffectiveHostRole(s, resolvedHostId, resolvedSup);
+  const canOperate = isLocal || hostRoleRank(effectiveRole) >= 2;
 
   const [topTab, setTopTab] = useState<TopTab>(initialTab);
   const [filter, setFilter] = useState<FilterTab>("all");

@@ -143,14 +143,21 @@ function validGrantVersion(v: unknown): number | null {
  * 取 grant_version 最高者（同版本按 grants > host > supervisor > confirmed 决胜），
  * 无版本号旧协议回退到 liveHost.my_role ?? existing?.my_role。
  */
-export function resolveEffectiveHostRole(s: AppState, host: AcpHost): HostRole | undefined {
-  const liveHost = s.acpHosts.find((x) => x.id === host.id) ?? host;
-  const existing = (s.supervisors ?? []).find((x) => x.host_id === host.id) ?? null;
-  const liveGrants = s.hostGrants[host.id];
-  const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[host.id]);
-  const hostGrantVer = validGrantVersion(liveHost.grant_version);
+export function resolveEffectiveHostRole(
+  s: AppState,
+  hostOrId: AcpHost | string | null | undefined,
+  fallbackSup?: SupervisorView | null,
+): HostRole | undefined {
+  const hostId = typeof hostOrId === "string" ? hostOrId : hostOrId?.id;
+  const fallbackHost = typeof hostOrId === "object" && hostOrId ? hostOrId : null;
+  if (!hostId) return fallbackSup?.my_role;
+  const liveHost = s.acpHosts.find((x) => x.id === hostId) ?? fallbackHost;
+  const existing = (s.supervisors ?? []).find((x) => x.host_id === hostId) ?? fallbackSup ?? null;
+  const liveGrants = s.hostGrants[hostId];
+  const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[hostId]);
+  const hostGrantVer = validGrantVersion(liveHost?.grant_version);
   const supGrantVer = validGrantVersion(existing?.grant_version);
-  const confirmedEntry = s.hostConfirmedRoles?.[host.id];
+  const confirmedEntry = s.hostConfirmedRoles?.[hostId];
   const confirmedGrantVer = validGrantVersion(confirmedEntry?.version);
   const grantsKnown = Boolean(s.me?.id && Array.isArray(liveGrants));
   const myGrantRole: HostRole | undefined = grantsKnown
@@ -162,7 +169,7 @@ export function resolveEffectiveHostRole(s: AppState, host: AcpHost): HostRole |
     bestVersioned = { version: pairedGrantsVer, role: myGrantRole };
   }
   if (hostGrantVer !== null && (!bestVersioned || hostGrantVer > bestVersioned.version)) {
-    bestVersioned = { version: hostGrantVer, role: liveHost.my_role };
+    bestVersioned = { version: hostGrantVer, role: liveHost?.my_role };
   }
   if (supGrantVer !== null && (!bestVersioned || supGrantVer > bestVersioned.version)) {
     bestVersioned = { version: supGrantVer, role: existing?.my_role };
@@ -173,7 +180,7 @@ export function resolveEffectiveHostRole(s: AppState, host: AcpHost): HostRole |
   ) {
     bestVersioned = { version: confirmedGrantVer, role: confirmedEntry?.role };
   }
-  return bestVersioned ? bestVersioned.role : (liveHost.my_role ?? existing?.my_role);
+  return bestVersioned ? bestVersioned.role : (liveHost?.my_role ?? existing?.my_role);
 }
 
 const emptySessionData = () => ({

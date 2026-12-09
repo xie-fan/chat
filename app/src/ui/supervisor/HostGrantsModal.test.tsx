@@ -788,4 +788,60 @@ describe("HostGrantsModal", () => {
     });
     expect(el.querySelector("input.search")).not.toBeNull();
   });
+
+  it("enables Owner controls in HostGrantsModal when promoted to v4 Owner even if acpHosts still caches stale v3 Viewer", async () => {
+    const hostV3Viewer: AcpHost = {
+      ...sampleHost,
+      id: "h-promote-grants",
+      my_role: "viewer",
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-promote-grants",
+        username: "sup_promote_grants",
+        display_name: "Promote Grants 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV4Owner = {
+      bot_user_id: "bot-promote-grants",
+      username: "sup_promote_grants",
+      display_name: "Promote Grants 主管",
+      host_id: "h-promote-grants",
+      host_name: hostV3Viewer.name,
+      host_online: true,
+      driver_kind: "acp_cli" as const,
+      driver_config: {},
+      trigger_policy: "owner_only" as const,
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      max_hop_depth: 3,
+      max_parallel_workers: 3,
+      profile_md: "",
+      profile_version: 1,
+      disabled_at: null,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+      my_role: "owner" as const,
+      grant_version: 4,
+    };
+
+    vi.spyOn(acp, "listGrantsWithVersion").mockRejectedValue(new Error("offline"));
+
+    setState({
+      ...resetSessionState(),
+      me,
+      acpHosts: [hostV3Viewer],
+      supervisors: [supV4Owner],
+    });
+    setState((cur) =>
+      applyAcpEvent(cur, "supervisor_deleted", {
+        bot_user_id: "bot-promote-grants",
+        host_id: "h-promote-grants",
+      }),
+    );
+
+    const el = await mount(<HostGrantsModal host={hostV3Viewer} onClose={() => {}} />);
+    expect(el.querySelector("input.search")).not.toBeNull();
+  });
 });

@@ -15,6 +15,7 @@ import {
   prependMessages,
   pushToast,
   replyPreview,
+  resolveEffectiveHostRole,
   setDraft,
   setDraftReuse,
   setState,
@@ -2785,7 +2786,16 @@ export default function ChatView() {
                                 m.supervisor_approval.host_id ??
                                   activeSupervisor?.host_id ??
                                   activeSupervisorHost?.id,
-                              ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                              ) ||
+                              hostRoleRank(
+                                resolveEffectiveHostRole(
+                                  s,
+                                  m.supervisor_approval.host_id ??
+                                    activeSupervisor?.host_id ??
+                                    activeSupervisorHost?.id,
+                                  activeSupervisor,
+                                ),
+                              ) >= 2
                             }
                             onResolve={handleResolveApproval}
                             onOpenSubagent={(runId, approval) =>
@@ -2898,7 +2908,14 @@ export default function ChatView() {
               canOperate={
                 isLocalAcpHost(
                   appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-                ) || hostRoleRank(activeSupervisor?.my_role) >= 2
+                ) ||
+                hostRoleRank(
+                  resolveEffectiveHostRole(
+                    s,
+                    appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
+                    activeSupervisor,
+                  ),
+                ) >= 2
               }
               onResolve={handleResolveApproval}
               onOpenSubagent={(runId, approval) =>
@@ -2930,7 +2947,14 @@ export default function ChatView() {
           const canCancelBrain = Boolean(
             activeSupervisor &&
               (isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id) ||
-                (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
+                (activeSupervisor.host_online &&
+                  hostRoleRank(
+                    resolveEffectiveHostRole(
+                      s,
+                      activeSupervisor.host_id ?? activeSupervisorHost?.id,
+                      activeSupervisor,
+                    ),
+                  ) >= 2)),
           );
           return (
             <SupervisorStepBar

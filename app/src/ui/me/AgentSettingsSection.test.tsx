@@ -212,4 +212,76 @@ describe("AgentSettingsSection (Host-First)", () => {
     expect(el.textContent).toContain("开启主管");
     expect(el.textContent).toContain("重命名");
   });
+
+  it("shows Owner actions on host card when promoted to v4 Owner even if acpHosts still caches stale v3 Viewer", async () => {
+    setDesktop(false);
+    const hostV3Viewer: AcpHost = {
+      id: "host-settings-promote",
+      name: "PromoteHost",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: ["/workspace"],
+      online: true,
+      latency_ms: 15,
+      last_seen: "2026-12-05T10:00:00Z",
+      my_role: "viewer",
+      owner_count: 2,
+      is_team: true,
+      grant_version: 3,
+      supervisor: {
+        bot_user_id: "bot-settings-promote",
+        username: "sup_promote",
+        display_name: "Promote 主管",
+        driver_kind: "acp_cli",
+        disabled: false,
+      },
+    };
+    const supV4Owner: SupervisorView = {
+      bot_user_id: "bot-settings-promote",
+      username: "sup_promote",
+      display_name: "Promote 主管",
+      host_id: "host-settings-promote",
+      host_name: "PromoteHost",
+      host_online: true,
+      driver_kind: "acp_cli",
+      driver_config: {},
+      trigger_policy: "owner_only",
+      allowed_sender_ids: [],
+      notify_conv_ids: [],
+      max_hop_depth: 3,
+      max_parallel_workers: 3,
+      profile_md: "",
+      profile_version: 1,
+      disabled_at: null,
+      created_at: "2026-12-05T10:00:00Z",
+      updated_at: "2026-12-05T10:00:00Z",
+      my_role: "owner",
+      grant_version: 4,
+    };
+
+    vi.spyOn(acp, "bootstrap").mockRejectedValue(new Error("skip"));
+    vi.spyOn(supervisors, "list").mockRejectedValue(new Error("skip"));
+
+    setState({
+      ...resetSessionState(),
+      acpHosts: [hostV3Viewer],
+      supervisors: [supV4Owner],
+    });
+    // Even after supervisor_deleted clears the supervisor entry, acpHosts still caches v3 viewer
+    // while hostConfirmedRoles retains v4 owner, so Owner controls (including 开启主管) must appear
+    setState((cur) =>
+      applyAcpEvent(cur, "supervisor_deleted", {
+        bot_user_id: "bot-settings-promote",
+        host_id: "host-settings-promote",
+      }),
+    );
+
+    const el = await mount(<AgentSettingsSection />);
+    expect(el.textContent).toContain("Owner");
+    expect(el.textContent).not.toContain("Viewer");
+    expect(el.textContent).toContain("开启主管");
+    expect(el.textContent).toContain("重命名");
+    expect(el.querySelector('button[aria-label="轮换宿主凭据"]')).not.toBeNull();
+    expect(el.querySelector('button[aria-label="解绑节点"]')).not.toBeNull();
+  });
 });
