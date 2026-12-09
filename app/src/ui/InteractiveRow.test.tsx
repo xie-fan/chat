@@ -198,7 +198,19 @@ describe("ConvList accessibility", () => {
 
     await activateWithKey(menuBtn, "Enter");
     expect(openSpy).toHaveBeenCalledTimes(2);
-    expect(document.querySelector(".ctx-menu")).not.toBeNull();
+    expect(menuBtn.classList.contains("open")).toBe(true);
+    const menu = document.querySelector<HTMLElement>(".ctx-menu")!;
+    expect(menu).not.toBeNull();
+    expect(menu.contains(document.activeElement)).toBe(true);
+
+    // Closing with Escape restores focus to the trigger button (not document.body)
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector(".ctx-menu")).toBeNull();
+    expect(menuBtn.classList.contains("open")).toBe(false);
+    expect(document.activeElement).toBe(menuBtn);
+    expect(document.activeElement).not.toBe(document.body);
   });
 });
 
@@ -349,6 +361,46 @@ describe("ChatView accessibility", () => {
     });
     expect(document.querySelector(".ctx-menu")).toBeNull();
     expect(document.activeElement).toBe(moreBtn);
+
+    // Re-open menu and press Shift+Tab on the first item: closes menu and restores focus
+    await activateWithKey(moreBtn, "Enter");
+    const menu2 = document.querySelector<HTMLElement>(".ctx-menu")!;
+    expect(menu2).not.toBeNull();
+    const firstItem2 = menu2.querySelector<HTMLButtonElement>("button.ctx-item")!;
+    expect(document.activeElement).toBe(firstItem2);
+    await act(async () => {
+      firstItem2.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector(".ctx-menu")).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
+  });
+
+  it("does not render a dead 更多 button for optimistic client: messages", async () => {
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      activeConv: "c1",
+      messages: {
+        c1: [
+          sampleMsg({
+            id: "client:pending-1",
+            sender_id: "u1",
+            sender_username: "me",
+            sender_name: "我",
+            content: "发送中的消息",
+          }),
+        ],
+      },
+      hasMore: { c1: false },
+      historyLoaded: { c1: true },
+    });
+
+    const el = await mount(<ChatView />);
+    const actions = el.querySelector<HTMLElement>('[data-testid="msg-hover-actions"]')!;
+    expect(actions).not.toBeNull();
+    expect(actions.querySelector('button[aria-label="更多"]')).toBeNull();
   });
 });
 

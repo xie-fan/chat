@@ -361,13 +361,15 @@ input:focus, textarea:focus { border-color: var(--green); }
 .conv-tabs button.on { background: var(--bg); color: var(--text); font-weight: 600; }
 .conv-flag { margin-right: 3px; font-size: 11px; }
 .conv-menu-btn {
-  display: none; position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  display: block; opacity: 0; pointer-events: none;
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
   width: 26px; font-size: 14px; border: none; background: transparent;
 }
 .conv-item { position: relative; }
 .conv-item:hover .conv-menu-btn,
 .conv-item:focus-within .conv-menu-btn,
-.conv-menu-btn:focus-visible { display: block; }
+.conv-menu-btn:focus-visible,
+.conv-menu-btn.open { opacity: 1; pointer-events: auto; }
 .ctx-item { display: block; width: 100%; }
 button.ctx-item { border: none; background: transparent; text-align: left; }
 button.ctx-item:hover { background: var(--bg); }

@@ -74,12 +74,15 @@ const opened = await ev(`Boolean(
 )`);
 console.log('dm button clicked:', clicked, 'conversation opened:', opened);
 
-// B 发消息（WS）
-bws.send(JSON.stringify({ type: 'send_message', conversation_id: dm.id, client_msg_id: 'rt1', content: 'realtime-probe-msg' }));
+// B 发消息（WS，每轮生成唯一 client_msg_id 与正文避免命中历史或服务端幂等）
+const runTag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const clientMsgId = `rt-${runTag}`;
+const probeContent = `realtime-probe-msg-${runTag}`;
+bws.send(JSON.stringify({ type: 'send_message', conversation_id: dm.id, client_msg_id: clientMsgId, content: probeContent }));
 await new Promise(r => setTimeout(r, 1800));
 
-const found = await ev(`Boolean(document.querySelector('.msg-scroll')?.innerText.includes('realtime-probe-msg'))`);
-console.log('message visible in timeline WITHOUT refresh:', found);
+const found = await ev(`Boolean(document.querySelector('.msg-scroll')?.innerText.includes(${JSON.stringify(probeContent)}))`);
+console.log('message visible in timeline WITHOUT refresh:', found, probeContent);
 console.log('B frames seen:', JSON.stringify(bFrames.map(f=>f.type)).slice(0,300));
 console.log('B saw A presence:', bFrames.some(f=>f.type==='presence'&&f.user_id===''+A.id&&f.online));
 console.log('B got own msg ack:', bFrames.filter(f=>f.type==='message_ack').length);

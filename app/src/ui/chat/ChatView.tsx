@@ -2475,18 +2475,20 @@ export default function ChatView() {
                         {canForwardMsg(m) && (
                           <button type="button" title="转发" aria-label="转发" onClick={() => setFwdMsg(m)}>➦</button>
                         )}
-                        <button
-                          type="button"
-                          title="更多"
-                          aria-label="更多"
-                          onClick={(e) => {
-                            const r = e.currentTarget.getBoundingClientRect();
-                            const fromKey = e.clientX === 0 && e.clientY === 0;
-                            openMenu(m, fromKey ? r.left : e.clientX, fromKey ? r.bottom : e.clientY);
-                          }}
-                        >
-                          ···
-                        </button>
+                        {itemsFor(m).length > 0 && (
+                          <button
+                            type="button"
+                            title="更多"
+                            aria-label="更多"
+                            onClick={(e) => {
+                              const r = e.currentTarget.getBoundingClientRect();
+                              const fromKey = e.clientX === 0 && e.clientY === 0;
+                              openMenu(m, fromKey ? r.left : e.clientX, fromKey ? r.bottom : e.clientY);
+                            }}
+                          >
+                            ···
+                          </button>
+                        )}
                       </div>
                     )}
                     <div className="msg-time" data-testid="msg-hover-time">

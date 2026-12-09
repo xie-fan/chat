@@ -158,7 +158,7 @@ export default function ConvList() {
                 actions={
                   <button
                     type="button"
-                    className="icon-btn conv-menu-btn"
+                    className={`icon-btn conv-menu-btn${menu?.c.id === c.id ? " open" : ""}`}
                     title="会话操作"
                     aria-label="会话操作"
                     onClick={(e) => {
