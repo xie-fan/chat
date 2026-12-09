@@ -459,6 +459,7 @@ it("collects /sw-precache.json manifest with web-usable lazy chunks while exclud
     },
   });
 
+  expect(manifest.version).toMatch(/^[0-9a-f]{16}$/);
   expect(manifest.precache).toEqual([
     "/assets/AcpTurnView-ggg.css",
     "/assets/AcpTurnView-ggg.js",
@@ -476,13 +477,79 @@ it("collects /sw-precache.json manifest with web-usable lazy chunks while exclud
   expect(manifest.precache.some((a) => /AcpWorkspaceView|core-hhh/.test(a))).toBe(false);
   expect(manifest.assets).toContain("/assets/AcpWorkspaceView-fff.js");
   expect(manifest.assets).toContain("/assets/ContactsPanel-bbb.css");
+
+  // Changing inlined Critical CSS in index.html or startup.js changes the version digest
+  const withCriticalV1 = collectWebPrecacheManifest(
+    {
+      "assets/index-aaa.js": { type: "chunk", fileName: "assets/index-aaa.js", isEntry: true },
+      "index.html": { type: "asset", fileName: "index.html", source: "<style>:root{--bg:#fff}</style>" },
+    },
+    { extraInputs: ["startup-v1"] },
+  );
+  const withCriticalV2 = collectWebPrecacheManifest(
+    {
+      "assets/index-aaa.js": { type: "chunk", fileName: "assets/index-aaa.js", isEntry: true },
+      "index.html": { type: "asset", fileName: "index.html", source: "<style>:root{--bg:#f8fafc}</style>" },
+    },
+    { extraInputs: ["startup-v1"] },
+  );
+  const withStartupV2 = collectWebPrecacheManifest(
+    {
+      "assets/index-aaa.js": { type: "chunk", fileName: "assets/index-aaa.js", isEntry: true },
+      "index.html": { type: "asset", fileName: "index.html", source: "<style>:root{--bg:#f8fafc}</style>" },
+    },
+    { extraInputs: ["startup-v2"] },
+  );
+  expect(withCriticalV1.version).toMatch(/^[0-9a-f]{16}$/);
+  expect(withCriticalV2.version).not.toBe(withCriticalV1.version);
+  expect(withStartupV2.version).not.toBe(withCriticalV2.version);
 });
 
-it("precaches /sw-precache.json manifest atomically in sw.js install, serves lazy CSS offline, and preserves old cache on failure", async () => {
+function createMultiCacheStorage(initial?: Record<string, Map<string, Response>>) {
+  const buckets = new Map<string, Map<string, Response>>(
+    Object.entries(initial ?? {}),
+  );
+  const openBucket = (name: string) => {
+    let map = buckets.get(name);
+    if (!map) {
+      map = new Map<string, Response>();
+      buckets.set(name, map);
+    }
+    return {
+      put: async (req: Request | string, res: Response) => {
+        const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+        map!.set(key, res);
+      },
+      match: async (req: Request | string) => {
+        const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+        return map!.get(key)?.clone();
+      },
+      keys: async () => Array.from(map!.keys()).map((u) => new Request(u)),
+      delete: async (req: Request) => map!.delete(req.url),
+    };
+  };
+  const fakeCaches = {
+    open: vi.fn(async (name: string) => openBucket(name)),
+    keys: vi.fn(async () => Array.from(buckets.keys())),
+    delete: vi.fn(async (name: string) => buckets.delete(name)),
+    match: async (req: Request | string) => {
+      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
+      for (const map of buckets.values()) {
+        const hit = map.get(key);
+        if (hit) return hit.clone();
+      }
+      return undefined;
+    },
+  };
+  return { buckets, fakeCaches };
+}
+
+it("precaches /sw-precache.json manifest atomically in versioned SW cache, serves lazy CSS offline, and rejects install on failure without skipWaiting", async () => {
   expect(swScript).not.toContain("PRECACHE_LAZY_ASSETS");
   expect(swScript).toContain("/sw-precache.json");
 
   const manifest = {
+    version: "a1b2c3d4e5f60708",
     precache: [
       "/assets/index-aaa.js",
       "/assets/index-aaa.css",
@@ -499,34 +566,17 @@ it("precaches /sw-precache.json manifest atomically in sw.js install, serves laz
     ],
   };
 
-  const store = new Map<string, Response>([
+  const legacyStore = new Map<string, Response>([
     ["https://chat.test/index.html", new Response("old-shell")],
     ["https://chat.test/assets/stale-old.js", new Response("stale")],
   ]);
-  const fakeCache = {
-    put: async (req: Request | string, res: Response) => {
-      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
-      store.set(key, res);
-    },
-    match: async (req: Request | string) => {
-      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
-      return store.get(key);
-    },
-    keys: async () => Array.from(store.keys()).map((u) => new Request(u)),
-    delete: async (req: Request) => store.delete(req.url),
-  };
+  const { buckets, fakeCaches } = createMultiCacheStorage({ "chat-shell-v1": legacyStore });
 
   const listeners = new Map<string, (e: unknown) => void>();
   const fakeSelf = {
     addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
     skipWaiting: vi.fn().mockResolvedValue(undefined),
     clients: { claim: vi.fn().mockResolvedValue(undefined) },
-  };
-  const fakeCaches = {
-    open: vi.fn().mockResolvedValue(fakeCache),
-    match: (req: Request | string) => fakeCache.match(req),
-    keys: vi.fn().mockResolvedValue(["chat-shell-v1"]),
-    delete: vi.fn().mockResolvedValue(true),
   };
 
   let online = true;
@@ -555,18 +605,20 @@ it("precaches /sw-precache.json manifest atomically in sw.js install, serves laz
   const runSw = new Function("self", "caches", "fetch", "location", swScript);
   runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
 
-  // 1. Failed precache asset -> preserves old shell & stale cache untouched
+  // 1. Failed precache asset -> rejects install, does NOT skipWaiting, preserves old legacy cache untouched
   let installPromise: Promise<unknown> | undefined;
   listeners.get("install")?.({
     waitUntil: (p: Promise<unknown>) => {
       installPromise = p;
     },
   });
-  await installPromise;
-  expect(await store.get("https://chat.test/index.html")?.text()).toBe("old-shell");
-  expect(store.has("https://chat.test/assets/stale-old.js")).toBe(true);
+  await expect(installPromise).rejects.toThrow("Precache fetch failed");
+  expect(fakeSelf.skipWaiting).not.toHaveBeenCalled();
+  expect(await buckets.get("chat-shell-v1")?.get("https://chat.test/index.html")?.clone().text()).toBe("old-shell");
+  expect(buckets.get("chat-shell-v1")?.has("https://chat.test/assets/stale-old.js")).toBe(true);
+  expect(buckets.has("chat-shell-release-a1b2c3d4e5f60708")).toBe(false);
 
-  // 2. All precache assets succeed -> swaps shell, caches lazy chunks, evicts stale asset
+  // 2. All precache assets succeed -> commits versioned cache, updates active pointer, evicts legacy cache, skipWaiting
   failUrl = null;
   listeners.get("install")?.({
     waitUntil: (p: Promise<unknown>) => {
@@ -575,15 +627,19 @@ it("precaches /sw-precache.json manifest atomically in sw.js install, serves laz
   });
   await installPromise;
 
-  expect(store.has("https://chat.test/assets/index-aaa.js")).toBe(true);
-  expect(store.has("https://chat.test/assets/index-aaa.css")).toBe(true);
-  expect(store.has("https://chat.test/startup.js")).toBe(true);
-  expect(store.has("https://chat.test/assets/ContactsPanel-bbb.css")).toBe(true);
-  expect(store.has("https://chat.test/assets/ContactsPanel-bbb.js")).toBe(true);
-  expect(store.has("https://chat.test/assets/AcpTurnView-ggg.css")).toBe(true);
-  expect(store.has("https://chat.test/assets/stale-old.js")).toBe(false);
+  expect(fakeSelf.skipWaiting).toHaveBeenCalledTimes(1);
+  expect(buckets.has("chat-shell-v1")).toBe(false);
+  const releaseStore = buckets.get("chat-shell-release-a1b2c3d4e5f60708");
+  expect(releaseStore).toBeDefined();
+  expect(releaseStore!.has("https://chat.test/sw-precache.json")).toBe(true);
+  expect(releaseStore!.has("https://chat.test/assets/index-aaa.js")).toBe(true);
+  expect(releaseStore!.has("https://chat.test/assets/index-aaa.css")).toBe(true);
+  expect(releaseStore!.has("https://chat.test/startup.js")).toBe(true);
+  expect(releaseStore!.has("https://chat.test/assets/ContactsPanel-bbb.css")).toBe(true);
+  expect(releaseStore!.has("https://chat.test/assets/ContactsPanel-bbb.js")).toBe(true);
+  expect(releaseStore!.has("https://chat.test/assets/AcpTurnView-ggg.css")).toBe(true);
 
-  // 3. Offline fetch serves ContactsPanel CSS from cache
+  // 3. Offline fetch serves ContactsPanel CSS from active release cache
   online = false;
   let fetchResponse: Promise<Response> | undefined;
   listeners.get("fetch")?.({
@@ -597,8 +653,9 @@ it("precaches /sw-precache.json manifest atomically in sw.js install, serves laz
   expect(await offlineRes?.text()).toBe("cached:/assets/ContactsPanel-bbb.css");
 });
 
-it("syncs updated /sw-precache.json on online navigation after a new deploy with unchanged sw.js, bounds staging concurrency, and serves v2 offline", async () => {
+it("syncs updated /sw-precache.json by version digest on online navigation with unchanged sw.js, bounds staging concurrency, skips redundant downloads on unchanged digest, and serves v2 offline", async () => {
   const v1Manifest = {
+    version: "1111111111111111",
     precache: [
       "/assets/index-v1.js",
       "/assets/index-v1.css",
@@ -613,6 +670,7 @@ it("syncs updated /sw-precache.json on online navigation after a new deploy with
     ],
   };
   const v2Manifest = {
+    version: "2222222222222222",
     precache: [
       "/assets/index-v2.js",
       "/assets/index-v2.css",
@@ -638,31 +696,13 @@ it("syncs updated /sw-precache.json on online navigation after a new deploy with
   let activeAssetFetches = 0;
   let maxConcurrentAssetFetches = 0;
 
-  const store = new Map<string, Response>();
-  const fakeCache = {
-    put: async (req: Request | string, res: Response) => {
-      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
-      store.set(key, res);
-    },
-    match: async (req: Request | string) => {
-      const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
-      return store.get(key)?.clone();
-    },
-    keys: async () => Array.from(store.keys()).map((u) => new Request(u)),
-    delete: async (req: Request) => store.delete(req.url),
-  };
+  const { buckets, fakeCaches } = createMultiCacheStorage();
 
   const listeners = new Map<string, (e: unknown) => void>();
   const fakeSelf = {
     addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
     skipWaiting: vi.fn().mockResolvedValue(undefined),
     clients: { claim: vi.fn().mockResolvedValue(undefined) },
-  };
-  const fakeCaches = {
-    open: vi.fn().mockResolvedValue(fakeCache),
-    match: (req: Request | string) => fakeCache.match(req),
-    keys: vi.fn().mockResolvedValue(["chat-shell-v1"]),
-    delete: vi.fn().mockResolvedValue(true),
   };
 
   const fakeFetch = vi.fn(async (input: Request | string) => {
@@ -692,7 +732,7 @@ it("syncs updated /sw-precache.json on online navigation after a new deploy with
   const runSw = new Function("self", "caches", "fetch", "location", swScript);
   runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
 
-  // 1. Deploy v1: SW installs and precaches v1
+  // 1. Deploy v1: SW installs and precaches v1 into versioned cache
   let installPromise: Promise<unknown> | undefined;
   listeners.get("install")?.({
     waitUntil: (p: Promise<unknown>) => {
@@ -700,8 +740,8 @@ it("syncs updated /sw-precache.json on online navigation after a new deploy with
     },
   });
   await installPromise;
-  expect(store.has("https://chat.test/assets/ContactsPanel-v1.css")).toBe(true);
-  expect(store.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(false);
+  expect(buckets.get("chat-shell-release-1111111111111111")?.has("https://chat.test/assets/ContactsPanel-v1.css")).toBe(true);
+  expect(buckets.has("chat-shell-release-2222222222222222")).toBe(false);
 
   // 2. Deploy v2 (identical sw.js, NO new install event): user refreshes online
   version = "v2";
@@ -724,16 +764,37 @@ it("syncs updated /sw-precache.json on online navigation after a new deploy with
   expect(await onlineRes?.text()).toContain("/assets/index-v2.js");
   await Promise.all(waitUntilPromises);
 
-  // Bounded concurrency <= 4 during staging; v2 cached and stale v1 evicted
+  // Bounded concurrency <= 4 during staging; v2 cache activated and v1 cache evicted
   expect(maxConcurrentAssetFetches).toBeGreaterThan(0);
   expect(maxConcurrentAssetFetches).toBeLessThanOrEqual(4);
-  expect(store.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(true);
-  expect(store.has("https://chat.test/assets/MePanel-v2.css")).toBe(true);
-  expect(store.has("https://chat.test/assets/AcpTurnView-v2.css")).toBe(true);
-  expect(store.has("https://chat.test/assets/ContactsPanel-v1.css")).toBe(false);
-  expect(store.has("https://chat.test/assets/index-v1.js")).toBe(false);
+  expect(buckets.has("chat-shell-release-1111111111111111")).toBe(false);
+  const v2Store = buckets.get("chat-shell-release-2222222222222222");
+  expect(v2Store?.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(true);
+  expect(v2Store?.has("https://chat.test/assets/MePanel-v2.css")).toBe(true);
+  expect(v2Store?.has("https://chat.test/assets/AcpTurnView-v2.css")).toBe(true);
 
-  // 3. Go offline and navigate + open ContactsPanel (v2 hashed CSS)
+  // 3. Subsequent online navigation with same version digest skips /index.html & asset downloads
+  fakeFetch.mockClear();
+  const waitUntilSame: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      navResponse = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilSame.push(p);
+    },
+  });
+  await navResponse;
+  await Promise.all(waitUntilSame);
+  const fetchedUrls = fakeFetch.mock.calls.map(([arg]) =>
+    typeof arg === "string" ? arg : (arg as Request).url,
+  );
+  expect(fetchedUrls).toContain("/sw-precache.json");
+  expect(fetchedUrls).not.toContain("/index.html");
+  expect(fetchedUrls).not.toContain("/assets/ContactsPanel-v2.css");
+
+  // 4. Go offline and navigate + open ContactsPanel (v2 hashed CSS)
   online = false;
   let offlineNavRes: Promise<Response> | undefined;
   listeners.get("fetch")?.({

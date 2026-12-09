@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Plugin } from "vite";
 
 export interface BundleChunkLike {
@@ -13,13 +16,20 @@ export interface BundleChunkLike {
 export interface BundleAssetLike {
   type: "asset";
   fileName: string;
+  source?: string | Uint8Array;
 }
 
 export type BundleItemLike = BundleChunkLike | BundleAssetLike;
 
 export interface SwPrecacheManifest {
+  version: string;
   precache: string[];
   assets: string[];
+}
+
+export interface CollectWebPrecacheManifestOptions {
+  publicDir?: string;
+  extraInputs?: Array<string | Uint8Array>;
 }
 
 function isDesktopOnlyChunk(chunk: BundleChunkLike): boolean {
@@ -42,6 +52,9 @@ function isDesktopOnlyChunk(chunk: BundleChunkLike): boolean {
 
 /**
  * Collects `/sw-precache.json` manifest entries for the Service Worker:
+ * - `version`: deterministic 16-char SHA-256 digest over sorted `precache`,
+ *   sorted `assets`, `index.html` (including any inlined Critical CSS), and
+ *   `public/startup.js` so asset/HTML-only releases trigger atomic SW updates.
  * - `precache`: entry chunks + static deps + all web-usable lazy JS/CSS chunks
  *   (including `AcpTurnView` used by web chat's `SubagentDrawer`, excluding
  *   desktop-only `AcpWorkspaceView` and `@tauri-apps/*`).
@@ -50,6 +63,7 @@ function isDesktopOnlyChunk(chunk: BundleChunkLike): boolean {
  */
 export function collectWebPrecacheManifest(
   bundle: Record<string, BundleItemLike>,
+  options: CollectWebPrecacheManifestOptions = {},
 ): SwPrecacheManifest {
   const precache = new Set<string>();
   const allAssets = new Set<string>();
@@ -97,30 +111,65 @@ export function collectWebPrecacheManifest(
     precache.add(`/${item.fileName}`);
   }
 
+  const sortedPrecache = [...precache].sort();
+  const sortedAssets = [...allAssets].sort();
+
+  const digest = createHash("sha256");
+  digest.update(JSON.stringify({ precache: sortedPrecache, assets: sortedAssets }));
+  const indexAsset = bundle["index.html"];
+  if (indexAsset && indexAsset.type === "asset" && indexAsset.source !== undefined) {
+    digest.update(
+      typeof indexAsset.source === "string"
+        ? indexAsset.source
+        : Buffer.from(indexAsset.source),
+    );
+  }
+  if (options.publicDir) {
+    const startupPath = resolve(options.publicDir, "startup.js");
+    if (existsSync(startupPath)) {
+      digest.update(readFileSync(startupPath));
+    }
+  }
+  for (const extra of options.extraInputs ?? []) {
+    digest.update(typeof extra === "string" ? extra : Buffer.from(extra));
+  }
+  const version = digest.digest("hex").slice(0, 16);
+
   return {
-    precache: [...precache].sort(),
-    assets: [...allAssets].sort(),
+    version,
+    precache: sortedPrecache,
+    assets: sortedAssets,
   };
 }
 
 /**
  * Standalone Vite build plugin that emits `/sw-precache.json` for `sw.js`.
- * Does not mutate `sw.js` or `index.html`, so it composes cleanly alongside
- * `criticalCssPlugin` and PR #56's build target split.
+ * Runs `generateBundle` in `post` order so `bundle["index.html"]` already
+ * contains inlined Critical CSS and async stylesheet links from `criticalCssPlugin`,
+ * and composes cleanly alongside PR #56's build target split.
  */
 export function swPrecacheManifestPlugin(): Plugin {
+  let publicDir = "";
+
   return {
     name: "chat-sw-precache-manifest",
     apply: "build",
-    generateBundle(_options, bundle) {
-      const manifest = collectWebPrecacheManifest(
-        bundle as unknown as Record<string, BundleItemLike>,
-      );
-      this.emitFile({
-        type: "asset",
-        fileName: "sw-precache.json",
-        source: JSON.stringify(manifest, null, 2),
-      });
+    configResolved(config) {
+      publicDir = config.publicDir;
+    },
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const manifest = collectWebPrecacheManifest(
+          bundle as unknown as Record<string, BundleItemLike>,
+          { publicDir },
+        );
+        this.emitFile({
+          type: "asset",
+          fileName: "sw-precache.json",
+          source: JSON.stringify(manifest, null, 2),
+        });
+      },
     },
   };
 }
