@@ -1010,12 +1010,12 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             .await
             .unwrap()
     });
-    let rpc = recv_type(&mut hws, "host_rpc").await;
+    let rpc = recv_type(&mut hws, "rpc_call").await;
     assert_eq!(rpc["method"], "host_list_agents");
     hws.send(WsMsg::Text(
         json!({
-            "type": "host_rpc_result",
-            "id": rpc["id"],
+            "type": "rpc_result",
+            "req_id": rpc["req_id"],
             "ok": true,
             "data": [{ "id": "a1", "name": "Claude", "env": {}, "has_env_secrets": true }],
         })
@@ -1044,15 +1044,15 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             .await
             .unwrap()
     });
-    let wt_rpc = recv_type(&mut hws, "host_rpc").await;
+    let wt_rpc = recv_type(&mut hws, "rpc_call").await;
     assert_eq!(wt_rpc["method"], "subagent_merge_worktree");
     assert_eq!(wt_rpc["params"]["run_id"], "run-1");
     assert_eq!(wt_rpc["params"]["target_branch"], "main");
     assert_eq!(wt_rpc["params"]["cleanup"], true);
     hws.send(WsMsg::Text(
         json!({
-            "type": "host_rpc_result",
-            "id": wt_rpc["id"],
+            "type": "rpc_result",
+            "req_id": wt_rpc["req_id"],
             "ok": true,
             "data": { "merged": true },
         })
