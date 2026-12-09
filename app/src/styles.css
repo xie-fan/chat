@@ -366,6 +366,7 @@ input:focus, textarea:focus { border-color: var(--green); }
 }
 .conv-item { position: relative; }
 .conv-item:hover .conv-menu-btn,
+.conv-item:focus-within .conv-menu-btn,
 .conv-menu-btn:focus-visible { display: block; }
 .ctx-item { display: block; width: 100%; }
 button.ctx-item { border: none; background: transparent; text-align: left; }
@@ -582,7 +583,7 @@ button.ctx-item:hover { background: var(--bg); }
 .ac-disp { color: var(--muted); }
 
 /* ---------- 附件预览 / 右键菜单 ---------- */
-.msg-file { cursor: pointer; }
+button.msg-file { cursor: pointer; }
 .pv-modal {
   width: min(720px, 92vw); height: min(560px, 86vh);
   background: var(--panel); border: 1px solid var(--border-color);
@@ -3362,6 +3363,127 @@ button.st-nav-item.on,
   text-align: left;
 }
 
+.interactive-row-trigger {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.interactive-row-trigger:hover {
+  background: transparent;
+}
+
+.conv-item.interactive-row {
+  padding: 0;
+  gap: 0;
+  cursor: default;
+}
+.conv-item-trigger {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 12px;
+  border-radius: 14px;
+}
+button.conv-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  width: calc(100% - 16px);
+}
+button.conv-item:hover {
+  background: var(--bg-hover);
+}
+
+button.sr-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  width: 100%;
+}
+button.sr-item:hover {
+  background: var(--bg);
+}
+
+button.msg-file {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+button.msg-file:hover {
+  background: transparent;
+}
+
+.toast.interactive-row {
+  cursor: default;
+  gap: 4px;
+}
+.toast-trigger {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+}
+
+.host-group-head.interactive-row {
+  cursor: default;
+}
+.host-group-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.host-rename-inline {
+  gap: 6px;
+  margin: 0;
+}
+
+.record-card.interactive-row {
+  cursor: default;
+}
+.record-card-trigger {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
+button.rv-item-trigger {
+  appearance: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: normal;
+}
+button.rv-item-trigger:hover {
+  background: var(--bubble-other);
+  filter: brightness(0.97);
+}
+
 .pv-act:focus-visible,
 .pv-zoom-btn:focus-visible,
 .pv-mini-btn:focus-visible,
@@ -3374,10 +3496,28 @@ button.st-nav-item.on,
 .pf-chip-main:focus-visible,
 .pf-chip-x:focus-visible,
 .reuse-chip-main:focus-visible,
-.cm-file-open:focus-visible {
+.cm-file-open:focus-visible,
+.interactive-row-trigger:focus-visible,
+button.conv-item:focus-visible,
+button.sr-item:focus-visible,
+button.msg-file:focus-visible,
+button.ctx-item:focus-visible,
+.rv-item-trigger:focus-visible,
+.record-more:focus-visible,
+.toast-act:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 4px;
+}
+
+.conv-item-trigger:focus-visible,
+button.conv-item:focus-visible {
+  border-radius: 14px;
+  outline-offset: -2px;
+}
+button.sr-item:focus-visible,
+button.ctx-item:focus-visible {
+  outline-offset: -2px;
 }
 
 

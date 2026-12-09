@@ -13,6 +13,7 @@ import {
 import type { ConversationView, PrefUpdate } from "../../types";
 import { openConversation } from "../../ws";
 import Avatar from "../Avatar";
+import InteractiveRow from "../InteractiveRow";
 import EmptyState from "../EmptyState";
 import Skeleton from "../Skeleton";
 import { BotIcon, CpuIcon, FolderSyncIcon, PlusIcon, SearchIcon } from "../icons";
@@ -148,11 +149,28 @@ export default function ConvList() {
               meId: s.me?.id,
             });
             return (
-              <div
+              <InteractiveRow
                 key={c.id}
                 className={`conv-item${s.activeConv === c.id ? " on" : ""}`}
-                onClick={() => openConversation(c.id)}
+                triggerClassName="conv-item-trigger"
+                onActivate={() => openConversation(c.id)}
                 onContextMenu={(e) => openMenu(e, c)}
+                actions={
+                  <button
+                    type="button"
+                    className="icon-btn conv-menu-btn"
+                    title="会话操作"
+                    aria-label="会话操作"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setMenuErr(null);
+                      setMenu({ x: r.right, y: r.bottom, c });
+                    }}
+                  >
+                    ⋯
+                  </button>
+                }
               >
                 {c.kind === "dm" && c.peer && !c.peer.is_bot ? (
                   <Avatar
@@ -216,22 +234,7 @@ export default function ConvList() {
                     </div>
                   )}
                 </div>
-
-                <button
-                  type="button"
-                  className="icon-btn conv-menu-btn"
-                  title="会话操作"
-                  aria-label="会话操作"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setMenuErr(null);
-                    setMenu({ x: r.right, y: r.bottom, c });
-                  }}
-                >
-                  ⋯
-                </button>
-              </div>
+              </InteractiveRow>
             );
           })}
         </div>

@@ -1,0 +1,567 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acp, convs, searchApi, setServer, supervisors } from "../api";
+import { getState, resetSessionState, setState } from "../store";
+import type { AcpHost, AttachmentView, ConversationView, MessageView, RecordItem } from "../types";
+import * as ws from "../ws";
+import ChatScreen from "./ChatScreen";
+import InteractiveRow from "./InteractiveRow";
+import ChatRecordView, { ChatRecordCard } from "./chat/ChatRecordView";
+import ChatView from "./chat/ChatView";
+import ConvList from "./chat/ConvList";
+import SearchPanel from "./chat/SearchPanel";
+import AgentSettingsSection from "./me/AgentSettingsSection";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn().mockResolvedValue(undefined),
+}));
+
+const mounted: Array<{ root: Root; host: HTMLDivElement }> = [];
+
+async function mount(node: React.ReactNode): Promise<HTMLDivElement> {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  mounted.push({ root, host });
+  await act(async () => {
+    root.render(node);
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  return host;
+}
+
+/**
+ * Simulates keyboard activation (Enter or Space) on a native `<button type="button">`.
+ * In real browsers, pressing Enter (keydown) or Space (keyup) on a focused native button
+ * synthesizes a `click` event unless `preventDefault()` was called.
+ */
+async function activateWithKey(btn: HTMLButtonElement, key: "Enter" | " ") {
+  expect(btn.tagName).toBe("BUTTON");
+  expect(btn.type).toBe("button");
+  await act(async () => {
+    btn.focus();
+    const kd = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    const notCanceled = btn.dispatchEvent(kd);
+    if (key === " ") {
+      btn.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
+    }
+    if (notCanceled && !btn.disabled) {
+      btn.click();
+    }
+  });
+}
+
+function accessibleName(el: HTMLElement): string {
+  return (el.getAttribute("aria-label") ?? el.textContent ?? "").trim();
+}
+
+const sampleConv: ConversationView = {
+  id: "c1",
+  kind: "dm",
+  peer: {
+    id: "u2",
+    username: "alice",
+    display_name: "Alice",
+    role: "user",
+    last_seen_at: null,
+  },
+  name: null,
+  owner_id: null,
+  member_count: 2,
+  last_seq: 1,
+  unread_count: 2,
+  has_mention: false,
+  last_message: {
+    id: "m0",
+    conversation_id: "c1",
+    seq: 1,
+    sender_id: "u2",
+    sender_username: "alice",
+    sender_name: "Alice",
+    content: "最新消息",
+    kind: "text",
+    attachment: null,
+    mentions: [],
+    created_at: "2026-12-01T10:00:00Z",
+  },
+  created_at: "2026-12-01T09:00:00Z",
+};
+
+const sampleAtt = (overrides: Partial<AttachmentView> = {}): AttachmentView => ({
+  id: "att-1",
+  file_name: "report.pdf",
+  mime: "application/pdf",
+  size: 2048,
+  has_thumb: false,
+  ...overrides,
+});
+
+const sampleMsg = (overrides: Partial<MessageView> = {}): MessageView => ({
+  id: "m1",
+  conversation_id: "c1",
+  seq: 1,
+  sender_id: "u2",
+  sender_username: "alice",
+  sender_name: "Alice",
+  content: "hello world",
+  kind: "text",
+  attachment: null,
+  mentions: [],
+  created_at: "2026-12-01T10:00:00Z",
+  ...overrides,
+});
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  setServer("http://127.0.0.1:18080");
+  setState(resetSessionState());
+});
+
+afterEach(async () => {
+  while (mounted.length) {
+    const m = mounted.pop()!;
+    await act(async () => m.root.unmount());
+    m.host.remove();
+  }
+  vi.restoreAllMocks();
+});
+
+describe("InteractiveRow primitive", () => {
+  it("renders a native button trigger with sibling actions and activates on Enter and Space", async () => {
+    const onActivate = vi.fn();
+    const onSecondary = vi.fn();
+    const el = await mount(
+      <InteractiveRow
+        className="demo-row"
+        ariaExpanded={true}
+        onActivate={onActivate}
+        actions={
+          <button type="button" className="demo-action" onClick={onSecondary}>
+            更多
+          </button>
+        }
+      >
+        <span>主操作项</span>
+      </InteractiveRow>,
+    );
+
+    const trigger = el.querySelector<HTMLButtonElement>(".interactive-row-trigger")!;
+    const secondary = el.querySelector<HTMLButtonElement>(".demo-action")!;
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.type).toBe("button");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(accessibleName(trigger)).toBe("主操作项");
+    expect(trigger.contains(secondary)).toBe(false);
+    expect(el.querySelector("button button")).toBeNull();
+
+    await activateWithKey(trigger, "Enter");
+    await activateWithKey(trigger, " ");
+    expect(onActivate).toHaveBeenCalledTimes(2);
+
+    await activateWithKey(secondary, "Enter");
+    expect(onSecondary).toHaveBeenCalledTimes(1);
+    expect(onActivate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("ConvList accessibility", () => {
+  it("renders native button trigger with sibling conv-menu-btn and activates via Enter/Space", async () => {
+    const openSpy = vi.spyOn(ws, "openConversation").mockImplementation(() => {});
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+    });
+
+    const el = await mount(<ConvList />);
+    const row = el.querySelector<HTMLElement>(".conv-item")!;
+    const trigger = row.querySelector<HTMLButtonElement>(".conv-item-trigger")!;
+    const menuBtn = row.querySelector<HTMLButtonElement>(".conv-menu-btn")!;
+
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.type).toBe("button");
+    expect(accessibleName(trigger)).toContain("Alice");
+    expect(menuBtn.getAttribute("aria-label")).toBe("会话操作");
+    expect(trigger.contains(menuBtn)).toBe(false);
+    expect(row.querySelector("button button")).toBeNull();
+
+    await activateWithKey(trigger, "Enter");
+    await activateWithKey(trigger, " ");
+    expect(openSpy).toHaveBeenCalledTimes(2);
+    expect(openSpy).toHaveBeenCalledWith("c1");
+
+    await activateWithKey(menuBtn, "Enter");
+    expect(openSpy).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".ctx-menu")).not.toBeNull();
+  });
+});
+
+describe("SearchPanel accessibility", () => {
+  it("renders conversation matches and message results as native buttons", async () => {
+    const openSpy = vi.spyOn(ws, "openConversation").mockImplementation(() => {});
+    vi.spyOn(searchApi, "messages").mockResolvedValue({
+      messages: [sampleMsg({ id: "m-hit", content: "Alice 报告" })],
+      has_more: false,
+    });
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+    });
+
+    const el = await mount(<SearchPanel q="Alice" />);
+    await vi.waitFor(() => {
+      expect(el.querySelector("button.sr-item")).not.toBeNull();
+    });
+
+    const convBtn = el.querySelector<HTMLButtonElement>("button.conv-item")!;
+    const msgBtn = el.querySelector<HTMLButtonElement>("button.sr-item")!;
+    expect(convBtn.type).toBe("button");
+    expect(accessibleName(convBtn)).toContain("Alice");
+    expect(msgBtn.type).toBe("button");
+    expect(accessibleName(msgBtn)).toContain("Alice 报告");
+
+    await activateWithKey(convBtn, "Enter");
+    expect(openSpy).toHaveBeenCalledWith("c1");
+
+    await activateWithKey(msgBtn, " ");
+    expect(getState().pendingJump).toEqual({ convId: "c1", messageId: "m-hit", seq: 1 });
+    expect(openSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("ChatView accessibility", () => {
+  it("uses native buttons for active file cards and message menu items, and non-interactive div for recalled files", async () => {
+    const activeFile = sampleMsg({
+      id: "m-file-active",
+      kind: "file",
+      content: "report.pdf",
+      attachment: sampleAtt({ id: "a-active", file_name: "report.pdf", recalled: false }),
+    });
+    const recalledFile = sampleMsg({
+      id: "m-file-recalled",
+      seq: 2,
+      kind: "file",
+      content: "old.pdf",
+      attachment: sampleAtt({ id: "a-recalled", file_name: "old.pdf", recalled: true }),
+    });
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      activeConv: "c1",
+      messages: { c1: [activeFile, recalledFile] },
+      hasMore: { c1: false },
+      historyLoaded: { c1: true },
+    });
+
+    const el = await mount(<ChatView />);
+    const fileNodes = Array.from(el.querySelectorAll<HTMLElement>(".msg-file"));
+    expect(fileNodes).toHaveLength(2);
+
+    const activeNode = fileNodes[0]!;
+    const recalledNode = fileNodes[1]!;
+    expect(activeNode.tagName).toBe("BUTTON");
+    expect((activeNode as HTMLButtonElement).type).toBe("button");
+    expect(activeNode.hasAttribute("data-own-action")).toBe(true);
+    expect(accessibleName(activeNode)).toContain("report.pdf");
+
+    expect(recalledNode.tagName).toBe("DIV");
+    expect(recalledNode.getAttribute("role")).toBeNull();
+    expect(recalledNode.getAttribute("tabindex")).toBeNull();
+
+    // Open message context menu via right-click on the first message bubble
+    const bubble = el.querySelector<HTMLElement>(".bubble")!;
+    await act(async () => {
+      bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 50, clientY: 50 }));
+    });
+    const ctxItems = Array.from(document.querySelectorAll<HTMLElement>(".ctx-menu .ctx-item"));
+    expect(ctxItems.length).toBeGreaterThan(0);
+    for (const item of ctxItems) {
+      expect(item.tagName).toBe("BUTTON");
+      expect((item as HTMLButtonElement).type).toBe("button");
+      expect(item.getAttribute("data-testid")).toMatch(/^msg-menu-/);
+      expect(accessibleName(item).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("renders in-chat search results as native buttons", async () => {
+    vi.spyOn(convs, "search").mockResolvedValue([sampleMsg({ id: "m-s1", content: "needle match" })]);
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      activeConv: "c1",
+      messages: { c1: [sampleMsg()] },
+      hasMore: { c1: false },
+      historyLoaded: { c1: true },
+    });
+
+    const el = await mount(<ChatView />);
+    const searchToggle = el.querySelector<HTMLButtonElement>('button[title="搜索聊天记录"]')!;
+    await act(async () => {
+      searchToggle.click();
+    });
+    const input = el.querySelector<HTMLInputElement>('.search-panel input')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, "needle");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(el.querySelector("button.sr-item")).not.toBeNull();
+    });
+    const srBtn = el.querySelector<HTMLButtonElement>("button.sr-item")!;
+    expect(srBtn.type).toBe("button");
+    expect(accessibleName(srBtn)).toContain("needle match");
+  });
+});
+
+describe("ChatScreen toast accessibility", () => {
+  it("renders toast trigger and sibling toast-act as separate native buttons", async () => {
+    const openSpy = vi.spyOn(ws, "openConversation").mockImplementation(() => {});
+    const actionRun = vi.fn();
+    setState({
+      me: { id: "u1", username: "me", display_name: "我", role: "user", last_seen_at: null },
+      conversations: [sampleConv],
+      toasts: [
+        {
+          id: "t1",
+          title: "新消息",
+          text: "Alice 发来一条消息",
+          convId: "c1",
+          ts: Date.now(),
+          action: { label: "重试", run: actionRun },
+        },
+      ],
+    });
+
+    const el = await mount(<ChatScreen />);
+    const toast = el.querySelector<HTMLElement>(".toast")!;
+    const trigger = toast.querySelector<HTMLButtonElement>(".toast-trigger")!;
+    const actBtn = toast.querySelector<HTMLButtonElement>(".toast-act")!;
+
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.type).toBe("button");
+    expect(accessibleName(trigger)).toContain("新消息");
+    expect(trigger.contains(actBtn)).toBe(false);
+    expect(toast.querySelector("button button")).toBeNull();
+
+    await activateWithKey(actBtn, "Enter");
+    expect(actionRun).toHaveBeenCalledTimes(1);
+    expect(openSpy).not.toHaveBeenCalled();
+
+    // Re-add toast and activate primary trigger with Space
+    await act(async () => {
+      setState({
+        toasts: [{ id: "t2", title: "点击打开", text: "跳转会话", convId: "c1", ts: Date.now() }],
+      });
+    });
+    const trigger2 = el.querySelector<HTMLButtonElement>(".toast-trigger")!;
+    await activateWithKey(trigger2, " ");
+    expect(openSpy).toHaveBeenCalledWith("c1");
+  });
+});
+
+describe("ChatRecordCard and ChatRecordView accessibility", () => {
+  it("activates ChatRecordCard on Enter and Space and keeps record-more as a sibling button", async () => {
+    const onOpen = vi.fn();
+    const onMore = vi.fn();
+    const recordMsg = sampleMsg({
+      kind: "chat_record",
+      record_preview: {
+        title: "周末团建",
+        count: 2,
+        items: [{ sender_name: "Alice", kind: "text", text: "出发" }],
+      },
+    });
+
+    const el = await mount(<ChatRecordCard m={recordMsg} onOpen={onOpen} onMore={onMore} />);
+    const card = el.querySelector<HTMLElement>('[data-testid="record-card"]')!;
+    const trigger = card.querySelector<HTMLButtonElement>(".record-card-trigger")!;
+    const moreBtn = card.querySelector<HTMLButtonElement>('[data-testid="record-more"]')!;
+
+    expect(card.hasAttribute("data-own-action")).toBe(true);
+    expect(card.getAttribute("role")).toBeNull();
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.type).toBe("button");
+    expect(accessibleName(trigger)).toContain("周末团建");
+    expect(trigger.contains(moreBtn)).toBe(false);
+    expect(card.querySelector("button button")).toBeNull();
+
+    await activateWithKey(trigger, "Enter");
+    await activateWithKey(trigger, " ");
+    expect(onOpen).toHaveBeenCalledTimes(2);
+
+    await activateWithKey(moreBtn, " ");
+    expect(onMore).toHaveBeenCalledTimes(1);
+    expect(onOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders native buttons for clickable RecordRow items and non-interactive divs for text and audio", async () => {
+    const onPreview = vi.fn();
+    const onPushLevel = vi.fn();
+    const items: RecordItem[] = [
+      {
+        sender_id: "u1",
+        sender_name: "Alice",
+        has_avatar: false,
+        avatar_version: 0,
+        kind: "text",
+        content: "纯文本消息",
+        attachment: null,
+        record: null,
+        created_at: "2026-12-01T10:00:00Z",
+      },
+      {
+        sender_id: "u2",
+        sender_name: "Bob",
+        has_avatar: false,
+        avatar_version: 0,
+        kind: "audio",
+        content: "",
+        attachment: sampleAtt({ id: "a-aud", file_name: "voice.ogg", mime: "audio/ogg", duration_ms: 3000 }),
+        record: null,
+        created_at: "2026-12-01T10:01:00Z",
+      },
+      {
+        sender_id: "u1",
+        sender_name: "Alice",
+        has_avatar: false,
+        avatar_version: 0,
+        kind: "file",
+        content: "",
+        attachment: sampleAtt({ id: "a-doc", file_name: "spec.pdf" }),
+        record: null,
+        created_at: "2026-12-01T10:02:00Z",
+      },
+      {
+        sender_id: "u2",
+        sender_name: "Bob",
+        has_avatar: false,
+        avatar_version: 0,
+        kind: "chat_record",
+        content: "",
+        attachment: null,
+        record: { v: 1, title: "嵌套记录", source_kind: "dm", count: 1, items: [] },
+        created_at: "2026-12-01T10:03:00Z",
+      },
+    ];
+
+    const el = await mount(
+      <ChatRecordView
+        view={{
+          outerId: "m1",
+          levels: [{ title: "讨论记录", items }],
+          loading: false,
+          error: false,
+        }}
+        onClose={() => {}}
+        onPopLevel={() => {}}
+        onPushLevel={onPushLevel}
+        onPreview={onPreview}
+      />,
+    );
+
+    const rows = Array.from(el.querySelectorAll<HTMLElement>(".rv-item"));
+    expect(rows).toHaveLength(4);
+
+    // Text row: non-interactive div
+    expect(rows[0]!.querySelector("button.rv-item-trigger")).toBeNull();
+    expect(rows[0]!.querySelector("div.rv-item-body")!.textContent).toContain("纯文本消息");
+
+    // Audio row: non-interactive div wrapper (AudioBubble's own button is not nested in another button)
+    expect(rows[1]!.querySelector("button.rv-item-trigger")).toBeNull();
+    expect(rows[1]!.querySelector("button button")).toBeNull();
+
+    // File row: native button trigger
+    const fileBtn = rows[2]!.querySelector<HTMLButtonElement>("button.rv-item-trigger")!;
+    expect(fileBtn.type).toBe("button");
+    expect(fileBtn.hasAttribute("data-own-action")).toBe(true);
+    expect(accessibleName(fileBtn)).toContain("spec.pdf");
+    await activateWithKey(fileBtn, "Enter");
+    expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({ id: "a-doc" }));
+
+    // Nested record row: native button trigger
+    const nestedBtn = rows[3]!.querySelector<HTMLButtonElement>("button.rv-item-trigger")!;
+    expect(nestedBtn.type).toBe("button");
+    expect(accessibleName(nestedBtn)).toContain("嵌套记录");
+    await activateWithKey(nestedBtn, " ");
+    expect(onPushLevel).toHaveBeenCalledWith(expect.objectContaining({ title: "嵌套记录" }));
+  });
+});
+
+describe("AgentSettingsSection host-group-head accessibility", () => {
+  it("exposes aria-expanded on disclosure button and keeps rename input and actions as siblings", async () => {
+    const hostItem: AcpHost = {
+      id: "h1",
+      name: "dev-box",
+      os: "linux",
+      ip: "127.0.0.1",
+      roots: [],
+      online: true,
+      latency_ms: 12,
+      last_seen: "2026-12-01T10:00:00Z",
+      my_role: "owner",
+      is_team: false,
+      supervisor: null,
+    };
+    vi.spyOn(acp, "bootstrap").mockResolvedValue({
+      settings: { default_permission: "auto_read" },
+      hosts: [hostItem],
+      agents: [],
+      workspaces: [],
+      sessions: [],
+    });
+    vi.spyOn(supervisors, "list").mockResolvedValue([]);
+    setState({ acpHosts: [hostItem] });
+
+    const el = await mount(<AgentSettingsSection />);
+    await vi.waitFor(() => {
+      expect(el.querySelector(".host-group-head")).not.toBeNull();
+    });
+
+    const head = el.querySelector<HTMLElement>(".host-group-head")!;
+    const disclosure = head.querySelector<HTMLButtonElement>(".host-group-trigger")!;
+    const actions = head.querySelector<HTMLElement>(".host-group-actions")!;
+
+    expect(disclosure.tagName).toBe("BUTTON");
+    expect(disclosure.type).toBe("button");
+    expect(disclosure.getAttribute("aria-expanded")).toBe("true");
+    expect(accessibleName(disclosure)).toContain("@dev-box");
+    expect(disclosure.contains(actions)).toBe(false);
+    expect(head.querySelector("button button")).toBeNull();
+
+    // Clicking a sibling action ("重命名") opens inline rename input without collapsing
+    const renameBtn = Array.from(actions.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "重命名",
+    )!;
+    await activateWithKey(renameBtn, "Enter");
+    expect(disclosure.getAttribute("aria-expanded")).toBe("true");
+
+    const renameInput = head.querySelector<HTMLInputElement>("input")!;
+    expect(renameInput).not.toBeNull();
+    expect(disclosure.contains(renameInput)).toBe(false);
+    expect(head.querySelector("button input")).toBeNull();
+    expect(disclosure.getAttribute("aria-label")).toContain("@dev-box");
+
+    // Pressing Space / Enter inside the rename input must not toggle aria-expanded
+    await act(async () => {
+      renameInput.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+      renameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(disclosure.getAttribute("aria-expanded")).toBe("true");
+
+    // Activating disclosure button with Space collapses, and Enter expands
+    await activateWithKey(disclosure, " ");
+    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
+    expect(el.querySelector(".host-group-body")).toBeNull();
+
+    await activateWithKey(disclosure, "Enter");
+    expect(disclosure.getAttribute("aria-expanded")).toBe("true");
+    expect(el.querySelector(".host-group-body")).not.toBeNull();
+  });
+});

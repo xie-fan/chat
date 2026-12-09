@@ -21,6 +21,7 @@ import type {
   LocalAgent,
 } from "../../types";
 import { openConversation } from "../../ws";
+import InteractiveRow from "../InteractiveRow";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -1080,134 +1081,137 @@ export default function AgentSettingsSection() {
               const isLocal = isLocalAcpHost(h.id);
               return (
                 <div key={h.id} className="host-group-card">
-                  <div
+                  <InteractiveRow
                     className="host-group-head"
-                    aria-expanded={open}
-                    onClick={() => toggleHost(h.id)}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      {open ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
-                      <span
-                        className="dot"
-                        style={{ background: h.online ? "var(--ok)" : "var(--text-muted)" }}
-                      />
-                      {renamingHostId === h.id ? (
-                        <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
-                          <label htmlFor={`${idPrefix}-rn-${h.id}`} className="visually-hidden">
-                            新主机名
-                          </label>
-                          <input
-                            id={`${idPrefix}-rn-${h.id}`}
-                            value={hostNameDraft}
-                            onChange={(e) => setHostNameDraft(e.target.value)}
-                          />
+                    triggerClassName="host-group-trigger"
+                    ariaExpanded={open}
+                    triggerLabel={
+                      renamingHostId === h.id
+                        ? `${open ? "折叠" : "展开"}主机 @${h.name}`
+                        : undefined
+                    }
+                    onActivate={() => toggleHost(h.id)}
+                    actions={
+                      <>
+                        {renamingHostId === h.id && (
+                          <div className="row host-rename-inline">
+                            <label htmlFor={`${idPrefix}-rn-${h.id}`} className="visually-hidden">
+                              新主机名
+                            </label>
+                            <input
+                              id={`${idPrefix}-rn-${h.id}`}
+                              value={hostNameDraft}
+                              onChange={(e) => setHostNameDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn-accent"
+                              onClick={() => {
+                                setErr("");
+                                void renameHostLocalFirst(h.id, hostNameDraft.trim())
+                                  .then(() => setRenamingHostId(null))
+                                  .catch((e) =>
+                                    setErr(e instanceof Error ? e.message : "重命名主机失败"),
+                                  );
+                              }}
+                            >
+                              保存
+                            </button>
+                          </div>
+                        )}
+                        <div className="row host-group-actions">
+                          {h.supervisor && (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ padding: "4px 8px", fontSize: 12 }}
+                              onClick={() => void handleOpenSupervisorDm(h.supervisor!.bot_user_id)}
+                            >
+                              发消息
+                            </button>
+                          )}
+                          {(isOwner || h.supervisor) && (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ padding: "4px 8px", fontSize: 12 }}
+                              onClick={() => setSupHost(h)}
+                            >
+                              <CpuIcon size={12} /> {h.supervisor ? "主管配置" : "开启主管"}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            className="btn-accent"
-                            onClick={() => {
-                              setErr("");
-                              void renameHostLocalFirst(h.id, hostNameDraft.trim())
-                                .then(() => setRenamingHostId(null))
-                                .catch((e) =>
-                                  setErr(e instanceof Error ? e.message : "重命名主机失败"),
-                                );
-                            }}
-                          >
-                            保存
-                          </button>
-                        </div>
-                      ) : (
-                        <span>@{h.name}</span>
-                      )}
-                      {isLocal && <span className="acp-chip">本机</span>}
-                      <span className="acp-chip">{h.os}</span>
-                      <span className="acp-chip">
-                        {h.online ? `${h.latency_ms}ms` : "离线"}
-                      </span>
-                      {h.my_role && (
-                        <span className={`acp-chip sup-role-${h.my_role}`}>
-                          {hostRoleLabel(h.my_role)}
-                        </span>
-                      )}
-                      {h.is_team && <span className="acp-chip">团队</span>}
-                      {h.supervisor && (
-                        <span
-                          className="acp-chip sup-brief-chip"
-                          title={`机器主管 @${h.supervisor.username}`}
-                        >
-                          <CpuIcon size={11} /> {h.supervisor.display_name}
-                          {h.supervisor.disabled ? "（已停用）" : ""}
-                        </span>
-                      )}
-                    </div>
-
-                    <div
-                      className="row host-group-actions"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {h.supervisor && (
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ padding: "4px 8px", fontSize: 12 }}
-                          onClick={() => void handleOpenSupervisorDm(h.supervisor!.bot_user_id)}
-                        >
-                          发消息
-                        </button>
-                      )}
-                      {(isOwner || h.supervisor) && (
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ padding: "4px 8px", fontSize: 12 }}
-                          onClick={() => setSupHost(h)}
-                        >
-                          <CpuIcon size={12} /> {h.supervisor ? "主管配置" : "开启主管"}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn-ghost sup-inline-btn"
-                        style={{ padding: "4px 8px", fontSize: 12 }}
-                        onClick={() => setGrantsHost(h)}
-                      >
-                        <UsersIcon /> 团队授权
-                      </button>
-                      {isOwner && (
-                        <>
-                          <button
-                            type="button"
-                            className="btn-ghost"
+                            className="btn-ghost sup-inline-btn"
                             style={{ padding: "4px 8px", fontSize: 12 }}
-                            onClick={() => {
-                              setHostNameDraft(h.name);
-                              setRenamingHostId(h.id);
-                            }}
+                            onClick={() => setGrantsHost(h)}
                           >
-                            重命名
+                            <UsersIcon /> 团队授权
                           </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title="轮换宿主凭据"
-                            aria-label="轮换宿主凭据"
-                            onClick={() => void handleRotateHostToken(h)}
-                          >
-                            <KeyIcon size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title="解绑节点"
-                            aria-label="解绑节点"
-                            onClick={() => void removeHost(h.id, h.name)}
-                          >
-                            <TrashIcon size={14} />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
+                          {isOwner && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                style={{ padding: "4px 8px", fontSize: 12 }}
+                                onClick={() => {
+                                  setHostNameDraft(h.name);
+                                  setRenamingHostId(h.id);
+                                }}
+                              >
+                                重命名
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                title="轮换宿主凭据"
+                                aria-label="轮换宿主凭据"
+                                onClick={() => void handleRotateHostToken(h)}
+                              >
+                                <KeyIcon size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                title="解绑节点"
+                                aria-label="解绑节点"
+                                onClick={() => void removeHost(h.id, h.name)}
+                              >
+                                <TrashIcon size={14} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </>
+                    }
+                  >
+                    {open ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
+                    <span
+                      className="dot"
+                      style={{ background: h.online ? "var(--ok)" : "var(--text-muted)" }}
+                    />
+                    {renamingHostId !== h.id && <span>@{h.name}</span>}
+                    {isLocal && <span className="acp-chip">本机</span>}
+                    <span className="acp-chip">{h.os}</span>
+                    <span className="acp-chip">
+                      {h.online ? `${h.latency_ms}ms` : "离线"}
+                    </span>
+                    {h.my_role && (
+                      <span className={`acp-chip sup-role-${h.my_role}`}>
+                        {hostRoleLabel(h.my_role)}
+                      </span>
+                    )}
+                    {h.is_team && <span className="acp-chip">团队</span>}
+                    {h.supervisor && (
+                      <span
+                        className="acp-chip sup-brief-chip"
+                        title={`机器主管 @${h.supervisor.username}`}
+                      >
+                        <CpuIcon size={11} /> {h.supervisor.display_name}
+                        {h.supervisor.disabled ? "（已停用）" : ""}
+                      </span>
+                    )}
+                  </InteractiveRow>
 
                   {open && (
                     <div className="host-group-body">

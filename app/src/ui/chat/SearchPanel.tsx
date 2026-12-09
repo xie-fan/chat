@@ -189,8 +189,9 @@ export default function SearchPanel({ q }: { q: string }) {
         <div className="gs-sec">
           <div className="gs-sec-title">会话</div>
           {convMatches.map((c) => (
-            <div
+            <button
               key={c.id}
+              type="button"
               className="conv-item"
               onClick={() => openConversation(c.id)}
             >
@@ -211,7 +212,7 @@ export default function SearchPanel({ q }: { q: string }) {
                   {convTitleOf(s.conversations, c.id, s.me?.id)}
                 </div>
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -220,7 +221,7 @@ export default function SearchPanel({ q }: { q: string }) {
         <div className="gs-sec-title">聊天记录</div>
         {err && <div className="ctx-err">{err}</div>}
         {res.map((m) => (
-          <div key={m.id} className="sr-item" onClick={() => open(m)}>
+          <button key={m.id} type="button" className="sr-item" onClick={() => open(m)}>
             <div className="gs-item-main">
               <div className="gs-item-top">
                 <span className="gs-conv">
@@ -235,7 +236,7 @@ export default function SearchPanel({ q }: { q: string }) {
                 )}
               </div>
             </div>
-          </div>
+          </button>
         ))}
         {!loading && !err && res.length === 0 && (
           <div className="gs-empty">没有匹配的聊天记录</div>

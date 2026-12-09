@@ -15,6 +15,7 @@ import {
 } from "../theme";
 import { openConversation, refreshCatalogs } from "../ws";
 import Avatar from "./Avatar";
+import InteractiveRow from "./InteractiveRow";
 import ContactsPanel from "./ContactsPanel";
 import AcpWorkspaceView from "./acp/AcpWorkspaceView";
 import AdminPanel from "./admin/AdminPanel";
@@ -181,31 +182,34 @@ export default function ChatScreen() {
 
       <div className="toasts" aria-live="polite">
         {s.toasts.map((t) => (
-          <div
+          <InteractiveRow
             key={t.id}
             className="toast"
-            onClick={() => {
+            triggerClassName="toast-trigger"
+            onActivate={() => {
               dismissToast(t.id);
               if (t.filePath) void revealDownloaded(t.filePath);
               else if (t.convId) openConversation(t.convId);
             }}
+            actions={
+              t.action ? (
+                <button
+                  type="button"
+                  className="toast-act"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dismissToast(t.id);
+                    t.action!.run();
+                  }}
+                >
+                  {t.action.label}
+                </button>
+              ) : undefined
+            }
           >
             <b>{t.title}</b>
             {t.text && <div className="toast-body">{t.text}</div>}
-            {t.action && (
-              <button
-                type="button"
-                className="toast-act"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  dismissToast(t.id);
-                  t.action!.run();
-                }}
-              >
-                {t.action.label}
-              </button>
-            )}
-          </div>
+          </InteractiveRow>
         ))}
       </div>
     </div>

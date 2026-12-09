@@ -2197,13 +2197,13 @@ export default function ChatView() {
           <div className="search-res">
             {searchRes?.length === 0 && <div className="msg-sys">无结果</div>}
             {searchRes?.map((m) => (
-              <div key={m.id} className="sr-item" onClick={() => jump(m)}>
+              <button key={m.id} type="button" className="sr-item" onClick={() => jump(m)}>
                 <span className="sr-sender">{m.sender_name}</span>
                 <span className="sr-content">{m.content}</span>
                 <span className="sr-time">
                   {new Date(m.created_at).toLocaleDateString()}
                 </span>
-              </div>
+              </button>
             ))}
           </div>
         </div>
@@ -2659,24 +2659,31 @@ export default function ChatView() {
                         {m.attachment && m.kind === "audio" && (
                           <AudioBubble att={m.attachment} recalledUrl={reuseUrls[m.attachment.id]} />
                         )}
-                        {m.attachment && m.kind === "file" && (
-                          <div
-                            className="msg-file"
-                            data-own-action
-                            // 复用在途的撤回件继续通过原草稿的预览入口查看
-                            onClick={
-                              m.attachment.recalled
-                                ? undefined
-                                : () => openPreview(m.attachment!, m)
-                            }
-                          >
-                            <span className="file-ic">📄</span>
-                            <span className="file-meta">
-                              <b>{m.attachment.file_name}</b>
-                              <i>{fmtSize(m.attachment.size)}</i>
-                            </span>
-                          </div>
-                        )}
+                        {m.attachment &&
+                          m.kind === "file" &&
+                          (m.attachment.recalled ? (
+                            // 复用在途的撤回件继续通过原草稿的预览入口查看，撤回气泡本身不可交互
+                            <div className="msg-file" data-own-action>
+                              <span className="file-ic">📄</span>
+                              <span className="file-meta">
+                                <b>{m.attachment.file_name}</b>
+                                <i>{fmtSize(m.attachment.size)}</i>
+                              </span>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="msg-file"
+                              data-own-action
+                              onClick={() => openPreview(m.attachment!, m)}
+                            >
+                              <span className="file-ic">📄</span>
+                              <span className="file-meta">
+                                <b>{m.attachment.file_name}</b>
+                                <i>{fmtSize(m.attachment.size)}</i>
+                              </span>
+                            </button>
+                          ))}
                         {m.kind === "chat_record" ? (
                           // MF2 聊天记录卡片：点按/回车开查看页；⋯ 开动作面板（无长按菜单）
                           <ChatRecordCard
@@ -3397,8 +3404,9 @@ export default function ChatView() {
           }}
         >
           {itemsFor(msgMenu.m).map((it) => (
-            <div
+            <button
               key={it.action}
+              type="button"
               className={`ctx-item ${it.danger ? "danger" : ""}`}
               data-testid={`msg-menu-${it.action}`}
               onClick={() => {
@@ -3407,7 +3415,7 @@ export default function ChatView() {
             >
               {menuIcon(it.action)}
               <span>{it.label}</span>
-            </div>
+            </button>
           ))}
         </CtxMenu>
       )}

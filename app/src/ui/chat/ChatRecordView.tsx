@@ -1,6 +1,7 @@
 import type { AttachmentView, MessageView, RecordItem } from "../../types";
 import RichText from "../../richText";
 import Avatar from "../Avatar";
+import InteractiveRow from "../InteractiveRow";
 import AttachmentImage from "./AttachmentImage";
 import AudioBubble from "./AudioBubble";
 import { imageBubbleSize } from "../mediaFormat";
@@ -34,22 +35,33 @@ export function ChatRecordCard({
   const title = recordTitle(m);
   const lines = recordCardLines(m.record_preview);
   return (
-    <div
+    <InteractiveRow
       className="record-card"
       data-testid="record-card"
-      role="button"
-      tabIndex={0}
-      data-own-action
-      onClick={(e) => {
+      data-own-action=""
+      triggerClassName="record-card-trigger"
+      onActivate={(e) => {
         e.stopPropagation();
         onOpen();
       }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          onOpen();
-        }
-      }}
+      actions={
+        <div className="rc-foot">
+          <span className="rc-tag">聊天记录</span>
+          {/* 移动端没有长按菜单（MM2 留给系统文本选择）：卡片自带 ⋯ 入口开动作面板 */}
+          <button
+            type="button"
+            className="record-more"
+            data-testid="record-more"
+            aria-label="更多操作"
+            onClick={(e) => {
+              e.stopPropagation();
+              onMore();
+            }}
+          >
+            ⋯
+          </button>
+        </div>
+      }
     >
       <div className="rc-title" title={title}>
         {title}
@@ -64,23 +76,7 @@ export function ChatRecordCard({
         ))}
       </div>
       <div className="rc-divider" />
-      <div className="rc-foot">
-        <span className="rc-tag">聊天记录</span>
-        {/* 移动端没有长按菜单（MM2 留给系统文本选择）：卡片自带 ⋯ 入口开动作面板 */}
-        <button
-          type="button"
-          className="record-more"
-          data-testid="record-more"
-          aria-label="更多操作"
-          onClick={(e) => {
-            e.stopPropagation();
-            onMore();
-          }}
-        >
-          ⋯
-        </button>
-      </div>
-    </div>
+    </InteractiveRow>
   );
 }
 
@@ -112,6 +108,7 @@ function RecordRow({
   let body: React.ReactNode = null;
   let clickable = false;
   let onOpen: (() => void) | undefined;
+  let triggerLabel: string | undefined;
 
   if (it.kind === "chat_record" && it.record) {
     body = (
@@ -135,6 +132,7 @@ function RecordRow({
     );
     clickable = true;
     onOpen = () => onPreview(att);
+    triggerLabel = `预览图片 ${att.file_name}`;
   } else if (att && it.kind === "audio") {
     // 语音：行内播放（本期无下载/转发工具栏项）
     body = <AudioBubble att={att} />;
@@ -163,7 +161,6 @@ function RecordRow({
   return (
     <div
       className={`rv-item ${clickable ? "clickable" : ""}`}
-      onClick={onOpen}
       {...(clickable ? { "data-own-action": true } : {})}
     >
       <Avatar
@@ -178,7 +175,19 @@ function RecordRow({
           <span className="rv-sender">{it.sender_name}</span>
           <span className="rv-time">{recordItemTime(it.created_at)}</span>
         </div>
-        <div className="rv-item-body">{body}</div>
+        {clickable && onOpen ? (
+          <button
+            type="button"
+            className="rv-item-body rv-item-trigger"
+            data-own-action=""
+            aria-label={triggerLabel}
+            onClick={onOpen}
+          >
+            {body}
+          </button>
+        ) : (
+          <div className="rv-item-body">{body}</div>
+        )}
       </div>
     </div>
   );
