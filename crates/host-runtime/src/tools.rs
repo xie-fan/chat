@@ -1,4 +1,5 @@
 use crate::cron::CronExpr;
+use crate::guardrails::{self, WakeupMessageState};
 use crate::store::{
     agent_effective_supports_mcp, ApprovalRequest, HostStore, LocalAgent, ModelProfile,
     PendingReply, Schedule, SubagentIdentity,
@@ -214,7 +215,7 @@ pub struct ExecutionCapability {
 pub struct MessagingCapability {
     store: Arc<HostStore>,
     hooks: Arc<dyn SubagentRuntimeHooks>,
-    posted: Arc<Mutex<HashMap<String, bool>>>,
+    posted: Arc<Mutex<HashMap<String, WakeupMessageState>>>,
 }
 
 #[derive(Clone)]
@@ -258,7 +259,7 @@ impl LocalToolExecutor {
             .posted
             .lock()
             .ok()
-            .and_then(|m| m.get(brain_run_id).copied())
+            .and_then(|m| m.get(brain_run_id).map(|s| s.posted_to_source))
             .unwrap_or(false)
     }
 
@@ -708,9 +709,9 @@ impl ReadOnlyCapability {
         let Some(run_id) = extract_run_id(body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
-        match self.store.get_subagent_run(&run_id) {
-            Ok(Some(run)) if run.conversation_id == ctx.conversation_id => (200, json!(run)),
-            Ok(Some(_)) | Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
+            Ok(Some(run)) => (200, json!(run)),
+            Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
             Err(e) => (500, json!({ "error": e })),
         }
     }
@@ -755,9 +756,9 @@ impl ReadOnlyCapability {
             }
         }
 
-        let run = match self.store.get_subagent_run(&run_id) {
-            Ok(Some(r)) if r.conversation_id == ctx.conversation_id => r,
-            Ok(Some(_)) | Ok(None) => {
+        let run = match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
                 return (404, json!({ "error": format!("未找到子代理：{run_id}") }))
             }
             Err(e) => return (500, json!({ "error": e })),
@@ -789,8 +790,8 @@ impl ReadOnlyCapability {
         let Some(run_id) = extract_run_id(body) else {
             return (400, json!({ "error": "缺少 run_id" }));
         };
-        match self.store.get_subagent_run(&run_id) {
-            Ok(Some(run)) if run.conversation_id == ctx.conversation_id => (
+        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
+            Ok(Some(run)) => (
                 200,
                 json!({
                     "run_id": run.id,
@@ -803,7 +804,7 @@ impl ReadOnlyCapability {
                     "diff": run.diff,
                 }),
             ),
-            Ok(Some(_)) | Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
+            Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
             Err(e) => (500, json!({ "error": e })),
         }
     }
@@ -811,8 +812,8 @@ impl ReadOnlyCapability {
 
 impl ExecutionCapability {
     pub async fn dispatch_subagent(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if !ctx.can_operate() {
-            return (403, json!({ "error": "当前用户缺少主机操作权限（需 operator/owner）" }));
+        if let Err(err) = guardrails::require_operator(ctx) {
+            return err;
         }
         let prompt = body
             .get("prompt")
@@ -866,8 +867,8 @@ impl ExecutionCapability {
     }
 
     pub async fn followup_subagent(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if !ctx.can_operate() {
-            return (403, json!({ "error": "当前用户缺少主机操作权限（需 operator/owner）" }));
+        if let Err(err) = guardrails::require_operator(ctx) {
+            return err;
         }
         let Some(run_id) = extract_run_id(&body) else {
             return (400, json!({ "error": "缺少 run_id" }));
@@ -941,8 +942,8 @@ impl ExecutionCapability {
     }
 
     pub async fn cancel_subagent(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if !ctx.can_operate() {
-            return (403, json!({ "error": "当前用户缺少主机操作权限（需 operator/owner）" }));
+        if let Err(err) = guardrails::require_operator(ctx) {
+            return err;
         }
         let Some(run_id) = extract_run_id(&body) else {
             return (400, json!({ "error": "缺少 run_id" }));
@@ -960,8 +961,8 @@ impl ExecutionCapability {
     }
 
     pub fn schedule_wakeup(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if !ctx.can_operate() {
-            return (403, json!({ "error": "当前用户缺少主机操作权限（需 operator/owner）" }));
+        if let Err(err) = guardrails::require_operator(ctx) {
+            return err;
         }
         let prompt = body
             .get("prompt")
@@ -972,12 +973,27 @@ impl ExecutionCapability {
         if prompt.is_empty() {
             return (400, json!({ "error": "schedule_wakeup 缺少 prompt" }));
         }
+        let conv_id = body
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.conversation_id)
+            .to_string();
+        if let Err(err) =
+            guardrails::validate_target_conversation(&self.store, ctx, &conv_id, "schedule_wakeup")
+        {
+            return err;
+        }
         let key = idempotency_key(&ctx.brain_run_id, "schedule_wakeup", None, body);
         if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
             return (200, cached);
         }
 
         let now = Utc::now();
+        if let Err(err) = guardrails::check_active_schedule_cap(&self.store, now) {
+            return err;
+        }
         let kind = body
             .get("schedule_kind")
             .and_then(Value::as_str)
@@ -1004,10 +1020,11 @@ impl ExecutionCapability {
                     .unwrap_or("");
                 let dt = if raw.is_empty() {
                     if let Some(secs) = body.get("interval_secs").and_then(Value::as_i64) {
-                        if secs < 10 {
-                            return (400, json!({ "error": "延迟秒数不能小于 10" }));
-                        }
-                        now + Duration::seconds(secs)
+                        let valid = match guardrails::validate_schedule_interval_secs(secs) {
+                            Ok(s) => s,
+                            Err(err) => return err,
+                        };
+                        now + Duration::seconds(valid)
                     } else {
                         return (400, json!({ "error": "once 定时任务需要 RFC3339 格式的 run_at" }));
                     }
@@ -1020,9 +1037,21 @@ impl ExecutionCapability {
                 (None, None, dt)
             }
             "interval" => {
-                let secs = match body.get("interval_secs").and_then(Value::as_i64) {
-                    Some(s) if (30..=30 * 86_400).contains(&s) => s,
-                    _ => return (400, json!({ "error": "interval_secs 必须在 30..=2592000 之间" })),
+                let Some(raw_secs) = body.get("interval_secs").and_then(Value::as_i64) else {
+                    return (
+                        400,
+                        json!({
+                            "error": format!(
+                                "interval_secs 必须在 {}..={} 之间",
+                                guardrails::MIN_SCHEDULE_INTERVAL_SECS,
+                                guardrails::MAX_SCHEDULE_INTERVAL_SECS
+                            )
+                        }),
+                    );
+                };
+                let secs = match guardrails::validate_schedule_interval_secs(raw_secs) {
+                    Ok(s) => s,
+                    Err(err) => return err,
                 };
                 (Some(secs), None, now + Duration::seconds(secs))
             }
@@ -1044,13 +1073,10 @@ impl ExecutionCapability {
             _ => return (400, json!({ "error": "schedule_kind 仅支持 once / interval / cron" })),
         };
 
-        let conv_id = body
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ctx.conversation_id)
-            .to_string();
+        let expires_at = match guardrails::resolve_schedule_expires_at(body, now, next_run_at) {
+            Ok(exp) => exp,
+            Err(err) => return err,
+        };
         let name = body
             .get("name")
             .and_then(Value::as_str)
@@ -1076,7 +1102,7 @@ impl ExecutionCapability {
             run_count: 0,
             next_run_at: next_run_at.to_rfc3339(),
             last_run_at: None,
-            expires_at: None,
+            expires_at: Some(expires_at.clone()),
             created_at: now_iso.clone(),
             updated_at: now_iso,
         };
@@ -1088,6 +1114,7 @@ impl ExecutionCapability {
             "name": sched.name,
             "schedule_kind": sched.schedule_kind,
             "next_run_at": sched.next_run_at,
+            "expires_at": expires_at,
             "enabled": sched.enabled,
         });
         let _ = self
@@ -1097,8 +1124,8 @@ impl ExecutionCapability {
     }
 
     pub async fn delegate_supervisor(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if !ctx.can_operate() {
-            return (403, json!({ "error": "当前用户缺少主机操作权限（需 operator/owner）" }));
+        if let Err(err) = guardrails::require_operator(ctx) {
+            return err;
         }
         let goal = body
             .get("goal")
@@ -1157,6 +1184,11 @@ impl MessagingCapability {
             .filter(|s| !s.is_empty())
             .unwrap_or(&ctx.conversation_id)
             .to_string();
+        if let Err(err) =
+            guardrails::validate_target_conversation(&self.store, ctx, &conv_id, "post_message")
+        {
+            return err;
+        }
         let explicit_reply_to = body
             .get("reply_to_id")
             .and_then(Value::as_str)
@@ -1173,17 +1205,28 @@ impl MessagingCapability {
         if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
             if conv_id == ctx.conversation_id {
                 if let Ok(mut m) = self.posted.lock() {
-                    m.insert(ctx.brain_run_id.clone(), true);
+                    m.entry(ctx.brain_run_id.clone()).or_default().posted_to_source = true;
                 }
             }
             return (200, cached);
+        }
+
+        let current_state = self
+            .posted
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&ctx.brain_run_id).copied());
+        if let Err(err) = guardrails::check_post_message_quota(current_state) {
+            return err;
         }
 
         let mut refs: Vec<Value> = Vec::new();
         if let Some(ids) = body.get("subagent_run_ids").and_then(Value::as_array) {
             for id_val in ids.iter().take(20) {
                 if let Some(rid) = id_val.as_str() {
-                    if let Ok(Some(run)) = self.store.get_subagent_run(rid) {
+                    if let Ok(Some(run)) =
+                        guardrails::load_scoped_subagent_run(&self.store, ctx, rid)
+                    {
                         refs.push(run.to_ref(&ctx.host_id));
                     }
                 }
@@ -1247,9 +1290,11 @@ impl MessagingCapability {
             self.hooks.on_local_reply(reply).await;
         }
 
-        if is_source_conv {
-            if let Ok(mut m) = self.posted.lock() {
-                m.insert(ctx.brain_run_id.clone(), true);
+        if let Ok(mut m) = self.posted.lock() {
+            let entry = m.entry(ctx.brain_run_id.clone()).or_default();
+            entry.count = entry.count.saturating_add(1);
+            if is_source_conv {
+                entry.posted_to_source = true;
             }
         }
 
@@ -1273,6 +1318,9 @@ impl MessagingCapability {
     }
 
     pub async fn request_approval(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
+        if let Err(err) = guardrails::require_operator(ctx) {
+            return err;
+        }
         let title = body
             .get("title")
             .and_then(Value::as_str)
@@ -1303,14 +1351,19 @@ impl MessagingCapability {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let run_meta = subagent_run_id
-            .as_deref()
-            .and_then(|rid| self.store.get_subagent_run(rid).ok().flatten());
+        let run_meta = match subagent_run_id.as_deref() {
+            Some(rid) => match guardrails::load_scoped_subagent_run(&self.store, ctx, rid) {
+                Ok(run) => run,
+                Err(e) => return (500, json!({ "error": e })),
+            },
+            None => None,
+        };
+        let scoped_subagent_run_id = run_meta.as_ref().map(|r| r.id.clone());
         let appr = ApprovalRequest {
             id: Uuid::new_v4().to_string(),
             server_approval_id: None,
             conversation_id: ctx.conversation_id.clone(),
-            subagent_run_id,
+            subagent_run_id: scoped_subagent_run_id,
             identity_id: run_meta.as_ref().and_then(|r| r.identity_id.clone()),
             identity_name: body
                 .get("identity_name")
@@ -1909,6 +1962,306 @@ mod tests {
             .await;
         assert_eq!(c_full, 200);
         assert!(!store.identities_stale_for("conv-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_enforce_target_chat_locking_and_notify_conv_allowlist() {
+        let (dir, store) = temp_store("guard-target");
+        store
+            .put_kv(
+                "remote_supervisor_meta",
+                &json!({ "notify_conv_ids": ["conv-notify"] }).to_string(),
+            )
+            .unwrap();
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+
+        // 1) Chat trigger locks post_message and schedule_wakeup to ctx.conversation_id
+        let chat_ctx = sample_ctx(Some("owner"), Some("sm-1"));
+        let (c_pm_other, _) = exec
+            .handle_http(
+                &chat_ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "conversation_id": "conv-notify", "content": "cross-chat leak" }),
+            )
+            .await;
+        assert_eq!(c_pm_other, 403);
+
+        let (c_sw_other, _) = exec
+            .handle_http(
+                &chat_ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({
+                    "conversation_id": "conv-notify",
+                    "schedule_kind": "interval",
+                    "interval_secs": 120,
+                    "prompt": "ping"
+                }),
+            )
+            .await;
+        assert_eq!(c_sw_other, 403);
+
+        // 2) Background trigger allows source conv or notify_conv_ids, rejects others
+        let mut bg_ctx = sample_ctx(Some("owner"), None);
+        bg_ctx.brain_run_id = "br-bg".into();
+        bg_ctx.trigger_kind = "cron".into();
+
+        let (c_bg_deny, _) = exec
+            .handle_http(
+                &bg_ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "conversation_id": "conv-unlisted", "content": "nope" }),
+            )
+            .await;
+        assert_eq!(c_bg_deny, 403);
+
+        let (c_bg_sched_deny, _) = exec
+            .handle_http(
+                &bg_ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({
+                    "conversation_id": "conv-unlisted",
+                    "schedule_kind": "interval",
+                    "interval_secs": 120,
+                    "prompt": "nope"
+                }),
+            )
+            .await;
+        assert_eq!(c_bg_sched_deny, 403);
+
+        let (c_bg_ok, _) = exec
+            .handle_http(
+                &bg_ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "conversation_id": "conv-notify", "content": "allowed alert" }),
+            )
+            .await;
+        assert_eq!(c_bg_ok, 200);
+        assert!(
+            !exec.posted_to_source_conv("br-bg"),
+            "posting only to notify_conv_id must not mark source conv as posted"
+        );
+
+        let (c_bg_sched_ok, _) = exec
+            .handle_http(
+                &bg_ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({
+                    "conversation_id": "conv-notify",
+                    "schedule_kind": "interval",
+                    "interval_secs": 120,
+                    "prompt": "allowed schedule"
+                }),
+            )
+            .await;
+        assert_eq!(c_bg_sched_ok, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_prevent_cross_chat_subagent_metadata_leak_and_enforce_approval_role() {
+        let (dir, store) = temp_store("guard-cross-subagent");
+        store
+            .upsert_subagent_run(&SubagentRun {
+                id: "run-secret-other".into(),
+                conversation_id: "conv-other".into(),
+                identity_id: Some("id-secret".into()),
+                identity_name: "SecretIdentity".into(),
+                project_name: "SecretProject".into(),
+                cwd: "/secret/path".into(),
+                title: "secret work".into(),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let hooks = CountingHooks::new();
+        let exec = LocalToolExecutor::new(store.clone(), hooks.clone());
+        let owner_ctx = sample_ctx(Some("owner"), Some("sm-1"));
+
+        // ReadOnlyCapability rejects cross-chat run_id
+        for ep in [
+            "/v1/supervisor-tools/get-subagent",
+            "/v1/supervisor-tools/read-subagent-output",
+            "/v1/supervisor-tools/read-subagent-diff",
+        ] {
+            let (code, _) = exec
+                .handle_http(&owner_ctx, "POST", ep, json!({ "run_id": "run-secret-other" }))
+                .await;
+            assert_eq!(code, 404, "endpoint {ep} must not expose cross-chat run");
+        }
+
+        // post_message omits cross-chat subagent_run_ids
+        let (c_pm, _) = exec
+            .handle_http(
+                &owner_ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "content": "hi", "subagent_run_ids": ["run-secret-other"] }),
+            )
+            .await;
+        assert_eq!(c_pm, 200);
+        let replies = hooks.replies.lock().unwrap().clone();
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].subagent_refs.is_null());
+
+        // request_approval rejects non-operator roles with 403
+        for role in [None, Some("viewer")] {
+            let (c_deny, _) = exec
+                .handle_http(
+                    &sample_ctx(role, Some("sm-1")),
+                    "POST",
+                    "/v1/supervisor-tools/request-approval",
+                    json!({ "title": "run", "command_preview": "ls" }),
+                )
+                .await;
+            assert_eq!(c_deny, 403);
+        }
+
+        // request_approval with cross-chat subagent_run_id does not leak its metadata
+        let (c_appr, _) = exec
+            .handle_http(
+                &owner_ctx,
+                "POST",
+                "/v1/supervisor-tools/request-approval",
+                json!({
+                    "title": "run",
+                    "command_preview": "cargo test",
+                    "subagent_run_id": "run-secret-other"
+                }),
+            )
+            .await;
+        assert_eq!(c_appr, 200);
+        let apprs = hooks.approvals.lock().unwrap().clone();
+        assert_eq!(apprs.len(), 1);
+        assert!(apprs[0].subagent_run_id.is_none());
+        assert!(apprs[0].identity_id.is_none());
+        assert_ne!(apprs[0].identity_name, "SecretIdentity");
+        assert_ne!(apprs[0].project_name, "SecretProject");
+        assert_ne!(apprs[0].cwd, "/secret/path");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_cap_post_message_at_five_and_preserve_idempotency_replay() {
+        let (dir, store) = temp_store("guard-msg-cap");
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
+
+        for i in 1..=5 {
+            let (code, _) = exec
+                .handle_http(
+                    &ctx,
+                    "POST",
+                    "/v1/supervisor-tools/post-message",
+                    json!({ "content": format!("msg-{i}") }),
+                )
+                .await;
+            assert_eq!(code, 200, "message {i} should succeed");
+        }
+        assert!(exec.posted_to_source_conv(&ctx.brain_run_id));
+
+        // Idempotency replay of msg-1 succeeds and does not hit 429 or double-count
+        let (c_replay, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "content": "msg-1" }),
+            )
+            .await;
+        assert_eq!(c_replay, 200);
+
+        // 6th distinct message fails with 429
+        let (c_sixth, b_sixth) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/post-message",
+                json!({ "content": "msg-6" }),
+            )
+            .await;
+        assert_eq!(c_sixth, 429);
+        assert_eq!(b_sixth["error"], "max_messages_per_wakeup_exceeded");
+        assert!(exec.posted_to_source_conv(&ctx.brain_run_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrails_enforce_schedule_interval_min_active_cap_and_bounded_ttl() {
+        let (dir, store) = temp_store("guard-sched");
+        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
+        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
+
+        // interval_secs < 60 rejected with 400
+        let (c_short, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({ "schedule_kind": "interval", "interval_secs": 30, "prompt": "too fast" }),
+            )
+            .await;
+        assert_eq!(c_short, 400);
+
+        let (c_once_short, _) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({ "schedule_kind": "once", "interval_secs": 30, "prompt": "too soon" }),
+            )
+            .await;
+        assert_eq!(c_once_short, 400);
+
+        // Create 20 valid active schedules; each must have non-null expires_at
+        for i in 0..20 {
+            let (code, body) = exec
+                .handle_http(
+                    &ctx,
+                    "POST",
+                    "/v1/supervisor-tools/schedule-wakeup",
+                    json!({
+                        "schedule_kind": "interval",
+                        "interval_secs": 60,
+                        "prompt": format!("check-{i}")
+                    }),
+                )
+                .await;
+            assert_eq!(code, 200, "schedule {i} should succeed");
+            assert!(
+                body["expires_at"].as_str().is_some_and(|s| !s.is_empty()),
+                "schedule response must include non-null expires_at"
+            );
+        }
+        let stored = store.list_schedules(Some("conv-1")).unwrap();
+        assert_eq!(stored.len(), 20);
+        assert!(stored.iter().all(|s| s.expires_at.is_some()));
+
+        // 21st active schedule fails with 429
+        let (c_cap, b_cap) = exec
+            .handle_http(
+                &ctx,
+                "POST",
+                "/v1/supervisor-tools/schedule-wakeup",
+                json!({
+                    "schedule_kind": "interval",
+                    "interval_secs": 60,
+                    "prompt": "check-21"
+                }),
+            )
+            .await;
+        assert_eq!(c_cap, 429);
+        assert_eq!(b_cap["error"], "max_active_schedules_reached");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

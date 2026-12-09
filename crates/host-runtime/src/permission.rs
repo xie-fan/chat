@@ -204,6 +204,99 @@ pub fn can_cache_command(command: &str) -> bool {
     !has_shell_metachars(command)
 }
 
+pub fn is_read_only_subagent_mode(supervisor_mode: bool, subagent_mode: Option<&str>) -> bool {
+    !supervisor_mode && subagent_mode.is_some_and(|m| m.eq_ignore_ascii_case("read"))
+}
+
+pub fn is_write_tool_kind(tool_kind: &str) -> bool {
+    matches!(
+        tool_kind.trim().to_ascii_lowercase().as_str(),
+        "edit" | "write" | "write_file" | "delete" | "delete_file" | "fs/write_text_file" | "fs.write"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionGateDecision {
+    /// Read-only subagent attempted a write/edit/delete operation; reject without prompting.
+    DenyReadOnly,
+    /// Resolved from in-session permission cache (`true` = allow_always, `false` = reject_always).
+    Cached(bool),
+    /// Automatically allowed by policy (`allow_all`, `auto_read` inside cwd, or allowlisted readonly exec).
+    AutoAllow,
+    /// Requires interactive user confirmation.
+    AskUser {
+        paths_in_scope: bool,
+        cache_eligible: bool,
+    },
+}
+
+pub struct PermissionGateInput<'a> {
+    pub session_id: &'a str,
+    pub cwd: &'a Path,
+    pub policy: &'a str,
+    pub read_only_subagent: bool,
+    pub tool_kind: &'a str,
+    pub locations: &'a [String],
+    pub cmd_or_title: &'a str,
+}
+
+/// Shared subagent permission gate used by both ACP and Pi RPC drivers.
+/// Returns `(decision, cache_key)`.
+pub fn evaluate_permission_gate(
+    input: &PermissionGateInput<'_>,
+    cache: &PermissionCache,
+) -> (PermissionGateDecision, String) {
+    if input.read_only_subagent && is_write_tool_kind(input.tool_kind) {
+        return (PermissionGateDecision::DenyReadOnly, String::new());
+    }
+
+    let paths_in_scope = input
+        .locations
+        .iter()
+        .all(|loc| path_inside_root(loc, input.cwd));
+    let key = cache_key(input.session_id, input.cwd, input.tool_kind, input.cmd_or_title);
+    let cache_eligible = paths_in_scope && can_cache_command(input.cmd_or_title);
+
+    if cache_eligible {
+        if let Some(cached) = cache.get(&key) {
+            return (PermissionGateDecision::Cached(cached), key);
+        }
+    }
+
+    if paths_in_scope
+        && (evaluate_policy(input.policy, input.tool_kind, input.locations, input.cwd)
+            == Some(true)
+            || is_auto_approved_readonly_exec(
+                input.policy,
+                input.tool_kind,
+                input.cmd_or_title,
+                input.locations,
+                input.cwd,
+            ))
+    {
+        return (PermissionGateDecision::AutoAllow, key);
+    }
+
+    (
+        PermissionGateDecision::AskUser {
+            paths_in_scope,
+            cache_eligible,
+        },
+        key,
+    )
+}
+
+pub fn record_permission_gate_choice(
+    cache: &mut PermissionCache,
+    cache_eligible: bool,
+    key: String,
+    choice: &str,
+) {
+    if cache_eligible {
+        cache.record(key, choice);
+    }
+}
+
 pub fn evaluate_policy(
     policy: &str,
     tool_kind: &str,
@@ -543,5 +636,97 @@ mod tests {
         let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
         let _ = std::fs::remove_dir_all(&inside);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn shared_permission_gate_blocks_readonly_writes_and_skips_uncacheable_commands() {
+        let root = std::env::temp_dir().join(format!("perm_shared_gate_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert!(is_read_only_subagent_mode(false, Some("read")));
+        assert!(is_read_only_subagent_mode(false, Some("READ")));
+        assert!(!is_read_only_subagent_mode(true, Some("read")));
+        assert!(!is_read_only_subagent_mode(false, Some("write")));
+        assert!(!is_read_only_subagent_mode(false, None));
+
+        let mut cache = PermissionCache::default();
+        // Read-only mode blocks write/edit/write_file/delete even under allow_all
+        for kind in ["edit", "write", "write_file", "delete", "delete_file"] {
+            let input = PermissionGateInput {
+                session_id: "s-ro",
+                cwd: &root,
+                policy: "allow_all",
+                read_only_subagent: true,
+                tool_kind: kind,
+                locations: &["src/lib.rs".into()],
+                cmd_or_title: "src/lib.rs",
+            };
+            let (dec, _) = evaluate_permission_gate(&input, &cache);
+            assert_eq!(dec, PermissionGateDecision::DenyReadOnly, "kind={kind}");
+        }
+
+        // Read-only mode still allows allowlisted readonly exec under auto_read
+        let ro_exec = PermissionGateInput {
+            session_id: "s-ro",
+            cwd: &root,
+            policy: "auto_read",
+            read_only_subagent: true,
+            tool_kind: "execute",
+            locations: &[],
+            cmd_or_title: "git status",
+        };
+        assert_eq!(
+            evaluate_permission_gate(&ro_exec, &cache).0,
+            PermissionGateDecision::AutoAllow
+        );
+
+        // Command with shell metachars skips cache read and write even if pre-seeded
+        let meta_cmd = "git status && rm -rf /";
+        let meta_key = cache_key("s-1", &root, "execute", meta_cmd);
+        cache.record(meta_key.clone(), "allow_always");
+        let meta_input = PermissionGateInput {
+            session_id: "s-1",
+            cwd: &root,
+            policy: "auto_read",
+            read_only_subagent: false,
+            tool_kind: "execute",
+            locations: &[],
+            cmd_or_title: meta_cmd,
+        };
+        let (dec, key) = evaluate_permission_gate(&meta_input, &cache);
+        assert_eq!(
+            dec,
+            PermissionGateDecision::AskUser {
+                paths_in_scope: true,
+                cache_eligible: false,
+            }
+        );
+        let mut fresh_cache = PermissionCache::default();
+        record_permission_gate_choice(&mut fresh_cache, false, key.clone(), "allow_always");
+        assert_eq!(fresh_cache.get(&key), None);
+
+        // Safe command uses cache for both write and read
+        let safe_input = PermissionGateInput {
+            session_id: "s-1",
+            cwd: &root,
+            policy: "auto_read",
+            read_only_subagent: false,
+            tool_kind: "execute",
+            locations: &[],
+            cmd_or_title: "cargo test",
+        };
+        let (dec1, key1) = evaluate_permission_gate(&safe_input, &fresh_cache);
+        assert_eq!(
+            dec1,
+            PermissionGateDecision::AskUser {
+                paths_in_scope: true,
+                cache_eligible: true,
+            }
+        );
+        record_permission_gate_choice(&mut fresh_cache, true, key1, "allow_always");
+        let (dec2, _) = evaluate_permission_gate(&safe_input, &fresh_cache);
+        assert_eq!(dec2, PermissionGateDecision::Cached(true));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

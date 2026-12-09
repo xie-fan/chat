@@ -1063,11 +1063,10 @@ where
         cancel,
         terminals: HashMap::new(),
         supervisor_mode: msg.supervisor_mode,
-        read_only_subagent: !msg.supervisor_mode
-            && msg
-                .subagent_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("read")),
+        read_only_subagent: permission::is_read_only_subagent_mode(
+            msg.supervisor_mode,
+            msg.subagent_mode.as_deref(),
+        ),
         allowed_mcp_prefix: msg
             .allowed_mcp_prefix
             .clone()
@@ -2379,28 +2378,31 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
             return Ok(permission_result(id, opt.as_deref()));
         }
 
-        // 只读子代理硬防线：遇到显式写/删权限请求直接 reject_once，避免弹出误导性审批条。
-        if self.read_only_subagent && matches!(kind, "edit" | "write" | "delete") {
-            let opt = permission::pick_option_id(&options, "reject_once");
-            return Ok(permission_result(id, opt.as_deref()));
-        }
-
-        let paths_in_scope = locations
-            .iter()
-            .all(|loc| permission::path_inside_root(loc, &self.cwd));
-
         let cmd_str = if !title.is_empty() {
             title.to_string()
         } else {
             format!("{kind} {}", locations.join(" "))
         };
-        let key = permission::cache_key(&self.session_id, &self.cwd, kind, &cmd_str);
+        let gate_input = permission::PermissionGateInput {
+            session_id: &self.session_id,
+            cwd: &self.cwd,
+            policy: &self.policy,
+            read_only_subagent: self.read_only_subagent,
+            tool_kind: kind,
+            locations: &locations,
+            cmd_or_title: &cmd_str,
+        };
+        let (decision, key) = {
+            let cache = self.perm_cache.lock().unwrap();
+            permission::evaluate_permission_gate(&gate_input, &cache)
+        };
 
-        if paths_in_scope {
-            if permission::can_cache_command(&cmd_str)
-                && self.perm_cache.lock().unwrap().get(&key).is_some()
-            {
-                let cached = self.perm_cache.lock().unwrap().get(&key).unwrap();
+        let (paths_in_scope, cache_eligible) = match decision {
+            permission::PermissionGateDecision::DenyReadOnly => {
+                let opt = permission::pick_option_id(&options, "reject_once");
+                return Ok(permission_result(id, opt.as_deref()));
+            }
+            permission::PermissionGateDecision::Cached(cached) => {
                 let opt = permission::pick_option_id(
                     &options,
                     if cached {
@@ -2411,20 +2413,15 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
                 );
                 return Ok(permission_result(id, opt.as_deref()));
             }
-
-            if permission::evaluate_policy(&self.policy, kind, &locations, &self.cwd) == Some(true)
-                || permission::is_auto_approved_readonly_exec(
-                    &self.policy,
-                    kind,
-                    &cmd_str,
-                    &locations,
-                    &self.cwd,
-                )
-            {
+            permission::PermissionGateDecision::AutoAllow => {
                 let opt = permission::pick_option_id(&options, "allow_once");
                 return Ok(permission_result(id, opt.as_deref()));
             }
-        }
+            permission::PermissionGateDecision::AskUser {
+                paths_in_scope,
+                cache_eligible,
+            } => (paths_in_scope, cache_eligible),
+        };
 
         let reason = if paths_in_scope {
             format!("Agent 请求执行 {kind}")
@@ -2435,11 +2432,12 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
         if choice.starts_with("allow") {
             self.emit_activity("tooling", &cmd_str).await;
         }
-        if paths_in_scope
-            && (!permission::is_exec_tool_kind(kind) || permission::can_cache_command(&cmd_str))
-        {
-            self.perm_cache.lock().unwrap().record(key, &choice);
-        }
+        permission::record_permission_gate_choice(
+            &mut self.perm_cache.lock().unwrap(),
+            cache_eligible,
+            key,
+            &choice,
+        );
         let opt = permission::pick_option_id(&options, &choice);
         Ok(permission_result(id, opt.as_deref()))
     }

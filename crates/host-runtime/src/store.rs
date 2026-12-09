@@ -1601,8 +1601,45 @@ impl HostStore {
         Ok(self
             .list_schedules(None)?
             .into_iter()
-            .filter(|x| x.enabled && x.next_run_at.as_str() <= now_iso)
+            .filter(|x| {
+                if !x.enabled {
+                    return false;
+                }
+                if let Some(exp) = x
+                    .expires_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if crate::guardrails::rfc3339_lte(exp, now_iso) {
+                        return false;
+                    }
+                }
+                crate::guardrails::rfc3339_lte(&x.next_run_at, now_iso)
+            })
             .collect())
+    }
+
+    pub fn disable_expired_schedules(&self, now_iso: &str) -> Result<usize, String> {
+        let mut disabled = 0;
+        for mut sched in self.list_schedules(None)? {
+            if !sched.enabled {
+                continue;
+            }
+            let expired = sched
+                .expires_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|exp| crate::guardrails::rfc3339_lte(exp, now_iso));
+            if expired {
+                sched.enabled = false;
+                sched.updated_at = now_iso.to_string();
+                self.upsert_schedule(&sched)?;
+                disabled += 1;
+            }
+        }
+        Ok(disabled)
     }
 
     pub fn list_direct_sessions(&self) -> Result<Vec<DirectSession>, String> {

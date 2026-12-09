@@ -9,6 +9,7 @@ pub mod stream_buf;
 
 pub mod auth;
 pub mod cron;
+pub mod guardrails;
 pub mod job_object;
 pub mod loopback_proxy;
 pub mod mcp_bridge;

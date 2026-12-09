@@ -3612,11 +3612,18 @@ impl SupervisorEngine {
         }
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
+        let _ = self.store.disable_expired_schedules(&now_iso);
         let Ok(due) = self.store.list_due_schedules(&now_iso) else {
             return 0;
         };
         let mut fired = 0;
         for mut s in due {
+            if crate::guardrails::is_schedule_expired(&s, now) {
+                s.enabled = false;
+                s.updated_at = now_iso.clone();
+                let _ = self.store.upsert_schedule(&s);
+                continue;
+            }
             s.run_count += 1;
             s.last_run_at = Some(now_iso.clone());
             s.updated_at = now_iso.clone();
@@ -3645,7 +3652,9 @@ impl SupervisorEngine {
 }
 
 fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
-    if s.max_runs.is_some_and(|m| s.run_count >= m) {
+    if crate::guardrails::is_schedule_expired(s, now)
+        || s.max_runs.is_some_and(|m| s.run_count >= m)
+    {
         s.enabled = false;
         return;
     }
@@ -3654,7 +3663,8 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
             s.enabled = false;
         }
         "interval" => {
-            let secs = s.interval_secs.unwrap_or(60).max(30);
+            let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
+            let secs = s.interval_secs.unwrap_or(min_secs).max(min_secs);
             s.next_run_at = (now + ChronoDuration::seconds(secs)).to_rfc3339();
         }
         "cron" => {
@@ -3671,6 +3681,18 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
         }
         _ => {
             s.enabled = false;
+        }
+    }
+    if s.enabled {
+        if let Some(exp) = s
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if crate::guardrails::rfc3339_lte(exp, &s.next_run_at) {
+                s.enabled = false;
+            }
         }
     }
 }
@@ -5654,6 +5676,85 @@ rl.on('line', (line) => {
         let turns6 = eng.store.list_subagent_turns(&rid6, None, 50).unwrap();
         assert!(turns6.iter().any(|t| t.role == "system" && t.payload["kind"] == "mcp_skipped"));
         assert_eq!(eng.store.get_identity("id-nomcp").unwrap().unwrap().custom_mcp_servers.len(), 1);
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tick_due_schedules_disables_expired_and_clamps_interval_to_60s() {
+        let dir = std::env::temp_dir().join(format!("sup-sched-exp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store.clone());
+
+        let now = Utc::now();
+        let past_due = (now - ChronoDuration::minutes(2)).to_rfc3339();
+        let past_exp = (now - ChronoDuration::minutes(1)).to_rfc3339();
+        let future_exp = (now + ChronoDuration::hours(2)).to_rfc3339();
+
+        // 1) Expired schedule must be disabled and not fired
+        store
+            .upsert_schedule(&Schedule {
+                id: "sched-expired".into(),
+                conversation_id: "conv-1".into(),
+                name: "expired".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(60),
+                cron_expr: None,
+                prompt: "should not run".into(),
+                enabled: true,
+                max_runs: None,
+                run_count: 0,
+                next_run_at: past_due.clone(),
+                last_run_at: None,
+                expires_at: Some(past_exp),
+                created_at: past_due.clone(),
+                updated_at: past_due.clone(),
+            })
+            .unwrap();
+
+        // 2) Legacy interval schedule with interval_secs=15 must be clamped to >= 60s on advance
+        store
+            .upsert_schedule(&Schedule {
+                id: "sched-clamped".into(),
+                conversation_id: "conv-1".into(),
+                name: "clamped".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(15),
+                cron_expr: None,
+                prompt: "check".into(),
+                enabled: true,
+                max_runs: None,
+                run_count: 0,
+                next_run_at: past_due.clone(),
+                last_run_at: None,
+                expires_at: Some(future_exp),
+                created_at: past_due.clone(),
+                updated_at: past_due.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(store.list_due_schedules(&now.to_rfc3339()).unwrap().len(), 1);
+        let fired = eng.tick_due_schedules();
+        assert_eq!(fired, 1);
+
+        let all = store.list_schedules(Some("conv-1")).unwrap();
+        let exp_row = all.iter().find(|s| s.id == "sched-expired").unwrap();
+        assert!(!exp_row.enabled, "expired schedule must be disabled");
+        assert_eq!(exp_row.run_count, 0);
+
+        let clamped_row = all.iter().find(|s| s.id == "sched-clamped").unwrap();
+        assert!(clamped_row.enabled);
+        assert_eq!(clamped_row.run_count, 1);
+        let next_dt = chrono::DateTime::parse_from_rfc3339(&clamped_row.next_run_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        let delta_secs = (next_dt - now).num_seconds();
+        assert!(
+            delta_secs >= 59,
+            "interval advancement must be clamped to >= 60s, got {delta_secs}s"
+        );
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
