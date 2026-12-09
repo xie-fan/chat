@@ -403,11 +403,18 @@ export default function SubagentDrawer({
       const beforeRun = getState().subagentRuns.find((r) => r.id === runId);
       if (
         !beforeRun ||
-        beforeRun.status !== "running" ||
         (beforeRun.status_rev != null && Number.isFinite(beforeRun.status_rev))
       ) {
         return;
       }
+      const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
+      const isAmbiguousWaitingApproval = beforeRun.status === "running";
+      const isAmbiguousLegacyResume =
+        beforeRun.status === "waiting_approval" && legacyApprovalEpoch > 0;
+      if (!isAmbiguousWaitingApproval && !isAmbiguousLegacyResume) {
+        return;
+      }
+      const observedStatus = beforeRun.status;
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
       const startGen = getSubagentDetailGen();
       const isCurrent = () =>
@@ -421,6 +428,7 @@ export default function SubagentDrawer({
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
         if (
+          observedStatus === "running" &&
           detail.run.status === "waiting_approval" &&
           (detail.run.status_rev == null || !Number.isFinite(detail.run.status_rev)) &&
           currentRun &&
@@ -434,7 +442,10 @@ export default function SubagentDrawer({
             subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
           }));
         } else {
-          upsertRuns([detail.run]);
+          upsertRuns(
+            [detail.run],
+            observedStatus === "waiting_approval" ? { legacyApprovalEpoch } : undefined,
+          );
         }
         setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
       } catch {

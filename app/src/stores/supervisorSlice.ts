@@ -102,10 +102,12 @@ const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
 const legacyApprovalReconcileListeners = new Set<(runId: string) => void>();
 
 /**
- * Subscribe to ambiguous legacy-host `waiting_approval` rejections (when a legacy host
+ * Subscribe to ambiguous legacy-host approval/resume rejections (when a legacy host
  * without `status_rev` emits a live `waiting_approval` frame whose `updated_at` lags behind
- * `existing.updated_at` and the live watermark has not yet caught up). Listeners can perform
- * an authoritative detail fetch to distinguish stale queued frames from a genuine 2nd approval.
+ * `existing.updated_at` and the live watermark has not yet caught up, OR emits/returns a
+ * non-exact `running` frame with `updated_at <= floorTs` against a confirmed `waiting_approval`).
+ * Listeners perform an authoritative detail fetch to distinguish stale/delayed frames from
+ * genuine transitions (including under NTP clock rollback).
  */
 export function onLegacyApprovalReconcile(listener: (runId: string) => void): () => void {
   legacyApprovalReconcileListeners.add(listener);
@@ -487,29 +489,21 @@ export function pickFresherSubagentRun(
     if (TERMINAL_SUBAGENT_STATUSES.has(incoming.status)) {
       return incoming;
     }
-    const existingTs = existing.updated_at || existing.started_at;
-    const incomingTs = incoming.updated_at || incoming.started_at;
-    if (opts?.live) {
-      if (
-        incomingTs === floorEntry.floorTs ||
-        compareRfc3339(incomingTs, floorEntry.floorTs) === 0
-      ) {
-        return existing;
-      }
-      const incomingVsExisting = compareRfc3339(incomingTs, existingTs);
-      if (incomingVsExisting !== null) {
-        return incomingVsExisting > 0 ? incoming : existing;
-      }
-    }
-    if (opts?.legacyApprovalEpoch !== undefined && opts.legacyApprovalEpoch >= floorEntry.epoch) {
+    if (
+      !opts?.live &&
+      opts?.legacyApprovalEpoch !== undefined &&
+      opts.legacyApprovalEpoch >= floorEntry.epoch
+    ) {
       return incoming;
     }
+    const existingTs = existing.updated_at || existing.started_at;
+    const incomingTs = incoming.updated_at || incoming.started_at;
     const floorCmp = compareRfc3339(floorEntry.floorTs, existingTs);
     const effectiveExistingTs =
       floorCmp !== null && floorCmp > 0 ? floorEntry.floorTs : existingTs;
     const incomingVsFloor = compareRfc3339(incomingTs, effectiveExistingTs);
     if (incomingVsFloor !== null) {
-      return incomingVsFloor <= 0 ? existing : incoming;
+      return incomingVsFloor > 0 ? incoming : existing;
     }
   }
   const tsCmp = compareRfc3339(
@@ -546,6 +540,7 @@ export function mergeSubagentRuns(
   if (incoming.length === 0) return existing;
   const byId = new Map<string, SubagentRunView>(existing.map((r) => [r.id, r]));
   let changed = false;
+  let reconcileIds: Set<string> | null = null;
   for (const run of incoming) {
     const cur = byId.get(run.id);
     const chosen = cur ? pickFresherSubagentRun(cur, run, opts) : run;
@@ -583,6 +578,34 @@ export function mergeSubagentRuns(
           legacyApprovalFloor.delete(run.id);
         }
       }
+    } else if (cur && chosen === cur) {
+      const curRev =
+        typeof cur.status_rev === "number" && Number.isFinite(cur.status_rev)
+          ? cur.status_rev
+          : undefined;
+      const runRev =
+        typeof run.status_rev === "number" && Number.isFinite(run.status_rev)
+          ? run.status_rev
+          : undefined;
+      const hasBothRevs = curRev !== undefined && runRev !== undefined;
+      if (!hasBothRevs && cur.status === "waiting_approval" && run.status === "running") {
+        const curAtt = latestSubagentAttemptIndex(cur);
+        const runAtt = latestSubagentAttemptIndex(run);
+        const floorEntry = legacyApprovalFloor.get(cur.id);
+        if (
+          floorEntry !== undefined &&
+          (curAtt === null || runAtt === null || curAtt === runAtt)
+        ) {
+          const incomingTs = run.updated_at || run.started_at;
+          if (
+            incomingTs !== floorEntry.floorTs &&
+            compareRfc3339(incomingTs, floorEntry.floorTs) !== 0
+          ) {
+            if (!reconcileIds) reconcileIds = new Set();
+            reconcileIds.add(run.id);
+          }
+        }
+      }
     } else if (
       !cur &&
       (chosen.status !== "waiting_approval" ||
@@ -593,6 +616,11 @@ export function mergeSubagentRuns(
     if (!cur || chosen !== cur) {
       byId.set(run.id, chosen);
       changed = true;
+    }
+  }
+  if (reconcileIds) {
+    for (const id of reconcileIds) {
+      notifyLegacyApprovalReconcile(id);
     }
   }
   if (!changed) return existing;

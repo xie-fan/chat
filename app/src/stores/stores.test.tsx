@@ -3123,6 +3123,8 @@ describe("bounded eviction caps", () => {
       expect(host.textContent).toContain("待审批");
 
       // Exact live WS replay of pre-approval floor running(t2) must still be rejected
+      // WITHOUT triggering an extra reconcile HTTP fetch
+      const callsBeforeExactReplay = detailSpy.mock.calls.length;
       await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, wsRollbackRunId, {
@@ -3131,13 +3133,20 @@ describe("bounded eviction caps", () => {
           }),
         );
         await Promise.resolve();
+        await Promise.resolve();
       });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeExactReplay);
       expect(getState().subagentRuns.find((r) => r.id === wsRollbackRunId)?.status).toBe(
         "waiting_approval",
       );
       expect(host.textContent).toContain("待审批");
 
-      // Live WS running(tRollback) with t1 < tRollback < t2 (NTP rollback) must advance to "运行中"
+      // Live WS running(tRollback) with t1 < tRollback < t2 (NTP rollback) triggers silent
+      // reconcileLegacyApproval -> host returns authoritative running(tRollback) -> "运行中"
+      detailSpy.mockResolvedValueOnce({
+        run: wsRollbackRunningT3,
+        turns: [{ ...makeTurn(wsRollbackRunId, 1), updated_at: t1 }],
+      });
       await act(async () => {
         setState((s) =>
           applySubagentStreamEvent(s, wsRollbackRunId, {
@@ -3146,7 +3155,10 @@ describe("bounded eviction caps", () => {
           }),
         );
         await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
       });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeExactReplay + 1);
       expect(getState().subagentRuns.find((r) => r.id === wsRollbackRunId)?.status).toBe("running");
       expect(host.textContent).toContain("运行中");
       expect(host.textContent).not.toContain("待审批");
@@ -3224,6 +3236,199 @@ describe("bounded eviction caps", () => {
       expect(host.textContent).toContain("运行中");
       expect(host.textContent).not.toContain("待审批");
       expect(rollbackRefreshBtn!.disabled).toBe(false);
+
+      // 17. Devin #4853078985 — Delayed earlier WS running(t2) arriving AFTER running(t3) ->
+      //     3rd waiting_approval(t1) (t1 < t2 < t3, no clock rollback needed):
+      //     delayed WS running(t2) is NOT blindly accepted; it triggers silent reconcile,
+      //     host returns waiting_approval(t1) -> drawer MUST stay "待审批".
+      const delayedWsRunId = "run-legacy-delayed-ws-running-t2";
+      const delayedWsRunningT2 = makeLegacyRun(delayedWsRunId, "running", t2);
+      const delayedWsRunningT3 = makeLegacyRun(delayedWsRunId, "running", t3);
+      const delayedWsWaitingT1 = makeLegacyRun(delayedWsRunId, "waiting_approval", t1);
+      listSpy.mockResolvedValue({ host_online: true, runs: [delayedWsRunningT3] });
+      detailSpy.mockResolvedValue({
+        run: delayedWsRunningT3,
+        turns: [{ ...makeTurn(delayedWsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={delayedWsRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // 3rd waiting_approval(t1) confirmed via reconcileLegacyApproval (records floor t3 + epoch)
+      detailSpy.mockResolvedValueOnce({
+        run: delayedWsWaitingT1,
+        turns: [{ ...makeTurn(delayedWsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsRunId, {
+            kind: "run_status",
+            run: delayedWsWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Delayed earlier WS running(t2) (t1 < t2 < t3) triggers silent reconcile; host confirms
+      // 3rd approval is still pending (waiting_approval(t1)) -> drawer MUST stay "待审批"
+      const callsBeforeDelayedWs = detailSpy.mock.calls.length;
+      detailSpy.mockResolvedValueOnce({
+        run: delayedWsWaitingT1,
+        turns: [{ ...makeTurn(delayedWsRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, delayedWsRunId, {
+            kind: "run_status",
+            run: delayedWsRunningT2,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforeDelayedWs + 1);
+      expect(getState().subagentRuns.find((r) => r.id === delayedWsRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+      expect(host.textContent).not.toContain("运行中");
+
+      // 18. Devin #4853078691 — Pre-approval manual Refresh started BEFORE waiting_approval(t1)
+      //     is confirmed; host executes it AFTER 2nd approval under NTP rollback returning
+      //     running(tRollback) (t1 < tRollback < t2):
+      //     pre-approval Refresh response triggers silent reconcile -> host returns authoritative
+      //     running(tRollback) -> drawer transitions from "待审批" to "运行中".
+      const preApprovalRollbackRunId = "run-legacy-pre-approval-refresh-ntp-rollback";
+      const preAppRunningT2 = makeLegacyRun(preApprovalRollbackRunId, "running", t2);
+      const preAppWaitingT1 = makeLegacyRun(preApprovalRollbackRunId, "waiting_approval", t1);
+      const preAppRunningT3 = makeLegacyRun(preApprovalRollbackRunId, "running", tRollback);
+      listSpy.mockResolvedValue({ host_online: true, runs: [preAppRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: preAppRunningT2,
+        turns: [{ ...makeTurn(preApprovalRollbackRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={preApprovalRollbackRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === preApprovalRollbackRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+
+      const preAppRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(preAppRefreshBtn).not.toBeNull();
+      expect(preAppRefreshBtn!.disabled).toBe(false);
+
+      // Prepare controlled HTTP responses in call order:
+      // 1) Pre-approval manual Refresh (starts first with old epoch 0, resolves SECOND with running(tRollback))
+      // 2) Case A reconcileLegacyApproval (resolves FIRST confirming waiting_approval(t1), setting floor t2 + epoch)
+      // 3) Case B reconcileLegacyApproval (triggered when pre-approval Refresh's running(tRollback) is rejected;
+      //    returns authoritative running(tRollback) with post-approval epoch)
+      let resolvePreAppRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      let resolvePreAppReconcileA!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const preAppRefreshPromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolvePreAppRefresh = resolve;
+      });
+      const preAppReconcileAPromise = new Promise<{
+        run: SubagentRunView;
+        turns: AcpTurn[];
+      }>((resolve) => {
+        resolvePreAppReconcileA = resolve;
+      });
+      detailSpy
+        .mockReturnValueOnce(preAppRefreshPromise)
+        .mockReturnValueOnce(preAppReconcileAPromise)
+        .mockResolvedValueOnce({
+          run: preAppRunningT3,
+          turns: [{ ...makeTurn(preApprovalRollbackRunId, 1), updated_at: t1 }],
+        });
+
+      // Step 1: User clicks "刷新" BEFORE waiting_approval(t1) is confirmed (captures old epoch 0)
+      await act(async () => {
+        preAppRefreshBtn!.click();
+        await Promise.resolve();
+      });
+      expect(preAppRefreshBtn!.disabled).toBe(true);
+
+      // Step 2: Legacy WS delivers waiting_approval(t1) -> triggers Case A reconcileLegacyApproval
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, preApprovalRollbackRunId, {
+            kind: "run_status",
+            run: preAppWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 3: Case A reconcile resolves FIRST confirming waiting_approval(t1) (floor t2, epoch bumped)
+      await act(async () => {
+        resolvePreAppReconcileA({
+          run: preAppWaitingT1,
+          turns: [{ ...makeTurn(preApprovalRollbackRunId, 1), updated_at: t1 }],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === preApprovalRollbackRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
+
+      // Step 4: Pre-approval manual Refresh resolves SECOND with NTP-rolled-back running(tRollback) ->
+      // triggers Case B reconcileLegacyApproval -> host confirms running(tRollback) -> drawer shows "运行中"
+      const callsBeforePreAppResolve = detailSpy.mock.calls.length;
+      await act(async () => {
+        resolvePreAppRefresh({
+          run: preAppRunningT3,
+          turns: [{ ...makeTurn(preApprovalRollbackRunId, 1), updated_at: t1 }],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(callsBeforePreAppResolve + 1);
+      expect(getState().subagentRuns.find((r) => r.id === preApprovalRollbackRunId)?.status).toBe(
+        "running",
+      );
+      expect(host.textContent).toContain("运行中");
+      expect(host.textContent).not.toContain("待审批");
+      expect(preAppRefreshBtn!.disabled).toBe(false);
     } finally {
       await act(async () => {
         root.unmount();
