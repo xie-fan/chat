@@ -374,12 +374,27 @@ export default function SubagentDrawer({
 
   const selectedRunIdRef = useRef<string | null>(selectedRunId);
   selectedRunIdRef.current = selectedRunId;
+  const foregroundLoadGenRef = useRef(0);
   const reconcileInflightRef = useRef<string | null>(null);
+  const reconcilePendingRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reconcilePendingRef.current = null;
+    };
+  }, []);
 
   const reconcileLegacyApproval = useCallback(
-    async (runId: string) => {
+    async (runId: string): Promise<void> => {
       if (isLocal || !resolvedSup || !resolvedSup.host_online) return;
-      if (selectedRunIdRef.current !== runId || reconcileInflightRef.current === runId) return;
+      if (selectedRunIdRef.current !== runId) return;
+      if (reconcileInflightRef.current === runId) {
+        reconcilePendingRef.current = runId;
+        return;
+      }
       const beforeRun = getState().subagentRuns.find((r) => r.id === runId);
       if (
         !beforeRun ||
@@ -420,6 +435,14 @@ export default function SubagentDrawer({
         if (reconcileInflightRef.current === runId) {
           reconcileInflightRef.current = null;
         }
+        if (
+          reconcilePendingRef.current === runId &&
+          mountedRef.current &&
+          selectedRunIdRef.current === runId
+        ) {
+          reconcilePendingRef.current = null;
+          void reconcileLegacyApproval(runId);
+        }
       }
     },
     [isLocal, resolvedSup, upsertRuns],
@@ -428,9 +451,12 @@ export default function SubagentDrawer({
   const loadRunDetail = useCallback(
     async (runId: string): Promise<SubagentRunView | null> => {
       if (selectedRunIdRef.current !== runId) return null;
+      const fgGen = ++foregroundLoadGenRef.current;
       const reqGen = nextSubagentDetailRequestGen();
       const isCurrent = () =>
         getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
+      const isLatestForeground = () =>
+        foregroundLoadGenRef.current === fgGen && selectedRunIdRef.current === runId;
       setLoading(true);
       setErr("");
       try {
@@ -467,7 +493,7 @@ export default function SubagentDrawer({
         }
         return null;
       } finally {
-        if (isCurrent()) setLoading(false);
+        if (isLatestForeground()) setLoading(false);
       }
     },
     [isLocal, resolvedSup, upsertRuns],
@@ -519,6 +545,9 @@ export default function SubagentDrawer({
     void loadRunDetail(selectedRunId);
     return () => {
       offLegacyReconcile?.();
+      if (reconcilePendingRef.current === selectedRunId) {
+        reconcilePendingRef.current = null;
+      }
       if (shouldSubscribe && resolvedHostId) {
         unsubscribeSubagentRun(resolvedHostId, selectedRunId);
       }

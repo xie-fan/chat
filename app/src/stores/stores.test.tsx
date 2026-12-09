@@ -2511,6 +2511,165 @@ describe("bounded eviction caps", () => {
         expect(getState().subagentRuns.find((r) => r.id === termRunId)?.status).toBe(termStatus);
         expect(host.textContent).toContain(expectedLabel);
       }
+
+      // 10. Devin #4852652375 — Manual refresh (loadRunDetail) in-flight when a legacy
+      //     waiting_approval triggers reconcileLegacyApproval must still clear loading and
+      //     re-enable the Refresh ("刷新") button once both HTTP responses resolve.
+      const fgRaceRunId = "run-legacy-fg-loading-race";
+      const fgRunningT2 = makeLegacyRun(fgRaceRunId, "running", t2);
+      const fgWaitingT1 = makeLegacyRun(fgRaceRunId, "waiting_approval", t1);
+      listSpy.mockResolvedValue({ host_online: true, runs: [fgRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: fgRunningT2,
+        turns: [{ ...makeTurn(fgRaceRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={fgRaceRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const fgRefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(fgRefreshBtn).not.toBeNull();
+      expect(fgRefreshBtn!.disabled).toBe(false);
+
+      // Start manual refresh whose HTTP detail stays in-flight
+      let resolveManualDetail!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      let resolveReconcileDetail!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const manualDetailPromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveManualDetail = resolve;
+        },
+      );
+      const reconcileDetailPromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveReconcileDetail = resolve;
+        },
+      );
+      detailSpy
+        .mockReturnValueOnce(manualDetailPromise)
+        .mockReturnValueOnce(reconcileDetailPromise);
+
+      await act(async () => {
+        fgRefreshBtn!.click();
+        await Promise.resolve();
+      });
+      expect(fgRefreshBtn!.disabled).toBe(true);
+
+      // While manual refresh is in-flight, legacy waiting_approval(t1) triggers silent reconcile
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, fgRaceRunId, {
+            kind: "run_status",
+            run: fgWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Both HTTP responses resolve (manual refresh + silent reconcile)
+      await act(async () => {
+        resolveManualDetail({
+          run: fgRunningT2,
+          turns: [{ ...makeTurn(fgRaceRunId, 1), updated_at: t1 }],
+        });
+        resolveReconcileDetail({
+          run: fgRunningT2,
+          turns: [{ ...makeTurn(fgRaceRunId, 1), updated_at: t1 }],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fgRefreshBtn!.disabled).toBe(false);
+
+      // 11. Devin #4852652380 — A 2nd legacy waiting_approval(t1) arriving while the first
+      //     reconcileLegacyApproval (returning running(t2)) is still in-flight must queue one
+      //     follow-up reconcile that fetches waiting_approval(t1) and updates UI to "待审批".
+      const queueRunId = "run-legacy-reconcile-queued";
+      const queueRunningT2 = makeLegacyRun(queueRunId, "running", t2);
+      const queueWaitingT1 = makeLegacyRun(queueRunId, "waiting_approval", t1);
+      listSpy.mockResolvedValue({ host_online: true, runs: [queueRunningT2] });
+      detailSpy.mockResolvedValue({
+        run: queueRunningT2,
+        turns: [{ ...makeTurn(queueRunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={queueRunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === queueRunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      // 1st stale queued waiting_approval(t1) triggers reconcile #1 (in-flight, will return running(t2))
+      let resolveFirstReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      const firstReconcilePromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveFirstReconcile = resolve;
+        },
+      );
+      detailSpy
+        .mockReturnValueOnce(firstReconcilePromise)
+        .mockResolvedValueOnce({
+          run: queueWaitingT1,
+          turns: [{ ...makeTurn(queueRunId, 1), updated_at: t1 }],
+        });
+
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, queueRunId, {
+            kind: "run_status",
+            run: queueWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // While reconcile #1 is still in-flight, genuine 2nd waiting_approval(t1) arrives on WS
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, queueRunId, {
+            kind: "run_status",
+            run: queueWaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Reconcile #1 now resolves with running(t2) -> must automatically trigger follow-up
+      // reconcile #2 which fetches waiting_approval(t1) and updates UI to "待审批"
+      await act(async () => {
+        resolveFirstReconcile({
+          run: queueRunningT2,
+          turns: [{ ...makeTurn(queueRunId, 1), updated_at: t1 }],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === queueRunId)?.status).toBe(
+        "waiting_approval",
+      );
+      expect(host.textContent).toContain("待审批");
     } finally {
       await act(async () => {
         root.unmount();
