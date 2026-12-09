@@ -1,15 +1,24 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Plugin } from "vite";
 
 const CORE_SW_ROUTE_SUFFIXES = ["/src/ui/AuthScreen.tsx", "/src/ui/ChatScreen.tsx"];
 
 /**
- * 独立构建插件：生成 /sw-precache.json 供 Service Worker 在 install 时预缓存核心路由 chunk 及保留当前版本资产。
- * 仅在 generateBundle 阶段产清单，不改写 index.html，可与 criticalCssPlugin 等 HTML 转换插件并列生效。
+ * 独立构建插件：生成 /sw-precache.json 供 Service Worker 预缓存核心路由 chunk 及保留当前版本资产。
+ * 仅在 generateBundle 阶段产清单（含内容摘要 version），不改写 index.html 或 sw.js，
+ * 可与 criticalCssPlugin 等 HTML 转换插件并列生效。
  */
 export function swPrecacheManifestPlugin(): Plugin {
+  let publicDir = "";
+
   return {
     name: "chat-sw-precache-manifest",
     apply: "build",
+    configResolved(config) {
+      publicDir = config.publicDir;
+    },
     generateBundle(_options, bundle) {
       const precache = new Set<string>();
       const allAssets = new Set<string>();
@@ -49,13 +58,34 @@ export function swPrecacheManifestPlugin(): Plugin {
         }
       }
 
+      const sortedPrecache = [...precache].sort();
+      const sortedAssets = [...allAssets].sort();
+      const digest = createHash("sha256");
+      digest.update(JSON.stringify({ precache: sortedPrecache, assets: sortedAssets }));
+      const indexAsset = bundle["index.html"];
+      if (indexAsset && indexAsset.type === "asset") {
+        digest.update(
+          typeof indexAsset.source === "string"
+            ? indexAsset.source
+            : Buffer.from(indexAsset.source),
+        );
+      }
+      if (publicDir) {
+        const startupPath = resolve(publicDir, "startup.js");
+        if (existsSync(startupPath)) {
+          digest.update(readFileSync(startupPath));
+        }
+      }
+      const version = digest.digest("hex").slice(0, 16);
+
       this.emitFile({
         type: "asset",
         fileName: "sw-precache.json",
         source: JSON.stringify(
           {
-            precache: [...precache].sort(),
-            assets: [...allAssets].sort(),
+            version,
+            precache: sortedPrecache,
+            assets: sortedAssets,
           },
           null,
           2,

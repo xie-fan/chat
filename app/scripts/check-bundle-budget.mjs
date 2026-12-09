@@ -98,6 +98,10 @@ if (!existsSync(swManifestPath)) {
   failed = true;
 } else {
   const manifest = JSON.parse(readFileSync(swManifestPath, "utf8"));
+  if (typeof manifest?.version !== "string" || manifest.version.length < 8) {
+    console.error("[bundle-budget] FAIL: dist/sw-precache.json missing content digest version");
+    failed = true;
+  }
   const precache = Array.isArray(manifest?.precache) ? manifest.precache : [];
   for (const routePrefix of ["/assets/AuthScreen-", "/assets/ChatScreen-"]) {
     if (!precache.some((p) => typeof p === "string" && p.startsWith(routePrefix) && p.endsWith(".js"))) {
