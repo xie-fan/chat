@@ -1,7 +1,15 @@
 import { newClientId } from "./clientId";
 import { useSyncExternalStore } from "react";
 import { loadSession, serverScope } from "./api";
-import { writeDrafts, type DraftAiContext, type DraftEntry, type DraftReuse } from "./drafts";
+import {
+  clearSentAiRefs,
+  mergeDraftAi,
+  writeDrafts,
+  type DraftAiContext,
+  type DraftAiPatch,
+  type DraftEntry,
+  type DraftReuse,
+} from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
 import { recordLabel } from "./ui/chat/chatRecord";
@@ -520,6 +528,17 @@ export function setDraftReuse(convId: string, reuse: DraftReuse | null) {
     else delete next[convId];
     return next;
   });
+}
+
+/** 局部合并某会话草稿中的 AI 结构化选择（仅改传入字段，避免陈旧闭包覆写最新选择） */
+export function patchDraftAi(convId: string, patch: DraftAiPatch) {
+  updateDrafts((d) => mergeDraftAi(d, convId, patch));
+}
+
+/** 发送完成后基于最新草稿仅清理本次发送快照中的引用消息，保留上传期间修改的其他 AI 选项与新引用 */
+export function clearDraftAiSentRefs(convId: string, sentIds: readonly string[]) {
+  if (sentIds.length === 0) return;
+  updateDrafts((d) => clearSentAiRefs(d, convId, sentIds));
 }
 
 /** 更新某会话草稿中的 AI 结构化选择（项目/身份/模型/思考/权限/引用消息） */

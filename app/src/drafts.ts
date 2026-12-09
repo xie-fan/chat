@@ -219,3 +219,110 @@ export function clearReuseOnAck(
 export function unsentText(cur: string, sent: string): string {
   return sent && cur.startsWith(sent) ? cur.slice(sent.length).trimStart() : cur;
 }
+
+/**
+ * 发送完成后引用消息列表该留下什么：
+ * 仅移除本次发送快照中已发出的引用 ID，保留发送期间用户为下一条消息新加的引用。
+ */
+export function unsentRefMsgs(
+  cur: readonly DraftAiRefMsg[],
+  sentIds: readonly string[],
+): DraftAiRefMsg[] {
+  if (sentIds.length === 0 || cur.length === 0) return [...cur];
+  const sentSet = new Set(sentIds);
+  return cur.filter((m) => !sentSet.has(m.id));
+}
+
+export type DraftAiPatch = Partial<{
+  project_id: string | undefined;
+  identity_id: string | undefined;
+  model_override: string | undefined;
+  thinking_level: string | undefined;
+  permission_policy: "ask" | "auto_read" | "allow_all" | undefined;
+  referenced_messages: DraftAiRefMsg[] | undefined;
+}>;
+
+function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext {
+  return Boolean(
+    ai &&
+      (ai.project_id ||
+        ai.identity_id ||
+        ai.model_override ||
+        ai.thinking_level ||
+        ai.permission_policy ||
+        (ai.referenced_messages && ai.referenced_messages.length > 0)),
+  );
+}
+
+/**
+ * 按字段局部合并某会话草稿中的 AI 结构化选择：
+ * 仅更新 patch 中显式出现的字段，基于最新草稿保留其余字段，避免异步闭包覆写上传期间的新修改。
+ */
+export function mergeDraftAi(
+  drafts: Record<string, DraftEntry>,
+  convId: string,
+  patch: DraftAiPatch,
+): Record<string, DraftEntry> {
+  const cur = drafts[convId] ?? { text: "" };
+  const nextAi: DraftAiContext = { ...(cur.ai ?? {}) };
+  if ("project_id" in patch) {
+    const v = patch.project_id?.trim();
+    if (v) nextAi.project_id = v;
+    else delete nextAi.project_id;
+  }
+  if ("identity_id" in patch) {
+    const v = patch.identity_id?.trim();
+    if (v) nextAi.identity_id = v;
+    else delete nextAi.identity_id;
+  }
+  if ("model_override" in patch) {
+    const v = patch.model_override?.trim();
+    if (v) nextAi.model_override = v;
+    else delete nextAi.model_override;
+  }
+  if ("thinking_level" in patch) {
+    const v = patch.thinking_level?.trim();
+    if (v) nextAi.thinking_level = v;
+    else delete nextAi.thinking_level;
+  }
+  if ("permission_policy" in patch) {
+    if (patch.permission_policy) nextAi.permission_policy = patch.permission_policy;
+    else delete nextAi.permission_policy;
+  }
+  if ("referenced_messages" in patch) {
+    if (patch.referenced_messages && patch.referenced_messages.length > 0) {
+      nextAi.referenced_messages = patch.referenced_messages;
+    } else {
+      delete nextAi.referenced_messages;
+    }
+  }
+  const next = { ...drafts };
+  if (hasDraftAiFields(nextAi)) {
+    next[convId] = { ...cur, ai: nextAi };
+  } else if (cur.text || cur.reuse) {
+    next[convId] = { text: cur.text, ...(cur.reuse ? { reuse: cur.reuse } : {}) };
+  } else {
+    delete next[convId];
+  }
+  return next;
+}
+
+/**
+ * 发送完成后基于最新草稿仅移除本次已发出的引用消息，
+ * 保留发送期间新增的引用，且绝不覆盖权限、模型、项目、身份等已修改选项。
+ */
+export function clearSentAiRefs(
+  drafts: Record<string, DraftEntry>,
+  convId: string,
+  sentIds: readonly string[],
+): Record<string, DraftEntry> {
+  if (sentIds.length === 0) return drafts;
+  const cur = drafts[convId];
+  const curRefs = cur?.ai?.referenced_messages;
+  if (!cur?.ai || !curRefs || curRefs.length === 0) return drafts;
+  const remaining = unsentRefMsgs(curRefs, sentIds);
+  if (remaining.length === curRefs.length) return drafts;
+  return mergeDraftAi(drafts, convId, {
+    referenced_messages: remaining.length > 0 ? remaining : undefined,
+  });
+}

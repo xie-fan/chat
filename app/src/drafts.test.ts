@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   clearReuseOnAck,
+  clearSentAiRefs,
   draftsKey,
   failReuseSend,
+  mergeDraftAi,
   readDrafts,
+  unsentRefMsgs,
   unsentText,
   writeDrafts,
   type DraftReuse,
@@ -193,5 +196,39 @@ describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
     const d0 = { c1: { text: "", reuse: reuse(), ai } };
     expect(clearReuseOnAck(d0, "c1", "att1").c1).toEqual({ text: "", ai });
     expect(failReuseSend(d0, "c1", "att1", "重试").c1.ai).toEqual(ai);
+  });
+
+  it("unsentRefMsgs：发送完成后仅移除本次发送快照中的引用，保留上传期间新加的引用", () => {
+    const m1 = { id: "m1", sender_name: "A", content: "first" };
+    const m2 = { id: "m2", sender_name: "B", content: "second" };
+    expect(unsentRefMsgs([m1], ["m1"])).toEqual([]);
+    expect(unsentRefMsgs([m1, m2], ["m1"])).toEqual([m2]);
+    expect(unsentRefMsgs([m2], ["m1"])).toEqual([m2]);
+    expect(unsentRefMsgs([m2], [])).toEqual([m2]);
+  });
+
+  it("clearSentAiRefs & mergeDraftAi：上传期间修改权限/模型或补引用后，发送完成不覆写最新草稿", () => {
+    const m1 = { id: "m1", sender_name: "A", content: "old ref" };
+    const m2 = { id: "m2", sender_name: "B", content: "new ref" };
+    // 1. 发送开始时：permission=auto_read, ref=[m1]
+    let drafts = mergeDraftAi({}, "c1", {
+      permission_policy: "auto_read",
+      model_override: "claude-3.7-sonnet",
+      referenced_messages: [m1],
+    });
+    // 2. 附件上传期间：用户将权限改为 ask、模型改为 gpt-5，并补上新引用 m2
+    drafts = mergeDraftAi(drafts, "c1", { permission_policy: "ask" });
+    drafts = mergeDraftAi(drafts, "c1", { model_override: "gpt-5" });
+    drafts = mergeDraftAi(drafts, "c1", { referenced_messages: [m1, m2] });
+    // 3. 上一条发送完成：仅清理本次发送的 [m1]，不得覆盖 ask / gpt-5 / m2
+    const afterSend = clearSentAiRefs(drafts, "c1", ["m1"]);
+    expect(afterSend.c1?.ai).toEqual({
+      permission_policy: "ask",
+      model_override: "gpt-5",
+      referenced_messages: [m2],
+    });
+    // 4. 若无其他选项且引用全部发出，则整条空草稿被清理
+    const onlyRef = mergeDraftAi({}, "c2", { referenced_messages: [m1] });
+    expect(clearSentAiRefs(onlyRef, "c2", ["m1"])).toEqual({});
   });
 });

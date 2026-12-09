@@ -5,6 +5,7 @@ import {
   applyApprovalUpdated,
   applyLiveMessage,
   applyUpdatedMessage,
+  clearDraftAiSentRefs,
   clearSupervisorActivity,
   convAvatarText,
   convTitle,
@@ -12,11 +13,11 @@ import {
   fetchForward,
   isOwnMessage,
   isReadonlyDm,
+  patchDraftAi,
   prependMessages,
   pushToast,
   replyPreview,
   setDraft,
-  setDraftAi,
   setDraftReuse,
   setState,
   upsertMessage,
@@ -26,7 +27,7 @@ import { isLocalAcpHost, isLocalSupervisorDm } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
 import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
-import { unsentText, type DraftAiRefMsg, type DraftReuse } from "../../drafts";
+import { unsentRefMsgs, unsentText, type DraftAiPatch, type DraftAiRefMsg, type DraftReuse } from "../../drafts";
 import { isLinuxDesktop, isManagedFileDrag, listenForNativeDrops, readNativeDropFile, takeNativeDropLink } from "../../fileDrop";
 import {
   REEDIT_WINDOW_MS,
@@ -174,6 +175,7 @@ import {
 } from "../supervisor/supervisorMeta";
 import {
   aiContextChips,
+  buildAskSupervisorDraft,
   capReferencedMessages,
   cleanAiContext,
   deletePromptTemplate,
@@ -1856,21 +1858,16 @@ export default function ChatView() {
     permissionPolicy?: "" | "ask" | "auto_read" | "allow_all";
     refMsgs?: DraftAiRefMsg[];
   }) => {
-    const project_id = (patch.projectId ?? aiProjectId).trim() || undefined;
-    const identity_id = (patch.identityId ?? aiIdentityId).trim() || undefined;
-    const model_override = (patch.modelOverride ?? aiModelOverride).trim() || undefined;
-    const thinking_level = (patch.thinkingLevel ?? aiThinkingLevel).trim() || undefined;
-    const pp = patch.permissionPolicy ?? aiPermissionPolicy;
-    const permission_policy = pp || undefined;
-    const referenced_messages = patch.refMsgs ?? aiRefMsgs;
-    setDraftAi(conv.id, {
-      ...(project_id ? { project_id } : {}),
-      ...(identity_id ? { identity_id } : {}),
-      ...(model_override ? { model_override } : {}),
-      ...(thinking_level ? { thinking_level } : {}),
-      ...(permission_policy ? { permission_policy } : {}),
-      ...(referenced_messages.length > 0 ? { referenced_messages } : {}),
-    });
+    const nextPatch: DraftAiPatch = {};
+    if ("projectId" in patch) nextPatch.project_id = patch.projectId?.trim() || undefined;
+    if ("identityId" in patch) nextPatch.identity_id = patch.identityId?.trim() || undefined;
+    if ("modelOverride" in patch) nextPatch.model_override = patch.modelOverride?.trim() || undefined;
+    if ("thinkingLevel" in patch) nextPatch.thinking_level = patch.thinkingLevel?.trim() || undefined;
+    if ("permissionPolicy" in patch) nextPatch.permission_policy = patch.permissionPolicy || undefined;
+    if ("refMsgs" in patch) {
+      nextPatch.referenced_messages = patch.refMsgs && patch.refMsgs.length > 0 ? patch.refMsgs : undefined;
+    }
+    patchDraftAi(conv.id, nextPatch);
   };
 
   const buildCurrentAiContext = (): AiContext | null => {
@@ -1897,7 +1894,12 @@ export default function ChatView() {
     }));
     setAiRefMsgs(refItems);
     syncAiDraft({ refMsgs: refItems });
-    const supIsAuthor = activeSupervisorTarget?.bot_user_id === m.sender_id;
+    const supIsAuthor =
+      activeSupervisorTarget?.bot_user_id === m.sender_id ||
+      members.some((mem) => mem.user.id === m.sender_id && isSupervisorUser(mem.user));
+    const targetSupUsername = supIsAuthor
+      ? m.sender_username || activeSupervisorTarget?.username
+      : activeSupervisorTarget?.username;
     const wasEditing = Boolean(getState().editingMessage);
     let restoredBase: string | null = null;
     if (wasEditing) {
@@ -1910,18 +1912,10 @@ export default function ChatView() {
     } else if (wasEditing) {
       setState({ editingMessage: null });
     }
-    const mentionPrefix =
-      conv.kind === "group" && !supIsAuthor && activeSupervisorTarget?.username
-        ? `@${activeSupervisorTarget.username} `
-        : "";
+    const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
     setText((cur) => {
       const base = restoredBase ?? cur;
-      const trimmed = base.trim();
-      const next = trimmed
-        ? mentionPrefix && !trimmed.includes(mentionPrefix.trim())
-          ? `${mentionPrefix}${base}`
-          : base
-        : `${mentionPrefix}请结合这条消息帮我分析/说明：`;
+      const next = buildAskSupervisorDraft(base, groupMentionUsername);
       setDraft(conv.id, next);
       return next;
     });
@@ -2060,9 +2054,10 @@ export default function ChatView() {
     }
     setSending(true);
     setSendErr(null);
-    // 上传期间用户可能继续输入、加附件、切会话：完成后只清本次发出的那部分
+    // 上传期间用户可能继续输入、加附件、改 AI 选项或补引用、切会话：完成后只清本次发出的那部分
     const sentText = text;
     const sentFiles = pendingFiles;
+    const sentRefIds = aiRefMsgs.map((m) => m.id);
     const rt0 = s.replyingTo;
     const aiCtx = buildCurrentAiContext();
   const still = () => gen === session() && getState().activeConv === conv.id;
@@ -2080,12 +2075,12 @@ export default function ChatView() {
         };
         sendChat(conv.id, t, attView, rt0 ?? undefined, true, aiCtx);
         setDraft(conv.id, "");
+        clearDraftAiSentRefs(conv.id, sentRefIds);
         if (still()) {
           setText("");
           setAc(null);
           setSlash(null);
-          setAiRefMsgs([]);
-          syncAiDraft({ refMsgs: [] });
+          setAiRefMsgs((cur) => unsentRefMsgs(cur, sentRefIds));
           setStagedPreview((cur) =>
             cur?.kind === "reuse" && cur.reuse.attachment_id === chip.attachment_id
               ? null
@@ -2130,6 +2125,7 @@ export default function ChatView() {
       if (atts.length === 0 && t) sendChat(conv.id, t, undefined, rt, false, aiCtx);
       const draft = getState().drafts[conv.id]?.text ?? "";
       if (unsentText(draft, sentText) !== draft) setDraft(conv.id, unsentText(draft, sentText)); // 发送即清该会话草稿
+      clearDraftAiSentRefs(conv.id, sentRefIds);
       if (getState().replyingTo === rt0) setState({ replyingTo: null });
       if (still()) {
         setText((cur) => unsentText(cur, sentText));
@@ -2139,8 +2135,7 @@ export default function ChatView() {
         );
         setAc(null);
         setSlash(null);
-        setAiRefMsgs([]);
-        syncAiDraft({ refMsgs: [] });
+        setAiRefMsgs((cur) => unsentRefMsgs(cur, sentRefIds));
         stickBottom.current = true;
       }
     } catch (err) {

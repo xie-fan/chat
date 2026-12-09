@@ -362,3 +362,21 @@ export function aiContextChips(ctx: AiContext | null | undefined): string[] {
   }
   return chips;
 }
+
+/**
+ * 构造「问主管」草稿文本：
+ * 群聊中无论被点消息是否由主管发出，均将目标主管 `@username` 写入草稿，
+ * 避免切换会话清空临时 `replyingTo` 后失去群聊唤醒条件。
+ */
+export function buildAskSupervisorDraft(base: string, mentionUsername?: string): string {
+  const mention = mentionUsername?.trim() ? `@${mentionUsername.trim()}` : "";
+  const mentionPrefix = mention ? `${mention} ` : "";
+  const trimmed = base.trim();
+  if (!trimmed) {
+    return `${mentionPrefix}请结合这条消息帮我分析/说明：`;
+  }
+  if (mention && !trimmed.includes(mention)) {
+    return `${mentionPrefix}${base}`;
+  }
+  return base;
+}

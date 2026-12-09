@@ -4,6 +4,7 @@ import {
   DEFAULT_PROMPT_TEMPLATES,
   MAX_AI_REFERENCED_MESSAGES,
   aiContextChips,
+  buildAskSupervisorDraft,
   capReferencedMessages,
   cleanAiContext,
   deletePromptTemplate,
@@ -200,5 +201,21 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
     // 同服不同账号、同账号不同服都互不可见
     expect(loadPromptTemplates(scopeA_u2).length).toBe(DEFAULT_PROMPT_TEMPLATES.length);
     expect(loadPromptTemplates(scopeB_u1).length).toBe(DEFAULT_PROMPT_TEMPLATES.length);
+  });
+
+  it("buildAskSupervisorDraft persists @supervisor mention in group drafts so conv switches keep wakeup", () => {
+    // 群聊点主管自己的消息或普通消息：草稿都带 @supervisor_bot，切走再切回丢掉 replyingTo 仍可唤醒
+    expect(buildAskSupervisorDraft("", "supervisor_bot")).toBe(
+      "@supervisor_bot 请结合这条消息帮我分析/说明：",
+    );
+    expect(buildAskSupervisorDraft("帮我核对下边界", "supervisor_bot")).toBe(
+      "@supervisor_bot 帮我核对下边界",
+    );
+    // 已有 @supervisor_bot 不重复拼接
+    expect(buildAskSupervisorDraft("@supervisor_bot 已有草稿", "supervisor_bot")).toBe(
+      "@supervisor_bot 已有草稿",
+    );
+    // 私聊无需 @ 前缀
+    expect(buildAskSupervisorDraft("", undefined)).toBe("请结合这条消息帮我分析/说明：");
   });
 });
