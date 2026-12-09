@@ -400,6 +400,8 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
       "input.switch:focus-visible",
       ".seg-opt:has(input:focus-visible)",
       ".record-card:focus-visible",
+      ".poll-act:focus-visible",
+      ".poll-opt:focus-visible",
     ]) {
       const rule = findRule(sel);
       expect(rule?.declarations["outline"], `Expected ${sel} to use --focus-outline`).toContain(
@@ -407,16 +409,53 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
       );
     }
 
-    const mineRecordFocus = findRule(".msg-row.mine .record-card:focus-visible");
-    expect(
-      mineRecordFocus?.declarations["outline"],
-      "Expected .msg-row.mine .record-card:focus-visible to use --focus-outline-on-accent",
-    ).toContain("var(--focus-outline-on-accent)");
+    for (const sel of [
+      "input:focus",
+      "textarea:focus",
+      ".auth-field input:focus",
+      ".conv-search-bar .search:focus",
+      ".composer-box:focus-within",
+    ]) {
+      const rule = findRule(sel);
+      expect(
+        rule?.declarations["border-color"],
+        `Expected ${sel} to use --focus-outline`,
+      ).toBe("var(--focus-outline)");
+    }
+
+    for (const sel of [
+      ".msg-row.mine .record-card:focus-visible",
+      ".msg-row.mine .poll-act:focus-visible",
+      ".msg-row.mine .poll-opt:focus-visible",
+    ]) {
+      const rule = findRule(sel);
+      expect(
+        rule?.declarations["outline"],
+        `Expected ${sel} to use --focus-outline-on-accent`,
+      ).toContain("var(--focus-outline-on-accent)");
+    }
+
+    // Ensure no :focus / :focus-visible / :focus-within rule falls back to button fill tokens
+    for (const r of RULES) {
+      if (!/:focus(?:-visible|-within)?\b/.test(r.selector)) continue;
+      for (const prop of ["outline", "outline-color", "border-color"] as const) {
+        const val = r.declarations[prop];
+        if (!val) continue;
+        expect(
+          val,
+          `Focus rule "${r.selector}" (${prop}) must not use button fill token`,
+        ).not.toMatch(/var\(--(?:green|accent-bg)\b/);
+      }
+    }
+
+    const minePollAct = findRule(".msg-row.mine .poll-act");
+    expect(minePollAct?.declarations["color"]).toBe("var(--on-accent)");
 
     for (const sel of [
       ".msg-row.mine .edited-mark",
       ".msg-row.mine .fwd-from",
       ".msg-row.mine .bubble .muted",
+      ".msg-row.mine .meeting-card-link",
     ]) {
       const rule = findRule(sel);
       expect(rule?.declarations["color"], `Expected ${sel} to use --bubble-out-muted`).toBe(
