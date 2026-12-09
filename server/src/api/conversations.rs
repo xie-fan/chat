@@ -161,8 +161,9 @@ pub(super) async fn list_conversations(
         } else {
             // 显式列出 MsgViewRow 所需列，避免 SELECT * 在 #60 为兼容旧版保留完整 record 列时
             // 隐式拉回完整聊天记录（抵消 record_preview 预览优化）；
-            // 合入 #60 时请保留外层 REPEATABLE READ READ ONLY 事务，并将此处切换为合并版显式投影
-            // （仅选 record_preview，不选 record），后续合入 #51 时同步包含 ai_context。
+            // 合入 #60 时请保留外层 REPEATABLE READ READ ONLY 事务，并将此处切换为 #60 的共享投影
+            // （如 `domain::msg_view_select!` 只读 `record_preview`，不读 `record`），
+            // 后续合入 #51 时同步包含 `ai_context`。
             sqlx::query_as::<_, domain::MsgViewRow>(
                 "SELECT id, conversation_id, seq, sender_id, sender_username, sender_name,
                         content, kind, att_id, att_name, att_mime, att_size, mentions,
