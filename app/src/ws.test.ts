@@ -4744,4 +4744,113 @@ describe("unified bootstrap in ws.afterOpen", () => {
     });
     expect(getState().acpHosts).toEqual([]);
   });
+
+  it("rechecks unexplained grant version gaps when the last in-flight mutation receipt is already covered by a full list (#7540086597)", async () => {
+    const mate = { id: "u2", username: "mate", display_name: "Mate", role: "user" as const, last_seen_at: null };
+    const carol = { id: "u3", username: "carol", display_name: "Carol", role: "user" as const, last_seen_at: null };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01T00:02:00Z" },
+    ];
+    const v2Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01T00:02:00Z" },
+    ];
+    const v4AuthoritativeGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01T00:00:00Z" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01T00:01:00Z" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01T00:02:00Z" },
+    ];
+
+    let getCount = 0;
+    let getMode: "v1" | "v4" = "v1";
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        return Promise.resolve(Response.json({
+          me,
+          conversations: [conversation()],
+          friends: [],
+          requests: { incoming: [], outgoing: [] },
+          supervisors: [],
+        }));
+      }
+      if (url.endsWith("/v1/acp/hosts/h1/grants")) {
+        getCount++;
+        const body = getMode === "v4" ? v4AuthoritativeGrants : v1Grants;
+        const ver = getMode === "v4" ? "4" : "1";
+        return Promise.resolve(new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-grant-version": ver },
+        }));
+      }
+      return Promise.resolve(new Response("unexpected", { status: 500 }));
+    }));
+
+    const sock = await open();
+    expect(await refreshHostGrants("h1")).toEqual(v1Grants);
+    expect(getCount).toBe(1);
+
+    const beforeEvGen = getHostGrantEventGen("h1");
+    const beforeFetchGen = getHostGrantFetchGen("h1");
+    const beforeSess = session();
+
+    // Start two concurrent local mutations (Mate -> v2, Carol -> v4; another admin commits Mate->owner at v3)
+    const endMate = beginHostGrantMutation("h1");
+    const endCarol = beginHostGrantMutation("h1");
+
+    // Full v2 list arrives over WS before either HTTP receipt returns (covers Mate's v2 write), then WS drops
+    sock.frame({
+      type: "acp_event",
+      event: "host_grants_updated",
+      data: { host_id: "h1", version: 2, grants: v2Grants },
+    });
+    sock.close();
+    getMode = "v4";
+
+    // Carol's v4 receipt arrives first: v3 gap (missing=1) is temporarily explained by in-flight Mate (inflight=1)
+    endCarol({ reconcile: false });
+    let carolRefresh: Promise<HostGrantView[] | null> | null = null;
+    const carolApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === carol.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 4,
+        beforeFetchGen,
+        targetUserId: carol.id,
+        onRefresh: (p) => { carolRefresh = p; },
+      },
+    );
+    expect(carolApplied).toBe(true);
+    expect(carolRefresh).toBeNull();
+    expect(getCount).toBe(1);
+
+    // Mate's v2 receipt arrives last: covered by currentListVer=2, discarded, yet MUST recheck gap (v3 missing, inflight=0)
+    endMate({ reconcile: false });
+    let mateRefresh: Promise<HostGrantView[] | null> | null = null;
+    const mateApplied = applyLocalHostGrantsPatch(
+      "h1",
+      beforeEvGen,
+      beforeSess,
+      (prev) => prev.map((g) => (g.user.id === mate.id ? { ...g, role: "operator" } : g)),
+      {
+        version: 2,
+        beforeFetchGen,
+        targetUserId: mate.id,
+        onRefresh: (p) => { mateRefresh = p; },
+      },
+    );
+    expect(mateApplied).toBe(false);
+    expect(mateRefresh).not.toBeNull();
+
+    const refreshed = await mateRefresh!;
+    expect(getCount).toBe(2);
+    expect(refreshed).toEqual(v4AuthoritativeGrants);
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === mate.id)?.role).toBe("owner");
+    expect(getState().hostGrants.h1?.find((g) => g.user.id === carol.id)?.role).toBe("operator");
+  });
 });

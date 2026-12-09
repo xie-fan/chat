@@ -1004,8 +1004,12 @@ export function applyLocalHostGrantsPatch(
     const currentListVer = acpHostGrantListVersionById.get(hostId) ?? 0;
     const currentSummaryVer = acpHostGrantSummaryVersionById.get(hostId) ?? 0;
     const currentExternalSummaryVer = acpHostGrantExternalSummaryVersionById.get(hostId) ?? 0;
-    // 若已应用相同或更新版本的完整权威列表（来自 WS 或较新 GET），丢弃较旧/已涵盖的本地写回执
-    if (version <= currentListVer) return false;
+    // 若已应用相同或更新版本的完整权威列表（来自 WS 或较新 GET），丢弃较旧/已涵盖的本地写回执；
+    // 但该在途请求可能曾被用于解释另一处更高版本缺口，退出前仍须复核是否还有未解释缺口
+    if (version <= currentListVer) {
+      if (evaluateHostGrantGap(hostId).hasUnexplainedGap) triggerRefresh();
+      return false;
+    }
     const stateListVer = validGrantVersion(getState().hostGrantVersions?.[hostId]);
     const trackedBaseListVer = hostGrantBaseListVersionByHostId.get(hostId);
     const knownFullListVer = acpHostGrantListVersionById.get(hostId);

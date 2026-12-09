@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { acp, ApiError, auth, session } from "../../api";
 import { getState, useApp } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
@@ -40,6 +40,14 @@ export default function HostGrantsModal({
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<UserPublic[] | null>(null);
   const [newRole, setNewRole] = useState<HostRole>("operator");
+  const errSeqRef = useRef(0);
+  const opSeqRef = useRef(0);
+
+  const showErr = useCallback((msg: string): number => {
+    const seq = ++errSeqRef.current;
+    setErr(msg);
+    return seq;
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -54,18 +62,20 @@ export default function HostGrantsModal({
 
   const loadGrants = useCallback(async () => {
     setLoading(true);
-    setErr("");
+    const errSeq = showErr("");
     try {
       const res = await refreshHostGrants(host.id);
-      if (res === null && getState().hostGrants[host.id] === undefined) {
+      if (res === null && getState().hostGrants[host.id] === undefined && errSeq === errSeqRef.current) {
         setErr("未能同步到最新授权列表，请重试");
       }
     } catch (e) {
-      setErr(formatGrantError(e, "加载授权成员失败"));
+      if (errSeq === errSeqRef.current) {
+        setErr(formatGrantError(e, "加载授权成员失败"));
+      }
     } finally {
       setLoading(false);
     }
-  }, [host.id]);
+  }, [host.id, showErr]);
 
   useEffect(() => {
     void loadGrants();
@@ -76,7 +86,7 @@ export default function HostGrantsModal({
     setCandidates(null);
     if (!kw) return;
     setSearching(true);
-    setErr("");
+    const errSeq = showErr("");
     try {
       const rows = await auth.searchUser(kw);
       const existing = new Set(grants.map((g) => g.user.id));
@@ -84,7 +94,9 @@ export default function HostGrantsModal({
         rows.filter((u) => !u.is_bot && u.account_kind !== "supervisor" && !existing.has(u.id)),
       );
     } catch (e) {
-      setErr(formatGrantError(e, "搜索用户失败"));
+      if (errSeq === errSeqRef.current) {
+        setErr(formatGrantError(e, "搜索用户失败"));
+      }
     } finally {
       setSearching(false);
     }
@@ -95,12 +107,15 @@ export default function HostGrantsModal({
     actionDoneText: string,
   ) => {
     if (!syncPromise) return;
+    const errSeq = errSeqRef.current;
     try {
       const synced = await syncPromise;
+      if (errSeq !== errSeqRef.current) return;
       if (synced === null && !hasCurrentFullHostGrants(host.id)) {
         setErr(`${actionDoneText}，但未能同步最新授权列表，请重试`);
       }
     } catch (e) {
+      if (errSeq !== errSeqRef.current) return;
       if (!hasCurrentFullHostGrants(host.id)) {
         setErr(`${actionDoneText}，但同步最新授权列表失败：${formatGrantError(e, "请重试")}`);
       }
@@ -111,29 +126,26 @@ export default function HostGrantsModal({
     syncPromise: Promise<HostGrantView[] | null> | null,
     baseErr: string,
   ) => {
-    if (!syncPromise) {
-      setErr(baseErr);
-      return;
-    }
+    const errSeq = showErr(baseErr);
+    if (!syncPromise) return;
     try {
       const synced = await syncPromise;
+      if (errSeq !== errSeqRef.current) return;
       if (synced === null && !hasCurrentFullHostGrants(host.id)) {
         setErr(`${baseErr}；未能同步最新授权列表，请重试`);
-      } else {
-        setErr(baseErr);
       }
     } catch (re) {
+      if (errSeq !== errSeqRef.current) return;
       if (!hasCurrentFullHostGrants(host.id)) {
         setErr(`${baseErr}；同步最新授权列表失败：${formatGrantError(re, "请重试")}`);
-      } else {
-        setErr(baseErr);
       }
     }
   };
 
   const addMember = async (user: UserPublic) => {
+    const opSeq = ++opSeqRef.current;
     setBusyId(user.id);
-    setErr("");
+    showErr("");
     const beforeEvGen = getHostGrantEventGen(host.id);
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
@@ -175,13 +187,14 @@ export default function HostGrantsModal({
       await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "添加授权失败"));
     } finally {
       endMutation({ reconcile: true });
-      setBusyId(null);
+      setBusyId((cur) => (opSeq === opSeqRef.current && cur === user.id ? null : cur));
     }
   };
 
   const changeRole = async (userId: string, role: HostRole) => {
+    const opSeq = ++opSeqRef.current;
     setBusyId(userId);
-    setErr("");
+    showErr("");
     const beforeEvGen = getHostGrantEventGen(host.id);
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
@@ -222,13 +235,14 @@ export default function HostGrantsModal({
       await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "修改角色失败"));
     } finally {
       endMutation({ reconcile: true });
-      setBusyId(null);
+      setBusyId((cur) => (opSeq === opSeqRef.current && cur === userId ? null : cur));
     }
   };
 
   const removeMember = async (userId: string) => {
+    const opSeq = ++opSeqRef.current;
     setBusyId(userId);
-    setErr("");
+    showErr("");
     const beforeEvGen = getHostGrantEventGen(host.id);
     const beforeFetchGen = getHostGrantFetchGen(host.id);
     const beforeSess = session();
@@ -268,7 +282,7 @@ export default function HostGrantsModal({
       await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "移除授权失败"));
     } finally {
       endMutation({ reconcile: true });
-      setBusyId(null);
+      setBusyId((cur) => (opSeq === opSeqRef.current && cur === userId ? null : cur));
     }
   };
 

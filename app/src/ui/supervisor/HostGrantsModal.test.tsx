@@ -441,4 +441,179 @@ describe("HostGrantsModal", () => {
     expect(errText).toContain("同步最新授权列表失败");
     expect(errText).toContain("sync 500");
   });
+
+  it("refetches authoritative grants when the last in-flight edit succeeds with a receipt already covered by a full list (#7540086597)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const carol: UserPublic = { ...me, id: "u3", username: "carol", display_name: "Carol" };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+    ];
+    const v2Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+    ];
+    const v4AuthoritativeGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+    let getCount = 0;
+    vi.spyOn(acp, "listGrantsWithVersion").mockImplementation(async () => {
+      getCount++;
+      if (getCount === 1) return { grants: v1Grants, version: 1 };
+      if (getCount === 2) return { grants: v2Grants, version: 2 };
+      return { grants: v4AuthoritativeGrants, version: 4 };
+    });
+
+    let resolveMate!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let resolveCarol!: (v: { grant: HostGrantView; version: number | null }) => void;
+    vi.spyOn(acp, "upsertGrantWithVersion").mockImplementation((_hostId, userId) => {
+      if (userId === mate.id) return new Promise((r) => { resolveMate = r; });
+      return new Promise((r) => { resolveCarol = r; });
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    const carolSelect = el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement;
+
+    // Start both edits concurrently
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(carolSelect, "operator");
+      carolSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // A full v2 list arrives while both mutations are still in flight
+    await act(async () => {
+      await ws.refreshHostGrants("h1");
+    });
+    expect(getCount).toBe(2);
+
+    // Carol (v4) resolves first; v3 external edit (Mate->owner) is temporarily explained by in-flight Mate
+    await act(async () => {
+      resolveCarol({
+        grant: { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+        version: 4,
+      });
+    });
+    expect(getCount).toBe(2);
+
+    // Mate (v2) resolves last -> receipt is already covered by v2 full list, yet must recheck gap and fetch v4
+    await act(async () => {
+      resolveMate({
+        grant: { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+        version: 2,
+      });
+    });
+
+    expect(getCount).toBe(3);
+    expect((el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement).value).toBe("owner");
+    expect((el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect(el.querySelector(".auth-err")).toBeNull();
+  });
+
+  it("shows write error immediately and does not restore stale error after a retry succeeds before an older gap refresh settles (#4853216981)", async () => {
+    const mate: UserPublic = { ...me, id: "u2", username: "mate", display_name: "Mate" };
+    const carol: UserPublic = { ...me, id: "u3", username: "carol", display_name: "Carol" };
+    const dana: UserPublic = { ...me, id: "u4", username: "dana", display_name: "Dana" };
+    const v1Grants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "viewer", created_at: "2026-01-01" },
+      { host_id: "h1", user: dana, role: "viewer", created_at: "2026-01-01" },
+    ];
+    const v4AuthoritativeGrants: HostGrantView[] = [
+      { host_id: "h1", user: me, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: mate, role: "owner", created_at: "2026-01-01" },
+      { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+      { host_id: "h1", user: dana, role: "viewer", created_at: "2026-01-01" },
+    ];
+    ws.stopWs();
+
+    let getCount = 0;
+    let resolveStaleV4Get!: (v: { grants: HostGrantView[]; version: number | null }) => void;
+    vi.spyOn(acp, "listGrantsWithVersion").mockImplementation(() => {
+      getCount++;
+      if (getCount === 1) return Promise.resolve({ grants: v1Grants, version: 1 });
+      return new Promise((resolve) => {
+        resolveStaleV4Get = resolve;
+      });
+    });
+
+    let resolveMate!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let resolveCarol!: (v: { grant: HostGrantView; version: number | null }) => void;
+    let rejectDanaFirst!: (err: unknown) => void;
+    let danaAttempts = 0;
+    vi.spyOn(acp, "upsertGrantWithVersion").mockImplementation((_hostId, userId) => {
+      if (userId === mate.id) return new Promise((r) => { resolveMate = r; });
+      if (userId === carol.id) return new Promise((r) => { resolveCarol = r; });
+      danaAttempts++;
+      if (danaAttempts === 1) {
+        return new Promise((_r, reject) => { rejectDanaFirst = reject; });
+      }
+      return Promise.resolve({
+        grant: { host_id: "h1", user: dana, role: "operator", created_at: "2026-01-01" },
+        version: 5,
+      });
+    });
+
+    const el = await mount(<HostGrantsModal host={sampleHost} onClose={() => {}} />);
+
+    const mateSelect = el.querySelector('select[aria-label="mate 角色"]') as HTMLSelectElement;
+    const carolSelect = el.querySelector('select[aria-label="carol 角色"]') as HTMLSelectElement;
+    const danaSelect = el.querySelector('select[aria-label="dana 角色"]') as HTMLSelectElement;
+
+    // Start 3 concurrent edits so Carol/Mate finish and unlock Dana's select while Dana #1 fails and triggers slow v4 GET
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(danaSelect, "operator");
+      danaSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(mateSelect, "operator");
+      mateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter.call(carolSelect, "operator");
+      carolSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    await act(async () => {
+      resolveCarol({
+        grant: { host_id: "h1", user: carol, role: "operator", created_at: "2026-01-01" },
+        version: 4,
+      });
+      resolveMate({
+        grant: { host_id: "h1", user: mate, role: "operator", created_at: "2026-01-01" },
+        version: 2,
+      });
+    });
+    expect(getCount).toBe(1);
+
+    // Dana #1 fails 500 -> triggers slow v4 GET AND must show "internal error" immediately
+    await act(async () => {
+      rejectDanaFirst(new Error("internal error"));
+    });
+    expect(getCount).toBe(2);
+    expect(el.querySelector(".auth-err")?.textContent).toContain("internal error");
+
+    // User retries Dana while v4 GET is still pending -> retry succeeds at v5, clears error, shows operator
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(danaSelect, "operator");
+      danaSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect((el.querySelector('select[aria-label="dana 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect(el.querySelector(".auth-err")).toBeNull();
+
+    // Stale v4 GET finally resolves -> discarded, and MUST NOT restore the old "internal error"
+    await act(async () => {
+      resolveStaleV4Get({ grants: v4AuthoritativeGrants, version: 4 });
+    });
+    expect((el.querySelector('select[aria-label="dana 角色"]') as HTMLSelectElement).value).toBe("operator");
+    expect(el.querySelector(".auth-err")).toBeNull();
+  });
 });
