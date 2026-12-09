@@ -253,7 +253,23 @@ export function applyAcpOnlyEvent(
     case "host_upserted": {
       const host = data.host as AcpHost | undefined;
       if (!host) return {};
-      const acpHosts = upsertById(s.acpHosts, host);
+      const prev = s.acpHosts.find((h) => h.id === host.id);
+      let mergedHost = host;
+      if (
+        prev &&
+        typeof prev.grant_version === "number" &&
+        typeof host.grant_version === "number" &&
+        prev.grant_version > host.grant_version
+      ) {
+        mergedHost = {
+          ...host,
+          my_role: prev.my_role,
+          ...(prev.owner_count !== undefined ? { owner_count: prev.owner_count } : {}),
+          ...(prev.is_team !== undefined ? { is_team: prev.is_team } : {}),
+          grant_version: prev.grant_version,
+        };
+      }
+      const acpHosts = upsertById(s.acpHosts, mergedHost);
       return {
         acpHosts,
         ...reconcileAcpSelection({ ...s, acpHosts }),

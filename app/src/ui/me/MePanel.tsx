@@ -1,3 +1,5 @@
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
 import { useState } from "react";
 import { auth } from "../../api";
 import { clearRecent } from "../../localCache";
@@ -18,6 +20,8 @@ import SetRow, { SetGroup } from "./SetRow";
 import StorageUsage from "./StorageUsage";
 import ThemeSetting from "./ThemeSetting";
 import UpdateSetting from "./UpdateSetting";
+
+const cx = bindStyles(styles);
 
 /** 设置中心：通用设置、账号与安全（含多账号切换）、消息通知、机器人接入、Agent 配置 */
 export default function MePanel() {
@@ -82,12 +86,12 @@ function AccountSection() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <section className="card me-profile">
+      <section className={cx("card me-profile")}>
         <AvatarSetting />
-        <div className="grow">
-          <div className="me-name">{me?.display_name}</div>
-          <div className="muted">@{me?.username}</div>
-          <div className="row">
+        <div className={cx("grow")}>
+          <div className={cx("me-name")}>{me?.display_name}</div>
+          <div className={cx("muted")}>@{me?.username}</div>
+          <div className={cx("row")}>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -95,14 +99,14 @@ function AccountSection() {
               maxLength={50}
             />
             <button
-              className="primary"
+              className={cx("primary")}
               disabled={!name.trim() || name.trim() === me?.display_name}
               onClick={save}
             >
               保存昵称
             </button>
           </div>
-          {hint && <div className="muted">{hint}</div>}
+          {hint && <div className={cx("muted")}>{hint}</div>}
         </div>
       </section>
 
@@ -112,8 +116,8 @@ function AccountSection() {
         <SecuritySettings />
       </SetGroup>
 
-      <section className="card set-group set-logout-card">
-        <button className="set-logout" onClick={logout}>
+      <section className={cx("card set-group set-logout-card")}>
+        <button className={cx("set-logout")} onClick={logout}>
           退出当前账号
         </button>
       </section>
@@ -129,7 +133,7 @@ function GeneralSection() {
       <SetRow label="本地消息缓存" desc="清理此设备上保存的最近会话消息缓存">
         <button
           type="button"
-          className="btn-ghost"
+          className={cx("btn-ghost")}
           onClick={() => {
             clearRecent();
             pushToast({ title: "本地缓存已清理", text: "已移除本设备上的会话缓存数据" });
@@ -140,7 +144,7 @@ function GeneralSection() {
       </SetRow>
       <ServerSetting />
       <UpdateSetting />
-      <AutostartSetting />
+      {__IS_DESKTOP_TARGET__ && <AutostartSetting />}
     </SetGroup>
   );
 }

@@ -125,7 +125,7 @@ pub async fn forward_message(
     op: Uuid,
 ) -> Result<Vec<Forwarded>, PostError> {
     record_source_member(pool, uid, message_id).await?;
-    let src = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let src = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(message_id)
         .fetch_one(pool)
         .await
@@ -137,12 +137,22 @@ pub async fn forward_message(
         return Err(PostError::deny("bad_request", "投票不能转发"));
     }
     let record_post = if src.kind == "chat_record" {
-        match src.record {
+        let (deleted, record) = sqlx::query_as::<_, (bool, Option<Value>)>(
+            "SELECT deleted_at IS NOT NULL, record FROM messages WHERE id = $1",
+        )
+        .bind(message_id)
+        .fetch_one(pool)
+        .await
+        .map_err(PostError::Db)?;
+        if deleted {
+            return Err(PostError::deny("bad_message", "消息已撤回"));
+        }
+        match record {
             Some(r) => {
                 let mut atts = Vec::new();
-                collect_attachment_ids(&r.0, &mut atts);
+                collect_attachment_ids(&r, &mut atts);
                 Some(RecordPost {
-                    json: r.0,
+                    json: r,
                     attachments: dedupe_ids(atts),
                 })
             }

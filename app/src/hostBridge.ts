@@ -1,4 +1,10 @@
-import { acp, hostControlApi, isDesktopShell, supervisors } from "./api";
+import {
+  acp,
+  hostControlApi,
+  isDesktopShell,
+  supervisors,
+  type HostOperationStatus,
+} from "./api";
 import type {
   AcpDirListing,
   AcpHostFileContent,
@@ -25,6 +31,7 @@ import type {
   SubagentRunView,
   SupervisorActivityState,
   SupervisorApprovalView,
+  SupervisorConfigCasResult,
   SupervisorLocalConfig,
   SupervisorLocalConfigPatch,
 } from "./types";
@@ -94,26 +101,28 @@ export type HostBridgeEvent =
   | { type: "direct_turn"; session_id: string; turn: AcpTurn };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isDesktopShell()) {
-    throw new Error("仅桌面客户端支持本机宿主直连操作");
+  if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
+    const core = await import("@tauri-apps/api/core");
+    return core.invoke<T>(cmd, args);
   }
-  const core = await import("@tauri-apps/api/core");
-  return core.invoke<T>(cmd, args);
+  throw new Error("仅桌面客户端支持本机宿主直连操作");
 }
 
 export async function listenHostEvents(
   handler: (event: HostBridgeEvent) => void,
 ): Promise<() => void> {
-  if (!isDesktopShell()) return () => {};
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<HostBridgeEvent>("host:event", (ev) => {
-    if (ev.payload && typeof ev.payload.type === "string") {
-      handler(ev.payload);
-    }
-  });
+  if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<HostBridgeEvent>("host:event", (ev) => {
+      if (ev.payload && typeof ev.payload.type === "string") {
+        handler(ev.payload);
+      }
+    });
+  }
+  return () => {};
 }
 
-export const hostBridge = {
+const desktopHostBridge = {
   // ---- Pairing & lifecycle ----
   pairStatus: (): Promise<HostPairStatus> =>
     isDesktopShell()
@@ -226,6 +235,14 @@ export const hostBridge = {
   getSupervisorConfig: () => invoke<SupervisorLocalConfig>("host_get_supervisor_config"),
   setSupervisorConfig: (config: SupervisorLocalConfig) =>
     invoke<SupervisorLocalConfig>("host_set_supervisor_config", { config }),
+  compareAndSwapSupervisorConfig: (
+    expectedVersion: number,
+    config: SupervisorLocalConfig,
+  ) =>
+    invoke<SupervisorConfigCasResult>("host_compare_and_swap_supervisor_config", {
+      expectedVersion,
+      config,
+    }),
 
   listSchedules: (conversationId?: string) =>
     invoke<LocalScheduleView[]>("host_list_schedules", {
@@ -254,6 +271,7 @@ export const hostBridge = {
     replyToId?: string | null;
     attachment?: StagedAttachmentPayload | null;
     replyToPreview?: ReplyPreview | null;
+    aiContext?: import("./types").AiContext | null;
   }) => invoke<{ brain_run_id: string }>("host_supervisor_send_local", args),
 
   stageLocalAttachment: (args: {
@@ -351,10 +369,62 @@ export const hostBridge = {
     invoke<void>("host_direct_permission_reply", { reqId, optionId }),
 };
 
+const WEB_HOST_BRIDGE_STUB = new Proxy({} as typeof desktopHostBridge, {
+  get() {
+    return () => Promise.reject(new Error("仅桌面客户端支持本机宿主直连"));
+  },
+});
+
+export const hostBridge: typeof desktopHostBridge = __IS_DESKTOP_TARGET__
+  ? desktopHostBridge
+  : WEB_HOST_BRIDGE_STUB;
+
 export interface HostControlTarget {
   hostId: string;
   isLocal: boolean;
   supervisorBotId?: string;
+}
+
+export interface RemoteOpWaitOptions {
+  onPending?: (opId: string) => void;
+  pollIntervalMs?: number;
+  maxWaitMs?: number;
+}
+
+function isPendingHostOp<T>(value: unknown): value is HostOperationStatus<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).status === "pending_confirmation" &&
+    typeof (value as Record<string, unknown>).op_id === "string"
+  );
+}
+
+async function awaitRemoteOperation<T>(
+  hostId: string,
+  initial: T | HostOperationStatus<T>,
+  opts?: RemoteOpWaitOptions,
+): Promise<T> {
+  if (!isPendingHostOp<T>(initial)) {
+    return initial as T;
+  }
+  const opId = initial.op_id;
+  opts?.onPending?.(opId);
+  const pollIntervalMs = opts?.pollIntervalMs ?? 1000;
+  const maxWaitMs = opts?.maxWaitMs ?? 65_000;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    const status = await hostControlApi.getOperation<T>(hostId, opId);
+    if (status.status === "completed") {
+      if (status.result != null) return status.result;
+      throw new Error("宿主机操作已完成，但未返回结果");
+    }
+    if (status.status === "rejected" || status.status === "failed") {
+      throw new Error(status.error || "宿主机拒绝或未能完成配置变更");
+    }
+  }
+  throw new Error("等待宿主机桌面端确认超时，请稍后刷新查看最新状态");
 }
 
 /**
@@ -386,10 +456,14 @@ export function createHostControl(target: HostControlTarget) {
 
     listAgents: (): Promise<LocalAgent[]> =>
       useLocal ? hostBridge.listAgents() : hostControlApi.listAgents(hostId),
-    upsertAgent: (
+    upsertAgent: async (
       agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
-    ): Promise<LocalAgent> =>
-      useLocal ? hostBridge.upsertAgent(agent) : hostControlApi.upsertAgent(hostId, agent),
+      opts?: RemoteOpWaitOptions,
+    ): Promise<LocalAgent> => {
+      if (useLocal) return hostBridge.upsertAgent(agent);
+      const res = await hostControlApi.upsertAgent(hostId, agent);
+      return awaitRemoteOperation<LocalAgent>(hostId, res, opts);
+    },
     deleteAgent: (id: string): Promise<void> =>
       useLocal ? hostBridge.deleteAgent(id) : hostControlApi.deleteAgent(hostId, id),
     probeAgent: (args: {
@@ -431,17 +505,19 @@ export function createHostControl(target: HostControlTarget) {
 
     listIdentities: (): Promise<SubagentIdentity[]> =>
       useLocal ? hostBridge.listIdentities() : hostControlApi.listIdentities(hostId),
-    upsertIdentity: (
+    upsertIdentity: async (
       identity: Partial<SubagentIdentity> & {
         name: string;
         profiles: IdentityProfileBinding[];
         permission_policy: AcpPermissionPolicy;
         mode: "read" | "write";
       },
-    ): Promise<SubagentIdentity> =>
-      useLocal
-        ? hostBridge.upsertIdentity(identity)
-        : hostControlApi.upsertIdentity(hostId, identity),
+      opts?: RemoteOpWaitOptions,
+    ): Promise<SubagentIdentity> => {
+      if (useLocal) return hostBridge.upsertIdentity(identity);
+      const res = await hostControlApi.upsertIdentity(hostId, identity);
+      return awaitRemoteOperation<SubagentIdentity>(hostId, res, opts);
+    },
     deleteIdentity: (id: string): Promise<void> =>
       useLocal ? hostBridge.deleteIdentity(id) : hostControlApi.deleteIdentity(hostId, id),
 

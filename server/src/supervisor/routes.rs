@@ -28,6 +28,10 @@ pub fn router() -> Router<SharedState> {
             get(host_get_local_config).put(host_set_local_config),
         )
         .route(
+            "/acp/hosts/{host_id}/operations/{op_id}",
+            get(host_get_operation),
+        )
+        .route(
             "/acp/hosts/{host_id}/local-agents",
             get(host_list_local_agents).post(host_upsert_local_agent),
         )
@@ -138,6 +142,26 @@ fn normalize_display_name(raw: &str) -> AppResult<String> {
     Ok(s.to_string())
 }
 
+fn is_valid_timeout_secs(v: &Value) -> bool {
+    v.as_i64().is_some_and(|t| (10..=3600).contains(&t))
+}
+
+/// 清理历史库中遗留的非整数/越界 `timeout_secs`（如旧版保存的字符串或 `null`），
+/// 避免未提交该字段的无关 PATCH（如改名、改策略、停用）被新校验阻断。
+fn strip_legacy_invalid_timeout_secs(cfg: &Value) -> Value {
+    let Some(obj) = cfg.as_object() else {
+        return cfg.clone();
+    };
+    if let Some(raw) = obj.get("timeout_secs") {
+        if !is_valid_timeout_secs(raw) {
+            let mut cleaned = obj.clone();
+            cleaned.remove("timeout_secs");
+            return Value::Object(cleaned);
+        }
+    }
+    cfg.clone()
+}
+
 fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -> AppResult<()> {
     if !cfg.is_object() {
         return Err(AppError::bad_request("driver_config must be a JSON object"));
@@ -148,12 +172,7 @@ fn validate_driver_config(driver_kind: &str, cfg: &Value, allow_private: bool) -
         }
     }
     if let Some(raw_timeout) = cfg.get("timeout_secs") {
-        let Some(t) = raw_timeout.as_i64() else {
-            return Err(AppError::bad_request(
-                "driver_config.timeout_secs must be an integer in 10..=3600",
-            ));
-        };
-        if !(10..=3600).contains(&t) {
+        if !is_valid_timeout_secs(raw_timeout) {
             return Err(AppError::bad_request(
                 "driver_config.timeout_secs must be an integer in 10..=3600",
             ));
@@ -360,15 +379,14 @@ async fn create_supervisor(
     ))
 }
 
-async fn list_supervisors(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Vec<SupervisorView>>> {
-    let uid = auth::require_user(&st, &headers).await?.id;
+pub(crate) async fn load_supervisors(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<Vec<SupervisorView>> {
     let rows = sqlx::query(
         "SELECT s.bot_user_id, u.username::text AS username, u.display_name,
                 (u.avatar_path IS NOT NULL) AS has_avatar, u.avatar_version,
-                s.host_id, h.name AS host_name, h.online AS host_online,
+                s.host_id, h.name AS host_name, h.online AS host_online, h.grant_version,
                 s.created_by_user_id, s.billing_user_id, s.driver_kind, s.driver_agent_id,
                 s.driver_config, s.trigger_policy, s.allowed_sender_ids, s.notify_conv_ids,
                 s.profile_md, s.profile_version, s.max_parallel_workers, s.max_hop_depth,
@@ -388,13 +406,21 @@ async fn list_supervisors(
     let dms = batch_dm_convs(&st.pool, uid, &bot_ids).await;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
-        let sup = supervisor_row_from_pg(&st, r);
+        let sup = supervisor_row_from_pg(st, r);
         let role_s: String = r.get("my_role");
         let role = HostRole::from_str(&role_s).unwrap_or(HostRole::Viewer);
         let dm = dms.get(&sup.bot_user_id).copied();
         out.push(supervisor_view_for(&sup, role, dm));
     }
-    Ok(Json(out))
+    Ok(out)
+}
+
+async fn list_supervisors(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<SupervisorView>>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    Ok(Json(load_supervisors(&st, uid).await?))
 }
 
 async fn get_supervisor(
@@ -471,13 +497,18 @@ async fn update_supervisor(
         .load(std::sync::atomic::Ordering::Relaxed);
     let driver_config = match req.driver_config {
         Some(patch) => {
-            let merged = merge_driver_config(&cur.driver_config, &patch);
+            if !patch.is_object() {
+                return Err(AppError::bad_request("driver_config must be a JSON object"));
+            }
+            let base = strip_legacy_invalid_timeout_secs(&cur.driver_config);
+            let merged = merge_driver_config(&base, &patch);
             validate_driver_config(&driver_kind, &merged, allow_private)?;
             merged
         }
         None => {
-            validate_driver_config(&driver_kind, &cur.driver_config, allow_private)?;
-            cur.driver_config.clone()
+            let cleaned = strip_legacy_invalid_timeout_secs(&cur.driver_config);
+            validate_driver_config(&driver_kind, &cleaned, allow_private)?;
+            cleaned
         }
     };
     let trigger_policy = match req.trigger_policy {
@@ -1066,6 +1097,65 @@ async fn resolve_approval(
     Ok((StatusCode::OK, Json(appr.for_role(Some(role)))).into_response())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_driver_config_requires_integer_timeout_secs_in_range() {
+        // Omitted timeout_secs is allowed (host falls back to 600s default).
+        assert!(validate_driver_config("acp_cli", &json!({}), false).is_ok());
+
+        // Valid integer boundary and normal values.
+        for valid in [10, 300, 600, 900, 3600] {
+            assert!(
+                validate_driver_config("acp_cli", &json!({ "timeout_secs": valid }), false).is_ok(),
+                "expected {valid} to be accepted"
+            );
+        }
+
+        // Out-of-range integers must be rejected.
+        for oob in [-1, 0, 9, 3601, 99999] {
+            assert!(
+                validate_driver_config("acp_cli", &json!({ "timeout_secs": oob }), false).is_err(),
+                "expected out-of-range {oob} to be rejected"
+            );
+        }
+
+        // Non-integer JSON values (string, float, bool, null, object, array) must be rejected.
+        for bad in [
+            json!("300"),
+            json!("900"),
+            json!(300.5),
+            json!(600.0),
+            json!(true),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(
+                validate_driver_config("acp_cli", &json!({ "timeout_secs": bad }), false).is_err(),
+                "expected non-integer {bad} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_legacy_invalid_timeout_secs_heals_old_values_without_touching_valid_ones() {
+        let legacy_str = json!({ "model": "gpt-4o", "timeout_secs": "300" });
+        let cleaned = strip_legacy_invalid_timeout_secs(&legacy_str);
+        assert_eq!(cleaned, json!({ "model": "gpt-4o" }));
+        assert!(validate_driver_config("acp_cli", &cleaned, false).is_ok());
+
+        let legacy_null = json!({ "model": "gpt-4o", "timeout_secs": null });
+        let cleaned_null = strip_legacy_invalid_timeout_secs(&legacy_null);
+        assert_eq!(cleaned_null, json!({ "model": "gpt-4o" }));
+
+        let valid = json!({ "model": "gpt-4o", "timeout_secs": 420 });
+        assert_eq!(strip_legacy_invalid_timeout_secs(&valid), valid);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Owner-gated live RPC host control plane (agents / profiles / identities /
 // scan-roots / projects / schedules / permission-rules / local-config)
@@ -1127,6 +1217,22 @@ async fn host_set_local_config(
         return Err(AppError::bad_request("config payload must be a JSON object"));
     }
     owner_host_rpc(&st, &headers, host_id, "host_set_supervisor_config", body).await
+}
+
+async fn host_get_operation(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, op_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&op_id, "op_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_get_operation",
+        json!({ "op_id": op_id }),
+    )
+    .await
 }
 
 async fn host_list_local_agents(
@@ -1527,48 +1633,4 @@ async fn cleanup_subagent_worktree(
     )
     .await?;
     Ok(Json(data))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_driver_config_requires_integer_timeout_secs_in_range() {
-        // Omitted timeout_secs is allowed (host falls back to 600s default).
-        assert!(validate_driver_config("acp_cli", &json!({}), false).is_ok());
-
-        // Valid integer boundary and normal values.
-        for valid in [10, 300, 600, 900, 3600] {
-            assert!(
-                validate_driver_config("acp_cli", &json!({ "timeout_secs": valid }), false).is_ok(),
-                "expected {valid} to be accepted"
-            );
-        }
-
-        // Out-of-range integers must be rejected.
-        for oob in [-1, 0, 9, 3601, 99999] {
-            assert!(
-                validate_driver_config("acp_cli", &json!({ "timeout_secs": oob }), false).is_err(),
-                "expected out-of-range {oob} to be rejected"
-            );
-        }
-
-        // Non-integer JSON values (string, float, bool, null, object, array) must be rejected.
-        for bad in [
-            json!("300"),
-            json!("900"),
-            json!(300.5),
-            json!(600.0),
-            json!(true),
-            json!(null),
-            json!([]),
-            json!({}),
-        ] {
-            assert!(
-                validate_driver_config("acp_cli", &json!({ "timeout_secs": bad }), false).is_err(),
-                "expected non-integer {bad} to be rejected"
-            );
-        }
-    }
 }

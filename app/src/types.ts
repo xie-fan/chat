@@ -148,6 +148,18 @@ export interface CreatePollReq {
   client_msg_id?: string;
 }
 
+/** 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主 */
+export interface AiContext {
+  project_id?: string | null;
+  project_name?: string | null;
+  identity_id?: string | null;
+  identity_name?: string | null;
+  model_override?: string | null;
+  thinking_level?: string | null;
+  permission_policy?: "ask" | "auto_read" | "allow_all" | null;
+  referenced_message_ids?: string[];
+}
+
 export interface MessageView {
   id: string;
   conversation_id: string;
@@ -189,6 +201,8 @@ export interface MessageView {
   subagent_refs?: SubagentRefView[] | null;
   /** kind='supervisor_approval' 时的紧凑权限审批条 */
   supervisor_approval?: SupervisorApprovalView | null;
+  /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息） */
+  ai_context?: AiContext | null;
   /** 仅客户端：本地发送/回声绑定用 client_msg_id */
   client_msg_id?: string | null;
   /** 仅客户端：离线主管回复同步状态 */
@@ -197,6 +211,8 @@ export interface MessageView {
   local_only_reason?: string | null;
   /** 仅客户端：乐观消息被服务端永久拒绝的原因（显示失败气泡，可重试/删除） */
   send_error?: string;
+  /** 仅客户端：乐观消息持久化单调排序序号（替代伪造的随机 seq） */
+  localOrder?: number;
 }
 
 // ---------- MF1/MF2 聊天记录（chat_record） ----------
@@ -314,7 +330,7 @@ export interface RequestsView {
 // WS 出站帧
 export type WsOut =
   | { type: "message"; message: MessageView; client_msg_id?: string }
-  | { type: "message_ack"; client_msg_id: string | null; message: MessageView }
+  | { type: "message_ack"; client_msg_id: string | null; request_id?: string | null; message: MessageView }
   | { type: "typing"; conversation_id: string; user: UserPublic }
   | { type: "presence"; user_id: string; online: boolean; last_seen_at: string | null }
   | { type: "presence_init"; online: string[] }
@@ -322,6 +338,7 @@ export type WsOut =
   | {
       type: "sync_messages";
       conversation_id: string;
+      request_id?: string | null;
       messages: MessageView[];
       /** 服务端分页：true 表示缺口未完，需要按新水位继续 sync（旧服务端无此字段→视为 false） */
       has_more?: boolean;
@@ -387,6 +404,8 @@ export type WsOut =
       code: string;
       message: string;
       client_msg_id?: string | null;
+      request_id?: string | null;
+      conversation_id?: string | null;
     };
 
 // ---------- 后台管理 ----------
@@ -611,6 +630,7 @@ export interface AcpHost {
   my_role?: HostRole;
   owner_count?: number;
   is_team?: boolean;
+  grant_version?: number;
   supervisor?: SupervisorBrief | null;
 }
 
@@ -1003,6 +1023,7 @@ export interface SupervisorView {
   host_name: string;
   host_online: boolean;
   my_role: HostRole;
+  grant_version?: number;
   created_by_user_id?: string | null;
   billing_user_id?: string | null;
   driver_kind: SupervisorDriverKind;
@@ -1044,10 +1065,23 @@ export interface SupervisorLocalConfig {
   config_version?: number;
 }
 
+export type SupervisorConfigCasResult =
+  | {
+      status: "updated";
+      config: SupervisorLocalConfig;
+      previous: SupervisorLocalConfig;
+    }
+  | {
+      status: "conflict";
+      current: SupervisorLocalConfig;
+    };
+
 export type SupervisorLocalConfigPatch = Partial<
-  Omit<SupervisorLocalConfig, "config_version">
+  Omit<SupervisorLocalConfig, "config_version" | "api_timeout_secs" | "api_max_steps">
 > & {
   expected_version?: number;
+  api_timeout_secs?: number | null;
+  api_max_steps?: number | null;
 };
 
 export interface LocalAgent {
@@ -1308,4 +1342,28 @@ export interface SupervisorDelegationView {
   error_text?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type BootstrapOptionalSection = "supervisors" | "acp";
+
+/** GET /v1/bootstrap 统一启动与重连响应（acp 仅桌面端带 include_acp=1 时返回；可选板块失败时省略并写入 degraded） */
+export interface BootstrapResponse {
+  me: UserPublic;
+  conversations: ConversationView[];
+  friends: FriendView[];
+  requests: RequestsView;
+  supervisors?: SupervisorView[];
+  acp?: AcpBootstrap;
+  degraded?: BootstrapOptionalSection[];
+}
+
+/** bootstrap.fetch 返回结果：统一接口或降级路径各域独立结算（仅包含成功域） */
+export interface BootstrapResult {
+  me?: UserPublic;
+  conversations?: ConversationView[];
+  friends?: FriendView[];
+  requests?: RequestsView;
+  supervisors?: SupervisorView[];
+  acp?: AcpBootstrap;
+  degraded?: BootstrapOptionalSection[];
 }

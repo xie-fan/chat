@@ -4,7 +4,6 @@ use crate::acp_client;
 use crate::adapters;
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::command;
-use crate::cron::CronExpr;
 use crate::dirs;
 use crate::job_object::{PidRegistry, ProcessJobGuard};
 use crate::permission;
@@ -114,6 +113,22 @@ fn redact_remote_identity(ident: &SubagentIdentity) -> Value {
         obj.insert("custom_mcp_servers".into(), Value::Array(redacted_mcps));
     }
     val
+}
+
+/// Explicit non-secret field allowlist for remote supervisor config RPC responses.
+/// Local-only credentials (e.g. `api_key` or any future secret fields on `SupervisorLocalConfig`)
+/// are intentionally excluded from remote serialization.
+#[derive(Debug, Clone, Serialize)]
+struct PendingHostOperation {
+    op_id: String,
+    kind: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    created_at: String,
+    updated_at: String,
 }
 
 fn redact_remote_stream_event(mut event: Value) -> Value {
@@ -301,6 +316,7 @@ struct PreparedInboxMessage {
     reply_to_id: Option<String>,
     reply_to_preview: Option<QuotedMessagePreview>,
     staged_attachment: Option<StagedAttachment>,
+    ai_context: Option<crate::tools::AiContext>,
     created_at: String,
 }
 
@@ -368,6 +384,7 @@ pub struct HostRuntime {
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     bg_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     grants_awaiting_sync: Arc<std::sync::atomic::AtomicBool>,
+    pending_ops: Arc<Mutex<HashMap<String, PendingHostOperation>>>,
     inbox_ack_blocked_convs: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     inbox_pipeline: Arc<Mutex<InboxPipelineState>>,
     inbox_conn_gen: Arc<std::sync::atomic::AtomicU64>,
@@ -433,6 +450,7 @@ impl HostRuntime {
             task: Arc::new(Mutex::new(None)),
             bg_stop: Arc::new(Mutex::new(None)),
             grants_awaiting_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            pending_ops: Arc::new(Mutex::new(HashMap::new())),
             inbox_ack_blocked_convs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             inbox_pipeline: Arc::new(Mutex::new(InboxPipelineState::default())),
             inbox_conn_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -723,6 +741,32 @@ impl HostRuntime {
         attachment: Option<StagedAttachment>,
         reply_to_preview: Option<QuotedMessagePreview>,
     ) -> Result<String, String> {
+        self.send_local_supervisor_message_with_context(
+            conversation_id,
+            client_msg_id,
+            content,
+            sender_user_id,
+            sender_name,
+            reply_to_id,
+            attachment,
+            reply_to_preview,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_local_supervisor_message_with_context(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        content: &str,
+        sender_user_id: &str,
+        sender_name: &str,
+        reply_to_id: Option<String>,
+        attachment: Option<StagedAttachment>,
+        reply_to_preview: Option<QuotedMessagePreview>,
+        ai_context: Option<crate::tools::AiContext>,
+    ) -> Result<String, String> {
         self.ensure_background_loop();
         let trimmed = content.trim();
         if trimmed.is_empty() && attachment.is_none() {
@@ -799,6 +843,7 @@ impl HostRuntime {
             reply_to_preview: reply_to_preview.clone(),
             attachments,
             extra_subagent_refs: Vec::new(),
+            ai_context: ai_context.and_then(|c| c.sanitize()),
         };
         let request_json = serde_json::to_string(&wakeup_req)
             .map_err(|e| format!("序列化主管唤醒请求失败：{e}"))?;
@@ -1362,6 +1407,7 @@ impl HostRuntime {
             reply_to_id: v["reply_to_id"].as_str().map(str::to_owned),
             reply_to_preview,
             staged_attachment,
+            ai_context: crate::tools::AiContext::from_json_opt(v.get("ai_context")),
             created_at: v["created_at"]
                 .as_str()
                 .map(str::to_owned)
@@ -1569,6 +1615,7 @@ impl HostRuntime {
                     reply_to_preview: msg.reply_to_preview.clone(),
                     attachments: msg.staged_attachment.clone().into_iter().collect(),
                     extra_subagent_refs: Vec::new(),
+                    ai_context: msg.ai_context.clone(),
                 };
                 let request_json = match serde_json::to_string(&wakeup_req) {
                     Ok(s) => s,
@@ -2217,6 +2264,8 @@ impl HostRuntime {
         let rt_appr = self.clone();
         let base_url = auth.server_url.trim_end_matches('/').to_string();
         let host_token = auth.host_token.clone();
+        let base_msgs = base_url.clone();
+        let tok_msgs = host_token.clone();
         let base_del = base_url.clone();
         let tok_del = host_token.clone();
 
@@ -2252,6 +2301,39 @@ impl HostRuntime {
                     let resp = http_client()
                         .get(format!(
                             "{base}/v1/host-runtime/conversations/{conv_id}/recent?limit={limit}"
+                        ))
+                        .bearer_auth(tok)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.json::<Vec<Value>>().await.ok()
+                })
+            })),
+            fetch_messages_by_ids: Some(Arc::new(move |conv_id, ids| {
+                let base = base_msgs.clone();
+                let tok = tok_msgs.clone();
+                Box::pin(async move {
+                    let tok = tok?;
+                    if ids.is_empty() {
+                        return Some(Vec::new());
+                    }
+                    let joined = ids
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .take(20)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if joined.is_empty() {
+                        return Some(Vec::new());
+                    }
+                    let resp = http_client()
+                        .get(format!(
+                            "{base}/v1/host-runtime/conversations/{conv_id}/messages?ids={joined}"
                         ))
                         .bearer_auth(tok)
                         .timeout(Duration::from_secs(5))
@@ -2535,6 +2617,7 @@ impl HostRuntime {
                     reply_to_preview: None,
                     attachments: Vec::new(),
                     extra_subagent_refs: Vec::new(),
+                    ai_context: None,
                 });
             }
             Some("delegation_cancel") => {
@@ -2573,6 +2656,7 @@ impl HostRuntime {
                         reply_to_preview: None,
                         attachments: Vec::new(),
                         extra_subagent_refs: Vec::new(),
+                        ai_context: None,
                     });
                 }
             }
@@ -2701,6 +2785,53 @@ impl HostRuntime {
             return Err("宿主机已关闭云端远程控制（cloud_control_enabled=false），已拒绝远端变更".into());
         }
         Ok(())
+    }
+
+    fn insert_pending_op(&self, kind: &str) -> String {
+        let op_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self.pending_ops.lock().unwrap();
+        if guard.len() >= 100 {
+            let stale: Vec<String> = guard
+                .iter()
+                .filter(|(_, op)| op.status != "pending_confirmation")
+                .map(|(k, _)| k.clone())
+                .take(50)
+                .collect();
+            for k in stale {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(
+            op_id.clone(),
+            PendingHostOperation {
+                op_id: op_id.clone(),
+                kind: kind.to_string(),
+                status: "pending_confirmation".into(),
+                result: None,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        );
+        op_id
+    }
+
+    fn finish_pending_op(
+        ops: &Arc<Mutex<HashMap<String, PendingHostOperation>>>,
+        op_id: &str,
+        status: &str,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        if let Ok(mut guard) = ops.lock() {
+            if let Some(entry) = guard.get_mut(op_id) {
+                entry.status = status.to_string();
+                entry.result = result;
+                entry.error = error;
+                entry.updated_at = Utc::now().to_rfc3339();
+            }
+        }
     }
 
     fn verify_remote_dir_path(&self, raw_path: &str) -> Result<PathBuf, String> {
@@ -3011,6 +3142,21 @@ impl HostRuntime {
                 let ver = self.store.supervisor_config_version();
                 Ok(redact_remote_supervisor_config(&cfg, ver))
             }
+            "host_get_operation" => {
+                let op_id = params["op_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 op_id")?;
+                let op = self
+                    .pending_ops
+                    .lock()
+                    .unwrap()
+                    .get(op_id)
+                    .cloned()
+                    .ok_or_else(|| "未找到对应的异步操作记录（可能已过期或不存在）".to_string())?;
+                Ok(serde_json::to_value(op).unwrap_or_else(|_| json!({})))
+            }
             "host_set_supervisor_config" => {
                 self.require_cloud_control()?;
                 let expected_version = params
@@ -3204,7 +3350,20 @@ impl HostRuntime {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                let existing = self.store.get_agent(&id)?;
+                let existing_snap = self.store.get_agent_snapshot(&id)?;
+                let expected_snapshot: Option<String> =
+                    existing_snap.as_ref().map(|(_, raw)| raw.clone());
+                let existing = existing_snap.map(|(agent, _)| agent);
+                if let Some(exp_updated) = obj
+                    .get("expected_updated_at")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if existing.as_ref().map(|e| e.updated_at.as_str()) != Some(exp_updated) {
+                        return Err("Agent 配置已被其他窗口修改，请重新加载后再保存".into());
+                    }
+                }
 
                 // Write-only secret handling: omitting `env` or passing `null` preserves existing env.
                 let next_env: HashMap<String, String> = match obj.get("env") {
@@ -3233,29 +3392,28 @@ impl HostRuntime {
                         !next_env.is_empty() || !security::is_default_preset_cmd(&preset, &cmd)
                     }
                 };
-                if cmd_or_env_changed {
-                    if self.options.trust_agents
-                        || security::is_agent_config_trusted(&self.store, &preset, &cmd, &next_env)
-                    {
-                        let _ = security::record_trusted_agent_config(&self.store, &cmd, &next_env);
-                    } else if let Some(cb) = self.callbacks() {
-                        security::confirm_config_change(
+                let needs_desktop_confirm = cmd_or_env_changed
+                    && !(self.options.trust_agents
+                        || security::is_agent_config_trusted(
                             &self.store,
-                            Some(cb.as_ref()),
-                            &format!("Remote Agent: {name}"),
+                            &preset,
                             &cmd,
                             &next_env,
-                        )
-                        .await?;
-                    } else {
-                        return Err(
-                            "远端修改自定义启动命令或环境变量需要宿主机启用 --trust-agents 或在桌面端确认"
-                                .into(),
-                        );
+                        ));
+                let confirm_cb = if needs_desktop_confirm {
+                    match self.callbacks() {
+                        Some(cb) => Some(cb),
+                        None => {
+                            return Err(
+                                "远端修改自定义启动命令或环境变量需要宿主机启用 --trust-agents 或在桌面端确认"
+                                    .into(),
+                            );
+                        }
                     }
                 } else {
                     let _ = security::record_trusted_agent_config(&self.store, &cmd, &next_env);
-                }
+                    None
+                };
 
                 let default_model = match obj.get("default_model") {
                     Some(Value::String(s)) => {
@@ -3297,9 +3455,9 @@ impl HostRuntime {
                 let rec = LocalAgent {
                     id,
                     preset,
-                    name,
-                    cmd,
-                    env: next_env,
+                    name: name.clone(),
+                    cmd: cmd.clone(),
+                    env: next_env.clone(),
                     default_model,
                     model_options,
                     supports_mcp,
@@ -3309,7 +3467,65 @@ impl HostRuntime {
                         .unwrap_or_else(|| now.clone()),
                     updated_at: now,
                 };
-                self.store.upsert_agent(&rec)?;
+                if let Some(cb) = confirm_cb {
+                    let op_id = self.insert_pending_op("upsert_agent");
+                    let op_id_bg = op_id.clone();
+                    let ops = self.pending_ops.clone();
+                    let store = self.store.clone();
+                    tokio::spawn(async move {
+                        let label = format!("Remote Agent: {}", rec.name);
+                        match security::confirm_config_change(
+                            &store,
+                            Some(cb.as_ref()),
+                            &label,
+                            &rec.cmd,
+                            &rec.env,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                match store.upsert_agent_checked(&rec, expected_snapshot.as_deref()) {
+                                    Ok(()) => {
+                                        let _ = security::record_trusted_agent_config(
+                                            &store,
+                                            &rec.cmd,
+                                            &rec.env,
+                                        );
+                                        Self::finish_pending_op(
+                                            &ops,
+                                            &op_id_bg,
+                                            "completed",
+                                            Some(redact_remote_agent(&rec)),
+                                            None,
+                                        );
+                                    }
+                                    Err(e) => Self::finish_pending_op(
+                                        &ops,
+                                        &op_id_bg,
+                                        "failed",
+                                        None,
+                                        Some(e),
+                                    ),
+                                }
+                            }
+                            Err(e) => Self::finish_pending_op(
+                                &ops,
+                                &op_id_bg,
+                                "rejected",
+                                None,
+                                Some(e),
+                            ),
+                        }
+                    });
+                    return Ok(json!({
+                        "status": "pending_confirmation",
+                        "op_id": op_id,
+                        "kind": "upsert_agent",
+                        "message": "等待宿主机桌面端安全确认…"
+                    }));
+                }
+                self.store
+                    .upsert_agent_checked(&rec, expected_snapshot.as_deref())?;
                 Ok(redact_remote_agent(&rec))
             }
             "host_delete_agent" => {
@@ -3415,6 +3631,8 @@ impl HostRuntime {
                     builtin_tools: Vec<String>,
                     #[serde(default)]
                     custom_mcp_servers: Vec<CustomMcpServer>,
+                    #[serde(default)]
+                    expected_updated_at: Option<String>,
                 }
                 let mut input: UpsertIdentityInput = serde_json::from_value(raw)
                     .map_err(|e| format!("子代理身份参数无效：{e}"))?;
@@ -3426,7 +3644,21 @@ impl HostRuntime {
                     .id
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                let existing = self.store.get_identity(&id)?;
+                let expected_updated_at = input
+                    .expected_updated_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let existing_snap = self.store.get_identity_snapshot(&id)?;
+                let expected_snapshot: Option<String> =
+                    existing_snap.as_ref().map(|(_, raw)| raw.clone());
+                let existing = existing_snap.map(|(ident, _)| ident);
+                if let Some(exp_updated) = expected_updated_at.as_deref() {
+                    if existing.as_ref().map(|e| e.updated_at.as_str()) != Some(exp_updated) {
+                        return Err("子代理身份配置已被其他窗口修改，请重新加载后再保存".into());
+                    }
+                }
 
                 // Preserve write-only MCP secrets (env/headers) ONLY when the connection target
                 // (name, transport, command, args, url) has not changed, preventing credential
@@ -3469,41 +3701,38 @@ impl HostRuntime {
                     }
                     None => !input.custom_mcp_servers.is_empty(),
                 };
-                if mcp_changed && !input.custom_mcp_servers.is_empty() && !self.options.trust_agents {
-                    let summary = input
-                        .custom_mcp_servers
-                        .iter()
-                        .map(|s| {
-                            if let Some(cmd) = &s.command {
-                                format!("{}: {} {}", s.name, cmd, s.args.join(" "))
-                            } else {
-                                format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
+                let mcp_confirm: Option<(Arc<dyn HostCallbacks>, String)> =
+                    if mcp_changed && !input.custom_mcp_servers.is_empty() && !self.options.trust_agents {
+                        let summary = input
+                            .custom_mcp_servers
+                            .iter()
+                            .map(|s| {
+                                if let Some(cmd) = &s.command {
+                                    format!("{}: {} {}", s.name, cmd, s.args.join(" "))
+                                } else {
+                                    format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        match self.callbacks() {
+                            Some(cb) => Some((cb, summary)),
+                            None => {
+                                return Err(
+                                    "远端修改自定义 MCP 配置需要宿主机启用 --trust-agents 或在桌面端确认"
+                                        .into(),
+                                );
                             }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Some(cb) = self.callbacks() {
-                        security::confirm_config_change(
-                            &self.store,
-                            Some(cb.as_ref()),
-                            &format!("Remote Identity MCP: {name}"),
-                            &summary,
-                            &HashMap::new(),
-                        )
-                        .await?;
+                        }
                     } else {
-                        return Err(
-                            "远端修改自定义 MCP 配置需要宿主机启用 --trust-agents 或在桌面端确认"
-                                .into(),
-                        );
-                    }
-                }
+                        None
+                    };
 
                 let now = Utc::now().to_rfc3339();
                 let id_clone = id.clone();
                 let rec = SubagentIdentity {
                     id,
-                    name,
+                    name: name.clone(),
                     description: input.description.trim().to_string(),
                     agent_id: input.agent_id.filter(|s| !s.trim().is_empty()),
                     model: input.model.trim().to_string(),
@@ -3531,7 +3760,61 @@ impl HostRuntime {
                         .unwrap_or_else(|| now.clone()),
                     updated_at: now,
                 };
-                self.store.upsert_identity(&rec)?;
+                if let Some((cb, summary)) = mcp_confirm {
+                    let op_id = self.insert_pending_op("upsert_identity");
+                    let op_id_bg = op_id.clone();
+                    let ops = self.pending_ops.clone();
+                    let store = self.store.clone();
+                    tokio::spawn(async move {
+                        let label = format!("Remote Identity MCP: {}", rec.name);
+                        match security::confirm_config_change(
+                            &store,
+                            Some(cb.as_ref()),
+                            &label,
+                            &summary,
+                            &HashMap::new(),
+                        )
+                        .await
+                        {
+                            Ok(()) => match store
+                                .upsert_identity_checked(&rec, expected_snapshot.as_deref())
+                            {
+                                Ok(()) => {
+                                    let saved = store.get_identity(&id_clone).ok().flatten().unwrap_or(rec);
+                                    Self::finish_pending_op(
+                                        &ops,
+                                        &op_id_bg,
+                                        "completed",
+                                        Some(redact_remote_identity(&saved)),
+                                        None,
+                                    );
+                                }
+                                Err(e) => Self::finish_pending_op(
+                                    &ops,
+                                    &op_id_bg,
+                                    "failed",
+                                    None,
+                                    Some(e),
+                                ),
+                            },
+                            Err(e) => Self::finish_pending_op(
+                                &ops,
+                                &op_id_bg,
+                                "rejected",
+                                None,
+                                Some(e),
+                            ),
+                        }
+                    });
+                    return Ok(json!({
+                        "status": "pending_confirmation",
+                        "op_id": op_id,
+                        "kind": "upsert_identity",
+                        "message": "等待宿主机桌面端安全确认…"
+                    }));
+                }
+                self.store
+                    .upsert_identity_checked(&rec, expected_snapshot.as_deref())?;
                 let saved = self.store.get_identity(&id_clone)?.unwrap_or(rec);
                 Ok(redact_remote_identity(&saved))
             }
@@ -3696,27 +3979,14 @@ impl HostRuntime {
                 let input: UpsertScheduleInput = serde_json::from_value(raw)
                     .map_err(|e| format!("定时任务参数无效：{e}"))?;
                 let now = Utc::now();
-                let next_run_at = match input.schedule_kind.as_str() {
-                    "cron" => {
-                        let expr = input
-                            .cron_expr
-                            .as_deref()
-                            .ok_or("cron 模式需要 cron_expr")?;
-                        CronExpr::parse(expr)?
-                            .next_after(now)
-                            .ok_or("无法计算下次触发时间")?
-                            .to_rfc3339()
-                    }
-                    "interval" => {
-                        let secs = input.interval_secs.unwrap_or(300).max(30);
-                        (now + chrono::Duration::seconds(secs)).to_rfc3339()
-                    }
-                    "once" => input
-                        .next_run_at
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| (now + chrono::Duration::minutes(5)).to_rfc3339()),
-                    _ => return Err("schedule_kind 仅支持 once / interval / cron".into()),
-                };
+                let (interval_secs, cron_expr, next_run_at) =
+                    crate::cron::normalize_schedule_input(
+                        input.schedule_kind.as_str(),
+                        input.interval_secs,
+                        input.cron_expr.as_deref(),
+                        input.next_run_at.as_deref(),
+                        now,
+                    )?;
                 let now_iso = now.to_rfc3339();
                 let rec = Schedule {
                     id: input
@@ -3726,8 +3996,8 @@ impl HostRuntime {
                     conversation_id: input.conversation_id,
                     name: input.name.trim().to_string(),
                     schedule_kind: input.schedule_kind,
-                    interval_secs: input.interval_secs,
-                    cron_expr: input.cron_expr,
+                    interval_secs,
+                    cron_expr,
                     prompt: input.prompt.trim().to_string(),
                     enabled: input.enabled.unwrap_or(true),
                     max_runs: input.max_runs,
@@ -5800,6 +6070,7 @@ mod tests {
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
             attachments: Vec::new(),
+            ai_context: None,
         };
         assert_eq!(tools.read_only.get_subagent(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
         assert_eq!(tools.read_only.read_subagent_output(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
@@ -7426,6 +7697,7 @@ mod tests {
                 args,
                 String::from_utf8_lossy(&out.stderr)
             );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
         run_git(&repo, &["init", "-b", "main"]);
         run_git(&repo, &["config", "user.email", "test@example.com"]);
@@ -7435,6 +7707,8 @@ mod tests {
         run_git(&repo, &["commit", "-m", "init"]);
         run_git(&repo, &["checkout", "-b", "release"]);
         run_git(&repo, &["checkout", "main"]);
+
+        let original_main = run_git(&repo, &["rev-parse", "refs/heads/main"]);
 
         let wt = crate::worktree::ensure_worktree(&repo, "task-merge-1", Some("main")).unwrap();
         std::fs::write(wt.path.join("feature.txt"), "hello\n").unwrap();
@@ -7477,7 +7751,8 @@ mod tests {
         assert_eq!(res["merged"], true);
         assert_eq!(res["cleaned"], true);
 
-        // Verify repo checked out `release`, contains `feature.txt`, and worktree was removed
+        // Verify merge landed on `release`, main worktree was restored back to `main`,
+        // and the worktree was cleaned up.
         let cur_branch = String::from_utf8_lossy(
             &std::process::Command::new("git")
                 .arg("-C")
@@ -7489,11 +7764,73 @@ mod tests {
         )
         .trim()
         .to_string();
-        assert_eq!(cur_branch, "release");
-        assert!(repo.join("feature.txt").exists());
+        assert_eq!(cur_branch, "main");
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), original_main);
+        assert!(run_git(&repo, &["status", "--porcelain"]).is_empty());
+        assert!(!repo.join("feature.txt").exists());
+        let release_file = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show", "release:feature.txt"])
+            .output()
+            .unwrap();
+        assert!(release_file.status.success());
+        assert_eq!(String::from_utf8_lossy(&release_file.stdout), "hello\n");
         assert!(!wt.path.exists());
         let updated_run = rt.store.get_subagent_run("run-wt-1").unwrap().unwrap();
         assert!(updated_run.worktree_path.is_none());
+
+        // Verify merge conflict on `release` aborts cleanly AND restores `main`
+        run_git(&repo, &["checkout", "release"]);
+        std::fs::write(repo.join("README.md"), "release-edit\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "release edit"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        let wt2 = crate::worktree::ensure_worktree(&repo, "task-merge-conflict", Some("main")).unwrap();
+        std::fs::write(wt2.path.join("README.md"), "wt-conflict-edit\n").unwrap();
+        run_git(&wt2.path, &["add", "."]);
+        run_git(&wt2.path, &["commit", "-m", "wt conflict"]);
+        rt.store
+            .upsert_subagent_run(&crate::store::SubagentRun {
+                id: "run-wt-2".into(),
+                conversation_id: "conv-1".into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                use_worktree: true,
+                worktree_path: Some(wt2.path.to_string_lossy().into_owned()),
+                worktree_branch: Some(wt2.branch.clone()),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let conflict_res = rt
+            .handle_rpc(
+                "subagent_merge_worktree",
+                json!({
+                    "run_id": "run-wt-2",
+                    "target_branch": "release",
+                    "cleanup": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_res["ok"], false);
+        assert_eq!(conflict_res["merged"], false);
+        let after_conflict_branch = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(after_conflict_branch, "main");
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), original_main);
+        assert!(run_git(&repo, &["status", "--porcelain"]).is_empty());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -8385,6 +8722,7 @@ mod tests {
             reply_to_preview: None,
             attachments: Vec::new(),
             extra_subagent_refs: Vec::new(),
+            ai_context: None,
         };
         let req_replied = WakeupRequest {
             conversation_id: "conv-idemp".into(),
@@ -8400,6 +8738,7 @@ mod tests {
             reply_to_preview: None,
             attachments: Vec::new(),
             extra_subagent_refs: Vec::new(),
+            ai_context: None,
         };
 
         // --- Run 1: Normal atomic completion + inject both crash-before-cleanup boundaries ---
@@ -8536,6 +8875,7 @@ mod tests {
                 trigger_kind: "chat_message".into(),
                 host_id: rt1.engine.host_id(),
                 attachments: Vec::new(),
+                ai_context: None,
             };
             let (mid_status, _) = rt1
                 .engine
@@ -8840,6 +9180,7 @@ mod tests {
                 reply_to_preview: None,
                 attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             };
             let req2 = WakeupRequest {
                 conversation_id: "conv-fin-lock".into(),
@@ -8855,6 +9196,7 @@ mod tests {
                 reply_to_preview: None,
                 attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             };
             for (seq, srv_id, wid, req) in [
                 (1i64, "srv-fin-lock-1", &wakeup_id_1, &req1),
@@ -9066,6 +9408,7 @@ mod tests {
                 reply_to_preview: None,
                 attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             };
             rt.store
                 .commit_inbox_message_with_wakeup(
@@ -9504,6 +9847,7 @@ mod tests {
             reply_to_preview: None,
             attachments: Vec::new(),
             extra_subagent_refs: Vec::new(),
+            ai_context: None,
         };
         rt.store
             .commit_inbox_message_with_wakeup(
@@ -9678,6 +10022,7 @@ mod tests {
             reply_to_preview: None,
             attachments: Vec::new(),
             extra_subagent_refs: Vec::new(),
+            ai_context: None,
         };
         rt.store
             .commit_inbox_message_with_wakeup(
@@ -10584,5 +10929,640 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_agent_returns_queryable_pending_operation_for_desktop_confirm() {
+        struct DelayedConfirmCallbacks {
+            approve: bool,
+        }
+        impl HostCallbacks for DelayedConfirmCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, _event: Value) {}
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> futures_util::future::BoxFuture<'static, bool> {
+                let approve = self.approve;
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    approve
+                })
+            }
+            fn request_legacy_ticket(
+                &self,
+            ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-pending-op-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Approved case: RPC returns immediately with pending_confirmation + op_id,
+        //    and polling host_get_operation eventually yields status=completed with redacted agent.
+        rt.set_callbacks(Arc::new(DelayedConfirmCallbacks { approve: true }));
+        let initial = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-confirm-ok",
+                        "preset": "custom",
+                        "name": "Custom Approved",
+                        "cmd": "/usr/local/bin/custom-agent",
+                        "env": { "API_TOKEN": "top-secret" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial["status"], "pending_confirmation");
+        let op_id = initial["op_id"].as_str().unwrap().to_string();
+        assert!(rt.store.get_agent("ag-confirm-ok").unwrap().is_none());
+
+        let mut final_op = json!({});
+        for _ in 0..20 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": op_id }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_op = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(final_op["status"], "completed");
+        assert_eq!(final_op["result"]["id"], "ag-confirm-ok");
+        assert_eq!(final_op["result"]["env"], json!({}));
+        assert_eq!(final_op["result"]["has_env_secrets"], true);
+        assert!(rt.store.get_agent("ag-confirm-ok").unwrap().is_some());
+
+        // 2. Rejected case: polling host_get_operation yields status=rejected and agent is NOT saved.
+        rt.set_callbacks(Arc::new(DelayedConfirmCallbacks { approve: false }));
+        let initial_rej = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-confirm-deny",
+                        "preset": "custom",
+                        "name": "Custom Denied",
+                        "cmd": "/usr/local/bin/denied-agent"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_rej["status"], "pending_confirmation");
+        let op_id_rej = initial_rej["op_id"].as_str().unwrap().to_string();
+
+        let mut final_rej = json!({});
+        for _ in 0..20 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": op_id_rej }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_rej = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(final_rej["status"], "rejected");
+        assert!(final_rej["error"].as_str().is_some());
+        assert!(rt.store.get_agent("ag-confirm-deny").unwrap().is_none());
+
+        // 3. Remote supervisor config response uses explicit allowlist
+        let cfg_res = rt
+            .handle_rpc("host_get_supervisor_config", json!({}))
+            .await
+            .unwrap();
+        let cfg_obj = cfg_res.as_object().unwrap();
+        let expected_fields = std::collections::BTreeSet::from([
+            "agent_id",
+            "allowed_global_mcp_prefixes",
+            "api_base_url",
+            "api_max_steps",
+            "api_timeout_secs",
+            "approval_timeout_secs",
+            "config_version",
+            "driver_kind",
+            "has_api_key",
+            "isolate_default_customizations",
+            "max_blocked_tool_calls",
+            "max_parallel_subagents",
+            "model",
+            "profile_md",
+            "thinking_level",
+            "warm_max_turns",
+            "warm_ttl_secs",
+        ]);
+        let actual_fields: std::collections::BTreeSet<_> =
+            cfg_obj.keys().map(String::as_str).collect();
+        assert_eq!(actual_fields, expected_fields);
+        assert!(!cfg_obj.contains_key("api_key"));
+        assert_eq!(cfg_res["has_api_key"], false);
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_async_confirm_rejects_stale_overwrite_on_concurrent_update() {
+        struct GateConfirmCallbacks {
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl HostCallbacks for GateConfirmCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, _event: Value) {}
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> futures_util::future::BoxFuture<'static, bool> {
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    notify.notified().await;
+                    true
+                })
+            }
+            fn request_legacy_ticket(
+                &self,
+            ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-confirm-cas-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(
+            dir.clone(),
+            HostRuntimeOptions {
+                trust_agents: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let agent_notify = Arc::new(tokio::sync::Notify::new());
+        rt.set_callbacks(Arc::new(GateConfirmCallbacks {
+            notify: agent_notify.clone(),
+        }));
+
+        // Seed existing agent
+        let now = Utc::now().to_rfc3339();
+        rt.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-cas".into(),
+                preset: "claude".into(),
+                name: "Initial Agent".into(),
+                cmd: "claude".into(),
+                env: HashMap::new(),
+                default_model: Some("sonnet".into()),
+                model_options: vec!["sonnet".into()],
+                supports_mcp: true,
+                supports_supervisor: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        // Window A starts a custom cmd change requiring desktop confirmation
+        let pending = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-cas",
+                        "preset": "custom",
+                        "name": "Stale Window A",
+                        "cmd": "/usr/local/bin/stale-agent",
+                        "env": { "TOKEN": "window-a" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending["status"], "pending_confirmation");
+        let op_id = pending["op_id"].as_str().unwrap().to_string();
+
+        // While Window A awaits confirmation, Window B saves a newer version of the same agent
+        let mut newer_agent = rt.store.get_agent("ag-cas").unwrap().unwrap();
+        newer_agent.name = "Newer Window B".into();
+        newer_agent.default_model = Some("opus".into());
+        newer_agent.updated_at = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        rt.store.upsert_agent(&newer_agent).unwrap();
+
+        // Now approve Window A's confirmation
+        agent_notify.notify_one();
+
+        let mut final_op = json!({});
+        for _ in 0..40 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": op_id }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_op = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(final_op["status"], "failed");
+        assert!(
+            final_op["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新加载"),
+            "expected reload conflict error, got: {final_op}"
+        );
+        // Newer config from Window B must remain intact
+        let stored_agent = rt.store.get_agent("ag-cas").unwrap().unwrap();
+        assert_eq!(stored_agent.name, "Newer Window B");
+        assert_eq!(stored_agent.default_model.as_deref(), Some("opus"));
+        assert_eq!(stored_agent.cmd, "claude");
+
+        // Same atomic version check for host_upsert_identity
+        rt.store
+            .upsert_model_profile(&ModelProfile {
+                id: "prof-cas".into(),
+                name: "Primary".into(),
+                description: String::new(),
+                agent_id: "ag-cas".into(),
+                model: "opus".into(),
+                thinking_level: "medium".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-cas".into(),
+                name: "Initial Identity".into(),
+                description: "v1".into(),
+                agent_id: Some("ag-cas".into()),
+                model: "opus".into(),
+                thinking_level: "medium".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "prof-cas".into(),
+                    preference: String::new(),
+                }],
+                permission_policy: "auto_read".into(),
+                mode: "read".into(),
+                use_worktree: false,
+                system_prompt: String::new(),
+                builtin_tools: vec![],
+                custom_mcp_servers: vec![],
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        let id_notify = Arc::new(tokio::sync::Notify::new());
+        rt.set_callbacks(Arc::new(GateConfirmCallbacks {
+            notify: id_notify.clone(),
+        }));
+
+        let pending_id = rt
+            .handle_rpc(
+                "host_upsert_identity",
+                json!({
+                    "identity": {
+                        "id": "id-cas",
+                        "name": "Stale Identity A",
+                        "description": "from-a",
+                        "profiles": [{ "profile_id": "prof-cas", "preference": "" }],
+                        "custom_mcp_servers": [{
+                            "name": "mcp-a",
+                            "transport": "stdio",
+                            "command": "npx",
+                            "args": ["-y", "demo-mcp"]
+                        }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_id["status"], "pending_confirmation");
+        let id_op_id = pending_id["op_id"].as_str().unwrap().to_string();
+
+        // Concurrent update from Window B
+        let mut newer_ident = rt.store.get_identity("id-cas").unwrap().unwrap();
+        newer_ident.name = "Newer Identity B".into();
+        newer_ident.description = "from-b".into();
+        newer_ident.updated_at = (Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        rt.store.upsert_identity(&newer_ident).unwrap();
+
+        id_notify.notify_one();
+
+        let mut final_id_op = json!({});
+        for _ in 0..40 {
+            let op = rt
+                .handle_rpc("host_get_operation", json!({ "op_id": id_op_id }))
+                .await
+                .unwrap();
+            if op["status"] != "pending_confirmation" {
+                final_id_op = op;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(final_id_op["status"], "failed");
+        assert!(
+            final_id_op["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新加载"),
+            "expected identity reload conflict error, got: {final_id_op}"
+        );
+        let stored_ident = rt.store.get_identity("id-cas").unwrap().unwrap();
+        assert_eq!(stored_ident.name, "Newer Identity B");
+        assert_eq!(stored_ident.description, "from-b");
+        assert!(stored_ident.custom_mcp_servers.is_empty());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_schedule_matches_local_60s_to_30d_normalization() {
+        let dir = std::env::temp_dir().join(format!("chat-sched-norm-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        let now = Utc::now();
+
+        // Out-of-range intervals (including 30..59s and >30d) must be rejected identically
+        // by both local normalize_schedule_input and remote host_upsert_schedule RPC.
+        for bad in [
+            0_i64,
+            29,
+            30,
+            45,
+            59,
+            crate::cron::MAX_SCHEDULE_INTERVAL_SECS + 1,
+        ] {
+            let local_err =
+                crate::cron::normalize_schedule_input("interval", Some(bad), None, None, now)
+                    .expect_err("local normalizer must reject out-of-range interval");
+            let remote_err = rt
+                .handle_rpc(
+                    "host_upsert_schedule",
+                    json!({
+                        "schedule": {
+                            "conversation_id": "conv-1",
+                            "name": "Bad Interval",
+                            "schedule_kind": "interval",
+                            "interval_secs": bad,
+                            "prompt": "ping"
+                        }
+                    }),
+                )
+                .await
+                .expect_err("remote RPC must reject out-of-range interval");
+            assert!(local_err.contains("60"), "local_err={local_err}");
+            assert_eq!(remote_err, local_err);
+        }
+
+        // Valid lower bound (60s), default None (300s), and upper bound (30d) succeed and persist normalized interval_secs
+        let min_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Min 60s",
+                        "schedule_kind": "interval",
+                        "interval_secs": 60,
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(min_sched["interval_secs"], 60);
+        assert!(min_sched["cron_expr"].is_null());
+
+        let def_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Default 300s",
+                        "schedule_kind": "interval",
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(def_sched["interval_secs"], 300);
+
+        let max_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Max 30d",
+                        "schedule_kind": "interval",
+                        "interval_secs": crate::cron::MAX_SCHEDULE_INTERVAL_SECS,
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            max_sched["interval_secs"],
+            crate::cron::MAX_SCHEDULE_INTERVAL_SECS
+        );
+
+        // Non-interval schedules clear stray interval_secs
+        let cron_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Cron Clean",
+                        "schedule_kind": "cron",
+                        "interval_secs": 45,
+                        "cron_expr": "  */5 * * * *  ",
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(cron_sched["interval_secs"].is_null());
+        assert_eq!(cron_sched["cron_expr"], "*/5 * * * *");
+
+        let once_sched = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "conversation_id": "conv-1",
+                        "name": "Once Clean",
+                        "schedule_kind": "once",
+                        "interval_secs": 45,
+                        "cron_expr": "*/5 * * * *",
+                        "prompt": "ping"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(once_sched["interval_secs"].is_null());
+        assert!(once_sched["cron_expr"].is_null());
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ai_context_and_media_survive_local_and_inbox_wakeup_persistence() {
+        use crate::supervisor_engine::EngineBridge;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), HostRuntimeOptions::default())
+            .unwrap();
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        // Keep both turns in their pre-driver reference lookup. This also exercises
+        // the cancellable startup path without any model, host, or network service.
+        let (fetch_tx, mut fetch_rx) = mpsc::channel(2);
+        rt.engine.set_bridge(EngineBridge {
+            fetch_messages_by_ids: Some(Arc::new(move |conv_id, ids| {
+                let tx = fetch_tx.clone();
+                Box::pin(async move {
+                    tx.send((conv_id, ids)).await.unwrap();
+                    std::future::pending::<Option<Vec<Value>>>().await
+                })
+            })),
+            ..Default::default()
+        });
+
+        let quote = json!({
+            "message_id": "old-message",
+            "seq": 1,
+            "sender_name": "Alice",
+            "excerpt": "背景资料",
+            "kind": "text",
+            "deleted": false
+        });
+        let ai_context = json!({
+            "project_name": "chat-app",
+            "permission_policy": "ask",
+            "referenced_message_ids": [" old-message ", "old-message"]
+        });
+        let attachment = rt.stage_local_attachment("note.txt", "text/plain", b"note").unwrap();
+        let local_run_id = rt
+            .send_local_supervisor_message_with_context(
+                "local-conv",
+                "local-msg",
+                "",
+                "u1",
+                "Alice",
+                Some("old-message".into()),
+                Some(attachment),
+                serde_json::from_value(quote.clone()).unwrap(),
+                crate::tools::AiContext::from_json_opt(Some(&ai_context)),
+            )
+            .unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "remote-conv",
+                "conv_type": "group",
+                "message_id": "new-remote-msg",
+                "seq": 2,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "sender_host_role": "owner",
+                "content": "总结资料",
+                "reply_to_id": "old-message",
+                "reply_to_preview": quote,
+                "ai_context": ai_context,
+            }),
+            out_tx,
+        );
+
+        let (mut fetched, ack) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut fetched = Vec::new();
+            for _ in 0..2 {
+                let (conv_id, ids) = fetch_rx.recv().await.unwrap();
+                assert_eq!(ids, vec!["old-message"]);
+                fetched.push(conv_id);
+            }
+            (fetched, out_rx.recv().await.unwrap())
+        })
+        .await
+        .expect("both wakeups should resolve references and inbox should ACK durable enqueue");
+        fetched.sort();
+        assert_eq!(fetched, vec!["local-conv", "remote-conv"]);
+        assert_eq!(ack["type"], "supervisor_inbox_ack");
+        assert_eq!(ack["conversation_id"], "remote-conv");
+        assert_eq!(ack["seq"], 2);
+
+        let pending = rt.store.list_pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 2);
+        for item in pending {
+            let wakeup: WakeupRequest = serde_json::from_str(&item.request_json).unwrap();
+            let context = wakeup.ai_context.unwrap();
+            assert_eq!(context.project_name.as_deref(), Some("chat-app"));
+            assert_eq!(context.permission_policy.as_deref(), Some("ask"));
+            assert_eq!(context.referenced_message_ids, vec!["old-message"]);
+            assert_eq!(wakeup.reply_to_preview.unwrap().excerpt, "背景资料");
+            if item.id == local_run_id {
+                assert_eq!(wakeup.attachments[0].file_name, "note.txt");
+                assert!(wakeup.content.is_empty());
+            } else {
+                assert_eq!(wakeup.source_server_msg_id.as_deref(), Some("new-remote-msg"));
+            }
+        }
+
+        // The merged reference lookup cannot delay desktop shutdown or consume
+        // pending wakeups that still need to be recovered on the next start.
+        tokio::time::timeout(Duration::from_secs(1), rt.shutdown_all())
+            .await
+            .expect("shutdown must not wait for hanging reference lookup");
+        assert_eq!(rt.store.list_pending_wakeups().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ai_context_deserialization_handles_valid_and_malformed_payloads() {
+        let valid = json!({
+            "project_id": "p1",
+            "project_name": "chat-app",
+            "identity_id": "id1",
+            "model_override": "claude-3.7-sonnet",
+            "thinking_level": "high",
+            "permission_policy": "auto_read",
+            "referenced_message_ids": ["m1", "m2"]
+        });
+        let parsed: Option<crate::tools::AiContext> =
+            serde_json::from_value(valid).ok();
+        let ctx = parsed.expect("valid ai_context should parse");
+        assert_eq!(ctx.project_id.as_deref(), Some("p1"));
+        assert_eq!(ctx.model_override.as_deref(), Some("claude-3.7-sonnet"));
+        assert_eq!(ctx.referenced_message_ids, vec!["m1", "m2"]);
+
+        // Malformed ai_context (e.g. unexpected scalar or wrong field type) safely falls back to None
+        let malformed = json!({ "referenced_message_ids": "not-an-array" });
+        let parsed_bad: Option<crate::tools::AiContext> =
+            serde_json::from_value(malformed).ok();
+        assert!(parsed_bad.is_none());
     }
 }

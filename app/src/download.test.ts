@@ -5,6 +5,7 @@ import { getState, setState } from "./store";
 import type { AttachmentView } from "./types";
 // 入口接线校验用源码（C6：所有下载入口必须共用 saveAttachment）
 import chatView from "./ui/chat/ChatView.tsx?raw";
+import chatOverlays from "./ui/chat/ChatOverlays.tsx?raw";
 import convMedia from "./ui/chat/ConvMedia.tsx?raw";
 
 // ===== MM4：saveAttachment 平台分发 + 全入口共用 =====
@@ -88,13 +89,14 @@ describe("saveAttachment：平台分发", () => {
 // C6：所有下载入口（消息菜单/动作面板、预览工具栏、文件与图片面板）必须走同一个 helper
 describe("saveAttachment：全入口共用", () => {
   it("ChatView：菜单/动作面板 dispatch 与 viewer-download 均调 saveAttachment", () => {
-    expect(chatView).toContain('from "../../download"');
+    const chatSrc = `${chatView}\n${chatOverlays}`;
+    expect(chatSrc).toContain('from "../../download"');
     // 消息菜单 & 动作面板共用同一个 dispatch
-    expect(chatView).toContain("saveAttachment(m.attachment)");
+    expect(chatSrc).toContain("saveAttachment(m.attachment)");
     // 预览/查看器工具栏
-    expect(chatView).toContain("saveAttachment(preview.att)");
+    expect(chatSrc).toContain("saveAttachment(preview.att)");
     // 不再保留 <a download> 老路径
-    expect(chatView).not.toContain('document.createElement("a")');
+    expect(chatSrc).not.toContain('document.createElement("a")');
   });
 
   it("ConvMedia：文件列表行内下载调 saveAttachment，不再是 <a download>", () => {

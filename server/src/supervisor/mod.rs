@@ -4,7 +4,7 @@ pub mod host_api;
 pub mod relay;
 pub mod routes;
 
-use crate::acp::authz::{self, HostRole};
+use crate::acp::authz::HostRole;
 use crate::error::{AppError, AppResult};
 use crate::model::{MessageView, WsOut};
 use crate::state::{ConnMsg, SharedState};
@@ -175,6 +175,8 @@ pub struct SupervisorView {
     pub host_name: String,
     pub host_online: bool,
     pub my_role: String,
+    #[serde(default)]
+    pub grant_version: i64,
     pub created_by_user_id: Option<Uuid>,
     pub billing_user_id: Option<Uuid>,
     pub driver_kind: String,
@@ -203,6 +205,7 @@ pub struct SupervisorRow {
     pub host_id: Uuid,
     pub host_name: String,
     pub host_online: bool,
+    pub grant_version: i64,
     pub created_by_user_id: Option<Uuid>,
     pub billing_user_id: Option<Uuid>,
     pub driver_kind: String,
@@ -420,6 +423,7 @@ pub fn supervisor_row_from_pg(st: &SharedState, r: &PgRow) -> SupervisorRow {
         host_id,
         host_name: r.get("host_name"),
         host_online,
+        grant_version: r.try_get("grant_version").unwrap_or(0),
         created_by_user_id: r.get("created_by_user_id"),
         billing_user_id: r.get("billing_user_id"),
         driver_kind: r.get("driver_kind"),
@@ -441,7 +445,7 @@ pub fn supervisor_row_from_pg(st: &SharedState, r: &PgRow) -> SupervisorRow {
 const SUP_SELECT: &str = "\
     SELECT s.bot_user_id, u.username::text AS username, u.display_name,
            (u.avatar_path IS NOT NULL) AS has_avatar, u.avatar_version,
-           s.host_id, h.name AS host_name, h.online AS host_online,
+           s.host_id, h.name AS host_name, h.online AS host_online, h.grant_version,
            s.created_by_user_id, s.billing_user_id, s.driver_kind, s.driver_agent_id,
            s.driver_config, s.trigger_policy, s.allowed_sender_ids, s.notify_conv_ids,
            s.profile_md, s.profile_version, s.max_parallel_workers, s.max_hop_depth,
@@ -500,6 +504,7 @@ pub fn supervisor_view_for(
         host_name: row.host_name.clone(),
         host_online: row.host_online,
         my_role: role.as_str().to_string(),
+        grant_version: row.grant_version,
         created_by_user_id: row.created_by_user_id,
         billing_user_id: row.billing_user_id,
         driver_kind: row.driver_kind.clone(),
@@ -536,25 +541,63 @@ pub async fn load_supervisor_view(
     viewer_uid: Uuid,
     bot_user_id: Uuid,
 ) -> AppResult<SupervisorView> {
-    let row = load_supervisor_row(st, bot_user_id).await?;
-    let role =
-        authz::require_host_role(&st.pool, viewer_uid, row.host_id, HostRole::Viewer).await?;
-    let dm = find_dm_conv(&st.pool, viewer_uid, row.bot_user_id).await;
-    Ok(supervisor_view_for(&row, role, dm))
+    let row = sqlx::query(
+        "SELECT s.bot_user_id, u.username::text AS username, u.display_name,
+                (u.avatar_path IS NOT NULL) AS has_avatar, u.avatar_version,
+                s.host_id, h.name AS host_name, h.online AS host_online, h.grant_version,
+                s.created_by_user_id, s.billing_user_id, s.driver_kind, s.driver_agent_id,
+                s.driver_config, s.trigger_policy, s.allowed_sender_ids, s.notify_conv_ids,
+                s.profile_md, s.profile_version, s.max_parallel_workers, s.max_hop_depth,
+                COALESCE(s.disabled_at, u.disabled_at) AS disabled_at,
+                s.created_at, s.updated_at, g.role AS my_role
+           FROM supervisors s
+           JOIN users u ON u.id = s.bot_user_id
+           JOIN acp_hosts h ON h.id = s.host_id
+           JOIN acp_host_grants g ON g.host_id = s.host_id AND g.user_id = $2
+           JOIN users vu ON vu.id = g.user_id AND vu.disabled_at IS NULL
+          WHERE s.bot_user_id = $1",
+    )
+    .bind(bot_user_id)
+    .bind(viewer_uid)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("supervisor not found"))?;
+    let sup = supervisor_row_from_pg(st, &row);
+    let role_s: String = row.get("my_role");
+    let role = HostRole::from_str(&role_s).unwrap_or(HostRole::Viewer);
+    let dm = find_dm_conv(&st.pool, viewer_uid, sup.bot_user_id).await;
+    Ok(supervisor_view_for(&sup, role, dm))
 }
 
 pub async fn broadcast_supervisor_upserted(st: &SharedState, bot_user_id: Uuid) {
-    let Ok(row) = load_supervisor_row(st, bot_user_id).await else {
+    let Ok(mut tx) = st.pool.begin().await else {
         return;
     };
+    if sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let sql = format!("{SUP_SELECT} WHERE s.bot_user_id = $1");
+    let Ok(Some(pg_row)) = sqlx::query(&sql)
+        .bind(bot_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+    else {
+        return;
+    };
+    let row = supervisor_row_from_pg(st, &pg_row);
     let rows = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT g.user_id, g.role FROM acp_host_grants g JOIN users u ON u.id = g.user_id
           WHERE g.host_id = $1 AND u.disabled_at IS NULL",
     )
     .bind(row.host_id)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *tx)
     .await
     .unwrap_or_default();
+    let _ = tx.commit().await;
     for (uid, role_s) in rows {
         let role = HostRole::from_str(&role_s).unwrap_or(HostRole::Viewer);
         let dm = find_dm_conv(&st.pool, uid, row.bot_user_id).await;

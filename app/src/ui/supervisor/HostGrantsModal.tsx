@@ -1,11 +1,24 @@
-import { useCallback, useEffect, useState } from "react";
-import { acp, ApiError, auth } from "../../api";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { acp, ApiError, auth, session } from "../../api";
 import { useShallow } from "zustand/react/shallow";
-import { setState, useAppStore } from "../../store";
+import { getState, resolveEffectiveHostRoleInfo, useAppStore } from "../../store";
 import type { AcpHost, HostGrantView, HostRole, UserPublic } from "../../types";
+import {
+  applyLocalHostGrantsPatch,
+  beginHostGrantMutation,
+  getHostGrantEventGen,
+  getHostGrantFetchGen,
+  hasCurrentFullHostGrants,
+  refreshHostGrants,
+} from "../../ws";
 import Avatar from "../Avatar";
+import ModalDialog from "../ModalDialog";
 import { SearchIcon, TrashIcon, XIcon } from "../icons";
 import { hostRoleLabel, hostRoleRank } from "./supervisorMeta";
+
+const cx = bindStyles(styles);
 
 function formatGrantError(e: unknown, fallback: string): string {
   if (e instanceof ApiError && e.status === 409 && e.code === "last_owner") {
@@ -21,48 +34,92 @@ export default function HostGrantsModal({
   host: AcpHost;
   onClose: () => void;
 }) {
-  const { hostGrants, meId } = useAppStore(
-    useShallow((s) => ({
-      hostGrants: s.hostGrants[host.id],
-      meId: s.me?.id,
-    })),
+  const titleId = useId();
+  const { rawGrants, meId, storeHost } = useAppStore(useShallow((s) => ({
+    rawGrants: s.hostGrants[host.id],
+    meId: s.me?.id,
+    storeHost: s.acpHosts.find((x) => x.id === host.id) ?? null,
+  })));
+  const grants: HostGrantView[] = rawGrants ?? [];
+  const liveHost = storeHost ?? host;
+  const accessTrackRef = useRef({
+    hostId: host.id,
+    sawHostInStore: Boolean(storeHost),
+    sawRole: Boolean(liveHost.my_role),
+  });
+  if (accessTrackRef.current.hostId !== host.id) {
+    accessTrackRef.current = {
+      hostId: host.id,
+      sawHostInStore: Boolean(storeHost),
+      sawRole: Boolean(liveHost.my_role),
+    };
+  } else {
+    if (storeHost) accessTrackRef.current.sawHostInStore = true;
+    if (liveHost.my_role) accessTrackRef.current.sawRole = true;
+  }
+  const hostRemovedFromStore = accessTrackRef.current.sawHostInStore && !storeHost;
+  const {
+    role: effectiveRole,
+    version: bestVersion,
+    grantsKnown,
+    pairedGrantsVer,
+    myGrantRole,
+  } = useAppStore(useShallow((s) => resolveEffectiveHostRoleInfo(s, host)));
+  const grantsCanJudgeAccess =
+    !effectiveRole ||
+    (pairedGrantsVer !== null && (bestVersion === null || pairedGrantsVer >= bestVersion));
+  const grantsOmitMe = Boolean(
+    grantsKnown && grantsCanJudgeAccess && myGrantRole === undefined,
   );
-  const grants: HostGrantView[] = hostGrants ?? [];
-  const isOwner = hostRoleRank(host.my_role) >= 3;
+  const protocolConfirmedNoRole =
+    !effectiveRole &&
+    (bestVersion !== null ||
+      liveHost.owner_count !== undefined ||
+      liveHost.is_team !== undefined ||
+      accessTrackRef.current.sawRole);
+  const isAccessRevoked = hostRemovedFromStore || grantsOmitMe || protocolConfirmedNoRole;
+  const isOwner = !isAccessRevoked && hostRoleRank(effectiveRole) >= 3;
 
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [searchErr, setSearchErr] = useState("");
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<UserPublic[] | null>(null);
   const [newRole, setNewRole] = useState<HostRole>("operator");
+  const errSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const opSeqRef = useRef(0);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const showErr = useCallback((msg: string): number => {
+    const seq = ++errSeqRef.current;
+    setErr(msg);
+    return seq;
+  }, []);
 
   const loadGrants = useCallback(async () => {
     setLoading(true);
-    setErr("");
+    const errSeq = showErr("");
     try {
-      const list = await acp.listGrants(host.id);
-      setState((cur) => ({
-        hostGrants: { ...cur.hostGrants, [host.id]: list },
-      }));
+      const res = await refreshHostGrants(host.id);
+      if (res === null && getState().hostGrants[host.id] === undefined && errSeq === errSeqRef.current) {
+        setErr("未能同步到最新授权列表，请重试");
+      }
     } catch (e) {
-      setErr(formatGrantError(e, "加载授权成员失败"));
+      if (errSeq === errSeqRef.current) {
+        setErr(formatGrantError(e, "加载授权成员失败"));
+      }
     } finally {
       setLoading(false);
     }
-  }, [host.id]);
+  }, [host.id, showErr]);
+
+  useEffect(() => {
+    if (isAccessRevoked) {
+      onClose();
+    }
+  }, [isAccessRevoked, onClose]);
 
   useEffect(() => {
     void loadGrants();
@@ -70,112 +127,242 @@ export default function HostGrantsModal({
 
   const runSearch = async () => {
     const kw = q.trim();
+    const searchSeq = ++searchSeqRef.current;
     setCandidates(null);
-    if (!kw) return;
+    setSearchErr("");
+    if (!kw) {
+      setSearching(false);
+      return;
+    }
     setSearching(true);
-    setErr("");
     try {
       const rows = await auth.searchUser(kw);
+      if (searchSeq !== searchSeqRef.current) return;
       const existing = new Set(grants.map((g) => g.user.id));
       setCandidates(
         rows.filter((u) => !u.is_bot && u.account_kind !== "supervisor" && !existing.has(u.id)),
       );
     } catch (e) {
-      setErr(formatGrantError(e, "搜索用户失败"));
+      if (searchSeq === searchSeqRef.current) {
+        setSearchErr(formatGrantError(e, "搜索用户失败"));
+      }
     } finally {
-      setSearching(false);
+      if (searchSeq === searchSeqRef.current) {
+        setSearching(false);
+      }
+    }
+  };
+
+  const settlePatchRefresh = async (
+    syncPromise: Promise<HostGrantView[] | null> | null,
+    actionDoneText: string,
+  ) => {
+    if (!syncPromise) return;
+    const errSeq = errSeqRef.current;
+    try {
+      const synced = await syncPromise;
+      if (errSeq !== errSeqRef.current) return;
+      if (synced === null && !hasCurrentFullHostGrants(host.id)) {
+        setErr(`${actionDoneText}，但未能同步最新授权列表，请重试`);
+      }
+    } catch (e) {
+      if (errSeq !== errSeqRef.current) return;
+      if (!hasCurrentFullHostGrants(host.id)) {
+        setErr(`${actionDoneText}，但同步最新授权列表失败：${formatGrantError(e, "请重试")}`);
+      }
+    }
+  };
+
+  const settleFailureRefresh = async (
+    syncPromise: Promise<HostGrantView[] | null> | null,
+    baseErr: string,
+  ) => {
+    const errSeq = showErr(baseErr);
+    if (!syncPromise) return;
+    try {
+      const synced = await syncPromise;
+      if (errSeq !== errSeqRef.current) return;
+      if (synced === null && !hasCurrentFullHostGrants(host.id)) {
+        setErr(`${baseErr}；未能同步最新授权列表，请重试`);
+      }
+    } catch (re) {
+      if (errSeq !== errSeqRef.current) return;
+      if (!hasCurrentFullHostGrants(host.id)) {
+        setErr(`${baseErr}；同步最新授权列表失败：${formatGrantError(re, "请重试")}`);
+      }
     }
   };
 
   const addMember = async (user: UserPublic) => {
+    const opSeq = ++opSeqRef.current;
     setBusyId(user.id);
-    setErr("");
+    showErr("");
+    const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeFetchGen = getHostGrantFetchGen(host.id);
+    const beforeSess = session();
+    const endMutation = beginHostGrantMutation(host.id);
+    let failRefreshPromise: Promise<HostGrantView[] | null> | null = null;
     try {
-      const added = await acp.upsertGrant(host.id, user.id, newRole);
-      setState((cur) => {
-        const prev = cur.hostGrants[host.id] ?? [];
-        const next = [...prev.filter((g) => g.user.id !== user.id), added];
-        return { hostGrants: { ...cur.hostGrants, [host.id]: next } };
-      });
+      let added: HostGrantView;
+      let version: number | null;
+      try {
+        ({ grant: added, version } = await acp.upsertGrantWithVersion(host.id, user.id, newRole));
+      } catch (e) {
+        endMutation({
+          reconcile: true,
+          onRefresh: (p) => {
+            failRefreshPromise = p;
+          },
+        });
+        throw e;
+      }
+      endMutation({ reconcile: false });
+      let syncPromise: Promise<HostGrantView[] | null> | null = null;
+      applyLocalHostGrantsPatch(
+        host.id,
+        beforeEvGen,
+        beforeSess,
+        (prev) => [...prev.filter((g) => g.user.id !== user.id), added],
+        {
+          version,
+          beforeFetchGen,
+          targetUserId: user.id,
+          onRefresh: (p) => {
+            syncPromise = p;
+          },
+        },
+      );
       setCandidates((prev) => prev?.filter((u) => u.id !== user.id) ?? null);
+      await settlePatchRefresh(syncPromise, "已添加成员授权");
     } catch (e) {
-      setErr(formatGrantError(e, "添加授权失败"));
+      await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "添加授权失败"));
     } finally {
-      setBusyId(null);
+      endMutation({ reconcile: true });
+      setBusyId((cur) => (opSeq === opSeqRef.current && cur === user.id ? null : cur));
     }
   };
 
   const changeRole = async (userId: string, role: HostRole) => {
+    const opSeq = ++opSeqRef.current;
     setBusyId(userId);
-    setErr("");
+    showErr("");
+    const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeFetchGen = getHostGrantFetchGen(host.id);
+    const beforeSess = session();
+    const endMutation = beginHostGrantMutation(host.id);
+    let failRefreshPromise: Promise<HostGrantView[] | null> | null = null;
     try {
-      const updated = await acp.upsertGrant(host.id, userId, role);
-      setState((cur) => {
-        const prev = cur.hostGrants[host.id] ?? [];
-        const next = prev.map((g) => (g.user.id === userId ? updated : g));
-        return { hostGrants: { ...cur.hostGrants, [host.id]: next } };
-      });
+      let updated: HostGrantView;
+      let version: number | null;
+      try {
+        ({ grant: updated, version } = await acp.upsertGrantWithVersion(host.id, userId, role));
+      } catch (e) {
+        endMutation({
+          reconcile: true,
+          onRefresh: (p) => {
+            failRefreshPromise = p;
+          },
+        });
+        throw e;
+      }
+      endMutation({ reconcile: false });
+      let syncPromise: Promise<HostGrantView[] | null> | null = null;
+      applyLocalHostGrantsPatch(
+        host.id,
+        beforeEvGen,
+        beforeSess,
+        (prev) => prev.map((g) => (g.user.id === userId ? updated : g)),
+        {
+          version,
+          beforeFetchGen,
+          targetUserId: userId,
+          onRefresh: (p) => {
+            syncPromise = p;
+          },
+        },
+      );
+      await settlePatchRefresh(syncPromise, "角色已修改");
     } catch (e) {
-      setErr(formatGrantError(e, "修改角色失败"));
+      await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "修改角色失败"));
     } finally {
-      setBusyId(null);
+      endMutation({ reconcile: true });
+      setBusyId((cur) => (opSeq === opSeqRef.current && cur === userId ? null : cur));
     }
   };
 
   const removeMember = async (userId: string) => {
+    const opSeq = ++opSeqRef.current;
     setBusyId(userId);
-    setErr("");
+    showErr("");
+    const beforeEvGen = getHostGrantEventGen(host.id);
+    const beforeFetchGen = getHostGrantFetchGen(host.id);
+    const beforeSess = session();
+    const endMutation = beginHostGrantMutation(host.id);
+    let failRefreshPromise: Promise<HostGrantView[] | null> | null = null;
     try {
-      await acp.deleteGrant(host.id, userId);
-      setState((cur) => {
-        const prev = cur.hostGrants[host.id] ?? [];
-        return {
-          hostGrants: {
-            ...cur.hostGrants,
-            [host.id]: prev.filter((g) => g.user.id !== userId),
+      let version: number | null;
+      try {
+        ({ version } = await acp.deleteGrantWithVersion(host.id, userId));
+      } catch (e) {
+        endMutation({
+          reconcile: true,
+          onRefresh: (p) => {
+            failRefreshPromise = p;
           },
-        };
-      });
+        });
+        throw e;
+      }
+      endMutation({ reconcile: false });
+      let syncPromise: Promise<HostGrantView[] | null> | null = null;
+      applyLocalHostGrantsPatch(
+        host.id,
+        beforeEvGen,
+        beforeSess,
+        (prev) => prev.filter((g) => g.user.id !== userId),
+        {
+          version,
+          beforeFetchGen,
+          targetUserId: userId,
+          onRefresh: (p) => {
+            syncPromise = p;
+          },
+        },
+      );
+      await settlePatchRefresh(syncPromise, "已移除授权");
     } catch (e) {
-      setErr(formatGrantError(e, "移除授权失败"));
+      await settleFailureRefresh(failRefreshPromise, formatGrantError(e, "移除授权失败"));
     } finally {
-      setBusyId(null);
+      endMutation({ reconcile: true });
+      setBusyId((cur) => (opSeq === opSeqRef.current && cur === userId ? null : cur));
     }
   };
 
   return (
-    <div className="acp-modal-mask" onClick={onClose}>
-      <div
-        className="acp-modal sup-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`@${host.name} 团队授权`}
-        data-testid="host-grants-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="st-card-head">
+    <ModalDialog labelledBy={titleId} onClose={onClose} data-testid="host-grants-modal">
+      <div className={cx("acp-modal sup-modal")}>
+        <div className={cx("st-card-head")}>
           <div>
-            <h3>团队授权 · @{host.name}</h3>
-            <div className="st-card-sub">
+            <h3 id={titleId}>团队授权 · @{host.name}</h3>
+            <div className={cx("st-card-sub")}>
               Owner 可管理授权/主管/凭据；Operator 可执行任务与审批；Viewer 仅可查看过程
             </div>
           </div>
-          <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
+          <button type="button" className={cx("icon-btn")} aria-label="关闭" onClick={onClose}>
             <XIcon size={16} />
           </button>
         </div>
 
-        {err && <div className="auth-err">{err}</div>}
+        {err && <div className={cx("auth-err")}>{err}</div>}
 
         {isOwner && (
-          <div className="sup-grant-add">
-            <div className="row" style={{ gap: 8 }}>
-              <div className="conv-search-bar" style={{ flex: 1 }}>
-                <span className="conv-search-icon">
+          <div className={cx("sup-grant-add")}>
+            <div className={cx("row")} style={{ gap: 8 }}>
+              <div className={cx("conv-search-bar")} style={{ flex: 1 }}>
+                <span className={cx("conv-search-icon")}>
                   <SearchIcon size={14} />
                 </span>
                 <input
-                  className="search"
+                  className={cx("search")}
                   placeholder="搜索用户名或昵称添加成员"
                   value={q}
                   onChange={(e) => setQ(e.target.value)}
@@ -183,7 +370,7 @@ export default function HostGrantsModal({
                 />
               </div>
               <select
-                className="acp-select"
+                className={cx("acp-select")}
                 aria-label="授予角色"
                 value={newRole}
                 onChange={(e) => setNewRole(e.target.value as HostRole)}
@@ -194,7 +381,7 @@ export default function HostGrantsModal({
               </select>
               <button
                 type="button"
-                className="btn-accent"
+                className={cx("btn-accent")}
                 disabled={searching || !q.trim()}
                 onClick={() => void runSearch()}
               >
@@ -202,15 +389,17 @@ export default function HostGrantsModal({
               </button>
             </div>
 
+            {searchErr && <div className={cx("auth-err")}>{searchErr}</div>}
+
             {candidates !== null && (
-              <div className="sup-grant-results">
+              <div className={cx("sup-grant-results")}>
                 {candidates.length === 0 ? (
-                  <div className="muted" style={{ fontSize: 12, padding: "6px 2px" }}>
+                  <div className={cx("muted")} style={{ fontSize: 12, padding: "6px 2px" }}>
                     没有可添加的匹配用户
                   </div>
                 ) : (
                   candidates.map((u) => (
-                    <div key={u.id} className="sup-grant-row">
+                    <div key={u.id} className={cx("sup-grant-row")}>
                       <Avatar
                         size="sm"
                         userId={u.id}
@@ -218,15 +407,15 @@ export default function HostGrantsModal({
                         avatarVersion={u.avatar_version}
                         hasAvatar={u.has_avatar}
                       />
-                      <div className="grow" style={{ minWidth: 0 }}>
-                        <div className="sup-grant-name">{u.display_name}</div>
-                        <div className="muted" style={{ fontSize: 12 }}>
+                      <div className={cx("grow")} style={{ minWidth: 0 }}>
+                        <div className={cx("sup-grant-name")}>{u.display_name}</div>
+                        <div className={cx("muted")} style={{ fontSize: 12 }}>
                           @{u.username}
                         </div>
                       </div>
                       <button
                         type="button"
-                        className="btn-accent sup-mini-btn"
+                        className={cx("btn-accent sup-mini-btn")}
                         disabled={busyId === u.id}
                         onClick={() => void addMember(u)}
                       >
@@ -240,17 +429,31 @@ export default function HostGrantsModal({
           </div>
         )}
 
-        <div className="sup-grant-list">
-          {loading && grants.length === 0 ? (
-            <div className="muted sup-empty-pad">正在加载授权列表…</div>
-          ) : grants.length === 0 ? (
-            <div className="muted sup-empty-pad">暂无授权记录</div>
+        <div className={cx("sup-grant-list")}>
+          {loading && rawGrants === undefined ? (
+            <div className={cx("muted sup-empty-pad")}>正在加载授权列表…</div>
+          ) : rawGrants === undefined ? (
+            <div
+              className={cx("muted sup-empty-pad")}
+              style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}
+            >
+              <span>未能加载授权列表</span>
+              <button
+                type="button"
+                className={cx("btn-ghost sup-mini-btn")}
+                onClick={() => void loadGrants()}
+              >
+                重试
+              </button>
+            </div>
+          ) : rawGrants.length === 0 ? (
+            <div className={cx("muted sup-empty-pad")}>暂无授权记录</div>
           ) : (
-            grants.map((g) => {
+            rawGrants.map((g) => {
               const isMe = g.user.id === meId;
               const hideDelete = isMe || g.role === "owner";
               return (
-                <div key={g.user.id} className="sup-grant-row">
+                <div key={g.user.id} className={cx("sup-grant-row")}>
                   <Avatar
                     size="sm"
                     userId={g.user.id}
@@ -258,23 +461,23 @@ export default function HostGrantsModal({
                     avatarVersion={g.user.avatar_version}
                     hasAvatar={g.user.has_avatar}
                   />
-                  <div className="grow" style={{ minWidth: 0 }}>
-                    <div className="sup-grant-name">
+                  <div className={cx("grow")} style={{ minWidth: 0 }}>
+                    <div className={cx("sup-grant-name")}>
                       {g.user.display_name}
                       {isMe && (
-                        <span className="acp-chip" style={{ marginLeft: 6 }}>
+                        <span className={cx("acp-chip")} style={{ marginLeft: 6 }}>
                           我
                         </span>
                       )}
                     </div>
-                    <div className="muted" style={{ fontSize: 12 }}>
+                    <div className={cx("muted")} style={{ fontSize: 12 }}>
                       @{g.user.username}
                     </div>
                   </div>
                   {isOwner ? (
                     <>
                       <select
-                        className="acp-select"
+                        className={cx("acp-select")}
                         aria-label={`${g.user.username} 角色`}
                         value={g.role}
                         disabled={busyId === g.user.id}
@@ -289,7 +492,7 @@ export default function HostGrantsModal({
                       {!hideDelete ? (
                         <button
                           type="button"
-                          className="icon-btn"
+                          className={cx("icon-btn")}
                           title="移除授权"
                           aria-label={`移除 ${g.user.username}`}
                           disabled={busyId === g.user.id}
@@ -302,7 +505,7 @@ export default function HostGrantsModal({
                       )}
                     </>
                   ) : (
-                    <span className="acp-chip">{hostRoleLabel(g.role)}</span>
+                    <span className={cx("acp-chip")}>{hostRoleLabel(g.role)}</span>
                   )}
                 </div>
               );
@@ -310,6 +513,6 @@ export default function HostGrantsModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

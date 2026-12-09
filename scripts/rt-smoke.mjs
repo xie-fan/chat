@@ -56,22 +56,37 @@ await new Promise(r => setTimeout(r, 2500));
 await ev(`(async()=>{localStorage.setItem('chat_access','${A.t}');localStorage.setItem('chat_refresh','${A.rt}');localStorage.setItem('chat_user',JSON.stringify({id:'${A.id}',username:'${A.u}',display_name:'${A.u}',last_seen_at:null}));localStorage.setItem('chat_server_url','${BASE}');return 1})()`);
 await send('Page.navigate', { url: BASE });
 await new Promise(r => setTimeout(r, 3500));
-console.log('page state:', await ev(`document.querySelector('.conv-list,.auth-card,.boot')?.className`));
+console.log('page state:', await ev(`document.querySelector('[data-testid="conv-list"],[data-critical="auth"],.boot')?.className`));
 
-// 打开 DM 会话
-await ev(`[...document.querySelectorAll('.conv-item')].find(e=>e.textContent.includes('${B.u}'))?.click(), 'open'`);
+// 打开 DM 会话（点击实际会话按钮，并确认会话已打开）
+const clicked = await ev(`(() => {
+  const row = [...document.querySelectorAll('[data-testid="conv-item"]')].find(e => e.textContent.includes('${B.u}'));
+  const btn = row?.querySelector('[data-testid="conv-item-trigger"]') ?? (row?.tagName === 'BUTTON' ? row : null);
+  if (!btn) return false;
+  btn.click();
+  return true;
+})()`);
 await new Promise(r => setTimeout(r, 1200));
+const opened = await ev(`Boolean(
+  document.querySelector('[data-testid="conv-item"][data-active="true"]')?.textContent.includes('${B.u}') &&
+  document.querySelector('[data-testid="msg-scroll"]') &&
+  document.querySelector('[data-testid="chat-head"]')?.textContent.includes('${B.u}')
+)`);
+console.log('dm button clicked:', clicked, 'conversation opened:', opened);
 
-// B 发消息（WS）
-bws.send(JSON.stringify({ type: 'send_message', conversation_id: dm.id, client_msg_id: 'rt1', content: 'realtime-probe-msg' }));
+// B 发消息（WS，每轮生成唯一 client_msg_id 与正文避免命中历史或服务端幂等）
+const runTag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const clientMsgId = `rt-${runTag}`;
+const probeContent = `realtime-probe-msg-${runTag}`;
+bws.send(JSON.stringify({ type: 'send_message', conversation_id: dm.id, client_msg_id: clientMsgId, content: probeContent }));
 await new Promise(r => setTimeout(r, 1800));
 
-const found = await ev(`document.body.innerText.includes('realtime-probe-msg')`);
-console.log('message visible WITHOUT refresh:', found);
+const found = await ev(`Boolean(document.querySelector('[data-testid="msg-scroll"]')?.innerText.includes(${JSON.stringify(probeContent)}))`);
+console.log('message visible in timeline WITHOUT refresh:', found, probeContent);
 console.log('B frames seen:', JSON.stringify(bFrames.map(f=>f.type)).slice(0,300));
 console.log('B saw A presence:', bFrames.some(f=>f.type==='presence'&&f.user_id===''+A.id&&f.online));
 console.log('B got own msg ack:', bFrames.filter(f=>f.type==='message_ack').length);
 await ev(`window.__wsdbg = performance.getEntriesByType('resource').filter(e=>e.name.includes('/ws')).map(e=>e.name)`);
 console.log('ws resources:', await ev('JSON.stringify(window.__wsdbg)'));
 console.log('=== console/exceptions ==='); errors.slice(0,8).forEach(e => console.log(' ', e)); if (!errors.length) console.log('  (none)');
-chrome.kill(); process.exit(0);
+chrome.kill(); process.exit(clicked && opened && found ? 0 : 1);

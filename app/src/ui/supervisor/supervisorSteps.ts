@@ -1,10 +1,16 @@
+import { mergeBrainEvents } from "../../brainEvents";
+export { mergeBrainEvents };
 import type {
+  AcpHost,
   BrainEventView,
   BrainRunDetailView,
+  BrainRunView,
+  HostRole,
   MessageView,
   SupervisorActivityState,
+  SupervisorView,
 } from "../../types";
-import { brainEventKindLabel, fmtElapsedMs } from "./supervisorMeta";
+import { brainEventKindLabel, fmtElapsedMs, hostRoleRank } from "./supervisorMeta";
 
 export interface NormalizedExecutionStep {
   key: string;
@@ -46,6 +52,72 @@ function phaseToKind(phase: string, isError?: boolean): string {
 }
 
 /**
+ * 合并当前会话拉取的历史轮次快照与实时推送的 `brainRuns` / `brainEvents`，
+ * 确保每个轮次的 `events` 同时包含历史快照与实时增量，不被任一方覆盖。
+ */
+export function mergeBrainRunsWithLiveEvents(opts: {
+  convId: string;
+  convRuns: BrainRunDetailView[];
+  liveRuns: BrainRunView[];
+  liveEventsByRun: Record<string, BrainEventView[]>;
+  localSupervisorBotId?: string | null;
+}): BrainRunDetailView[] {
+  const map = new Map<string, BrainRunDetailView>();
+  for (const r of opts.convRuns) {
+    if (r.conversation_id !== opts.convId) continue;
+    map.set(r.id, {
+      ...r,
+      events: mergeBrainEvents(r.events, opts.liveEventsByRun[r.id]),
+    });
+  }
+  for (const r of opts.liveRuns) {
+    if (r.conversation_id !== opts.convId) continue;
+    const prev = map.get(r.id);
+    const events = prev?.events ?? mergeBrainEvents([], opts.liveEventsByRun[r.id]);
+    if (prev && r.status === "unknown" && r.trigger_kind === "unknown") {
+      map.set(r.id, {
+        ...r,
+        ...prev,
+        status: prev.status && prev.status !== "unknown" ? prev.status : r.status,
+        trigger_kind:
+          prev.trigger_kind && prev.trigger_kind !== "unknown"
+            ? prev.trigger_kind
+            : r.trigger_kind,
+        model: prev.model || r.model,
+        thinking_requested: prev.thinking_requested || r.thinking_requested,
+        thinking_actual: prev.thinking_actual || r.thinking_actual,
+        started_at: prev.started_at || r.started_at,
+        supervisor_bot_id:
+          prev.supervisor_bot_id ?? r.supervisor_bot_id ?? opts.localSupervisorBotId ?? undefined,
+        events,
+      });
+    } else {
+      map.set(r.id, {
+        ...prev,
+        ...r,
+        supervisor_bot_id:
+          r.supervisor_bot_id ?? prev?.supervisor_bot_id ?? opts.localSupervisorBotId ?? undefined,
+        events,
+      });
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
+  );
+}
+
+/**
+ * 仅在远端历史接口明确返回 `host_online === true` 且包含 `runs` 数组时提取结果；
+ * 当服务端返回 `200 { host_online: false, runs: [] }` 时返回 `null`，避免清空已缓存的步骤卡。
+ */
+export function extractRemoteBrainHistoryRuns(
+  res: { host_online?: boolean; runs?: BrainRunDetailView[] } | null | undefined,
+): BrainRunDetailView[] | null {
+  if (!res || res.host_online !== true || !Array.isArray(res.runs)) return null;
+  return res.runs;
+}
+
+/**
  * 将持久化的 `BrainEventView[]` 与实时 `SupervisorActivityState[]` 归一化为单一真相的步骤列表：
  * - 连续的 `thought` 增量块合并为一条可读的思考记录（避免逐 token 碎片刷屏）；
  * - 隐藏与 `run.final_text` 重复的 `final_text` 事件；
@@ -61,7 +133,7 @@ export function buildNormalizedSteps(opts: {
   hasReplyMessage?: boolean;
 }): NormalizedExecutionStep[] {
   const run = opts.run ?? null;
-  const rawEvents = opts.events ?? run?.events ?? [];
+  const rawEvents = mergeBrainEvents(run?.events, opts.events);
   const liveTrail = opts.liveTrail ?? [];
   const activeActivity = opts.activeActivity ?? null;
   const hasReplyMessage = Boolean(opts.hasReplyMessage);
@@ -345,4 +417,119 @@ export function matchBrainRunsToMessages(
   }
 
   return { beforeMessage, afterMessage, trailing };
+}
+
+/**
+ * 确认紧邻匹配的聊天气泡确实展示了该轮的 `final_text` 结论，
+ * 避免主管先用 `post_message` 发「正在检查」进度消息、最终另有结论时把结论误去重。
+ */
+export function replyDisplaysFinalText(
+  replyMsg: Pick<MessageView, "content" | "deleted_at"> | null | undefined,
+  finalText?: string | null,
+): boolean {
+  const trimmedFinal = (finalText ?? "").trim();
+  if (!trimmedFinal || !replyMsg || replyMsg.deleted_at) return false;
+  const content = (replyMsg.content ?? "").trim();
+  if (!content) return false;
+  return content === trimmedFinal || content.includes(trimmedFinal);
+}
+
+/**
+ * 按主管维度增量合并刷新到的脑轮次历史：
+ * 只替换本次成功拉取的主管（`refreshedBotIds`）对应的缓存，
+ * 离线或请求失败的主管已缓存的历史步骤卡保持不变。
+ */
+export function mergeRefreshedBrainRuns(
+  existing: BrainRunDetailView[],
+  fetched: BrainRunDetailView[],
+  refreshedBotIds: Set<string>,
+  convId: string,
+): BrainRunDetailView[] {
+  if (refreshedBotIds.size === 0) return existing;
+  const dedup = new Map<string, BrainRunDetailView>();
+  for (const r of existing) {
+    if (r.conversation_id !== convId) continue;
+    if (!r.supervisor_bot_id || !refreshedBotIds.has(r.supervisor_bot_id)) {
+      dedup.set(r.id, r);
+    }
+  }
+  for (const r of fetched) {
+    if (r.conversation_id === convId) {
+      dedup.set(r.id, r);
+    }
+  }
+  return Array.from(dedup.values());
+}
+
+export interface ResolvedLiveRunSupervisor {
+  botUserId: string | null;
+  supervisor: SupervisorView | null;
+  hostId: string | null;
+  displayName: string;
+  canCancel: boolean;
+}
+
+/**
+ * 为实时步骤条和停止操作解析当前 run 所属的主管：
+ * 在多主管群聊中优先按 `activity.supervisor_bot_id` / `run.supervisor_bot_id` 定位，
+ * 仅在完全缺少 bot 标识时才回退到群内默认主管。
+ */
+export function resolveLiveRunSupervisor(opts: {
+  activity?: SupervisorActivityState | null;
+  activeRun?: BrainRunDetailView | null;
+  convSupervisors: SupervisorView[];
+  allSupervisors: SupervisorView[];
+  acpHosts: AcpHost[];
+  members?: Array<{ user: { id: string; display_name: string } }>;
+  fallbackSupervisor?: SupervisorView | null;
+  fallbackHostId?: string | null;
+  fallbackDisplayName: string;
+  isLocalHost: (hostId: string | null | undefined) => boolean;
+  resolveRole?: (hostId: string | null, sup: SupervisorView) => HostRole | undefined;
+}): ResolvedLiveRunSupervisor {
+  const explicitBotId =
+    opts.activity?.supervisor_bot_id?.trim() ||
+    opts.activeRun?.supervisor_bot_id?.trim() ||
+    null;
+
+  if (explicitBotId) {
+    const sup =
+      opts.convSupervisors.find((x) => x.bot_user_id === explicitBotId) ??
+      opts.allSupervisors.find((x) => x.bot_user_id === explicitBotId) ??
+      null;
+    const hostId =
+      sup?.host_id ??
+      opts.acpHosts.find((h) => h.supervisor?.bot_user_id === explicitBotId)?.id ??
+      null;
+    const displayName =
+      sup?.display_name ??
+      opts.members?.find((m) => m.user.id === explicitBotId)?.user.display_name ??
+      opts.fallbackDisplayName;
+    const canCancel = Boolean(
+      (hostId && opts.isLocalHost(hostId)) ||
+        (sup && sup.host_online && hostRoleRank(opts.resolveRole ? opts.resolveRole(hostId, sup) : sup.my_role) >= 2),
+    );
+    return {
+      botUserId: explicitBotId,
+      supervisor: sup,
+      hostId,
+      displayName,
+      canCancel,
+    };
+  }
+
+  const fallbackSup = opts.fallbackSupervisor ?? null;
+  const fallbackHostId = fallbackSup?.host_id ?? opts.fallbackHostId ?? null;
+  const canCancel = Boolean(
+    fallbackSup &&
+      (opts.isLocalHost(fallbackHostId) ||
+        (fallbackSup.host_online && hostRoleRank(opts.resolveRole ? opts.resolveRole(fallbackHostId, fallbackSup) : fallbackSup.my_role) >= 2)),
+  );
+  return {
+    botUserId: fallbackSup?.bot_user_id ?? null,
+    supervisor: fallbackSup,
+    hostId: fallbackHostId,
+    displayName: fallbackSup?.display_name ?? opts.fallbackDisplayName,
+    canCancel,
+  };
 }

@@ -24,6 +24,7 @@ mod attachments;
 mod avatar;
 mod backup;
 mod basics;
+mod bootstrap;
 mod bots;
 mod client_update;
 mod common;

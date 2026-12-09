@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { admin } from "../../api";
 import { listenForNativeDrops } from "../../fileDrop";
 import BackupPanel from "./BackupPanel";
+import adminStyles from "./AdminPanel.module.css";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../../fileDrop", () => ({
@@ -29,8 +30,8 @@ it("selects a native backup only when dropped onto the restore file input", asyn
   try {
     await act(async () => root.render(<BackupPanel />));
     const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
-    const confirm = host.querySelector<HTMLInputElement>(".bk-confirm input")!;
-    const button = host.querySelector<HTMLButtonElement>(".bk-confirm button")!;
+    const confirm = host.querySelector<HTMLInputElement>(`.${adminStyles["bk-confirm"]} input`)!;
+    const button = host.querySelector<HTMLButtonElement>(`.${adminStyles["bk-confirm"]} button`)!;
     const path = "/home/user/chat-backup.tar.gz";
     await act(async () => drop([path], confirm));
     expect(invoke).not.toHaveBeenCalled();

@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetSessionState, setState } from "../store";
 import type { ConversationView, MessageView } from "../types";
 import ChatView from "./chat/ChatView";
+import chatStyles from "./chat/ChatView.module.css";
 import FilePreview, {
   classifyPreviewKind,
   shouldCollapseOnSwipeRight,
   shouldExpandOnSwipeLeft,
   type FilePreviewTarget,
 } from "./FilePreview";
+import pvStyles from "./FilePreview.module.css";
 
 function setViewportWidth(width: number, height = 800) {
   Object.defineProperty(window, "innerWidth", {
@@ -97,7 +99,7 @@ describe("FilePreview", () => {
       await vi.waitFor(() => {
         expect(host.querySelector('iframe[src="blob:validated-pdf"]')).not.toBeNull();
       });
-      expect(host.querySelector(".pv-unsupported")).toBeNull();
+      expect(host.querySelector(`.${pvStyles["pv-unsupported"]}`)).toBeNull();
     } finally {
       unmount();
       if (hadCreateObjectUrl) {
@@ -172,10 +174,10 @@ describe("FilePreview", () => {
       });
 
       const mask = host.querySelector('[data-testid="file-preview-modal"]') as HTMLElement;
-      const modal = host.querySelector(".pv-modal") as HTMLElement;
+      const modal = host.querySelector(`.${pvStyles["pv-modal"]}`) as HTMLElement;
       expect(mask).not.toBeNull();
       expect(modal).not.toBeNull();
-      expect(host.querySelector(".pv-badge")?.textContent).toBe("待发送");
+      expect(host.querySelector(`.${pvStyles["pv-badge"]}`)?.textContent).toBe("待发送");
 
       // 在弹窗内部按下、拖到背景遮罩松开（如框选文本），不应误关弹窗
       act(() => {
@@ -226,9 +228,11 @@ describe("FilePreview", () => {
 
       const sidebar = host.querySelector('[data-testid="acp-preview-sidebar"]');
       expect(sidebar).not.toBeNull();
-      expect(host.querySelector(".pv-line-badge")?.textContent).toBe("L2-3");
+      expect(host.querySelector(`.${pvStyles["pv-line-badge"]}`)?.textContent).toBe("L2-3");
 
-      const highlighted = Array.from(host.querySelectorAll(".pv-code-row.is-hl")).map((el) =>
+      const highlighted = Array.from(
+        host.querySelectorAll(`.${pvStyles["pv-code-row"]}.${pvStyles["is-hl"]}`),
+      ).map((el) =>
         el.getAttribute("data-line"),
       );
       expect(highlighted).toEqual(["2", "3"]);
@@ -260,17 +264,17 @@ describe("FilePreview", () => {
       });
 
       await vi.waitFor(() => {
-        expect(host.querySelector(".pv-csv-table")).not.toBeNull();
+        expect(host.querySelector(`.${pvStyles["pv-csv-table"]}`)).not.toBeNull();
       });
-      expect(host.querySelector(".pv-csv-table")?.textContent).toContain("alice");
+      expect(host.querySelector(`.${pvStyles["pv-csv-table"]}`)?.textContent).toContain("alice");
 
       const rawBtn = host.querySelector('[data-testid="pv-toggle-raw"]') as HTMLButtonElement;
       expect(rawBtn).not.toBeNull();
       act(() => {
         rawBtn.click();
       });
-      expect(host.querySelector(".pv-csv-table")).toBeNull();
-      expect(host.querySelector(".pv-code-lines")?.textContent).toContain("name,score");
+      expect(host.querySelector(`.${pvStyles["pv-csv-table"]}`)).toBeNull();
+      expect(host.querySelector(`.${pvStyles["pv-code-lines"]}`)?.textContent).toContain("name,score");
     } finally {
       unmount();
     }
@@ -293,11 +297,11 @@ describe("FilePreview", () => {
 
     try {
       await vi.waitFor(() => {
-        expect(host.querySelector(".pv-md-stage h1")?.textContent).toBe("移动端预览标题");
+        expect(host.querySelector(`.${pvStyles["pv-md-stage"]} h1`)?.textContent).toBe("移动端预览标题");
       });
 
       const drawer = host.querySelector('[data-testid="pv-mobile-drawer"]') as HTMLElement;
-      const sheet = host.querySelector(".pv-mobile-sheet") as HTMLElement;
+      const sheet = host.querySelector(`.${pvStyles["pv-mobile-sheet"]}`) as HTMLElement;
       expect(drawer).not.toBeNull();
       expect(drawer.getAttribute("data-collapsed")).toBe("0");
       expect(host.querySelector('[data-testid="pv-edge-expander"]')).toBeNull();
@@ -476,7 +480,7 @@ describe("FilePreview", () => {
       });
 
       // 1) 点击收发文件气泡 -> 桌面端中央弹窗打开
-      const fileBubble = host.querySelector(".msg-file") as HTMLElement;
+      const fileBubble = host.querySelector(`.${chatStyles["msg-file"]}`) as HTMLElement;
       expect(fileBubble).not.toBeNull();
       await act(async () => {
         fileBubble.click();
@@ -502,7 +506,7 @@ describe("FilePreview", () => {
       });
 
       const pendingChipBtn = host.querySelector(
-        '[data-testid="pending-file-chip"] .pf-chip-main',
+        `[data-testid="pending-file-chip"] .${chatStyles["pf-chip-main"]}`,
       ) as HTMLButtonElement;
       expect(pendingChipBtn).not.toBeNull();
 
@@ -515,7 +519,7 @@ describe("FilePreview", () => {
       await vi.waitFor(() => {
         const modal = host.querySelector('[data-testid="file-preview-modal"]');
         expect(modal?.textContent).toContain("pending markdown body");
-        expect(modal?.querySelector(".pv-badge")?.textContent).toBe("待发送");
+        expect(modal?.querySelector(`.${pvStyles["pv-badge"]}`)?.textContent).toBe("待发送");
       });
 
       // 3) 切换为移动端视口 -> 聊天内同样自动变为右侧弹出层
@@ -587,7 +591,7 @@ describe("FilePreview", () => {
 
     try {
       await vi.waitFor(() => {
-        expect(host.querySelector(".pv-trunc-banner")?.textContent).toContain(
+        expect(host.querySelector(`.${pvStyles["pv-trunc-banner"]}`)?.textContent).toContain(
           "文件较大，当前仅展示前 512 KB 内容预览",
         );
       });
@@ -596,7 +600,7 @@ describe("FilePreview", () => {
       expect(streamCanceled).toBe(true);
       expect(pulledChunks).toBeLessThan(totalChunks);
 
-      const rendered = host.querySelector(".pv-code-lines")?.textContent ?? "";
+      const rendered = host.querySelector(`.${pvStyles["pv-code-lines"]}`)?.textContent ?? "";
       expect(rendered.endsWith("\uFFFD")).toBe(false);
       expect(new TextEncoder().encode(rendered).byteLength).toBeLessThanOrEqual(512 * 1024);
     } finally {
@@ -649,7 +653,7 @@ describe("FilePreview", () => {
 
     try {
       await vi.waitFor(() => {
-        expect(host.querySelector(".pv-trunc-banner")).not.toBeNull();
+        expect(host.querySelector(`.${pvStyles["pv-trunc-banner"]}`)).not.toBeNull();
       });
       expect(host.textContent).toContain("partial-body-preview");
       expect(seenRanges[0]).toBe("bytes=0-524288");
@@ -672,9 +676,9 @@ describe("FilePreview", () => {
         );
       });
       await vi.waitFor(() => {
-        expect(host.querySelector(".pv-code-lines")).not.toBeNull();
+        expect(host.querySelector(`.${pvStyles["pv-code-lines"]}`)).not.toBeNull();
       });
-      expect(host.querySelector(".pv-trunc-banner")).toBeNull();
+      expect(host.querySelector(`.${pvStyles["pv-trunc-banner"]}`)).toBeNull();
       expect(seenRanges[1]).toBeNull();
 
       mode = "empty-416";
@@ -694,10 +698,10 @@ describe("FilePreview", () => {
         );
       });
       await vi.waitFor(() => {
-        expect(host.querySelector(".pv-code-lines")).not.toBeNull();
+        expect(host.querySelector(`.${pvStyles["pv-code-lines"]}`)).not.toBeNull();
       });
-      expect(host.querySelector(".pv-state-error")).toBeNull();
-      expect(host.querySelector(".pv-trunc-banner")).toBeNull();
+      expect(host.querySelector(`.${pvStyles["pv-state-error"]}`)).toBeNull();
+      expect(host.querySelector(`.${pvStyles["pv-trunc-banner"]}`)).toBeNull();
     } finally {
       unmount();
     }

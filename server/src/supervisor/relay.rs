@@ -94,6 +94,7 @@ const SYNC_DRIVER_CONFIG_ALLOWLIST: &[&str] = &[
     "approval_timeout_secs",
     "isolate_default_customizations",
     "allowed_global_mcp_prefixes",
+    "timeout_secs",
 ];
 
 fn sanitize_driver_config_for_sync(raw: &Value) -> Value {
@@ -210,12 +211,22 @@ pub async fn dispatch_chat_message(st: &SharedState, conv_id: Uuid, msg: &Messag
           WHERE s.disabled_at IS NULL
             AND bu.disabled_at IS NULL
             AND s.bot_user_id <> $2
-            AND ($3 = 'dm' OR s.bot_user_id = ANY($4))",
+            AND (
+                $3 = 'dm'
+                OR s.bot_user_id = ANY($4)
+                OR ($5::uuid IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM messages rm
+                     WHERE rm.id = $5
+                       AND rm.conversation_id = $1
+                       AND rm.sender_id = s.bot_user_id
+                ))
+            )",
     )
     .bind(conv_id)
     .bind(msg.sender_id)
     .bind(&conv_type)
     .bind(&msg.mentions)
+    .bind(msg.reply_to_id)
     .fetch_all(&st.pool)
     .await
     .unwrap_or_default();
@@ -244,28 +255,34 @@ pub async fn dispatch_chat_message(st: &SharedState, conv_id: Uuid, msg: &Messag
         let host_state = st.acp_hosts.get(&host_id).map(|c| c.host_first_v1);
         match host_state {
             Some(true) => {
-                notify_host_frame(
-                    st,
-                    host_id,
-                    &json!({
-                        "type": "supervisor_inbox_msg",
-                        "conversation_id": conv_id,
-                        "conv_type": conv_type,
-                        "supervisor_bot_id": bot_user_id,
-                        "message_id": msg.id,
-                        "seq": msg.seq,
-                        "client_msg_id": client_msg_id,
-                        "sender_id": msg.sender_id,
-                        "sender_username": msg.sender_username,
-                        "sender_name": msg.sender_name,
-                        "sender_host_role": role.map(|x| x.as_str()),
-                        "content": msg.content,
-                        "attachment": msg.attachment,
-                        "reply_to_id": msg.reply_to_id,
-                        "reply_to_preview": msg.reply_to_preview,
-                        "created_at": msg.created_at,
-                    }),
-                );
+                let mut frame = json!({
+                    "type": "supervisor_inbox_msg",
+                    "conversation_id": conv_id,
+                    "conv_type": conv_type,
+                    "supervisor_bot_id": bot_user_id,
+                    "message_id": msg.id,
+                    "seq": msg.seq,
+                    "client_msg_id": client_msg_id,
+                    "sender_id": msg.sender_id,
+                    "sender_username": msg.sender_username,
+                    "sender_name": msg.sender_name,
+                    "sender_host_role": role.map(|x| x.as_str()),
+                    "content": msg.content,
+                    "attachment": msg.attachment,
+                    "reply_to_id": msg.reply_to_id,
+                    "reply_to_preview": msg.reply_to_preview,
+                    "created_at": msg.created_at,
+                });
+                if let Some(ref ctx) = msg.ai_context {
+                    if let Some(obj) = frame.as_object_mut() {
+                        obj.insert("ai_context".into(), json!(ctx));
+                        let summary = ctx.summary_line();
+                        if !summary.is_empty() {
+                            obj.insert("ai_context_summary".into(), json!(summary));
+                        }
+                    }
+                }
+                notify_host_frame(st, host_id, &frame);
             }
             Some(false) => {
                 static COOLDOWN: OnceLock<DashMap<(Uuid, Uuid), Instant>> = OnceLock::new();
@@ -306,7 +323,7 @@ pub async fn catchup_supervisor_inbox(st: &SharedState, host_id: Uuid) {
         "SELECT m.conversation_id, c.type AS conv_type,
                 msg.id AS message_id, msg.seq, msg.client_msg_id,
                 msg.sender_id, u.username::text AS sender_username, u.display_name AS sender_name,
-                msg.content, msg.reply_to_id, msg.created_at,
+                msg.content, msg.reply_to_id, msg.created_at, msg.ai_context,
                 g.role AS sender_role,
                 a.id AS att_id, a.file_name AS att_name, a.mime AS att_mime, a.size AS att_size,
                 a.width AS att_width, a.height AS att_height,
@@ -335,7 +352,16 @@ pub async fn catchup_supervisor_inbox(st: &SharedState, host_id: Uuid) {
             AND u.account_kind = 'human'
             AND u.disabled_at IS NULL
             AND msg.kind NOT IN ('system', 'supervisor_approval', 'supervisor_card')
-            AND (c.type = 'dm' OR EXISTS(SELECT 1 FROM message_mentions mm WHERE mm.message_id = msg.id AND mm.user_id = $1))
+            AND (
+                c.type = 'dm'
+                OR EXISTS(SELECT 1 FROM message_mentions mm WHERE mm.message_id = msg.id AND mm.user_id = $1)
+                OR (msg.reply_to_id IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM messages rm
+                     WHERE rm.id = msg.reply_to_id
+                       AND rm.conversation_id = m.conversation_id
+                       AND rm.sender_id = $1
+                ))
+            )
           ORDER BY m.conversation_id ASC, msg.seq ASC
           LIMIT 200",
     )
@@ -389,28 +415,37 @@ pub async fn catchup_supervisor_inbox(st: &SharedState, host_id: Uuid) {
                 }
                 p
             });
-        notify_host_frame(
-            st,
-            host_id,
-            &json!({
-                "type": "supervisor_inbox_msg",
-                "conversation_id": conv_id,
-                "conv_type": conv_type,
-                "supervisor_bot_id": sup.bot_user_id,
-                "message_id": r.get::<Uuid, _>("message_id"),
-                "seq": seq,
-                "client_msg_id": r.get::<Option<String>, _>("client_msg_id"),
-                "sender_id": sender_id,
-                "sender_username": r.get::<String, _>("sender_username"),
-                "sender_name": r.get::<String, _>("sender_name"),
-                "sender_host_role": role.map(|x| x.as_str()),
-                "content": r.get::<String, _>("content"),
-                "attachment": attachment,
-                "reply_to_id": r.get::<Option<Uuid>, _>("reply_to_id"),
-                "reply_to_preview": reply_to_preview,
-                "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
-            }),
-        );
+        let ai_context: Option<crate::model::AiContext> = r
+            .get::<Option<sqlx::types::Json<crate::model::AiContext>>, _>("ai_context")
+            .map(|j| j.0);
+        let mut frame = json!({
+            "type": "supervisor_inbox_msg",
+            "conversation_id": conv_id,
+            "conv_type": conv_type,
+            "supervisor_bot_id": sup.bot_user_id,
+            "message_id": r.get::<Uuid, _>("message_id"),
+            "seq": seq,
+            "client_msg_id": r.get::<Option<String>, _>("client_msg_id"),
+            "sender_id": sender_id,
+            "sender_username": r.get::<String, _>("sender_username"),
+            "sender_name": r.get::<String, _>("sender_name"),
+            "sender_host_role": role.map(|x| x.as_str()),
+            "content": r.get::<String, _>("content"),
+            "attachment": attachment,
+            "reply_to_id": r.get::<Option<Uuid>, _>("reply_to_id"),
+            "reply_to_preview": reply_to_preview,
+            "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+        });
+        if let Some(ref ctx) = ai_context {
+            if let Some(obj) = frame.as_object_mut() {
+                obj.insert("ai_context".into(), json!(ctx));
+                let summary = ctx.summary_line();
+                if !summary.is_empty() {
+                    obj.insert("ai_context_summary".into(), json!(summary));
+                }
+            }
+        }
+        notify_host_frame(st, host_id, &frame);
     }
 }
 
@@ -560,5 +595,38 @@ pub fn forward_subagent_stream(
                 let _ = conn.tx.try_send(ConnMsg::Frame(payload.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_driver_config_for_sync;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_driver_config_strips_non_allowlisted_and_sensitive_keys() {
+        let raw = json!({
+            "model": "claude-sonnet",
+            "thinking_level": "medium",
+            "warm_ttl_secs": 300,
+            "warm_max_turns": 20,
+            "max_parallel_subagents": 4,
+            "max_blocked_tool_calls": 5,
+            "approval_timeout_secs": 120,
+            "isolate_default_customizations": true,
+            "allowed_global_mcp_prefixes": ["github"],
+            "timeout_secs": 180,
+            "api_key": "sk-secret",
+            "secret_token": "tok-123",
+            "arbitrary_extra": "should-be-stripped"
+        });
+        let filtered = sanitize_driver_config_for_sync(&raw);
+        let obj = filtered.as_object().expect("filtered object");
+        assert_eq!(obj.len(), 10);
+        assert_eq!(obj["model"], "claude-sonnet");
+        assert_eq!(obj["timeout_secs"], 180);
+        assert!(!obj.contains_key("api_key"));
+        assert!(!obj.contains_key("secret_token"));
+        assert!(!obj.contains_key("arbitrary_extra"));
     }
 }

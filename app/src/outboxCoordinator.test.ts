@@ -1,0 +1,310 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OutboxCoordinator } from "./outboxCoordinator";
+import type { MessageView } from "./types";
+
+const optimistic = (clientMsgId: string, content: string, seq = 0): MessageView => ({
+  id: `client:${clientMsgId}`,
+  conversation_id: "c",
+  seq,
+  sender_id: "me",
+  sender_username: "me",
+  sender_name: "Me",
+  content,
+  kind: "text",
+  attachment: null,
+  mentions: [],
+  created_at: "2026-01-01T00:00:00Z",
+});
+
+describe("OutboxCoordinator", () => {
+  let storage: Map<string, string>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    });
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("backs off exponentially on transient internal errors, persists attemptCount, and caps at failed", async () => {
+    const sock = {} as WebSocket;
+    const sent: Record<string, unknown>[] = [];
+    const errors: Array<{ id: string; error: string | undefined }> = [];
+    let reqSeq = 0;
+
+    const coord = new OutboxCoordinator({
+      isOpen: () => true,
+      currentSocket: () => sock,
+      sendFrame: (f) => sent.push(f),
+      newRequestId: () => `req-${++reqSeq}`,
+      onRestoreMessages: vi.fn(),
+      onItemError: (item, error) => errors.push({ id: item.clientMsgId, error }),
+      onReuseFailed: vi.fn(),
+      maxRetryAttempts: 3,
+      baseBackoffMs: 1_000,
+      maxBackoffMs: 16_000,
+    });
+
+    coord.restore("outbox:k", "order:k");
+    coord.enqueue({
+      convId: "c",
+      clientMsgId: "cm-1",
+      content: "hello",
+      optimistic: optimistic("cm-1", "hello"),
+    });
+    coord.flush();
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ client_msg_id: "cm-1", request_id: "req-1" });
+    expect(coord.find("cm-1")?.status).toBe("sending");
+    expect(coord.find("cm-1")?.attemptCount).toBe(1);
+
+    // Attempt 1 fails with internal -> backoff 1s
+    coord.handleError({ code: "internal", message: "db error", client_msg_id: "cm-1", request_id: "req-1" });
+    expect(coord.find("cm-1")?.status).toBe("backoff");
+    expect(JSON.parse(storage.get("outbox:k")!)[0].attemptCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sent).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ client_msg_id: "cm-1", request_id: "req-2" });
+    expect(coord.find("cm-1")?.attemptCount).toBe(2);
+
+    // Attempt 2 fails with internal -> backoff 2s
+    coord.handleError({ code: "internal", message: "db error", client_msg_id: "cm-1", request_id: "req-2" });
+    expect(coord.find("cm-1")?.status).toBe("backoff");
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(sent).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(3);
+    expect(coord.find("cm-1")?.attemptCount).toBe(3);
+
+    // Attempt 3 fails with internal -> hits cap -> failed
+    coord.handleError({ code: "internal", message: "db error", client_msg_id: "cm-1", request_id: "req-3" });
+    expect(coord.find("cm-1")?.status).toBe("failed");
+    expect(coord.find("cm-1")?.error).toBe("db error");
+    expect(errors).toEqual([{ id: "cm-1", error: "db error" }]);
+
+    // No further automatic retries
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sent).toHaveLength(3);
+
+    // Manual retry resets attemptCount and resends with same client_msg_id
+    coord.retrySend("cm-1");
+    expect(sent).toHaveLength(4);
+    expect(sent[3]).toMatchObject({ client_msg_id: "cm-1", request_id: "req-4" });
+    expect(coord.find("cm-1")?.attemptCount).toBe(1);
+    expect(coord.find("cm-1")?.status).toBe("sending");
+
+    coord.stop();
+  });
+
+  it("migrates legacy localStorage outbox entries with monotonic localOrder on restore", () => {
+    storage.set(
+      "outbox:legacy",
+      JSON.stringify([
+        {
+          convId: "c",
+          clientMsgId: "old-1",
+          content: "first",
+          optimistic: optimistic("old-1", "first", Number.MAX_SAFE_INTEGER - 10),
+        },
+        {
+          convId: "c",
+          clientMsgId: "old-2",
+          content: "second",
+          optimistic: optimistic("old-2", "second", Number.MAX_SAFE_INTEGER - 500),
+          error: "没有权限",
+        },
+      ]),
+    );
+
+    const restored: unknown[] = [];
+    const coord = new OutboxCoordinator({
+      isOpen: () => false,
+      currentSocket: () => null,
+      sendFrame: vi.fn(),
+      onRestoreMessages: (items) => restored.push(...items),
+      onItemError: vi.fn(),
+      onReuseFailed: vi.fn(),
+    });
+
+    coord.restore("outbox:legacy", "order:legacy");
+    expect(restored).toHaveLength(2);
+    expect(coord.find("old-1")).toMatchObject({ localOrder: 1, attemptCount: 0, status: "queued" });
+    expect(coord.find("old-2")).toMatchObject({ localOrder: 2, attemptCount: 0, status: "failed", error: "没有权限" });
+    expect(coord.find("old-1")?.optimistic.localOrder).toBe(1);
+    expect(coord.find("old-2")?.optimistic.localOrder).toBe(2);
+
+    // Subsequent enqueue continues monotonically after migrated entries
+    const next = coord.enqueue({
+      convId: "c",
+      clientMsgId: "new-3",
+      content: "third",
+      optimistic: optimistic("new-3", "third"),
+    });
+    expect(next.localOrder).toBe(3);
+    expect(next.optimistic.localOrder).toBe(3);
+    expect(next.optimistic.seq).toBe(0);
+
+    coord.stop();
+  });
+
+  it("re-confirms an unknown-outcome final attempt idempotently after disconnect or restart instead of failing", async () => {
+    let sock: WebSocket | null = {} as WebSocket;
+    const sent: Record<string, unknown>[] = [];
+    const errors: Array<{ id: string; error: string | undefined }> = [];
+    let reqSeq = 0;
+
+    const makeCoord = () =>
+      new OutboxCoordinator({
+        isOpen: () => sock != null,
+        currentSocket: () => sock,
+        sendFrame: (f) => sent.push(f),
+        newRequestId: () => `req-${++reqSeq}`,
+        onRestoreMessages: vi.fn(),
+        onItemError: (item, error) => errors.push({ id: item.clientMsgId, error }),
+        onReuseFailed: vi.fn(),
+        maxRetryAttempts: 5,
+        baseBackoffMs: 1_000,
+        maxBackoffMs: 16_000,
+      });
+
+    const coord = makeCoord();
+    coord.restore("outbox:u", "order:u");
+    coord.enqueue({
+      convId: "c",
+      clientMsgId: "cm-final",
+      content: "may have committed",
+      optimistic: optimistic("cm-final", "may have committed"),
+    });
+    coord.flush();
+
+    // Attempts 1..4 fail with explicit transient errors
+    const delays = [1_000, 2_000, 4_000, 8_000];
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      expect(coord.find("cm-final")?.attemptCount).toBe(attempt);
+      coord.handleError({
+        code: "internal",
+        message: "db error",
+        client_msg_id: "cm-final",
+        request_id: `req-${attempt}`,
+      });
+      await vi.advanceTimersByTimeAsync(delays[attempt - 1]);
+    }
+
+    // Attempt 5 is in-flight when socket disconnects without ACK/echo
+    expect(sent).toHaveLength(5);
+    expect(coord.find("cm-final")?.attemptCount).toBe(5);
+    expect(coord.find("cm-final")?.status).toBe("sending");
+
+    sock = null;
+    coord.onSocketClosed();
+    expect(coord.find("cm-final")?.status).toBe("queued");
+    expect(coord.find("cm-final")?.unconfirmed).toBe(true);
+    expect(errors).toEqual([]);
+
+    // Even after a full app restart, the unconfirmed 5th attempt is NOT marked failed
+    coord.stop();
+    const coord2 = makeCoord();
+    coord2.restore("outbox:u", "order:u");
+    expect(coord2.find("cm-final")?.status).toBe("queued");
+    expect(coord2.find("cm-final")?.unconfirmed).toBe(true);
+
+    // Reconnect flushes an idempotent confirmation with the same client_msg_id
+    sock = {} as WebSocket;
+    coord2.flush();
+    expect(sent).toHaveLength(6);
+    expect(sent[5]).toMatchObject({ client_msg_id: "cm-final", request_id: "req-6" });
+    expect(coord2.find("cm-final")?.status).toBe("sending");
+    expect(errors).toEqual([]);
+
+    // Server replies with idempotent message_ack -> cleanly resolved
+    const resolved = coord2.resolve("cm-final", "req-6");
+    expect(resolved?.clientMsgId).toBe("cm-final");
+    expect(coord2.find("cm-final")).toBeUndefined();
+    expect(errors).toEqual([]);
+
+    coord2.stop();
+  });
+
+  it("persists aiContext across restart and includes ai_context on initial send and retry", () => {
+    const sock = {} as WebSocket;
+    const sent: Record<string, unknown>[] = [];
+    let reqSeq = 0;
+
+    const makeCoord = () =>
+      new OutboxCoordinator({
+        isOpen: () => true,
+        currentSocket: () => sock,
+        sendFrame: (f) => sent.push(f),
+        newRequestId: () => `req-${++reqSeq}`,
+        onRestoreMessages: vi.fn(),
+        onItemError: vi.fn(),
+        onReuseFailed: vi.fn(),
+      });
+
+    const aiContext = {
+      project_id: "proj-1",
+      identity_id: "ident-1",
+      model_override: "claude-opus",
+      thinking_level: "high",
+    };
+
+    const coord = makeCoord();
+    coord.restore("outbox:ai", "order:ai");
+    coord.enqueue({
+      convId: "c",
+      clientMsgId: "cm-ai",
+      content: "review this",
+      aiContext,
+      optimistic: optimistic("cm-ai", "review this"),
+    });
+    coord.flush();
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      client_msg_id: "cm-ai",
+      ai_context: aiContext,
+    });
+
+    // Simulate restart before ACK
+    coord.stop();
+    const coord2 = makeCoord();
+    coord2.restore("outbox:ai", "order:ai");
+    expect(coord2.find("cm-ai")?.aiContext).toEqual(aiContext);
+
+    coord2.flush();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({
+      client_msg_id: "cm-ai",
+      ai_context: aiContext,
+    });
+
+    // Simulate permanent failure followed by manual retry
+    coord2.handleError({
+      code: "bad_request",
+      message: "bad",
+      client_msg_id: "cm-ai",
+      request_id: "req-2",
+    });
+    coord2.retrySend("cm-ai");
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toMatchObject({
+      client_msg_id: "cm-ai",
+      ai_context: aiContext,
+    });
+
+    coord2.stop();
+  });
+});

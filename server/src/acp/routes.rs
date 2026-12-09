@@ -16,7 +16,8 @@ use crate::model::UserPublic;
 use crate::state::{ConnMsg, SharedState};
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::IntoResponse,
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -398,9 +399,12 @@ struct HostGrantView {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
-async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<HostGrantView>> {
+async fn query_host_grants_with<'e, E>(exec: E, host_id: Uuid) -> AppResult<Vec<HostGrantView>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let rows = sqlx::query("SELECT g.host_id,g.role,g.created_at,u.id,u.username,u.display_name,u.role AS user_role,u.last_seen_at,u.avatar_version,u.avatar_path IS NOT NULL AS has_avatar,(u.account_kind <> 'human' OR u.bot_owner_id IS NOT NULL) AS is_bot,u.account_kind FROM acp_host_grants g JOIN users u ON u.id=g.user_id WHERE g.host_id=$1 ORDER BY CASE g.role WHEN 'owner' THEN 3 WHEN 'operator' THEN 2 ELSE 1 END DESC,g.created_at ASC")
-        .bind(host_id).fetch_all(pool).await?;
+        .bind(host_id).fetch_all(exec).await?;
     Ok(rows
         .into_iter()
         .map(|r| HostGrantView {
@@ -422,14 +426,35 @@ async fn query_host_grants(pool: &sqlx::PgPool, host_id: Uuid) -> AppResult<Vec<
         .collect())
 }
 
+fn grant_version_headers(version: Option<i64>) -> HeaderMap {
+    let mut resp_headers = HeaderMap::new();
+    if let Some(v) = version {
+        if let Ok(val) = HeaderValue::from_str(&v.to_string()) {
+            resp_headers.insert(HeaderName::from_static("x-grant-version"), val);
+        }
+    }
+    resp_headers
+}
+
 async fn list_host_grants(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(host_id): Path<Uuid>,
-) -> AppResult<Json<Vec<HostGrantView>>> {
+) -> AppResult<impl IntoResponse> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Viewer).await?;
-    Ok(Json(query_host_grants(&st.pool, host_id).await?))
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let version: Option<i64> =
+        sqlx::query_scalar("SELECT grant_version FROM acp_hosts WHERE id = $1")
+            .bind(host_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let grants = query_host_grants_with(&mut *tx, host_id).await?;
+    tx.commit().await?;
+    Ok((grant_version_headers(version), Json(grants)))
 }
 
 #[derive(Deserialize)]
@@ -441,51 +466,60 @@ async fn upsert_host_grant(
     headers: HeaderMap,
     Path((host_id, user_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<GrantReq>,
-) -> AppResult<Json<HostGrantView>> {
+) -> AppResult<impl IntoResponse> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let role =
         HostRole::from_str(req.role.trim()).ok_or_else(|| AppError::bad_request("invalid role"))?;
-    authz::set_grant(&st.pool, host_id, user_id, role).await?;
-    let grants = query_host_grants(&st.pool, host_id).await?;
+    let mut tx = st.pool.begin().await?;
+    let version = authz::set_grant_tx(&mut tx, host_id, user_id, role).await?;
+    let grants = query_host_grants_with(&mut *tx, host_id).await?;
+    tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     authz::broadcast_host_acp(
         &st,
         host_id,
         HostRole::Viewer,
         "host_grants_updated",
-        json!({"host_id":host_id,"grants":payload}),
+        json!({"host_id":host_id,"grants":payload,"version":version}),
     );
     let target = grants
         .into_iter()
         .find(|g| g.user.id == user_id)
         .ok_or_else(|| AppError::not_found("user not found"))?;
     crate::supervisor::relay::push_host_grants_sync(&st, host_id, true).await;
-    Ok(Json(target))
+    Ok((grant_version_headers(Some(version)), Json(target)))
 }
 async fn delete_host_grant(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path((host_id, user_id)): Path<(Uuid, Uuid)>,
-) -> AppResult<StatusCode> {
+) -> AppResult<impl IntoResponse> {
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
-    authz::remove_grant(&st.pool, host_id, user_id).await?;
-    let grants = query_host_grants(&st.pool, host_id).await?;
+    let mut tx = st.pool.begin().await?;
+    let version = authz::remove_grant_tx(&mut tx, host_id, user_id).await?;
+    let grants = query_host_grants_with(&mut *tx, host_id).await?;
+    tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     st.send_to_user(
         user_id,
-        &json!({"type":"acp_event","event":"host_deleted","data":{"host_id":host_id}}).to_string(),
+        &json!({
+            "type": "acp_event",
+            "event": "host_deleted",
+            "data": { "host_id": host_id, "grant_version": version }
+        })
+        .to_string(),
     );
     authz::broadcast_host_acp(
         &st,
         host_id,
         HostRole::Viewer,
         "host_grants_updated",
-        json!({"host_id":host_id,"grants":payload}),
+        json!({"host_id":host_id,"grants":payload,"version":version}),
     );
     crate::supervisor::relay::push_host_grants_sync(&st, host_id, true).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((grant_version_headers(Some(version)), StatusCode::NO_CONTENT))
 }
 
 fn cancel_sessions_on_hosts(st: &SharedState, _uid: Uuid, sessions: &[(Uuid, Uuid)]) {
@@ -528,14 +562,14 @@ async fn delete_host(
     .fetch_all(&st.pool)
     .await?;
 
-    let affected = sqlx::query("DELETE FROM acp_hosts WHERE id = $1")
-        .bind(host_id)
-        .execute(&st.pool)
-        .await?
-        .rows_affected();
-    if affected == 0 {
+    let deleted_grant_version: Option<i64> =
+        sqlx::query_scalar("DELETE FROM acp_hosts WHERE id = $1 RETURNING grant_version")
+            .bind(host_id)
+            .fetch_optional(&st.pool)
+            .await?;
+    let Some(deleted_grant_version) = deleted_grant_version else {
         return Err(AppError::not_found("host not found"));
-    }
+    };
     cancel_sessions_on_hosts(&st, uid, &running_sessions);
     if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
         let _ = conn.tx.try_send(ConnMsg::Shutdown(
@@ -544,7 +578,12 @@ async fn delete_host(
     }
     st.fail_acp_host_rpcs(host_id);
     delete_acp_attachment_files(&st.cfg.files_dir, &att_paths).await;
-    broadcast_acp(&st, uid, "host_deleted", json!({ "host_id": host_id }));
+    broadcast_acp(
+        &st,
+        uid,
+        "host_deleted",
+        json!({ "host_id": host_id, "grant_version": deleted_grant_version }),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

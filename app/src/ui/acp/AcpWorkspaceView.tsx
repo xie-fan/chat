@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { isDesktopShell } from "../../api";
 import { getLocalAcpHostId } from "../../acpHost";
 import { hostBridge } from "../../hostBridge";
@@ -23,9 +23,6 @@ import {
   XIcon,
 } from "../icons";
 import { confirmDialog } from "../Modal";
-import DirPickerModal from "../supervisor/DirPickerModal";
-import SubagentDrawer from "../supervisor/SubagentDrawer";
-import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
 import {
   isPiPreset,
   presetMeta,
@@ -36,6 +33,16 @@ import {
   groupTurnsForDisplay,
   ProcessGroupCard,
 } from "./AcpTurnView";
+import { bindStyles } from "../../styles/cx";
+import styles from "./AcpWorkspaceView.module.css";
+
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
+
+const DirPickerModal = retryableLazy(() => import("../supervisor/DirPickerModal"));
+const SubagentDrawer = retryableLazy(() => import("../supervisor/SubagentDrawer"));
+const SupervisorConfigModal = retryableLazy(() => import("../supervisor/SupervisorConfigModal"));
+
+const cx = bindStyles(styles);
 
 /**
  * 桌面端专属本机直连 Agent 页（ADR-003 Switch 1）：
@@ -167,11 +174,11 @@ export default function AcpWorkspaceView() {
 
   if (!desktop) {
     return (
-      <main className="acp-empty-wrap">
-        <div className="empty-state">
+      <main className={cx("acp-empty-wrap")}>
+        <div className={cx("empty-state")}>
           <CpuIcon size={32} />
-          <div className="empty-title">直连 Agent 仅支持桌面端</div>
-          <div className="empty-hint-sm">
+          <div className={cx("empty-title")}>直连 Agent 仅支持桌面端</div>
+          <div className={cx("empty-hint-sm")}>
             请在「会话」页直接与机器主管对话；本机直连会话仅在桌面客户端可用。
           </div>
         </div>
@@ -315,19 +322,19 @@ export default function AcpWorkspaceView() {
   );
 
   return (
-    <div className="acp-shell" data-testid="acp-local-workspace">
-      <aside className="acp-sidebar">
-        <div className="acp-side-head">
+    <div className={cx("acp-shell")} data-drawer-host="" data-testid="acp-local-workspace">
+      <aside className={cx("acp-sidebar")}>
+        <div className={cx("acp-side-head")}>
           <div>
             <strong>本机直连 Agent</strong>
-            <div className="muted" style={{ fontSize: 11.5 }}>
+            <div className={cx("muted")} style={{ fontSize: 11.5 }}>
               直读本机 SQLite · 离线可用
             </div>
           </div>
-          <div className="row" style={{ gap: 4 }}>
+          <div className={cx("row")} style={{ gap: 4 }}>
             <button
               type="button"
-              className="icon-btn"
+              className={cx("icon-btn")}
               title="刷新本机列表"
               aria-label="刷新本机列表"
               onClick={() => void refreshAll()}
@@ -336,7 +343,7 @@ export default function AcpWorkspaceView() {
             </button>
             <button
               type="button"
-              className="btn-accent sup-mini-btn"
+              className={cx("btn-accent sup-mini-btn")}
               onClick={() => setCreating((v) => !v)}
             >
               <PlusIcon size={13} /> 新建
@@ -344,10 +351,10 @@ export default function AcpWorkspaceView() {
           </div>
         </div>
 
-        <div className="acp-side-shortcuts">
+        <div className={cx("acp-side-shortcuts")}>
           <button
             type="button"
-            className="btn-ghost sup-mini-btn"
+            className={cx("btn-ghost sup-mini-btn")}
             onClick={() => setShowSubagents(true)}
           >
             <CpuIcon size={12} /> 子代理
@@ -355,7 +362,7 @@ export default function AcpWorkspaceView() {
           {localHost && (
             <button
               type="button"
-              className="btn-ghost sup-mini-btn"
+              className={cx("btn-ghost sup-mini-btn")}
               onClick={() => setShowSupConfig(true)}
             >
               <GearIcon /> 身份与项目
@@ -364,13 +371,13 @@ export default function AcpWorkspaceView() {
         </div>
 
         {creating && (
-          <div className="sup-fieldset" style={{ margin: "0 10px 10px" }}>
-            <div className="sup-form-stack">
-              <div className="sup-field">
+          <div className={cx("sup-fieldset")} style={{ margin: "0 10px 10px" }}>
+            <div className={cx("sup-form-stack")}>
+              <div className={cx("sup-field")}>
                 <label htmlFor={`${idPrefix}-agent`}>本机 Agent</label>
                 <select
                   id={`${idPrefix}-agent`}
-                  className="acp-select"
+                  className={cx("acp-select")}
                   value={newAgentId}
                   onChange={(e) => setNewAgentId(e.target.value)}
                 >
@@ -383,12 +390,12 @@ export default function AcpWorkspaceView() {
                   ))}
                 </select>
               </div>
-              <div className="sup-field">
+              <div className={cx("sup-field")}>
                 <label htmlFor={`${idPrefix}-cwd`}>工作目录</label>
-                <div className="row" style={{ gap: 6 }}>
+                <div className={cx("row")} style={{ gap: 6 }}>
                   <input
                     id={`${idPrefix}-cwd`}
-                    className="sup-mono"
+                    className={cx("sup-mono")}
                     style={{ flex: 1, minWidth: 0 }}
                     list={`${idPrefix}-proj-list`}
                     value={newCwd}
@@ -397,7 +404,7 @@ export default function AcpWorkspaceView() {
                   />
                   <button
                     type="button"
-                    className="btn-ghost sup-mini-btn"
+                    className={cx("btn-ghost sup-mini-btn")}
                     onClick={() => setShowDirPicker(true)}
                   >
                     浏览…
@@ -411,12 +418,12 @@ export default function AcpWorkspaceView() {
                   ))}
                 </datalist>
                 {s.localProjects.length > 0 && (
-                  <div className="sup-quick-chips">
+                  <div className={cx("sup-quick-chips")}>
                     {s.localProjects.slice(0, 6).map((p) => (
                       <button
                         key={p.id}
                         type="button"
-                        className={`sup-pill-filter${newCwd === p.path ? " on" : ""}`}
+                        className={cx(`sup-pill-filter${newCwd === p.path ? " on" : ""}`)}
                         title={p.path}
                         onClick={() => setNewCwd(p.path)}
                       >
@@ -426,7 +433,7 @@ export default function AcpWorkspaceView() {
                   </div>
                 )}
               </div>
-              <div className="sup-field">
+              <div className={cx("sup-field")}>
                 <label htmlFor={`${idPrefix}-title`}>标题（可选）</label>
                 <input
                   id={`${idPrefix}-title`}
@@ -435,10 +442,10 @@ export default function AcpWorkspaceView() {
                   placeholder="默认按 Agent 与目录命名"
                 />
               </div>
-              <div className="row" style={{ gap: 6 }}>
+              <div className={cx("row")} style={{ gap: 6 }}>
                 <button
                   type="button"
-                  className="btn-accent sup-mini-btn"
+                  className={cx("btn-accent sup-mini-btn")}
                   disabled={busy || s.localAgents.length === 0}
                   onClick={() => void handleCreateSession()}
                 >
@@ -446,7 +453,7 @@ export default function AcpWorkspaceView() {
                 </button>
                 <button
                   type="button"
-                  className="btn-ghost sup-mini-btn"
+                  className={cx("btn-ghost sup-mini-btn")}
                   onClick={() => setCreating(false)}
                 >
                   取消
@@ -456,9 +463,9 @@ export default function AcpWorkspaceView() {
           </div>
         )}
 
-        <div className="acp-session-list">
+        <div className={cx("acp-session-list")}>
           {s.directSessions.length === 0 ? (
-            <div className="muted sup-empty-pad">
+            <div className={cx("muted sup-empty-pad")}>
               暂无本机直连会话。日常任务建议在「会话」中直接与机器主管对话；需要手动直连 CLI 时点右上角「新建」。
             </div>
           ) : (
@@ -469,7 +476,7 @@ export default function AcpWorkspaceView() {
               return (
                 <div
                   key={sess.id}
-                  className={`acp-sess-item${active ? " on" : ""}`}
+                  className={cx(`acp-sess-item${active ? " on" : ""}`)}
                   role="button"
                   tabIndex={0}
                   onClick={() => setActiveId(sess.id)}
@@ -480,10 +487,10 @@ export default function AcpWorkspaceView() {
                     }
                   }}
                 >
-                  <div className="row between" style={{ gap: 6 }}>
-                    <span className="acp-sess-title">
+                  <div className={cx("row between")} style={{ gap: 6 }}>
+                    <span className={cx("acp-sess-title")}>
                         <span
-                          className="acp-chip"
+                          className={cx("acp-chip")}
                           style={{ background: pm.badgeBg, color: "#fff", marginRight: 5 }}
                         >
                           {pm.shortTag}
@@ -492,7 +499,7 @@ export default function AcpWorkspaceView() {
                     </span>
                     <button
                       type="button"
-                      className="icon-btn"
+                      className={cx("icon-btn")}
                       title="删除会话"
                       aria-label={`删除会话 ${sess.title}`}
                       onClick={(e) => {
@@ -503,9 +510,9 @@ export default function AcpWorkspaceView() {
                       <TrashIcon size={12} />
                     </button>
                   </div>
-                  <div className="muted acp-sess-cwd" title={sess.cwd}>
+                  <div className={cx("muted acp-sess-cwd")} title={sess.cwd}>
                     <FolderIcon size={11} /> {sess.cwd}
-                    {sess.running && <span className="sup-inline-badge" style={{ marginLeft: 6 }}>运行中</span>}
+                    {sess.running && <span className={cx("sup-inline-badge")} style={{ marginLeft: 6 }}>运行中</span>}
                   </div>
                 </div>
               );
@@ -514,14 +521,14 @@ export default function AcpWorkspaceView() {
         </div>
       </aside>
 
-      <main className="acp-main">
+      <main className={cx("acp-main")}>
         {err && (
           <div style={{ padding: "10px 16px 0" }}>
-            <div className="sup-notice-err row between" role="alert" style={{ gap: 8 }}>
+            <div className={cx("sup-notice-err row between")} role="alert" style={{ gap: 8 }}>
               <span style={{ wordBreak: "break-word" }}>{err}</span>
               <button
                 type="button"
-                className="btn-ghost sup-mini-btn"
+                className={cx("btn-ghost sup-mini-btn")}
                 onClick={() => void refreshAll()}
               >
                 重试
@@ -530,23 +537,23 @@ export default function AcpWorkspaceView() {
           </div>
         )}
         {!activeSession ? (
-          <div className="empty-state" style={{ margin: "auto", maxWidth: 420 }}>
+          <div className={cx("empty-state")} style={{ margin: "auto", maxWidth: 420 }}>
             <CpuIcon size={34} />
-            <div className="empty-title">选择一个本机直连会话</div>
-            <div className="empty-hint-sm">
+            <div className={cx("empty-title")}>选择一个本机直连会话</div>
+            <div className={cx("empty-hint-sm")}>
               此页面仅在桌面端可见，直连本机 SQLite 与 CLI 进程，不向服务端上传逐 token 流。
             </div>
-            <div className="row" style={{ gap: 8, marginTop: 12 }}>
+            <div className={cx("row")} style={{ gap: 8, marginTop: 12 }}>
               <button
                 type="button"
-                className="btn-accent"
+                className={cx("btn-accent")}
                 onClick={() => setCreating(true)}
               >
                 <PlusIcon size={14} /> 新建直连会话
               </button>
               <button
                 type="button"
-                className="btn-ghost"
+                className={cx("btn-ghost")}
                 onClick={() => setState({ tab: "me" })}
               >
                 管理本机 Agent
@@ -555,17 +562,17 @@ export default function AcpWorkspaceView() {
           </div>
         ) : (
           <>
-            <header className="acp-main-head">
+            <header className={cx("acp-main-head")}>
               <div style={{ minWidth: 0 }}>
-                <div className="chat-title">{activeSession.title}</div>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  {activeAgent?.name ?? "未知 Agent"} · <code className="sup-mono">{activeSession.cwd}</code>
+                <div className={cx("chat-title")}>{activeSession.title}</div>
+                <div className={cx("muted")} style={{ fontSize: 12 }}>
+                  {activeAgent?.name ?? "未知 Agent"} · <code className={cx("sup-mono")}>{activeSession.cwd}</code>
                 </div>
               </div>
               {activeSession.running && (
                 <button
                   type="button"
-                  className="btn-ghost sup-mini-btn"
+                  className={cx("btn-ghost sup-mini-btn")}
                   onClick={() => void handleCancel()}
                 >
                   <XIcon size={12} /> 停止
@@ -573,9 +580,9 @@ export default function AcpWorkspaceView() {
               )}
             </header>
 
-            <div className="acp-turns-scroll" ref={scrollRef}>
+            <div className={cx("acp-turns-scroll")} ref={scrollRef}>
               {grouped.length === 0 ? (
-                <div className="muted sup-empty-pad">输入指令直接与本机 CLI 对话…</div>
+                <div className={cx("muted sup-empty-pad")}>输入指令直接与本机 CLI 对话…</div>
               ) : (
                 grouped.map((entry) =>
                   entry.kind === "turn" ? (
@@ -597,14 +604,14 @@ export default function AcpWorkspaceView() {
               )}
             </div>
 
-            <footer className="acp-composer-bar">
-              <div className="acp-composer-controls">
-                <label htmlFor={`${idPrefix}-model`} className="visually-hidden">
+            <footer className={cx("acp-composer-bar")}>
+              <div className={cx("acp-composer-controls")}>
+                <label htmlFor={`${idPrefix}-model`} className={cx("visually-hidden")}>
                   模型
                 </label>
                 <input
                   id={`${idPrefix}-model`}
-                  className="acp-select"
+                  className={cx("acp-select")}
                   list={`${idPrefix}-models`}
                   value={modelOverride}
                   onChange={(e) => setModelOverride(e.target.value)}
@@ -617,12 +624,12 @@ export default function AcpWorkspaceView() {
                   ))}
                 </datalist>
 
-                <label htmlFor={`${idPrefix}-think`} className="visually-hidden">
+                <label htmlFor={`${idPrefix}-think`} className={cx("visually-hidden")}>
                   思考档位
                 </label>
                 <select
                   id={`${idPrefix}-think`}
-                  className="acp-select"
+                  className={cx("acp-select")}
                   value={thinkingLevel}
                   onChange={(e) => setThinkingLevel(e.target.value)}
                 >
@@ -633,12 +640,12 @@ export default function AcpWorkspaceView() {
                   ))}
                 </select>
 
-                <label htmlFor={`${idPrefix}-perm`} className="visually-hidden">
+                <label htmlFor={`${idPrefix}-perm`} className={cx("visually-hidden")}>
                   权限策略
                 </label>
                 <select
                   id={`${idPrefix}-perm`}
-                  className="acp-select"
+                  className={cx("acp-select")}
                   value={permPolicy}
                   onChange={(e) => setPermPolicy(e.target.value as AcpPermissionPolicy)}
                 >
@@ -647,8 +654,8 @@ export default function AcpWorkspaceView() {
                   <option value="allow_all">完全自动</option>
                 </select>
               </div>
-              <div className="acp-composer-input-row">
-                <label htmlFor={`${idPrefix}-prompt`} className="visually-hidden">
+              <div className={cx("acp-composer-input-row")}>
+                <label htmlFor={`${idPrefix}-prompt`} className={cx("visually-hidden")}>
                   输入直连指令
                 </label>
                 <textarea
@@ -666,7 +673,7 @@ export default function AcpWorkspaceView() {
                 />
                 <button
                   type="button"
-                  className="btn-accent"
+                  className={cx("btn-accent")}
                   disabled={busy || activeSession.running || !promptText.trim()}
                   onClick={() => void handleSend()}
                 >
@@ -679,26 +686,38 @@ export default function AcpWorkspaceView() {
       </main>
 
       {showSubagents && (
-        <SubagentDrawer
-          hostId={localHost?.id ?? localHostId}
-          onClose={() => setShowSubagents(false)}
-        />
+        <LazyErrorBoundary label="子代理面板" onDismiss={() => setShowSubagents(false)}>
+          <Suspense fallback={null}>
+            <SubagentDrawer
+              hostId={localHost?.id ?? localHostId}
+              onClose={() => setShowSubagents(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {showSupConfig && localHost && (
-        <SupervisorConfigModal
-          host={localHost}
-          initialTab="identities"
-          onClose={() => setShowSupConfig(false)}
-        />
+        <LazyErrorBoundary label="主管配置" onDismiss={() => setShowSupConfig(false)}>
+          <Suspense fallback={null}>
+            <SupervisorConfigModal
+              host={localHost}
+              initialTab="identities"
+              onClose={() => setShowSupConfig(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
       {showDirPicker && (
-        <DirPickerModal
-          title="选择直连会话工作目录"
-          initialPath={newCwd || s.localProjects[0]?.path || ""}
-          favorites={s.localProjects}
-          onSelect={(p) => setNewCwd(p)}
-          onClose={() => setShowDirPicker(false)}
-        />
+        <LazyErrorBoundary label="目录选择" onDismiss={() => setShowDirPicker(false)}>
+          <Suspense fallback={null}>
+            <DirPickerModal
+              title="选择直连会话工作目录"
+              initialPath={newCwd || s.localProjects[0]?.path || ""}
+              favorites={s.localProjects}
+              onSelect={(p) => setNewCwd(p)}
+              onClose={() => setShowDirPicker(false)}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
       )}
     </div>
   );

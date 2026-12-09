@@ -2,16 +2,27 @@ use super::*;
 
 // ---------- users ----------
 
+pub(super) async fn load_me_with<'e, E>(executor: E, uid: Uuid) -> AppResult<UserPublic>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let row = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
+        .bind(uid)
+        .fetch_one(executor)
+        .await?;
+    Ok(UserPublic::from(&row))
+}
+
+pub(super) async fn load_me(st: &SharedState, uid: Uuid) -> AppResult<UserPublic> {
+    load_me_with(&st.pool, uid).await
+}
+
 pub(super) async fn get_me(
     State(st): State<SharedState>,
     headers: HeaderMap,
 ) -> AppResult<Json<UserPublic>> {
     let uid = uid_of(&headers, &st).await?;
-    let row = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
-        .bind(uid)
-        .fetch_one(&st.pool)
-        .await?;
-    Ok(Json(self_public(&st, &row).await?))
+    Ok(Json(load_me(&st, uid).await?))
 }
 
 /// GET /users/me/storage（V2 P2-1）：本人附件用量与配额；quota_bytes 为 null 表示不限

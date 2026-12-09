@@ -66,6 +66,8 @@ import type {
   AdminUserView,
   AttachmentView,
   AuthResponse,
+  BootstrapResponse,
+  BootstrapResult,
   BotView,
   BackupCreated,
   BackupList,
@@ -101,7 +103,8 @@ import type {
 const DEFAULT_DESKTOP_SERVER = "https://chat.287152.xyz";
 const SS_CUR_SERVER = "chat_cur_server";
 
-export const inTauri = () => "__TAURI_INTERNALS__" in globalThis || "__TAURI__" in globalThis;
+export const inTauri = () =>
+  __IS_DESKTOP_TARGET__ && ("__TAURI_INTERNALS__" in globalThis || "__TAURI__" in globalThis);
 
 /** 兜底服务器：Web 端 = 同源（规范化后恰为 location.origin）；桌面端 = 正式部署地址 */
 function defaultServer(): string {
@@ -231,6 +234,7 @@ export function removeServer(url: string): string {
     }
     removeServerData(localStorage, scope);
     removeServerEntry(localStorage, norm);
+    bootstrapFallbackServers.delete(norm);
   } catch {}
   try {
     sessionStorage.removeItem(kickReasonKey(scope));
@@ -773,11 +777,15 @@ async function raw(
 // 登录/注册的 401 是业务错误（密码错/邀请码无效），与会话凭据无关：不触发刷新、不登出
 const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/register"]);
 
-async function call<T>(
+type CallOptions = {
+  timeoutMs?: number;
+  onProgress?: (loaded: number, total: number, attempt?: number) => void;
+};
+async function callWithResponse<T>(
   path: string,
   init?: RequestInit,
-  opts?: { timeoutMs?: number; onProgress?: (loaded: number, total: number, attempt?: number) => void },
-): Promise<T> {
+  opts?: CallOptions,
+): Promise<{ data: T; res: Response }> {
   const gen = session();
   const srv = getServer();
   let res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 1);
@@ -801,7 +809,7 @@ async function call<T>(
     if (reason) denySession(401, reason, srv);
     if (res.status === 401) throw new ApiError(503, "暂时连不上服务器，请稍后再试");
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return { data: undefined as T, res };
   const text = await res.text();
   requireSession(gen);
   if (!res.ok) {
@@ -834,7 +842,20 @@ async function call<T>(
     }
     throw new ApiError(res.status, msg, { code, hasErrorField });
   }
-  return JSON.parse(text) as T;
+  return { data: JSON.parse(text) as T, res };
+}
+
+async function call<T>(path: string, init?: RequestInit, opts?: CallOptions): Promise<T> {
+  return (await callWithResponse<T>(path, init, opts)).data;
+}
+
+function parseGrantVersionHeader(res: Response): number | null {
+  const rawVer = res.headers?.get?.("x-grant-version");
+  if (!rawVer) return null;
+  const trimmed = rawVer.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 const post = <T>(p: string, body?: unknown) =>
@@ -891,6 +912,7 @@ export function deviceLabel(): string {
 
 /** Tauri 桌面壳（Windows / macOS / Linux）；网页与 Android 为 false */
 export function isDesktopShell(): boolean {
+  if (!__IS_DESKTOP_TARGET__) return false;
   const w = globalThis as { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown; navigator?: { userAgent?: string } };
   if (!w.__TAURI_INTERNALS__ && !w.__TAURI__) return false;
   return !/Android/i.test(w.navigator?.userAgent ?? "");
@@ -912,6 +934,83 @@ function syncAccountProfile(u: UserPublic) {
     }
   } catch {}
 }
+
+// ---------- bootstrap ----------
+// 按服务器记录是否缺少 GET /v1/bootstrap（404 降级后本会话不再重复请求）
+const bootstrapFallbackServers = new Set<string>();
+
+/** 测试用：清理按服务器记录的 /v1/bootstrap 404 降级缓存 */
+export function resetBootstrapFallback(srv?: string) {
+  if (srv) bootstrapFallbackServers.delete(normalizeServerUrl(srv) ?? srv);
+  else bootstrapFallbackServers.clear();
+}
+
+async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResult> {
+  const gen = session();
+  const [meRes, convsRes, friendsRes, reqsRes, supRes, acpRes] = await Promise.allSettled([
+    auth.me(),
+    convs.list(),
+    friends.list(),
+    friends.requests(),
+    supervisors.list(),
+    includeAcp ? acp.bootstrap({ includeTurns: false }) : Promise.resolve(undefined),
+  ]);
+  const settled = includeAcp
+    ? [meRes, convsRes, friendsRes, reqsRes, supRes, acpRes]
+    : [meRes, convsRes, friendsRes, reqsRes, supRes];
+
+  // 若任一请求触发 401/403 denySession 登出，直接上抛认证错误而不是返回残缺数据
+  const authErr = settled.find(
+    (r): r is PromiseRejectedResult =>
+      r.status === "rejected" &&
+      r.reason instanceof ApiError &&
+      (r.reason.status === 401 || r.reason.status === 403) &&
+      !loadSession(),
+  );
+  if (authErr) throw authErr.reason;
+  requireSession(gen);
+
+  if (settled.every((r) => r.status === "rejected")) {
+    throw (settled[0] as PromiseRejectedResult).reason;
+  }
+
+  const result: BootstrapResult = {};
+  if (meRes.status === "fulfilled") result.me = meRes.value;
+  if (convsRes.status === "fulfilled") result.conversations = convsRes.value;
+  if (friendsRes.status === "fulfilled") result.friends = friendsRes.value;
+  if (reqsRes.status === "fulfilled") result.requests = reqsRes.value;
+  if (supRes.status === "fulfilled") result.supervisors = supRes.value;
+  if (acpRes.status === "fulfilled" && acpRes.value) result.acp = acpRes.value;
+  return result;
+}
+
+export const bootstrap = {
+  fetch: async (opts?: { includeAcp?: boolean }): Promise<BootstrapResult> => {
+    const includeAcp = opts?.includeAcp === true;
+    const srv = getServer();
+    if (bootstrapFallbackServers.has(srv)) {
+      return fetchLegacyBootstrap(includeAcp);
+    }
+    const path = includeAcp ? "/bootstrap?include_acp=1" : "/bootstrap";
+    try {
+      const data = await get<BootstrapResponse>(path);
+      syncAccountProfile(data.me);
+      return data;
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.status === 404) {
+          bootstrapFallbackServers.add(srv);
+          return fetchLegacyBootstrap(includeAcp);
+        }
+        // 保留 401/403 认证失败上抛；服务端返回 5xx 时按域独立降级恢复（不写入 404 旧服缓存）
+        if (e.status >= 500) {
+          return fetchLegacyBootstrap(includeAcp);
+        }
+      }
+      throw e;
+    }
+  },
+};
 
 // ---------- auth ----------
 export const auth = {
@@ -1351,6 +1450,9 @@ export const admin = {
       xhr.send(fd);
     }),
   restoreDroppedBackup: async (id: string, onProgress: (pct: number) => void) => {
+    if (!__IS_DESKTOP_TARGET__) {
+      throw new Error("仅桌面客户端支持原生拖拽恢复备份");
+    }
     const { Channel, invoke } = await import("@tauri-apps/api/core");
     requireIdentity();
     const progress = new Channel<number>();
@@ -1386,10 +1488,37 @@ export const acp = {
   rotateHostToken: (hostId: string) =>
     post<HostTokenBundle>(`/acp/hosts/${hostId}/rotate-token`, {}),
   listGrants: (hostId: string) => get<HostGrantView[]>(`/acp/hosts/${hostId}/grants`),
+  listGrantsWithVersion: async (
+    hostId: string,
+  ): Promise<{ grants: HostGrantView[]; version: number | null }> => {
+    const { data, res } = await callWithResponse<HostGrantView[]>(`/acp/hosts/${hostId}/grants`);
+    return { grants: data, version: parseGrantVersionHeader(res) };
+  },
   upsertGrant: (hostId: string, userId: string, role: HostRole) =>
     put<HostGrantView>(`/acp/hosts/${hostId}/grants/${userId}`, { role }),
+  upsertGrantWithVersion: async (
+    hostId: string,
+    userId: string,
+    role: HostRole,
+  ): Promise<{ grant: HostGrantView; version: number | null }> => {
+    const { data, res } = await callWithResponse<HostGrantView>(
+      `/acp/hosts/${hostId}/grants/${userId}`,
+      { method: "PUT", body: JSON.stringify({ role }) },
+    );
+    return { grant: data, version: parseGrantVersionHeader(res) };
+  },
   deleteGrant: (hostId: string, userId: string) =>
     del<void>(`/acp/hosts/${hostId}/grants/${userId}`),
+  deleteGrantWithVersion: async (
+    hostId: string,
+    userId: string,
+  ): Promise<{ version: number | null }> => {
+    const { res } = await callWithResponse<void>(
+      `/acp/hosts/${hostId}/grants/${userId}`,
+      { method: "DELETE" },
+    );
+    return { version: parseGrantVersionHeader(res) };
+  },
   renameHost: (id: string, name: string) => patch<AcpHost>(`/acp/hosts/${id}`, { name }),
   deleteHost: (id: string) => del<void>(`/acp/hosts/${id}`),
   listDirs: (hostId: string, path = "") =>
@@ -1669,6 +1798,15 @@ export const supervisors = {
 };
 
 // ---------- Host-First Live RPC Control Plane (Owner-gated) ----------
+export interface HostOperationStatus<T = unknown> {
+  op_id: string;
+  kind?: string;
+  status: "pending_confirmation" | "completed" | "rejected" | "failed";
+  result?: T | null;
+  error?: string | null;
+  message?: string;
+}
+
 export const hostControlApi = {
   getSupervisorConfig: (hostId: string) =>
     get<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`),
@@ -1676,13 +1814,15 @@ export const hostControlApi = {
     hostId: string,
     config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
   ) => put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
+  getOperation: <T = unknown>(hostId: string, opId: string) =>
+    get<HostOperationStatus<T>>(`/acp/hosts/${hostId}/operations/${encodeURIComponent(opId)}`),
 
   listAgents: (hostId: string) =>
     get<LocalAgent[]>(`/acp/hosts/${hostId}/local-agents`),
   upsertAgent: (
     hostId: string,
     agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
-  ) => post<LocalAgent>(`/acp/hosts/${hostId}/local-agents`, agent),
+  ) => post<LocalAgent | HostOperationStatus<LocalAgent>>(`/acp/hosts/${hostId}/local-agents`, agent),
   deleteAgent: (hostId: string, agentId: string) =>
     del<void>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}`),
   probeAgent: (hostId: string, agentId: string) =>
@@ -1721,7 +1861,11 @@ export const hostControlApi = {
       permission_policy: AcpPermissionPolicy;
       mode: "read" | "write";
     },
-  ) => post<SubagentIdentity>(`/acp/hosts/${hostId}/identities`, identity),
+  ) =>
+    post<SubagentIdentity | HostOperationStatus<SubagentIdentity>>(
+      `/acp/hosts/${hostId}/identities`,
+      identity,
+    ),
   deleteIdentity: (hostId: string, identityId: string) =>
     del<void>(`/acp/hosts/${hostId}/identities/${encodeURIComponent(identityId)}`),
 

@@ -1,3 +1,5 @@
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type {
   BrainEventView,
@@ -12,6 +14,8 @@ import {
   formatThinkingBadge,
 } from "./supervisorMeta";
 import { buildNormalizedSteps } from "./supervisorSteps";
+
+const cx = bindStyles(styles);
 
 export interface SupervisorStepBarProps {
   supervisorName: string;
@@ -181,7 +185,7 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
 
   return (
     <div
-      className={`sup-step-bar${isError ? " is-error" : ""}${!isRunning && !isError ? " is-settled" : ""}${compactError && isError ? " is-compact" : ""}${expanded ? " is-expanded" : ""}${inline ? " is-inline" : ""} is-clickable`}
+      className={cx(`sup-step-bar${isError ? " is-error" : ""}${!isRunning && !isError ? " is-settled" : ""}${compactError && isError ? " is-compact" : ""}${expanded ? " is-expanded" : ""}${inline ? " is-inline" : ""} is-clickable`)}
       data-testid="supervisor-step-bar"
       data-run-id={runKey || undefined}
       role={isError ? "alert" : "status"}
@@ -189,15 +193,15 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
       onClick={(e) => {
         e.stopPropagation();
         const target = e.target as HTMLElement | null;
-        if (target?.closest("button, a, input, select, textarea, .sup-step-panel")) return;
+        if (target?.closest('button, a, input, select, textarea, [data-testid="supervisor-step-panel"]')) return;
         if (window.getSelection()?.toString()) return;
         toggleExpand();
       }}
     >
-      <div className="sup-step-summary">
+      <div className={cx("sup-step-summary")}>
         <button
           type="button"
-          className="sup-step-trigger"
+          className={cx("sup-step-trigger")}
           data-testid="supervisor-step-trigger"
           aria-expanded={expanded}
           title={triggerHint}
@@ -207,19 +211,19 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
             toggleExpand();
           }}
         >
-          <span className={dotClass} aria-hidden="true" />
+          <span className={cx(dotClass)} aria-hidden="true" />
           {(isRunning || isError) && (
-            <span className="sup-step-who">{supervisorName}</span>
+            <span className={cx("sup-step-who")}>{supervisorName}</span>
           )}
-          <span className="sup-step-label">{summaryLabel}</span>
+          <span className={cx("sup-step-label")}>{summaryLabel}</span>
           {stepCountText && (
-            <span className="sup-step-meta" data-testid="supervisor-step-count">
+            <span className={cx("sup-step-meta")} data-testid="supervisor-step-count">
               · {stepCountText}
             </span>
           )}
           {thinking && (
             <span
-              className={`sup-step-chip${thinking.includes("→") ? " is-warn" : ""}`}
+              className={cx(`sup-step-chip${thinking.includes("→") ? " is-warn" : ""}`)}
               title={
                 thinking.includes("→")
                   ? `请求档位与实际生效档位不同：${thinking}`
@@ -230,22 +234,22 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
             </span>
           )}
           {elapsedLabel && (
-            <span className="sup-step-elapsed" aria-label={`耗时 ${elapsedLabel}`}>
+            <span className={cx("sup-step-elapsed")} aria-label={`耗时 ${elapsedLabel}`}>
               {elapsedLabel}
             </span>
           )}
           <ChevronRightIcon
             size={12}
-            className={`sup-step-chev${expanded ? " is-open" : ""}`}
+            className={cx(`sup-step-chev${expanded ? " is-open" : ""}`)}
           />
         </button>
 
         {hasActions && (
-          <span className="sup-step-actions">
+          <span className={cx("sup-step-actions")}>
             {hasCancel && (
               <button
                 type="button"
-                className="sup-step-link is-danger"
+                className={cx("sup-step-link is-danger")}
                 data-testid="supervisor-step-cancel"
                 disabled={isCancelling}
                 onClick={(e) => {
@@ -260,7 +264,7 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
             {hasDismiss && (
               <button
                 type="button"
-                className="sup-step-link"
+                className={cx("sup-step-link")}
                 aria-label="关闭错误提示"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -276,12 +280,12 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
 
       {expanded && (
         <div
-          className="sup-step-panel"
+          className={cx("sup-step-panel")}
           data-testid="supervisor-step-panel"
           onClick={(e) => e.stopPropagation()}
         >
           {run && (
-            <div className="sup-step-run-meta">
+            <div className={cx("sup-step-run-meta")}>
               <span>{brainTriggerLabel(run.trigger_kind)}</span>
               <span>· {run.resumed ? "热复用" : "冷启动"}</span>
               {run.model && <span>· {run.model}</span>}
@@ -289,21 +293,21 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
           )}
 
           {steps.length > 0 ? (
-            <ul className="sup-step-list" role="list">
+            <ul className={cx("sup-step-list")} role="list">
               {steps.map((st) => (
                 <li
                   key={st.key}
-                  className={`sup-step-item${st.isError ? " is-error" : ""}`}
+                  className={cx(`sup-step-item${st.isError ? " is-error" : ""}`)}
                 >
-                  <span className={`sup-step-kind is-${st.kind}`}>{st.kindLabel}</span>
-                  <span className="sup-step-item-body">
-                    <span className="sup-step-item-label">{st.label}</span>
+                  <span className={cx(`sup-step-kind is-${st.kind}`)}>{st.kindLabel}</span>
+                  <span className={cx("sup-step-item-body")}>
+                    <span className={cx("sup-step-item-label")}>{st.label}</span>
                     {st.detail && (
-                      <span className="sup-step-item-detail">{st.detail}</span>
+                      <span className={cx("sup-step-item-detail")}>{st.detail}</span>
                     )}
                   </span>
                   {(st.clock || st.deltaLabel) && (
-                    <span className="sup-step-item-time">
+                    <span className={cx("sup-step-item-time")}>
                       {st.deltaLabel ? `${st.deltaLabel} · ${st.clock}` : st.clock}
                     </span>
                   )}
@@ -311,19 +315,19 @@ export const SupervisorStepBar = memo(function SupervisorStepBar({
               ))}
             </ul>
           ) : loadingSteps ? (
-            <div className="sup-step-empty">正在加载执行步骤…</div>
+            <div className={cx("sup-step-empty")}>正在加载执行步骤…</div>
           ) : (
-            <div className="sup-step-empty">
+            <div className={cx("sup-step-empty")}>
               {isRunning ? "等待执行步骤…" : "本次执行未记录额外步骤"}
             </div>
           )}
 
           {loadingSteps && steps.length > 0 && (
-            <div className="sup-step-loading">正在同步完整步骤…</div>
+            <div className={cx("sup-step-loading")}>正在同步完整步骤…</div>
           )}
 
           {errorText && !errorAlreadyInSteps && !(isError && compactError) && (
-            <div className="sup-step-err-box">{errorText}</div>
+            <div className={cx("sup-step-err-box")}>{errorText}</div>
           )}
         </div>
       )}

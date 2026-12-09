@@ -211,7 +211,7 @@ pub(super) async fn finish_edit(
     conv: Uuid,
     message_id: Uuid,
 ) -> Result<Edited, PostError> {
-    let row = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(message_id)
         .fetch_one(&mut **tx)
         .await?;
@@ -310,7 +310,7 @@ pub(super) async fn recall_in_tx(
     // 附件仍在保留期且发起者是上传者时照常给出 recalled_attachment_id——
     // 客户端可拿它补齐首次响应丢失的取回能力；已过期/被清扫的行不给（给了也 404）。
     if m.deleted_at.is_some() {
-        let row = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+        let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
             .bind(message_id)
             .fetch_one(&mut **tx)
             .await?;
@@ -398,7 +398,7 @@ pub(super) async fn recall_in_tx(
         .await?;
     }
 
-    let row = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(message_id)
         .fetch_one(&mut **tx)
         .await?;
@@ -667,10 +667,9 @@ pub async fn pinned_message_views(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, MsgViewRow>(
-        "SELECT * FROM message_views
-          WHERE conversation_id = $1 AND id = ANY($2) AND deleted_at IS NULL",
-    )
+    let rows = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!(
+        "WHERE conversation_id = $1 AND id = ANY($2) AND deleted_at IS NULL"
+    ))
     .bind(conv)
     .bind(ids)
     .fetch_all(pool)
@@ -790,7 +789,7 @@ pub(super) async fn reaction_in_tx(
             .await?;
     }
 
-    let row = sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = $1")
+    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
         .bind(message_id)
         .fetch_one(&mut **tx)
         .await?;

@@ -392,13 +392,20 @@ export function updateSavedAccountTokens(
 // ---------- 删除服务器 / 删除单账号：按 scope (+ userId) 精确清理 ----------
 // 只认 `<prefix>:<enc>:`（带尾冒号）开头的键：enc 本身无冒号，
 // 别的服务器的 enc 即使以它为前缀也接不上冒号，不会误匹配。
-const DATA_PREFIXES = ["chat_cache:", "chat_outbox:", "chat_drafts:", "chat_reedit:"];
+const DATA_PREFIXES = [
+  "chat_cache:",
+  "chat_outbox:",
+  "chat_drafts:",
+  "chat_reedit:",
+  "chat_ai_templates:",
+];
 
 export function removeUserServerData(storage: Stor, scope: string, userId: string): void {
   try {
     storage.removeItem(`chat_cache:${scope}:${userId}`);
     storage.removeItem(`chat_outbox:${scope}:${userId}`);
     storage.removeItem(`chat_reedit:${scope}:${userId}`);
+    storage.removeItem(`chat_ai_templates:${scope}:${userId}`);
     const dKey = `chat_drafts:${scope}:${userId}`;
     const raw = storage.getItem(dKey);
     if (raw) {

@@ -1,4 +1,9 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useSyncExternalStore } from "react";
+import ModalDialog from "./ModalDialog";
+import { bindStyles } from "../styles/cx";
+import styles from "./Modal.module.css";
+
+const cx = bindStyles(styles);
 
 /**
  * 应用内 Modal（GLOSSARY: In-app Modal）——替代 window.confirm/alert。
@@ -17,12 +22,14 @@ export interface DialogOptions {
 }
 
 export interface PendingDialog {
+  id: number;
   kind: "confirm" | "alert";
   message: string;
   opts: DialogOptions;
   resolve: (ok: boolean) => void;
 }
 
+let nextDialogId = 1;
 let current: PendingDialog | null = null;
 const queue: PendingDialog[] = [];
 const listeners = new Set<() => void>();
@@ -38,7 +45,7 @@ function pump() {
 
 function enqueue(kind: PendingDialog["kind"], message: string, opts: DialogOptions) {
   return new Promise<boolean>((resolve) => {
-    queue.push({ kind, message, opts, resolve });
+    queue.push({ id: nextDialogId++, kind, message, opts, resolve });
     const had = current;
     pump();
     if (current !== had) emit();
@@ -84,40 +91,48 @@ export function dismissAllDialogs() {
 
 export function DialogHost() {
   const d = useSyncExternalStore(subscribeDialogs, getDialogSnapshot, () => null);
+  const titleId = useId();
+
+  // 队列从空闲进入激活时捕获原始触发元素，跨连续排队项保留，直到队列清空后归还焦点
+  const queueTriggerRef = useRef<HTMLElement | null>(null);
+  const prevDialogIdRef = useRef<number | null>(null);
+  if (d && prevDialogIdRef.current === null && typeof document !== "undefined") {
+    const active = document.activeElement;
+    queueTriggerRef.current = active instanceof HTMLElement ? active : null;
+  }
+  prevDialogIdRef.current = d ? d.id : null;
 
   useEffect(() => {
-    if (!d) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") resolveDialog(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    if (!d) {
+      queueTriggerRef.current = null;
+    }
   }, [d]);
 
   if (!d) return null;
   return (
-    <div className="dlg-mask" data-testid="modal-mask" onClick={() => resolveDialog(false)}>
-      <div
-        className="dlg"
-        role="dialog"
-        aria-modal="true"
-        data-testid="modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="dlg-title" data-testid="modal-title">
+    <ModalDialog
+      key={d.id}
+      labelledBy={titleId}
+      restoreFocusTo={queueTriggerRef.current}
+      onClose={() => resolveDialog(false)}
+      data-testid="modal"
+    >
+      <div className={cx("dlg")}>
+        <div id={titleId} className={cx("dlg-title")} data-testid="modal-title">
           {d.opts.title ?? (d.kind === "confirm" ? "请确认" : "提示")}
         </div>
-        <div className="dlg-msg" data-testid="modal-message">
+        <div className={cx("dlg-msg")} data-testid="modal-message">
           {d.message}
         </div>
-        <div className="dlg-actions">
+        <div className={cx("dlg-actions")}>
           {d.kind === "confirm" && (
-            <button data-testid="modal-cancel" onClick={() => resolveDialog(false)}>
+            <button type="button" data-testid="modal-cancel" onClick={() => resolveDialog(false)}>
               {d.opts.cancelText ?? "取消"}
             </button>
           )}
           <button
-            className={d.opts.danger ? "danger-fill" : "primary"}
+            type="button"
+            className={cx(d.opts.danger ? "danger-fill" : "primary")}
             data-testid="modal-ok"
             autoFocus
             onClick={() => resolveDialog(true)}
@@ -126,6 +141,6 @@ export function DialogHost() {
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

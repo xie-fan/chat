@@ -1,14 +1,29 @@
 import { create } from "zustand";
+import { useRef } from "react";
 import { loadSession, serverScope } from "./api";
 import { newClientId } from "./clientId";
-import { writeDrafts, type DraftEntry, type DraftReuse } from "./drafts";
+import {
+  clearSentAiRefs,
+  hasDraftAiFields,
+  mergeDraftAi,
+  setDraftText,
+  writeDrafts,
+  type DraftAiContext,
+  type DraftAiPatch,
+  type DraftEntry,
+  type DraftReuse,
+  type DraftTextEditRange,
+  type SentAiReplyRef,
+} from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
 import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
 import type {
+  AcpHost,
   AcpTurn,
   BrainEventView,
   BrainRunView,
   HostGrantView,
+  HostRole,
   MessageView,
   SupervisorApprovalView,
   SupervisorView,
@@ -44,6 +59,7 @@ import {
   applyPrefUpdate,
   convAvatarText,
   convTitle,
+  compareMessages,
   createChatSlice,
   dropOptimistic,
   enforceMessageCaps,
@@ -108,6 +124,7 @@ import {
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
   mergeBrainEventSnapshot,
+  mergeSubagentRunHosts,
   mergeSubagentRuns,
   mergeTurnSnapshot,
   nextBrainDetailRequestGen,
@@ -124,6 +141,7 @@ import {
   touchTurnRecency,
   upsertById,
   upsertSupervisor,
+  type HostConfirmedRole,
   type SupervisorState,
 } from "./stores/supervisorSlice";
 
@@ -185,6 +203,7 @@ export {
   getBrainDetailGen,
   mergeTurnSnapshot,
   mergeSubagentRuns,
+  mergeSubagentRunHosts,
   mergeBrainEventSnapshot,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_SUBAGENT,
@@ -203,6 +222,7 @@ export type {
   PresenceState,
   ContactsState,
   AcpState,
+  HostConfirmedRole,
   SupervisorState,
 };
 
@@ -213,6 +233,95 @@ export type AppState = AuthShellState &
   ContactsState &
   AcpState &
   SupervisorState;
+
+function validGrantVersion(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/** 宿主当前有效角色及版本解析结果。 */
+export interface EffectiveHostRoleInfo {
+  role: HostRole | undefined;
+  version: number | null;
+  grantsKnown: boolean;
+  pairedGrantsVer: number | null;
+  myGrantRole: HostRole | undefined;
+}
+
+export type HostRoleState = Pick<
+  AppState,
+  "me" | "acpHosts" | "supervisors" | "hostGrants" | "hostGrantVersions" | "hostConfirmedRoles"
+>;
+
+/**
+ * 解析当前用户在指定宿主上的最新已确认角色及版本信息：
+ * 在 hostGrants（配对 hostGrantVersions）、acpHosts、supervisors 与 hostConfirmedRoles 之间
+ * 取 grant_version 最高者（同版本按 grants > host > supervisor > confirmed 决胜），
+ * 无版本号旧协议回退到 liveHost.my_role ?? existing?.my_role。
+ */
+export function resolveEffectiveHostRoleInfo(
+  s: HostRoleState,
+  hostOrId: AcpHost | string | null | undefined,
+  fallbackSup?: SupervisorView | null,
+): EffectiveHostRoleInfo {
+  const hostId = typeof hostOrId === "string" ? hostOrId : hostOrId?.id;
+  const fallbackHost = typeof hostOrId === "object" && hostOrId ? hostOrId : null;
+  if (!hostId) {
+    return {
+      role: fallbackSup?.my_role,
+      version: null,
+      grantsKnown: false,
+      pairedGrantsVer: null,
+      myGrantRole: undefined,
+    };
+  }
+  const liveHost = s.acpHosts.find((x) => x.id === hostId) ?? fallbackHost;
+  const matchingFallbackSup =
+    fallbackSup && fallbackSup.host_id === hostId ? fallbackSup : null;
+  const existing =
+    (s.supervisors ?? []).find((x) => x.host_id === hostId) ?? matchingFallbackSup;
+  const liveGrants = s.hostGrants[hostId];
+  const pairedGrantsVer = validGrantVersion(s.hostGrantVersions?.[hostId]);
+  const hostGrantVer = validGrantVersion(liveHost?.grant_version);
+  const supGrantVer = validGrantVersion(existing?.grant_version);
+  const confirmedEntry = s.hostConfirmedRoles?.[hostId];
+  const confirmedGrantVer = validGrantVersion(confirmedEntry?.version);
+  const grantsKnown = Boolean(s.me?.id && Array.isArray(liveGrants));
+  const myGrantRole: HostRole | undefined = grantsKnown
+    ? liveGrants!.find((g) => g.user.id === s.me!.id)?.role
+    : undefined;
+
+  let bestVersioned: { version: number; role: HostRole | undefined } | null = null;
+  if (grantsKnown && pairedGrantsVer !== null) {
+    bestVersioned = { version: pairedGrantsVer, role: myGrantRole };
+  }
+  if (hostGrantVer !== null && (!bestVersioned || hostGrantVer > bestVersioned.version)) {
+    bestVersioned = { version: hostGrantVer, role: liveHost?.my_role };
+  }
+  if (supGrantVer !== null && (!bestVersioned || supGrantVer > bestVersioned.version)) {
+    bestVersioned = { version: supGrantVer, role: existing?.my_role };
+  }
+  if (
+    confirmedGrantVer !== null &&
+    (!bestVersioned || confirmedGrantVer > bestVersioned.version)
+  ) {
+    bestVersioned = { version: confirmedGrantVer, role: confirmedEntry?.role };
+  }
+  return {
+    role: bestVersioned ? bestVersioned.role : (liveHost?.my_role ?? existing?.my_role),
+    version: bestVersioned ? bestVersioned.version : null,
+    grantsKnown,
+    pairedGrantsVer,
+    myGrantRole,
+  };
+}
+
+export function resolveEffectiveHostRole(
+  s: HostRoleState,
+  hostOrId: AcpHost | string | null | undefined,
+  fallbackSup?: SupervisorView | null,
+): HostRole | undefined {
+  return resolveEffectiveHostRoleInfo(s, hostOrId, fallbackSup).role;
+}
 
 function initialAppState(): AppState {
   return {
@@ -229,6 +338,44 @@ function initialAppState(): AppState {
  * Typed Zustand store composed from six domain slices:
  * auth shell, chat, presence, contacts, ACP, and supervisor.
  */
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const ka = Object.keys(a as Record<string, unknown>);
+  const kb = Object.keys(b as Record<string, unknown>);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (
+      !Object.prototype.hasOwnProperty.call(b, k) ||
+      !Object.is((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Signatures used by draft/pagination selectors, backed by the Zustand store. */
+export function useAppSelector<T>(
+  selector: (state: AppState) => T,
+  equal: (a: T, b: T) => boolean = Object.is,
+): T {
+  const ref = useRef<{ value: T }>();
+  return useAppStore((next) => {
+    const value = selector(next);
+    if (ref.current && equal(ref.current.value, value)) return ref.current.value;
+    ref.current = { value };
+    return value;
+  });
+}
+
 export const useAppStore = create<AppState>()((...a) => ({
   ...createAuthShellSlice<AppState>()(...a),
   ...createChatSlice<AppState>()(...a),
@@ -263,6 +410,80 @@ function transformPatch(
     if (absorbed !== baseAvatars) {
       nextPatch = { ...nextPatch, avatars: absorbed };
     }
+  }
+
+  const p = nextPatch;
+  const me = p.me === undefined ? prev.me : p.me;
+  // hostGrants 与 hostGrantVersions 成对维护：若外部未携带版本地改写某主机的 hostGrants，
+  // 自动清除该主机的来源版本，避免无版本列表被误当作高版本参与摘要合并。
+  let hostGrantVersionsPatch: { hostGrantVersions: Record<string, number> } | undefined;
+  if (p.hostGrants !== undefined && p.hostGrantVersions === undefined) {
+    const prevVersions = prev.hostGrantVersions ?? {};
+    let nextVersions: Record<string, number> | null = null;
+    for (const hostId of Object.keys(prevVersions)) {
+      if (p.hostGrants[hostId] !== prev.hostGrants[hostId]) {
+        if (!nextVersions) nextVersions = { ...prevVersions };
+        delete nextVersions[hostId];
+      }
+    }
+    if (nextVersions) hostGrantVersionsPatch = { hostGrantVersions: nextVersions };
+  }
+  const nextHostGrants = p.hostGrants ?? prev.hostGrants;
+  const nextHostGrantVersions =
+    p.hostGrantVersions ?? hostGrantVersionsPatch?.hostGrantVersions ?? prev.hostGrantVersions ?? {};
+  const baseConfirmed = p.hostConfirmedRoles ?? prev.hostConfirmedRoles ?? {};
+  let nextConfirmed: Record<string, HostConfirmedRole> | null = null;
+  if (
+    p.supervisors !== undefined ||
+    p.acpHosts !== undefined ||
+    p.hostGrants !== undefined ||
+    p.hostGrantVersions !== undefined ||
+    p.me !== undefined
+  ) {
+    const absorbRole = (
+      hostId: string,
+      version: unknown,
+      role: HostRole | undefined,
+      preferOnTie: boolean,
+    ) => {
+      if (!hostId) return;
+      const v = validGrantVersion(version);
+      if (v === null) return;
+      const cur = (nextConfirmed ?? baseConfirmed)[hostId];
+      if (!cur || v > cur.version || (preferOnTie && v === cur.version)) {
+        if (cur && cur.version === v && cur.role === role) return;
+        if (!nextConfirmed) nextConfirmed = { ...baseConfirmed };
+        nextConfirmed[hostId] = role !== undefined ? { role, version: v } : { version: v };
+      }
+    };
+    if (p.supervisors !== undefined) {
+      for (const sup of p.supervisors) {
+        absorbRole(sup.host_id, sup.grant_version, sup.my_role, false);
+      }
+    }
+    if (p.acpHosts !== undefined) {
+      for (const h of p.acpHosts) {
+        absorbRole(h.id, h.grant_version, h.my_role, true);
+      }
+    }
+    if (
+      (p.hostGrants !== undefined || p.hostGrantVersions !== undefined || p.me !== undefined) &&
+      me?.id
+    ) {
+      for (const [hostId, ver] of Object.entries(nextHostGrantVersions)) {
+        const list = nextHostGrants[hostId];
+        if (!Array.isArray(list)) continue;
+        const mine = list.find((g) => g.user.id === me.id)?.role;
+        absorbRole(hostId, ver, mine, true);
+      }
+    }
+  }
+  if (hostGrantVersionsPatch || nextConfirmed) {
+    nextPatch = {
+      ...nextPatch,
+      ...(hostGrantVersionsPatch ?? {}),
+      ...(nextConfirmed ? { hostConfirmedRoles: nextConfirmed } : {}),
+    };
   }
 
   // 2. Enforce bounded eviction caps on `messages` while keeping `activeConv` intact.
@@ -678,33 +899,101 @@ useAppStore.subscribe((next, prev) => {
 // ---------- 会话草稿（V2 P1-3） ----------
 
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
+const pendingDraftText = new Map<string, DraftEntry | undefined>();
 
 function cancelDraftTimer(): void {
-  if (draftTimer != null) {
-    clearTimeout(draftTimer);
-    draftTimer = null;
+  if (draftTimer != null) clearTimeout(draftTimer);
+  draftTimer = null;
+}
+
+function applyDraftEntry(
+  base: Record<string, DraftEntry>,
+  convId: string,
+  entry: DraftEntry | undefined,
+): Record<string, DraftEntry> {
+  const prev = base[convId];
+  if (entry === prev || (entry?.text === prev?.text && entry?.reuse === prev?.reuse && entry?.ai === prev?.ai)) {
+    return base;
+  }
+  const next = { ...base };
+  if (entry) next[convId] = entry;
+  else delete next[convId];
+  return next;
+}
+
+function mergedDraftsSnapshot(base: Record<string, DraftEntry>): Record<string, DraftEntry> {
+  let next = base;
+  for (const [convId, entry] of pendingDraftText) {
+    next = applyDraftEntry(next, convId, entry);
+  }
+  return next;
+}
+
+function persistDraftsToStorage(drafts: Record<string, DraftEntry>) {
+  const { me } = getState();
+  if (me && typeof localStorage !== "undefined") {
+    writeDrafts(localStorage, serverScope(), me.id, drafts);
   }
 }
 
-/** 草稿表更新统一入口：store 立即生效 + localStorage 防抖 300ms 落盘 */
-export function updateDrafts(
-  fn: (d: Record<string, DraftEntry>) => Record<string, DraftEntry>,
-): void {
-  setState((s) => ({ drafts: fn(s.drafts) }));
+function scheduleDraftPersist() {
   if (draftTimer != null) clearTimeout(draftTimer);
-  draftTimer = setTimeout(flushDrafts, 300);
+  draftTimer = setTimeout(() => {
+    draftTimer = null;
+    persistDraftsToStorage(mergedDraftsSnapshot(getState().drafts));
+  }, 300);
 }
 
-/** 更新某会话草稿文本；空串清文本但保留复用附件 chip（MM2：清文字不摘 chip） */
-export function setDraft(convId: string, text: string): void {
-  updateDrafts((d) => {
-    const next = { ...d };
-    const cur = next[convId];
-    if (text) next[convId] = { text, ...(cur?.reuse ? { reuse: cur.reuse } : {}) };
-    else if (cur?.reuse) next[convId] = { text: "", reuse: cur.reuse };
-    else delete next[convId];
-    return next;
+/** 读取某会话最新草稿（优先取未广播的活跃输入缓冲） */
+export function getDraft(convId: string): DraftEntry | undefined {
+  return pendingDraftText.has(convId) ? pendingDraftText.get(convId) : getState().drafts[convId];
+}
+
+/** 输入时逐次更新提及位置，但不广播全局 store；仍沿用 300ms 防抖落盘。 */
+export function stageDraftText(convId: string, text: string, editRange?: DraftTextEditRange) {
+  const prev = getDraft(convId);
+  if ((prev?.text ?? "") === text) return;
+  pendingDraftText.set(convId, setDraftText(prev ? { [convId]: prev } : {}, convId, text, editRange)[convId]);
+  scheduleDraftPersist();
+}
+
+/** 把暂存的活跃草稿同步进全局 store（失焦 / 切会话 / 发送 / pagehide 时调用） */
+export function commitDraft(convId?: string) {
+  if (convId !== undefined) {
+    if (!pendingDraftText.has(convId)) return;
+    const entry = pendingDraftText.get(convId);
+    pendingDraftText.delete(convId);
+    const next = applyDraftEntry(getState().drafts, convId, entry);
+    if (next !== getState().drafts) {
+      setState({ drafts: next });
+    }
+    scheduleDraftPersist();
+    return;
+  }
+  if (pendingDraftText.size === 0) return;
+  const next = mergedDraftsSnapshot(getState().drafts);
+  pendingDraftText.clear();
+  if (next !== getState().drafts) {
+    setState({ drafts: next });
+  }
+  scheduleDraftPersist();
+}
+
+/** 草稿表更新统一入口：合并未广播的活跃输入缓冲 + state 立即生效 + localStorage 防抖 300ms 落盘 */
+export function updateDrafts(fn: (d: Record<string, DraftEntry>) => Record<string, DraftEntry>) {
+  setState((s) => {
+    const base = mergedDraftsSnapshot(s.drafts);
+    pendingDraftText.clear();
+    const next = fn(base);
+    return next === s.drafts ? {} : { drafts: next };
   });
+  scheduleDraftPersist();
+}
+
+/** 更新某会话草稿文本，并同步跟踪自动 @提及位置。 */
+export function setDraft(convId: string, text: string, editRange?: DraftTextEditRange) {
+  stageDraftText(convId, text, editRange);
+  commitDraft(convId);
 }
 
 /** 挂上/摘掉某会话的「复用附件」chip；chip 独立存在（文字可为空） */
@@ -713,19 +1002,56 @@ export function setDraftReuse(convId: string, reuse: DraftReuse | null): void {
     const next = { ...d };
     const cur = next[convId] ?? { text: "" };
     if (reuse) next[convId] = { ...cur, reuse };
-    else if (cur.text) next[convId] = { text: cur.text };
+    else if (cur.text || cur.ai) next[convId] = { text: cur.text, ...(cur.ai ? { ai: cur.ai } : {}) };
     else delete next[convId];
     return next;
   });
 }
 
+/** 局部合并某会话草稿中的 AI 结构化选择（仅改传入字段，避免陈旧闭包覆写最新选择） */
+export function patchDraftAi(convId: string, patch: DraftAiPatch) {
+  updateDrafts((d) => mergeDraftAi(d, convId, patch));
+}
+
+/** 发送完成后基于最新草稿仅清理本次发送快照中的引用消息与回复目标，保留上传期间修改的其他 AI 选项与新引用 */
+export function clearDraftAiSentRefs(
+  convId: string,
+  sentIds: readonly string[],
+  sentReply?: SentAiReplyRef | string,
+) {
+  if (sentIds.length === 0 && !sentReply) return;
+  updateDrafts((d) => clearSentAiRefs(d, convId, sentIds, sentReply));
+}
+
+/** 更新某会话草稿中的 AI 结构化选择（项目/身份/模型/思考/权限/引用消息） */
+export function setDraftAi(convId: string, ai: DraftAiContext | null) {
+  updateDrafts((d) => {
+    const next = { ...d };
+    const cur = next[convId] ?? { text: "" };
+    const hasAi = hasDraftAiFields(ai ?? undefined);
+    if (hasAi && ai) {
+      next[convId] = { ...cur, ai };
+    } else if (cur.text || cur.reuse) {
+      next[convId] = { text: cur.text, ...(cur.reuse ? { reuse: cur.reuse } : {}) };
+    } else {
+      delete next[convId];
+    }
+    return next;
+  });
+}
+
 /** 立即把当前草稿表落盘（pagehide 时调用，堵住防抖窗口丢草稿） */
-export function flushDrafts(): void {
-  cancelDraftTimer();
-  const { me, drafts } = useAppStore.getState();
-  if (me && typeof localStorage !== "undefined") {
-    writeDrafts(localStorage, serverScope(), me.id, drafts);
+export function flushDrafts() {
+  if (draftTimer != null) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
   }
+  const merged = mergedDraftsSnapshot(getState().drafts);
+  pendingDraftText.clear();
+  if (merged !== getState().drafts) {
+    setState({ drafts: merged });
+  }
+  persistDraftsToStorage(merged);
 }
 
 /**
@@ -733,6 +1059,7 @@ export function flushDrafts(): void {
  * 返回空对象以兼容旧调用 `setState(resetSessionState())`。
  */
 export function resetSessionState(): Partial<AppState> {
+  pendingDraftText.clear();
   suppressCachePersist = true;
   try {
     cancelCachePersist();
@@ -800,7 +1127,7 @@ export function applyRefreshed(
     ...cached.map((m) => m.id),
     ...incoming.filter((m) => m.conversation_id === convId).map((m) => m.id),
   ]);
-  const list = [...ids].map((id) => withReply(byId.get(id)!)).sort((a, b) => a.seq - b.seq);
+  const list = [...ids].map((id) => withReply(byId.get(id)!)).sort(compareMessages);
   // 服务端消息回显到达后，清除对应的本机待补传回复与重复审批条目（零重复气泡）
   const convIncoming = incoming.filter(
     (m) => m.conversation_id === convId && !m.id.startsWith("client:"),
@@ -974,7 +1301,7 @@ export function applyGroupLeft(
 
 export function applyApprovalUpdated(
   s: Pick<ChatState, "messages" | "conversations"> &
-    Pick<SupervisorState, "localApprovals" | "subagentRuns">,
+    Pick<SupervisorState, "localApprovals" | "subagentRuns" | "subagentRunHosts">,
   convId: string,
   messageId: string | null | undefined,
   approval: SupervisorApprovalView,
@@ -1018,8 +1345,12 @@ export function applyApprovalUpdated(
     : s.localApprovals;
   // 审批状态变更后同步更新对应 subagentRun 的 waiting_approval ↔ running，避免远端 UI 角标滞留
   let subagentRuns = s.subagentRuns;
+  let subagentRunHosts = s.subagentRunHosts;
   const runId = approval.subagent_run_id;
   if (runId) {
+    if (approval.host_id) {
+      subagentRunHosts = mergeSubagentRunHosts(subagentRunHosts, [{ id: runId }], approval.host_id);
+    }
     const target = s.subagentRuns.find((r) => r.id === runId);
     if (target) {
       if (
@@ -1052,10 +1383,15 @@ export function applyApprovalUpdated(
     ...(conversations !== s.conversations ? { conversations } : {}),
     ...(localApprovals !== s.localApprovals ? { localApprovals } : {}),
     ...(subagentRuns !== s.subagentRuns ? { subagentRuns } : {}),
+    ...(subagentRunHosts !== s.subagentRunHosts ? { subagentRunHosts } : {}),
   };
 }
 
-export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<AppState> {
+export function applyLocalHostEvent(
+  s: AppState,
+  ev: HostBridgeEvent,
+  localHostId?: string | null,
+): Partial<AppState> {
   switch (ev.type) {
     case "host_status": {
       if (!ev.host_id) return {};
@@ -1138,7 +1474,11 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
     }
     case "subagent_upserted": {
       const nextRuns = mergeSubagentRuns(s.subagentRuns, [ev.run], { live: true });
-      return nextRuns === s.subagentRuns ? {} : { subagentRuns: nextRuns };
+      const subagentRunHosts = mergeSubagentRunHosts(s.subagentRunHosts, [ev.run], localHostId);
+      return {
+        ...(nextRuns !== s.subagentRuns ? { subagentRuns: nextRuns } : {}),
+        ...(subagentRunHosts !== s.subagentRunHosts ? { subagentRunHosts } : {}),
+      };
     }
     case "subagent_turn": {
       if (typeof ev.turn.updated_at === "string" && ev.turn.updated_at) {
@@ -1156,7 +1496,8 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
     case "brain_event": {
       const cur = s.brainEvents[ev.run_id] ?? [];
       if (cur.some((e) => e.id === ev.event.id && e.seq === ev.event.seq)) return {};
-      const next = [...cur, ev.event].sort((a, b) => a.seq - b.seq);
+      // Normalize real/synthetic collisions before enforcing the cache cap.
+      const next = mergeBrainEventSnapshot(cur, [ev.event]);
       const patch: Partial<AppState> = {
         brainEvents: { ...s.brainEvents, [ev.run_id]: next },
       };
@@ -1217,21 +1558,123 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
   }
 }
 
-export function applyAcpEvent(s: AppState, event: string, raw: unknown): Partial<AppState> {
+export function deriveHostGrantFields(
+  grants: HostGrantView[],
+  myUserId?: string,
+): Pick<AcpHost, "my_role" | "owner_count" | "is_team"> {
+  const owner_count = grants.filter((g) => g.role === "owner").length;
+  const is_team = grants.some((g) => g.role !== "owner") || owner_count > 1;
+  const mine = myUserId ? grants.find((g) => g.user.id === myUserId) : undefined;
+  return {
+    ...(mine ? { my_role: mine.role } : {}),
+    owner_count,
+    is_team,
+  };
+}
+
+export function applyAcpEvent(
+  s: AppState,
+  event: string,
+  raw: unknown,
+): Partial<AppState> {
   const data = (raw ?? {}) as Record<string, unknown>;
   switch (event) {
+    case "host_deleted": {
+      const hostId = String(data.host_id ?? "");
+      const supervisors =
+        hostId && s.supervisors.some((sup) => sup.host_id === hostId)
+          ? s.supervisors.filter((sup) => sup.host_id !== hostId)
+          : undefined;
+      let hostConfirmedRolesPatch:
+        | { hostConfirmedRoles: Record<string, HostConfirmedRole> }
+        | undefined;
+      if (hostId && s.hostConfirmedRoles && hostId in s.hostConfirmedRoles) {
+        const next = { ...s.hostConfirmedRoles };
+        delete next[hostId];
+        hostConfirmedRolesPatch = { hostConfirmedRoles: next };
+      }
+      let hostGrantsPatch: { hostGrants: Record<string, HostGrantView[]> } | undefined;
+      if (hostId && hostId in s.hostGrants) {
+        const next = { ...s.hostGrants };
+        delete next[hostId];
+        hostGrantsPatch = { hostGrants: next };
+      }
+      let hostGrantVersionsPatch: { hostGrantVersions: Record<string, number> } | undefined;
+      if (hostId && s.hostGrantVersions && hostId in s.hostGrantVersions) {
+        const next = { ...s.hostGrantVersions };
+        delete next[hostId];
+        hostGrantVersionsPatch = { hostGrantVersions: next };
+      }
+      return {
+        ...applyAcpOnlyEvent(s, event, data),
+        ...(supervisors ? { supervisors } : {}),
+        ...(hostConfirmedRolesPatch ?? {}),
+        ...(hostGrantsPatch ?? {}),
+        ...(hostGrantVersionsPatch ?? {}),
+      };
+    }
     case "host_grants_updated": {
       const hostId = String(data.host_id ?? "");
       const grants = data.grants as HostGrantView[] | undefined;
       if (!hostId || !Array.isArray(grants)) return {};
+      const version =
+        typeof data.version === "number" && Number.isFinite(data.version) && data.version > 0
+          ? data.version
+          : undefined;
+      const grantFields = {
+        ...deriveHostGrantFields(grants, s.me?.id),
+        ...(version !== undefined ? { grant_version: version } : {}),
+      };
+      const hasKnownMe = Boolean(s.me?.id);
+      const acpHosts =
+        hasKnownMe && s.acpHosts.some((h) => h.id === hostId)
+          ? s.acpHosts.map((h) =>
+              h.id === hostId ? { ...h, ...grantFields, my_role: grantFields.my_role } : h,
+            )
+          : s.acpHosts;
+      const supervisors =
+        hasKnownMe && (s.supervisors ?? []).some((sup) => sup.host_id === hostId)
+          ? s.supervisors.map((sup) =>
+              sup.host_id === hostId
+                ? {
+                    ...sup,
+                    my_role: grantFields.my_role as SupervisorView["my_role"],
+                    ...(version !== undefined ? { grant_version: version } : {}),
+                  }
+                : sup,
+            )
+          : s.supervisors;
+      const nextHostGrantVersions = { ...(s.hostGrantVersions ?? {}) };
+      if (version !== undefined) {
+        nextHostGrantVersions[hostId] = version;
+      } else {
+        delete nextHostGrantVersions[hostId];
+      }
       return {
         hostGrants: { ...s.hostGrants, [hostId]: grants },
+        hostGrantVersions: nextHostGrantVersions,
+        ...(acpHosts !== s.acpHosts ? { acpHosts } : {}),
+        ...(supervisors !== s.supervisors ? { supervisors } : {}),
       };
     }
     case "supervisor_upserted": {
       const sup = data.supervisor as SupervisorView | undefined;
       if (!sup?.bot_user_id) return {};
-      const supervisors = upsertSupervisor(s.supervisors ?? [], sup);
+      const prev = (s.supervisors ?? []).find((x) => x.bot_user_id === sup.bot_user_id);
+      let mergedSup = sup;
+      if (
+        prev &&
+        typeof prev.grant_version === "number" &&
+        typeof sup.grant_version === "number" &&
+        prev.grant_version > sup.grant_version
+      ) {
+        mergedSup = {
+          ...sup,
+          my_role: prev.my_role,
+          grant_version: prev.grant_version,
+        };
+      }
+      const supervisors = upsertSupervisor(s.supervisors ?? [], mergedSup);
       const acpHosts = s.acpHosts.map((h) =>
         h.id === sup.host_id
           ? {

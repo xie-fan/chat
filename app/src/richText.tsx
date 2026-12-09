@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState } from "react";
+import { Fragment, memo, useMemo, useRef, useState } from "react";
 
 // ===== V2 P1-4 =====
 // 消息正文富文本渲染：代码块 → 行内代码 → 链接/@ 三层切分，全部产出 React 元素。
@@ -151,16 +151,28 @@ export function tokenize(text: string, opts: { mentions?: MentionNames } = {}): 
 
 // ---------- 渲染 ----------
 
-const isTauri = () => "__TAURI_INTERNALS__" in window;
+const isTauri = () => __IS_DESKTOP_TARGET__ && "__TAURI_INTERNALS__" in window;
 
 /** Tauri 壳内用系统浏览器打开外链（WebView 不跳转），插件失败再退回 window.open */
 export function openExternal(url: string) {
+  if (!__IS_DESKTOP_TARGET__) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
   void import("@tauri-apps/plugin-opener")
     .then((m) => m.openUrl(url))
     .catch(() => window.open(url, "_blank", "noopener,noreferrer"));
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  interactive = true,
+}: {
+  lang: string;
+  code: string;
+  interactive?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const copy = async () => {
@@ -189,12 +201,16 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
   return (
     <div className="rt-block">
-      <div className="rt-block-head">
-        {lang && <span className="rt-lang">{lang}</span>}
-        <button type="button" className="rt-copy" onClick={() => void copy()}>
-          {copied ? "已复制" : "复制"}
-        </button>
-      </div>
+      {(lang || interactive) && (
+        <div className="rt-block-head">
+          {lang && <span className="rt-lang">{lang}</span>}
+          {interactive && (
+            <button type="button" className="rt-copy" onClick={() => void copy()}>
+              {copied ? "已复制" : "复制"}
+            </button>
+          )}
+        </div>
+      )}
       <pre>
         <code>{code}</code>
       </pre>
@@ -202,13 +218,22 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export default function RichText({ text, mentions = false }: { text: string; mentions?: MentionNames }) {
+const RichText = memo(function RichText({
+  text,
+  mentions = false,
+  interactive = true,
+}: {
+  text: string;
+  mentions?: MentionNames;
+  interactive?: boolean;
+}) {
+  const tokens = useMemo(() => tokenize(text, { mentions }), [text, mentions]);
   return (
     <>
-      {tokenize(text, { mentions }).map((tok, i) => {
+      {tokens.map((tok, i) => {
         switch (tok.t) {
           case "link":
-            return (
+            return interactive ? (
               <a
                 key={i}
                 className="rt-link"
@@ -224,6 +249,10 @@ export default function RichText({ text, mentions = false }: { text: string; men
               >
                 {shortUrl(tok.url)}
               </a>
+            ) : (
+              <span key={i} className="rt-link" title={tok.url}>
+                {shortUrl(tok.url)}
+              </span>
             );
           case "code":
             return (
@@ -232,7 +261,7 @@ export default function RichText({ text, mentions = false }: { text: string; men
               </code>
             );
           case "block":
-            return <CodeBlock key={i} lang={tok.lang} code={tok.code} />;
+            return <CodeBlock key={i} lang={tok.lang} code={tok.code} interactive={interactive} />;
           case "mention":
             return (
               <span key={i} className="mt">
@@ -245,4 +274,6 @@ export default function RichText({ text, mentions = false }: { text: string; men
       })}
     </>
   );
-}
+});
+
+export default RichText;

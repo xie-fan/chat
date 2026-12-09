@@ -44,17 +44,17 @@ await new Promise(r => setTimeout(r, 2500));
 await evalJs(`(async()=>{const r=await fetch('${BASE}/v1/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'${USER}',password:'${PASS}'})});const j=await r.json();localStorage.setItem('chat_access',j.access_token);localStorage.setItem('chat_refresh',j.refresh_token);localStorage.setItem('chat_user',JSON.stringify(j.user));localStorage.setItem('chat_server_url','${BASE}');return j.user.username})()`);
 await send('Page.navigate', { url: BASE });
 await new Promise(r => setTimeout(r, 3000));
-console.log('page title/state:', await evalJs(`document.querySelector('.conv-list,.auth-card')?.className`));
+console.log('page title/state:', await evalJs(`document.querySelector('[data-testid="conv-list"],[data-critical="auth"]')?.getAttribute('data-testid') || document.querySelector('[data-critical="auth"]')?.getAttribute('data-critical')`));
 
 // 点联系人 tab → 输入搜索词 → 点搜索
-await evalJs(`[...document.querySelectorAll('.rail button,.rail *')].find(b=>b.textContent.includes('联系人'))?.click(), 'tab-clicked'`);
+await evalJs(`document.querySelector('[data-testid="rail-contacts"]')?.click(), 'tab-clicked'`);
 await new Promise(r => setTimeout(r, 1200));
-console.log('contacts visible:', await evalJs(`!!document.querySelector('.contacts')`));
-await evalJs(`(()=>{const i=document.querySelector('.contacts input');const setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;setter.call(i,'${Q}');i.dispatchEvent(new Event('input',{bubbles:true}));return i.value})()`);
-await evalJs(`[...document.querySelectorAll('.contacts button')].find(b=>b.textContent==='搜索')?.click(), 'searched'`);
+console.log('contacts visible:', await evalJs(`!!document.querySelector('[data-testid="contacts-panel"]')`));
+await evalJs(`(()=>{const i=document.querySelector('[data-testid="contacts-panel"] input');const setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;setter.call(i,'${Q}');i.dispatchEvent(new Event('input',{bubbles:true}));return i.value})()`);
+await evalJs(`[...document.querySelectorAll('[data-testid="contacts-panel"] button')].find(b=>b.textContent==='搜索')?.click(), 'searched'`);
 await new Promise(r => setTimeout(r, 2000));
-console.log('results rows:', await evalJs(`document.querySelectorAll('.row.found').length`));
-console.log('hint:', await evalJs(`document.querySelector('.contacts .muted')?.textContent`));
+console.log('results rows:', await evalJs(`document.querySelectorAll('[data-testid="contact-found-row"]').length`));
+console.log('hint:', await evalJs(`document.querySelector('[data-testid="contacts-panel"] .muted')?.textContent`));
 console.log('page alive:', await evalJs(`!!document.body && document.body.innerHTML.length`));
 console.log('=== JS ERRORS ===');
 errors.forEach(e => console.log(' ', e));

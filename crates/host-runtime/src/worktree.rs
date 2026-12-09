@@ -140,6 +140,7 @@ pub fn merge_worktree_into_target(
     if git(repo_cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
         return Err("主工作区当前已有未完成的合并（MERGE_HEAD），请先处理后再试".into());
     }
+    let mut switched_from: Option<(bool, String)> = None;
     if let Some(target) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
         if target.starts_with('-') {
             return Err(format!("无效的目标分支名：{target}"));
@@ -147,7 +148,13 @@ pub fn merge_worktree_into_target(
         let current = git(repo_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?
             .trim()
             .to_string();
-        if current != target {
+        let is_detached = current == "HEAD";
+        let orig_ref = if is_detached {
+            git(repo_cwd, &["rev-parse", "HEAD"])?.trim().to_string()
+        } else {
+            current.clone()
+        };
+        if is_detached || current != target {
             let repo_status = git(repo_cwd, &["status", "--porcelain"])?;
             if !repo_status.trim().is_empty() {
                 return Err(format!(
@@ -156,14 +163,31 @@ pub fn merge_worktree_into_target(
             }
             git(repo_cwd, &["checkout", target])
                 .map_err(|e| format!("切换到目标分支 {target} 失败：{e}"))?;
+            switched_from = Some((is_detached, orig_ref));
         }
     }
+    let restore_head = |switched: Option<(bool, String)>| -> Result<(), String> {
+        let Some((is_detached, orig_ref)) = switched else {
+            return Ok(());
+        };
+        let res = if is_detached {
+            git(repo_cwd, &["checkout", "--detach", &orig_ref])
+        } else {
+            git(repo_cwd, &["checkout", &orig_ref])
+        };
+        res.map(|_| ())
+            .map_err(|e| format!("恢复主工作区原分支 {orig_ref} 失败：{e}"))
+    };
     match git(repo_cwd, &["merge", "--no-ff", branch]) {
-        Ok(output) => Ok(output),
+        Ok(output) => {
+            restore_head(switched_from)?;
+            Ok(output)
+        }
         Err(error) => {
             if git(repo_cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
                 let _ = git(repo_cwd, &["merge", "--abort"]);
             }
+            let _ = restore_head(switched_from);
             Err(format!("合并分支 {branch} 失败：{error}"))
         }
     }

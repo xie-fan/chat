@@ -1,24 +1,25 @@
-import { useEffect, useState } from "react";
+import { bindStyles } from "../styles/cx";
+import styles from "./ChatScreen.module.css";
+import { Suspense, useEffect, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
-import { useShallow } from "zustand/react/shallow";
 import {
   dismissToast,
   isMuted,
   pendingAcpApprovalsCount,
   setState,
-  useAppStore,
+  useAppSelector,
 } from "../store";
 import {
   readThemeChoice,
   resolveRenderedDark,
   toggleQuickTheme,
 } from "../theme";
-import { openConversation, refreshCatalogs } from "../ws";
+import { openConversation } from "../ws";
 import Avatar from "./Avatar";
-import ContactsPanel from "./ContactsPanel";
-import AcpWorkspaceView from "./acp/AcpWorkspaceView";
-import AdminPanel from "./admin/AdminPanel";
+import { LazyFallback } from "./ChunkErrorBoundary";
+import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
+import InteractiveRow from "./InteractiveRow";
 import ChatView from "./chat/ChatView";
 import ConvList from "./chat/ConvList";
 import { consumeBack } from "./chat/backStack";
@@ -33,21 +34,30 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "./icons";
-import MePanel from "./me/MePanel";
+
+const cx = bindStyles(styles);
+
+const ContactsPanel = retryableLazy(() => import("./ContactsPanel"));
+const MePanel = retryableLazy(() => import("./me/MePanel"));
+const AdminPanel = retryableLazy(() => import("./admin/AdminPanel"));
+const AcpWorkspaceView = __IS_DESKTOP_TARGET__
+  ? retryableLazy(() => import("./acp/AcpWorkspaceView"))
+  : null;
 
 export default function ChatScreen() {
-  const { me, tab, wsReady, toasts } = useAppStore(
-    useShallow((s) => ({ me: s.me, tab: s.tab, wsReady: s.wsReady, toasts: s.toasts })),
-  );
-  const totalUnread = useAppStore((s) =>
+  const me = useAppSelector((s) => s.me);
+  const tab = useAppSelector((s) => s.tab);
+  const wsReady = useAppSelector((s) => s.wsReady);
+  const toasts = useAppSelector((s) => s.toasts);
+  const totalUnread = useAppSelector((s) =>
     s.conversations.reduce(
       (n, c) => (isMuted(c) && !c.has_mention ? n : n + c.unread_count),
       0,
     ),
   );
-  const pendingReq = useAppStore((s) => s.requests.incoming.length);
-  const desktop = isDesktopShell();
-  const pendingApprovals = useAppStore((s) =>
+  const pendingReq = useAppSelector((s) => s.requests.incoming.length);
+  const desktop = __IS_DESKTOP_TARGET__ && isDesktopShell();
+  const pendingApprovals = useAppSelector((s) =>
     desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0,
   );
   const [isDark, setIsDark] = useState(() =>
@@ -62,9 +72,8 @@ export default function ChatScreen() {
     return () => mq?.removeEventListener("change", sync);
   }, []);
 
-  // 初始化拉会话与联系人目录 + Android 硬件返回键支持
+  // Android 硬件返回键支持
   useEffect(() => {
-    void refreshCatalogs().catch((e) => console.warn("initial load failed", e));
     history.pushState({ chat: 1 }, "");
     const onPop = () => {
       if (consumeBack()) history.pushState({ chat: 1 }, "");
@@ -80,17 +89,17 @@ export default function ChatScreen() {
   }, [desktop, tab]);
 
   return (
-    <div className="shell">
-      <nav className="rail" aria-label="主导航">
+    <div className={cx("shell")} data-critical="shell">
+      <nav className={cx("rail")} data-critical="rail" aria-label="主导航">
         <button
           type="button"
-          className="rail-avatar-btn"
+          className={cx("rail-avatar-btn")}
           onClick={() => setState({ tab: "me" })}
           title={me?.display_name || "个人设置"}
           style={{ border: "none", background: "transparent", padding: 0, cursor: "pointer" }}
         >
           <Avatar
-            className="rail-avatar"
+            className={cx("rail-avatar")}
             userId={me?.id}
             name={me?.display_name ?? ""}
             avatarVersion={me?.avatar_version}
@@ -99,30 +108,30 @@ export default function ChatScreen() {
         </button>
 
         <button
-          className={`rail-btn${tab === "chats" ? " on" : ""}`}
+          className={cx(`rail-btn${tab === "chats" ? " on" : ""}`)}
           onClick={() => setState({ tab: "chats" })}
           data-testid="rail-chats"
         >
           <ChatBubbleIcon />
           <span>会话</span>
           {totalUnread > 0 && (
-            <em className="badge">{totalUnread > 99 ? "99+" : totalUnread}</em>
+            <em className={cx("badge")}>{totalUnread > 99 ? "99+" : totalUnread}</em>
           )}
         </button>
 
         <button
-          className={`rail-btn${tab === "contacts" ? " on" : ""}`}
+          className={cx(`rail-btn${tab === "contacts" ? " on" : ""}`)}
           onClick={() => setState({ tab: "contacts" })}
           data-testid="rail-contacts"
         >
           <ContactsIcon />
           <span>联系人</span>
-          {pendingReq > 0 && <em className="badge">{pendingReq}</em>}
+          {pendingReq > 0 && <em className={cx("badge")}>{pendingReq}</em>}
         </button>
 
         {desktop && (
           <button
-            className={`rail-btn${tab === "agents" ? " on" : ""}`}
+            className={cx(`rail-btn${tab === "agents" ? " on" : ""}`)}
             onClick={() => setState({ tab: "agents" })}
             data-testid="rail-agents"
             title="本机直连 Agent（仅桌面端）"
@@ -130,13 +139,13 @@ export default function ChatScreen() {
             <CpuIcon size={20} />
             <span>Agent</span>
             {pendingApprovals > 0 && (
-              <em className="badge amber">{pendingApprovals}</em>
+              <em className={cx("badge amber")}>{pendingApprovals}</em>
             )}
           </button>
         )}
 
         <button
-          className={`rail-btn${tab === "me" ? " on" : ""}`}
+          className={cx(`rail-btn${tab === "me" ? " on" : ""}`)}
           onClick={() => setState({ tab: "me" })}
           data-testid="rail-me"
         >
@@ -146,7 +155,7 @@ export default function ChatScreen() {
 
         {me?.role === "admin" && (
           <button
-            className={`rail-btn${tab === "admin" ? " on" : ""}`}
+            className={cx(`rail-btn${tab === "admin" ? " on" : ""}`)}
             onClick={() => setState({ tab: "admin" })}
             data-testid="rail-admin"
           >
@@ -155,16 +164,16 @@ export default function ChatScreen() {
           </button>
         )}
 
-        <div className="rail-foot">
+        <div className={cx("rail-foot")}>
           <div
             title={wsReady ? "实时连接正常" : "正在重连服务器…"}
-            style={{ color: wsReady ? "var(--ok)" : "var(--text-muted)" }}
+            style={{ color: wsReady ? "var(--ok-fg)" : "var(--text-muted)" }}
           >
             {wsReady ? <WifiIcon size={16} /> : <WifiOffIcon size={16} />}
           </div>
           <button
             type="button"
-            className="rail-icon-btn"
+            className={cx("rail-icon-btn")}
             onClick={() => setIsDark(toggleQuickTheme() === "dark")}
             title={isDark ? "切换浅色模式" : "切换深色模式"}
             aria-label="切换浅色/深色主题"
@@ -180,38 +189,65 @@ export default function ChatScreen() {
           <ChatView />
         </>
       )}
-      {tab === "contacts" && <ContactsPanel />}
-      {tab === "agents" && desktop && <AcpWorkspaceView />}
-      {tab === "me" && <MePanel />}
-      {tab === "admin" && me?.role === "admin" && <AdminPanel />}
+      {tab === "contacts" && (
+        <LazyErrorBoundary label="联系人" resetKey={tab}>
+          <Suspense fallback={<LazyFallback label="正在加载联系人…" />}>
+            <ContactsPanel />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
+      {__IS_DESKTOP_TARGET__ && tab === "agents" && desktop && AcpWorkspaceView && (
+        <LazyErrorBoundary label="Agent 工作区" resetKey={tab}>
+          <Suspense fallback={<LazyFallback label="正在加载 Agent 工作区…" />}>
+            <AcpWorkspaceView />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
+      {tab === "me" && (
+        <LazyErrorBoundary label="设置" resetKey={tab}>
+          <Suspense fallback={<LazyFallback label="正在加载设置…" />}>
+            <MePanel />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
+      {tab === "admin" && me?.role === "admin" && (
+        <LazyErrorBoundary label="管理" resetKey={tab}>
+          <Suspense fallback={<LazyFallback label="正在加载管理后台…" />}>
+            <AdminPanel />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
 
-      <div className="toasts" aria-live="polite">
+      <div className={cx("toasts")} aria-live="polite">
         {toasts.map((t) => (
-          <div
+          <InteractiveRow
             key={t.id}
-            className="toast"
-            onClick={() => {
+            className={cx("toast")}
+            triggerClassName={cx("toast-trigger")}
+            onActivate={() => {
               dismissToast(t.id);
               if (t.filePath) void revealDownloaded(t.filePath);
               else if (t.convId) openConversation(t.convId);
             }}
+            actions={
+              t.action ? (
+                <button
+                  type="button"
+                  className={cx("toast-act")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dismissToast(t.id);
+                    t.action!.run();
+                  }}
+                >
+                  {t.action.label}
+                </button>
+              ) : undefined
+            }
           >
             <b>{t.title}</b>
-            {t.text && <div className="toast-body">{t.text}</div>}
-            {t.action && (
-              <button
-                type="button"
-                className="toast-act"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  dismissToast(t.id);
-                  t.action!.run();
-                }}
-              >
-                {t.action.label}
-              </button>
-            )}
-          </div>
+            {t.text && <div className={cx("toast-body")}>{t.text}</div>}
+          </InteractiveRow>
         ))}
       </div>
     </div>

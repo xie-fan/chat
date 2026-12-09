@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { mergeBrainEvents, mergeBrainRunsWithLiveEvents } from "../supervisor/supervisorSteps";
 import { ApiError } from "../../api";
 import {
   applyLocalHostEvent,
@@ -16,8 +17,6 @@ import type {
 } from "../../types";
 import {
   editRejected,
-  isPlaceholderBrainRun,
-  mergeBrainRunsForConversation,
   ownsEditResult,
   prepareEditSubmission,
   uploadPendingAttachments,
@@ -121,7 +120,7 @@ describe("edit submission payload", () => {
 // ===== Agent A05 =====
 // 专属会话里主人的附件消息显示「待交付」提示，被调用带走（attachment_ids）后消失。
 
-describe("mergeBrainRunsForConversation", () => {
+describe("mergeBrainRunsWithLiveEvents", () => {
   const makeEvent = (runId: string, seq: number, convId = "c1"): BrainEventView => ({
     id: seq,
     run_id: runId,
@@ -133,7 +132,7 @@ describe("mergeBrainRunsForConversation", () => {
   });
 
   it("does not overwrite loaded run metadata with a late-event unknown placeholder", () => {
-    resetSessionState();
+    setState(resetSessionState());
     const loadedRun: BrainRunDetailView = {
       id: "run-1",
       conversation_id: "c1",
@@ -161,13 +160,13 @@ describe("mergeBrainRunsForConversation", () => {
     );
     const placeholder = getState().brainRuns.find((r) => r.id === "run-1");
     expect(placeholder).toBeDefined();
-    expect(isPlaceholderBrainRun(placeholder!)).toBe(true);
+    expect(placeholder).toMatchObject({ status: "unknown", trigger_kind: "unknown" });
 
-    const merged = mergeBrainRunsForConversation({
+    const merged = mergeBrainRunsWithLiveEvents({
       convId: "c1",
       convRuns: [loadedRun],
-      storeRuns: getState().brainRuns,
-      brainEvents: getState().brainEvents,
+      liveRuns: getState().brainRuns,
+      liveEventsByRun: getState().brainEvents,
       localSupervisorBotId: "sup-local",
     });
 
@@ -185,8 +184,17 @@ describe("mergeBrainRunsForConversation", () => {
     expect(merged[0].events?.map((e) => e.seq)).toEqual([1, 2, 3]);
   });
 
+  it("suppresses a synthetic row once the real event with the same seq is available in either order", () => {
+    const real = makeEvent("run-id", 7);
+    const synthetic = { ...real, id: 0, kind: "step" };
+    const other = makeEvent("run-id", 8);
+    expect(mergeBrainEvents([real], [synthetic, other])).toEqual([real, other]);
+    expect(mergeBrainEvents([synthetic], [real, other])).toEqual([real, other]);
+    expect(mergeBrainEvents([synthetic, real], [other])).toEqual([real, other]);
+  });
+
   it("uses placeholder only to fill gaps when no fetched run exists", () => {
-    resetSessionState();
+    setState(resetSessionState());
     setState((s) =>
       applyLocalHostEvent(s, {
         type: "brain_event",
@@ -196,11 +204,11 @@ describe("mergeBrainRunsForConversation", () => {
       }),
     );
 
-    const merged = mergeBrainRunsForConversation({
+    const merged = mergeBrainRunsWithLiveEvents({
       convId: "c1",
       convRuns: [],
-      storeRuns: getState().brainRuns,
-      brainEvents: getState().brainEvents,
+      liveRuns: getState().brainRuns,
+      liveEventsByRun: getState().brainEvents,
       localSupervisorBotId: "sup-local",
     });
 
@@ -235,11 +243,11 @@ describe("mergeBrainRunsForConversation", () => {
       events: fetchedHistory,
     };
 
-    const merged = mergeBrainRunsForConversation({
+    const merged = mergeBrainRunsWithLiveEvents({
       convId: "c1",
       convRuns: [loadedRun],
-      storeRuns: [loadedRun],
-      brainEvents: { "run-long": liveWithIncrements },
+      liveRuns: [loadedRun],
+      liveEventsByRun: { "run-long": liveWithIncrements },
     });
 
     expect(merged).toHaveLength(1);

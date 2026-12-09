@@ -12,6 +12,10 @@ import {
   type ModelProfileDraft,
 } from "./ModelProfileManager";
 import { isPiPreset } from "./supervisorMeta";
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
+
+const cx = bindStyles(styles);
 
 const MAX_AUTO_FALLBACK_ATTEMPTS = 5;
 
@@ -184,14 +188,14 @@ export default function IdentityProfileBinder({
   };
 
   return (
-    <div className="sup-field sup-form-section" data-testid="identity-profile-binder">
-      <div className="sup-binder-head">
-        <span className="sup-label-txt">绑定模型档位（按从上到下顺序主备回退）*</span>
-        <div className="sup-binder-tools">
+    <div className={cx("sup-field sup-form-section")} data-testid="identity-profile-binder">
+      <div className={cx("sup-binder-head")}>
+        <span className={cx("sup-label-txt")}>绑定模型档位（按从上到下顺序主备回退）*</span>
+        <div className={cx("sup-binder-tools")}>
           {copyableIdentities.length > 0 && (
-            <div className="row" style={{ gap: 4 }}>
+            <div className={cx("row")} style={{ gap: 4 }}>
               <select
-                className="sup-copy-select"
+                className={cx("sup-copy-select")}
                 aria-label="从已有子代理复制档位列表"
                 value={copyFromId}
                 onChange={(e) => setCopyFromId(e.target.value)}
@@ -206,7 +210,7 @@ export default function IdentityProfileBinder({
               {copyFromId && (
                 <button
                   type="button"
-                  className="btn-ghost sup-mini-btn"
+                  className={cx("btn-ghost sup-mini-btn")}
                   data-testid="copy-identity-profiles-btn"
                   onClick={handleCopyFromIdentity}
                 >
@@ -217,7 +221,7 @@ export default function IdentityProfileBinder({
           )}
           <button
             type="button"
-            className="btn-ghost sup-mini-btn"
+            className={cx("btn-ghost sup-mini-btn")}
             data-testid="toggle-inline-profile-btn"
             disabled={busy || inlineBusy || agents.length === 0}
             onClick={() => setShowInlineCreate((v) => !v)}
@@ -227,16 +231,16 @@ export default function IdentityProfileBinder({
         </div>
       </div>
 
-      <span className="muted" style={{ fontSize: 11.5 }}>
+      <span className={cx("muted")} style={{ fontSize: 11.5 }}>
         拖动左侧手柄或点击 ↑/↓ 调整主备顺序。每条可写一句选用偏好（如「负责后端开发」「负责前端开发」），主管会实时查询并按任务类型自动挑选；未指定时按序灾备。
       </span>
 
       {bindings.length === 0 ? (
-        <div className="muted sup-empty-pad" style={{ padding: "12px 10px" }}>
+        <div className={cx("muted sup-empty-pad")} style={{ padding: "12px 10px" }}>
           请至少添加 1 个模型档位（可直接从下方选择，或点右上角「+ 新建档位」）。
         </div>
       ) : (
-        <ul className="sup-bind-list" role="list">
+        <ul className={cx("sup-bind-list")} role="list">
           {bindings.map((b, idx) => {
             const prof = profileMap.get(b.profile_id);
             const ag = prof ? agentMap.get(prof.agent_id) : undefined;
@@ -251,13 +255,13 @@ export default function IdentityProfileBinder({
                 ref={(el) => {
                   rowRefs.current[idx] = el;
                 }}
-                className={`sup-bind-row${isDragging ? " is-dragging" : ""}${isOver ? " is-over" : ""}`}
+                className={cx(`sup-bind-row${isDragging ? " is-dragging" : ""}${isOver ? " is-over" : ""}`)}
                 data-testid={`bound-profile-row-${idx}`}
               >
-                <div className="sup-bind-top">
+                <div className={cx("sup-bind-top")}>
                   <button
                     type="button"
-                    className="sup-drag-handle"
+                    className={cx("sup-drag-handle")}
                     aria-label={`拖动排序 ${label}`}
                     title="按住上下拖动调整主备顺序"
                     onPointerDown={(e) => handleGripPointerDown(idx, e)}
@@ -275,25 +279,25 @@ export default function IdentityProfileBinder({
                     </svg>
                   </button>
                   <span
-                    className={`sup-rank-badge${idx === 0 ? " is-primary" : ""}`}
+                    className={cx(`sup-rank-badge${idx === 0 ? " is-primary" : ""}`)}
                     data-testid={`bound-rank-${idx}`}
                   >
                     {idx === 0 ? "主" : `备${idx}`}
                   </span>
-                  <div className="sup-bind-meta">
-                    <strong className={!prof ? "is-missing" : undefined}>{label}</strong>
+                  <div className={cx("sup-bind-meta")}>
+                    <strong className={cx(!prof ? "is-missing" : undefined)}>{label}</strong>
                     {prof && (
-                      <span className="muted" style={{ fontSize: 11.5 }}>
+                      <span className={cx("muted")} style={{ fontSize: 11.5 }}>
                         {ag ? ag.name : "Agent 缺失"} · {effectiveModel} ·{" "}
                         {prof.thinking_level || "默认"}
                       </span>
                     )}
-                    {isPi && <span className="acp-chip is-warn">不支持 MCP</span>}
+                    {isPi && <span className={cx("acp-chip is-warn")}>不支持 MCP</span>}
                   </div>
-                  <div className="sup-bind-actions">
+                  <div className={cx("sup-bind-actions")}>
                     <button
                       type="button"
-                      className="icon-btn sup-order-btn"
+                      className={cx("icon-btn sup-order-btn")}
                       aria-label={`上移档位 ${label}`}
                       title="上移"
                       disabled={idx === 0}
@@ -303,7 +307,7 @@ export default function IdentityProfileBinder({
                     </button>
                     <button
                       type="button"
-                      className="icon-btn sup-order-btn"
+                      className={cx("icon-btn sup-order-btn")}
                       aria-label={`下移档位 ${label}`}
                       title="下移"
                       disabled={idx === bindings.length - 1}
@@ -313,7 +317,7 @@ export default function IdentityProfileBinder({
                     </button>
                     <button
                       type="button"
-                      className="icon-btn sup-order-btn"
+                      className={cx("icon-btn sup-order-btn")}
                       aria-label={`移除档位 ${label}`}
                       title="移除"
                       onClick={() =>
@@ -325,7 +329,7 @@ export default function IdentityProfileBinder({
                   </div>
                 </div>
                 <input
-                  className="sup-bind-pref"
+                  className={cx("sup-bind-pref")}
                   aria-label={`档位 ${label} 偏好描述`}
                   value={b.preference}
                   onChange={(e) => {
@@ -343,13 +347,13 @@ export default function IdentityProfileBinder({
       )}
 
       {bindings.length > MAX_AUTO_FALLBACK_ATTEMPTS && (
-        <div className="muted" style={{ fontSize: 11.5 }}>
+        <div className={cx("muted")} style={{ fontSize: 11.5 }}>
           注：单次派发最多自动回退前 {MAX_AUTO_FALLBACK_ATTEMPTS} 个候选档位（靠后的档位仍可通过偏好或点名优先使用）。
         </div>
       )}
 
       {availableProfiles.length > 0 && (
-        <div className="sup-inline-add" style={{ marginTop: 4 }}>
+        <div className={cx("sup-inline-add")} style={{ marginTop: 4 }}>
           <select
             aria-label="选择要绑定的模型档位"
             value={effectivePickId}
@@ -369,7 +373,7 @@ export default function IdentityProfileBinder({
           </select>
           <button
             type="button"
-            className="btn-ghost sup-mini-btn"
+            className={cx("btn-ghost sup-mini-btn")}
             data-testid="add-bound-profile-btn"
             onClick={handleAddExisting}
           >
@@ -391,7 +395,7 @@ export default function IdentityProfileBinder({
       )}
 
       {nonMcpBoundNames.length > 0 && (
-        <div className="sup-offline-banner" data-testid="pi-mcp-disabled-hint" role="status">
+        <div className={cx("sup-offline-banner")} data-testid="pi-mcp-disabled-hint" role="status">
           已绑定不支持 MCP 的档位（<strong>{nonMcpBoundNames.join("、")}</strong>）。
           {hasCustomMcp
             ? "下方自定义 MCP 会完整保留，运行时若命中这些档位将自动跳过 MCP 注入并在日志中提示。"

@@ -5,7 +5,8 @@ import { watchIdentity } from "./api";
 import { installFileDropGuard } from "./fileDrop";
 import { flushDrafts } from "./store";
 import { applyAccent, applyTheme, readAccentChoice, readThemeChoice } from "./theme";
-import "./styles.css";
+import { mountWithAsyncStyles } from "./asyncStyles";
+import "./styles/global.css";
 
 installFileDropGuard(window);
 
@@ -16,7 +17,7 @@ applyAccent(readAccentChoice(localStorage));
 if (
   import.meta.env.PROD &&
   "serviceWorker" in navigator &&
-  !("__TAURI_INTERNALS__" in globalThis)
+  (!__IS_DESKTOP_TARGET__ || !("__TAURI_INTERNALS__" in globalThis))
 ) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -27,8 +28,13 @@ window.addEventListener("pagehide", flushDrafts);
 // 别的标签页换了账号 / 服务器 / 登出：本页的界面、缓存、WS 都属于旧身份，整页重载最干净
 watchIdentity(() => location.reload());
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);
+const mount = () => {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>,
+  );
+};
+
+// 等待非阻塞入口样式就绪后再替换 #startup，避免慢网下首屏闪现未样式化的控件；超时或失败时提供可重试状态
+void mountWithAsyncStyles(mount);

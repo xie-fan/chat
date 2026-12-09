@@ -1,5 +1,9 @@
 import { useState } from "react";
 import { announcementError } from "./AnnouncementBar";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 /** 群公告编辑：保存 / 清空 / 取消。群信息面板与公告条共用。 */
 export default function AnnouncementEditor({
@@ -29,7 +33,7 @@ export default function AnnouncementEditor({
   };
 
   return (
-    <div className="ann-editor">
+    <div className={cx("ann-editor")}>
       <textarea
         rows={4}
         maxLength={2000}
@@ -38,11 +42,11 @@ export default function AnnouncementEditor({
         placeholder="公告内容，1–2000 字"
         onChange={(e) => setText(e.target.value)}
       />
-      {err && <div className="mut-err">{err}</div>}
-      <div className="row">
+      {err && <div className={cx("mut-err")}>{err}</div>}
+      <div className={cx("row")}>
         <button
           type="button"
-          className="primary"
+          className={cx("primary")}
           disabled={busy || !text.trim()}
           onClick={() => void submit(text.trim())}
         >

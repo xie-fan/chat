@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::model::{
-    AttachmentView, ConversationPref, CreatePollReq, MessageView, PollOptionView, PollView,
-    PrefUpdateReq, ReactionView, ReplyPreview, SkipMap,
+    AiContext, AttachmentView, ConversationPref, CreatePollReq, MessageView, PollOptionView,
+    PollView, PrefUpdateReq, ReactionView, RecordPreview, ReplyPreview, SkipMap,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
@@ -49,8 +49,11 @@ pub async fn ensure_friends(pool: &PgPool, uid: Uuid, ids: &[Uuid]) -> AppResult
         return Ok(());
     }
     let n = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM friendships
-         WHERE (user_a = $1 AND user_b = ANY($2)) OR (user_b = $1 AND user_a = ANY($2))",
+        "SELECT count(*) FROM (
+             SELECT 1 FROM friendships WHERE user_a = $1 AND user_b = ANY($2)
+             UNION ALL
+             SELECT 1 FROM friendships WHERE user_b = $1 AND user_a = ANY($2)
+         ) t",
     )
     .bind(uid)
     .bind(ids)
@@ -192,7 +195,26 @@ impl PollAgg {
     }
 }
 
-/// 带发送者展示信息的消息行，列与 message_views 一致。
+/// `message_views` 的显式投影列清单（不含历史兼容列 `record`）：
+/// 显式列举而非 `SELECT *`，让 PostgreSQL 规划器彻底裁剪未引用的 `m.record`（0 TOAST 读取、
+/// 0 快照跨网传输），同时允许 `message_views` 保留 `record` 列以兼容 `<= 0053` 旧二进制滚升与回滚。
+macro_rules! msg_view_select {
+    ($suffix:expr) => {
+        concat!(
+            "SELECT id, conversation_id, seq, sender_id, sender_username, sender_name, \
+             content, kind, att_id, att_name, att_mime, att_size, mentions, \
+             created_at, reply_to_id, reply_to, edited_at, edit_version, deleted_at, \
+             reactions, poll, att_width, att_height, att_has_thumb, att_duration_ms, \
+             sender_avatar_version, sender_has_avatar, forwarded_from, \
+             recalled_by, recalled_by_name, record_preview, ai_context \
+             FROM message_views ",
+            $suffix
+        )
+    };
+}
+pub(crate) use msg_view_select;
+
+/// 带发送者展示信息的消息行，列与 `msg_view_select!` 显式投影一致。
 #[derive(sqlx::FromRow, Clone)]
 pub struct MsgViewRow {
     pub id: Uuid,
@@ -228,8 +250,10 @@ pub struct MsgViewRow {
     // 撤回（0039）：撤回者 id 与展示名（deleted_by 的 JOIN 展开）
     pub recalled_by: Option<Uuid>,
     pub recalled_by_name: Option<String>,
-    // 聊天记录（0040）：完整 jsonb 快照（墓碑为 NULL）；REST/WS 只暴露 into_view 派的 preview
-    pub record: Option<sqlx::types::Json<serde_json::Value>>,
+    // 聊天记录（0055）：物化的卡片预览（墓碑为 NULL）；完整快照仅直读 messages.record
+    pub record_preview: Option<sqlx::types::Json<RecordPreview>>,
+    // 结构化 AI 执行上下文（0057）：墓碑为 NULL
+    pub ai_context: Option<sqlx::types::Json<AiContext>>,
 }
 
 impl MsgViewRow {
@@ -278,7 +302,7 @@ impl MsgViewRow {
                 })
                 .collect(),
             poll: self.poll.map(|j| j.0.into_view(viewer)),
-            record_preview: self.record.and_then(|j| record_preview(&j.0)),
+            record_preview: self.record_preview.map(|j| j.0),
             created_at: self.created_at,
             sender_avatar_version: self.sender_avatar_version,
             sender_has_avatar: self.sender_has_avatar,
@@ -291,6 +315,7 @@ impl MsgViewRow {
             supervisor_card: None,
             subagent_refs: None,
             supervisor_approval: None,
+            ai_context: self.ai_context.map(|j| j.0),
         }
     }
 }
@@ -302,12 +327,11 @@ pub async fn messages_after(
     after_seq: i64,
     limit: i64,
 ) -> AppResult<Vec<MessageView>> {
-    let rows = sqlx::query_as::<_, MsgViewRow>(
-        "SELECT * FROM message_views
-          WHERE conversation_id = $1 AND seq > $2
+    let rows = sqlx::query_as::<_, MsgViewRow>(msg_view_select!(
+        "WHERE conversation_id = $1 AND seq > $2
           ORDER BY seq ASC
-          LIMIT $3",
-    )
+          LIMIT $3"
+    ))
     .bind(conv)
     .bind(after_seq)
     .bind(limit)
@@ -325,12 +349,11 @@ pub async fn messages_before(
     before_seq: i64,
     limit: i64,
 ) -> AppResult<Vec<MessageView>> {
-    let mut rows = sqlx::query_as::<_, MsgViewRow>(
-        "SELECT * FROM message_views
-          WHERE conversation_id = $1 AND seq < $2
+    let mut rows = sqlx::query_as::<_, MsgViewRow>(msg_view_select!(
+        "WHERE conversation_id = $1 AND seq < $2
           ORDER BY seq DESC
-          LIMIT $3",
-    )
+          LIMIT $3"
+    ))
     .bind(conv)
     .bind(before_seq)
     .bind(limit)
@@ -348,12 +371,11 @@ pub async fn messages_latest(
     viewer: Uuid,
     limit: i64,
 ) -> AppResult<Vec<MessageView>> {
-    let mut rows = sqlx::query_as::<_, MsgViewRow>(
-        "SELECT * FROM message_views
-          WHERE conversation_id = $1
+    let mut rows = sqlx::query_as::<_, MsgViewRow>(msg_view_select!(
+        "WHERE conversation_id = $1
           ORDER BY seq DESC
-          LIMIT $2",
-    )
+          LIMIT $2"
+    ))
     .bind(conv)
     .bind(limit)
     .fetch_all(pool)
@@ -456,11 +478,10 @@ pub async fn search_global(
     if ids.is_empty() {
         return Ok((vec![], false));
     }
-    let mut rows =
-        sqlx::query_as::<_, MsgViewRow>("SELECT * FROM message_views WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(pool)
-            .await?;
+    let mut rows = sqlx::query_as::<_, MsgViewRow>(msg_view_select!("WHERE id = ANY($1)"))
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
     // ANY 不保序：按候选口径重排（created_at DESC, id DESC）
     rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
     let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
@@ -476,11 +497,10 @@ pub async fn messages_by_ids(
     viewer: Uuid,
     ids: &[Uuid],
 ) -> AppResult<Vec<MessageView>> {
-    let rows = sqlx::query_as::<_, MsgViewRow>(
-        "SELECT * FROM message_views
-          WHERE conversation_id = $1 AND id = ANY($2)
-          ORDER BY seq ASC",
-    )
+    let rows = sqlx::query_as::<_, MsgViewRow>(msg_view_select!(
+        "WHERE conversation_id = $1 AND id = ANY($2)
+          ORDER BY seq ASC"
+    ))
     .bind(conv)
     .bind(ids)
     .fetch_all(pool)

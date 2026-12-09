@@ -587,11 +587,12 @@ impl AppState {
     /// 注意排除 DM：删好友后保留的只读 DM 不构成 presence 可见性。
     pub async fn watchers(&self, uid: Uuid) -> AppResult<Vec<Uuid>> {
         let rows = sqlx::query_scalar::<_, Uuid>(
-            "SELECT DISTINCT u FROM (
-                 SELECT CASE WHEN user_a = $1 THEN user_b ELSE user_a END AS u
-                   FROM friendships WHERE user_a = $1 OR user_b = $1
+            "SELECT u FROM (
+                 SELECT user_b AS u FROM friendships WHERE user_a = $1
                  UNION
-                 SELECT m2.user_id FROM memberships m1
+                 SELECT user_a AS u FROM friendships WHERE user_b = $1
+                 UNION
+                 SELECT m2.user_id AS u FROM memberships m1
                    JOIN memberships m2 ON m1.conversation_id = m2.conversation_id
                    JOIN conversations c ON c.id = m1.conversation_id
                   WHERE m1.user_id = $1 AND c.type = 'group'

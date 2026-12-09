@@ -1,8 +1,13 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ApiError, polls, session } from "../../api";
 import { applyLiveMessage, getState, setState } from "../../store";
 import type { CreatePollReq } from "../../types";
+import ModalDialog from "../ModalDialog";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 export function preparePollSubmission(draft: CreatePollReq, previous: CreatePollReq | null): CreatePollReq {
   const payload = { question: draft.question.trim(), options: [...new Set(draft.options.map((o) => o.trim()).filter(Boolean))], allow_multiple: draft.allow_multiple, anonymous: draft.anonymous, expires_at: draft.expires_at ?? null };
@@ -25,6 +30,7 @@ export default function NewPollModal({
   convId: string;
   onClose: () => void;
 }) {
+  const titleId = useId();
   const [question, setQuestion] = useState("");
   const [options, setOptions] = useState<string[]>(["", ""]);
   const [multi, setMulti] = useState(false);
@@ -80,9 +86,9 @@ export default function NewPollModal({
   };
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>发起投票</h3>
+    <ModalDialog labelledBy={titleId} onClose={onClose}>
+      <div className={cx("modal")}>
+        <h3 id={titleId}>发起投票</h3>
         <input
           autoFocus
           placeholder="投票问题（1–200 字）"
@@ -90,9 +96,9 @@ export default function NewPollModal({
           disabled={busy}
           onChange={(e) => setQuestion(e.target.value)}
         />
-        <div className="poll-opts-edit">
+        <div className={cx("poll-opts-edit")}>
           {options.map((o, i) => (
-            <div className="row poll-opt-row" key={i}>
+            <div className={cx("row poll-opt-row")} key={i}>
               <input
                 placeholder={`选项 ${i + 1}`}
                 value={o}
@@ -101,7 +107,7 @@ export default function NewPollModal({
               />
               {options.length > 2 && (
                 <button
-                  className="icon-btn"
+                  className={cx("icon-btn")}
                   title="删除选项"
                   disabled={busy}
                   onClick={() =>
@@ -115,7 +121,7 @@ export default function NewPollModal({
           ))}
           {options.length < 10 && (
             <button
-              className="poll-add"
+              className={cx("poll-add")}
               disabled={busy}
               onClick={() => setOptions((o) => [...o, ""])}
             >
@@ -123,7 +129,7 @@ export default function NewPollModal({
             </button>
           )}
         </div>
-        <label className="row pick">
+        <label className={cx("row pick")}>
           <input
             type="checkbox"
             disabled={busy}
@@ -132,7 +138,7 @@ export default function NewPollModal({
           />
           允许多选
         </label>
-        <label className="row pick">
+        <label className={cx("row pick")}>
           <input
             type="checkbox"
             disabled={busy}
@@ -141,8 +147,8 @@ export default function NewPollModal({
           />
           匿名投票（不显示投票人）
         </label>
-        <label className="row pick">
-          <span className="muted">截止时间（可留空）</span>
+        <label className={cx("row pick")}>
+          <span className={cx("muted")}>截止时间（可留空）</span>
           <input
             type="datetime-local"
             value={deadline}
@@ -150,14 +156,14 @@ export default function NewPollModal({
             onChange={(e) => setDeadline(e.target.value)}
           />
         </label>
-        {err && <div className="auth-err">{err}</div>}
-        <div className="row end">
+        {err && <div className={cx("auth-err")}>{err}</div>}
+        <div className={cx("row end")}>
           <button onClick={onClose}>取消</button>
-          <button className="primary" onClick={create} disabled={busy}>
+          <button className={cx("primary")} onClick={create} disabled={busy}>
             {busy ? "创建中…" : "发起投票"}
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

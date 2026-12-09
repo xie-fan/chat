@@ -1,3 +1,4 @@
+import { mergeBrainEvents } from "../brainEvents";
 import type { StateCreator } from "zustand";
 import type {
   AcpTurn,
@@ -5,6 +6,7 @@ import type {
   BrainRunView,
   DirectSessionView,
   HostGrantView,
+  HostRole,
   LocalAgent,
   LocalProject,
   ModelProfile,
@@ -31,16 +33,28 @@ export function isActiveSubagentStatus(status: SubagentRunStatus | string): bool
   return status === "pending" || status === "running" || status === "waiting_approval";
 }
 
+/** 宿主已确认的最高 grant_version 授权角色快照。 */
+export interface HostConfirmedRole {
+  role?: HostRole;
+  version: number;
+}
+
 export interface SupervisorState {
   /** Machine Supervisor Agent (ADR-003 Host-First) */
   supervisors: SupervisorView[];
   hostGrants: Record<string, HostGrantView[]>;
+  /** host_id -> hostGrants[host_id] 对应的服务端 grant_version；无版本写入（如 HTTP GET）会清除该条目 */
+  hostGrantVersions?: Record<string, number>;
+  /** host_id -> 已确认的最高 grant_version 授权角色（不随主管删除清空，随 host_deleted 或会话重置清除） */
+  hostConfirmedRoles?: Record<string, HostConfirmedRole>;
   localAgents: LocalAgent[];
   modelProfiles: ModelProfile[];
   subagentIdentities: SubagentIdentity[];
   localProjects: LocalProject[];
   scanRoots: ScanRoot[];
   subagentRuns: SubagentRunView[];
+  /** run_id -> 已确认的来源 host_id（跨 SubagentDrawer 关闭/重开保留，会话重置时清空） */
+  subagentRunHosts?: Record<string, string>;
   subagentTurns: Record<string, AcpTurn[]>;
   brainRuns: BrainRunView[];
   brainEvents: Record<string, BrainEventView[]>;
@@ -56,12 +70,15 @@ export interface SupervisorState {
 export const initialSupervisorState = (): SupervisorState => ({
   supervisors: [],
   hostGrants: {},
+  hostGrantVersions: {},
+  hostConfirmedRoles: {},
   localAgents: [],
   modelProfiles: [],
   subagentIdentities: [],
   localProjects: [],
   scanRoots: [],
   subagentRuns: [],
+  subagentRunHosts: {},
   subagentTurns: {},
   brainRuns: [],
   brainEvents: {},
@@ -676,17 +693,8 @@ export function mergeBrainEventSnapshot(
   existing: BrainEventView[],
   snapshot: BrainEventView[],
 ): BrainEventView[] {
-  const byKey = new Map<string, BrainEventView>();
-  for (const ev of snapshot) {
-    byKey.set(`${ev.id}:${ev.seq}`, ev);
-  }
-  for (const ev of existing) {
-    const key = `${ev.id}:${ev.seq}`;
-    if (!byKey.has(key)) {
-      byKey.set(key, ev);
-    }
-  }
-  return Array.from(byKey.values()).sort((a, b) => a.seq - b.seq || a.id - b.id);
+  // A fetched snapshot wins on duplicate real IDs; newer live-only steps remain.
+  return mergeBrainEvents(existing, snapshot);
 }
 
 export function upsertById<T extends { id: string }>(list: T[], item: T, append = true): T[] {
@@ -782,10 +790,28 @@ export function clearSupervisorActivity(
   return { supervisorActivity: next };
 }
 
+export function mergeSubagentRunHosts(
+  prev: Record<string, string> | undefined,
+  runs: readonly { id: string }[],
+  hostId: string | null | undefined,
+): Record<string, string> | undefined {
+  if (!hostId || runs.length === 0) return prev;
+  let next: Record<string, string> | null = null;
+  for (const r of runs) {
+    if (!r.id) continue;
+    if (prev?.[r.id] !== hostId) {
+      if (!next) next = { ...(prev ?? {}) };
+      next[r.id] = hostId;
+    }
+  }
+  return next ?? prev;
+}
+
 export function applySubagentStreamEvent(
-  s: Pick<SupervisorState, "subagentTurns" | "subagentRuns">,
+  s: Pick<SupervisorState, "subagentTurns" | "subagentRuns" | "subagentRunHosts">,
   runId: string,
   rawEvent: unknown,
+  hostId?: string | null,
 ): Partial<SupervisorState> {
   if (!runId || !rawEvent || typeof rawEvent !== "object") return {};
   const ev = rawEvent as Record<string, unknown>;
@@ -796,6 +822,9 @@ export function applySubagentStreamEvent(
   let turnsChanged = false;
   let curRuns = s.subagentRuns;
   let runsChanged = false;
+  let curRunHosts = hostId
+    ? mergeSubagentRunHosts(s.subagentRunHosts, [{ id: runId }], hostId)
+    : s.subagentRunHosts;
   for (const item of items) {
     const turn = (item.turn ?? (item.role && item.id ? item : null)) as AcpTurn | null;
     if (turn && typeof turn.id === "string") {
@@ -807,6 +836,9 @@ export function applySubagentStreamEvent(
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {
+      if (hostId) {
+        curRunHosts = mergeSubagentRunHosts(curRunHosts, [run], hostId);
+      }
       const prevRun = curRuns.find((r) => r.id === run.id);
       const nextRuns = mergeSubagentRuns(curRuns, [run], { live: true });
       if (nextRuns !== curRuns) {
@@ -833,6 +865,9 @@ export function applySubagentStreamEvent(
   }
   if (runsChanged) {
     patch.subagentRuns = curRuns;
+  }
+  if (curRunHosts !== s.subagentRunHosts) {
+    patch.subagentRunHosts = curRunHosts;
   }
   return patch;
 }

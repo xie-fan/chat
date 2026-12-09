@@ -1,3 +1,5 @@
+import { bindStyles } from "../../styles/cx";
+import styles from "./supervisor.module.css";
 import { memo } from "react";
 import type { SubagentRefView, SubagentRunView } from "../../types";
 import {
@@ -7,10 +9,13 @@ import {
   subagentStateMeta,
 } from "./supervisorMeta";
 
+const cx = bindStyles(styles);
+
 export interface SubagentRefPillsProps {
   refs: SubagentRefView[];
   liveRuns?: SubagentRunView[];
   onOpenSubagent: (ref: SubagentRefView) => void;
+  interactive?: boolean;
 }
 
 /** 紧贴主管最终回复下方的极简紧凑小标签（替代占屏大卡片） */
@@ -18,11 +23,12 @@ export const SubagentRefPills = memo(function SubagentRefPills({
   refs,
   liveRuns,
   onOpenSubagent,
+  interactive = true,
 }: SubagentRefPillsProps) {
   if (!refs || refs.length === 0) return null;
 
   return (
-    <div className="sup-ref-row" data-testid="subagent-ref-pills">
+    <div className={cx("sup-ref-row")} data-testid="subagent-ref-pills">
       {refs.map((raw) => {
         const live = raw.can_drill_down
           ? liveRuns?.find((r) => r.id === raw.run_id)
@@ -50,19 +56,23 @@ export const SubagentRefPills = memo(function SubagentRefPills({
         const headLabel = headParts.join(" · ");
         const tailLabel = elapsed || meta.label;
 
-        if (!item.can_drill_down) {
+        if (!item.can_drill_down || !interactive) {
           return (
             <span
               key={item.run_id}
-              className={`sup-ref-pill is-locked tone-${meta.tone}`}
-              title="需获得该主机 Viewer 及以上授权方可查看详情"
+              className={cx(`sup-ref-pill${!item.can_drill_down ? " is-locked" : ""} tone-${meta.tone}`)}
+              title={
+                !item.can_drill_down
+                  ? "需获得该主机 Viewer 及以上授权方可查看详情"
+                  : undefined
+              }
             >
               <i
-                className={`sup-ref-dot${active ? " is-pulse" : ""}`}
+                className={cx(`sup-ref-dot${active ? " is-pulse" : ""}`)}
                 aria-hidden="true"
               />
-              <span className="sup-ref-text">{headLabel}</span>
-              <span className="sup-ref-tail"> · {tailLabel}</span>
+              <span className={cx("sup-ref-text")}>{headLabel}</span>
+              <span className={cx("sup-ref-tail")}> · {tailLabel}</span>
             </span>
           );
         }
@@ -71,18 +81,18 @@ export const SubagentRefPills = memo(function SubagentRefPills({
           <button
             key={item.run_id}
             type="button"
-            className={`sup-ref-pill tone-${meta.tone}`}
+            className={cx(`sup-ref-pill tone-${meta.tone}`)}
             data-testid={`subagent-ref-${item.run_id}`}
             onClick={() => onOpenSubagent(item)}
             title={`查看子代理详情：${item.title || item.identity_name}${item.model ? ` (${item.model}${thinking ? ` · ${thinking}` : ""})` : ""}`}
           >
             <i
-              className={`sup-ref-dot${active ? " is-pulse" : ""}`}
+              className={cx(`sup-ref-dot${active ? " is-pulse" : ""}`)}
               aria-hidden="true"
             />
-            <span className="sup-ref-text">{headLabel}</span>
-            <span className="sup-ref-tail"> · {tailLabel}</span>
-            <span className="sup-ref-arrow" aria-hidden="true">
+            <span className={cx("sup-ref-text")}>{headLabel}</span>
+            <span className={cx("sup-ref-tail")}> · {tailLabel}</span>
+            <span className={cx("sup-ref-arrow")} aria-hidden="true">
               ↗
             </span>
           </button>

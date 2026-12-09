@@ -8,6 +8,7 @@ import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { resetSessionState, setState } from "../../store";
 import type { ConversationView } from "../../types";
 import ChatView from "./ChatView";
+import chatStyles from "./ChatView.module.css";
 
 const escapedLink = "https://example.org/?q=one%26two%23three#section";
 const wryLink = "https://example.org/?q=one&two#three#section";
@@ -108,7 +109,10 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
       root.render(<ChatView />);
     });
     const names = ["header.txt", "composer.txt"];
-    const targets = [".chat-head .chat-head-main", ".composer textarea"];
+    const targets = [
+      `.${chatStyles["chat-head"]} .${chatStyles["chat-head-main"]}`,
+      `.${chatStyles.composer} textarea`,
+    ];
     if (platform === "html") act(() => {
       for (const [i, selector] of targets.entries()) {
         const target = host.querySelector(selector)!;
@@ -143,7 +147,12 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
       expect(invoke).toHaveBeenLastCalledWith("take_dropped_link", { path: wryLink });
       expect(invoke).toHaveBeenCalledTimes(4);
     }
-    expect(Array.from(host.querySelectorAll(".pending-files .pf-name"), (el) => el.textContent))
+    expect(
+      Array.from(
+        host.querySelectorAll(`.${chatStyles["pending-files"]} .${chatStyles["pf-name"]}`),
+        (el) => el.textContent,
+      ),
+    )
       .toEqual(names);
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/v1/files"))).toBe(false);
   } finally {
@@ -157,7 +166,7 @@ it.each(["html", "linux"] as const)("stages files without sending them (%s)", as
   }
 });
 
-it("updates open offline attachment preview from 待发送 to confirmed attachment on message ACK", async () => {
+it.each(["tmp:cm-ack-1", "client:cm-ack-1"])("updates open offline attachment preview from 待发送 to confirmed attachment on message ACK (%s)", async (optimisticId) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal(
     "fetch",
@@ -185,10 +194,10 @@ it("updates open offline attachment preview from 待发送 to confirmed attachme
     created_at: "",
   };
   const optimisticMsg = {
-    id: "tmp:cm-ack-1",
+    id: optimisticId,
     conversation_id: conv.id,
     seq: 1,
-    client_msg_id: "cm-ack-1",
+    client_msg_id: optimisticId.startsWith("client:") ? undefined : "cm-ack-1",
     sender_id: "me",
     sender_name: "Me",
     sender_username: "me",
@@ -225,15 +234,18 @@ it("updates open offline attachment preview from 待发送 to confirmed attachme
     });
 
     // Click the file attachment card to open preview
-    const fileCard = host.querySelector(".file-meta") as HTMLElement | null;
+    const fileCard = host.querySelector(`.${chatStyles["file-meta"]}`) as HTMLElement | null;
     expect(fileCard).not.toBeNull();
     await act(async () => {
       fileCard!.click();
     });
 
-    // Preview is open with 待发送 badge and without download button
-    expect(document.body.textContent).toContain("待发送");
-    expect(document.querySelector('[data-testid="viewer-download"]')).toBeNull();
+    // Wait for the lazy preview to mount; verify the pending state before ACK.
+    await act(async () => { await import("../FilePreview"); });
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("待发送");
+      expect(document.querySelector('[data-testid="viewer-download"]')).toBeNull();
+    });
 
     // Simulate upload completing on optimistic message (no client_msg_id on optimistic, matching sendChat)
     await act(async () => {

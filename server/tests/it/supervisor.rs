@@ -1014,6 +1014,91 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
 }
 
 #[tokio::test]
+async fn sup_legacy_invalid_timeout_secs_does_not_block_unrelated_patch() {
+    let (_db, base, st, _files) = spawn_backup_env("sup_legacy_timeout").await;
+    let owner = register(&base, &format!("supl_{}", uniq())).await;
+    let (host_id, _inst, _tok, mut hws) =
+        pair_and_connect_host(&base, &owner, "BoxLegacyTimeout", &["host_first_v1"]).await;
+    let _init_sync = recv_type(&mut hws, "supervisor_config_sync").await;
+
+    let uname = format!("sl_{}", &uniq()[..8]);
+    let created: Value = http()
+        .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({
+            "username": uname,
+            "driver_kind": "acp_cli",
+            "driver_config": { "model": "gpt-4o" },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = Uuid::parse_str(created["bot_user_id"].as_str().unwrap()).unwrap();
+    let _ = recv_type(&mut hws, "supervisor_config_sync").await;
+
+    // Simulate legacy rows saved by older versions with string / null timeout_secs
+    for legacy_cfg in [
+        json!({ "model": "gpt-4o", "timeout_secs": "300" }),
+        json!({ "model": "gpt-4o", "timeout_secs": null }),
+    ] {
+        sqlx::query("UPDATE supervisors SET driver_config = $1 WHERE bot_user_id = $2")
+            .bind(&legacy_cfg)
+            .bind(bot_id)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+
+        // Unrelated PATCH (display_name / trigger_policy / disabled) must succeed and self-heal
+        let renamed: Value = http()
+            .patch(format!("{base}/v1/supervisors/{bot_id}"))
+            .header("authorization", authz(&owner.access))
+            .json(&json!({
+                "display_name": "已改名主管",
+                "trigger_policy": "group_any",
+                "disabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(renamed["display_name"], "已改名主管");
+        assert_eq!(renamed["trigger_policy"], "group_any");
+        assert!(renamed["disabled_at"].is_string());
+        assert!(renamed["driver_config"].get("timeout_secs").is_none());
+
+        // Re-enable for next iteration
+        http()
+            .patch(format!("{base}/v1/supervisors/{bot_id}"))
+            .header("authorization", authz(&owner.access))
+            .json(&json!({ "disabled": false }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    // Explicitly submitting invalid timeout_secs in PATCH is still strictly rejected
+    let bad = http()
+        .patch(format!("{base}/v1/supervisors/{bot_id}"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({ "driver_config": { "timeout_secs": "300" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     let base = spawn().await;
     let owner = register(&base, &format!("rpc_o_{}", uniq())).await;
@@ -1039,6 +1124,7 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             "driver_config": {
                 "model": "claude-sonnet",
                 "warm_ttl_secs": 180,
+                "timeout_secs": 120,
                 "api_key": "sk-must-not-sync",
                 "secret_token": "tok-must-not-sync"
             },
@@ -1052,6 +1138,7 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     assert_eq!(sync["supervisor"]["profile_md"], "# Remote Persona");
     assert_eq!(sync["supervisor"]["driver_config"]["model"], "claude-sonnet");
     assert_eq!(sync["supervisor"]["driver_config"]["warm_ttl_secs"], 180);
+    assert_eq!(sync["supervisor"]["driver_config"]["timeout_secs"], 120);
     assert!(sync["supervisor"]["driver_config"].get("api_key").is_none());
     assert!(sync["supervisor"]["driver_config"].get("secret_token").is_none());
 
@@ -1159,4 +1246,47 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     .unwrap();
     let wt_res = wt_task.await.unwrap();
     assert_eq!(wt_res["merged"], true);
+
+    // 6. Owner-only operation status endpoint forwards host_get_operation and rejects Operator
+    let op_forbid = http()
+        .get(format!("{base}/v1/acp/hosts/{host_id}/operations/op-123"))
+        .header("authorization", authz(&oper.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_forbid.status(), StatusCode::FORBIDDEN);
+
+    let owner_token2 = owner.access.clone();
+    let op_url = format!("{base}/v1/acp/hosts/{host_id}/operations/op-123");
+    let op_task = tokio::spawn(async move {
+        http()
+            .get(op_url)
+            .header("authorization", authz(&owner_token2))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let op_rpc = recv_type(&mut hws, "rpc_call").await;
+    assert_eq!(op_rpc["method"], "host_get_operation");
+    assert_eq!(op_rpc["params"]["op_id"], "op-123");
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "rpc_result",
+            "req_id": op_rpc["req_id"],
+            "ok": true,
+            "data": { "op_id": "op-123", "status": "completed", "result": { "id": "a1" } },
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let op_res = op_task.await.unwrap();
+    assert_eq!(op_res["status"], "completed");
+    assert_eq!(op_res["result"]["id"], "a1");
 }

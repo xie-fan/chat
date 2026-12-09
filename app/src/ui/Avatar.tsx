@@ -1,6 +1,6 @@
 import { memo, useState } from "react";
 import { getServer } from "../api";
-import { noteAvatarMiss, senderAvatar, useAppStore } from "../store";
+import { noteAvatarMiss, senderAvatar, useAppSelector } from "../store";
 import { avatarColor } from "./avatarColor";
 
 type Size = "sm" | "md" | "lg";
@@ -34,7 +34,7 @@ const Avatar = memo(function Avatar({
   title?: string;
   children?: React.ReactNode;
 }) {
-  const stored = useAppStore((s) => s.avatars[userId ?? ""]);
+  const stored = useAppSelector((s) => (userId ? s.avatars[userId] : undefined));
   const picked = userId
     ? senderAvatar(stored, avatarVersion, hasAvatar)
     : { version: 0, has: false };

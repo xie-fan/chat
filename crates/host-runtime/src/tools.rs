@@ -22,6 +22,87 @@ pub const MAX_MESSAGE_CHARS: usize = 4000;
 pub const MAX_MESSAGE_CHUNKS: usize = 5;
 const MAX_OUTPUT_READS_PER_TURN: u32 = 24;
 
+/// 结构化 AI 执行上下文（随消息或本机直连发信传入，用于确定性指定项目/身份/模型/思考/权限与引用消息）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_message_ids: Vec<String>,
+}
+
+impl AiContext {
+    pub fn from_json_opt(v: Option<&Value>) -> Option<Self> {
+        let raw = v?;
+        if raw.is_null() || !raw.is_object() {
+            return None;
+        }
+        let parsed: Self = serde_json::from_value(raw.clone()).ok()?;
+        parsed.sanitize()
+    }
+
+    pub fn sanitize(self) -> Option<Self> {
+        let trim_opt = |v: Option<String>, max_len: usize| -> Option<String> {
+            v.map(|s| s.trim().chars().take(max_len).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+        let permission_policy = trim_opt(self.permission_policy, 32)
+            .filter(|p| matches!(p.as_str(), "ask" | "auto_read" | "allow_all"));
+        let mut seen = std::collections::HashSet::new();
+        let referenced_message_ids: Vec<String> = self
+            .referenced_message_ids
+            .into_iter()
+            .filter_map(|id| {
+                let t = id.trim().to_string();
+                if t.is_empty() || t.len() > 64 || !seen.insert(t.clone()) {
+                    None
+                } else {
+                    Some(t)
+                }
+            })
+            .take(20)
+            .collect();
+        let out = Self {
+            project_id: trim_opt(self.project_id, 128),
+            project_name: trim_opt(self.project_name, 128),
+            identity_id: trim_opt(self.identity_id, 128),
+            identity_name: trim_opt(self.identity_name, 128),
+            model_override: trim_opt(self.model_override, 128),
+            thinking_level: trim_opt(self.thinking_level, 32),
+            permission_policy,
+            referenced_message_ids,
+        };
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.project_id.is_none()
+            && self.project_name.is_none()
+            && self.identity_id.is_none()
+            && self.identity_name.is_none()
+            && self.model_override.is_none()
+            && self.thinking_level.is_none()
+            && self.permission_policy.is_none()
+            && self.referenced_message_ids.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallContext {
     pub brain_run_id: String,
@@ -35,6 +116,8 @@ pub struct ToolCallContext {
     pub host_id: String,
     #[serde(default)]
     pub attachments: Vec<StagedAttachment>,
+    #[serde(default)]
+    pub ai_context: Option<AiContext>,
 }
 
 impl ToolCallContext {
@@ -1692,6 +1775,7 @@ mod tests {
             trigger_kind: "chat_message".into(),
             host_id: "host-1".into(),
             attachments: Vec::new(),
+            ai_context: None,
         }
     }
 

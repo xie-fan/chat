@@ -8,6 +8,10 @@ import {
   writeAnnouncementSeen,
 } from "./announcement";
 import AnnouncementEditor from "./AnnouncementEditor";
+import { bindStyles } from "../../styles/cx";
+import styles from "./ChatView.module.css";
+
+const cx = bindStyles(styles);
 
 /** 公告第一行（截断由 CSS 负责） */
 export function announcementPreview(text: string): string {
@@ -38,10 +42,10 @@ export default function AnnouncementBar({
   };
 
   return (
-    <div className={`ann-bar ${fresh ? "ann-new" : ""}`}>
+    <div className={cx(`ann-bar ${fresh ? "ann-new" : ""}`)}>
       <button
         type="button"
-        className="ann-toggle"
+        className={cx("ann-toggle")}
         onClick={() => {
           const next = !open;
           setOpen(next);
@@ -50,11 +54,11 @@ export default function AnnouncementBar({
         }}
       >
         <span>📢</span>
-        <span className="ann-preview">{announcementPreview(text)}</span>
-        {fresh && <span className="ann-badge">新公告</span>}
+        <span className={cx("ann-preview")}>{announcementPreview(text)}</span>
+        {fresh && <span className={cx("ann-badge")}>新公告</span>}
       </button>
       {open && (
-        <div className="ann-body">
+        <div className={cx("ann-body")}>
           {editing ? (
             <AnnouncementEditor
               initial={text}
@@ -68,8 +72,8 @@ export default function AnnouncementBar({
             />
           ) : (
             <>
-              <pre className="ann-text">{text}</pre>
-              <div className="ann-meta">
+              <pre className={cx("ann-text")}>{text}</pre>
+              <div className={cx("ann-meta")}>
                 <span>
                   {announcement?.updated_by_name
                     ? `由 ${announcement.updated_by_name} 更新于 ${

@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { bindStyles } from "../../styles/cx";
+import styles from "./MePanel.module.css";
+import { useId, useState } from "react";
 import {
   addAccount,
   currentAccountId,
@@ -13,11 +15,15 @@ import {
 import { useAppStore } from "../../store";
 import Avatar from "../Avatar";
 import { confirmDialog } from "../Modal";
+import ModalDialog from "../ModalDialog";
 import { PlusIcon, TrashIcon, XIcon } from "../icons";
+
+const cx = bindStyles(styles);
 
 /** 账号与安全页的多账号切换卡片：支持同站或跨服务器添加多个账号，一键秒切。 */
 export default function AccountSwitcherCard() {
   const me = useAppStore((s) => s.me);
+  const addTitleId = useId();
   const [accounts, setAccounts] = useState<SavedAccount[]>(() => savedAccounts());
   const curId = currentAccountId();
   const [modalOpen, setModalOpen] = useState(false);
@@ -73,17 +79,17 @@ export default function AccountSwitcherCard() {
   };
 
   return (
-    <section className="st-card">
-      <div className="st-card-head">
+    <section className={cx("st-card")}>
+      <div className={cx("st-card-head")}>
         <div>
           <h3>多账号登录与切换</h3>
-          <div className="st-card-sub">
+          <div className={cx("st-card-sub")}>
             同一或不同服务器添加多个身份凭证，单连接一键秒切无需重复输入密码
           </div>
         </div>
         <button
           type="button"
-          className="btn-accent"
+          className={cx("btn-accent")}
           onClick={() => {
             setErr("");
             setModalOpen(true);
@@ -99,7 +105,7 @@ export default function AccountSwitcherCard() {
           const user = active && me?.id === acc.user.id ? me : acc.user;
           const svLabel = acc.serverName || serverLabel(acc.serverUrl);
           return (
-            <div key={acc.id} className={`account-card${active ? " active" : ""}`}>
+            <div key={acc.id} className={cx(`account-card${active ? " active" : ""}`)}>
               <Avatar
                 size="sm"
                 userId={user.id}
@@ -107,28 +113,28 @@ export default function AccountSwitcherCard() {
                 avatarVersion={user.avatar_version}
                 hasAvatar={user.has_avatar}
               />
-              <div className="account-meta">
-                <div className="account-name">
+              <div className={cx("account-meta")}>
+                <div className={cx("account-name")}>
                   <span>{user.display_name || user.username}</span>
-                  <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
+                  <span className={cx("muted")} style={{ fontWeight: 400, fontSize: 12 }}>
                     @{user.username}
                   </span>
-                  {active && <span className="account-tag">当前使用</span>}
+                  {active && <span className={cx("account-tag")}>当前使用</span>}
                 </div>
-                <div className="account-server">{svLabel}</div>
+                <div className={cx("account-server")}>{svLabel}</div>
               </div>
               {!active && (
                 <>
                   <button
                     type="button"
-                    className="btn-ghost"
+                    className={cx("btn-ghost")}
                     onClick={() => switchToAccount(acc.id)}
                   >
                     切换
                   </button>
                   <button
                     type="button"
-                    className="icon-btn"
+                    className={cx("icon-btn")}
                     title="移除该账号记录"
                     onClick={() => void onRemove(acc)}
                   >
@@ -142,20 +148,13 @@ export default function AccountSwitcherCard() {
       </div>
 
       {modalOpen && (
-        <div className="acp-modal-mask" onClick={() => setModalOpen(false)}>
-          <form
-            className="acp-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="添加切换账号"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={onAdd}
-          >
-            <div className="st-card-head">
-              <h3>添加登录账号</h3>
+        <ModalDialog labelledBy={addTitleId} onClose={() => setModalOpen(false)}>
+          <form className={cx("acp-modal")} onSubmit={onAdd}>
+            <div className={cx("st-card-head")}>
+              <h3 id={addTitleId}>添加登录账号</h3>
               <button
                 type="button"
-                className="icon-btn"
+                className={cx("icon-btn")}
                 onClick={() => setModalOpen(false)}
                 aria-label="关闭"
               >
@@ -203,7 +202,7 @@ export default function AccountSwitcherCard() {
               />
             </label>
 
-            <label className="row" style={{ gap: 8, cursor: "pointer" }}>
+            <label className={cx("row")} style={{ gap: 8, cursor: "pointer" }}>
               <input
                 type="checkbox"
                 checked={switchNow}
@@ -212,22 +211,22 @@ export default function AccountSwitcherCard() {
               <span style={{ fontSize: 13 }}>登录成功后立即切换到该账号</span>
             </label>
 
-            {err && <div className="auth-err">{err}</div>}
+            {err && <div className={cx("auth-err")}>{err}</div>}
 
-            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <div className={cx("row")} style={{ justifyContent: "flex-end", gap: 8 }}>
               <button
                 type="button"
-                className="btn-ghost"
+                className={cx("btn-ghost")}
                 onClick={() => setModalOpen(false)}
               >
                 取消
               </button>
-              <button type="submit" className="btn-accent" disabled={busy}>
+              <button type="submit" className={cx("btn-accent")} disabled={busy}>
                 {busy ? "验证登录中…" : "验证并添加"}
               </button>
             </div>
           </form>
-        </div>
+        </ModalDialog>
       )}
     </section>
   );

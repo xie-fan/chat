@@ -6,11 +6,10 @@
 //! - 暴露 `hostBridge.ts` 声明的全部 Tauri IPC 命令（运行触发命令禁止接收裸 `cmd`/`env`）
 //! - 修改 Agent `cmd`/`env` 或子代理 `custom_mcp_servers` 时强制调用 `security::confirm_config_change`
 
-use host_runtime::chrono::{self, Utc};
+use host_runtime::chrono::Utc;
 use futures_util::future::BoxFuture;
 use host_runtime::auth::{ExecConfirmRequest, HostCallbacks};
 use host_runtime::command;
-use host_runtime::cron::CronExpr;
 use host_runtime::daemon::{probe_agent_full, HostRuntime, HostRuntimeOptions, PairStatus};
 use host_runtime::dirs;
 use host_runtime::security::{self, ProjectCandidate};
@@ -18,7 +17,7 @@ use base64::Engine as _;
 use host_runtime::store::{
     CustomMcpServer, DirectSession, DirectTurn, IdentityProfileBinding, LocalAgent, LocalPolicy,
     ModelProfile, PendingReply, PermissionRule, Project, QuotedMessagePreview, ScanRoot, Schedule,
-    StagedAttachment, SubagentIdentity, SubagentRun, SupervisorLocalConfig,
+    StagedAttachment, SubagentIdentity, SubagentRun, SupervisorConfigCasResult, SupervisorLocalConfig,
 };
 use host_runtime::supervisor_engine::approval_to_view;
 use host_runtime::worktree;
@@ -747,13 +746,9 @@ pub async fn host_get_supervisor_config(
     state.bind_app(&app).store.config()
 }
 
-#[tauri::command]
-pub async fn host_set_supervisor_config(
-    app: AppHandle,
-    state: State<'_, AcpHostState>,
-    mut config: SupervisorLocalConfig,
-) -> Result<SupervisorLocalConfig, String> {
-    let rt = state.bind_app(&app);
+fn validate_and_normalize_supervisor_config(
+    config: &mut SupervisorLocalConfig,
+) -> Result<(), String> {
     if !matches!(config.driver_kind.as_str(), "acp_cli" | "builtin_api") {
         return Err("仅支持 acp_cli / builtin_api 驱动".into());
     }
@@ -765,8 +760,31 @@ pub async fn host_set_supervisor_config(
             return Err("模型 API Base URL 必须以 http:// 或 https:// 开头".into());
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_set_supervisor_config(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    mut config: SupervisorLocalConfig,
+) -> Result<SupervisorLocalConfig, String> {
+    let rt = state.bind_app(&app);
+    validate_and_normalize_supervisor_config(&mut config)?;
     rt.store.set_config(&config)?;
-    Ok(config)
+    rt.store.config()
+}
+
+#[tauri::command]
+pub async fn host_compare_and_swap_supervisor_config(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    expected_version: u64,
+    mut config: SupervisorLocalConfig,
+) -> Result<SupervisorConfigCasResult, String> {
+    let rt = state.bind_app(&app);
+    validate_and_normalize_supervisor_config(&mut config)?;
+    rt.store.compare_and_swap_config(expected_version, &config)
 }
 
 #[tauri::command]
@@ -809,27 +827,14 @@ pub async fn host_upsert_schedule(
 ) -> Result<Schedule, String> {
     let rt = state.bind_app(&app);
     let now = Utc::now();
-    let next_run_at = match schedule.schedule_kind.as_str() {
-        "cron" => {
-            let expr = schedule
-                .cron_expr
-                .as_deref()
-                .ok_or("cron 模式需要 cron_expr")?;
-            CronExpr::parse(expr)?
-                .next_after(now)
-                .ok_or("无法计算下次触发时间")?
-                .to_rfc3339()
-        }
-        "interval" => {
-            let secs = schedule.interval_secs.unwrap_or(300).max(30);
-            (now + chrono::Duration::seconds(secs)).to_rfc3339()
-        }
-        "once" => schedule
-            .next_run_at
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| (now + chrono::Duration::minutes(5)).to_rfc3339()),
-        _ => return Err("schedule_kind 仅支持 once / interval / cron".into()),
-    };
+    let (interval_secs, cron_expr, next_run_at) =
+        host_runtime::guardrails::normalize_desktop_schedule(
+            schedule.schedule_kind.as_str(),
+            schedule.interval_secs,
+            schedule.cron_expr.as_deref(),
+            schedule.next_run_at.as_deref(),
+            now,
+        )?;
     let now_iso = now.to_rfc3339();
     let rec = Schedule {
         id: schedule
@@ -839,8 +844,8 @@ pub async fn host_upsert_schedule(
         conversation_id: schedule.conversation_id,
         name: schedule.name.trim().to_string(),
         schedule_kind: schedule.schedule_kind,
-        interval_secs: schedule.interval_secs,
-        cron_expr: schedule.cron_expr,
+        interval_secs,
+        cron_expr,
         prompt: schedule.prompt.trim().to_string(),
         enabled: schedule.enabled.unwrap_or(true),
         max_runs: schedule.max_runs,
@@ -895,17 +900,22 @@ pub async fn host_supervisor_send_local(
     reply_to_id: Option<String>,
     attachment: Option<StagedAttachment>,
     reply_to_preview: Option<QuotedMessagePreview>,
+    ai_context: Option<Value>,
 ) -> Result<Value, String> {
-    let brain_run_id = state.bind_app(&app).send_local_supervisor_message(
-        &conversation_id,
-        &client_msg_id,
-        &content,
-        &sender_user_id,
-        &sender_name,
-        reply_to_id,
-        attachment,
-        reply_to_preview,
-    )?;
+    let parsed_ctx = host_runtime::tools::AiContext::from_json_opt(ai_context.as_ref());
+    let brain_run_id = state
+        .bind_app(&app)
+        .send_local_supervisor_message_with_context(
+            &conversation_id,
+            &client_msg_id,
+            &content,
+            &sender_user_id,
+            &sender_name,
+            reply_to_id,
+            attachment,
+            reply_to_preview,
+            parsed_ctx,
+        )?;
     Ok(json!({ "brain_run_id": brain_run_id }))
 }
 

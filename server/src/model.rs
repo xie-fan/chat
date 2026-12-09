@@ -144,6 +144,12 @@ pub struct FriendRequestView {
 }
 
 #[derive(Debug, Serialize)]
+pub struct FriendRequestsView {
+    pub incoming: Vec<FriendRequestView>,
+    pub outgoing: Vec<FriendRequestView>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct FriendView {
     pub user: UserPublic,
     pub since: DateTime<Utc>,
@@ -173,14 +179,14 @@ pub struct AttachmentView {
 
 /// 聊天记录卡片预览（MF1）：列表/WS 帧里只带这个摘要，完整快照走 GET /messages/{id}/record。
 /// items 最多前 4 条，每条 text 截 60 字；永不含附件 id。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordPreviewItem {
     pub sender_name: String,
     pub kind: String,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordPreview {
     pub title: String,
     pub count: i64,
@@ -238,6 +244,107 @@ pub struct PollView {
     pub my_option_ids: Vec<Uuid>,
 }
 
+/// 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主（旧客户端/旧宿主忽略）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_message_ids: Vec<String>,
+}
+
+pub const MAX_AI_REFERENCED_MESSAGES: usize = 20;
+
+impl AiContext {
+    /// 清洗并规范化客户端传入的 `ai_context`：裁剪空白、限制长度与引用条数；全空时返回 None。
+    pub fn sanitize(self) -> Option<Self> {
+        let trim_opt = |v: Option<String>, max_len: usize| -> Option<String> {
+            v.map(|s| s.trim().chars().take(max_len).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+        let permission_policy = trim_opt(self.permission_policy, 32).filter(|p| {
+            matches!(p.as_str(), "ask" | "auto_read" | "allow_all")
+        });
+        let thinking_level = trim_opt(self.thinking_level, 32);
+        let mut seen = std::collections::HashSet::new();
+        let referenced_message_ids: Vec<String> = self
+            .referenced_message_ids
+            .into_iter()
+            .filter_map(|id| {
+                let t = id.trim().to_string();
+                if t.is_empty() || t.len() > 64 || !seen.insert(t.clone()) {
+                    None
+                } else {
+                    Some(t)
+                }
+            })
+            .take(MAX_AI_REFERENCED_MESSAGES)
+            .collect();
+        let out = Self {
+            project_id: trim_opt(self.project_id, 128),
+            project_name: trim_opt(self.project_name, 128),
+            identity_id: trim_opt(self.identity_id, 128),
+            identity_name: trim_opt(self.identity_name, 128),
+            model_override: trim_opt(self.model_override, 128),
+            thinking_level,
+            permission_policy,
+            referenced_message_ids,
+        };
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.project_id.is_none()
+            && self.project_name.is_none()
+            && self.identity_id.is_none()
+            && self.identity_name.is_none()
+            && self.model_override.is_none()
+            && self.thinking_level.is_none()
+            && self.permission_policy.is_none()
+            && self.referenced_message_ids.is_empty()
+    }
+
+    /// 生成紧凑的单行回退摘要，便于不支持结构化 `ai_context` 的旧宿主或日志参考。
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(p) = self.project_name.as_deref().or(self.project_id.as_deref()) {
+            parts.push(format!("项目={p}"));
+        }
+        if let Some(i) = self.identity_name.as_deref().or(self.identity_id.as_deref()) {
+            parts.push(format!("身份={i}"));
+        }
+        if let Some(m) = self.model_override.as_deref() {
+            parts.push(format!("模型={m}"));
+        }
+        if let Some(t) = self.thinking_level.as_deref() {
+            parts.push(format!("思考={t}"));
+        }
+        if let Some(p) = self.permission_policy.as_deref() {
+            parts.push(format!("权限={p}"));
+        }
+        if !self.referenced_message_ids.is_empty() {
+            parts.push(format!("引用={}条", self.referenced_message_ids.len()));
+        }
+        parts.join(" · ")
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageView {
     pub id: Uuid,
@@ -286,6 +393,8 @@ pub struct MessageView {
     pub subagent_refs: Option<Vec<crate::supervisor::SubagentRefView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_approval: Option<crate::supervisor::SupervisorApprovalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_context: Option<AiContext>,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。
@@ -417,6 +526,8 @@ pub enum WsIn {
     SendMessage {
         conversation_id: Uuid,
         client_msg_id: Option<String>,
+        #[serde(default)]
+        request_id: Option<String>,
         content: String,
         #[serde(default)]
         kind: Option<String>,
@@ -428,6 +539,9 @@ pub enum WsIn {
         /// 回复目标：必须是同会话消息
         #[serde(default)]
         reply_to_id: Option<Uuid>,
+        /// 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息）
+        #[serde(default)]
+        ai_context: Option<AiContext>,
     },
     Typing {
         conversation_id: Uuid,
@@ -444,6 +558,8 @@ pub enum WsIn {
     Sync {
         conversation_id: Uuid,
         last_seq: i64,
+        #[serde(default)]
+        request_id: Option<String>,
     },
 }
 
@@ -458,6 +574,8 @@ pub enum WsOut {
     },
     MessageAck {
         client_msg_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         message: MessageView,
     },
     Typing {
@@ -478,6 +596,8 @@ pub enum WsOut {
     },
     SyncMessages {
         conversation_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         messages: Vec<MessageView>,
         /// 还有更多 seq > 本页末尾 的消息待拉取（超过单页上限时逐页续拉）
         has_more: bool,
@@ -519,6 +639,10 @@ pub enum WsOut {
         code: &'static str,
         message: String,
         client_msg_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<Uuid>,
     },
     SupervisorActivity {
         conversation_id: Uuid,
@@ -746,4 +870,75 @@ pub struct SetRoleReq {
 #[derive(Debug, Deserialize)]
 pub struct ResetPasswordReq {
     pub password: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AiContext;
+
+    #[test]
+    fn ai_context_sanitize_trims_dedupes_caps_and_validates_policy() {
+        assert_eq!(AiContext::default().sanitize(), None);
+
+        let raw = AiContext {
+            project_id: Some("  proj-1  ".into()),
+            project_name: Some("  chat-app ".into()),
+            identity_id: Some("   ".into()),
+            identity_name: Some(" Reviewer ".into()),
+            model_override: Some(" claude-3.7-sonnet ".into()),
+            thinking_level: Some(" high ".into()),
+            permission_policy: Some("invalid_policy".into()),
+            referenced_message_ids: (0..30)
+                .map(|i| if i == 5 { "m-1".into() } else { format!(" m-{i} ") })
+                .collect(),
+        };
+        let cleaned = raw.sanitize().expect("non-empty context");
+        assert_eq!(cleaned.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(cleaned.project_name.as_deref(), Some("chat-app"));
+        assert_eq!(cleaned.identity_id, None);
+        assert_eq!(cleaned.identity_name.as_deref(), Some("Reviewer"));
+        assert_eq!(cleaned.model_override.as_deref(), Some("claude-3.7-sonnet"));
+        assert_eq!(cleaned.thinking_level.as_deref(), Some("high"));
+        assert_eq!(cleaned.permission_policy, None);
+        assert_eq!(cleaned.referenced_message_ids.len(), 20);
+        assert_eq!(cleaned.referenced_message_ids[0], "m-0");
+        assert_eq!(cleaned.referenced_message_ids[1], "m-1");
+        assert_eq!(
+            cleaned
+                .referenced_message_ids
+                .iter()
+                .filter(|id| id.as_str() == "m-1")
+                .count(),
+            1
+        );
+
+        let valid_policy = AiContext {
+            permission_policy: Some("auto_read".into()),
+            ..Default::default()
+        }
+        .sanitize()
+        .expect("valid policy");
+        assert_eq!(valid_policy.permission_policy.as_deref(), Some("auto_read"));
+    }
+
+    #[test]
+    fn ai_context_summary_line_formats_present_fields() {
+        let ctx = AiContext {
+            project_name: Some("chat-app".into()),
+            identity_name: Some("Reviewer".into()),
+            model_override: Some("gpt-5".into()),
+            thinking_level: Some("medium".into()),
+            permission_policy: Some("auto_read".into()),
+            referenced_message_ids: vec!["m1".into(), "m2".into()],
+            ..Default::default()
+        };
+        let summary = ctx.summary_line();
+        assert!(summary.contains("项目=chat-app"));
+        assert!(summary.contains("身份=Reviewer"));
+        assert!(summary.contains("模型=gpt-5"));
+        assert!(summary.contains("思考=medium"));
+        assert!(summary.contains("权限=auto_read"));
+        assert!(summary.contains("引用=2条"));
+        assert_eq!(AiContext::default().summary_line(), "");
+    }
 }

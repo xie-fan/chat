@@ -50,6 +50,8 @@ pub type SyncReplyTriggerFn = Arc<dyn Fn(PendingReply) -> BoxFuture<'static, ()>
 pub type SyncApprovalTriggerFn =
     Arc<dyn Fn(ApprovalRequest) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type FetchRecentFn = Arc<dyn Fn(String, usize) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
+pub type FetchMessagesByIdsFn =
+    Arc<dyn Fn(String, Vec<String>) -> BoxFuture<'static, Option<Vec<Value>>> + Send + Sync>;
 pub type DelegateFn =
     Arc<dyn Fn(ToolCallContext, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
 pub type DelegationDoneFn = Arc<
@@ -64,6 +66,7 @@ pub struct EngineBridge {
     pub on_sync_reply: Option<SyncReplyTriggerFn>,
     pub on_sync_approval: Option<SyncApprovalTriggerFn>,
     pub fetch_recent: Option<FetchRecentFn>,
+    pub fetch_messages_by_ids: Option<FetchMessagesByIdsFn>,
     pub delegate_supervisor: Option<DelegateFn>,
     pub on_delegation_done: Option<DelegationDoneFn>,
 }
@@ -84,6 +87,7 @@ pub struct WakeupRequest {
     pub reply_to_preview: Option<QuotedMessagePreview>,
     pub attachments: Vec<StagedAttachment>,
     pub extra_subagent_refs: Vec<String>,
+    pub ai_context: Option<crate::tools::AiContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -1443,7 +1447,19 @@ impl SupervisorEngine {
             });
         }
 
-        let cfg = self.store.config().unwrap_or_default();
+        let mut cfg = self.store.config().unwrap_or_default();
+        if let Some(ref ai_ctx) = req.ai_context {
+            if let Some(ref m) = ai_ctx.model_override {
+                if !m.trim().is_empty() {
+                    cfg.model = m.trim().to_string();
+                }
+            }
+            if let Some(ref tl) = ai_ctx.thinking_level {
+                if !tl.trim().is_empty() {
+                    cfg.thinking_level = tl.trim().to_string();
+                }
+            }
+        }
         let now = Utc::now().to_rfc3339();
         let mut run = BrainRun {
             id: brain_run_id.clone(),
@@ -1560,8 +1576,27 @@ impl SupervisorEngine {
         if self.is_shutting_down() {
             return Err("supervisor engine shutting down".into());
         }
-        let cold_prompt = self.build_cold_prompt(&cfg, &req, &recent_lines);
-        let warm_prompt = self.build_warm_prompt(&req);
+        let cancelled_before_references = *cancel_rx.borrow();
+        let resolved_refs = match req.ai_context.as_ref() {
+            Some(ctx) if !ctx.referenced_message_ids.is_empty() && !cancelled_before_references => {
+                let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+                if self.is_shutting_down() || *shutdown_rx.borrow() {
+                    return Err("supervisor engine shutting down".into());
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return Err("supervisor engine shutting down".into()),
+                    _ = cancel_rx.changed() => HashMap::new(),
+                    refs = self.resolve_referenced_messages(
+                        &req.conversation_id, &ctx.referenced_message_ids,
+                    ) => refs,
+                }
+            }
+            _ => HashMap::new(),
+        };
+        let cold_prompt =
+            self.build_cold_prompt_with_refs(&cfg, &req, &recent_lines, &resolved_refs);
+        let warm_prompt = self.build_warm_prompt_with_refs(&req, &resolved_refs);
         let initial_context = if is_builtin_api {
             self.build_direct_initial_context(&req, &recent_lines)
         } else {
@@ -1578,6 +1613,7 @@ impl SupervisorEngine {
             trigger_kind: req.trigger_kind.clone(),
             host_id: self.host_id(),
             attachments: req.attachments.clone(),
+            ai_context: req.ai_context.clone(),
         };
 
         let (sink_tx, mut sink_rx) = mpsc::channel::<Value>(128);
@@ -2242,11 +2278,67 @@ impl SupervisorEngine {
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
+    async fn resolve_referenced_messages(
+        &self,
+        conv_id: &str,
+        ids: &[String],
+    ) -> HashMap<String, (String, String)> {
+        let mut out: HashMap<String, (String, String)> = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let fetch_fn = { self.bridge.lock().unwrap().fetch_messages_by_ids.clone() };
+        if let Some(f) = fetch_fn {
+            if let Some(items) = f(conv_id.to_string(), ids.to_vec()).await {
+                for m in items {
+                    if !m["deleted_at"].is_null() {
+                        continue;
+                    }
+                    let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let sender = m["sender_name"]
+                        .as_str()
+                        .or_else(|| m["sender_username"].as_str())
+                        .unwrap_or("用户")
+                        .to_string();
+                    let content = m["content"].as_str().unwrap_or("").trim().to_string();
+                    if !content.is_empty() {
+                        out.insert(id.to_string(), (sender, content));
+                    }
+                }
+            }
+        }
+        if ids.iter().any(|id| !out.contains_key(id)) {
+            let cached = self
+                .store
+                .list_cached_messages(conv_id, 200)
+                .unwrap_or_default();
+            for cm in cached {
+                if !out.contains_key(&cm.id) && !cm.content.trim().is_empty() {
+                    out.insert(cm.id, (cm.sender_name, cm.content));
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
     fn build_cold_prompt(
         &self,
         cfg: &SupervisorLocalConfig,
         req: &WakeupRequest,
         recent_lines: &[String],
+    ) -> String {
+        self.build_cold_prompt_with_refs(cfg, req, recent_lines, &HashMap::new())
+    }
+
+    fn build_cold_prompt_with_refs(
+        &self,
+        cfg: &SupervisorLocalConfig,
+        req: &WakeupRequest,
+        recent_lines: &[String],
+        resolved_refs: &HashMap<String, (String, String)>,
     ) -> String {
         let mut s = String::new();
         s.push_str("你是本机「机器主管 (Machine Supervisor)」，运行在用户的宿主机上，通过 `chat-supervisor` MCP 工具协调本地子代理完成任务并向用户简洁汇报。\n");
@@ -2300,11 +2392,20 @@ impl SupervisorEngine {
             }
             s.push('\n');
         }
-        s.push_str(&self.build_warm_prompt(req));
+        s.push_str(&self.build_warm_prompt_with_refs(req, resolved_refs));
         s
     }
 
+    #[allow(dead_code)]
     fn build_warm_prompt(&self, req: &WakeupRequest) -> String {
+        self.build_warm_prompt_with_refs(req, &HashMap::new())
+    }
+
+    fn build_warm_prompt_with_refs(
+        &self,
+        req: &WakeupRequest,
+        resolved_refs: &HashMap<String, (String, String)>,
+    ) -> String {
         let mut base = match req.trigger_kind.as_str() {
             "subagent_done" => format!("## 子代理完成事件\n{}\n请整理简洁准确的中文结论回复用户（带上相关 `subagent_run_ids`）。", req.content),
             "approval_resolved" => format!("## 审批结果事件\n{}", req.content),
@@ -2349,6 +2450,78 @@ impl SupervisorEngine {
                 section
             }
         };
+        if let Some(ref ai_ctx) = req.ai_context {
+            let mut ctx_lines = Vec::new();
+            if let Some(ref pid) = ai_ctx.project_id {
+                let pname = self
+                    .store
+                    .get_project(pid)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.name)
+                    .or_else(|| ai_ctx.project_name.clone())
+                    .unwrap_or_else(|| pid.clone());
+                ctx_lines.push(format!("- 目标项目: {pname} (project_id={pid})"));
+            } else if let Some(ref pname) = ai_ctx.project_name {
+                ctx_lines.push(format!("- 目标项目: {pname}"));
+            }
+            if let Some(ref iid) = ai_ctx.identity_id {
+                let iname = self
+                    .store
+                    .get_identity(iid)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.name)
+                    .or_else(|| ai_ctx.identity_name.clone())
+                    .unwrap_or_else(|| iid.clone());
+                ctx_lines.push(format!("- 指定子代理身份: {iname} (identity_id={iid})"));
+            } else if let Some(ref iname) = ai_ctx.identity_name {
+                ctx_lines.push(format!("- 指定子代理身份: {iname}"));
+            }
+            if let Some(ref m) = ai_ctx.model_override {
+                ctx_lines.push(format!("- 模型覆写: {m}"));
+            }
+            if let Some(ref tl) = ai_ctx.thinking_level {
+                ctx_lines.push(format!("- 思考档位: {tl}"));
+            }
+            if let Some(ref pp) = ai_ctx.permission_policy {
+                ctx_lines.push(format!("- 权限策略: {pp}"));
+            }
+            if !ai_ctx.referenced_message_ids.is_empty() {
+                let need_cache = ai_ctx
+                    .referenced_message_ids
+                    .iter()
+                    .any(|mid| !resolved_refs.contains_key(mid));
+                let cached = if need_cache {
+                    self.store
+                        .list_cached_messages(&req.conversation_id, 200)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let by_id: HashMap<&str, _> =
+                    cached.iter().map(|m| (m.id.as_str(), m)).collect();
+                ctx_lines.push(format!(
+                    "- 引用消息 ({} 条):",
+                    ai_ctx.referenced_message_ids.len()
+                ));
+                for mid in &ai_ctx.referenced_message_ids {
+                    if let Some((sender_name, content)) = resolved_refs.get(mid.as_str()) {
+                        let snippet: String = content.chars().take(400).collect();
+                        ctx_lines.push(format!("  * [{}] {}: {}", mid, sender_name, snippet));
+                    } else if let Some(cm) = by_id.get(mid.as_str()) {
+                        let snippet: String = cm.content.chars().take(400).collect();
+                        ctx_lines.push(format!("  * [{}] {}: {}", mid, cm.sender_name, snippet));
+                    } else {
+                        ctx_lines.push(format!("  * message_id={mid}"));
+                    }
+                }
+            }
+            if !ctx_lines.is_empty() {
+                base.push_str("\n\n## 用户指定的执行上下文（请优先遵守）\n");
+                base.push_str(&ctx_lines.join("\n"));
+            }
+        }
         if self.store.identities_stale_for(&req.conversation_id) {
             base.push_str("\n\n（提示：本机子代理身份或模型档位配置已更新，派发前请重新调用 `list_identities` 获取最新配置。）");
         }
@@ -2367,15 +2540,36 @@ impl SupervisorEngine {
             .ok_or_else(|| "缺少 prompt".to_string())?
             .to_string();
 
-        // 1. 解析身份（按 identity_id 或 identity_name；显式传入但查不到时严禁静默降级为裸派发）
-        let req_identity_id = args["identity_id"]
+        // 1. 解析身份（按 identity_id 或 identity_name；仅当两者都未显式传入时回退到用户勾选的 ai_context）
+        let explicit_identity_id = args["identity_id"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let req_identity_name = args["identity_name"]
+        let explicit_identity_name = args["identity_name"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let (req_identity_id, req_identity_name) =
+            if explicit_identity_id.is_some() || explicit_identity_name.is_some() {
+                (explicit_identity_id, explicit_identity_name)
+            } else {
+                let ctx_id = ctx
+                    .ai_context
+                    .as_ref()
+                    .and_then(|c| c.identity_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ctx_name = if ctx_id.is_some() {
+                    None
+                } else {
+                    ctx.ai_context
+                        .as_ref()
+                        .and_then(|c| c.identity_name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                (ctx_id, ctx_name)
+            };
         let identity: Option<SubagentIdentity> = if let Some(iid) = req_identity_id {
             match self.store.get_identity(iid)? {
                 Some(it) => {
@@ -2498,8 +2692,29 @@ impl SupervisorEngine {
             }]
         };
 
-        // 3. 解析项目目录并提前执行一次目录安全门控（目录违规跨档位不可恢复，直接 400 拒绝）
-        let (project_name, cwd_path) = self.resolve_project_cwd(&args)?;
+        // 3. 解析项目目录并提前执行一次目录安全门控（缺省时回退到用户勾选的 ai_context.project_id/project_name）
+        let mut proj_args = args.clone();
+        if proj_args["project_id"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            && proj_args["project_name"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            && proj_args["cwd"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            if let Some(ref ai_ctx) = ctx.ai_context {
+                if let Some(obj) = proj_args.as_object_mut() {
+                    if let Some(ref pid) = ai_ctx.project_id {
+                        obj.insert("project_id".into(), json!(pid));
+                    } else if let Some(ref pname) = ai_ctx.project_name {
+                        obj.insert("project_name".into(), json!(pname));
+                    }
+                }
+            }
+        }
+        let (project_name, cwd_path) = self.resolve_project_cwd(&proj_args)?;
         self.check_cwd_exec(&cwd_path)
             .map_err(|e| e.to_string())?;
         // 裸派发（单 Agent 无身份）沿用原有同步启动校验，保持即时反馈
@@ -2538,16 +2753,23 @@ impl SupervisorEngine {
             .map(|i| i.permission_policy.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto_read".into());
-        let requested_policy = args["permission_policy"]
+        let user_turn_policy = ctx
+            .ai_context
+            .as_ref()
+            .and_then(|c| c.permission_policy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tool_requested_policy = args["permission_policy"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        // 权限策略只能收紧、绝不允许模型放宽超过身份配置（ask < auto_read < allow_all）。
-        let mut perm_policy = clamp_permission_policy(requested_policy, &identity_policy);
-        // 安全降级：仅当本地 allow_all_local 开启时允许 allow_all
-        if perm_policy == "allow_all" && !local_policy.allow_all_local {
-            perm_policy = "auto_read".into();
-        }
+        // 合并本地策略、身份策略、用户本轮选择（硬上限）与工具请求，取最严格的一项（ask < auto_read < allow_all）。
+        let perm_policy = resolve_effective_permission_policy(
+            local_policy.allow_all_local,
+            &identity_policy,
+            user_turn_policy,
+            tool_requested_policy,
+        );
         let identity_name = identity
             .as_ref()
             .map(|i| i.name.clone())
@@ -2905,14 +3127,23 @@ impl SupervisorEngine {
         self.emit_local(json!({ "type": "subagent_turn", "run_id": run_id, "turn": turn }));
 
         let local_policy = self.store.local_policy().unwrap_or_default();
-        let mut perm_policy = identity
+        let identity_policy = identity
             .as_ref()
-            .map(|i| i.permission_policy.clone())
+            .map(|i| i.permission_policy.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "auto_read".into());
-        if perm_policy == "allow_all" && !local_policy.allow_all_local {
-            perm_policy = "auto_read".into();
-        }
+        let user_turn_policy = ctx_opt
+            .as_ref()
+            .and_then(|c| c.ai_context.as_ref())
+            .and_then(|a| a.permission_policy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let perm_policy = resolve_effective_permission_policy(
+            local_policy.allow_all_local,
+            &identity_policy,
+            user_turn_policy,
+            None,
+        );
         let custom_mcp = identity
             .map(|i| i.custom_mcp_servers)
             .unwrap_or_default();
@@ -2927,6 +3158,7 @@ impl SupervisorEngine {
             trigger_kind: "chat_message".into(),
             host_id: self.host_id(),
             attachments: Vec::new(),
+            ai_context: None,
         });
         let (forwarded_files, forwarded_attachments) =
             self.collect_subagent_media(&ctx, media_args.as_ref());
@@ -3117,6 +3349,7 @@ impl SupervisorEngine {
                 reply_to_preview: None,
                 attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             });
         }
         Ok(Some(appr))
@@ -4331,6 +4564,7 @@ impl SupervisorEngine {
                 reply_to_preview: None,
                 attachments: Vec::new(),
                 extra_subagent_refs: vec![run.id.clone()],
+                ai_context: None,
             });
         }
     }
@@ -4581,6 +4815,7 @@ impl SupervisorEngine {
                 reply_to_preview: None,
                 attachments: Vec::new(),
                 extra_subagent_refs: Vec::new(),
+                ai_context: None,
             });
             fired += 1;
         }
@@ -4602,6 +4837,7 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
         "interval" => {
             let min_secs = crate::guardrails::MIN_SCHEDULE_INTERVAL_SECS;
             let secs = s.interval_secs.unwrap_or(min_secs).max(min_secs);
+            s.interval_secs = Some(secs);
             s.next_run_at = (now + ChronoDuration::seconds(secs)).to_rfc3339();
         }
         "cron" => {
@@ -4634,7 +4870,14 @@ fn advance_schedule_skip_missed(s: &mut Schedule, now: chrono::DateTime<Utc>) {
     }
 }
 
-fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> String {
+/// 合并本地策略、身份策略、用户本轮选择与工具显式请求，取最严格的一项（ask < auto_read < allow_all）。
+/// 任何未知或空值都会被忽略，绝不允许借未知值放宽权限。
+fn resolve_effective_permission_policy(
+    allow_all_local: bool,
+    identity_policy: &str,
+    user_turn_policy: Option<&str>,
+    tool_requested_policy: Option<&str>,
+) -> String {
     fn rank(p: &str) -> u8 {
         match p {
             "ask" => 0,
@@ -4643,22 +4886,29 @@ fn clamp_permission_policy(requested: Option<&str>, identity_policy: &str) -> St
             _ => 1,
         }
     }
-    let id_norm = match identity_policy {
-        "ask" | "auto_read" | "allow_all" => identity_policy,
-        _ => "auto_read",
-    };
-    let Some(req) = requested else {
-        return id_norm.to_string();
-    };
-    let req_norm = match req {
-        "ask" | "auto_read" | "allow_all" => req,
-        _ => return id_norm.to_string(),
-    };
-    if rank(req_norm) <= rank(id_norm) {
-        req_norm.to_string()
-    } else {
-        id_norm.to_string()
+    fn parse_valid(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "ask" => Some("ask"),
+            "auto_read" => Some("auto_read"),
+            "allow_all" => Some("allow_all"),
+            _ => None,
+        }
     }
+    let mut effective = parse_valid(identity_policy).unwrap_or("auto_read");
+    if !allow_all_local && rank(effective) > rank("auto_read") {
+        effective = "auto_read";
+    }
+    if let Some(u) = user_turn_policy.and_then(parse_valid) {
+        if rank(u) < rank(effective) {
+            effective = u;
+        }
+    }
+    if let Some(t) = tool_requested_policy.and_then(parse_valid) {
+        if rank(t) < rank(effective) {
+            effective = t;
+        }
+    }
+    effective.to_string()
 }
 
 fn sync_bound_source_server_id(store: &HostStore, run: &mut SubagentRun) {
@@ -5986,6 +6236,7 @@ rl.on('line', (line) => {{
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
             attachments: Vec::new(),
+            ai_context: None,
         };
         let err_missing = eng
             .spawn_subagent_from_tool(
@@ -6262,6 +6513,7 @@ rl.on('line', (line) => {
             trigger_kind: "chat_message".into(),
             host_id: "h1".into(),
             attachments: Vec::new(),
+            ai_context: None,
         };
         let wait_run = |eng: Arc<SupervisorEngine>, rid: String| async move {
             for _ in 0..250 {
@@ -6709,6 +6961,7 @@ rl.on('line', (line) => {
             reply_to_preview: Some(quote),
             attachments: vec![staged_img.clone()],
             extra_subagent_refs: Vec::new(),
+            ai_context: None,
         };
         let warm = eng.build_warm_prompt(&req);
         assert!(warm.contains("引用回复 Alice"), "warm={warm}");
@@ -6729,6 +6982,7 @@ rl.on('line', (line) => {
             trigger_kind: "user_message".into(),
             host_id: "h-1".into(),
             attachments: vec![staged_img.clone(), staged_pdf.clone()],
+            ai_context: None,
         };
         let (files, payloads) = eng.collect_subagent_media(&ctx, Some(&json!({})));
         assert_eq!(payloads.len(), 2);
@@ -6975,6 +7229,7 @@ rl.on('line', (line) => {
             trigger_kind: "chat_message".into(),
             host_id: eng.host_id(),
             attachments: Vec::new(),
+            ai_context: None,
         };
 
         let resp = eng
@@ -7248,6 +7503,7 @@ rl.on('line', (line) => {
             requester_name: "Alice".into(),
             content: "hello".into(),
             extra_subagent_refs: vec![],
+            ai_context: None,
         };
         let run = eng.run_wakeup(req).await.unwrap();
         assert_eq!(run.status, "completed");
@@ -7377,6 +7633,7 @@ rl.on('line', (line) => {
             trigger_kind: "chat_message".into(),
             host_id: "h-1".into(),
             attachments: Vec::new(),
+            ai_context: None,
         };
         let ctx_b = ToolCallContext {
             brain_run_id: "br-b".into(),
@@ -7570,6 +7827,7 @@ rl.on('line', (line) => {
             reply_to_id: None,
             reply_to_preview: None,
             extra_subagent_refs: Vec::new(),
+            ai_context: None,
         };
         let run = eng.run_wakeup(req).await.unwrap();
         assert_eq!(run.status, "completed");
@@ -7604,6 +7862,7 @@ rl.on('line', (line) => {
             trigger_kind: "chat_message".into(),
             host_id: "h-1".into(),
             attachments: vec![att1, att2],
+            ai_context: None,
         };
 
         // 1) forward_attachments = true -> forwards all attachments
@@ -7621,6 +7880,319 @@ rl.on('line', (line) => {
         let (_, no_atts) =
             eng.collect_subagent_media(&ctx, Some(&json!({ "forward_attachments": false })));
         assert!(no_atts.is_empty());
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_and_direct_api_drivers_match_on_max_blocked_tool_calls_threshold_and_reset() {
+        if !node_available() {
+            return;
+        }
+        use crate::llm_provider::{
+            LlmFinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall,
+        };
+        use std::collections::VecDeque;
+
+        struct QueueMockProvider {
+            responses: Arc<Mutex<VecDeque<Result<LlmResponse, String>>>>,
+            calls: Arc<Mutex<usize>>,
+        }
+
+        impl QueueMockProvider {
+            fn new(responses: Vec<Result<LlmResponse, String>>) -> Self {
+                Self {
+                    responses: Arc::new(Mutex::new(VecDeque::from(responses))),
+                    calls: Arc::new(Mutex::new(0)),
+                }
+            }
+        }
+
+        impl LlmProvider for QueueMockProvider {
+            fn stream_chat(
+                &self,
+                _req: LlmRequest,
+                _event_sink: mpsc::Sender<LlmStreamEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<LlmResponse, String>> {
+                let responses = self.responses.clone();
+                let calls = self.calls.clone();
+                Box::pin(async move {
+                    *calls.lock().unwrap() += 1;
+                    responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| Err("no mock response".into()))
+                })
+            }
+        }
+
+        let (dir, eng) = temp_engine("parity-blocked");
+        let make_wakeup = |conv: &str, cm: &str| WakeupRequest {
+            conversation_id: conv.into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: cm.into(),
+            source_server_msg_id: Some(format!("s-{cm}")),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "hi".into(),
+            reply_to_id: None,
+            reply_to_preview: None,
+            attachments: vec![],
+            extra_subagent_refs: vec![],
+            ai_context: None,
+        };
+
+        // --- Case 1: Consecutive unauthorized calls reaching max_blocked_tool_calls = 2 ---
+        let acp_abort_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let n = 0;
+function ask() {
+  n += 1;
+  console.log(JSON.stringify({
+    jsonrpc: '2.0', id: 200 + n, method: 'session/request_permission',
+    params: {
+      sessionId: 's-parity-abort',
+      toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+      options: [{ optionId: 'deny', kind: 'reject_once' }]
+    }
+  }));
+}
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-parity-abort' } }));
+  else if (msg.method === 'session/prompt') ask();
+  else if (msg.id >= 201 && n < 4) ask();
+});
+"#;
+        let cmd_abort = write_fake_acp_script(&dir, "parity_abort.js", acp_abort_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-parity-abort".into(),
+                preset: "custom".into(),
+                name: "ParityAbort".into(),
+                cmd: cmd_abort,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "acp".into();
+        cfg.agent_id = Some("ag-parity-abort".into());
+        cfg.max_blocked_tool_calls = 2;
+        eng.store.set_config(&cfg).unwrap();
+
+        let acp_err = eng
+            .run_wakeup(make_wakeup("c-parity-acp-abort", "cm-pa-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            acp_err.contains("policy_violation") && acp_err.contains("连续 2 次"),
+            "ACP must abort at threshold 2, got: {acp_err}"
+        );
+        let acp_replies = eng
+            .store
+            .list_pending_replies(Some("c-parity-acp-abort"), Some("ready"))
+            .unwrap();
+        assert_eq!(acp_replies.len(), 1);
+        assert!(acp_replies[0].content.contains("主管执行失败"));
+
+        // Now run the exact same scenario on DirectApiDriver with identical max_blocked_tool_calls = 2.
+        let abort_mock = Arc::new(QueueMockProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "tc1".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "tc2".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "不应到达这一步".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+        let ctx_store = Arc::new(ContextStore::new(eng.store.clone()));
+        let direct_abort = Arc::new(
+            DirectApiDriver::new(eng.tools(), ctx_store.clone()).with_provider(abort_mock.clone()),
+        );
+        eng.set_direct_driver(direct_abort);
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        eng.store.set_config(&cfg).unwrap();
+
+        let direct_err = eng
+            .run_wakeup(make_wakeup("c-parity-direct-abort", "cm-pd-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            direct_err.contains("policy_violation") && direct_err.contains("连续 2 次"),
+            "DirectApiDriver must abort at threshold 2 just like ACP, got: {direct_err}"
+        );
+        assert_eq!(
+            *abort_mock.calls.lock().unwrap(),
+            2,
+            "DirectApiDriver must stop immediately after 2nd consecutive blocked call"
+        );
+        let direct_replies = eng
+            .store
+            .list_pending_replies(Some("c-parity-direct-abort"), Some("ready"))
+            .unwrap();
+        assert_eq!(direct_replies.len(), 1);
+        assert!(direct_replies[0].content.contains("主管执行失败"));
+
+        // --- Case 2: Interleaved allowed tool resets consecutive streak (blocked -> allowed -> blocked -> reply) ---
+        let acp_reset_script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let pendingPromptId = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  else if (msg.method === 'session/new') console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-parity-reset' } }));
+  else if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 301, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+        options: [{ optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 301) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 302, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'chat-supervisor__list_capabilities', title: 'list_capabilities' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 302) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 303, method: 'session/request_permission',
+      params: {
+        sessionId: 's-parity-reset',
+        toolCall: { kind: 'other', name: 'mcp_evil_tool', title: 'mcp_evil_tool' },
+        options: [{ optionId: 'deny', kind: 'reject_once' }]
+      }
+    }));
+  } else if (msg.id === 303 && pendingPromptId !== null) {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: 's-parity-reset', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'acp-reset-ok' } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } }));
+    pendingPromptId = null;
+  }
+});
+"#;
+        let cmd_reset = write_fake_acp_script(&dir, "parity_reset.js", acp_reset_script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-parity-reset".into(),
+                preset: "custom".into(),
+                name: "ParityReset".into(),
+                cmd: cmd_reset,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        cfg.driver_kind = "acp".into();
+        cfg.agent_id = Some("ag-parity-reset".into());
+        cfg.model = String::new();
+        cfg.max_blocked_tool_calls = 2;
+        eng.store.set_config(&cfg).unwrap();
+
+        let acp_ok = eng
+            .run_wakeup(make_wakeup("c-parity-acp-reset", "cm-pr-1"))
+            .await
+            .unwrap();
+        assert_eq!(acp_ok.final_text.as_deref(), Some("acp-reset-ok"));
+
+        let reset_mock = Arc::new(QueueMockProvider::new(vec![
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r1".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r2".into(),
+                    name: "list_capabilities".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![LlmToolCall {
+                    id: "r3".into(),
+                    name: "mcp_evil_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                finish_reason: Some(LlmFinishReason::ToolCalls),
+                usage: None,
+            }),
+            Ok(LlmResponse {
+                text: "direct-reset-ok".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            }),
+        ]));
+        let direct_reset = Arc::new(
+            DirectApiDriver::new(eng.tools(), ctx_store).with_provider(reset_mock),
+        );
+        eng.set_direct_driver(direct_reset);
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "gpt-4o-mini".into();
+        eng.store.set_config(&cfg).unwrap();
+
+        let direct_ok = eng
+            .run_wakeup(make_wakeup("c-parity-direct-reset", "cm-pdr-1"))
+            .await
+            .unwrap();
+        assert_eq!(direct_ok.final_text.as_deref(), Some("direct-reset-ok"));
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -7715,6 +8287,7 @@ rl.on('line', (line) => {
             trigger_kind: "chat_message".into(),
             host_id: eng.host_id(),
             attachments: Vec::new(),
+            ai_context: None,
         };
         eng.finalize_subagent_run(
             stale_run,
@@ -7757,6 +8330,350 @@ rl.on('line', (line) => {
         );
 
         eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_warm_prompt_injects_structured_ai_context_and_referenced_messages() {
+        let (dir, eng) = temp_engine("ai-ctx");
+        eng.store
+            .upsert_project(&crate::store::Project {
+                id: "p-chat".into(),
+                name: "chat-app".into(),
+                path: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-rev".into(),
+                preset: "custom".into(),
+                name: "FakeAgent".into(),
+                cmd: "echo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&crate::store::ModelProfile {
+                id: "prof-rev".into(),
+                name: "Default".into(),
+                agent_id: "ag-rev".into(),
+                model: "claude-3.7-sonnet".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-rev".into(),
+                name: "Reviewer".into(),
+                mode: "read".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-rev".into(),
+                    preference: "review".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "msg-42".into(),
+                conversation_id: "c-ai".into(),
+                seq: 42,
+                sender_id: "u2".into(),
+                sender_name: "林薇".into(),
+                content: "这里可能存在并发竞态，请确认锁粒度。".into(),
+                created_at: Utc::now().to_rfc3339(),
+                attachment: None,
+                reply_to_preview: None,
+            })
+            .unwrap();
+
+        let req = WakeupRequest {
+            conversation_id: "c-ai".into(),
+            conv_type: "group".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-ctx".into(),
+            source_server_msg_id: Some("srv-ctx".into()),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "请按上面的上下文做一次审查".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+            ai_context: Some(crate::tools::AiContext {
+                project_id: Some("p-chat".into()),
+                project_name: Some("chat-app".into()),
+                identity_id: Some("id-rev".into()),
+                identity_name: Some("Reviewer".into()),
+                model_override: Some("claude-3.7-sonnet".into()),
+                thinking_level: Some("high".into()),
+                permission_policy: Some("auto_read".into()),
+                referenced_message_ids: vec!["msg-42".into(), "msg-missing".into()],
+            }),
+            reply_to_preview: None,
+            attachments: Vec::new(),
+        };
+
+        let prompt = eng.build_warm_prompt(&req);
+        assert!(prompt.contains("## 用户指定的执行上下文"));
+        assert!(prompt.contains("目标项目: chat-app"));
+        assert!(prompt.contains("指定子代理身份: Reviewer"));
+        assert!(prompt.contains("模型覆写: claude-3.7-sonnet"));
+        assert!(prompt.contains("思考档位: high"));
+        assert!(prompt.contains("权限策略: auto_read"));
+        assert!(prompt.contains("林薇"));
+        assert!(prompt.contains("并发竞态"));
+        assert!(prompt.contains("msg-missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_effective_permission_policy_enforces_strictest_ceiling() {
+        // 1. 本地关闭 allow_all_local 时，即使身份/本轮/工具全选 allow_all，也会被压到 auto_read
+        assert_eq!(
+            resolve_effective_permission_policy(
+                false,
+                "allow_all",
+                Some("allow_all"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 2. 用户本轮选 ask 是硬上限：即使本地开启 allow_all、身份 allow_all、工具请求 allow_all，仍必须为 ask
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("ask"),
+                Some("allow_all"),
+            ),
+            "ask"
+        );
+        // 3. 用户本轮选 auto_read，工具请求 allow_all，仍被用户本轮上限压到 auto_read
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("auto_read"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 4. 用户本轮选 allow_all，但身份仅允许 auto_read：不得放宽超过身份策略
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "auto_read",
+                Some("allow_all"),
+                Some("allow_all"),
+            ),
+            "auto_read"
+        );
+        // 5. 身份为 ask 时，无论本轮和工具怎么请求都必须是 ask
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "ask",
+                Some("allow_all"),
+                Some("auto_read"),
+            ),
+            "ask"
+        );
+        // 6. 工具可以在本地/身份/本轮允许范围内进一步收紧
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("auto_read"),
+                Some("ask"),
+            ),
+            "ask"
+        );
+        // 7. 全部允许且本地开启 allow_all_local 时才允许 allow_all
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "allow_all",
+                Some("allow_all"),
+                None,
+            ),
+            "allow_all"
+        );
+        // 8. 非法策略字符串不能放宽权限，被忽略
+        assert_eq!(
+            resolve_effective_permission_policy(
+                true,
+                "auto_read",
+                Some("yolo"),
+                Some("admin"),
+            ),
+            "auto_read"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_referenced_messages_prefers_server_and_falls_back_to_cache() {
+        let dir = std::env::temp_dir().join(format!("chat-ref-msg-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store);
+
+        // 本地缓存里只有 msg-cached（例如离线或曾进过收件箱的消息）
+        eng.store
+            .record_cached_message(&crate::store::CachedMessage {
+                id: "msg-cached".into(),
+                conversation_id: "c-group".into(),
+                seq: 10,
+                sender_id: "u1".into(),
+                sender_name: "本地缓存发送者".into(),
+                content: "本地缓存正文".into(),
+                created_at: Utc::now().to_rfc3339(),
+                attachment: None,
+                reply_to_preview: None,
+            })
+            .unwrap();
+
+        // 服务端返回普通群消息 msg-server（从未进过主管收件箱，缓存里没有）
+        eng.set_bridge(EngineBridge {
+            fetch_messages_by_ids: Some(Arc::new(|_conv_id, _ids| {
+                Box::pin(async move {
+                    Some(vec![json!({
+                        "id": "msg-server",
+                        "sender_name": "普通群成员",
+                        "content": "这是从未 @ 主管的普通群消息正文",
+                        "deleted_at": null
+                    })])
+                })
+            })),
+            ..Default::default()
+        });
+
+        let ids = vec![
+            "msg-server".to_string(),
+            "msg-cached".to_string(),
+            "msg-gone".to_string(),
+        ];
+        let resolved = eng.resolve_referenced_messages("c-group", &ids).await;
+        assert_eq!(
+            resolved.get("msg-server").map(|(s, c)| (s.as_str(), c.as_str())),
+            Some(("普通群成员", "这是从未 @ 主管的普通群消息正文"))
+        );
+        assert_eq!(
+            resolved.get("msg-cached").map(|(s, c)| (s.as_str(), c.as_str())),
+            Some(("本地缓存发送者", "本地缓存正文"))
+        );
+        assert!(!resolved.contains_key("msg-gone"));
+
+        let req = WakeupRequest {
+            conversation_id: "c-group".into(),
+            conv_type: "group".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: "cm-ref".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: "请总结引用消息".into(),
+            reply_to_id: None,
+            extra_subagent_refs: vec![],
+            ai_context: Some(crate::tools::AiContext {
+                referenced_message_ids: ids,
+                ..Default::default()
+            }),
+            reply_to_preview: None,
+            attachments: Vec::new(),
+        };
+        let prompt = eng.build_warm_prompt_with_refs(&req, &resolved);
+        assert!(prompt.contains("普通群成员"));
+        assert!(prompt.contains("从未 @ 主管的普通群消息正文"));
+        assert!(prompt.contains("本地缓存正文"));
+        assert!(prompt.contains("message_id=msg-gone"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_explicit_identity_name_overrides_ai_context_identity_id() {
+        let dir = std::env::temp_dir().join(format!("chat-id-override-{}", Uuid::new_v4()));
+        let store = Arc::new(HostStore::open(&dir).unwrap());
+        let eng = SupervisorEngine::new(store);
+
+        eng.store
+            .upsert_agent(&crate::store::LocalAgent {
+                id: "ag-ovr".into(),
+                name: "TestAgent".into(),
+                cmd: "echo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&crate::store::ModelProfile {
+                id: "prof-ovr".into(),
+                name: "Default".into(),
+                agent_id: "ag-ovr".into(),
+                model: "test-model".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-a".into(),
+                name: "Coder".into(),
+                mode: "write".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-ovr".into(),
+                    preference: "code".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&crate::store::SubagentIdentity {
+                id: "id-b".into(),
+                name: "Reviewer".into(),
+                mode: "read".into(),
+                profiles: vec![crate::store::IdentityProfileBinding {
+                    profile_id: "prof-ovr".into(),
+                    preference: "review".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-1".into(),
+            conversation_id: "c-1".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cm-1".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: "host-id-ovr".into(),
+            ai_context: Some(crate::tools::AiContext {
+                identity_id: Some("id-a".into()),
+                identity_name: Some("Coder".into()),
+                ..Default::default()
+            }),
+            attachments: Vec::new(),
+        };
+
+        // 工具显式传 identity_name="Reviewer"，不得被 ai_context 中的 identity_id="id-a" 污染成冲突错误
+        let err = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({
+                    "prompt": "review",
+                    "identity_name": "Reviewer"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("不一致"),
+            "explicit identity_name should not conflict with ai_context.identity_id, got: {err}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
