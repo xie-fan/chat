@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { convs } from "../../api";
 import {
   applyPrefUpdate,
@@ -7,8 +7,9 @@ import {
   isMuted,
   isPinned,
   setState,
+  shallowEqual,
   sortConversations,
-  useApp,
+  useAppSelector,
 } from "../../store";
 import type { ConversationView, PrefUpdate } from "../../types";
 import { openConversation } from "../../ws";
@@ -33,18 +34,34 @@ function muteLabel(c: ConversationView): string {
   return "已静音";
 }
 
-export default function ConvList() {
-  const s = useApp();
+const ConvList = memo(function ConvList() {
+  const conversations = useAppSelector((s) => s.conversations);
+  const meId = useAppSelector((s) => s.me?.id);
+  const wsReady = useAppSelector((s) => s.wsReady);
+  const activeConv = useAppSelector((s) => s.activeConv);
+  const online = useAppSelector((s) => s.online);
+  const typingMap = useAppSelector((s) => s.typing);
+  // 忽略当前激活会话的草稿变化（convPreview 对 active 会话隐藏草稿）
+  const inactiveDrafts = useAppSelector(
+    (s) => {
+      const out: Record<string, (typeof s.drafts)[string]> = {};
+      for (const [k, v] of Object.entries(s.drafts)) {
+        if (k !== s.activeConv) out[k] = v;
+      }
+      return out;
+    },
+    shallowEqual,
+  );
   const [q, setQ] = useState("");
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number; c: ConversationView } | null>(null);
   const [menuBusy, setMenuBusy] = useState(false);
   const [menuErr, setMenuErr] = useState<string | null>(null);
 
-  const chats = useMemo(() => sortConversations(s.conversations), [s.conversations]);
+  const chats = useMemo(() => sortConversations(conversations), [conversations]);
 
   const list = chats.filter((c) => {
-    const title = convTitle(c, s.me?.id);
+    const title = convTitle(c, meId);
     return !q.trim() || title.toLowerCase().includes(q.trim().toLowerCase());
   });
 
@@ -93,9 +110,9 @@ export default function ConvList() {
         <div className="conv-head-top">
           <div className="conv-head-title-row">
             <h2 className="conv-head-title">消息会话</h2>
-            <span className={`status-pill${s.wsReady ? " online" : ""}`}>
-              <i className={`dot${s.wsReady ? " on" : ""}`} />
-              <span>{s.wsReady ? "在线" : "重连中"}</span>
+            <span className={`status-pill${wsReady ? " online" : ""}`}>
+              <i className={`dot${wsReady ? " on" : ""}`} />
+              <span>{wsReady ? "在线" : "重连中"}</span>
             </span>
           </div>
           <button
@@ -122,35 +139,35 @@ export default function ConvList() {
         </div>
       </div>
 
-      {!s.wsReady && <div className="offline-banner">离线，正在重连…</div>}
+      {!wsReady && <div className="offline-banner">离线，正在重连…</div>}
 
       {q.trim() ? (
         <SearchPanel q={q} />
       ) : (
         <div className="conv-scroll">
-          {list.length === 0 && !s.wsReady && <Skeleton rows={5} />}
-          {list.length === 0 && s.wsReady && (
+          {list.length === 0 && !wsReady && <Skeleton rows={5} />}
+          {list.length === 0 && wsReady && (
             <EmptyState
               title="还没有会话"
               detail="去「联系人」加好友或点击右上角发起群聊"
             />
           )}
           {list.map((c) => {
-            const title = convTitle(c, s.me?.id);
-            const peerOnline = c.kind === "dm" && c.peer && s.online[c.peer.id];
-            const typing = s.typing[c.id];
+            const title = convTitle(c, meId);
+            const peerOnline = c.kind === "dm" && c.peer && online[c.peer.id];
+            const typing = typingMap[c.id];
             const typingFresh = typing && Date.now() - typing.ts < 5000;
             const muted = isMuted(c);
             const pv = convPreview(c, {
-              draft: s.drafts[c.id],
-              active: s.activeConv === c.id,
+              draft: inactiveDrafts[c.id],
+              active: activeConv === c.id,
               typing: !!typingFresh,
-              meId: s.me?.id,
+              meId,
             });
             return (
               <div
                 key={c.id}
-                className={`conv-item${s.activeConv === c.id ? " on" : ""}`}
+                className={`conv-item${activeConv === c.id ? " on" : ""}`}
                 onClick={() => openConversation(c.id)}
                 onContextMenu={(e) => openMenu(e, c)}
               >
@@ -302,4 +319,6 @@ export default function ConvList() {
       )}
     </aside>
   );
-}
+});
+
+export default ConvList;

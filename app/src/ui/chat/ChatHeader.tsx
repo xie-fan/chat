@@ -1,0 +1,301 @@
+import { memo, useEffect, useState } from "react";
+import { convs } from "../../api";
+import {
+  convAvatarText,
+  convTitle,
+  setState,
+  shallowEqual,
+  useAppSelector,
+} from "../../store";
+import type {
+  AcpHost,
+  ConversationView,
+  MessageView,
+  PinEntry,
+  SupervisorView,
+} from "../../types";
+import Avatar from "../Avatar";
+import {
+  BotIcon,
+  CpuIcon,
+  FolderSyncIcon,
+  GearIcon,
+  SearchIcon,
+  VideoIcon,
+} from "../icons";
+import { isSubagentActive, isSupervisorUser } from "../supervisor/supervisorMeta";
+import AnnouncementBar from "./AnnouncementBar";
+import PinnedBar from "./PinnedBar";
+import type { SupDrawerState } from "./chatTypes";
+
+interface ChatHeaderProps {
+  conv: ConversationView;
+  readonly: boolean;
+  isLocalSupDm: boolean;
+  activeSupervisor: SupervisorView | null;
+  activeSupervisorHost: AcpHost | null;
+  activeConvHasSupervisor: boolean;
+  meetingBase: string;
+  pins: PinEntry[];
+  onStartMeeting: () => void;
+  onToggleInfo: () => void;
+  onOpenSupDrawer: (state: SupDrawerState) => void;
+  onOpenSupConfig: () => void;
+  onUnpin: (messageId: string) => Promise<void>;
+  onJump: (id: string, seq: number) => void;
+}
+
+const ChatHeader = memo(function ChatHeader({
+  conv,
+  readonly,
+  isLocalSupDm,
+  activeSupervisor,
+  activeSupervisorHost,
+  activeConvHasSupervisor,
+  meetingBase,
+  pins,
+  onStartMeeting,
+  onToggleInfo,
+  onOpenSupDrawer,
+  onOpenSupConfig,
+  onUnpin,
+  onJump,
+}: ChatHeaderProps) {
+  const meId = useAppSelector((s) => s.me?.id);
+  const wsReady = useAppSelector((s) => s.wsReady);
+  const peerId = conv.kind === "dm" ? conv.peer?.id : undefined;
+  const peerOnline = useAppSelector((s) => (peerId ? !!s.online[peerId] : false));
+  const runStats = useAppSelector(
+    (s) => {
+      let total = 0;
+      let active = 0;
+      for (const r of s.subagentRuns) {
+        if (r.conversation_id === conv.id) {
+          total++;
+          if (isSubagentActive(r.status)) active++;
+        }
+      }
+      return { total, active };
+    },
+    shallowEqual,
+  );
+
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQ, setSearchQ] = useState("");
+  const [searchRes, setSearchRes] = useState<MessageView[] | null>(null);
+
+  useEffect(() => {
+    setShowSearch(false);
+    setSearchQ("");
+    setSearchRes(null);
+  }, [conv.id]);
+
+  const doSearch = (q: string) => {
+    setSearchQ(q);
+    if (!q.trim()) {
+      setSearchRes(null);
+      return;
+    }
+    convs
+      .search(conv.id, q.trim())
+      .then(setSearchRes)
+      .catch(() => setSearchRes([]));
+  };
+
+  const title = convTitle(conv, meId);
+
+  return (
+    <>
+      <header className="chat-head">
+        <button
+          className="chat-back"
+          aria-label="返回"
+          onClick={() => setState({ activeConv: null })}
+        >
+          ‹
+        </button>
+        {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
+          <Avatar
+            size="sm"
+            userId={conv.peer.id}
+            name={conv.peer.display_name}
+            avatarVersion={conv.peer.avatar_version}
+            hasAvatar={conv.peer.has_avatar}
+          >
+            {peerOnline && <i className="online-dot" />}
+          </Avatar>
+        ) : conv.kind === "self" ? (
+          <div className="avatar sm self-avatar">
+            <FolderSyncIcon size={16} />
+          </div>
+        ) : conv.kind === "dm" && isSupervisorUser(conv.peer) ? (
+          <div className="avatar sm sup-avatar">
+            <CpuIcon size={16} />
+            {peerOnline && <i className="online-dot" />}
+          </div>
+        ) : conv.kind === "dm" && conv.peer?.is_bot ? (
+          <div className="avatar sm bot-avatar">
+            <BotIcon />
+          </div>
+        ) : (
+          <div className="avatar sm">{convAvatarText(conv)}</div>
+        )}
+        <div className="chat-head-main">
+          <div className="chat-title">
+            {title}
+            {conv.kind === "dm" && isSupervisorUser(conv.peer) && (
+              <span className="sup-inline-badge" style={{ marginLeft: 6 }}>
+                主管
+              </span>
+            )}
+          </div>
+          <div className="chat-status">
+            {conv.kind === "self"
+              ? "在你的设备间同步消息与文件"
+              : conv.kind === "dm"
+                ? isSupervisorUser(conv.peer)
+                  ? isLocalSupDm && !wsReady
+                    ? "机器主管 · 本机离线直连（纯文本）"
+                    : peerOnline || isLocalSupDm
+                      ? isLocalSupDm
+                        ? "机器主管 · 本机在线"
+                        : "机器主管 · 在线"
+                      : "机器主管 · 离线"
+                  : conv.peer?.is_bot
+                    ? "机器人"
+                    : peerOnline
+                      ? "在线"
+                      : conv.peer?.last_seen_at
+                        ? `最后在线 ${new Date(conv.peer.last_seen_at).toLocaleString()}`
+                        : "离线"
+                : `${conv.member_count} 名成员`}
+          </div>
+        </div>
+
+        {(activeConvHasSupervisor || runStats.total > 0) && (
+          <>
+            <button
+              type="button"
+              className="icon-btn chat-head-btn sup-head-btn"
+              title="查看子代理与主管推理"
+              data-testid="chat-subagents-btn"
+              onClick={() =>
+                onOpenSupDrawer({
+                  open: true,
+                  tab: runStats.total > 0 ? "subagents" : "brain",
+                  runId: null,
+                })
+              }
+            >
+              <CpuIcon size={15} />
+              <span>子代理</span>
+              {runStats.active > 0 && <span className="sup-head-badge">{runStats.active}</span>}
+            </button>
+            {activeSupervisorHost && conv.kind === "dm" && (
+              <button
+                type="button"
+                className="icon-btn chat-head-btn"
+                title="主管与子代理身份配置"
+                aria-label="主管与子代理身份配置"
+                data-testid="chat-supervisor-config-btn"
+                onClick={onOpenSupConfig}
+              >
+                <GearIcon />
+              </button>
+            )}
+          </>
+        )}
+
+        {meetingBase &&
+          conv.kind !== "self" &&
+          !readonly &&
+          !(
+            conv.kind === "dm" &&
+            (conv.peer?.is_bot ||
+              conv.peer?.account_kind === "bot" ||
+              conv.peer?.account_kind === "supervisor" ||
+              Boolean(activeSupervisor))
+          ) && (
+            <button
+              type="button"
+              className="icon-btn chat-head-btn chat-head-label-btn"
+              title="发起会议"
+              aria-label="发起会议"
+              onClick={onStartMeeting}
+            >
+              <VideoIcon size={15} />
+              <span>发起会议</span>
+            </button>
+          )}
+        <button
+          className="icon-btn chat-head-btn"
+          title="搜索聊天记录"
+          aria-label="搜索聊天记录"
+          onClick={() => {
+            setShowSearch((v) => !v);
+            setSearchQ("");
+            setSearchRes(null);
+          }}
+        >
+          <SearchIcon size={16} />
+        </button>
+        <button
+          className="icon-btn chat-head-btn"
+          title={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
+          aria-label={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
+          onClick={onToggleInfo}
+        >
+          ⋯
+        </button>
+      </header>
+
+      {conv.kind === "group" && (
+        <AnnouncementBar
+          key={conv.id}
+          convId={conv.id}
+          announcement={conv.announcement}
+          canEdit={conv.owner_id === meId}
+        />
+      )}
+      <PinnedBar
+        convId={conv.id}
+        pins={pins}
+        readonly={readonly}
+        onUnpin={onUnpin}
+        onJump={onJump}
+      />
+
+      {showSearch && (
+        <div className="search-panel">
+          <input
+            autoFocus
+            placeholder="搜索聊天记录"
+            value={searchQ}
+            onChange={(e) => doSearch(e.target.value)}
+          />
+          <div className="search-res">
+            {searchRes?.length === 0 && <div className="msg-sys">无结果</div>}
+            {searchRes?.map((m) => (
+              <div
+                key={m.id}
+                className="sr-item"
+                onClick={() => {
+                  setShowSearch(false);
+                  onJump(m.id, m.seq);
+                }}
+              >
+                <span className="sr-sender">{m.sender_name}</span>
+                <span className="sr-content">{m.content}</span>
+                <span className="sr-time">
+                  {new Date(m.created_at).toLocaleDateString()}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+});
+
+export default ChatHeader;

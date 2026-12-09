@@ -6,14 +6,15 @@ import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
 import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
-import { flushDrafts, getState, resetSessionState, setState, useApp } from "./store";
+import { flushDrafts, getState, resetSessionState, setState, useAppSelector } from "./store";
 import { openConversationFromNotification, startWs, stopWs } from "./ws";
 import AuthScreen from "./ui/AuthScreen";
 import ChatScreen from "./ui/ChatScreen";
 import { DialogHost, dismissAllDialogs } from "./ui/Modal";
 
 export default function App() {
-  const s = useApp();
+  const meId = useAppSelector((s) => s.me?.id ?? null);
+  const conversations = useAppSelector((s) => s.conversations);
   const [booting, setBooting] = useState(() => !hasSkipAutoLogin() && loadSession() !== null);
   const [bootSeq, setBootSeq] = useState(0);
 
@@ -23,16 +24,16 @@ export default function App() {
 
   // 未读消息数同步窗口标题
   useEffect(() => {
-    syncWindowTitle(s.conversations);
-  }, [s.conversations]);
+    syncWindowTitle(conversations);
+  }, [conversations]);
 
   useEffect(() => {
-    if (!s.me) return;
+    if (!meId) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenForNotificationClicks((id) => {
       if (!disposed && getState().me) openConversationFromNotification(id);
-    }, s.me.id).then((stop) => {
+    }, meId).then((stop) => {
       if (disposed) stop?.();
       else {
         unlisten = stop;
@@ -43,20 +44,20 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [s.me?.id]);
+  }, [meId]);
 
   // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
   useEffect(() => {
-    if (s.me) {
+    if (meId) {
       void startAcpHost(getServer());
     } else {
       void stopAcpHost({ keepPaired: true });
     }
-  }, [s.me?.id, bootSeq]);
+  }, [meId, bootSeq]);
 
   useEffect(() => {
-    if (s.me) return watchAndroidPush();
-  }, [s.me?.id, bootSeq]);
+    if (meId) return watchAndroidPush();
+  }, [meId, bootSeq]);
 
   // 401/403 或手动登出：清敏感暂存与复用附件 chip；切账号仅切换视图态并保留多账号隔离数据
   useEffect(() => {
@@ -162,7 +163,7 @@ export default function App() {
             <span>正在加载会话…</span>
           </div>
         </div>
-      ) : s.me ? (
+      ) : meId ? (
         <ChatScreen />
       ) : (
         <AuthScreen />

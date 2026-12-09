@@ -1,5 +1,5 @@
 import { newClientId } from "./clientId";
-import { useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 import { loadSession, serverScope } from "./api";
 import { writeDrafts, type DraftEntry, type DraftReuse } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
@@ -173,6 +173,11 @@ const emptySessionData = () => ({
 });
 
 export function resetSessionState(): Partial<AppState> {
+  pendingDraftText.clear();
+  if (draftTimer != null) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
+  }
   return emptySessionData();
 }
 
@@ -227,15 +232,65 @@ function scheduleCachePersist() {
   }, 500);
 }
 
+const subscribeStore = (cb: () => void) => {
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+};
+
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const ka = Object.keys(a as Record<string, unknown>);
+  const kb = Object.keys(b as Record<string, unknown>);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (
+      !Object.prototype.hasOwnProperty.call(b, k) ||
+      !Object.is((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function useAppSelector<T>(
+  selector: (s: AppState) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const selectorRef = useRef(selector);
+  const isEqualRef = useRef(isEqual);
+  selectorRef.current = selector;
+  isEqualRef.current = isEqual;
+
+  const cacheRef = useRef<{ has: boolean; value: T }>({
+    has: false,
+    value: undefined as T,
+  });
+
+  const getSnapshot = () => {
+    const nextValue = selectorRef.current(state);
+    const cache = cacheRef.current;
+    if (cache.has && isEqualRef.current(cache.value, nextValue)) {
+      return cache.value;
+    }
+    cache.has = true;
+    cache.value = nextValue;
+    return nextValue;
+  };
+
+  return useSyncExternalStore(subscribeStore, getSnapshot, getSnapshot);
+}
+
 export function useApp(): AppState {
-  return useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
-    },
-    () => state,
-    () => state,
-  );
+  return useSyncExternalStore(subscribeStore, () => state, () => state);
 }
 
 // ---------- 领域辅助 ----------
@@ -484,30 +539,112 @@ export function dismissToast(id: string) {
 // ---------- 会话草稿（V2 P1-3） ----------
 
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
+const pendingDraftText = new Map<string, string>();
+
+function applyDraftTextToMap(
+  d: Record<string, DraftEntry>,
+  convId: string,
+  text: string,
+): Record<string, DraftEntry> {
+  const cur = d[convId];
+  const curText = cur?.text ?? "";
+  if (curText === text && (text !== "" || !cur || !!cur.reuse)) return d;
+  const next = { ...d };
+  if (text) next[convId] = { text, ...(cur?.reuse ? { reuse: cur.reuse } : {}) };
+  else if (cur?.reuse) next[convId] = { text: "", reuse: cur.reuse };
+  else delete next[convId];
+  return next;
+}
+
+function mergedDraftsSnapshot(base: Record<string, DraftEntry>): Record<string, DraftEntry> {
+  if (pendingDraftText.size === 0) return base;
+  let next = base;
+  for (const [convId, text] of pendingDraftText) {
+    next = applyDraftTextToMap(next, convId, text);
+  }
+  return next;
+}
+
+function persistDraftsToStorage(drafts: Record<string, DraftEntry>) {
+  const { me } = getState();
+  if (me && typeof localStorage !== "undefined") {
+    writeDrafts(localStorage, serverScope(), me.id, drafts);
+  }
+}
+
+function scheduleDraftPersist() {
+  if (draftTimer != null) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    draftTimer = null;
+    persistDraftsToStorage(mergedDraftsSnapshot(getState().drafts));
+  }, 300);
+}
+
+/** 读取某会话最新草稿（优先取未广播的活跃输入缓冲） */
+export function getDraft(convId: string): DraftEntry | undefined {
+  const base = state.drafts[convId];
+  if (!pendingDraftText.has(convId)) return base;
+  const text = pendingDraftText.get(convId)!;
+  if (text) return { text, ...(base?.reuse ? { reuse: base.reuse } : {}) };
+  if (base?.reuse) return { text: "", reuse: base.reuse };
+  return undefined;
+}
+
+/** 活跃输入阶段暂存草稿：不触发全局 setState 广播，仅 300ms 防抖落盘 */
+export function stageDraftText(convId: string, text: string) {
+  pendingDraftText.set(convId, text);
+  scheduleDraftPersist();
+}
+
+/** 把暂存的活跃草稿同步进全局 store（失焦 / 切会话 / 发送 / pagehide 时调用） */
+export function commitDraft(convId?: string) {
+  if (convId !== undefined) {
+    if (!pendingDraftText.has(convId)) return;
+    const text = pendingDraftText.get(convId)!;
+    pendingDraftText.delete(convId);
+    const next = applyDraftTextToMap(state.drafts, convId, text);
+    if (next !== state.drafts) {
+      setState({ drafts: next });
+    }
+    scheduleDraftPersist();
+    return;
+  }
+  if (pendingDraftText.size === 0) return;
+  const next = mergedDraftsSnapshot(state.drafts);
+  pendingDraftText.clear();
+  if (next !== state.drafts) {
+    setState({ drafts: next });
+  }
+  scheduleDraftPersist();
+}
 
 /** 草稿表更新统一入口：state 立即生效 + localStorage 防抖 300ms 落盘 */
 export function updateDrafts(fn: (d: Record<string, DraftEntry>) => Record<string, DraftEntry>) {
-  setState((s) => ({ drafts: fn(s.drafts) }));
-  if (draftTimer != null) clearTimeout(draftTimer);
-  draftTimer = setTimeout(flushDrafts, 300);
+  setState((s) => {
+    const next = fn(s.drafts);
+    return next === s.drafts ? {} : { drafts: next };
+  });
+  scheduleDraftPersist();
 }
 
 /** 更新某会话草稿文本；空串清文本但保留复用附件 chip（MM2：清文字不摘 chip） */
 export function setDraft(convId: string, text: string) {
-  updateDrafts((d) => {
-    const next = { ...d };
-    const cur = next[convId];
-    if (text) next[convId] = { text, ...(cur?.reuse ? { reuse: cur.reuse } : {}) };
-    else if (cur?.reuse) next[convId] = { text: "", reuse: cur.reuse };
-    else delete next[convId];
-    return next;
-  });
+  pendingDraftText.delete(convId);
+  const next = applyDraftTextToMap(state.drafts, convId, text);
+  if (next !== state.drafts) {
+    setState({ drafts: next });
+  }
+  scheduleDraftPersist();
 }
 
 /** 挂上/摘掉某会话的「复用附件」chip；chip 独立存在（文字可为空） */
 export function setDraftReuse(convId: string, reuse: DraftReuse | null) {
   updateDrafts((d) => {
-    const next = { ...d };
+    const base = pendingDraftText.has(convId)
+      ? applyDraftTextToMap(d, convId, pendingDraftText.get(convId)!)
+      : d;
+    pendingDraftText.delete(convId);
+    const next = { ...base };
     const cur = next[convId] ?? { text: "" };
     if (reuse) next[convId] = { ...cur, reuse };
     else if (cur.text) next[convId] = { text: cur.text };
@@ -522,10 +659,12 @@ export function flushDrafts() {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
-  const { me, drafts } = getState();
-  if (me && typeof localStorage !== "undefined") {
-    writeDrafts(localStorage, serverScope(), me.id, drafts);
+  const merged = mergedDraftsSnapshot(state.drafts);
+  pendingDraftText.clear();
+  if (merged !== state.drafts) {
+    setState({ drafts: merged });
   }
+  persistDraftsToStorage(merged);
 }
 
 /** 置顶优先：置顶块内按 pinned_at DESC，其余按原活动时间 DESC，id 兜底保序 */

@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 // HS1：悬停时间必须是脱离文档流的绝对定位覆盖层，
 // 悬停显隐永远不改变消息行/列表的布局高度。
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
-const chatView = readFileSync(resolve(process.cwd(), "src/ui/chat/ChatView.tsx"), "utf8");
+const chatView = readFileSync(resolve(process.cwd(), "src/ui/chat/MessageRow.tsx"), "utf8");
 
 const mountRow = (mine = false) => {
   document.body.innerHTML = `

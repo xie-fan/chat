@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState } from "react";
+import { Fragment, memo, useMemo, useRef, useState } from "react";
 
 // ===== V2 P1-4 =====
 // 消息正文富文本渲染：代码块 → 行内代码 → 链接/@ 三层切分，全部产出 React 元素。
@@ -202,10 +202,17 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export default function RichText({ text, mentions = false }: { text: string; mentions?: MentionNames }) {
+const RichText = memo(function RichText({
+  text,
+  mentions = false,
+}: {
+  text: string;
+  mentions?: MentionNames;
+}) {
+  const tokens = useMemo(() => tokenize(text, { mentions }), [text, mentions]);
   return (
     <>
-      {tokenize(text, { mentions }).map((tok, i) => {
+      {tokens.map((tok, i) => {
         switch (tok.t) {
           case "link":
             return (
@@ -245,4 +252,6 @@ export default function RichText({ text, mentions = false }: { text: string; men
       })}
     </>
   );
-}
+});
+
+export default RichText;
