@@ -371,7 +371,7 @@ input:focus, textarea:focus { border-color: var(--focus-outline); }
   padding: 1px 5px; min-width: 14px;
 }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot-off); display: block; }
-.dot.on { background: var(--green); }
+.dot.on { background: var(--ok-fg); }
 
 /* ---------- 会话列表 ---------- */
 .conv-list {
@@ -1397,7 +1397,10 @@ input.switch:focus-visible { outline: 2px solid var(--focus-outline); outline-of
 .reuse-chip .rc-name {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px;
 }
-.reuse-chip.expired { border-style: dashed; opacity: 0.75; }
+.reuse-chip.expired { border-style: dashed; }
+.reuse-chip.expired .rc-ic,
+.reuse-chip.expired .rc-thumb { opacity: 0.65; }
+.reuse-chip.expired .rc-name { color: var(--text-muted); }
 .reuse-chip .rc-expired { color: var(--danger-fg); white-space: nowrap; }
 .reuse-chip .rc-x {
   border: none; background: transparent; color: var(--muted);
@@ -3682,7 +3685,7 @@ button.st-nav-item.on,
 }
 .sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover) {
   border-color: rgba(220, 38, 38, 0.62);
-  background: rgba(220, 38, 38, 0.13);
+  background: rgba(220, 38, 38, 0.11);
 }
 .sup-step-bar.is-clickable button:not(.sup-step-trigger),
 .sup-step-bar.is-clickable a {
@@ -3747,7 +3750,7 @@ button.st-nav-item.on,
 }
 .sup-step-bar.is-error .sup-step-detail {
   color: inherit;
-  opacity: 0.9;
+  opacity: 1;
   white-space: normal;
   max-width: 100%;
 }
@@ -3755,7 +3758,7 @@ button.st-nav-item.on,
   padding: 0 6px;
   border-radius: 999px;
   font-size: 10.5px;
-  background: var(--accent-soft);
+  background: var(--bg-panel);
   color: var(--accent-fg);
   border: 1px solid var(--accent-ring);
 }

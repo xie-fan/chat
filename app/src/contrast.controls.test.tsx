@@ -889,5 +889,167 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
         `${theme}/${accent}: .sup-appr-warn over amber .sup-appr-bar and --bg-app`,
       ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
     });
+
+    it("meets >= 3:1 (WCAG 2.2 SC 1.4.11) for SecuritySettings device .dot.on against --bg-panel, --bg-elevated, and --bg-app", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="set-row sess-row">
+          <div class="set-main">
+            <div class="sess-head">
+              <span class="dot on" data-testid="device-dot-on"></span>
+              <b>MacBook Pro</b>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const dot = document.querySelector('[data-testid="device-dot-on"]')!;
+      const dotBg = computedColor(dot, "backgroundColor");
+      expect(dotBg, `${theme}/${accent}: .dot.on must resolve to --ok-fg`).toEqual(
+        parseColor(resolveCssValue("var(--ok-fg)")),
+      );
+
+      for (const surface of ["--bg-panel", "--bg-elevated", "--bg-app"] as const) {
+        const bg = parseColor(resolveCssValue(`var(${surface})`));
+        expect(
+          contrastRatio(dotBg, bg),
+          `${theme}/${accent}: .dot.on vs ${surface}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
+      }
+    });
+
+    it("meets >= 4.5:1 for .sup-step-chip thinking effort badge inside resting and hovered .sup-step-bar", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="msg-scroll" data-testid="step-canvas">
+          <div class="sup-step-bar is-clickable" data-testid="step-bar">
+            <span class="sup-step-dot is-pulse" aria-hidden="true"></span>
+            <button type="button" class="sup-step-trigger">
+              <span class="sup-step-who">机器主管</span>
+              <span class="sup-step-label">正在思考</span>
+            </button>
+            <span class="sup-step-chip" data-testid="effort-chip">高</span>
+          </div>
+        </div>
+      `;
+
+      const canvasBg = computedColor(document.querySelector('[data-testid="step-canvas"]')!, "backgroundColor");
+      const bar = document.querySelector('[data-testid="step-bar"]')!;
+      const restingBarBg = compositeOver(computedColor(bar, "backgroundColor"), canvasBg);
+
+      const hoverDecls = extractRuleDeclarations(
+        ".sup-step-bar.is-clickable:has(.sup-step-trigger:hover)",
+      );
+      expect(
+        hoverDecls.background,
+        ".sup-step-bar.is-clickable:has(.sup-step-trigger:hover) background must exist",
+      ).toBeTruthy();
+      const hoverBarBg = compositeOver(parseColor(resolveCssValue(hoverDecls.background)), canvasBg);
+
+      const chip = bar.querySelector('[data-testid="effort-chip"]')!;
+      const chipFg = computedColor(chip, "color");
+      const chipBgRaw = computedColor(chip, "backgroundColor");
+
+      const restingChipBg = compositeOver(chipBgRaw, restingBarBg);
+      expect(
+        contrastRatio(chipFg, restingChipBg),
+        `${theme}/${accent}: .sup-step-chip (resting .sup-step-bar)`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+      const hoverChipBg = compositeOver(chipBgRaw, hoverBarBg);
+      expect(
+        contrastRatio(chipFg, hoverChipBg),
+        `${theme}/${accent}: .sup-step-chip (hovered .sup-step-bar)`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    });
+
+    it("meets >= 4.5:1 for .sup-step-detail inside resting and hovered .sup-step-bar.is-error", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="msg-scroll" data-testid="err-canvas">
+          <div class="sup-step-bar is-error is-clickable" data-testid="err-step-bar">
+            <span class="sup-step-dot is-error" aria-hidden="true"></span>
+            <button type="button" class="sup-step-trigger">
+              <span class="sup-step-who">机器主管</span>
+              <span class="sup-step-label">执行失败</span>
+            </button>
+            <span class="sup-step-detail" data-testid="err-detail">上游模型请求超时</span>
+          </div>
+        </div>
+      `;
+
+      const canvasBg = computedColor(document.querySelector('[data-testid="err-canvas"]')!, "backgroundColor");
+      const appBg = parseColor(resolveCssValue("var(--bg-app)"));
+      const bar = document.querySelector('[data-testid="err-step-bar"]')!;
+      const barBgRaw = computedColor(bar, "backgroundColor");
+
+      const hoverDecls = extractRuleDeclarations(
+        ".sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover)",
+      );
+      expect(
+        hoverDecls.background,
+        ".sup-step-bar.is-error.is-clickable:has(.sup-step-trigger:hover) background must exist",
+      ).toBeTruthy();
+      const hoverBarBgRaw = parseColor(resolveCssValue(hoverDecls.background));
+
+      const detail = bar.querySelector('[data-testid="err-detail"]')!;
+      const detailFgRaw = computedColor(detail, "color");
+      const detailOpacity = computedOpacity(detail);
+
+      for (const [surfaceName, baseBg] of [
+        ["--bg-canvas", canvasBg],
+        ["--bg-app", appBg],
+      ] as const) {
+        const restingBarBg = compositeOver(barBgRaw, baseBg);
+        const restingDetailFg = applyOpacityOver(detailFgRaw, restingBarBg, detailOpacity);
+        expect(
+          contrastRatio(restingDetailFg, restingBarBg),
+          `${theme}/${accent}: .sup-step-bar.is-error .sup-step-detail (resting over ${surfaceName})`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        const hoverBarBg = compositeOver(hoverBarBgRaw, baseBg);
+        const hoverDetailFg = applyOpacityOver(detailFgRaw, hoverBarBg, detailOpacity);
+        expect(
+          contrastRatio(hoverDetailFg, hoverBarBg),
+          `${theme}/${accent}: .sup-step-bar.is-error .sup-step-detail (hovered over ${surfaceName})`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+    });
+
+    it("meets >= 4.5:1 for .reuse-chip.expired .rc-expired (and .rc-name / .rc-x) without container opacity dimming", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <div class="composer" data-testid="composer">
+          <div class="reuse-chip expired" data-testid="expired-chip">
+            <span class="rc-ic">📎</span>
+            <span class="rc-name">screenshot.png</span>
+            <span class="rc-expired">附件已过期</span>
+            <button type="button" class="rc-x">✕</button>
+          </div>
+        </div>
+      `;
+
+      const panelBg = parseColor(resolveCssValue("var(--bg-panel)"));
+      const chip = document.querySelector('[data-testid="expired-chip"]')!;
+      const chipOpacity = computedOpacity(chip);
+      const chipBg = applyOpacityOver(computedColor(chip, "backgroundColor"), panelBg, chipOpacity);
+
+      for (const sel of [".rc-expired", ".rc-name", ".rc-x"] as const) {
+        const el = chip.querySelector(sel)!;
+        const effectiveFg = applyOpacityOver(
+          computedColor(el, "color"),
+          chipBg,
+          chipOpacity * computedOpacity(el),
+        );
+        expect(
+          contrastRatio(effectiveFg, chipBg),
+          `${theme}/${accent}: .reuse-chip.expired ${sel}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+    });
   });
 });

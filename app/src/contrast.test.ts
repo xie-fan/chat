@@ -482,6 +482,20 @@ describe("WCAG 2.2 Level AA contrast tokens (app/src/styles.css)", () => {
     expect(pendingBubble?.declarations["outline"]).toContain("dashed");
     expect(pendingBubble?.declarations["outline"]).toContain("var(--pending-outline)");
     expect(pendingBubble?.declarations["outline"]).not.toContain("--accent-ring");
+
+    const dotOn = findRule(".dot.on");
+    expect(dotOn?.declarations["background"]).toBe("var(--ok-fg)");
+
+    const stepChip = findRule(".sup-step-chip");
+    expect(stepChip?.declarations["background"]).toBe("var(--bg-panel)");
+    expect(stepChip?.declarations["color"]).toBe("var(--accent-fg)");
+
+    const stepErrDetail = findRule(".sup-step-bar.is-error .sup-step-detail");
+    expect(stepErrDetail?.declarations["opacity"]).toBe("1");
+
+    const expiredChip = findRule(".reuse-chip.expired");
+    expect(expiredChip?.declarations["border-style"]).toBe("dashed");
+    expect(expiredChip?.declarations["opacity"]).toBeUndefined();
   });
 
   it("meets >= 4.5:1 for .rail-btn .badge.amber", () => {
