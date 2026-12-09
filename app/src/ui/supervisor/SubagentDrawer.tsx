@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   getActiveSubagentRunId,
   getSubagentDetailGen,
+  mergeSubagentRuns,
   nextSubagentDetailRequestGen,
   setActiveBrainRunIds,
   setActiveSubagentRunId,
@@ -303,14 +304,9 @@ export default function SubagentDrawer({
 
   const upsertRuns = useCallback((runs: SubagentRunView[]) => {
     if (runs.length === 0) return;
-    setState((cur) => {
-      const map = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-      for (const r of runs) map.set(r.id, r);
-      const next = Array.from(map.values()).sort(
-        (a, b) => Date.parse(b.updated_at || b.started_at) - Date.parse(a.updated_at || a.started_at),
-      );
-      return { subagentRuns: next };
-    });
+    setState((cur) => ({
+      subagentRuns: mergeSubagentRuns(cur.subagentRuns, runs),
+    }));
   }, []);
 
   const refreshSubagents = useCallback(async () => {

@@ -3,7 +3,7 @@ import { act, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useShallow } from "zustand/react/shallow";
-import { saveSession, serverScope } from "../api";
+import { saveSession, serverScope, supervisors as supervisorsApi } from "../api";
 import { readDrafts } from "../drafts";
 import { cacheKey, clearRecent, getRecent, readLocalCache } from "../localCache";
 import {
@@ -24,6 +24,7 @@ import {
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
+  mergeSubagentRuns,
   nextBrainDetailRequestGen,
   nextDirectDetailRequestGen,
   nextSubagentDetailRequestGen,
@@ -53,6 +54,7 @@ import type {
 import Avatar from "../ui/Avatar";
 import ChatView from "../ui/chat/ChatView";
 import ConvList from "../ui/chat/ConvList";
+import SubagentDrawer from "../ui/supervisor/SubagentDrawer";
 import { brainStatusMeta, brainTriggerLabel } from "../ui/supervisor/supervisorMeta";
 import { compareRfc3339 } from "./supervisorSlice";
 
@@ -1527,6 +1529,168 @@ describe("bounded eviction caps", () => {
     );
     expect(applied3).toBe(true);
     expect(getState().directTurns["ds-subms"][0].payload.text).toBe("tie");
+  });
+
+  it("merges subagent run metadata by updated_at so late stale detail never regresses a completed run", async () => {
+    const makeRun = (
+      id: string,
+      status: SubagentRunView["status"],
+      updatedAt: string,
+      extra?: Partial<SubagentRunView>,
+    ): SubagentRunView => ({
+      id,
+      conversation_id: "conv-race",
+      brain_run_id: "brain-race",
+      identity_name: "coder",
+      agent_name: "Codex",
+      preset: "codex",
+      project_name: "chat",
+      cwd: "/tmp/chat",
+      mode: "read",
+      use_worktree: false,
+      title: `task-${id}`,
+      prompt: "run checks",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      status,
+      started_at: "2026-01-01T00:00:00.000000Z",
+      updated_at: updatedAt,
+      ...extra,
+    });
+
+    // 1. Direct helper checks: newer updated_at wins (including sub-ms), equal-timestamp
+    //    tie prefers terminal status, and no-op merge preserves reference identity.
+    const runningOld = makeRun("run-1", "running", "2026-01-01T00:00:01.100100Z");
+    const completedNew = makeRun("run-1", "completed", "2026-01-01T00:00:01.100900Z", {
+      finished_at: "2026-01-01T00:00:01.100900Z",
+      summary: "all checks passed",
+    });
+    const mergedNewer = mergeSubagentRuns([completedNew], [runningOld]);
+    expect(mergedNewer).toEqual([completedNew]);
+    // Unchanged reference when incoming is strictly stale
+    const prevArr = [completedNew];
+    expect(mergeSubagentRuns(prevArr, [runningOld])).toBe(prevArr);
+
+    // Equal timestamp tie: terminal beats active
+    const runningTie = makeRun("run-tie", "running", "2026-01-01T00:00:02.000000Z");
+    const completedTie = makeRun("run-tie", "completed", "2026-01-01T00:00:02.000000Z", {
+      finished_at: "2026-01-01T00:00:02.000000Z",
+    });
+    expect(mergeSubagentRuns([completedTie], [runningTie])[0].status).toBe("completed");
+    expect(mergeSubagentRuns([runningTie], [completedTie])[0].status).toBe("completed");
+
+    // 2. Out-of-order WS / host events (subagent_upserted & applySubagentStreamEvent)
+    //    do not regress a completed run back to running.
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_upserted",
+        run: completedNew,
+      }),
+    );
+    setState((s) =>
+      applyLocalHostEvent(s, {
+        type: "subagent_upserted",
+        run: runningOld,
+      }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-1")?.status).toBe("completed");
+
+    setState((s) => applySubagentStreamEvent(s, "run-1", { run: runningOld }));
+    expect(getState().subagentRuns.find((r) => r.id === "run-1")?.status).toBe("completed");
+
+    // 3. Component-level SubagentDrawer race:
+    //    Drawer opens on run-drawer and starts a slow getSubagentDetail; before it resolves,
+    //    WS delivers subagent_upserted marking run-drawer as completed; then the stale detail
+    //    response arrives with status="running" and older updated_at.
+    const staleDetailRun = makeRun("run-drawer", "running", "2026-01-01T00:00:05.000000Z");
+    const completedLiveRun = makeRun("run-drawer", "completed", "2026-01-01T00:00:10.000000Z", {
+      finished_at: "2026-01-01T00:00:10.000000Z",
+      summary: "completed via ws",
+    });
+    setState({ subagentRuns: [staleDetailRun] });
+
+    let resolveDetail!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+    const detailPromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>((resolve) => {
+      resolveDetail = resolve;
+    });
+    const listSpy = vi
+      .spyOn(supervisorsApi, "listSubagents")
+      .mockResolvedValue({ host_online: true, runs: [staleDetailRun] });
+    const detailSpy = vi
+      .spyOn(supervisorsApi, "getSubagentDetail")
+      .mockReturnValue(detailPromise);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={{
+              bot_user_id: "bot-sup-1",
+              username: "sup_bot",
+              display_name: "Supervisor",
+              host_id: "host-remote-1",
+              host_name: "Remote Host",
+              host_online: true,
+              my_role: "owner",
+              driver_kind: "acp_cli",
+              driver_config: {},
+              trigger_policy: "owner_only",
+              allowed_sender_ids: [],
+              notify_conv_ids: [],
+              profile_md: "",
+              profile_version: 1,
+              max_parallel_workers: 2,
+              max_hop_depth: 2,
+              disabled_at: null,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+            }}
+            conversationId="conv-race"
+            hostId="host-remote-1"
+            initialRunId="run-drawer"
+            onClose={() => {}}
+          />,
+        );
+      });
+
+      // WS completion event arrives while getSubagentDetail is still in flight
+      await act(async () => {
+        setState((s) =>
+          applyLocalHostEvent(s, {
+            type: "subagent_upserted",
+            run: completedLiveRun,
+          }),
+        );
+      });
+      expect(getState().subagentRuns.find((r) => r.id === "run-drawer")?.status).toBe("completed");
+
+      // Slow detail response arrives with older "running" metadata
+      await act(async () => {
+        resolveDetail({
+          run: staleDetailRun,
+          turns: [makeTurn("run-drawer", 1)],
+        });
+        await Promise.resolve();
+      });
+
+      const finalRun = getState().subagentRuns.find((r) => r.id === "run-drawer");
+      expect(finalRun?.status).toBe("completed");
+      expect(finalRun?.updated_at).toBe("2026-01-01T00:00:10.000000Z");
+      expect(finalRun?.summary).toBe("completed via ws");
+      // Turns from the detail response were still merged cleanly
+      expect(getState().subagentTurns["run-drawer"]?.map((t) => t.seq)).toEqual([1]);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      listSpy.mockRestore();
+      detailSpy.mockRestore();
+    }
   });
 });
 

@@ -105,6 +105,7 @@ import {
   MAX_TURNS_PER_DIRECT_SESSION,
   MAX_TURNS_PER_SUBAGENT,
   mergeBrainEventSnapshot,
+  mergeSubagentRuns,
   mergeTurnSnapshot,
   nextBrainDetailRequestGen,
   nextDirectDetailRequestGen,
@@ -171,6 +172,7 @@ export {
   nextBrainDetailRequestGen,
   getBrainDetailGen,
   mergeTurnSnapshot,
+  mergeSubagentRuns,
   mergeBrainEventSnapshot,
   MAX_SUBAGENT_TURN_RUNS,
   MAX_TURNS_PER_SUBAGENT,
@@ -1123,7 +1125,7 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
       };
     }
     case "subagent_upserted":
-      return { subagentRuns: upsertById(s.subagentRuns, ev.run, false) };
+      return { subagentRuns: mergeSubagentRuns(s.subagentRuns, [ev.run]) };
     case "subagent_turn": {
       const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,

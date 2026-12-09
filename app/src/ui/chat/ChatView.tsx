@@ -13,6 +13,7 @@ import {
   fetchForward,
   isOwnMessage,
   isReadonlyDm,
+  mergeSubagentRuns,
   prependMessages,
   pushToast,
   replyPreview,
@@ -417,8 +418,6 @@ export default function ChatView() {
       ]).then(([runs, replies, approvals]) => {
         if (!alive) return;
         setState((cur) => {
-          const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-          for (const r of runs) byId.set(r.id, r);
           const serverMsgs = cur.messages[activeConvObj.id] ?? [];
           const seenIds = new Set(serverMsgs.filter((m) => !m.id.startsWith("client:")).map((m) => m.id));
           const seenCids = new Set(serverMsgs.map((m) => m.client_msg_id).filter(Boolean));
@@ -435,9 +434,7 @@ export default function ChatView() {
             (a) => !seenApprs.has(a.id) && !(a.server_approval_id && seenApprs.has(a.server_approval_id)),
           );
           return {
-            subagentRuns: Array.from(byId.values()).sort(
-              (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
-            ),
+            subagentRuns: mergeSubagentRuns(cur.subagentRuns, runs),
             localPendingReplies: { ...cur.localPendingReplies, [activeConvObj.id]: unsynced },
             localApprovals: { ...cur.localApprovals, [activeConvObj.id]: localOnlyApprs },
           };
@@ -451,15 +448,9 @@ export default function ChatView() {
         })
         .then((res) => {
           if (!alive || !res.runs?.length) return;
-          setState((cur) => {
-            const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-            for (const r of res.runs) byId.set(r.id, r);
-            return {
-              subagentRuns: Array.from(byId.values()).sort(
-                (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
-              ),
-            };
-          });
+          setState((cur) => ({
+            subagentRuns: mergeSubagentRuns(cur.subagentRuns, res.runs),
+          }));
         })
         .catch(() => {});
     }

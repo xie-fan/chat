@@ -339,6 +339,65 @@ export function mergeTurnSnapshot(existing: AcpTurn[], snapshot: AcpTurn[]): Acp
   return Array.from(byId.values()).sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
 }
 
+const TERMINAL_SUBAGENT_STATUSES = new Set<string>([
+  "completed",
+  "failed",
+  "cancelled",
+  "timed_out",
+]);
+
+/**
+ * Pick the fresher `SubagentRunView` on `id` collision using full-precision RFC 3339 `updated_at`
+ * (falling back to `started_at`), breaking equal-timestamp ties in favor of terminal status / `finished_at`.
+ */
+export function pickFresherSubagentRun(
+  existing: SubagentRunView,
+  incoming: SubagentRunView,
+): SubagentRunView {
+  const tsCmp = compareRfc3339(
+    existing.updated_at || existing.started_at,
+    incoming.updated_at || incoming.started_at,
+  );
+  if (tsCmp !== null && tsCmp !== 0) {
+    return tsCmp > 0 ? existing : incoming;
+  }
+  const existingTerminal = TERMINAL_SUBAGENT_STATUSES.has(existing.status);
+  const incomingTerminal = TERMINAL_SUBAGENT_STATUSES.has(incoming.status);
+  if (existingTerminal !== incomingTerminal) {
+    return existingTerminal ? existing : incoming;
+  }
+  if (Boolean(existing.finished_at) !== Boolean(incoming.finished_at)) {
+    return existing.finished_at ? existing : incoming;
+  }
+  return incoming;
+}
+
+/**
+ * Merge incoming `SubagentRunView` metadata into `existing` by `id`, keeping the fresher
+ * version (by `updated_at`) on collision and sorting descending by `updated_at` / `started_at`.
+ * Returns `existing` unchanged if no run is added or updated.
+ */
+export function mergeSubagentRuns(
+  existing: SubagentRunView[],
+  incoming: SubagentRunView[],
+): SubagentRunView[] {
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, SubagentRunView>(existing.map((r) => [r.id, r]));
+  let changed = false;
+  for (const run of incoming) {
+    const cur = byId.get(run.id);
+    const chosen = cur ? pickFresherSubagentRun(cur, run) : run;
+    if (!cur || chosen !== cur) {
+      byId.set(run.id, chosen);
+      changed = true;
+    }
+  }
+  if (!changed) return existing;
+  return Array.from(byId.values()).sort(
+    (a, b) => compareRfc3339(b.updated_at || b.started_at, a.updated_at || a.started_at) ?? 0,
+  );
+}
+
 /**
  * Merge a fetched brain-event snapshot with live events already in the store by `id` + `seq`,
  * sorted ascending by `seq`.
@@ -440,8 +499,11 @@ export function applySubagentStreamEvent(
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {
-      curRuns = upsertById(curRuns, run, false);
-      runsChanged = true;
+      const nextRuns = mergeSubagentRuns(curRuns, [run]);
+      if (nextRuns !== curRuns) {
+        curRuns = nextRuns;
+        runsChanged = true;
+      }
     }
   }
   const patch: Partial<SupervisorState> = {};
