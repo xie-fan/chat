@@ -1,4 +1,4 @@
--- 0055：将聊天记录卡片预览（record_preview）在写入时物化到 messages.record_preview，
+-- 0056：将聊天记录卡片预览（record_preview）在写入时物化到 messages.record_preview，
 -- 并在 message_views 末尾追加 record_preview 列，所有新版读路径改为显式投影（跳过 record），
 -- 避免列表、历史、WS sync、搜索、Bot 拉取等读路径触发 TOAST 解压与 1 MiB 快照跨网传输。
 --
@@ -23,7 +23,7 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS record_preview jsonb;
 
 -- 使用 CREATE OR REPLACE VIEW 兼容追加 record_preview：
 -- 保留既有 record 列（及 #51 存在时的 ai_context 列），不 DROP VIEW，支持旧二进制滚升与只回滚旧二进制。
-DO $mig0055$
+DO $mig0056$
 DECLARE
     has_ai_context boolean;
     ai_context_col text := '';
@@ -90,7 +90,7 @@ SELECT
     CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record END AS record$view_prefix$
     || ai_context_col
     || $view_suffix$,
-    -- 聊天记录（0055）：优先读物化的卡片预览（墓碑掩 NULL）；未完成后台回填的历史行
+    -- 聊天记录（0056）：优先读物化的卡片预览（墓碑掩 NULL）；未完成后台回填的历史行
     -- 兼容从 m.record 现算（与 server/src/domain/record.rs 保持完全一致），回填后短路不触碰 TOAST。
     CASE
         WHEN m.deleted_at IS NOT NULL THEN NULL
@@ -238,4 +238,4 @@ LEFT JOIN LATERAL (
 ) pz ON true
 $view_suffix$;
 END
-$mig0055$;
+$mig0056$;

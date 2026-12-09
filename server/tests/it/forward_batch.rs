@@ -1148,7 +1148,7 @@ async fn mf1_separate_idempotent_recall_between() {
     assert_eq!(forwarded.len(), 2, "不得出现重复转发行");
 }
 
-/// 0055 回归：text(>60字)、image、audio、file、已撤回附件、嵌套 chat_record 经写路径物化后，
+/// 0056 回归：text(>60字)、image、audio、file、已撤回附件、嵌套 chat_record 经写路径物化后，
 /// messages 列表、会话列表 last_message、WS sync、单条转发均与 domain::record_preview 完全一致。
 #[tokio::test]
 async fn mf1_materialized_record_preview_parity() {

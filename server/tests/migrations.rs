@@ -96,7 +96,7 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
         include_str!("../migrations/0051_acp_host_grants.sql"),
         include_str!("../migrations/0052_machine_supervisors.sql"),
         include_str!("../migrations/0053_host_first_supervisor.sql"),
-        include_str!("../migrations/0055_record_preview.sql"),
+        include_str!("../migrations/0056_record_preview.sql"),
     ] {
         sqlx::raw_sql(script).execute(&pool).await.unwrap();
     }
@@ -767,9 +767,9 @@ async fn upgrade_0042_acp_workspace() {
     pool.close().await;
 }
 
-/// 0055：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
+/// 0056：物化 messages.record_preview，精确回填历史快照，重建 message_views 投影 record_preview（墓碑掩 NULL）。
 #[tokio::test]
-async fn upgrade_0055_record_preview() {
+async fn upgrade_0056_record_preview() {
     let db = testdb::TempDb::create(&format!("chat_t_mig_{}", Uuid::new_v4().simple())).await;
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
     let pool = PgPoolOptions::new()
@@ -785,7 +785,7 @@ async fn upgrade_0055_record_preview() {
     files.sort();
     let (before, after): (Vec<_>, Vec<_>) = files
         .into_iter()
-        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0055");
+        .partition(|p| p.file_name().unwrap().to_str().unwrap() < "0056");
     for p in &before {
         sqlx::raw_sql(&std::fs::read_to_string(p).unwrap())
             .execute(&pool)
@@ -933,7 +933,7 @@ async fn upgrade_0055_record_preview() {
         "message_views 应保留 record 列以兼容 <=0053 旧二进制滚升与只回滚旧二进制"
     );
 
-    // 0055 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
+    // 0056 是纯元数据迁移：执行后不阻塞回填（messages.record_preview 仍为 NULL），
     // 但 message_views 通过兼容分支已能实时返回与 Rust domain::record_preview 完全一致的摘要，且墓碑掩 NULL。
     for (seq, rec, deleted) in &cases {
         let stored_before: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
@@ -947,7 +947,7 @@ async fn upgrade_0055_record_preview() {
             .unwrap();
         assert!(
             stored_before.is_none(),
-            "seq={seq} 0055 迁移不应同步全表回填 messages.record_preview"
+            "seq={seq} 0056 迁移不应同步全表回填 messages.record_preview"
         );
 
         let expected = rec.as_ref().and_then(domain::record_preview);
@@ -1038,10 +1038,10 @@ async fn upgrade_0055_record_preview() {
     pool.close().await;
 }
 
-/// 通过真实 `sqlx::migrate!` 验证空库初始化与 v0.13.0（0001..0053）数据库升级至 0055，
-/// 确保跳过已预留的 0054 编号时 `_sqlx_migrations` 无版本/校验和冲突。
+/// 通过真实 `sqlx::migrate!` 验证空库初始化与 v0.13.0（0001..0053）数据库升级至 0056，
+/// 确保跳过已预留的 0054（#51）与 0055（#62）编号时 `_sqlx_migrations` 无版本/校验和冲突。
 #[tokio::test]
-async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
+async fn sqlx_migrator_empty_and_v013_upgrade_to_0056() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
 
     // 1. 空库直接运行 sqlx::migrate!("./migrations")
@@ -1062,11 +1062,11 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
     .fetch_one(&empty_pool)
     .await
     .unwrap();
-    assert_eq!(max_ver, 55);
+    assert_eq!(max_ver, 56);
     assert_eq!(failed, 0);
     empty_pool.close().await;
 
-    // 2. 先按 v0.13.0（<= 0053）建立 _sqlx_migrations 并写入历史 chat_record，再升级到当前迁移集（0055）
+    // 2. 先按 v0.13.0（<= 0053）建立 _sqlx_migrations 并写入历史 chat_record，再升级到当前迁移集（0056）
     let v013_dir =
         std::env::temp_dir().join(format!("chat-v013-migs-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&v013_dir).unwrap();
@@ -1134,17 +1134,17 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
         .await
         .unwrap();
 
-    // 使用当前迁移集升级到 0055
+    // 使用当前迁移集升级到 0056
     sqlx::migrate!("./migrations")
         .run(&upg_pool)
         .await
-        .expect("v0.13.0 -> 0055 sqlx::migrate! should succeed");
+        .expect("v0.13.0 -> 0056 sqlx::migrate! should succeed");
     let post_max: i64 =
         sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success")
             .fetch_one(&upg_pool)
             .await
             .unwrap();
-    assert_eq!(post_max, 55);
+    assert_eq!(post_max, 56);
 
     let view_preview: Option<sqlx::types::Json<chat_server::model::RecordPreview>> =
         sqlx::query_scalar(
@@ -1210,14 +1210,16 @@ async fn sqlx_migrator_empty_and_v013_upgrade_to_0055() {
     let _ = std::fs::remove_dir_all(&v013_dir);
 }
 
-/// 验收与 #51（0054_message_ai_context.sql）合并后的空库、v0.13.0 升级及旧二进制回滚路径：
-/// 先执行 #51 的 0054，再执行本 PR 的 0055，最终 message_views 必须同时保留 record、ai_context 与
+/// 验收与 #51（0054_message_ai_context.sql）、#62（0055_friendships_user_b_index.sql）合并后的
+/// 空库、v0.13.0 升级及旧二进制回滚路径：
+/// 依次执行 0054(#51) -> 0055(#62) -> 0056(#60)，验证 `_sqlx_migrations` 无版本冲突、
+/// `idx_friendships_user_b` 存在，且最终 `message_views` 同时保留 record、ai_context 与
 /// record_preview，三者均满足撤回掩码（deleted_at IS NOT NULL => NULL）。
 #[tokio::test]
-async fn sqlx_migrator_combined_0054_ai_context_and_0055_record_preview() {
+async fn sqlx_migrator_combined_0054_0055_0056() {
     let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
 
-    // 构造包含 0001..0053 + #51 的 0054_message_ai_context.sql + 本 PR 的 0055_record_preview.sql 的迁移目录
+    // 构造包含 0001..0053 + #51(0054) + #62(0055) + 本 PR(0056) 的完整迁移目录
     let mig_0054_ai_context = r#"
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS ai_context jsonb;
 
@@ -1324,10 +1326,14 @@ LEFT JOIN LATERAL (
 ) pz ON true;
 "#;
 
+    let mig_0055_friendships_idx = "\
+CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);
+";
+
     let combined_dir =
-        std::env::temp_dir().join(format!("chat-combined-54-55-{}", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("chat-combined-54-55-56-{}", Uuid::new_v4().simple()));
     let v013_dir =
-        std::env::temp_dir().join(format!("chat-v013-54-55-{}", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("chat-v013-54-55-56-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&combined_dir).unwrap();
     std::fs::create_dir_all(&v013_dir).unwrap();
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
@@ -1343,6 +1349,11 @@ LEFT JOIN LATERAL (
         mig_0054_ai_context,
     )
     .unwrap();
+    std::fs::write(
+        combined_dir.join("0055_friendships_user_b_index.sql"),
+        mig_0055_friendships_idx,
+    )
+    .unwrap();
 
     let combined_migrator = sqlx::migrate::Migrator::new(combined_dir.as_path())
         .await
@@ -1351,7 +1362,7 @@ LEFT JOIN LATERAL (
         .await
         .unwrap();
 
-    // 1. 合并后空库初始化：0001..0053 + 0054(#51) + 0055(#60)
+    // 1. 合并后空库初始化：0001..0053 + 0054(#51) + 0055(#62) + 0056(#60)
     let empty_db =
         testdb::TempDb::create(&format!("chat_t_comb_empty_{}", Uuid::new_v4().simple())).await;
     let empty_pool = PgPoolOptions::new()
@@ -1362,7 +1373,25 @@ LEFT JOIN LATERAL (
     combined_migrator
         .run(&empty_pool)
         .await
-        .expect("combined 0054+0055 empty DB migration should succeed");
+        .expect("combined 0054+0055+0056 empty DB migration should succeed");
+
+    let (comb_max, comb_failed): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(MAX(version), 0), count(*) FILTER (WHERE NOT success) FROM _sqlx_migrations",
+    )
+    .fetch_one(&empty_pool)
+    .await
+    .unwrap();
+    assert_eq!(comb_max, 56);
+    assert_eq!(comb_failed, 0);
+
+    let has_friendships_idx: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_indexes
+          WHERE schemaname = 'public' AND tablename = 'friendships' AND indexname = 'idx_friendships_user_b')",
+    )
+    .fetch_one(&empty_pool)
+    .await
+    .unwrap();
+    assert!(has_friendships_idx, "0055(#62) 应创建 idx_friendships_user_b");
 
     let tail_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
@@ -1383,7 +1412,7 @@ LEFT JOIN LATERAL (
     );
     empty_pool.close().await;
 
-    // 2. 合并后 v0.13.0（0001..0053）升级到 0054 + 0055，验证三列与撤回掩码
+    // 2. 合并后 v0.13.0（0001..0053）升级到 0054 + 0055 + 0056，验证三列、撤回掩码与旧二进制回滚
     let upg_db =
         testdb::TempDb::create(&format!("chat_t_comb_upg_{}", Uuid::new_v4().simple())).await;
     let upg_pool = PgPoolOptions::new()
@@ -1418,7 +1447,7 @@ LEFT JOIN LATERAL (
     combined_migrator
         .run(&upg_pool)
         .await
-        .expect("v0.13.0 -> 0054+0055 upgrade should succeed");
+        .expect("v0.13.0 -> 0054+0055+0056 upgrade should succeed");
 
     // 写入 ai_context，验证活跃消息保留三列、撤回消息全部掩 NULL
     sqlx::query("UPDATE messages SET ai_context = $1 WHERE conversation_id = $2")

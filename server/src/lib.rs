@@ -167,7 +167,7 @@ pub async fn run() {
     .expect("server error");
 }
 
-/// 启动后异步分批回填历史 `messages.record_preview`，避免在 0055 迁移事务里长时间持锁或阻塞启动。
+/// 启动后异步分批回填历史 `messages.record_preview`，避免在 0056 迁移事务里长时间持锁或阻塞启动。
 /// 回填完成前 `message_views` 对未回填行从 `m.record` 兼容计算；每批只持有短时行锁，
 /// 遇到备份恢复维护窗口会自动让出，全部扫描完成后退出。
 fn spawn_record_preview_backfill(state: SharedState) {
