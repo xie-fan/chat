@@ -5,7 +5,7 @@ import { watchIdentity } from "./api";
 import { installFileDropGuard } from "./fileDrop";
 import { flushDrafts } from "./store";
 import { applyAccent, applyTheme, readAccentChoice, readThemeChoice } from "./theme";
-import { waitForAsyncStyles } from "./asyncStyles";
+import { mountWithAsyncStyles } from "./asyncStyles";
 import "./styles/global.css";
 
 installFileDropGuard(window);
@@ -36,5 +36,5 @@ const mount = () => {
   );
 };
 
-// 等待非阻塞入口样式就绪后再替换 #startup，避免慢网下首屏闪现未样式化的控件
-void waitForAsyncStyles().then(mount);
+// 等待非阻塞入口样式就绪后再替换 #startup，避免慢网下首屏闪现未样式化的控件；超时或失败时提供可重试状态
+void mountWithAsyncStyles(mount);

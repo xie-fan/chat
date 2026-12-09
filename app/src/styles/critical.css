@@ -222,9 +222,68 @@ body {
   inset: 0;
   display: grid;
   place-items: center;
+  padding: 24px;
   font: 14px system-ui, sans-serif;
   color: var(--text-secondary);
   background: var(--bg-app);
+}
+
+.startup-box {
+  width: min(360px, 100%);
+  padding: 20px 22px;
+  border-radius: 16px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.startup-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.startup-desc {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.startup-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.startup-btn {
+  padding: 7px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.startup-btn:hover {
+  background: var(--bg-hover);
+}
+
+.startup-btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
+}
+
+.startup-btn-primary:hover {
+  background: var(--accent-hover);
 }
 
 /* Boot session loader */

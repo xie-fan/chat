@@ -17,29 +17,11 @@ function matchesLinkHref(link: HTMLLinkElement, href: string): boolean {
   return link.getAttribute("href") === href || link.href === href;
 }
 
-function isEmptyOrMissingSheet(link: HTMLLinkElement): boolean {
-  if (!link.sheet) return true;
-  try {
-    return link.sheet.cssRules.length === 0;
-  } catch {
-    return false;
-  }
-}
-
-function extractFailedCssUrls(err: unknown, doc: Document): string[] {
+function extractFailedCssUrls(err: unknown): string[] {
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const match = VITE_CSS_PRELOAD_RE.exec(msg);
   if (!match?.[1]) return [];
-
-  const urls = new Set<string>([match[1].trim()]);
-  for (const link of Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))) {
-    if (link.hasAttribute("data-async-css") || !isEmptyOrMissingSheet(link)) continue;
-    const href = link.getAttribute("href");
-    if (href && !Array.from(urls).some((u) => matchesLinkHref(link, u))) {
-      urls.add(href);
-    }
-  }
-  return Array.from(urls);
+  return [match[1].trim()];
 }
 
 function reloadStylesheet(href: string, doc: Document): Promise<void> {
@@ -97,7 +79,7 @@ export function retryableLazy<T extends ComponentType<any>>(
       } catch (err) {
         failed = true;
         if (typeof document !== "undefined") {
-          const urls = extractFailedCssUrls(err, document);
+          const urls = extractFailedCssUrls(err);
           if (urls.length > 0) {
             failedCssUrls = Array.from(new Set([...failedCssUrls, ...urls]));
           }

@@ -8,8 +8,12 @@ import startupScript from "../public/startup.js?raw";
 import swScript from "../public/sw.js?raw";
 import config from "../src-tauri/tauri.conf.json";
 import macConfig from "../src-tauri/tauri.macos.conf.json";
-import { collectWebPrecacheAssets, injectSwPrecacheList } from "../vite.config";
-import { waitForAsyncStyles } from "./asyncStyles";
+import { collectWebPrecacheManifest } from "../vite/swPrecacheManifestPlugin";
+import {
+  DEFAULT_ASYNC_STYLE_TIMEOUT_MS,
+  mountWithAsyncStyles,
+  waitForAsyncStyles,
+} from "./asyncStyles";
 
 const criticalCss = readFileSync(resolve(process.cwd(), "src/styles/critical.css"), "utf8");
 
@@ -44,11 +48,12 @@ it("uses the macOS window background before the loading HTML paints", () => {
   });
 });
 
-it("keeps inline critical CSS well under the 14 KB gzipped budget and covers theme, auth, and shell primitives", () => {
+it("keeps inline critical CSS well under the 14 KB gzipped budget and covers theme, auth, startup, and shell primitives", () => {
   expect(gzipSync(criticalCss).byteLength).toBeLessThan(14 * 1024);
   expect(criticalCss).toContain(":root");
   expect(criticalCss).toContain(':root[data-theme="dark"]');
   expect(criticalCss).toContain("#startup");
+  expect(criticalCss).toContain(".startup-box");
   expect(criticalCss).toContain(".boot");
   expect(criticalCss).toContain('[data-critical="shell"]');
   expect(criticalCss).toContain(".auth-showcase");
@@ -73,11 +78,11 @@ it("activates non-blocking async stylesheets via startup.js without inline event
   }
 });
 
-it("waits for pending async entry stylesheets even past 5s and activates media=all on load", async () => {
+it("waits for slow async entry stylesheets past 5s without resolving early, then activates media=all on load", async () => {
   vi.useFakeTimers();
   try {
-    // No pending async links -> resolves immediately
-    await expect(waitForAsyncStyles(document)).resolves.toBeUndefined();
+    // No pending async links -> resolves ok immediately
+    await expect(waitForAsyncStyles(document)).resolves.toEqual({ ok: true });
 
     const link = document.createElement("link");
     link.rel = "stylesheet";
@@ -88,15 +93,16 @@ it("waits for pending async entry stylesheets even past 5s and activates media=a
 
     try {
       let resolved = false;
-      const p = waitForAsyncStyles(document).then(() => {
+      const p = waitForAsyncStyles(document, DEFAULT_ASYNC_STYLE_TIMEOUT_MS).then((res) => {
         resolved = true;
+        return res;
       });
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(7_200);
       expect(resolved).toBe(false);
       expect(link.media).toBe("print");
 
       link.dispatchEvent(new Event("load"));
-      await p;
+      await expect(p).resolves.toEqual({ ok: true });
       expect(resolved).toBe(true);
       expect(link.media).toBe("all");
     } finally {
@@ -107,47 +113,181 @@ it("waits for pending async entry stylesheets even past 5s and activates media=a
   }
 });
 
-it("resolves waitForAsyncStyles if an async stylesheet fires error before or during wait", async () => {
-  const errLink = document.createElement("link");
-  errLink.rel = "stylesheet";
-  errLink.href = "/assets/index-broken.css";
-  errLink.media = "print";
-  errLink.setAttribute("data-async-css", "");
-  document.head.appendChild(errLink);
-  try {
-    const p = waitForAsyncStyles(document);
-    errLink.dispatchEvent(new Event("error"));
-    await expect(p).resolves.toBeUndefined();
-    expect(errLink.hasAttribute("data-async-css-error")).toBe(true);
-  } finally {
-    errLink.remove();
-  }
+it("provides a bounded retryable failure state when entry CSS fails BEFORE startup.js executes", async () => {
+  vi.useFakeTimers();
+  const root = document.createElement("div");
+  root.id = "root";
+  const startup = document.createElement("div");
+  startup.id = "startup";
+  startup.setAttribute("role", "status");
+  startup.textContent = "正在启动 Chat…";
+  root.appendChild(startup);
+  document.body.appendChild(root);
 
-  // Error recorded by startup.js before waitForAsyncStyles() runs
-  const preFailedLink = document.createElement("link");
-  preFailedLink.rel = "stylesheet";
-  preFailedLink.href = "/assets/index-early-err.css";
-  preFailedLink.media = "print";
-  preFailedLink.setAttribute("data-async-css", "");
-  document.head.appendChild(preFailedLink);
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "/assets/index-prefail.css";
+  link.media = "print";
+  link.setAttribute("data-async-css", "");
+  document.head.appendChild(link);
+
   try {
+    // 1. CSS fails BEFORE startup.js attaches any listeners (link.sheet stays null, no future error event)
+    link.dispatchEvent(new Event("error"));
+
+    // 2. startup.js executes afterward
     const run = new Function("window", "navigator", "document", startupScript);
     run({}, { userAgent: "Linux" }, document);
-    preFailedLink.dispatchEvent(new Event("error"));
-    expect(preFailedLink.getAttribute("data-async-css-error")).toBe("1");
-    await expect(waitForAsyncStyles(document)).resolves.toBeUndefined();
+    expect(link.hasAttribute("data-async-css-error")).toBe(false);
+    expect(link.media).toBe("print");
+
+    // 3. React bootstrap awaits async styles with bounded timeout
+    const mount = vi.fn();
+    const onReload = vi.fn();
+    const bootPromise = mountWithAsyncStyles(mount, {
+      doc: document,
+      timeoutMs: DEFAULT_ASYNC_STYLE_TIMEOUT_MS,
+      onReload,
+    });
+
+    // Still waiting at 7s (does not mount unstyled)
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(mount).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="startup-css-error"]')).toBeNull();
+
+    // Bounded timeout reached -> transitions to retryable failure UI instead of hanging forever
+    await vi.advanceTimersByTimeAsync(DEFAULT_ASYNC_STYLE_TIMEOUT_MS);
+    await bootPromise;
+
+    expect(mount).not.toHaveBeenCalled();
+    const errBox = document.querySelector('[data-testid="startup-css-error"]');
+    expect(errBox?.textContent).toContain("启动样式加载超时");
+    const reloadBtn = document.querySelector<HTMLButtonElement>('[data-testid="startup-reload"]');
+    const retryBtn = document.querySelector<HTMLButtonElement>('[data-testid="startup-retry"]');
+    expect(reloadBtn).toBeTruthy();
+    expect(retryBtn).toBeTruthy();
+
+    reloadBtn!.click();
+    expect(onReload).toHaveBeenCalledTimes(1);
+
+    // 4. Click Retry -> replaces failed <link> with a fresh <link> and restores loading state
+    retryBtn!.click();
+    expect(link.isConnected).toBe(false);
+    expect(startup.textContent).toBe("正在启动 Chat…");
+
+    const freshLink = document.head.querySelector<HTMLLinkElement>(
+      'link[rel="stylesheet"][data-async-css]',
+    );
+    expect(freshLink).toBeTruthy();
+    expect(freshLink).not.toBe(link);
+    expect(freshLink!.getAttribute("href")).toBe("/assets/index-prefail.css");
+
+    // 5. Fresh stylesheet loads -> activates media="all" and mounts React
+    freshLink!.dispatchEvent(new Event("load"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(freshLink!.media).toBe("all");
+    expect(mount).toHaveBeenCalledTimes(1);
+    freshLink?.remove();
   } finally {
-    preFailedLink.remove();
+    link.remove();
+    root.remove();
+    vi.useRealTimers();
   }
 });
 
-it("collects web-usable lazy chunks for sw.js precache while excluding desktop-only ACP and Tauri chunks", () => {
-  const assets = collectWebPrecacheAssets({
+it("immediately enters retryable failure state when resource timing reports HTTP >= 400 before startup.js", async () => {
+  const root = document.createElement("div");
+  root.id = "root";
+  const startup = document.createElement("div");
+  startup.id = "startup";
+  startup.textContent = "正在启动 Chat…";
+  root.appendChild(startup);
+  document.body.appendChild(root);
+
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "/assets/index-404.css";
+  link.media = "print";
+  link.setAttribute("data-async-css", "");
+  document.head.appendChild(link);
+
+  try {
+    const fakePerf = {
+      getEntriesByName: (name: string) =>
+        name === link.href ? [{ responseStatus: 404 }] : [],
+    } as unknown as Performance;
+
+    const mount = vi.fn();
+    await mountWithAsyncStyles(mount, {
+      doc: document,
+      timeoutMs: 60_000,
+      perf: fakePerf,
+    });
+
+    expect(mount).not.toHaveBeenCalled();
+    expect(link.getAttribute("data-async-css-error")).toBe("1");
+    expect(document.querySelector('[data-testid="startup-css-error"]')?.textContent).toContain(
+      "启动样式加载失败",
+    );
+  } finally {
+    link.remove();
+    root.remove();
+  }
+});
+
+it("auto-mounts if a very slow stylesheet finishes loading after the bounded timeout UI is shown", async () => {
+  vi.useFakeTimers();
+  const root = document.createElement("div");
+  root.id = "root";
+  const startup = document.createElement("div");
+  startup.id = "startup";
+  startup.textContent = "正在启动 Chat…";
+  root.appendChild(startup);
+  document.body.appendChild(root);
+
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "/assets/index-very-slow.css";
+  link.media = "print";
+  link.setAttribute("data-async-css", "");
+  document.head.appendChild(link);
+
+  try {
+    const mount = vi.fn();
+    const bootPromise = mountWithAsyncStyles(mount, {
+      doc: document,
+      timeoutMs: 5_000,
+    });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await bootPromise;
+    expect(mount).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="startup-css-error"]')).toBeTruthy();
+
+    // Very slow stylesheet eventually arrives -> auto-activates and mounts
+    link.dispatchEvent(new Event("load"));
+    expect(link.media).toBe("all");
+    expect(mount).toHaveBeenCalledTimes(1);
+  } finally {
+    link.remove();
+    root.remove();
+    vi.useRealTimers();
+  }
+});
+
+it("collects /sw-precache.json manifest with web-usable lazy chunks while excluding desktop-only ACP and Tauri chunks", () => {
+  const manifest = collectWebPrecacheManifest({
     "assets/index-aaa.js": {
       type: "chunk",
       fileName: "assets/index-aaa.js",
       isEntry: true,
+      imports: ["assets/react-vendor-000.js"],
       viteMetadata: { importedCss: new Set(["assets/index-aaa.css"]) },
+    },
+    "assets/react-vendor-000.js": {
+      type: "chunk",
+      fileName: "assets/react-vendor-000.js",
+      isEntry: false,
     },
     "assets/index-aaa.css": {
       type: "asset",
@@ -215,7 +355,7 @@ it("collects web-usable lazy chunks for sw.js precache while excluding desktop-o
     },
   });
 
-  expect(assets).toEqual([
+  expect(manifest.precache).toEqual([
     "/assets/AcpTurnView-ggg.css",
     "/assets/AcpTurnView-ggg.js",
     "/assets/ContactsPanel-bbb.css",
@@ -225,29 +365,44 @@ it("collects web-usable lazy chunks for sw.js precache while excluding desktop-o
     "/assets/MePanel-ccc.css",
     "/assets/MePanel-ccc.js",
     "/assets/SettingsShell-ddd.css",
+    "/assets/index-aaa.css",
+    "/assets/index-aaa.js",
+    "/assets/react-vendor-000.js",
   ]);
-  expect(assets.some((a) => /AcpWorkspaceView|core-hhh/.test(a))).toBe(false);
+  expect(manifest.precache.some((a) => /AcpWorkspaceView|core-hhh/.test(a))).toBe(false);
+  expect(manifest.assets).toContain("/assets/AcpWorkspaceView-fff.js");
+  expect(manifest.assets).toContain("/assets/ContactsPanel-bbb.css");
 });
 
-it("precaches injected lazy chunks in sw.js install and serves them offline", async () => {
-  const lazyAssets = [
-    "/assets/ContactsPanel-bbb.css",
-    "/assets/ContactsPanel-bbb.js",
-    "/assets/MePanel-ccc.css",
-  ];
-  const builtSw = injectSwPrecacheList(swScript, lazyAssets);
+it("precaches /sw-precache.json manifest atomically in sw.js install, serves lazy CSS offline, and preserves old cache on failure", async () => {
+  expect(swScript).not.toContain("PRECACHE_LAZY_ASSETS");
+  expect(swScript).toContain("/sw-precache.json");
+
+  const manifest = {
+    precache: [
+      "/assets/index-aaa.js",
+      "/assets/index-aaa.css",
+      "/assets/ContactsPanel-bbb.css",
+      "/assets/ContactsPanel-bbb.js",
+      "/assets/AcpTurnView-ggg.css",
+    ],
+    assets: [
+      "/assets/index-aaa.js",
+      "/assets/index-aaa.css",
+      "/assets/ContactsPanel-bbb.css",
+      "/assets/ContactsPanel-bbb.js",
+      "/assets/AcpTurnView-ggg.css",
+    ],
+  };
 
   const store = new Map<string, Response>([
+    ["https://chat.test/index.html", new Response("old-shell")],
     ["https://chat.test/assets/stale-old.js", new Response("stale")],
   ]);
   const fakeCache = {
     put: async (req: Request | string, res: Response) => {
       const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
       store.set(key, res);
-    },
-    add: async (url: string) => {
-      const full = new URL(url, "https://chat.test").href;
-      store.set(full, new Response(`cached:${url}`, { status: 200 }));
     },
     match: async (req: Request | string) => {
       const key = typeof req === "string" ? new URL(req, "https://chat.test").href : req.url;
@@ -271,22 +426,32 @@ it("precaches injected lazy chunks in sw.js install and serves them offline", as
   };
 
   let online = true;
+  let failUrl: string | null = "/assets/ContactsPanel-bbb.css";
   const fakeFetch = vi.fn(async (input: Request | string) => {
     if (!online) throw new TypeError("Failed to fetch");
     const url = typeof input === "string" ? input : input.url;
+    if (failUrl && url.endsWith(failUrl)) {
+      return new Response("error", { status: 500 });
+    }
     if (url.endsWith("/index.html")) {
       return new Response(
         '<script type="module" src="/assets/index-aaa.js"></script><link rel="stylesheet" href="/assets/index-aaa.css" media="print" data-async-css>',
         { status: 200 },
       );
     }
-    return new Response("ok", { status: 200 });
+    if (url.endsWith("/sw-precache.json")) {
+      return new Response(JSON.stringify(manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(`cached:${url}`, { status: 200 });
   });
 
-  const runSw = new Function("self", "caches", "fetch", "location", builtSw);
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
   runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
 
-  // Run install event
+  // 1. Failed precache asset -> preserves old shell & stale cache untouched
   let installPromise: Promise<unknown> | undefined;
   listeners.get("install")?.({
     waitUntil: (p: Promise<unknown>) => {
@@ -294,17 +459,27 @@ it("precaches injected lazy chunks in sw.js install and serves them offline", as
     },
   });
   await installPromise;
+  expect(await store.get("https://chat.test/index.html")?.text()).toBe("old-shell");
+  expect(store.has("https://chat.test/assets/stale-old.js")).toBe(true);
 
-  // Verify entry assets, startup.js, and lazy chunks are all cached while stale asset was evicted
+  // 2. All precache assets succeed -> swaps shell, caches lazy chunks, evicts stale asset
+  failUrl = null;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+
   expect(store.has("https://chat.test/assets/index-aaa.js")).toBe(true);
   expect(store.has("https://chat.test/assets/index-aaa.css")).toBe(true);
   expect(store.has("https://chat.test/startup.js")).toBe(true);
   expect(store.has("https://chat.test/assets/ContactsPanel-bbb.css")).toBe(true);
   expect(store.has("https://chat.test/assets/ContactsPanel-bbb.js")).toBe(true);
-  expect(store.has("https://chat.test/assets/MePanel-ccc.css")).toBe(true);
+  expect(store.has("https://chat.test/assets/AcpTurnView-ggg.css")).toBe(true);
   expect(store.has("https://chat.test/assets/stale-old.js")).toBe(false);
 
-  // Go offline and verify ContactsPanel CSS is served from cache
+  // 3. Offline fetch serves ContactsPanel CSS from cache
   online = false;
   let fetchResponse: Promise<Response> | undefined;
   listeners.get("fetch")?.({

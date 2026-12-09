@@ -1,12 +1,10 @@
 // Chat 最小 app-shell Service Worker（T1）：
-// network-first；安装时预缓存外壳（index + /assets/*），运行中同源 GET 继续补缓存。
+// network-first；安装时预缓存外壳（index + /sw-precache.json 清单），运行中同源 GET 继续补缓存。
 // 服务端停止/不可达时回缓存打开离线界面。/v1 API 一律不缓存（数据由 localStorage 快照兜底）。
 const CACHE = "chat-shell-v1";
-// Build-time injected by Vite plugin (web-usable lazy JS/CSS chunks; excludes desktop-only ACP chunks).
-const PRECACHE_LAZY_ASSETS = [];
 
-// 安装时抓一次 index.html，解析出构建产物地址一并缓存；
-// 否则首访的资源都早于 SW 接管，缓存是空的，离线打开会失败
+// 安装时抓一次 index.html 与 /sw-precache.json，校验所有核心资源均已成功拉取后
+// 才写入新版本壳并清理旧版过期缓存；任一核心资源拉取失败时保留可用的旧缓存不动。
 self.addEventListener("install", (e) => {
   e.waitUntil(
     (async () => {
@@ -14,21 +12,53 @@ self.addEventListener("install", (e) => {
       try {
         const res = await fetch("/index.html", { cache: "no-store" });
         if (res.ok) {
-          await Promise.all([cache.put("/index.html", res.clone()), cache.put("/", res.clone())]);
+          const indexClone = res.clone();
           const html = await res.text();
           const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
           const extras = ["/startup.js"];
-          const precache = [...new Set([...assets, ...PRECACHE_LAZY_ASSETS, ...extras])];
-          await Promise.allSettled(precache.map((u) => cache.add(u)));
-          // 资源名带内容哈希：上版缓存的 /assets/* 已经过期，清掉避免无限堆积
-          const keep = new Set(["/", "/index.html", ...precache]);
-          const reqs = await cache.keys();
-          await Promise.allSettled(
-            reqs.map((r) => (keep.has(new URL(r.url).pathname) ? null : cache.delete(r))),
-          );
+          const manifestRes = await fetch("/sw-precache.json", { cache: "no-store" });
+          if (manifestRes.ok) {
+            const manifest = await manifestRes.json();
+            const precache = Array.isArray(manifest?.precache) ? manifest.precache : [];
+            const manifestAssets = Array.isArray(manifest?.assets) ? manifest.assets : [];
+            const precacheUrls = [...new Set([...assets, ...precache, ...extras])];
+            if (precache.length > 0 && precacheUrls.length > 0) {
+              const staged = await Promise.all(
+                precacheUrls.map(async (u) => {
+                  // 内容哈希资源若已在缓存中可直接复用，避免重复拉取
+                  if (u.startsWith("/assets/") && typeof cache.match === "function") {
+                    const existing = await cache.match(u);
+                    if (existing) return { url: u, res: null };
+                  }
+                  const assetRes = await fetch(u, { cache: "no-store" });
+                  if (!assetRes.ok) {
+                    throw new Error(`Precache fetch failed for ${u}: ${assetRes.status}`);
+                  }
+                  return { url: u, res: assetRes };
+                }),
+              );
+              // 1. 先落盘所有新版本核心资源
+              await Promise.all(
+                staged
+                  .filter((entry) => entry.res !== null)
+                  .map((entry) => cache.put(entry.url, entry.res)),
+              );
+              // 2. 核心资源全部齐备后，再切换外壳 index.html 与 /
+              await Promise.all([
+                cache.put("/index.html", indexClone.clone()),
+                cache.put("/", indexClone),
+              ]);
+              // 3. 最后才清理上版过期缓存，避免新版本未齐备时清空可用旧缓存
+              const keep = new Set(["/", "/index.html", ...precacheUrls, ...manifestAssets]);
+              const reqs = await cache.keys();
+              await Promise.allSettled(
+                reqs.map((r) => (keep.has(new URL(r.url).pathname) ? null : cache.delete(r))),
+              );
+            }
+          }
         }
       } catch {
-        // 装的时候就断网：不阻塞安装，运行时缓存继续补
+        // 断网或任一核心资源拉取失败：保留现有可用旧缓存不切换，不阻塞安装
       }
       await self.skipWaiting();
     })(),

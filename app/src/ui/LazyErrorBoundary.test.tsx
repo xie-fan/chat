@@ -187,6 +187,90 @@ describe("LazyErrorBoundary", () => {
     expect(host.querySelector('[data-testid="contacts-recovered"]')?.textContent).toBe("已恢复");
   });
 
+  it("does not remove or disturb another module's in-flight stylesheet link when retrying a failed module", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const contactsCss = "/assets/ContactsPanel-404.css";
+    const settingsCss = "/assets/MePanel-inflight.css";
+    let shouldFail = true;
+
+    const failedContactsLink = document.createElement("link");
+    failedContactsLink.rel = "stylesheet";
+    failedContactsLink.href = contactsCss;
+    document.head.appendChild(failedContactsLink);
+
+    // Another module's CSS is still downloading (no .sheet yet, Vite has a load listener on it)
+    const inflightSettingsLink = document.createElement("link");
+    inflightSettingsLink.rel = "stylesheet";
+    inflightSettingsLink.href = settingsCss;
+    const settingsLoadSpy = vi.fn();
+    inflightSettingsLink.addEventListener("load", settingsLoadSpy, { once: true });
+    document.head.appendChild(inflightSettingsLink);
+
+    const appendedLinks: HTMLLinkElement[] = [];
+    const origAppend = document.head.appendChild.bind(document.head);
+    vi.spyOn(document.head, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+      if (node instanceof HTMLLinkElement && node.rel === "stylesheet") {
+        appendedLinks.push(node);
+        return node;
+      }
+      return origAppend(node);
+    });
+
+    const LazyContacts = retryableLazy(async () => {
+      if (shouldFail) {
+        throw new Error(`Unable to preload CSS for ${contactsCss}`);
+      }
+      return {
+        default: () => <div data-testid="contacts-ok">联系人已恢复</div>,
+      };
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <LazyErrorBoundary label="联系人" resetKey="contacts">
+            <Suspense fallback={null}>
+              <LazyContacts />
+            </Suspense>
+          </LazyErrorBoundary>,
+        );
+      });
+      await flush();
+      expect(host.querySelector('[data-testid="lazy-error-panel"]')).toBeTruthy();
+
+      // Retry Contacts while Settings CSS is still in-flight
+      shouldFail = false;
+      const retryBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent === "重试",
+      );
+      await act(async () => {
+        retryBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      await flush();
+
+      // Only Contacts' failed link should be replaced; Settings' in-flight link MUST remain untouched
+      expect(failedContactsLink.isConnected).toBe(false);
+      expect(inflightSettingsLink.isConnected).toBe(true);
+      expect(appendedLinks).toHaveLength(1);
+      expect(appendedLinks[0].getAttribute("href")).toBe(contactsCss);
+
+      // Contacts finishes reloading
+      await act(async () => {
+        appendedLinks[0].dispatchEvent(new Event("load"));
+      });
+      await flush();
+      expect(host.querySelector('[data-testid="contacts-ok"]')?.textContent).toBe("联系人已恢复");
+
+      // Settings' original in-flight link still delivers its load event to Vite
+      inflightSettingsLink.dispatchEvent(new Event("load"));
+      expect(settingsLoadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      failedContactsLink.remove();
+      inflightSettingsLink.remove();
+    }
+  });
+
   it("resets error state when resetKey changes", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
