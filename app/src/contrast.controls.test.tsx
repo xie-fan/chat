@@ -528,6 +528,44 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       }
     });
 
+    it("meets >= 4.5:1 for .sup-inline-badge inside resting .acp-sess-item and selected .acp-sess-item.on", () => {
+      setTheme(theme, accent);
+
+      document.body.innerHTML = `
+        <aside class="acp-side">
+          <div class="acp-session-list">
+            <div class="acp-sess-item" data-testid="acp-sess-resting">
+              <div class="muted acp-sess-cwd">
+                /workspace
+                <span class="sup-inline-badge" data-testid="acp-badge-resting">运行中</span>
+              </div>
+            </div>
+            <div class="acp-sess-item on" data-testid="acp-sess-selected">
+              <div class="muted acp-sess-cwd">
+                /workspace
+                <span class="sup-inline-badge" data-testid="acp-badge-selected">运行中</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      `;
+
+      const sideBg = parseColor(resolveCssValue("var(--bg-panel)"));
+      for (const [rowId, badgeId, label] of [
+        ["acp-sess-resting", "acp-badge-resting", "resting .acp-sess-item"],
+        ["acp-sess-selected", "acp-badge-selected", "selected .acp-sess-item.on"],
+      ] as const) {
+        const row = document.querySelector(`[data-testid="${rowId}"]`)!;
+        const rowBg = compositeOver(computedColor(row, "backgroundColor"), sideBg);
+        const badge = document.querySelector(`[data-testid="${badgeId}"]`)!;
+        const badgeBg = compositeOver(computedColor(badge, "backgroundColor"), rowBg);
+        expect(
+          contrastRatio(computedColor(badge, "color"), badgeBg),
+          `${theme}/${accent}: .sup-inline-badge inside ${label}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
+    });
+
     it("keeps .bubble.pending visually distinguishable from sent bubbles (>= 3:1 dashed outline on real .msg-scroll canvas) while maintaining >= 4.5:1 text and button contrast", () => {
       setTheme(theme, accent);
 
@@ -658,13 +696,16 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
     });
 
-    it("meets >= 4.5:1 for .sup-state-pill.tone-run inside resting and hovered .sup-task-row", () => {
+    it("meets >= 4.5:1 for .sup-state-pill (.tone-run, .tone-ok, .tone-err, .tone-warn) inside resting and hovered .sup-task-row", () => {
       setTheme(theme, accent);
 
       document.body.innerHTML = `
         <div class="sup-drawer-panel">
           <button type="button" class="sup-task-row">
             <span class="sup-state-pill tone-run">运行中</span>
+            <span class="sup-state-pill tone-ok">已完成</span>
+            <span class="sup-state-pill tone-err">失败</span>
+            <span class="sup-state-pill tone-warn">待审批</span>
           </button>
         </div>
       `;
@@ -674,27 +715,29 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
         "backgroundColor",
       );
       const row = document.querySelector(".sup-task-row")!;
-      const pill = row.querySelector(".sup-state-pill.tone-run")!;
-      const pillFg = computedColor(pill, "color");
-      const pillBgRaw = computedColor(pill, "backgroundColor");
-
-      // Resting row
       const restingRowBg = compositeOver(computedColor(row, "backgroundColor"), drawerBg);
-      const restingPillBg = compositeOver(pillBgRaw, restingRowBg);
-      expect(
-        contrastRatio(pillFg, restingPillBg),
-        `${theme}/${accent}: .sup-state-pill.tone-run (resting .sup-task-row)`,
-      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
 
-      // Hovered row (.sup-task-row:hover)
       const hoverDecls = extractRuleDeclarations(".sup-task-row:hover");
       expect(hoverDecls.background, ".sup-task-row:hover background rule must exist").toBeTruthy();
       const hoverRowBg = compositeOver(parseColor(resolveCssValue(hoverDecls.background)), drawerBg);
-      const hoverPillBg = compositeOver(pillBgRaw, hoverRowBg);
-      expect(
-        contrastRatio(pillFg, hoverPillBg),
-        `${theme}/${accent}: .sup-state-pill.tone-run (hovered .sup-task-row:hover)`,
-      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+      for (const tone of ["tone-run", "tone-ok", "tone-err", "tone-warn"] as const) {
+        const pill = row.querySelector(`.sup-state-pill.${tone}`)!;
+        const pillFg = computedColor(pill, "color");
+        const pillBgRaw = computedColor(pill, "backgroundColor");
+
+        const restingPillBg = compositeOver(pillBgRaw, restingRowBg);
+        expect(
+          contrastRatio(pillFg, restingPillBg),
+          `${theme}/${accent}: .sup-state-pill.${tone} (resting .sup-task-row)`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+
+        const hoverPillBg = compositeOver(pillBgRaw, hoverRowBg);
+        expect(
+          contrastRatio(pillFg, hoverPillBg),
+          `${theme}/${accent}: .sup-state-pill.${tone} (hovered .sup-task-row:hover)`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+      }
     });
 
     it("meets >= 4.5:1 for .acp-mini-badge.is-live and .acp-tool-kind-badge.kind-execute in resting and hovered .acp-acc-summary", () => {

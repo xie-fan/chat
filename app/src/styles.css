@@ -1977,7 +1977,6 @@ input.switch:focus-visible { outline: 2px solid var(--focus-outline); outline-of
   background: var(--accent-soft); box-shadow: none;
 }
 .conv-item.on .conv-title { color: var(--accent-fg); font-weight: 600; }
-.conv-item.on .sup-inline-badge,
 .conv-item.on .avatar:not(.self-avatar):not(.bot-avatar) {
   background: var(--bg-panel);
 }
@@ -3529,7 +3528,7 @@ button.st-nav-item.on,
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1.4;
-  background: var(--accent-soft);
+  background: var(--bg-panel);
   color: var(--accent-fg);
   border: 1px solid var(--accent-ring);
   flex-shrink: 0;
@@ -3951,9 +3950,21 @@ button.st-nav-item.on,
   color: var(--accent-fg);
   border: 1px solid var(--accent-ring);
 }
-.sup-state-pill.tone-warn { background: rgba(245, 158, 11, 0.14); color: #d97706; }
-.sup-state-pill.tone-ok { background: rgba(22, 163, 74, 0.14); color: var(--ok-fg); }
-.sup-state-pill.tone-err { background: rgba(220, 38, 38, 0.12); color: var(--danger-fg); }
+.sup-state-pill.tone-warn {
+  background: var(--bg-panel);
+  color: var(--warn-fg);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+.sup-state-pill.tone-ok {
+  background: var(--bg-panel);
+  color: var(--ok-fg);
+  border: 1px solid rgba(4, 120, 87, 0.28);
+}
+.sup-state-pill.tone-err {
+  background: var(--bg-panel);
+  color: var(--danger-fg);
+  border: 1px solid rgba(200, 30, 30, 0.28);
+}
 .sup-state-pill.tone-muted { background: var(--bg); color: var(--text-muted, var(--muted)); border: 1px solid var(--border); }
 
 .sup-state-dot {
@@ -4840,7 +4851,6 @@ button.sup-diff-ln.is-quoteable:hover {
     color: #fcd34d;
   }
   :root:not([data-theme="light"]) .sup-appr-badge,
-  :root:not([data-theme="light"]) .sup-state-pill.tone-warn,
   :root:not([data-theme="light"]) .sup-warn-text {
     color: #fcd34d;
   }
@@ -4873,7 +4883,6 @@ button.sup-diff-ln.is-quoteable:hover {
   color: #fcd34d;
 }
 :root[data-theme="dark"] .sup-appr-badge,
-:root[data-theme="dark"] .sup-state-pill.tone-warn,
 :root[data-theme="dark"] .sup-warn-text {
   color: #fcd34d;
 }
