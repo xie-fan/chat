@@ -25,6 +25,11 @@ const PRECACHE_OWNED_PATHS = new Set([
 ]);
 
 let syncInFlight = null;
+const verifiedClientVersions = new Map();
+
+function normalizeClientId(clientId) {
+  return typeof clientId === "string" && clientId.length > 0 ? clientId : null;
+}
 
 function isPrecacheOwnedRequest(request, url) {
   return request.mode === "navigate" || PRECACHE_OWNED_PATHS.has(url.pathname);
@@ -73,13 +78,37 @@ async function navigationMatchesActiveRelease(navigationResponse, activeCache, e
   }
 }
 
-async function evictStaleCaches(activeCacheName, { allowSingleClient = false } = {}) {
+async function evictStaleCaches(
+  activeCacheName,
+  { activeVersion = null, verifiedClientId = null } = {},
+) {
   if (typeof caches.keys !== "function" || typeof caches.delete !== "function") return;
-  const windowClients =
-    self.clients && typeof self.clients.matchAll === "function"
-      ? await self.clients.matchAll({ type: "window", includeUncontrolled: true })
-      : [];
-  if (allowSingleClient ? windowClients.length > 1 : windowClients.length > 0) return;
+  const normalizedVerifiedId = normalizeClientId(verifiedClientId);
+  if (normalizedVerifiedId && activeVersion) {
+    verifiedClientVersions.set(normalizedVerifiedId, activeVersion);
+  }
+  let windowClients = [];
+  if (self.clients && typeof self.clients.matchAll === "function") {
+    try {
+      windowClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    } catch {
+      return;
+    }
+  }
+  const liveIds = new Set(windowClients.map((c) => normalizeClientId(c?.id)).filter(Boolean));
+  for (const id of verifiedClientVersions.keys()) {
+    if (!liveIds.has(id) && id !== normalizedVerifiedId) {
+      verifiedClientVersions.delete(id);
+    }
+  }
+  if (windowClients.length > 0) {
+    if (!activeVersion) return;
+    const allClientsOnActiveVersion = windowClients.every((c) => {
+      const id = normalizeClientId(c?.id);
+      return Boolean(id) && verifiedClientVersions.get(id) === activeVersion;
+    });
+    if (!allClientsOnActiveVersion) return;
+  }
   const keepCaches = new Set([META_CACHE]);
   if (activeCacheName) keepCaches.add(activeCacheName);
   const allCacheKeys = await caches.keys();
@@ -284,7 +313,8 @@ async function stagePrecacheUrls(prevCache, urls) {
 // 拉取 /sw-precache.json 与 /index.html，先写入独立的版本缓存并校验齐全，
 // 再在 META_CACHE 中原子切换单一活动版本标记，最后清理旧版过期缓存；
 // 任一拉取、写入或校验失败时清理未激活的版本缓存并抛错，完全保留旧活动版本不动。
-async function runSyncPrecache({ navigationResponse = null } = {}) {
+async function runSyncPrecache({ navigationResponse = null, navigationClientId = null } = {}) {
+  const navClientId = normalizeClientId(navigationClientId);
   const manifestRes = await fetch(PRECACHE_MANIFEST_URL, { cache: "no-store" });
   if (!manifestRes.ok) {
     throw new Error(`Precache manifest fetch failed: ${manifestRes.status}`);
@@ -302,11 +332,17 @@ async function runSyncPrecache({ navigationResponse = null } = {}) {
   if (active && active.version === targetVersion) {
     const activeCache = await caches.open(active.cacheName);
     if (await hasCompleteShell(activeCache, requiredBaseUrls)) {
-      const allowSingleClient = await navigationMatchesActiveRelease(
+      const matched = await navigationMatchesActiveRelease(
         navigationResponse,
         activeCache,
       );
-      await evictStaleCaches(active.cacheName, { allowSingleClient });
+      if (!matched && navClientId) {
+        verifiedClientVersions.delete(navClientId);
+      }
+      await evictStaleCaches(active.cacheName, {
+        activeVersion: active.version,
+        verifiedClientId: matched ? navClientId : null,
+      });
       return false;
     }
   }
@@ -416,17 +452,28 @@ async function runSyncPrecache({ navigationResponse = null } = {}) {
   }
 
   // 4. 活动版本已切换后，仅清理本应用旧版本与遗留缓存（不触碰同源其他应用缓存），
-  //    且仅在确认无旧版标签页存续时执行：
-  //    - install/activate 期间只要存在任何已打开窗口就保留旧缓存（单标签未刷新仍可能运行旧版）；
-  //    - 在线 HTML 导航触发同步时，必须确认该导航实际返回了活动版本 HTML 且仅剩 <= 1 个窗口才清理。
-  const allowSingleClient = await navigationMatchesActiveRelease(navigationResponse, null, html);
-  await evictStaleCaches(stageCacheName, { allowSingleClient });
+  //    且仅在核对所有存活窗口身份均已加载活动版本（或无存活窗口）时执行：
+  //    - install/activate 期间或窗口身份未知时，只要存在存活窗口就保留旧缓存；
+  //    - 在线 HTML 导航触发同步时，必须确认该导航实际返回了活动版本 HTML 并核对 resultingClientId，
+  //      若触发更新的新标签已关闭、仅剩未刷新的旧标签，仍保留旧版缓存。
+  const matched = await navigationMatchesActiveRelease(navigationResponse, null, html);
+  if (!matched && navClientId) {
+    verifiedClientVersions.delete(navClientId);
+  }
+  await evictStaleCaches(stageCacheName, {
+    activeVersion: targetVersion,
+    verifiedClientId: matched ? navClientId : null,
+  });
   return true;
 }
 
-function syncPrecache({ navigationResponse = null } = {}) {
+function syncPrecache({ navigationResponse = null, navigationClientId = null } = {}) {
+  const navClientId = normalizeClientId(navigationClientId);
   if (!syncInFlight) {
-    syncInFlight = runSyncPrecache({ navigationResponse }).finally(() => {
+    syncInFlight = runSyncPrecache({
+      navigationResponse,
+      navigationClientId: navClientId,
+    }).finally(() => {
       syncInFlight = null;
     });
     return syncInFlight;
@@ -436,11 +483,17 @@ function syncPrecache({ navigationResponse = null } = {}) {
       const active = await readActiveRelease();
       if (active?.cacheName) {
         const activeCache = await caches.open(active.cacheName);
-        const allowSingleClient = await navigationMatchesActiveRelease(
+        const matched = await navigationMatchesActiveRelease(
           navigationResponse,
           activeCache,
         );
-        await evictStaleCaches(active.cacheName, { allowSingleClient });
+        if (!matched && navClientId) {
+          verifiedClientVersions.delete(navClientId);
+        }
+        await evictStaleCaches(active.cacheName, {
+          activeVersion: active.version,
+          verifiedClientId: matched ? navClientId : null,
+        });
       }
       return result;
     });
@@ -463,7 +516,9 @@ self.addEventListener("activate", (e) => {
   e.waitUntil(
     (async () => {
       const active = await readActiveRelease();
-      await evictStaleCaches(active?.cacheName);
+      await evictStaleCaches(active?.cacheName, {
+        activeVersion: active?.version ?? null,
+      });
       await self.clients.claim();
     })(),
   );
@@ -494,9 +549,12 @@ self.addEventListener("fetch", (e) => {
           } else if (e.request.mode === "navigate" && isHtmlResponse(res)) {
             // 普通发布仅更新资源、Critical CSS 或清单（/sw.js 字节未变）时，由清单摘要驱动后台原子更新；
             // 仅在确认是 HTML 导航响应时触发，避免访问 /sw-precache.json 等非 HTML 路径触发或污染外壳缓存。
-            // 传入导航响应副本，仅在确认窗口实际收到活动版本 HTML 后才允许在单标签下清理旧缓存。
+            // 传入导航响应副本与 resultingClientId，仅在确认所有存活窗口均已加载活动版本 HTML 后才清理旧缓存。
             const navCopy = cloneResponse(res);
-            const syncPromise = syncPrecache({ navigationResponse: navCopy }).catch(() => {});
+            const syncPromise = syncPrecache({
+              navigationResponse: navCopy,
+              navigationClientId: normalizeClientId(e.resultingClientId),
+            }).catch(() => {});
             if (typeof e.waitUntil === "function") e.waitUntil(syncPromise);
           }
           return res;

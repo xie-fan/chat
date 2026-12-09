@@ -1035,6 +1035,7 @@ it("preserves previous-version cached assets while multiple window clients are o
   const waitUntilSingle: Promise<unknown>[] = [];
   listeners.get("fetch")?.({
     request: navReq,
+    resultingClientId: "tab-2",
     respondWith: (p: Promise<Response>) => {
       navRes = p;
     },
@@ -1144,6 +1145,7 @@ it("rejects mid-deploy skew when v2 manifest arrives before v2 HTML (unchanged a
   const v2WaitUntil: Promise<unknown>[] = [];
   listeners.get("fetch")?.({
     request: navReq,
+    resultingClientId: "tab-1",
     respondWith: (p: Promise<Response>) => {
       v2NavRes = p;
     },
@@ -1323,6 +1325,7 @@ it("preserves v1 release cache during byte-changed sw.js install + activate when
   const waitUntilSingle: Promise<unknown>[] = [];
   listeners.get("fetch")?.({
     request: navReq,
+    resultingClientId: "tab-v2",
     respondWith: (p: Promise<Response>) => {
       navRes = p;
     },
@@ -1482,6 +1485,7 @@ it("preserves v1 release cache during byte-changed sw.js install + activate when
   const waitUntilReload: Promise<unknown>[] = [];
   listeners.get("fetch")?.({
     request: navReq,
+    resultingClientId: "tab-v1",
     respondWith: (p: Promise<Response>) => {
       navRes = p;
     },
@@ -1585,6 +1589,7 @@ it("preserves same-origin caches belonging to other apps during install, activat
   const waitUntilNav: Promise<unknown>[] = [];
   listeners.get("fetch")?.({
     request: navReq,
+    resultingClientId: "tab-1",
     respondWith: (p: Promise<Response>) => {
       navRes = p;
     },
@@ -1734,11 +1739,141 @@ it("preserves v1 release cache when a single-tab navigation to / still receives 
   const waitUntilFresh: Promise<unknown>[] = [];
   listeners.get("fetch")?.({
     request: navReq,
+    resultingClientId: "tab-1",
     respondWith: (p: Promise<Response>) => { freshNavRes = p; },
     waitUntil: (p: Promise<unknown>) => { waitUntilFresh.push(p); },
   });
   expect(await (await freshNavRes)?.text()).toContain("/assets/index-v2.js");
   await Promise.all(waitUntilFresh);
+
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+});
+
+it("preserves v1 release cache when the new tab that triggered v2 update closes before eviction leaving only an un-reloaded v1 tab, and when navigation client identity is unknown", async () => {
+  const v1Html =
+    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v1.js"></script></body></html>';
+  const v2Html =
+    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-v2.js"></script></body></html>';
+  const v1Manifest = {
+    version: "7777aaaa7777aaaa",
+    indexHash: createHash("sha256").update(v1Html).digest("hex"),
+    precache: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+    assets: ["/assets/index-v1.js", "/assets/ContactsPanel-v1.css"],
+  };
+  const v2Manifest = {
+    version: "8888bbbb8888bbbb",
+    indexHash: createHash("sha256").update(v2Html).digest("hex"),
+    precache: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+    assets: ["/assets/index-v2.js", "/assets/ContactsPanel-v2.css"],
+  };
+
+  let version: "v1" | "v2" = "v1";
+  let online = true;
+  let openClients = [{ id: "tab-v1" }];
+  let closeNewTabOnAssetFetch = false;
+
+  const { buckets, fakeCaches } = createMultiCacheStorage();
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn().mockResolvedValue(undefined),
+      matchAll: vi.fn(async () => openClients),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(version === "v1" ? v1Html : v2Html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(version === "v1" ? v1Manifest : v2Manifest), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (closeNewTabOnAssetFetch && pathname === "/assets/ContactsPanel-v2.css") {
+      // Simulate the new v2 tab closing while v2 precache is still staging, leaving only tab-v1 open
+      closeNewTabOnAssetFetch = false;
+      openClients = [{ id: "tab-v1" }];
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Install v1
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({ waitUntil: (p: Promise<unknown>) => { installPromise = p; } });
+  await installPromise;
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 2. Deploy v2: a new tab (tab-v2) navigates online and receives v2 HTML, then closes before eviction
+  //    leaving ONLY the un-reloaded old tab (tab-v1) open.
+  version = "v2";
+  openClients = [{ id: "tab-v1" }, { id: "tab-v2" }];
+  closeNewTabOnAssetFetch = true;
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+  let navRes: Promise<Response> | undefined;
+  const waitUntilClosedNewTab: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    resultingClientId: "tab-v2",
+    respondWith: (p: Promise<Response>) => { navRes = p; },
+    waitUntil: (p: Promise<unknown>) => { waitUntilClosedNewTab.push(p); },
+  });
+  expect(await (await navRes)?.text()).toContain("/assets/index-v2.js");
+  await Promise.all(waitUntilClosedNewTab);
+
+  // Even though only 1 window client remains (tab-v1), it is NOT tab-v2 -> v1 cache MUST be preserved
+  expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 3. Go offline -> remaining un-reloaded tab-v1 can still load its unvisited v1 lazy CSS
+  online = false;
+  let offlineCss: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: new Request("https://chat.test/assets/ContactsPanel-v1.css"),
+    respondWith: (p: Promise<Response>) => { offlineCss = p; },
+  });
+  const v1CssRes = await offlineCss;
+  expect(v1CssRes?.status).toBe(200);
+  expect(await v1CssRes?.text()).toBe("body:/assets/ContactsPanel-v1.css");
+
+  // 4. Back online: a navigation with unknown client identity (empty resultingClientId) STILL preserves v1 cache
+  online = true;
+  const waitUntilUnknownId: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    resultingClientId: "",
+    respondWith: (p: Promise<Response>) => { navRes = p; },
+    waitUntil: (p: Promise<unknown>) => { waitUntilUnknownId.push(p); },
+  });
+  await navRes;
+  await Promise.all(waitUntilUnknownId);
+  expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(true);
+
+  // 5. Once the remaining tab actually reloads to v2 with a verified resultingClientId, v1 cache is evicted
+  openClients = [{ id: "tab-v1-reloaded" }];
+  const waitUntilVerified: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    resultingClientId: "tab-v1-reloaded",
+    respondWith: (p: Promise<Response>) => { navRes = p; },
+    waitUntil: (p: Promise<unknown>) => { waitUntilVerified.push(p); },
+  });
+  await navRes;
+  await Promise.all(waitUntilVerified);
 
   expect(buckets.has(`chat-shell-release-${v1Manifest.version}`)).toBe(false);
   expect(buckets.has(`chat-shell-release-${v2Manifest.version}`)).toBe(true);
