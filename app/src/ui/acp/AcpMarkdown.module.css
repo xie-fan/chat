@@ -1,15 +1,15 @@
 
-.msg-row .bubble.is-supervisor-md .acp-md {
+.acp-md.is-supervisor-md {
   font-size: 13.5px;
   line-height: 1.6;
 }
-.msg-row .bubble.is-supervisor-md .acp-md > :first-child {
+.acp-md.is-supervisor-md > :first-child {
   margin-top: 0;
 }
-.msg-row .bubble.is-supervisor-md .acp-md > :last-child {
+.acp-md.is-supervisor-md > :last-child {
   margin-bottom: 0;
 }
-.msg-row .bubble.is-supervisor-md .acp-md table {
+.acp-md.is-supervisor-md table {
   display: block;
   max-width: 100%;
   overflow-x: auto;

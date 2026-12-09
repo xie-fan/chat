@@ -193,4 +193,28 @@ describe("AcpMarkdown", () => {
       host.remove();
     }
   });
+
+  it("applies scoped supervisor markdown styling class when variant='supervisor'", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      act(() => {
+        root.render(
+          <AcpMarkdown
+            variant="supervisor"
+            text={"| A | B |\n|---|---|\n| 1 | 2 |"}
+          />,
+        );
+      });
+      const mdRoot = host.querySelector(`.${mdStyles["acp-md"]}`);
+      expect(mdRoot).not.toBeNull();
+      expect(mdRoot?.classList.contains(mdStyles["is-supervisor-md"])).toBe(true);
+      expect(mdRoot?.querySelector("table")).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
 });

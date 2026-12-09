@@ -85,6 +85,7 @@
 }
 .conv-new-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-ring); }
 .conv-item:global(.on) .conv-title { color: var(--accent); font-weight: 600; }
+.mention-tag { color: var(--danger); font-weight: 500; margin-right: 2px; }
 @keyframes offline-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 720px) {
   .conv-list { width: 100%; flex: 1; min-height: 0; border-right: none; }

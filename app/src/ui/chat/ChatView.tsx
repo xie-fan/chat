@@ -2018,6 +2018,7 @@ export default function ChatView() {
     <main
       ref={chatView}
       className={cx("chat-view")}
+      data-drawer-host=""
       onDragOverCapture={(e) => {
         if (!isManagedFileDrag(e)) return;
         e.preventDefault();
@@ -2758,7 +2759,7 @@ export default function ChatView() {
                         ) : (
                           showText(m) &&
                             (isSupervisorMsg && !m.forwarded_from && m.mentions.length === 0 ? (
-                              <AcpMarkdown text={m.content} />
+                              <AcpMarkdown text={m.content} variant="supervisor" />
                             ) : (
                               <RichText
                                 text={m.content}

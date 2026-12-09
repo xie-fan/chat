@@ -3,10 +3,6 @@
   flex: 1; overflow-y: auto; padding: 28px 32px; background: var(--bg-canvas); position: relative; }
 .contacts h2 { margin: 0 0 16px; }
 .found { background: var(--bg); padding: 8px; border-radius: 6px; }
-.tag {
-  background: var(--warn-bg); color: var(--warn-fg); font-size: 10px;
-  padding: 1px 6px; border-radius: 4px; margin-left: 6px;
-}
 .contacts-layout { display: flex; gap: 0; align-items: stretch; }
 .contacts-main { flex: 1; min-width: 0; }
 .az-index {

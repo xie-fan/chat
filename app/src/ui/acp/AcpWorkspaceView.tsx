@@ -288,7 +288,7 @@ export default function AcpWorkspaceView() {
   );
 
   return (
-    <div className={cx("acp-shell")} data-testid="acp-local-workspace">
+    <div className={cx("acp-shell")} data-drawer-host="" data-testid="acp-local-workspace">
       <aside className={cx("acp-sidebar")}>
         <div className={cx("acp-side-head")}>
           <div>

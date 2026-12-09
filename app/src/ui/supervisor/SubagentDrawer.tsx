@@ -483,7 +483,7 @@ export default function SubagentDrawer({
 
   useEffect(() => {
     const dlg = dialogRef.current;
-    const hostEl = dlg?.closest(".chat-view, .acp-shell") as HTMLElement | null;
+    const hostEl = dlg?.closest("[data-drawer-host]") as HTMLElement | null;
     if (!hostEl) return;
     if (isWide) {
       hostEl.style.setProperty("--sup-drawer-w", effectiveDrawerCssWidth);
@@ -724,6 +724,7 @@ export default function SubagentDrawer({
       ref={dialogRef}
       {...(isWide ? {} : LIGHT_DISMISS_PROPS)}
       className={cx(`sup-drawer-dialog${isWide ? " is-docked" : ""}${resizing ? " is-resizing" : ""}`)}
+      data-sup-drawer={isWide ? "docked" : "modal"}
       style={isWide ? ({ width: effectiveDrawerCssWidth } as React.CSSProperties) : undefined}
       aria-labelledby={titleId}
       data-testid="subagent-drawer"

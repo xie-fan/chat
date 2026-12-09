@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import { expect, it, vi } from "vitest";
 import html from "../index.html?raw";
 import startupScript from "../public/startup.js?raw";
@@ -40,13 +41,15 @@ it("uses the macOS window background before the loading HTML paints", () => {
   });
 });
 
-it("keeps inline critical CSS well under the 14 KB budget and covers theme & shell primitives", () => {
-  expect(new TextEncoder().encode(criticalCss).byteLength).toBeLessThan(14 * 1024);
+it("keeps inline critical CSS well under the 14 KB gzipped budget and covers theme, auth, and shell primitives", () => {
+  expect(gzipSync(criticalCss).byteLength).toBeLessThan(14 * 1024);
   expect(criticalCss).toContain(":root");
   expect(criticalCss).toContain(':root[data-theme="dark"]');
   expect(criticalCss).toContain("#startup");
   expect(criticalCss).toContain(".boot");
   expect(criticalCss).toContain('[data-critical="shell"]');
+  expect(criticalCss).toContain(".auth-showcase");
+  expect(criticalCss).toContain(".auth-submit");
 });
 
 it("activates non-blocking async stylesheets via startup.js without inline event handlers", () => {

@@ -168,6 +168,20 @@ input.switch:focus-visible { outline: 2px solid var(--green); outline-offset: 2p
   color: var(--accent);
   border-color: var(--accent-ring);
 }
+.sup-brief-chip {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-ring);
+}
+.sup-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sup-inline-btn svg {
+  width: 13px;
+  height: 13px;
+}
 .agent-item-card code {
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;

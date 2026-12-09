@@ -263,8 +263,18 @@
   outline-offset: 2px;
   border-radius: 4px;
 }
-.acp-shell:has(.sup-drawer-dialog.is-docked[open]) {
+.acp-shell:has([data-sup-drawer="docked"][open]) {
   padding-right: var(--sup-drawer-w, min(440px, 40vw));
+}
+.chat-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.sup-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
 }
 .acp-side-head {
   display: flex;

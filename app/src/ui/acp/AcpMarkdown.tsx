@@ -10,6 +10,7 @@ const cx = bindStyles(styles);
 export interface AcpMarkdownProps {
   text: string;
   streaming?: boolean;
+  variant?: "supervisor";
   onOpenFilePath?: (ref: ParsedFileRef) => void;
 }
 
@@ -424,12 +425,14 @@ function CodeBlockCard({
 export const AcpMarkdown = memo(function AcpMarkdown({
   text,
   streaming = false,
+  variant,
   onOpenFilePath,
 }: AcpMarkdownProps) {
+  const rootClass = cx(variant === "supervisor" ? "acp-md is-supervisor-md" : "acp-md");
   const blocks = parseMarkdownBlocks(text);
   if (blocks.length === 0) {
     return streaming ? (
-      <div className={cx("acp-md")}>
+      <div className={rootClass}>
         <span className={cx("acp-md-caret")} aria-hidden="true" />
       </div>
     ) : null;
@@ -440,7 +443,7 @@ export const AcpMarkdown = memo(function AcpMarkdown({
   const caretInsideCode = lastBlock?.kind === "code" && lastBlock.unclosed;
 
   return (
-    <div className={cx("acp-md")}>
+    <div className={rootClass}>
       {blocks.map((b, idx) => {
         const isLast = idx === lastIdx;
         const showTrailingCaret = streaming && isLast && !caretInsideCode;

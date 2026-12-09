@@ -1,27 +1,5 @@
 
 
-.sup-head-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12.5px;
-  padding: 4px 10px !important;
-  width: auto !important;
-}
-
-.sup-head-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 5px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 700;
-  background: var(--accent);
-  color: #fff;
-}
 .sup-ref-row {
   display: flex;
   flex-wrap: wrap;
@@ -212,10 +190,6 @@
 }
 .sup-step-link:hover {
   text-decoration: underline;
-}
-.sup-local-appr-wrap {
-  margin: 6px 12px;
-  max-width: min(560px, calc(100% - 24px));
 }
 .sup-appr-bar {
   display: flex;
@@ -576,27 +550,7 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.sup-pill-filter {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-muted, var(--muted));
-  padding: 4px 10px;
-  min-block-size: 28px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  border-radius: 999px;
-  font-size: 12px;
-  border-color: var(--border);
-}
 .sup-tab-btn:global(.on) {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: var(--accent-ring);
-  font-weight: 600;
-}
-.sup-pill-filter:global(.on) {
   background: var(--accent-soft);
   color: var(--accent);
   border-color: var(--accent-ring);
@@ -993,12 +947,6 @@ button.sup-diff-ln.is-quoteable:hover {
   gap: 6px;
   margin-top: 2px;
 }
-.sup-quick-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
 .sup-member-chip {
   display: inline-flex;
   align-items: center;
@@ -1092,11 +1040,6 @@ button.sup-diff-ln.is-quoteable:hover {
   color: #b45309;
   font-size: 12px;
 }
-.sup-brief-chip {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: var(--accent-ring);
-}
 .sup-grant-add {
   display: flex;
   flex-direction: column;
@@ -1132,15 +1075,6 @@ button.sup-diff-ln.is-quoteable:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sup-inline-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.sup-inline-btn svg {
-  width: 13px;
-  height: 13px;
-}
 .sup-drawer-dialog button:focus:not(:focus-visible) {
   outline: none;
 }
@@ -1174,10 +1108,6 @@ button.sup-diff-ln.is-quoteable:hover {
   outline-offset: 2px;
 }
 .sup-tab-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.sup-pill-filter:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -1242,66 +1172,6 @@ button.sup-diff-ln.is-quoteable:hover {
 .sup-diff-row.is-highlight {
   background: rgba(245, 158, 11, 0.24) !important;
   outline: 1px solid rgba(245, 158, 11, 0.65);
-}
-.sup-empty-starter {
-  margin: auto;
-  max-width: 560px;
-  width: calc(100% - 24px);
-  padding: 20px 22px;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--panel, var(--bg-panel));
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.sup-empty-starter-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.sup-empty-starter-title {
-  font-size: 15px;
-  font-weight: 700;
-}
-.sup-empty-starter-sub {
-  font-size: 12.5px;
-  color: var(--text-muted, var(--muted));
-}
-.sup-empty-starter-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.sup-empty-starter-prompts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 8px;
-}
-.sup-starter-btn {
-  appearance: none;
-  text-align: left;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-.sup-starter-btn:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft, rgba(99, 102, 241, 0.06));
-}
-.sup-starter-btn strong {
-  font-size: 12.5px;
-}
-.sup-starter-btn span {
-  font-size: 11.5px;
-  color: var(--text-muted, var(--muted));
 }
 :global(.sup-fieldset) .sup-offline-banner {
   margin: 6px 0 0;
@@ -1633,9 +1503,6 @@ button.sup-diff-ln.is-quoteable:hover {
     min-block-size: 40px;
   }
   .sup-tab-btn {
-    min-block-size: 40px;
-  }
-  .sup-pill-filter {
     min-block-size: 40px;
   }
   .sup-step-link {

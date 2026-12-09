@@ -110,7 +110,6 @@
 .msg-row.mine :global(.mt) { color: var(--link-mine); }
 .bubble.mentioned { background: var(--mention-bg); border: 1px solid var(--mention-border); }
 .bubble.flash { animation: flashbg 2.2s ease; }
-.mention-tag { color: var(--danger); font-weight: 500; margin-right: 2px; }
 
 .search-panel {
   border-bottom: 1px solid var(--line); background: var(--panel);
@@ -686,8 +685,93 @@ button:global(.icon-btn).chat-head-btn { flex: 0 0 auto; width: auto; height: 32
   outline-offset: 2px;
   border-radius: 4px;
 }
-.chat-view:has(.sup-drawer-dialog.is-docked[open]) {
+.chat-view:has([data-sup-drawer="docked"][open]) {
   padding-right: var(--sup-drawer-w, min(440px, 40vw));
+}
+.sup-head-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  padding: 4px 10px !important;
+  width: auto !important;
+}
+.sup-head-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--accent);
+  color: #fff;
+}
+.sup-local-appr-wrap {
+  margin: 6px 12px;
+  max-width: min(560px, calc(100% - 24px));
+}
+.sup-empty-starter {
+  margin: auto;
+  max-width: 560px;
+  width: calc(100% - 24px);
+  padding: 20px 22px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--panel, var(--bg-panel));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sup-empty-starter-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sup-empty-starter-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+.sup-empty-starter-sub {
+  font-size: 12.5px;
+  color: var(--text-muted, var(--muted));
+}
+.sup-empty-starter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sup-empty-starter-prompts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+.sup-starter-btn {
+  appearance: none;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.sup-starter-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(99, 102, 241, 0.06));
+}
+.sup-starter-btn strong {
+  font-size: 12.5px;
+}
+.sup-starter-btn span {
+  font-size: 11.5px;
+  color: var(--text-muted, var(--muted));
 }
 .chat-head .chat-title {
   overflow: hidden;
