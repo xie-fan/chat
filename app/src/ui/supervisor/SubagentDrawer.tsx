@@ -5,7 +5,6 @@ import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
   compareRfc3339,
-  compareTurnSnapshots,
   getActiveSubagentRunId,
   getLegacyApprovalEpoch,
   getState,
@@ -403,34 +402,27 @@ export default function SubagentDrawer({
       {
         seq: number;
         status: SubagentRunView["status"];
-        updatedAt: string;
         attemptIndex: number | null;
-        turns: AcpTurn[];
       }
     >
   >(new Map());
   const mountedRef = useRef(true);
 
-  const recordLegacyDetailCommit = useCallback(
-    (runId: string, run: SubagentRunView, turns: AcpTurn[]) => {
-      if (
-        (run.status_rev != null && Number.isFinite(run.status_rev)) ||
-        !isSubagentActive(run.status)
-      ) {
-        lastLegacyDetailByRunRef.current.delete(runId);
-        return;
-      }
-      legacyDetailCommitSeqRef.current += 1;
-      lastLegacyDetailByRunRef.current.set(runId, {
-        seq: legacyDetailCommitSeqRef.current,
-        status: run.status,
-        updatedAt: run.updated_at || run.started_at,
-        attemptIndex: latestSubagentAttemptIndex(run),
-        turns,
-      });
-    },
-    [],
-  );
+  const recordLegacyDetailCommit = useCallback((runId: string, run: SubagentRunView) => {
+    if (
+      (run.status_rev != null && Number.isFinite(run.status_rev)) ||
+      !isSubagentActive(run.status)
+    ) {
+      lastLegacyDetailByRunRef.current.delete(runId);
+      return;
+    }
+    legacyDetailCommitSeqRef.current += 1;
+    lastLegacyDetailByRunRef.current.set(runId, {
+      seq: legacyDetailCommitSeqRef.current,
+      status: run.status,
+      attemptIndex: latestSubagentAttemptIndex(run),
+    });
+  }, []);
 
   const clearReconcileRetryTimer = useCallback((runId?: string) => {
     if (runId !== undefined) {
@@ -534,38 +526,16 @@ export default function SubagentDrawer({
             setState((cur) => ({
               subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
             }));
-            recordLegacyDetailCommit(runId, detail.run, detailTurns);
+            recordLegacyDetailCommit(runId, detail.run);
           } else {
-            const prevCommit = lastLegacyDetailByRunRef.current.get(runId);
-            const prevCommitMatchesCurrent =
-              prevCommit !== undefined &&
-              prevCommit.seq > startDetailCommitSeq &&
-              prevCommit.status === "running" &&
-              (prevCommit.attemptIndex === null ||
-                detailAttempt === null ||
-                prevCommit.attemptIndex === detailAttempt) &&
-              (prevCommit.updatedAt && currentUpdatedAt
-                ? compareRfc3339(prevCommit.updatedAt, currentUpdatedAt) === 0
-                : prevCommit.updatedAt === currentUpdatedAt);
-            if (
-              prevCommitMatchesCurrent &&
-              compareTurnSnapshots(detailTurns, prevCommit.turns) > 0
-            ) {
-              noteLiveSubagentTimestamp(runId, currentUpdatedAt);
-              noteLegacyApprovalFloor(runId, currentUpdatedAt);
-              setState((cur) => ({
-                subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
-              }));
-              recordLegacyDetailCommit(runId, detail.run, detailTurns);
-            } else {
-              // currentRun is running on the same attempt with a different updated_at
-              // (forward advance or NTP clock rollback). Do not overwrite currentRun directly
-              // (preserving #4853801122 if detail.run was stale), and schedule one authoritative
-              // follow-up reconcile with observedUpdatedAt = currentUpdatedAt so that if the host
-              // genuinely entered a new waiting_approval whose WS frame was dropped (#4853904875),
-              // the drawer settles cleanly on "待审批".
-              reconcilePendingRef.current.set(runId, true);
-            }
+            // currentRun is running on the same attempt with a different updated_at
+            // (forward advance or NTP clock rollback). Because legacy subagent_detail
+            // reads run and turns in separate SQLite queries, never arbitrate status
+            // by turns; preserve currentRun (preserving #4853801122 / #4854058774) and
+            // schedule one sequential follow-up reconcile with observedUpdatedAt =
+            // currentUpdatedAt so that if the host genuinely entered a new
+            // waiting_approval (#4853904875), the drawer settles cleanly on "待审批".
+            reconcilePendingRef.current.set(runId, true);
           }
         } else {
           const prevCommit = lastLegacyDetailByRunRef.current.get(runId);
@@ -588,32 +558,16 @@ export default function SubagentDrawer({
             (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
             (currentAttempt === null || detailAttempt === null || currentAttempt === detailAttempt);
           if (hasOverlappingContradiction) {
-            const turnsCmp = compareTurnSnapshots(detailTurns, prevCommit.turns);
-            if (turnsCmp > 0) {
-              if (detail.run.status === "waiting_approval" && currentRun.status === "running") {
-                noteLiveSubagentTimestamp(runId, currentUpdatedAt);
-                noteLegacyApprovalFloor(runId, currentUpdatedAt);
-                setState((cur) => ({
-                  subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], {
-                    live: true,
-                  }),
-                }));
-              } else {
-                upsertRuns([detail.run], { legacyApprovalEpoch });
-              }
-              recordLegacyDetailCommit(runId, detail.run, detailTurns);
-            } else if (turnsCmp === 0) {
-              // Overlapping legacy HTTP detail responses contradicted each other with
-              // equivalent turns (e.g. delayed reconcile "running" vs newer manual refresh
-              // "waiting_approval" on the same epoch). Keep current state and run one
-              // authoritative follow-up reconcile after both requests have settled.
-              reconcilePendingRef.current.set(runId, true);
-            }
-            // When turnsCmp < 0, prevCommit strictly dominates detail.turns -> skip overwrite.
+            // Overlapping legacy HTTP detail responses contradicted each other
+            // (running vs waiting_approval on the same attempt). Because legacy
+            // subagent_detail reads run and turns in separate SQLite queries, never
+            // arbitrate status by turns; preserve current status and run one
+            // sequential follow-up reconcile after both requests settle.
+            reconcilePendingRef.current.set(runId, true);
           } else {
             upsertRuns([detail.run], { legacyApprovalEpoch });
             if (!supersededByNewerEpoch) {
-              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+              recordLegacyDetailCommit(runId, detail.run);
             }
           }
         }
@@ -729,24 +683,12 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           let needConflictReconcile = false;
           if (hasOverlappingContradiction) {
-            const turnsCmp = compareTurnSnapshots(detailTurns, prevCommit.turns);
-            if (turnsCmp > 0) {
-              if (detail.run.status === "waiting_approval" && curBefore.status === "running") {
-                const curUpdatedAt = curBefore.updated_at || curBefore.started_at;
-                noteLiveSubagentTimestamp(runId, curUpdatedAt);
-                noteLegacyApprovalFloor(runId, curUpdatedAt);
-                setState((cur) => ({
-                  subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], {
-                    live: true,
-                  }),
-                }));
-              } else {
-                upsertRuns([detail.run], { legacyApprovalEpoch });
-              }
-              recordLegacyDetailCommit(runId, detail.run, detailTurns);
-            } else if (turnsCmp === 0) {
-              needConflictReconcile = true;
-            }
+            // Overlapping legacy HTTP detail responses contradicted each other
+            // (running vs waiting_approval on the same attempt). Because legacy
+            // subagent_detail reads run and turns in separate SQLite queries, never
+            // arbitrate status by turns; preserve current status and run one
+            // sequential follow-up reconcile after both requests settle.
+            needConflictReconcile = true;
           } else {
             const resolvedAmbiguity =
               !isSubagentActive(detail.run.status) ||
@@ -758,7 +700,7 @@ export default function SubagentDrawer({
             }
             upsertRuns([detail.run], { legacyApprovalEpoch });
             if (!supersededByNewerEpoch) {
-              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+              recordLegacyDetailCommit(runId, detail.run);
             }
           }
           setSubagentTurnsDetail(runId, detailTurns, { requestGen: reqGen });

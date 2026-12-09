@@ -5036,11 +5036,10 @@ describe("bounded eviction caps", () => {
       //      via manual refresh + WS. Then the same attempt enters a NEW waiting_approval
       //      whose WS frame is dropped, and the earlier reconcile finally executes on the
       //      host now and returns waiting_approval(t1).
-      //      - When turns are equivalent: Case A keeps currentRun and schedules ONE
-      //        follow-up reconcile (with observedUpdatedAt = t_rollback), which confirms
+      //      - Regardless of turns, Case A never arbitrates status by turns: it keeps
+      //        currentRun, merges any new turns, and schedules ONE sequential follow-up
+      //        reconcile (with observedUpdatedAt = t_rollback), which confirms
       //        waiting_approval(t1) and transitions the drawer to "待审批".
-      //      - When detail.turns already contains a newer permission turn: Case A commits
-      //        "待审批" immediately with 0 extra follow-up fetches.
       for (const [caseTag, tRollback, withNewerPermTurn] of [
         ["mid-same-turns", tRollbackMid, false],
         ["severe-same-turns", tRollbackSevere, false],
@@ -5180,8 +5179,7 @@ describe("bounded eviction caps", () => {
           await Promise.resolve();
         });
 
-        const expectedExtraFetches = withNewerPermTurn ? 0 : 1;
-        expect(detailSpy.mock.calls.length).toBe(callsBeforeEarlierResolve + expectedExtraFetches);
+        expect(detailSpy.mock.calls.length).toBe(callsBeforeEarlierResolve + 1);
         expect(getState().subagentRuns.find((r) => r.id === droppedWsRunId)?.status).toBe(
           "waiting_approval",
         );
@@ -5194,16 +5192,20 @@ describe("bounded eviction caps", () => {
 
       // 32. PR #48 issue comment #7539698091 (Codex P2) — Overlapping legacy HTTP detail
       //     contradiction on the SAME approval epoch (no new WS push yet):
+      //     Because legacy host subagent_detail reads run and turns in separate SQLite
+      //     queries, status is never arbitrated by turns; every overlapping contradiction
+      //     preserves the current status, merges turns, and schedules ONE sequential
+      //     follow-up reconcile to settle on authoritative SQLite state:
       //     (a) Order 1 (manual refresh waiting_approval resolves FIRST, stale reconcile running
       //         resolves SECOND, equivalent turns): must NOT regress to "运行中"; triggers one
       //         follow-up reconcile confirming "待审批".
       //     (b) Order 1 with newer permission turn on manual refresh: stays "待审批" with the
-      //         permission turn intact and needs 0 extra follow-up fetches.
+      //         permission turn intact after one settling follow-up reconcile.
       //     (c) Order 2 (stale reconcile running resolves FIRST, manual refresh waiting_approval
       //         resolves SECOND, equivalent turns): triggers one follow-up reconcile and
       //         converges to "待审批" instead of staying stuck on "运行中".
-      //     (d) Order 2 with newer permission turn on manual refresh: immediately commits
-      //         "待审批" with the permission turn and needs 0 extra follow-up fetches.
+      //     (d) Order 2 with newer permission turn on manual refresh: merges the permission turn,
+      //         triggers one follow-up reconcile, and settles on "待审批".
       //     (e) Order 1 where host truly resumed running(t4) with equivalent turns: follow-up
       //         reconcile confirms "运行中".
       for (const variant of [
@@ -5382,8 +5384,7 @@ describe("bounded eviction caps", () => {
           expect(host.textContent).toContain("运行中");
           expect(host.textContent).not.toContain("待审批");
         } else {
-          const expectedExtraFetches = variant.includes("newer-turn") ? 0 : 1;
-          expect(detailSpy.mock.calls.length).toBe(callsBeforeResolutions + expectedExtraFetches);
+          expect(detailSpy.mock.calls.length).toBe(callsBeforeResolutions + 1);
           expect(getState().subagentRuns.find((r) => r.id === conflictRunId)?.status).toBe(
             "waiting_approval",
           );
@@ -5398,6 +5399,186 @@ describe("bounded eviction caps", () => {
             expect(host.textContent).toContain(`second approval prompt (${variant})`);
           }
         }
+      }
+
+      // 33. Devin #4854058774 — Legacy host subagent_detail reads run and turns in two
+      //     separate SQLite queries (not a single transaction). Manual refresh starts
+      //     while waiting_approval and reads run.status = "waiting_approval" (t1) before
+      //     approval succeeds. Approval then succeeds: WS resume frame running(t3) triggers
+      //     reconcileLegacyApproval, which returns FIRST with running(t3) and earlier turns
+      //     ([turn1]). Afterward, the manual refresh completes its second query and returns
+      //     the stale run.status = "waiting_approval" (t1) alongside newer post-resume turns
+      //     ([turn1, resumedTurn]). Drawer MUST NOT trust the newer turns to revert status
+      //     back to "待审批": it stays "运行中", preserves the post-resume turn, triggers one
+      //     sequential follow-up reconcile confirming "运行中", and never reverts to "待审批".
+      {
+        const splitReadRunId = "run-legacy-split-read-4854058774";
+        const srRunningT2 = makeLegacyRun(splitReadRunId, "running", t2);
+        const srWaitingT1 = makeLegacyRun(splitReadRunId, "waiting_approval", t1);
+        const srRunningT3 = makeLegacyRun(splitReadRunId, "running", t3);
+        const srTurn1: AcpTurn = {
+          ...makeTurn(splitReadRunId, 1),
+          updated_at: t1,
+        };
+        const srPostResumeTurn: AcpTurn = {
+          ...makeTurn(splitReadRunId, 2),
+          payload: { text: "post-resume output read by manual refresh (#4854058774)" },
+          updated_at: t3,
+        };
+
+        listSpy.mockResolvedValue({ host_online: true, runs: [srRunningT2] });
+        detailSpy.mockResolvedValue({
+          run: srRunningT2,
+          turns: [srTurn1],
+        });
+        await act(async () => {
+          root.render(
+            <SubagentDrawer
+              supervisor={supervisorProp}
+              conversationId="conv-legacy"
+              hostId="host-legacy-1"
+              initialRunId={splitReadRunId}
+              onClose={() => {}}
+            />,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        // Establish legacyApprovalFloor(t2, epoch=E) on waiting_approval(t1)
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, splitReadRunId, {
+              kind: "run_status",
+              run: srRunningT2,
+            }),
+          );
+          setState((s) =>
+            applySubagentStreamEvent(s, splitReadRunId, {
+              kind: "run_status",
+              run: srWaitingT1,
+            }),
+          );
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === splitReadRunId)?.status).toBe(
+          "waiting_approval",
+        );
+
+        let resolveManualRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const manualRefreshPromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveManualRefresh = resolve;
+        });
+        let resolveResumeReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const resumeReconcilePromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveResumeReconcile = resolve;
+        });
+        let resolveSettlingReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const settlingReconcilePromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveSettlingReconcile = resolve;
+        });
+
+        detailSpy
+          .mockReturnValueOnce(manualRefreshPromise)
+          .mockReturnValueOnce(resumeReconcilePromise)
+          .mockReturnValueOnce(settlingReconcilePromise);
+
+        // Step 1: User clicks manual refresh while waiting_approval (host query 1 reads waiting_approval)
+        const srRefreshBtn = host.querySelector(
+          'button[aria-label="刷新"]',
+        ) as HTMLButtonElement | null;
+        expect(srRefreshBtn).not.toBeNull();
+        await act(async () => {
+          srRefreshBtn!.click();
+          await Promise.resolve();
+        });
+
+        // Step 2: Approval succeeds -> WS resume frame running(t3) triggers reconcileLegacyApproval
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, splitReadRunId, {
+              kind: "run_status",
+              run: srRunningT3,
+            }),
+          );
+          await Promise.resolve();
+        });
+
+        // Step 3: Resume reconcile returns FIRST with running(t3) + earlier turns ([srTurn1])
+        await act(async () => {
+          resolveResumeReconcile({
+            run: srRunningT3,
+            turns: [srTurn1],
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === splitReadRunId)?.status).toBe(
+          "running",
+        );
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).not.toContain("待审批");
+
+        // Step 4: Post-resume output arrives on host (and via WS turn frame); manual refresh
+        //         finishes query 2 and returns stale waiting_approval(t1) + newer post-resume turn.
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, splitReadRunId, {
+              kind: "turn",
+              turn: srPostResumeTurn,
+            }),
+          );
+          await Promise.resolve();
+        });
+        const callsBeforeManualResolve = detailSpy.mock.calls.length;
+        await act(async () => {
+          resolveManualRefresh({
+            run: srWaitingT1,
+            turns: [srTurn1, srPostResumeTurn],
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        // Immediately after manual refresh resolves (even before settling reconcile returns),
+        // drawer MUST stay "运行中" (never revert to "待审批") and trigger one settling reconcile.
+        expect(detailSpy.mock.calls.length).toBe(callsBeforeManualResolve + 1);
+        expect(getState().subagentRuns.find((r) => r.id === splitReadRunId)?.status).toBe(
+          "running",
+        );
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).not.toContain("待审批");
+        expect(host.textContent).toContain(
+          "post-resume output read by manual refresh (#4854058774)",
+        );
+
+        // Step 5: Sequential settling reconcile resolves with authoritative running(t3)
+        await act(async () => {
+          resolveSettlingReconcile({
+            run: srRunningT3,
+            turns: [srTurn1, srPostResumeTurn],
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(detailSpy.mock.calls.length).toBe(callsBeforeManualResolve + 1);
+        expect(getState().subagentRuns.find((r) => r.id === splitReadRunId)?.status).toBe(
+          "running",
+        );
+        expect(host.textContent).toContain("运行中");
+        expect(host.textContent).not.toContain("待审批");
+        expect(host.textContent).toContain(
+          "post-resume output read by manual refresh (#4854058774)",
+        );
       }
     } finally {
       await act(async () => {
