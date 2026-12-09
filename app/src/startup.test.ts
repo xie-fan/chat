@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -515,9 +516,17 @@ it("collects /sw-precache.json manifest with web-usable lazy chunks while exclud
     { extraInputs: ["startup-v1"] },
   );
   expect(withCriticalV1.version).toMatch(/^[0-9a-f]{16}$/);
+  expect(withCriticalV1.indexHash).toBe(
+    createHash("sha256").update("<style>:root{--bg:#fff}</style>").digest("hex"),
+  );
+  expect(withCriticalV2.indexHash).toBe(
+    createHash("sha256").update("<style>:root{--bg:#f8fafc}</style>").digest("hex"),
+  );
   expect(withCriticalV1Again.version).toBe(withCriticalV1.version);
+  expect(withCriticalV1Again.indexHash).toBe(withCriticalV1.indexHash);
   expect(withAssetHashV2.version).not.toBe(withCriticalV1.version);
   expect(withCriticalV2.version).not.toBe(withCriticalV1.version);
+  expect(withCriticalV2.indexHash).not.toBe(withCriticalV1.indexHash);
   expect(withStartupV2.version).not.toBe(withCriticalV2.version);
 });
 
@@ -1038,4 +1047,126 @@ it("preserves previous-version cached assets while multiple window clients are o
 
   expect(buckets.has("chat-shell-release-1111aaaa1111aaaa")).toBe(false);
   expect(buckets.get("chat-shell-release-2222bbbb2222bbbb")?.has("https://chat.test/assets/ContactsPanel-v2.css")).toBe(true);
+});
+
+it("rejects mid-deploy skew when v2 manifest arrives before v2 HTML (unchanged asset URLs, updated Critical CSS), then commits v2 once HTML matches indexHash", async () => {
+  const v1Html =
+    '<!doctype html><html><head><style>:root{--bg:#ffffff}</style></head><body><div id="root"></div><script type="module" src="/assets/index-same.js"></script></body></html>';
+  const v2Html =
+    '<!doctype html><html><head><style>:root{--bg:#f8fafc}</style></head><body><div id="root"></div><script type="module" src="/assets/index-same.js"></script></body></html>';
+  const v1Manifest = {
+    version: "1111cccc1111cccc",
+    indexHash: createHash("sha256").update(v1Html).digest("hex"),
+    precache: ["/assets/index-same.js"],
+    assets: ["/assets/index-same.js"],
+  };
+  const v2Manifest = {
+    version: "2222dddd2222dddd",
+    indexHash: createHash("sha256").update(v2Html).digest("hex"),
+    precache: ["/assets/index-same.js"],
+    assets: ["/assets/index-same.js"],
+  };
+
+  let servedManifest = v1Manifest;
+  let servedHtml = v1Html;
+  let online = true;
+
+  const { buckets, fakeCaches } = createMultiCacheStorage();
+  const listeners = new Map<string, (e: unknown) => void>();
+  const fakeSelf = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    skipWaiting: vi.fn().mockResolvedValue(undefined),
+    clients: {
+      claim: vi.fn().mockResolvedValue(undefined),
+      matchAll: vi.fn().mockResolvedValue([{ id: "tab-1" }]),
+    },
+  };
+
+  const fakeFetch = vi.fn(async (input: Request | string) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    const url = typeof input === "string" ? input : input.url;
+    const pathname = new URL(url, "https://chat.test").pathname;
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(servedHtml, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    if (pathname === "/sw-precache.json") {
+      return new Response(JSON.stringify(servedManifest), {
+        status: 200,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    return new Response(`body:${pathname}`, { status: 200 });
+  });
+
+  const runSw = new Function("self", "caches", "fetch", "location", swScript);
+  runSw(fakeSelf, fakeCaches, fakeFetch, new URL("https://chat.test/"));
+
+  // 1. Install v1
+  let installPromise: Promise<unknown> | undefined;
+  listeners.get("install")?.({
+    waitUntil: (p: Promise<unknown>) => {
+      installPromise = p;
+    },
+  });
+  await installPromise;
+  expect(buckets.has("chat-shell-release-1111cccc1111cccc")).toBe(true);
+
+  // 2. Mid-deploy skew: v2 manifest is live, but /index.html still returns v1 HTML (same asset URLs)
+  servedManifest = v2Manifest;
+  servedHtml = v1Html;
+  const navReq = new Request("https://chat.test/");
+  Object.defineProperty(navReq, "mode", { value: "navigate" });
+
+  let skewNavRes: Promise<Response> | undefined;
+  const skewWaitUntil: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      skewNavRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      skewWaitUntil.push(p);
+    },
+  });
+  await skewNavRes;
+  await Promise.all(skewWaitUntil);
+
+  // Must NOT commit v1 HTML under v2 version; v1 stays active
+  expect(buckets.has("chat-shell-release-2222dddd2222dddd")).toBe(false);
+  expect(buckets.has("chat-shell-release-1111cccc1111cccc")).toBe(true);
+
+  // 3. v2 /index.html finishes rolling out -> next online navigation commits v2 cleanly
+  servedHtml = v2Html;
+  let v2NavRes: Promise<Response> | undefined;
+  const v2WaitUntil: Promise<unknown>[] = [];
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      v2NavRes = p;
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      v2WaitUntil.push(p);
+    },
+  });
+  await v2NavRes;
+  await Promise.all(v2WaitUntil);
+
+  expect(buckets.has("chat-shell-release-2222dddd2222dddd")).toBe(true);
+  expect(buckets.has("chat-shell-release-1111cccc1111cccc")).toBe(false);
+
+  // 4. Offline navigation serves v2 HTML with updated Critical CSS
+  online = false;
+  let offlineRes: Promise<Response> | undefined;
+  listeners.get("fetch")?.({
+    request: navReq,
+    respondWith: (p: Promise<Response>) => {
+      offlineRes = p;
+    },
+  });
+  const body = await (await offlineRes)?.text();
+  expect(body).toContain("--bg:#f8fafc");
+  expect(body).not.toContain("--bg:#ffffff");
 });

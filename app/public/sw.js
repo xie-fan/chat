@@ -88,6 +88,21 @@ function hashString(str) {
   return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
 }
 
+async function sha256Hex(str) {
+  if (
+    typeof crypto !== "undefined" &&
+    crypto &&
+    crypto.subtle &&
+    typeof crypto.subtle.digest === "function" &&
+    typeof TextEncoder === "function"
+  ) {
+    const bytes = new TextEncoder().encode(str);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return null;
+}
+
 function manifestVersionKey(manifest, precache, manifestAssets) {
   if (typeof manifest?.version === "string" && manifest.version.length > 0) {
     return manifest.version;
@@ -271,6 +286,17 @@ async function runSyncPrecache() {
   const html = await res.text();
   if (!isHtmlAppShell(res, html)) {
     throw new Error("Precache index.html is not a valid HTML app shell");
+  }
+  if (typeof manifest?.indexHash === "string" && manifest.indexHash.length > 0) {
+    const expectedHash = manifest.indexHash.toLowerCase();
+    const actualHash = await sha256Hex(html);
+    if (
+      actualHash &&
+      actualHash !== expectedHash &&
+      !(expectedHash.length < actualHash.length && actualHash.startsWith(expectedHash))
+    ) {
+      throw new Error("Precache manifest indexHash does not match index.html");
+    }
   }
   const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
   if (manifestAssets.length > 0 && assets.some((a) => !manifestAssets.includes(a))) {

@@ -23,6 +23,7 @@ export type BundleItemLike = BundleChunkLike | BundleAssetLike;
 
 export interface SwPrecacheManifest {
   version: string;
+  indexHash?: string;
   precache: string[];
   assets: string[];
 }
@@ -116,13 +117,15 @@ export function collectWebPrecacheManifest(
 
   const digest = createHash("sha256");
   digest.update(JSON.stringify({ precache: sortedPrecache, assets: sortedAssets }));
+  let indexHash: string | undefined;
   const indexAsset = bundle["index.html"];
   if (indexAsset && indexAsset.type === "asset" && indexAsset.source !== undefined) {
-    digest.update(
+    const indexBytes =
       typeof indexAsset.source === "string"
-        ? indexAsset.source
-        : Buffer.from(indexAsset.source),
-    );
+        ? Buffer.from(indexAsset.source, "utf8")
+        : Buffer.from(indexAsset.source);
+    digest.update(indexBytes);
+    indexHash = createHash("sha256").update(indexBytes).digest("hex");
   }
   if (options.publicDir) {
     const startupPath = resolve(options.publicDir, "startup.js");
@@ -137,6 +140,7 @@ export function collectWebPrecacheManifest(
 
   return {
     version,
+    ...(indexHash ? { indexHash } : {}),
     precache: sortedPrecache,
     assets: sortedAssets,
   };
