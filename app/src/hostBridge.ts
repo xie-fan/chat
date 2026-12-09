@@ -1,4 +1,4 @@
-import { isDesktopShell } from "./api";
+import { acp, hostControlApi, isDesktopShell, supervisors } from "./api";
 import type {
   AcpDirListing,
   AcpHostFileContent,
@@ -326,3 +326,166 @@ export const hostBridge = {
   replyDirectPermission: (reqId: string, optionId: string) =>
     invoke<void>("host_direct_permission_reply", { reqId, optionId }),
 };
+
+export interface HostControlTarget {
+  hostId: string;
+  isLocal: boolean;
+  supervisorBotId?: string;
+}
+
+/**
+ * 统一的宿主控制面传输适配器：
+ * - 当目标宿主就是当前桌面端本机宿主（`isLocal === true` 且处于桌面壳）时，直走 Tauri IPC (`hostBridge`)；
+ * - 否则（Web / Android / 跨机控制其它在线宿主），走服务端 REST -> WebSocket Live RPC (`hostControlApi` / `acp` / `supervisors`)。
+ */
+export function createHostControl(target: HostControlTarget) {
+  const useLocal = target.isLocal && isDesktopShell();
+  const { hostId, supervisorBotId } = target;
+
+  return {
+    isLocal: useLocal,
+    hostId,
+
+    listDir: (path = ""): Promise<AcpDirListing> =>
+      useLocal ? hostBridge.listDir(path) : acp.listDirs(hostId, path),
+
+    getSupervisorConfig: (): Promise<SupervisorLocalConfig> =>
+      useLocal
+        ? hostBridge.getSupervisorConfig()
+        : hostControlApi.getSupervisorConfig(hostId),
+    setSupervisorConfig: (config: SupervisorLocalConfig): Promise<SupervisorLocalConfig> =>
+      useLocal
+        ? hostBridge.setSupervisorConfig(config)
+        : hostControlApi.setSupervisorConfig(hostId, config),
+
+    listAgents: (): Promise<LocalAgent[]> =>
+      useLocal ? hostBridge.listAgents() : hostControlApi.listAgents(hostId),
+    upsertAgent: (
+      agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
+    ): Promise<LocalAgent> =>
+      useLocal ? hostBridge.upsertAgent(agent) : hostControlApi.upsertAgent(hostId, agent),
+    deleteAgent: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteAgent(id) : hostControlApi.deleteAgent(hostId, id),
+    probeAgent: (args: {
+      agentId?: string;
+      preset: string;
+      cmd: string;
+      env?: Record<string, string>;
+    }): Promise<ProbedAgentResult> => {
+      if (useLocal) {
+        return hostBridge.probeAgent({
+          preset: args.preset,
+          cmd: args.cmd,
+          env: args.env,
+        });
+      }
+      if (!args.agentId) {
+        return Promise.reject(new Error("远端探测需要先保存 Agent 后再点击探测模型"));
+      }
+      return hostControlApi.probeAgent(hostId, args.agentId);
+    },
+
+    listModelProfiles: (): Promise<ModelProfile[]> =>
+      useLocal ? hostBridge.listModelProfiles() : hostControlApi.listModelProfiles(hostId),
+    upsertModelProfile: (profile: {
+      id?: string;
+      name: string;
+      description?: string;
+      agent_id: string;
+      model: string;
+      thinking_level: string;
+    }): Promise<ModelProfile> =>
+      useLocal
+        ? hostBridge.upsertModelProfile(profile)
+        : hostControlApi.upsertModelProfile(hostId, profile),
+    deleteModelProfile: (id: string): Promise<void> =>
+      useLocal
+        ? hostBridge.deleteModelProfile(id)
+        : hostControlApi.deleteModelProfile(hostId, id),
+
+    listIdentities: (): Promise<SubagentIdentity[]> =>
+      useLocal ? hostBridge.listIdentities() : hostControlApi.listIdentities(hostId),
+    upsertIdentity: (
+      identity: Partial<SubagentIdentity> & {
+        name: string;
+        profiles: IdentityProfileBinding[];
+        permission_policy: AcpPermissionPolicy;
+        mode: "read" | "write";
+      },
+    ): Promise<SubagentIdentity> =>
+      useLocal
+        ? hostBridge.upsertIdentity(identity)
+        : hostControlApi.upsertIdentity(hostId, identity),
+    deleteIdentity: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteIdentity(id) : hostControlApi.deleteIdentity(hostId, id),
+
+    listScanRoots: (): Promise<ScanRoot[]> =>
+      useLocal ? hostBridge.listScanRoots() : hostControlApi.listScanRoots(hostId),
+    upsertScanRoot: (root: { id?: string; path: string; label?: string }): Promise<ScanRoot> =>
+      useLocal ? hostBridge.upsertScanRoot(root) : hostControlApi.upsertScanRoot(hostId, root),
+    deleteScanRoot: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteScanRoot(id) : hostControlApi.deleteScanRoot(hostId, id),
+
+    listProjects: (): Promise<LocalProject[]> =>
+      useLocal ? hostBridge.listProjects() : hostControlApi.listProjects(hostId),
+    upsertProject: (project: {
+      id?: string;
+      name: string;
+      path: string;
+      description?: string;
+      is_favorite?: boolean;
+    }): Promise<LocalProject> =>
+      useLocal ? hostBridge.upsertProject(project) : hostControlApi.upsertProject(hostId, project),
+    deleteProject: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteProject(id) : hostControlApi.deleteProject(hostId, id),
+    findProjects: (query: string, allowScanRoots = true): Promise<ProjectCandidate[]> =>
+      useLocal
+        ? hostBridge.findProjects(query, allowScanRoots)
+        : hostControlApi.findProjects(hostId, query),
+
+    listSchedules: (conversationId?: string): Promise<LocalScheduleView[]> =>
+      useLocal
+        ? hostBridge.listSchedules(conversationId)
+        : hostControlApi.listSchedules(hostId),
+    upsertSchedule: (
+      schedule: Partial<LocalScheduleView> & {
+        conversation_id: string;
+        name: string;
+        schedule_kind: "once" | "interval" | "cron";
+        prompt: string;
+      },
+    ): Promise<LocalScheduleView> =>
+      useLocal
+        ? hostBridge.upsertSchedule(schedule)
+        : hostControlApi.upsertSchedule(hostId, schedule),
+    deleteSchedule: (id: string): Promise<void> =>
+      useLocal ? hostBridge.deleteSchedule(id) : hostControlApi.deleteSchedule(hostId, id),
+
+    listPermissionRules: (): Promise<PermissionRuleView[]> =>
+      useLocal
+        ? hostBridge.listPermissionRules()
+        : hostControlApi.listPermissionRules(hostId),
+    deletePermissionRule: (id: string): Promise<void> =>
+      useLocal
+        ? hostBridge.deletePermissionRule(id)
+        : hostControlApi.deletePermissionRule(hostId, id),
+
+    mergeWorktree: (
+      runId: string,
+      opts?: { target_branch?: string; cleanup?: boolean },
+    ): Promise<{ ok: boolean; message?: string; merged?: boolean }> => {
+      if (useLocal) return hostBridge.mergeWorktree(runId);
+      if (!supervisorBotId) {
+        return Promise.reject(new Error("缺少主管标识，无法执行远端合并"));
+      }
+      return supervisors.mergeWorktree(supervisorBotId, runId, opts);
+    },
+    cleanupWorktree: (runId: string): Promise<void> => {
+      if (useLocal) return hostBridge.cleanupWorktree(runId);
+      if (!supervisorBotId) {
+        return Promise.reject(new Error("缺少主管标识，无法执行远端清理"));
+      }
+      return supervisors.cleanupWorktree(supervisorBotId, runId).then(() => undefined);
+    },
+  };
+}

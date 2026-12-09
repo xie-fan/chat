@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { supervisors as supervisorsApi } from "../../api";
-import { hostBridge } from "../../hostBridge";
+import { createHostControl, hostBridge } from "../../hostBridge";
 import { isLocalAcpHost } from "../../acpHost";
 import { setState, useApp } from "../../store";
 import type {
@@ -229,6 +229,15 @@ export default function SubagentDrawer({
   const isLocal = isLocalAcpHost(resolvedHostId);
   const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
   const canOperate = isLocal || hostRoleRank(resolvedSup?.my_role) >= 2;
+  const hostControl = useMemo(
+    () =>
+      createHostControl({
+        hostId: resolvedHostId ?? "",
+        isLocal,
+        supervisorBotId: resolvedSup?.bot_user_id,
+      }),
+    [resolvedHostId, isLocal, resolvedSup?.bot_user_id],
+  );
 
   const [topTab, setTopTab] = useState<TopTab>(initialTab);
   const [filter, setFilter] = useState<FilterTab>("all");
@@ -665,11 +674,12 @@ export default function SubagentDrawer({
     setErr("");
     setWorktreeMsg("");
     try {
-      const res = await hostBridge.mergeWorktree(run.id);
-      if (!res.ok) {
+      const res = await hostControl.mergeWorktree(run.id);
+      if (res.ok === false) {
         setErr(res.message || "合回失败");
       } else {
         setWorktreeMsg(res.message || "已合回主工作区");
+        await loadRunDetail(run.id);
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "合回失败");
@@ -685,7 +695,7 @@ export default function SubagentDrawer({
     setActing(true);
     setErr("");
     try {
-      await hostBridge.cleanupWorktree(run.id);
+      await hostControl.cleanupWorktree(run.id);
       setWorktreeMsg("worktree 已清理");
       await loadRunDetail(run.id);
     } catch (e) {
@@ -1093,15 +1103,17 @@ export default function SubagentDrawer({
                       )}
                     </div>
                   </div>
-                  {isLocal &&
+                  {canOperate &&
                     selectedRun.use_worktree &&
-                    selectedRun.worktree_path &&
+                    (isLocal ? Boolean(selectedRun.worktree_path) : Boolean(selectedRun.worktree_branch)) &&
                     !isSubagentActive(selectedRun.status) && (
-                      <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                      <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                         <button
                           type="button"
                           className="btn-ghost sup-mini-btn"
-                          disabled={acting}
+                          data-testid="worktree-merge-btn"
+                          disabled={acting || (!isLocal && (!hostOnline || remoteOffline))}
+                          title={!isLocal && (!hostOnline || remoteOffline) ? "宿主机离线，无法合回" : undefined}
                           onClick={() => void handleMergeWorktree(selectedRun)}
                         >
                           合回主工作区
@@ -1109,19 +1121,26 @@ export default function SubagentDrawer({
                         <button
                           type="button"
                           className="btn-ghost sup-mini-btn"
-                          disabled={acting}
+                          data-testid="worktree-cleanup-btn"
+                          disabled={acting || (!isLocal && (!hostOnline || remoteOffline))}
+                          title={!isLocal && (!hostOnline || remoteOffline) ? "宿主机离线，无法清理" : undefined}
                           onClick={() => void handleCleanupWorktree(selectedRun)}
                         >
                           清理 worktree
                         </button>
+                        {!isLocal && (!hostOnline || remoteOffline) && (
+                          <span className="muted" style={{ fontSize: 11.5 }}>
+                            宿主机离线，上线后可远程合回或清理 worktree
+                          </span>
+                        )}
                       </div>
                     )}
-                  {!isLocal &&
+                  {!canOperate &&
                     selectedRun.use_worktree &&
                     selectedRun.worktree_branch &&
                     !isSubagentActive(selectedRun.status) && (
                       <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
-                        worktree 分支需在宿主机桌面客户端中合回或清理
+                        需要 Operator 或 Owner 权限才可合回或清理 worktree
                       </div>
                     )}
                   {selectedRun.error_text && (

@@ -10,7 +10,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -23,6 +23,71 @@ use uuid::Uuid;
 pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/acp/hosts/{host_id}/supervisor", post(create_supervisor))
+        .route(
+            "/acp/hosts/{host_id}/local-config",
+            get(host_get_local_config).put(host_set_local_config),
+        )
+        .route(
+            "/acp/hosts/{host_id}/local-agents",
+            get(host_list_local_agents).post(host_upsert_local_agent),
+        )
+        .route(
+            "/acp/hosts/{host_id}/local-agents/{agent_id}",
+            delete(host_delete_local_agent),
+        )
+        .route(
+            "/acp/hosts/{host_id}/local-agents/{agent_id}/probe",
+            post(host_probe_local_agent),
+        )
+        .route(
+            "/acp/hosts/{host_id}/model-profiles",
+            get(host_list_model_profiles).post(host_upsert_model_profile),
+        )
+        .route(
+            "/acp/hosts/{host_id}/model-profiles/{profile_id}",
+            delete(host_delete_model_profile),
+        )
+        .route(
+            "/acp/hosts/{host_id}/identities",
+            get(host_list_identities).post(host_upsert_identity),
+        )
+        .route(
+            "/acp/hosts/{host_id}/identities/{identity_id}",
+            delete(host_delete_identity),
+        )
+        .route(
+            "/acp/hosts/{host_id}/scan-roots",
+            get(host_list_scan_roots).post(host_upsert_scan_root),
+        )
+        .route(
+            "/acp/hosts/{host_id}/scan-roots/{root_id}",
+            delete(host_delete_scan_root),
+        )
+        .route(
+            "/acp/hosts/{host_id}/projects",
+            get(host_list_projects).post(host_upsert_project),
+        )
+        .route("/acp/hosts/{host_id}/projects/find", get(host_find_projects))
+        .route(
+            "/acp/hosts/{host_id}/projects/{project_id}",
+            delete(host_delete_project),
+        )
+        .route(
+            "/acp/hosts/{host_id}/schedules",
+            get(host_list_schedules).post(host_upsert_schedule),
+        )
+        .route(
+            "/acp/hosts/{host_id}/schedules/{schedule_id}",
+            delete(host_delete_schedule),
+        )
+        .route(
+            "/acp/hosts/{host_id}/permission-rules",
+            get(host_list_permission_rules),
+        )
+        .route(
+            "/acp/hosts/{host_id}/permission-rules/{rule_id}",
+            delete(host_delete_permission_rule),
+        )
         .route("/supervisors", get(list_supervisors))
         .route(
             "/supervisors/{id}",
@@ -43,6 +108,14 @@ pub fn router() -> Router<SharedState> {
         .route(
             "/supervisors/{id}/subagents/{run_id}/followup",
             post(followup_subagent),
+        )
+        .route(
+            "/supervisors/{id}/subagents/{run_id}/worktree/merge",
+            post(merge_subagent_worktree),
+        )
+        .route(
+            "/supervisors/{id}/subagents/{run_id}/worktree/cleanup",
+            post(cleanup_subagent_worktree),
         )
         .route("/supervisors/{id}/brain", get(get_brain_history))
         .route("/supervisors/{id}/brain/cancel", post(cancel_brain_run))
@@ -986,4 +1059,392 @@ async fn resolve_approval(
         }),
     );
     Ok((StatusCode::OK, Json(appr.for_role(Some(role)))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Owner-gated live RPC host control plane (agents / profiles / identities /
+// scan-roots / projects / schedules / permission-rules / local-config)
+// ---------------------------------------------------------------------------
+
+fn validate_entity_id(id: &str, field: &str) -> AppResult<()> {
+    if id.trim().is_empty() || id.len() > 128 {
+        return Err(AppError::bad_request(format!("invalid {field}")));
+    }
+    Ok(())
+}
+
+async fn owner_host_rpc(
+    st: &SharedState,
+    headers: &HeaderMap,
+    host_id: Uuid,
+    method: &str,
+    params: Value,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(st, headers).await?.id;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
+    let data = crate::acp::call_host_rpc(st, uid, host_id, method, params).await?;
+    Ok(Json(data))
+}
+
+async fn host_get_local_config(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_get_supervisor_config", json!({})).await
+}
+
+async fn host_set_local_config(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("config payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_set_supervisor_config", body).await
+}
+
+async fn host_list_local_agents(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_agents", json!({})).await
+}
+
+async fn host_upsert_local_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("agent payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_upsert_agent", body).await
+}
+
+async fn host_delete_local_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, agent_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&agent_id, "agent_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_agent",
+        json!({ "id": agent_id }),
+    )
+    .await
+}
+
+async fn host_probe_local_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, agent_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&agent_id, "agent_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "probe_agent",
+        json!({ "agent_id": agent_id }),
+    )
+    .await
+}
+
+async fn host_list_model_profiles(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_model_profiles", json!({})).await
+}
+
+async fn host_upsert_model_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("model profile payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_upsert_model_profile", body).await
+}
+
+async fn host_delete_model_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, profile_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&profile_id, "profile_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_model_profile",
+        json!({ "id": profile_id }),
+    )
+    .await
+}
+
+async fn host_list_identities(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_identities", json!({})).await
+}
+
+async fn host_upsert_identity(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("identity payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_upsert_identity", body).await
+}
+
+async fn host_delete_identity(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, identity_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&identity_id, "identity_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_identity",
+        json!({ "id": identity_id }),
+    )
+    .await
+}
+
+async fn host_list_scan_roots(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_scan_roots", json!({})).await
+}
+
+async fn host_upsert_scan_root(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("scan root payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_upsert_scan_root", body).await
+}
+
+async fn host_delete_scan_root(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, root_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&root_id, "root_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_scan_root",
+        json!({ "id": root_id }),
+    )
+    .await
+}
+
+async fn host_list_projects(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_projects", json!({})).await
+}
+
+async fn host_upsert_project(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("project payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_upsert_project", body).await
+}
+
+async fn host_delete_project(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, project_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&project_id, "project_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_project",
+        json!({ "id": project_id }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct FindProjectsQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn host_find_projects(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Query(query): Query<FindProjectsQuery>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_find_projects",
+        json!({ "query": query.q.unwrap_or_default() }),
+    )
+    .await
+}
+
+async fn host_list_schedules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_schedules", json!({})).await
+}
+
+async fn host_upsert_schedule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    if !body.is_object() {
+        return Err(AppError::bad_request("schedule payload must be a JSON object"));
+    }
+    owner_host_rpc(&st, &headers, host_id, "host_upsert_schedule", body).await
+}
+
+async fn host_delete_schedule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, schedule_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&schedule_id, "schedule_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_schedule",
+        json!({ "id": schedule_id }),
+    )
+    .await
+}
+
+async fn host_list_permission_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(&st, &headers, host_id, "host_list_permission_rules", json!({})).await
+}
+
+async fn host_delete_permission_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((host_id, rule_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    validate_entity_id(&rule_id, "rule_id")?;
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_delete_permission_rule",
+        json!({ "id": rule_id }),
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Operator-gated worktree merge / cleanup
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct MergeWorktreeReq {
+    #[serde(default)]
+    target_branch: Option<String>,
+    #[serde(default)]
+    cleanup: Option<bool>,
+}
+
+async fn merge_subagent_worktree(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, String)>,
+    body: Option<Json<MergeWorktreeReq>>,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Operator).await?;
+    validate_entity_id(&run_id, "run_id")?;
+    let req = body.map(|b| b.0).unwrap_or(MergeWorktreeReq {
+        target_branch: None,
+        cleanup: None,
+    });
+    let data = crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "subagent_merge_worktree",
+        json!({
+            "run_id": run_id,
+            "target_branch": req.target_branch,
+            "cleanup": req.cleanup.unwrap_or(false),
+            "actor_user_id": uid,
+        }),
+    )
+    .await?;
+    Ok(Json(data))
+}
+
+async fn cleanup_subagent_worktree(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    let uid = auth::require_user(&st, &headers).await?.id;
+    let cur = load_supervisor_row(&st, id).await?;
+    authz::require_host_role(&st.pool, uid, cur.host_id, HostRole::Operator).await?;
+    validate_entity_id(&run_id, "run_id")?;
+    let data = crate::acp::call_host_rpc(
+        &st,
+        uid,
+        cur.host_id,
+        "subagent_cleanup_worktree",
+        json!({
+            "run_id": run_id,
+            "actor_user_id": uid,
+        }),
+    )
+    .await?;
+    Ok(Json(data))
 }

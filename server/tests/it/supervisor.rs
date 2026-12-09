@@ -927,3 +927,140 @@ async fn sup_group_trigger_policy_and_bot_antiloop() {
         .unwrap();
     recv_none(&mut ws2, "supervisor_inbox_msg", 250).await;
 }
+
+#[tokio::test]
+async fn sup_live_rpc_control_plane_authz_and_config_sync() {
+    let base = spawn().await;
+    let owner = register(&base, &format!("rpc_o_{}", uniq())).await;
+    let oper = register(&base, &format!("rpc_p_{}", uniq())).await;
+    let viewer = register(&base, &format!("rpc_v_{}", uniq())).await;
+    let (host_id, _inst, _tok, mut hws) =
+        pair_and_connect_host(&base, &owner, "RpcBox", &["host_first_v1"]).await;
+    let _init_sync = recv_type(&mut hws, "supervisor_config_sync").await;
+
+    grant_host(&base, &owner, host_id, &oper.id, "operator").await;
+    grant_host(&base, &owner, host_id, &viewer.id, "viewer").await;
+
+    let uname = format!("rpcs_{}", &uniq()[..6]);
+    let (bot_id, _dm_id) = create_sup(&base, &owner, host_id, &uname).await;
+    let _create_sync = recv_type(&mut hws, "supervisor_config_sync").await;
+
+    // 1. Patching profile_md & driver_config pushes them in supervisor_config_sync
+    http()
+        .patch(format!("{base}/v1/supervisors/{bot_id}"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({
+            "profile_md": "# Remote Persona",
+            "driver_config": { "timeout_secs": 180 },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let sync = recv_type(&mut hws, "supervisor_config_sync").await;
+    assert_eq!(sync["supervisor"]["profile_md"], "# Remote Persona");
+    assert_eq!(sync["supervisor"]["driver_config"]["timeout_secs"], 180);
+
+    // 2. Owner-only host config endpoints reject Operator & Viewer with 403
+    for token in [&oper.access, &viewer.access] {
+        let r = http()
+            .get(format!("{base}/v1/acp/hosts/{host_id}/local-config"))
+            .header("authorization", authz(token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        let r2 = http()
+            .post(format!("{base}/v1/acp/hosts/{host_id}/local-agents"))
+            .header("authorization", authz(token))
+            .json(&json!({ "name": "Unauth", "cmd": "claude" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 3. Worktree merge/cleanup rejects Viewer with 403
+    let r_view = http()
+        .post(format!(
+            "{base}/v1/supervisors/{bot_id}/subagents/run-1/worktree/merge"
+        ))
+        .header("authorization", authz(&viewer.access))
+        .json(&json!({ "cleanup": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_view.status(), StatusCode::FORBIDDEN);
+
+    // 4. Owner host config RPC forwards to host WS and returns response
+    let owner_token = owner.access.clone();
+    let url = format!("{base}/v1/acp/hosts/{host_id}/local-agents");
+    let req_task = tokio::spawn(async move {
+        http()
+            .get(url)
+            .header("authorization", authz(&owner_token))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let rpc = recv_type(&mut hws, "host_rpc").await;
+    assert_eq!(rpc["method"], "host_list_agents");
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "host_rpc_result",
+            "id": rpc["id"],
+            "ok": true,
+            "data": [{ "id": "a1", "name": "Claude", "env": {}, "has_env_secrets": true }],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let agents = req_task.await.unwrap();
+    assert_eq!(agents[0]["id"], "a1");
+
+    // 5. Operator worktree merge RPC forwards subagent_merge_worktree
+    let oper_token = oper.access.clone();
+    let wt_url = format!("{base}/v1/supervisors/{bot_id}/subagents/run-1/worktree/merge");
+    let wt_task = tokio::spawn(async move {
+        http()
+            .post(wt_url)
+            .header("authorization", authz(&oper_token))
+            .json(&json!({ "target_branch": "main", "cleanup": true }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let wt_rpc = recv_type(&mut hws, "host_rpc").await;
+    assert_eq!(wt_rpc["method"], "subagent_merge_worktree");
+    assert_eq!(wt_rpc["params"]["run_id"], "run-1");
+    assert_eq!(wt_rpc["params"]["target_branch"], "main");
+    assert_eq!(wt_rpc["params"]["cleanup"], true);
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "host_rpc_result",
+            "id": wt_rpc["id"],
+            "ok": true,
+            "data": { "merged": true },
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let wt_res = wt_task.await.unwrap();
+    assert_eq!(wt_res["merged"], true);
+}

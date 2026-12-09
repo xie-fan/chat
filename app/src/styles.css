@@ -3464,6 +3464,67 @@ button.st-nav-item.on,
   border-color: rgba(245, 158, 11, 0.35);
 }
 
+.sup-rpc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+.sup-rpc-badge.is-online {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.32);
+}
+.sup-rpc-badge.is-offline {
+  background: rgba(100, 116, 139, 0.12);
+  color: var(--muted);
+  border-color: var(--border);
+}
+.sup-rpc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #10b981;
+  flex-shrink: 0;
+}
+.sup-rpc-badge.is-offline .sup-rpc-dot {
+  background: #94a3b8;
+}
+.sup-rpc-infobar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 8px 16px 0;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: rgba(100, 116, 139, 0.08);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+:root[data-theme="dark"] .sup-rpc-badge.is-online {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .sup-rpc-badge.is-online {
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+    border-color: rgba(52, 211, 153, 0.35);
+  }
+}
+
 /* 极简紧凑子代理引用小标签（替代大卡片） */
 .sup-ref-row {
   display: flex;

@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acp, setServer, supervisors } from "../../api";
+import { acp, hostControlApi, setServer, supervisors } from "../../api";
 import { resetSessionState, setState } from "../../store";
 import AgentSettingsSection from "./AgentSettingsSection";
 
@@ -116,5 +116,109 @@ describe("AgentSettingsSection (Host-First)", () => {
     const el = await mount(<AgentSettingsSection />);
     expect(el.textContent).not.toContain("本机 ACP / CLI Agent（SQLite）");
     expect(el.textContent).not.toContain("配对本机");
+  });
+
+  it("unlocks live RPC agent CRUD and probing for owned online hosts on Web", async () => {
+    setDesktop(false);
+    setState({
+      acpLoaded: true,
+      acpHosts: [
+        {
+          id: "host-remote-1",
+          name: "Mac-Studio",
+          os: "macOS",
+          ip: "10.0.0.8",
+          roots: ["/Users/dev/code"],
+          online: true,
+          latency_ms: 12,
+          last_seen: "2026-12-08T00:00:00Z",
+          my_role: "owner",
+        },
+      ],
+    });
+    const listSpy = vi.spyOn(hostControlApi, "listAgents").mockResolvedValue([
+      {
+        id: "ag-remote-1",
+        preset: "claude",
+        name: "Claude Code",
+        cmd: "claude-acp",
+        env: {},
+        env_keys: ["ANTHROPIC_API_KEY"],
+        has_env_secrets: true,
+        default_model: "claude-sonnet-4",
+        model_options: ["claude-sonnet-4"],
+        supports_mcp: true,
+        supports_supervisor: true,
+        created_at: "2026-12-08T00:00:00Z",
+        updated_at: "2026-12-08T00:00:00Z",
+      },
+    ]);
+    const probeSpy = vi.spyOn(hostControlApi, "probeAgent").mockResolvedValue({
+      installed: true,
+      default_model: "claude-opus-4",
+      models: ["claude-opus-4", "claude-sonnet-4"],
+    });
+    const upsertSpy = vi.spyOn(hostControlApi, "upsertAgent").mockImplementation(async (_hid, ag) => ({
+      id: ag.id ?? "ag-remote-1",
+      preset: ag.preset,
+      name: ag.name,
+      cmd: ag.cmd,
+      env: {},
+      env_keys: ["ANTHROPIC_API_KEY"],
+      has_env_secrets: true,
+      default_model: ag.default_model ?? null,
+      model_options: ag.model_options ?? [],
+      supports_mcp: true,
+      supports_supervisor: true,
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    }));
+
+    const el = await mount(<AgentSettingsSection />);
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain("Claude Code");
+    });
+    expect(listSpy).toHaveBeenCalledWith("host-remote-1");
+    expect(el.textContent).toContain("在线 · 安全 RPC 直连");
+    expect(el.textContent).toContain("env 1");
+    expect(el.textContent).not.toContain("配对本机");
+
+    const probeBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("探测模型"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      probeBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(probeSpy).toHaveBeenCalledWith("host-remote-1", "ag-remote-1");
+      expect(upsertSpy).toHaveBeenCalled();
+    });
+  });
+
+  it("disables remote agent mutations when owned host is offline on Web", async () => {
+    setDesktop(false);
+    setState({
+      acpLoaded: true,
+      acpHosts: [
+        {
+          id: "host-off-1",
+          name: "Win-Office",
+          os: "Windows",
+          ip: "10.0.0.9",
+          roots: [],
+          online: false,
+          latency_ms: 0,
+          last_seen: "2026-12-08T00:00:00Z",
+          my_role: "owner",
+        },
+      ],
+    });
+    const el = await mount(<AgentSettingsSection />);
+    expect(el.textContent).toContain("离线 · 只读");
+    expect(el.textContent).toContain("当前离线");
+    const addBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("添加 Agent"),
+    ) as HTMLButtonElement;
+    expect(addBtn.disabled).toBe(true);
   });
 });

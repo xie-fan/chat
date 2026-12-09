@@ -1042,6 +1042,10 @@ export interface LocalAgent {
   name: string;
   cmd: string;
   env: Record<string, string>;
+  /** 远端只写脱敏视图：已配置的环境变量键名列表（值不回传） */
+  env_keys?: string[];
+  /** 远端只写脱敏视图：是否已配置环境变量密钥 */
+  has_env_secrets?: boolean;
   default_model?: string | null;
   model_options: string[];
   supports_mcp: boolean;
@@ -1082,8 +1086,12 @@ export interface CustomMcpServer {
   command?: string | null;
   args: string[];
   env: Record<string, string>;
+  /** 远端只写脱敏视图：已配置的环境变量键名列表 */
+  env_keys?: string[];
   url?: string | null;
   headers: Record<string, string>;
+  /** 远端只写脱敏视图：已配置的请求头键名列表 */
+  header_keys?: string[];
 }
 
 export interface ModelProfile {
