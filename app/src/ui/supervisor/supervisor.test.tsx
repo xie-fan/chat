@@ -18,6 +18,7 @@ import type {
   AcpHost,
   MessageView,
   SubagentRefView,
+  SubagentRunView,
   SupervisorApprovalView,
   SupervisorView,
 } from "../../types";
@@ -517,6 +518,128 @@ describe("SubagentDrawer", () => {
     expect(el.textContent).toContain("已完成");
     expect(el.textContent).toContain("执行步骤 (1)");
     expect(el.textContent).not.toContain("chat_message");
+  });
+
+  it("checks canOperate against resolvedSup.host_id rather than citation hostId in dual-supervisor group chat", async () => {
+    const hostA: AcpHost = {
+      ...baseHost,
+      id: "host-a",
+      name: "Host A",
+      my_role: "viewer",
+      grant_version: 2,
+    };
+    const hostB: AcpHost = {
+      ...baseHost,
+      id: "host-b",
+      name: "Host B",
+      my_role: "operator",
+      grant_version: 2,
+    };
+    const supA: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-a",
+      username: "sup_a",
+      display_name: "主管 A",
+      host_id: "host-a",
+      host_name: "Host A",
+      host_online: true,
+      my_role: "viewer",
+      grant_version: 2,
+    };
+    const supB: SupervisorView = {
+      ...baseSup,
+      bot_user_id: "bot-b",
+      username: "sup_b",
+      display_name: "主管 B",
+      host_id: "host-b",
+      host_name: "Host B",
+      host_online: true,
+      my_role: "operator",
+      grant_version: 2,
+    };
+    const runningRunA: SubagentRunView = {
+      id: "run-a-running",
+      conversation_id: "conv-group",
+      identity_id: "id-a",
+      identity_name: "构建助手",
+      project_name: "chat",
+      cwd: "/repo/chat",
+      agent_name: "Codex CLI",
+      preset: "fast",
+      model: "gpt-5",
+      thinking_requested: "medium",
+      thinking_actual: "medium",
+      mode: "write",
+      use_worktree: false,
+      title: "宿主 A 运行中任务",
+      prompt: "run checks",
+      status: "running",
+      started_at: "2026-12-09T08:00:00Z",
+      updated_at: "2026-12-09T08:01:00Z",
+    };
+
+    vi.spyOn(supervisors, "listSubagents").mockResolvedValue({
+      host_online: true,
+      runs: [runningRunA],
+    });
+    vi.spyOn(supervisors, "getSubagentDetail").mockResolvedValue({
+      run: runningRunA,
+      turns: [],
+    });
+    vi.spyOn(supervisors, "getBrainHistory").mockResolvedValue({
+      host_online: true,
+      runs: [],
+    });
+    vi.spyOn(supervisors, "listDelegations").mockResolvedValue([]);
+
+    setState({
+      acpHosts: [hostA, hostB],
+      supervisors: [supA, supB],
+      subagentRuns: [runningRunA],
+    });
+
+    // Simulate opening SubagentDrawer in a dual-supervisor group chat by clicking
+    // Host B's subagent citation (hostId="host-b", Operator) while activeSupervisor is Host A (Viewer).
+    const el = await mount(
+      <SubagentDrawer
+        supervisor={supA}
+        hostId="host-b"
+        conversationId="conv-group"
+        initialRunId="run-b-ref"
+        initialFallbackRef={{
+          ...baseRef,
+          run_id: "run-b-ref",
+          host_id: "host-b",
+          conversation_id: "conv-group",
+          title: "宿主 B 引用任务",
+        }}
+        onClose={() => {}}
+      />,
+    );
+
+    const backBtn = el.querySelector<HTMLButtonElement>('button[aria-label="返回子代理列表"]');
+    expect(backBtn).toBeTruthy();
+    await act(async () => {
+      backBtn!.click();
+    });
+
+    const rowA = await vi.waitFor(() => {
+      const btn = el.querySelector<HTMLButtonElement>('[data-testid="subagent-row-run-a-running"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await act(async () => {
+      rowA.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain("宿主 A 运行中任务");
+    });
+
+    const cancelBtn = Array.from(el.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "取消",
+    );
+    expect(cancelBtn).toBeUndefined();
   });
 });
 

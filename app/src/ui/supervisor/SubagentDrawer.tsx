@@ -228,7 +228,11 @@ export default function SubagentDrawer({
   );
   const isLocal = isLocalAcpHost(resolvedHostId);
   const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
-  const effectiveRole = resolveEffectiveHostRole(s, resolvedHostId, resolvedSup);
+  const effectiveRole = resolveEffectiveHostRole(
+    s,
+    resolvedSup?.host_id ?? resolvedHostId,
+    resolvedSup,
+  );
   const canOperate = isLocal || hostRoleRank(effectiveRole) >= 2;
 
   const [topTab, setTopTab] = useState<TopTab>(initialTab);
