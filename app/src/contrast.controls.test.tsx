@@ -97,7 +97,10 @@ function resolveCssValue(raw: string): string {
   throw new Error(`Unresolved CSS variable: ${trimmed}`);
 }
 
-function computedColor(el: Element, prop: "color" | "backgroundColor" | "borderColor"): RGBA {
+function computedColor(
+  el: Element,
+  prop: "color" | "backgroundColor" | "borderColor" | "outlineColor",
+): RGBA {
   const raw = getComputedStyle(el)[prop];
   return parseColor(resolveCssValue(raw));
 }
@@ -551,6 +554,19 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       const canvasBg = parseColor(resolveCssValue("var(--bg-app)"));
       const pendingBubble = document.querySelector('[data-testid="pending-bubble"]')!;
       const bubbleOpacity = computedOpacity(pendingBubble);
+      const pendingOutlineColor = applyOpacityOver(
+        computedColor(pendingBubble, "outlineColor"),
+        canvasBg,
+        bubbleOpacity,
+      );
+      expect(
+        pendingOutlineColor,
+        `${theme}/${accent}: .bubble.pending outlineColor must resolve to --accent-fg`,
+      ).toEqual(parseColor(resolveCssValue("var(--accent-fg)")));
+      expect(
+        contrastRatio(pendingOutlineColor, canvasBg),
+        `${theme}/${accent}: .bubble.pending dashed outline vs --bg-app`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NON_TEXT);
       const bubbleBg = applyOpacityOver(
         computedColor(pendingBubble, "backgroundColor"),
         canvasBg,
@@ -681,7 +697,7 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       }
     });
 
-    it("meets >= 4.5:1 (normal & hover) and >= 3:1 (:focus-visible) for button.sup-diff-ln.is-quoteable across context, added, and deleted diff lines", () => {
+    it("meets >= 4.5:1 (normal & hover) and >= 3:1 (:focus-visible) for button.sup-diff-ln.is-quoteable across context, added, deleted, and highlighted diff lines", () => {
       setTheme(theme, accent);
 
       document.body.innerHTML = `
@@ -696,6 +712,9 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
               </div>
               <div class="sup-diff-line is-del sup-diff-row" data-testid="row-del">
                 <button type="button" class="sup-diff-ln is-new is-quoteable">12</button>
+              </div>
+              <div class="sup-diff-line sup-diff-row is-highlight" data-testid="row-highlight">
+                <button type="button" class="sup-diff-ln is-new is-quoteable">13</button>
               </div>
             </div>
           </div>
@@ -719,9 +738,15 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + real styles.css)", () 
       ).toBeTruthy();
       const focusOutlineRaw = parseOutlineColor(focusDecls.outline);
 
-      for (const kind of ["context", "add", "del"] as const) {
+      for (const kind of ["context", "add", "del", "highlight"] as const) {
         const row = document.querySelector(`[data-testid="row-${kind}"]`)!;
         const rowBgRaw = computedColor(row, "backgroundColor");
+        if (kind === "highlight") {
+          expect(
+            rowBgRaw,
+            `${theme}/${accent}: .sup-diff-row.is-highlight must apply amber highlight background`,
+          ).toEqual({ r: 245, g: 158, b: 11, a: 0.24 });
+        }
         const rowBg = compositeOver(rowBgRaw, preBg);
         const btn = row.querySelector("button.sup-diff-ln.is-quoteable")!;
         const btnOpacity = computedOpacity(btn);
