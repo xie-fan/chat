@@ -1,9 +1,11 @@
 import type { AiContext, MessageView } from "../../types";
 import {
-  hasLeadingAutoMention,
+  findLeadingAutoMentionStart,
+  hasExactMentionAt,
   type DraftAiPendingAction,
   type DraftAiRefMsg,
   type DraftAiReplyTarget,
+  type DraftAutoMention,
   type SentAiReplyRef,
 } from "../../drafts";
 import { selectable } from "./multiSelect";
@@ -392,6 +394,99 @@ export function hasExactMention(text: string, username: string): boolean {
   return false;
 }
 
+export type AutoMentionRef = string | DraftAutoMention;
+
+/**
+ * 解析并校验草稿中已跟踪的自动提及位置：
+ * - 传入 `{ username, start }` 时，校验 `start` 处仍是完整 `@username`；
+ * - 传入旧版纯字符串 `username` 时，按草稿开头（允许前导水平空白）匹配。
+ * 位置无法确认时返回 null。
+ */
+export function resolveAutoMention(
+  text: string,
+  ref?: AutoMentionRef | null,
+): DraftAutoMention | null {
+  if (!ref) return null;
+  if (typeof ref === "string") {
+    const username = ref.trim();
+    if (!username) return null;
+    const start = findLeadingAutoMentionStart(text, username);
+    return start !== undefined ? { username, start } : null;
+  }
+  const username = ref.username?.trim() || "";
+  if (!username) return null;
+  if (!hasExactMentionAt(text, ref.start, username)) return null;
+  return { username, start: ref.start };
+}
+
+/**
+ * 仅移除草稿指定位置由上一次 AI 快捷动作自动添加的 `@username`（按 `[A-Za-z0-9_]+` 完整账号精确匹配），
+ * 温和整理相邻水平空白并保留正文与换行；绝不删除用户在其他位置手写的任何 `@提及`。
+ */
+export function stripAutoMentionAt(
+  text: string,
+  start: number,
+  autoMentionUsername?: string | null,
+): string {
+  const target = autoMentionUsername?.trim() || "";
+  if (!target || !hasExactMentionAt(text, start, target)) return text;
+  const end = start + 1 + target.length;
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+
+  // 位于草稿开头（仅含前导水平空白）
+  if (/^[ \t]*$/.test(before)) {
+    let nextIdx = 0;
+    while (nextIdx < after.length && (after[nextIdx] === " " || after[nextIdx] === "\t")) {
+      nextIdx++;
+    }
+    const hadFollowingSpaces = nextIdx > 0;
+    if (!hadFollowingSpaces && after[nextIdx] === "\n") {
+      nextIdx++;
+    }
+    return after.slice(nextIdx);
+  }
+
+  const prevChar = before[before.length - 1];
+  const nextChar = after[0] ?? "";
+  const prevIsHSpace = prevChar === " " || prevChar === "\t";
+  const nextIsHSpace = nextChar === " " || nextChar === "\t";
+
+  // 位于某一行行首（前面紧邻换行符）
+  if (prevChar === "\n") {
+    let nextIdx = 0;
+    while (nextIdx < after.length && (after[nextIdx] === " " || after[nextIdx] === "\t")) {
+      nextIdx++;
+    }
+    return before + after.slice(nextIdx);
+  }
+
+  // 位于行中：整理多余水平空白，保留用户前缀与正文
+  if (nextIsHSpace) {
+    let nextIdx = 0;
+    while (nextIdx < after.length && (after[nextIdx] === " " || after[nextIdx] === "\t")) {
+      nextIdx++;
+    }
+    return before + after.slice(nextIdx);
+  }
+  if (prevIsHSpace && (after.length === 0 || nextChar === "\n")) {
+    return before.replace(/[ \t]+$/, "") + after;
+  }
+  return before + after;
+}
+
+/**
+ * 移除草稿中由上一次 AI 快捷动作自动添加的 `@username`（支持任意已跟踪位置或旧版行首字符串）。
+ */
+export function stripAutoMention(
+  text: string,
+  autoMention?: AutoMentionRef | null,
+): string {
+  const resolved = resolveAutoMention(text, autoMention);
+  if (!resolved) return text;
+  return stripAutoMentionAt(text, resolved.start, resolved.username);
+}
+
 /**
  * 仅移除草稿开头由上一次 AI 快捷动作自动添加的 `@username`（允许前导水平空白，
  * 按 `[A-Za-z0-9_]+` 完整账号精确匹配，与服务端 `parse_mentions` 口径一致）。
@@ -401,19 +496,9 @@ export function stripLeadingAutoMention(
   text: string,
   autoMentionUsername?: string | null,
 ): string {
-  const target = autoMentionUsername?.trim() || "";
-  if (!target) return text;
-  const m = /^[ \t]*@([A-Za-z0-9_]+)/.exec(text);
-  if (!m || m[1] !== target) return text;
-  let nextIdx = m[0].length;
-  while (nextIdx < text.length && (text[nextIdx] === " " || text[nextIdx] === "\t")) {
-    nextIdx++;
-  }
-  const hadFollowingSpaces = nextIdx > m[0].length;
-  if (!hadFollowingSpaces && text[nextIdx] === "\n") {
-    nextIdx++;
-  }
-  return text.slice(nextIdx);
+  const start = findLeadingAutoMentionStart(text, autoMentionUsername);
+  if (start === undefined) return text;
+  return stripAutoMentionAt(text, start, autoMentionUsername);
 }
 
 /**
@@ -493,9 +578,11 @@ export interface SupervisorDraftResult {
   mentionOmittedForLimit: boolean;
   /** 为补加 `@username ` 至少需要腾出的字符数（仅 mentionOmittedForLimit 为 true 时 > 0） */
   charsNeeded: number;
-  /** 本次规划后草稿开头由 AI 快捷动作自动维护的 `@username`（若未自动添加或已被移除则为 undefined） */
+  /** 本次规划后草稿中由 AI 快捷动作自动维护的 `@username`（若未自动添加或已被移除则为 undefined） */
   autoMentionUsername?: string;
-  /** 规划后草稿正文中仍保留的手写冲突主管 `@username` 列表（供 UI 显式提示用户选择保留或移除） */
+  /** 本次规划后自动维护的 `@username` 在 `text` 中的 UTF-16 字符偏移（指向 `@`） */
+  autoMentionStart?: number;
+  /** 规划后草稿正文中仍保留的冲突主管 `@username` 列表（手写或位置无法确认的旧提及，供 UI 显式提示用户选择保留或移除） */
   conflictingHandwrittenMentions?: string[];
 }
 
@@ -504,16 +591,12 @@ function planMentionedDraft(
   emptyDefault: string,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
-  prevAutoMention?: string | null,
+  prevAutoMention?: AutoMentionRef | null,
   otherSupervisorUsernames?: readonly string[] | null,
 ): SupervisorDraftResult {
   const targetUser = mentionUsername?.trim() || "";
-  const prevAuto = prevAutoMention?.trim() || "";
-  const hadLeadingPrevAuto = Boolean(prevAuto && hasLeadingAutoMention(base, prevAuto));
-  const shouldStripPrev = Boolean(hadLeadingPrevAuto && prevAuto !== targetUser);
-  const cleanedBase = shouldStripPrev ? stripLeadingAutoMention(base, prevAuto) : base;
+  const resolvedPrev = resolveAutoMention(base, prevAutoMention);
   const mentionPrefix = targetUser ? `@${targetUser} ` : "";
-  const trimmed = cleanedBase.trim();
   const withConflicts = (res: SupervisorDraftResult): SupervisorDraftResult => {
     const conflicts = findConflictingSupervisorMentions(
       res.text,
@@ -522,26 +605,88 @@ function planMentionedDraft(
     );
     return conflicts.length > 0 ? { ...res, conflictingHandwrittenMentions: conflicts } : res;
   };
+
+  // 已跟踪的自动提及且仍指向同一主管：原地保留
+  if (resolvedPrev && resolvedPrev.username === targetUser) {
+    return withConflicts({
+      text: base,
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: resolvedPrev.username,
+      autoMentionStart: resolvedPrev.start,
+    });
+  }
+
+  // 已跟踪的自动提及且切换到了其他目标（或切到无需 @ 的单聊）
+  if (resolvedPrev) {
+    const cleanedBase = stripAutoMentionAt(base, resolvedPrev.start, resolvedPrev.username);
+    if (!cleanedBase.trim()) {
+      return withConflicts({
+        text: `${mentionPrefix}${emptyDefault}`,
+        mentionOmittedForLimit: false,
+        charsNeeded: 0,
+        ...(targetUser ? { autoMentionUsername: targetUser, autoMentionStart: 0 } : {}),
+      });
+    }
+    if (!targetUser || hasExactMention(cleanedBase, targetUser)) {
+      return withConflicts({
+        text: cleanedBase,
+        mentionOmittedForLimit: false,
+        charsNeeded: 0,
+      });
+    }
+    // 原位替换自动提及（如「补充：@qa 请核对」→「补充：@dev 请核对」），完整保留前后正文与手写提及
+    const before = base.slice(0, resolvedPrev.start);
+    const after = base.slice(resolvedPrev.start + 1 + resolvedPrev.username.length);
+    const inPlace = `${before}@${targetUser}${after}`;
+    if (charLength(inPlace.trim()) <= maxChars) {
+      return withConflicts({
+        text: inPlace,
+        mentionOmittedForLimit: false,
+        charsNeeded: 0,
+        autoMentionUsername: targetUser,
+        autoMentionStart: resolvedPrev.start,
+      });
+    }
+    if (/^[ \t]+$/.test(before)) {
+      const compactInPlace = `@${targetUser}${after}`;
+      if (charLength(compactInPlace.trim()) <= maxChars) {
+        return withConflicts({
+          text: compactInPlace,
+          mentionOmittedForLimit: false,
+          charsNeeded: 0,
+          autoMentionUsername: targetUser,
+          autoMentionStart: 0,
+        });
+      }
+    }
+    const overflow = charLength(inPlace.trim()) - maxChars;
+    return withConflicts({ text: cleanedBase, mentionOmittedForLimit: true, charsNeeded: overflow });
+  }
+
+  // 无已跟踪自动提及（或位置无法确认）：不静默删改正文，按常规补全目标主管并通过 conflictingHandwrittenMentions 提示用户选择
+  const trimmed = base.trim();
   if (!trimmed) {
     return withConflicts({
       text: `${mentionPrefix}${emptyDefault}`,
       mentionOmittedForLimit: false,
       charsNeeded: 0,
-      ...(targetUser ? { autoMentionUsername: targetUser } : {}),
+      ...(targetUser ? { autoMentionUsername: targetUser, autoMentionStart: 0 } : {}),
     });
   }
-  if (targetUser && !hasExactMention(cleanedBase, targetUser)) {
-    const candidate = `${mentionPrefix}${cleanedBase}`;
+  if (targetUser && !hasExactMention(base, targetUser)) {
+    const candidate = `${mentionPrefix}${base}`;
     if (charLength(candidate.trim()) <= maxChars) {
       return withConflicts({
         text: candidate,
         mentionOmittedForLimit: false,
         charsNeeded: 0,
         autoMentionUsername: targetUser,
+        autoMentionStart: 0,
       });
     }
-    const trimmedStart = cleanedBase.trimStart();
-    if (trimmedStart !== cleanedBase) {
+    const trimmedStart = base.trimStart();
+    if (trimmedStart !== base) {
       const compactCandidate = `${mentionPrefix}${trimmedStart}`;
       if (charLength(compactCandidate.trim()) <= maxChars) {
         return withConflicts({
@@ -549,19 +694,17 @@ function planMentionedDraft(
           mentionOmittedForLimit: false,
           charsNeeded: 0,
           autoMentionUsername: targetUser,
+          autoMentionStart: 0,
         });
       }
     }
     const overflow = charLength(`${mentionPrefix}${trimmed}`) - maxChars;
-    return withConflicts({ text: cleanedBase, mentionOmittedForLimit: true, charsNeeded: overflow });
+    return withConflicts({ text: base, mentionOmittedForLimit: true, charsNeeded: overflow });
   }
-  const keptAutoMention =
-    hadLeadingPrevAuto && prevAuto === targetUser ? prevAuto : undefined;
   return withConflicts({
-    text: cleanedBase,
+    text: base,
     mentionOmittedForLimit: false,
     charsNeeded: 0,
-    ...(keptAutoMention ? { autoMentionUsername: keptAutoMention } : {}),
   });
 }
 
@@ -569,7 +712,7 @@ function planMentionedDraft(
  * 规划「问主管」草稿文本与群聊 @ 空间检查：
  * - 群聊中无论被点消息是否由主管发出，均尽量将目标主管 `@username` 写入草稿，
  *   避免切换会话清空临时 `replyingTo` 后失去群聊唤醒条件；
- * - 切换目标主管时仅替换由旧 AI 快捷动作自动添加在草稿开头的 `@username`，绝不静默删改用户手写 `@提及`；
+ * - 切换目标主管时仅原位替换由旧 AI 快捷动作自动添加且位置可确认的 `@username`，绝不静默删改用户手写 `@提及`；
  * - 若已有草稿未包含目标主管完整 `@username` 且加上 `@username ` 后会超过服务端 4000 字符上限，
  *   保留清理旧自动提及后的正文并标记 `mentionOmittedForLimit: true` 与 `charsNeeded`，由调用方决定提示或走回复唤醒。
  */
@@ -577,7 +720,7 @@ export function planAskSupervisorDraft(
   base: string,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
-  prevAutoMention?: string | null,
+  prevAutoMention?: AutoMentionRef | null,
   otherSupervisorUsernames?: readonly string[] | null,
 ): SupervisorDraftResult {
   return planMentionedDraft(
@@ -594,7 +737,7 @@ export function buildAskSupervisorDraft(
   base: string,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
-  prevAutoMention?: string | null,
+  prevAutoMention?: AutoMentionRef | null,
 ): string {
   return planAskSupervisorDraft(base, mentionUsername, maxChars, prevAutoMention).text;
 }
@@ -602,7 +745,7 @@ export function buildAskSupervisorDraft(
 /**
  * 规划批量「AI 总结」草稿文本与群聊 @ 空间检查：
  * - 若当前草稿为空（或仅含旧自动添加的 `@username`），填充默认总结指令；
- * - 若当前已有非空草稿，保留原文并仅替换草稿开头旧的自动 `@username`（群聊未包含目标主管完整 `@username` 时补全 `@username `）；
+ * - 若当前已有非空草稿，保留原文并仅原位替换已跟踪的旧自动 `@username`（群聊未包含目标主管完整 `@username` 时补全 `@username `）；
  * - 若补全后会超过 4000 字符上限，保留清理旧自动提及后的正文并标记 `mentionOmittedForLimit: true` 与 `charsNeeded`，
  *   避免在未添加唤醒主管所需的 `@` 时静默附加引用并允许发出。
  */
@@ -611,7 +754,7 @@ export function planSummarizeSelectedDraft(
   count: number,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
-  prevAutoMention?: string | null,
+  prevAutoMention?: AutoMentionRef | null,
   otherSupervisorUsernames?: readonly string[] | null,
 ): SupervisorDraftResult {
   return planMentionedDraft(
@@ -629,7 +772,7 @@ export function buildSummarizeSelectedDraft(
   count: number,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
-  prevAutoMention?: string | null,
+  prevAutoMention?: AutoMentionRef | null,
 ): string {
   return planSummarizeSelectedDraft(base, count, mentionUsername, maxChars, prevAutoMention).text;
 }
@@ -754,7 +897,7 @@ export function planPendingAiAction(
   action: DraftAiPendingAction,
   currentDraft: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
-  prevAutoMention?: string | null,
+  prevAutoMention?: AutoMentionRef | null,
   otherSupervisorUsernames?: readonly string[] | null,
 ): SupervisorDraftResult {
   if (action.kind === "ask_supervisor") {

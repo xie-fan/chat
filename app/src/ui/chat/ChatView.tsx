@@ -28,6 +28,7 @@ import { hostBridge } from "../../hostBridge";
 import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
 import {
+  getDraftAutoMention,
   unsentRefMsgs,
   unsentText,
   type DraftAiPatch,
@@ -205,7 +206,7 @@ import {
   resolveSlashReplacementRange,
   shouldClearReplyAfterSend,
   shouldClearSavedAiReplyForTarget,
-  stripLeadingAutoMention,
+  stripAutoMention,
   THINKING_OPTIONS,
   toDraftAiReplyTarget,
   upsertPromptTemplate,
@@ -1914,6 +1915,7 @@ export default function ChatView() {
     replyTo?: DraftAiReplyTarget | null;
     pendingAction?: DraftAiPendingAction | null;
     autoMentionUsername?: string | null;
+    autoMentionStart?: number | null;
   }) => {
     const nextPatch: DraftAiPatch = {};
     if ("projectId" in patch) nextPatch.project_id = patch.projectId?.trim() || undefined;
@@ -1932,6 +1934,10 @@ export default function ChatView() {
     }
     if ("autoMentionUsername" in patch) {
       nextPatch.auto_mention_username = patch.autoMentionUsername?.trim() || undefined;
+    }
+    if ("autoMentionStart" in patch) {
+      nextPatch.auto_mention_start =
+        typeof patch.autoMentionStart === "number" ? patch.autoMentionStart : undefined;
     }
     patchDraftAi(conv.id, nextPatch);
   };
@@ -2026,7 +2032,9 @@ export default function ChatView() {
     const base = wasEditing ? draftBeforeEdit.current : text;
     const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
     const prevAutoMention =
-      conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
+      conv.kind === "group"
+        ? getDraftAutoMention(getState().drafts[conv.id]?.ai, base)
+        : undefined;
     const groupSupUsernames = conv.kind === "group" ? getGroupSupervisorUsernames() : undefined;
     const planned = planAskSupervisorDraft(
       base,
@@ -2078,6 +2086,7 @@ export default function ChatView() {
         replyTo: toDraftAiReplyTarget(m),
         pendingAction: null,
         autoMentionUsername: planned.autoMentionUsername ?? null,
+        autoMentionStart: planned.autoMentionStart ?? null,
       });
       setState({ replyingTo: m, editingMessage: null });
     } else {
@@ -2087,6 +2096,7 @@ export default function ChatView() {
         refMsgs: refItems,
         pendingAction: null,
         autoMentionUsername: planned.autoMentionUsername ?? null,
+        autoMentionStart: planned.autoMentionStart ?? null,
         ...(clearSavedReply ? { replyTo: null } : {}),
       });
       if (wasEditing) {
@@ -2117,7 +2127,9 @@ export default function ChatView() {
     const groupMentionUsername =
       conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
     const prevAutoMention =
-      conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
+      conv.kind === "group"
+        ? getDraftAutoMention(getState().drafts[conv.id]?.ai, base)
+        : undefined;
     const groupSupUsernames = conv.kind === "group" ? getGroupSupervisorUsernames() : undefined;
     const planned = planSummarizeSelectedDraft(
       base,
@@ -2159,8 +2171,8 @@ export default function ChatView() {
     const clearSavedReply =
       conv.kind === "group" && clearConflictingSavedAiReply(activeSupervisorTarget);
     const preservedDraft = Boolean(
-      (prevAutoMention && prevAutoMention !== groupMentionUsername
-        ? stripLeadingAutoMention(base, prevAutoMention)
+      (prevAutoMention && prevAutoMention.username !== groupMentionUsername
+        ? stripAutoMention(base, prevAutoMention)
         : base
       ).trim(),
     );
@@ -2171,6 +2183,7 @@ export default function ChatView() {
       refMsgs: refItems,
       pendingAction: null,
       autoMentionUsername: planned.autoMentionUsername ?? null,
+      autoMentionStart: planned.autoMentionStart ?? null,
       ...(clearSavedReply ? { replyTo: null } : {}),
     });
     if (preservedDraft) {
@@ -2207,7 +2220,9 @@ export default function ChatView() {
         ? pendingAiAction
         : { ...pendingAiAction, items };
     const prevAutoMention =
-      conv.kind === "group" ? getState().drafts[conv.id]?.ai?.auto_mention_username : undefined;
+      conv.kind === "group"
+        ? getDraftAutoMention(getState().drafts[conv.id]?.ai, text)
+        : undefined;
     const groupSupUsernames = conv.kind === "group" ? getGroupSupervisorUsernames() : undefined;
     const planned = planPendingAiAction(
       effectivePending,
@@ -2228,8 +2243,8 @@ export default function ChatView() {
       return;
     }
     const preservedDraft = Boolean(
-      (prevAutoMention && prevAutoMention !== effectivePending.mention_username
-        ? stripLeadingAutoMention(text, prevAutoMention)
+      (prevAutoMention && prevAutoMention.username !== effectivePending.mention_username
+        ? stripAutoMention(text, prevAutoMention)
         : text
       ).trim(),
     );
@@ -2250,6 +2265,7 @@ export default function ChatView() {
       refMsgs: items,
       pendingAction: null,
       autoMentionUsername: planned.autoMentionUsername ?? null,
+      autoMentionStart: planned.autoMentionStart ?? null,
       ...(clearSavedReply ? { replyTo: null } : {}),
     });
     if (effectivePending.kind === "summarize_selected") {
@@ -4086,7 +4102,7 @@ export default function ChatView() {
                 return (
                   <div className="ai-conflict-bar" data-testid="ai-mention-conflict-bar">
                     <span className="ai-conflict-text">
-                      草稿中仍包含手写的 {liveConflicts.map((u) => `@${u}`).join("、")}（将同时唤醒多位主管，当前目标 @{mentionConflictPrompt.targetUsername}）
+                      草稿中仍包含其他主管提及 {liveConflicts.map((u) => `@${u}`).join("、")}（将同时唤醒多位主管，当前目标 @{mentionConflictPrompt.targetUsername}）
                     </span>
                     <span className="ai-pending-actions">
                       <button
@@ -4095,7 +4111,7 @@ export default function ChatView() {
                         data-testid="ai-conflict-keep"
                         onClick={() => setMentionConflictPrompt(null)}
                       >
-                        保留手写 @
+                        保留 @
                       </button>
                       <button
                         type="button"
@@ -4114,7 +4130,9 @@ export default function ChatView() {
                 pendingAiAction,
                 text,
                 MAX_CHAT_MESSAGE_CHARS,
-                conv.kind === "group" ? s.drafts[conv.id]?.ai?.auto_mention_username : undefined,
+                conv.kind === "group"
+                  ? getDraftAutoMention(s.drafts[conv.id]?.ai, text)
+                  : undefined,
               );
               const isBatch = pendingAiAction.kind === "summarize_selected";
               return (

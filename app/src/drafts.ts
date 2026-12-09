@@ -69,8 +69,45 @@ export interface DraftAiContext {
   reply_to?: DraftAiReplyTarget;
   /** 群聊草稿接近字数上限时保留的待恢复目标/选集（单条问主管或批量 AI 总结） */
   pending_action?: DraftAiPendingAction;
-  /** 由 AI 快捷动作（「问主管」/「AI 总结」）自动添加到草稿开头的 @username，切换目标主管时仅替换此处，不误删用户手写 @提及 */
+  /** 由 AI 快捷动作（「问主管」/「AI 总结」）自动添加的 @username，切换目标主管时仅替换此处，不误删用户手写 @提及 */
   auto_mention_username?: string;
+  /** 自动提及 `@username` 在草稿文本中的 UTF-16 字符偏移（指向 `@`）；编辑时动态跟踪，缺省时兼容旧草稿（按行首处理） */
+  auto_mention_start?: number;
+}
+
+export interface DraftAutoMention {
+  username: string;
+  start: number;
+}
+
+/**
+ * 判断草稿指定偏移 `start` 处是否正好是完整的 `@username`（按 `[A-Za-z0-9_]+` 完整账号匹配，
+ * 与服务端 `parse_mentions` 口径一致，避免 `@qa2` / `@qa_v2` 误判为 `@qa`）。
+ */
+export function hasExactMentionAt(
+  text: string,
+  start: number,
+  username?: string | null,
+): boolean {
+  const target = username?.trim() || "";
+  if (!target || !Number.isInteger(start) || start < 0 || start >= text.length) return false;
+  if (text[start] !== "@") return false;
+  const m = /^[A-Za-z0-9_]+/.exec(text.slice(start + 1));
+  return Boolean(m && m[0] === target);
+}
+
+/**
+ * 查找草稿开头（允许前导水平空白）匹配的 `@username` 所在的 `@` 偏移；不匹配返回 undefined。
+ */
+export function findLeadingAutoMentionStart(
+  text: string,
+  username?: string | null,
+): number | undefined {
+  const target = username?.trim() || "";
+  if (!target) return undefined;
+  const m = /^([ \t]*)@([A-Za-z0-9_]+)/.exec(text);
+  if (!m || m[2] !== target) return undefined;
+  return m[1].length;
 }
 
 /**
@@ -78,10 +115,79 @@ export interface DraftAiContext {
  * 按 `[A-Za-z0-9_]+` 完整账号匹配，与服务端 `parse_mentions` 口径一致）。
  */
 export function hasLeadingAutoMention(text: string, username?: string | null): boolean {
+  return findLeadingAutoMentionStart(text, username) !== undefined;
+}
+
+/**
+ * 从草稿 AI 状态中解析当前有效的自动提及位置（校验文本对应位置仍是完整 `@username`；
+ * 兼容仅有 `auto_mention_username`、无 `auto_mention_start` 的旧草稿，按行首回退）。
+ */
+export function getDraftAutoMention(
+  ai: DraftAiContext | undefined,
+  text: string,
+): DraftAutoMention | undefined {
+  const username = ai?.auto_mention_username?.trim();
+  if (!username) return undefined;
+  const start =
+    typeof ai?.auto_mention_start === "number" &&
+    Number.isInteger(ai.auto_mention_start) &&
+    ai.auto_mention_start >= 0
+      ? ai.auto_mention_start
+      : findLeadingAutoMentionStart(text, username);
+  if (start === undefined || !hasExactMentionAt(text, start, username)) return undefined;
+  return { username, start };
+}
+
+/**
+ * 在草稿文本从 `prevText` 编辑为 `nextText` 时跟踪自动提及 `@username` 的位置：
+ * - 编辑严格发生在自动提及之后：保持原位置不变（同时校验 `@username` 未被拼接成 `@username2` 等其他账号）；
+ * - 编辑严格发生在自动提及之前（如在 `@qa 请核对` 前补写「补充：」）：按文本长度差平移偏移量；
+ * - 编辑与自动提及本身重叠，或无法确认位置（如跨区间批量替换、删改该提及）：返回 undefined，由上层清除自动标记并在切换主管时提示用户选择。
+ */
+export function trackAutoMentionOnEdit(
+  prevText: string,
+  nextText: string,
+  username?: string | null,
+  prevStart?: number,
+): number | undefined {
   const target = username?.trim() || "";
-  if (!target) return false;
-  const m = /^[ \t]*@([A-Za-z0-9_]+)/.exec(text);
-  return Boolean(m && m[1] === target);
+  if (!target) return undefined;
+  const oldStart =
+    typeof prevStart === "number" && Number.isInteger(prevStart) && prevStart >= 0
+      ? prevStart
+      : findLeadingAutoMentionStart(prevText, target);
+  if (oldStart === undefined || !hasExactMentionAt(prevText, oldStart, target)) {
+    return undefined;
+  }
+  if (prevText === nextText) return oldStart;
+
+  const oldEnd = oldStart + 1 + target.length;
+  const minLen = Math.min(prevText.length, nextText.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && prevText[prefixLen] === nextText[prefixLen]) {
+    prefixLen++;
+  }
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    prevText[prevText.length - 1 - suffixLen] === nextText[nextText.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const editStart = prefixLen;
+  const editOldEnd = prevText.length - suffixLen;
+  let newStart: number | undefined;
+  if (editStart >= oldEnd) {
+    newStart = oldStart;
+  } else if (editOldEnd <= oldStart) {
+    newStart = oldStart + (nextText.length - prevText.length);
+  } else {
+    return undefined;
+  }
+
+  return hasExactMentionAt(nextText, newStart, target) ? newStart : undefined;
 }
 
 export interface DraftEntry {
@@ -213,6 +319,13 @@ function parseDraftAi(v: unknown): DraftAiContext | undefined {
     typeof o.auto_mention_username === "string" && o.auto_mention_username.trim()
       ? o.auto_mention_username.trim()
       : undefined;
+  const auto_mention_start =
+    auto_mention_username &&
+    typeof o.auto_mention_start === "number" &&
+    Number.isInteger(o.auto_mention_start) &&
+    o.auto_mention_start >= 0
+      ? o.auto_mention_start
+      : undefined;
   const out: DraftAiContext = {};
   if (project_id) out.project_id = project_id;
   if (identity_id) out.identity_id = identity_id;
@@ -224,7 +337,10 @@ function parseDraftAi(v: unknown): DraftAiContext | undefined {
   }
   if (reply_to) out.reply_to = reply_to;
   if (pending_action) out.pending_action = pending_action;
-  if (auto_mention_username) out.auto_mention_username = auto_mention_username;
+  if (auto_mention_username) {
+    out.auto_mention_username = auto_mention_username;
+    if (auto_mention_start !== undefined) out.auto_mention_start = auto_mention_start;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -347,6 +463,7 @@ export type DraftAiPatch = Partial<{
   reply_to: DraftAiReplyTarget | undefined;
   pending_action: DraftAiPendingAction | undefined;
   auto_mention_username: string | undefined;
+  auto_mention_start: number | undefined;
 }>;
 
 export function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiContext {
@@ -365,8 +482,9 @@ export function hasDraftAiFields(ai: DraftAiContext | undefined): ai is DraftAiC
 }
 
 /**
- * 更新某会话草稿文本；若草稿开头不再包含已记录的自动 `@username`，同步清除 `auto_mention_username`，
- * 避免用户清空或改写草稿后再手写同主管 `@username` 时被误判为系统自动添加。
+ * 更新某会话草稿文本；在编辑时跟踪已记录自动 `@username` 的位置偏移，
+ * 若用户改写/删除该自动提及或无法确认其位置，则同步清除 `auto_mention_username` / `auto_mention_start`，
+ * 避免后续手写同主管 `@username` 被误判为系统自动添加。
  */
 export function setDraftText(
   drafts: Record<string, DraftEntry>,
@@ -376,9 +494,20 @@ export function setDraftText(
   const next = { ...drafts };
   const cur = next[convId];
   let nextAi = cur?.ai;
-  if (nextAi?.auto_mention_username && !hasLeadingAutoMention(text, nextAi.auto_mention_username)) {
-    const { auto_mention_username: _dropped, ...rest } = nextAi;
-    nextAi = hasDraftAiFields(rest) ? rest : undefined;
+  if (nextAi?.auto_mention_username) {
+    const trackedStart = trackAutoMentionOnEdit(
+      cur?.text ?? "",
+      text,
+      nextAi.auto_mention_username,
+      nextAi.auto_mention_start,
+    );
+    if (trackedStart === undefined) {
+      const { auto_mention_username: _droppedUser, auto_mention_start: _droppedStart, ...rest } =
+        nextAi;
+      nextAi = hasDraftAiFields(rest) ? rest : undefined;
+    } else if (nextAi.auto_mention_start !== trackedStart) {
+      nextAi = { ...nextAi, auto_mention_start: trackedStart };
+    }
   }
   if (text || cur?.reuse || nextAi) {
     next[convId] = {
@@ -447,8 +576,27 @@ export function mergeDraftAi(
   }
   if ("auto_mention_username" in patch) {
     const v = patch.auto_mention_username?.trim();
-    if (v) nextAi.auto_mention_username = v;
-    else delete nextAi.auto_mention_username;
+    if (v) {
+      nextAi.auto_mention_username = v;
+      if (!("auto_mention_start" in patch)) {
+        delete nextAi.auto_mention_start;
+      }
+    } else {
+      delete nextAi.auto_mention_username;
+      delete nextAi.auto_mention_start;
+    }
+  }
+  if ("auto_mention_start" in patch) {
+    if (
+      nextAi.auto_mention_username &&
+      typeof patch.auto_mention_start === "number" &&
+      Number.isInteger(patch.auto_mention_start) &&
+      patch.auto_mention_start >= 0
+    ) {
+      nextAi.auto_mention_start = patch.auto_mention_start;
+    } else {
+      delete nextAi.auto_mention_start;
+    }
   }
   const next = { ...drafts };
   if (hasDraftAiFields(nextAi)) {

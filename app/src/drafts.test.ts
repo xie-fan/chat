@@ -4,9 +4,11 @@ import {
   clearSentAiRefs,
   draftsKey,
   failReuseSend,
+  getDraftAutoMention,
   mergeDraftAi,
   readDrafts,
   setDraftText,
+  trackAutoMentionOnEdit,
   unsentRefMsgs,
   unsentText,
   writeDrafts,
@@ -336,24 +338,63 @@ describe("结构化 AI 选择随草稿持久化（draft.ai）", () => {
     expect(legacySentCleared.g1?.ai?.reply_to).toEqual(reselected);
   });
 
-  it("auto_mention_username 随草稿持久化，用户编辑移除开头自动提及后自动清除", () => {
+  it("auto_mention_username 与 auto_mention_start 随草稿持久化并在编辑时动态跟踪位置", () => {
     const st = memStorage();
     let drafts = setDraftText({}, "g1", "@qa 请对比 @qa 的结论");
-    drafts = mergeDraftAi(drafts, "g1", { auto_mention_username: "qa" });
+    drafts = mergeDraftAi(drafts, "g1", { auto_mention_username: "qa", auto_mention_start: 0 });
     writeDrafts(st, A, "u1", drafts);
     const reloaded = readDrafts(st, A, "u1");
     expect(reloaded.g1?.ai?.auto_mention_username).toBe("qa");
+    expect(reloaded.g1?.ai?.auto_mention_start).toBe(0);
 
-    // 继续编辑正文（开头 @qa 仍在）-> 保留 auto_mention_username
-    const editedBody = setDraftText(reloaded, "g1", "@qa 请对比 @qa 和 @ops 的结论");
+    // 1. 在自动提及前补字（「补充：」）-> 平移 auto_mention_start 而不丢失自动标记
+    const prepended = setDraftText(reloaded, "g1", "补充：@qa 请对比 @qa 的结论");
+    expect(prepended.g1?.ai?.auto_mention_username).toBe("qa");
+    expect(prepended.g1?.ai?.auto_mention_start).toBe(3);
+    expect(getDraftAutoMention(prepended.g1?.ai, prepended.g1!.text)).toEqual({
+      username: "qa",
+      start: 3,
+    });
+    // 持久化重开后位置仍保留
+    writeDrafts(st, A, "u1", prepended);
+    const reloadedPrepended = readDrafts(st, A, "u1");
+    expect(reloadedPrepended.g1?.ai).toEqual({
+      auto_mention_username: "qa",
+      auto_mention_start: 3,
+    });
+
+    // 2. 继续编辑前缀或自动提及之后的正文 -> 精确维护偏移
+    const editedPrefix = setDraftText(reloadedPrepended, "g1", "补充说明：@qa 请对比 @qa 的结论");
+    expect(editedPrefix.g1?.ai?.auto_mention_start).toBe(5);
+    const editedBody = setDraftText(editedPrefix, "g1", "补充说明：@qa 请对比 @qa 和 @ops 的结论");
     expect(editedBody.g1?.ai?.auto_mention_username).toBe("qa");
+    expect(editedBody.g1?.ai?.auto_mention_start).toBe(5);
 
-    // 用户删掉开头的 @qa（只保留正文中的手写 @qa）-> 立即清除 auto_mention_username
-    const deletedLeading = setDraftText(editedBody, "g1", "请对比 @qa 和 @ops 的结论");
-    expect(deletedLeading.g1?.ai?.auto_mention_username).toBeUndefined();
-    expect(deletedLeading.g1?.ai).toBeUndefined();
+    // 3. 把自动提及改成 @qa2（不再精确匹配 @qa）-> 清除自动标记
+    const mutatedMention = setDraftText(editedBody, "g1", "补充说明：@qa2 请对比 @qa 和 @ops 的结论");
+    expect(mutatedMention.g1?.ai?.auto_mention_username).toBeUndefined();
+    expect(mutatedMention.g1?.ai?.auto_mention_start).toBeUndefined();
 
-    // 用户清空草稿再手写 @qa -> 不再带有 auto_mention_username
+    // 4. 用户删掉自动添加的 @qa（只保留正文中的手写 @qa）-> 立即清除自动标记
+    const deletedAuto = setDraftText(editedBody, "g1", "补充说明：请对比 @qa 和 @ops 的结论");
+    expect(deletedAuto.g1?.ai?.auto_mention_username).toBeUndefined();
+    expect(deletedAuto.g1?.ai).toBeUndefined();
+
+    // 5. 跨区间整段替换导致位置无法确认 -> 清除自动标记（后续切换主管时提示用户选择）
+    const ambiguousEdit = setDraftText(editedBody, "g1", "重写的 @qa 新内容");
+    expect(ambiguousEdit.g1?.ai?.auto_mention_username).toBeUndefined();
+    expect(trackAutoMentionOnEdit("@qa 请核对", "重写的 @qa 新内容", "qa", 0)).toBeUndefined();
+
+    // 6. 兼容旧版仅保存 auto_mention_username（无 auto_mention_start）的草稿：在前面补字也能正常跟踪
+    let legacy = setDraftText({}, "g2", "@qa 请核对");
+    legacy = mergeDraftAi(legacy, "g2", { auto_mention_username: "qa" });
+    const legacyPrepended = setDraftText(legacy, "g2", "补充：@qa 请核对");
+    expect(legacyPrepended.g2?.ai).toEqual({
+      auto_mention_username: "qa",
+      auto_mention_start: 3,
+    });
+
+    // 7. 用户清空草稿再手写 @qa -> 不再带有 auto_mention_username
     const cleared = setDraftText(editedBody, "g1", "");
     expect(cleared).toEqual({});
     const handTyped = setDraftText(cleared, "g1", "@qa 帮我看下");

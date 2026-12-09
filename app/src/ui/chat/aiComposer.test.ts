@@ -31,7 +31,14 @@ import {
   toDraftAiReplyTarget,
   upsertPromptTemplate,
 } from "./aiComposer";
-import { clearSentAiRefs, mergeDraftAi } from "../../drafts";
+import {
+  clearSentAiRefs,
+  getDraftAutoMention,
+  mergeDraftAi,
+  readDrafts,
+  setDraftText,
+  writeDrafts,
+} from "../../drafts";
 import { memStorage } from "../../testStorage";
 
 function makeMsg(id: string, patch: Partial<MessageView> = {}): MessageView {
@@ -303,12 +310,14 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "bot",
+      autoMentionStart: 0,
     });
     expect(planAskSupervisorDraft("@bot_admin 已看过", "bot")).toEqual({
       text: "@bot @bot_admin 已看过",
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "bot",
+      autoMentionStart: 0,
     });
     // 满 4000 字且只含 @bot_admin 时，必须判定缺少 @bot 并提示需留出空间
     const longPrefixCollision = `@bot_admin ${"a".repeat(MAX_CHAT_MESSAGE_CHARS - "@bot_admin ".length)}`;
@@ -329,6 +338,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "supervisor_bot",
+      autoMentionStart: 0,
     });
     expect(Array.from(trailingPlan.text.trim()).length).toBe(MAX_CHAT_MESSAGE_CHARS);
 
@@ -340,6 +350,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "supervisor_bot",
+      autoMentionStart: 0,
     });
     expect(Array.from(leadTrailPlan.text.trim()).length).toBe(MAX_CHAT_MESSAGE_CHARS);
 
@@ -396,6 +407,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "supervisor_bot",
+      autoMentionStart: 0,
     });
 
     // 若用户清空了草稿，继续应用会直接生成默认总结提示
@@ -405,6 +417,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "supervisor_bot",
+      autoMentionStart: 0,
     });
   });
 
@@ -645,6 +658,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "dev",
+      autoMentionStart: 0,
     });
     // 用户手写在句首的「@qa 请对比下结论」（无自动提及），切到 @dev 不静默删除手写 @qa；
     // 再从 @dev 切到 @ops 时，仅替换刚刚自动添加的 @dev，手写 @qa 仍完好保留
@@ -654,6 +668,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "dev",
+      autoMentionStart: 0,
     });
     expect(
       planAskSupervisorDraft(afterDev.text, "ops", MAX_CHAT_MESSAGE_CHARS, afterDev.autoMentionUsername),
@@ -662,6 +677,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "ops",
+      autoMentionStart: 0,
     });
 
     // 2. 草稿同时包含开头自动提及 @qa 与正文手写提及 @qa：切换到 @dev 时只替换开头自动提及，保留手写 @qa
@@ -672,6 +688,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "dev",
+      autoMentionStart: 0,
     });
     // 批量「AI 总结」同理：草稿同时有开头自动提及 @sup_a 与正文手写 @qa，切到 @dev 时只替换 @sup_a
     expect(
@@ -681,6 +698,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "dev",
+      autoMentionStart: 0,
     });
 
     // 3. 草稿有开头自动提及 @sup_a，正文手写了新目标 @dev：移除旧自动提及 @sup_a，不重复添加 @dev，
@@ -708,6 +726,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "ops",
+      autoMentionStart: 0,
     });
 
     // 4. 草稿仅剩旧的自动 @sup_a + 空白：切换后按空草稿填充默认提示
@@ -718,6 +737,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
     });
     expect(
       planSummarizeSelectedDraft("@sup_a", 3, "sup_b", MAX_CHAT_MESSAGE_CHARS, "sup_a"),
@@ -726,6 +746,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
     });
   });
 
@@ -741,6 +762,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
     });
 
     // 2. 短换长超限：草稿 4000 字含自动 @a （3 字），切换到 @supervisor_beta （17 字）仅超 14 字而非 17 字；
@@ -780,6 +802,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "supervisor_beta",
+      autoMentionStart: 0,
     });
     expect(Array.from(applied.text).length).toBe(MAX_CHAT_MESSAGE_CHARS);
     expect(hasExactMention(applied.text, "a")).toBe(false);
@@ -803,6 +826,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
       conflictingHandwrittenMentions: ["sup_c"],
     });
 
@@ -821,6 +845,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
       conflictingHandwrittenMentions: ["sup_a"],
     });
 
@@ -837,6 +862,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
     });
     expect(onlyAutoA.conflictingHandwrittenMentions).toBeUndefined();
 
@@ -870,6 +896,7 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       mentionOmittedForLimit: false,
       charsNeeded: 0,
       autoMentionUsername: "sup_b",
+      autoMentionStart: 0,
       conflictingHandwrittenMentions: ["sup_c"],
     });
 
@@ -883,5 +910,103 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       removeExactMentions("第一行 @sup_a\n@sup_c 第二行 @sup_a_v2 @alice", ["sup_a", "sup_c"]),
     ).toBe("第一行\n第二行 @sup_a_v2 @alice");
     expect(removeExactMentions("请@sup_a帮我看下", ["sup_a"])).toBe("请帮我看下");
+  });
+
+  it("在自动提及前补字后再切换主管：保留正文且只替换自动提及；位置无法确认时提示用户选择", () => {
+    const st = memStorage();
+    const groupSups = ["qa", "dev", "ops"];
+
+    // 1. 快捷动作插入「@qa 请核对」并保存到草稿
+    const initial = planAskSupervisorDraft("请核对", "qa", MAX_CHAT_MESSAGE_CHARS, undefined, groupSups);
+    expect(initial).toEqual({
+      text: "@qa 请核对",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "qa",
+      autoMentionStart: 0,
+    });
+    let drafts = setDraftText({}, "g1", initial.text);
+    drafts = mergeDraftAi(drafts, "g1", {
+      auto_mention_username: initial.autoMentionUsername,
+      auto_mention_start: initial.autoMentionStart,
+    });
+
+    // 2. 用户在自动提及前补上「补充：」，并经历草稿持久化重开
+    drafts = setDraftText(drafts, "g1", "补充：@qa 请核对");
+    writeDrafts(st, "srv", "u1", drafts);
+    const reloaded = readDrafts(st, "srv", "u1");
+    const tracked = getDraftAutoMention(reloaded.g1?.ai, reloaded.g1!.text);
+    expect(tracked).toEqual({ username: "qa", start: 3 });
+
+    // 3. 切换目标主管到 dev：完整保留前补的「补充：」与后文「请核对」，仅原位替换自动提及 @qa -> @dev，不再同时唤起两位主管
+    const switchedToDev = planAskSupervisorDraft(
+      reloaded.g1!.text,
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      tracked,
+      groupSups,
+    );
+    expect(switchedToDev).toEqual({
+      text: "补充：@dev 请核对",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+      autoMentionStart: 3,
+    });
+    expect(switchedToDev.conflictingHandwrittenMentions).toBeUndefined();
+    expect(hasExactMention(switchedToDev.text, "qa")).toBe(false);
+    expect(hasExactMention(switchedToDev.text, "dev")).toBe(true);
+
+    // 4. 若正文里还手写了其他或同名 @qa：切换主管只替换已跟踪位置的自动提及，保留手写 @qa 并提示冲突
+    const withPrependedAndHandwritten = planSummarizeSelectedDraft(
+      "补充：@qa 请核对并对比 @qa 的历史结论",
+      2,
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      { username: "qa", start: 3 },
+      groupSups,
+    );
+    expect(withPrependedAndHandwritten).toEqual({
+      text: "补充：@dev 请核对并对比 @qa 的历史结论",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+      autoMentionStart: 3,
+      conflictingHandwrittenMentions: ["qa"],
+    });
+
+    // 5. 若正文里已经手写了新目标 @dev：切到 dev 时仅移除已跟踪位置的自动 @qa，不重复添加 @dev
+    const switchedToExistingDev = planAskSupervisorDraft(
+      "补充：@qa 请让 @dev 一起复核",
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      { username: "qa", start: 3 },
+      groupSups,
+    );
+    expect(switchedToExistingDev).toEqual({
+      text: "补充：请让 @dev 一起复核",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+
+    // 6. 位置无法确认时（例如跨区间整体改写清除了自动标记）：不静默删除 @qa，而是通过 conflictingHandwrittenMentions 提示用户选择
+    const unconfirmedDrafts = setDraftText(reloaded, "g1", "整段重写后的 @qa 新问题");
+    const unconfirmedTracked = getDraftAutoMention(unconfirmedDrafts.g1?.ai, unconfirmedDrafts.g1!.text);
+    expect(unconfirmedTracked).toBeUndefined();
+    const unconfirmedSwitch = planAskSupervisorDraft(
+      unconfirmedDrafts.g1!.text,
+      "dev",
+      MAX_CHAT_MESSAGE_CHARS,
+      unconfirmedTracked,
+      groupSups,
+    );
+    expect(unconfirmedSwitch).toEqual({
+      text: "@dev 整段重写后的 @qa 新问题",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+      autoMentionUsername: "dev",
+      autoMentionStart: 0,
+      conflictingHandwrittenMentions: ["qa"],
+    });
   });
 });
