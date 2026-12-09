@@ -1417,7 +1417,14 @@ impl HostRuntime {
                 let mut pinned_commit_path = false;
                 if let Some(ref mut att) = msg.staged_attachment {
                     if let Some(old_lp) = att.local_path.clone() {
-                        let _ = self.store.pin_staged_media(&old_lp, &commit_pin_owner);
+                        if let Err(e) = self.store.pin_staged_media(&old_lp, &commit_pin_owner) {
+                            eprintln!(
+                                "[host-runtime] failed to pin staged attachment before commit: {e}"
+                            );
+                            return InboxCommitOutcome::TransientFailure(PreparedInboxItem::Ready(
+                                msg,
+                            ));
+                        }
                         if std::path::Path::new(&old_lp).is_file() {
                             pinned_commit_path = true;
                         } else {
@@ -1435,9 +1442,17 @@ impl HostRuntime {
                                 match dl_res {
                                     AttachmentDownloadResult::Staged(new_path) => {
                                         let new_lp = new_path.to_string_lossy().into_owned();
-                                        let _ = self
-                                            .store
-                                            .pin_staged_media(&new_lp, &commit_pin_owner);
+                                        if let Err(e) =
+                                            self.store.pin_staged_media(&new_lp, &commit_pin_owner)
+                                        {
+                                            eprintln!(
+                                                "[host-runtime] failed to pin re-downloaded attachment before commit: {e}"
+                                            );
+                                            att.local_path = Some(new_lp);
+                                            return InboxCommitOutcome::TransientFailure(
+                                                PreparedInboxItem::Ready(msg),
+                                            );
+                                        }
                                         if !std::path::Path::new(&new_lp).is_file() {
                                             let _ = self
                                                 .store
@@ -1475,15 +1490,15 @@ impl HostRuntime {
                 let brain_run_id = Uuid::new_v4().to_string();
                 let wakeup_req = WakeupRequest {
                     conversation_id: conv_id.to_string(),
-                    conv_type: msg.conv_type,
+                    conv_type: msg.conv_type.clone(),
                     trigger_kind: "chat_message".into(),
                     source_client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
                     source_server_msg_id: Some(msg.msg_id.clone()),
                     requester_user_id: msg.sender_id.clone(),
                     requester_name: msg.sender_name.clone(),
-                    requester_host_role: msg.sender_host_role,
+                    requester_host_role: msg.sender_host_role.clone(),
                     content: msg.content.clone(),
-                    reply_to_id: msg.reply_to_id,
+                    reply_to_id: msg.reply_to_id.clone(),
                     reply_to_preview: msg.reply_to_preview.clone(),
                     attachments: msg.staged_attachment.clone().into_iter().collect(),
                     extra_subagent_refs: Vec::new(),
@@ -1509,21 +1524,21 @@ impl HostRuntime {
                     &ProcessedMessage {
                         dedupe_key: format!("server:{}", msg.msg_id),
                         conversation_id: conv_id.to_string(),
-                        client_msg_id: msg.client_msg_id,
+                        client_msg_id: msg.client_msg_id.clone(),
                         server_msg_id: Some(msg.msg_id.clone()),
                         server_seq: Some(msg.seq),
                         created_at: now.clone(),
                     },
                     &CachedMessage {
-                        id: msg.msg_id,
+                        id: msg.msg_id.clone(),
                         conversation_id: conv_id.to_string(),
                         seq: msg.seq,
-                        sender_id: msg.sender_id,
-                        sender_name: msg.sender_name,
-                        content: msg.content,
-                        attachment: msg.staged_attachment,
-                        reply_to_preview: msg.reply_to_preview,
-                        created_at: msg.created_at,
+                        sender_id: msg.sender_id.clone(),
+                        sender_name: msg.sender_name.clone(),
+                        content: msg.content.clone(),
+                        attachment: msg.staged_attachment.clone(),
+                        reply_to_preview: msg.reply_to_preview.clone(),
+                        created_at: msg.created_at.clone(),
                     },
                     &PendingWakeup {
                         id: brain_run_id.clone(),
@@ -1538,15 +1553,8 @@ impl HostRuntime {
                         if pinned_commit_path {
                             let _ = self.store.unpin_staged_media_by_owner(&commit_pin_owner);
                         }
-                        if let Some(ref lp) = staged_local_path {
-                            self.store
-                                .unpin_prefetched_staged_path(std::path::Path::new(lp));
-                        }
                         eprintln!("[host-runtime] failed to persist inbox message + wakeup: {e}");
-                        return InboxCommitOutcome::Committed {
-                            ack: None,
-                            was_echo_hit: false,
-                        };
+                        return InboxCommitOutcome::TransientFailure(PreparedInboxItem::Ready(msg));
                     }
                 };
                 if pinned_commit_path {
@@ -7670,6 +7678,143 @@ mod tests {
         );
 
         server_task.abort();
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_commit_failure_retains_head_seq_blocks_ack_and_retries_after_unlock() {
+        use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
+        use futures_util::future::BoxFuture;
+
+        struct OrderDriver {
+            recorded: Arc<Mutex<Vec<String>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl SupervisorDriver for OrderDriver {
+            fn execute_turn(
+                &self,
+                input: DriverTurnInput,
+                _event_sink: mpsc::Sender<Value>,
+                _cancel: watch::Receiver<bool>,
+            ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
+                let recorded = self.recorded.clone();
+                let notify = self.notify.clone();
+                Box::pin(async move {
+                    recorded.lock().unwrap().push(input.warm_prompt);
+                    notify.notify_waiters();
+                    Ok(DriverTurnOutput {
+                        final_text: "ok".into(),
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
+                })
+            }
+
+            fn invalidate_session(&self, _conversation_id: &str) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+
+            fn shutdown(&self) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chat-sqlite-lock-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.set_inbox_retry_delays_ms(vec![20, 20, 20]);
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        rt.engine.set_custom_driver(Arc::new(OrderDriver {
+            recorded: recorded.clone(),
+            notify: notify.clone(),
+        }));
+
+        // Acquire an external SQLite write lock to force commit_inbox_message_with_wakeup to fail
+        let lock_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-lock",
+                "conv_type": "dm",
+                "message_id": "srv-lock-10",
+                "seq": 10,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "first-under-sqlite-lock"
+            }),
+            out_tx.clone(),
+        );
+        rt.dispatch_inbox_message(
+            json!({
+                "type": "supervisor_inbox_msg",
+                "conversation_id": "conv-lock",
+                "conv_type": "dm",
+                "message_id": "srv-lock-11",
+                "seq": 11,
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "second-behind-sqlite-lock"
+            }),
+            out_tx.clone(),
+        );
+
+        // While SQLite write lock is held, neither seq=10 nor seq=11 may be ACKed or executed
+        let early_ack = tokio::time::timeout(Duration::from_millis(180), out_rx.recv()).await;
+        assert!(
+            early_ack.is_err(),
+            "must not emit ACK while seq=10 SQLite commit fails; got={early_ack:?}"
+        );
+        assert!(
+            recorded.lock().unwrap().is_empty(),
+            "must not execute supervisor turns while seq=10 SQLite commit fails"
+        );
+
+        // Release the SQLite write lock; both seq=10 and seq=11 must retry, commit in order, and ACK to 11
+        lock_conn.execute_batch("COMMIT;").unwrap();
+        drop(lock_conn);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().len() < 2 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for retried turns after unlock; recorded={:?}",
+                recorded.lock().unwrap()
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
+        }
+
+        let mut max_ack = 0i64;
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while max_ack < 11 && tokio::time::Instant::now() < ack_deadline {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+            {
+                if frame["type"] == "supervisor_inbox_ack" {
+                    max_ack = max_ack.max(frame["seq"].as_i64().unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(max_ack, 11, "ACK must advance to seq=11 after SQLite retry succeeds");
+
+        let turns = recorded.lock().unwrap().clone();
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].contains("first-under-sqlite-lock"));
+        assert!(turns[1].contains("second-behind-sqlite-lock"));
+
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
