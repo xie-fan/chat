@@ -37,9 +37,11 @@ import {
   getState,
   isOwnMessage,
   isViewing,
+  markSubagentSubscribedOnConn,
   mergeConversationLists,
   pushToast,
   replyPreview,
+  resetSubagentConnSubscriptions,
   resolveAck,
   setState,
   shouldNotify,
@@ -218,6 +220,7 @@ export function stopWs() {
     ws.close();
     ws = null;
   }
+  resetSubagentConnSubscriptions();
   setState({ wsReady: false });
 }
 
@@ -288,6 +291,7 @@ async function connect() {
   sock.onopen = () => {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
     attempts = 0;
+    resetSubagentConnSubscriptions();
     setState({ wsReady: true });
     scheduleHeartbeat(sock);
     flushAcpSubscriptions(sock);
@@ -832,6 +836,7 @@ function flushAcpSubscriptions(sock: WebSocket) {
     } catch {}
   }
   for (const sub of subagentSubs.values()) {
+    markSubagentSubscribedOnConn(`${sub.hostId}:${sub.runId}`);
     try {
       sock.send(
         JSON.stringify({
@@ -848,6 +853,7 @@ function flushAcpSubscriptions(sock: WebSocket) {
 export function subscribeSubagentRun(hostId: string, runId: string, afterSeq?: number): boolean {
   if (!hostId || !runId) return false;
   const key = `${hostId}:${runId}`;
+  const firstOnConn = markSubagentSubscribedOnConn(key);
   const prev = subagentSubs.get(key);
   if (prev) {
     prev.count += 1;
@@ -861,7 +867,7 @@ export function subscribeSubagentRun(hostId: string, runId: string, afterSeq?: n
     run_id: runId,
     ...(afterSeq != null ? { after_seq: afterSeq } : {}),
   });
-  return true;
+  return firstOnConn;
 }
 
 export function unsubscribeSubagentRun(hostId: string, runId: string) {

@@ -1346,6 +1346,20 @@ impl HostRuntime {
             Some("subagent_subscribe") => {
                 if let Some(run_id) = v["run_id"].as_str() {
                     let after = v["after_seq"].as_i64();
+                    // 先注册实时订阅，再推送当前 run 快照与历史 turns，避免快照与订阅之间丢失状态切换
+                    self.engine.subscribe_remote_stream(run_id);
+                    if let Ok(Some(run)) = self.store.get_subagent_run(run_id) {
+                        let _ = out.try_send(json!({
+                            "type": "subagent_stream",
+                            "run_id": run_id,
+                            "seq": 0,
+                            "event": redact_remote_stream_event(json!({
+                                "kind": "run_status",
+                                "status": run.status,
+                                "run": run,
+                            })),
+                        }));
+                    }
                     if let Ok(turns) = self.store.list_subagent_turns(run_id, after, 200) {
                         for t in turns {
                             let _ = out.try_send(json!({
@@ -1356,7 +1370,6 @@ impl HostRuntime {
                             }));
                         }
                     }
-                    self.engine.subscribe_remote_stream(run_id);
                 }
             }
             Some("subagent_unsubscribe") => {
@@ -3094,6 +3107,85 @@ mod tests {
         );
         assert_eq!(stored_done.updated_at, updated_before);
         assert_eq!(stored_done.status_rev, rev_before);
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_subscribe_pushes_redacted_run_snapshot_and_turns() {
+        let (dir, rt) = temp_rt("subagent_subscribe_snapshot", false);
+        let mut run = crate::store::SubagentRun {
+            id: "run-sub-snap".into(),
+            conversation_id: "conv-sub".into(),
+            status: "waiting_approval".into(),
+            cwd: "/secret/local/repo".into(),
+            worktree_path: Some("/secret/local/wt".into()),
+            updated_at: "2026-12-08T00:00:02Z".into(),
+            ..Default::default()
+        };
+        rt.store.upsert_subagent_run_monotone(&mut run).unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t1".into(),
+                session_id: "run-sub-snap".into(),
+                seq: 1,
+                role: "assistant".into(),
+                status: "completed".into(),
+                payload: json!({ "text": "step 1" }),
+                created_at: "2026-12-08T00:00:01Z".into(),
+                updated_at: "2026-12-08T00:00:01Z".into(),
+            })
+            .unwrap();
+        rt.store
+            .upsert_subagent_turn(&crate::store::SubagentTurn {
+                id: "t2".into(),
+                session_id: "run-sub-snap".into(),
+                seq: 2,
+                role: "assistant".into(),
+                status: "streaming".into(),
+                payload: json!({ "text": "step 2" }),
+                created_at: "2026-12-08T00:00:02Z".into(),
+                updated_at: "2026-12-08T00:00:02Z".into(),
+            })
+            .unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:1".into(),
+            host_id: Some("host-test".into()),
+            host_token: None,
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: None,
+        };
+        let raw = json!({
+            "type": "subagent_subscribe",
+            "run_id": "run-sub-snap",
+            "after_seq": 1,
+        })
+        .to_string();
+        assert!(!rt.handle_frame(&raw, &auth, &out_tx).await);
+
+        let first = out_rx
+            .try_recv()
+            .expect("expected initial run_status snapshot frame");
+        assert_eq!(first["type"], "subagent_stream");
+        assert_eq!(first["run_id"], "run-sub-snap");
+        assert_eq!(first["event"]["kind"], "run_status");
+        assert_eq!(first["event"]["status"], "waiting_approval");
+        assert_eq!(first["event"]["run"]["status_rev"], run.status_rev);
+        assert_eq!(first["event"]["run"]["cwd"], "");
+        assert!(first["event"]["run"]["worktree_path"].is_null());
+
+        let second = out_rx
+            .try_recv()
+            .expect("expected replayed turn frame after after_seq=1");
+        assert_eq!(second["type"], "subagent_stream");
+        assert_eq!(second["seq"], 2);
+        assert_eq!(second["event"]["kind"], "turn");
+        assert_eq!(second["event"]["turn"]["id"], "t2");
+        assert!(out_rx.try_recv().is_err());
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

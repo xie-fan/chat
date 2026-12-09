@@ -454,21 +454,22 @@ export default function SubagentDrawer({
       return;
     }
     let cancelled = false;
-    let subscribed = false;
     const shouldSubscribe = !isLocal && Boolean(resolvedHostId) && hostOnline;
-    void loadRunDetail(selectedRunId).then((fetchedRun) => {
-      if (cancelled || !shouldSubscribe || !resolvedHostId) return;
+    let firstEverSub = false;
+    if (shouldSubscribe && resolvedHostId) {
       const existing = getState().subagentTurns[selectedRunId] ?? [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : undefined;
-      const freshSub = subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
-      subscribed = true;
-      if (freshSub && fetchedRun) {
+      firstEverSub = subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
+    }
+    void loadRunDetail(selectedRunId).then((fetchedRun) => {
+      if (cancelled || !shouldSubscribe) return;
+      if (firstEverSub && fetchedRun) {
         noteLiveSubagentTimestamp(selectedRunId, fetchedRun.updated_at || fetchedRun.started_at);
       }
     });
     return () => {
       cancelled = true;
-      if (subscribed && resolvedHostId) {
+      if (shouldSubscribe && resolvedHostId) {
         unsubscribeSubagentRun(resolvedHostId, selectedRunId);
       }
     };

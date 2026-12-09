@@ -92,6 +92,23 @@ let brainDetailGen = 0;
 const evictedBrainRunMeta = new Map<string, BrainRunView>();
 const lastLiveSubagentUpdatedAt = new Map<string, string>();
 const MAX_LIVE_SUBAGENT_WATERMARKS = 200;
+const subagentSubscribedOnConn = new Set<string>();
+
+/**
+ * Record a `(hostId, runId)` subscription on the current WS connection.
+ * Returns `true` only on the first-ever subscription for this key on the current
+ * WS connection (cleared on WS reconnect/disconnect and `resetTurnRecency()`).
+ */
+export function markSubagentSubscribedOnConn(key: string): boolean {
+  if (!key) return false;
+  if (subagentSubscribedOnConn.has(key)) return false;
+  subagentSubscribedOnConn.add(key);
+  return true;
+}
+
+export function resetSubagentConnSubscriptions(): void {
+  subagentSubscribedOnConn.clear();
+}
 
 export function noteLiveSubagentTimestamp(runId: string, ts: string): void {
   if (!runId || !ts) return;
@@ -212,6 +229,7 @@ export function resetTurnRecency(): void {
   brainDetailGen = 0;
   evictedBrainRunMeta.clear();
   lastLiveSubagentUpdatedAt.clear();
+  subagentSubscribedOnConn.clear();
 }
 
 /**
