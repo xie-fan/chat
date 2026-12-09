@@ -62,6 +62,9 @@ type TopTab = "subagents" | "brain" | "delegations";
 type FilterTab = "all" | "active" | "done";
 type DetailTab = "output" | "prompt" | "diff";
 
+const LEGACY_RECONCILE_RETRY_DELAYS_MS = [500, 1000, 2000] as const;
+const MAX_LEGACY_RECONCILE_RETRIES = LEGACY_RECONCILE_RETRY_DELAYS_MS.length;
+
 export interface SubagentDrawerProps {
   supervisor?: SupervisorView | null;
   conversationId?: string | null;
@@ -382,20 +385,32 @@ export default function SubagentDrawer({
   const foregroundLoadGenRef = useRef(0);
   const reconcileInflightRef = useRef<string | null>(null);
   const reconcilePendingRef = useRef<string | null>(null);
+  const reconcileRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconcileRetryCountRef = useRef<number>(0);
   const mountedRef = useRef(true);
+
+  const clearReconcileRetryTimer = useCallback(() => {
+    if (reconcileRetryTimerRef.current !== null) {
+      clearTimeout(reconcileRetryTimerRef.current);
+      reconcileRetryTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       reconcilePendingRef.current = null;
+      clearReconcileRetryTimer();
+      reconcileRetryCountRef.current = 0;
     };
-  }, []);
+  }, [clearReconcileRetryTimer]);
 
   const reconcileLegacyApproval = useCallback(
     async (runId: string): Promise<void> => {
       if (isLocal || !resolvedSup || !resolvedSup.host_online) return;
       if (selectedRunIdRef.current !== runId) return;
+      clearReconcileRetryTimer();
       if (reconcileInflightRef.current === runId) {
         reconcilePendingRef.current = runId;
         return;
@@ -405,6 +420,7 @@ export default function SubagentDrawer({
         !beforeRun ||
         (beforeRun.status_rev != null && Number.isFinite(beforeRun.status_rev))
       ) {
+        reconcileRetryCountRef.current = 0;
         return;
       }
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
@@ -412,6 +428,7 @@ export default function SubagentDrawer({
       const isAmbiguousLegacyResume =
         beforeRun.status === "waiting_approval" && legacyApprovalEpoch > 0;
       if (!isAmbiguousWaitingApproval && !isAmbiguousLegacyResume) {
+        reconcileRetryCountRef.current = 0;
         return;
       }
       const observedStatus = beforeRun.status;
@@ -425,6 +442,7 @@ export default function SubagentDrawer({
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
         if (!isCurrent()) return;
+        reconcileRetryCountRef.current = 0;
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
         if (
@@ -449,7 +467,24 @@ export default function SubagentDrawer({
         }
         setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: startGen });
       } catch {
-        // 静默补拉失败不影响当前界面展示
+        // 静默补拉遇瞬时错误（如 503）时有界退避重试，避免状态滞留在待审批
+        if (
+          mountedRef.current &&
+          selectedRunIdRef.current === runId &&
+          getSubagentDetailGen() === startGen &&
+          reconcilePendingRef.current !== runId &&
+          reconcileRetryCountRef.current < MAX_LEGACY_RECONCILE_RETRIES
+        ) {
+          const delayMs =
+            LEGACY_RECONCILE_RETRY_DELAYS_MS[reconcileRetryCountRef.current] ??
+            LEGACY_RECONCILE_RETRY_DELAYS_MS[LEGACY_RECONCILE_RETRY_DELAYS_MS.length - 1];
+          reconcileRetryCountRef.current += 1;
+          clearReconcileRetryTimer();
+          reconcileRetryTimerRef.current = setTimeout(() => {
+            reconcileRetryTimerRef.current = null;
+            void reconcileLegacyApproval(runId);
+          }, delayMs);
+        }
       } finally {
         if (reconcileInflightRef.current === runId) {
           reconcileInflightRef.current = null;
@@ -464,12 +499,13 @@ export default function SubagentDrawer({
         }
       }
     },
-    [isLocal, resolvedSup, upsertRuns],
+    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer],
   );
 
   const loadRunDetail = useCallback(
     async (runId: string): Promise<SubagentRunView | null> => {
       if (selectedRunIdRef.current !== runId) return null;
+      clearReconcileRetryTimer();
       const fgGen = ++foregroundLoadGenRef.current;
       const reqGen = nextSubagentDetailRequestGen();
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
@@ -484,6 +520,7 @@ export default function SubagentDrawer({
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           if (!isCurrent()) return null;
+          reconcileRetryCountRef.current = 0;
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
           return detail.run;
@@ -497,6 +534,7 @@ export default function SubagentDrawer({
             runId,
           );
           if (!isCurrent()) return null;
+          reconcileRetryCountRef.current = 0;
           setRemoteOffline(false);
           upsertRuns([detail.run], { legacyApprovalEpoch });
           setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
@@ -516,7 +554,7 @@ export default function SubagentDrawer({
         if (isLatestForeground()) setLoading(false);
       }
     },
-    [isLocal, resolvedSup, upsertRuns],
+    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer],
   );
 
   useEffect(() => {
@@ -558,6 +596,8 @@ export default function SubagentDrawer({
       subscribeSubagentRun(resolvedHostId, selectedRunId, afterSeq);
       offLegacyReconcile = onLegacyApprovalReconcile((runId) => {
         if (runId === selectedRunId) {
+          clearReconcileRetryTimer();
+          reconcileRetryCountRef.current = 0;
           void reconcileLegacyApproval(runId);
         }
       });
@@ -565,6 +605,8 @@ export default function SubagentDrawer({
     void loadRunDetail(selectedRunId);
     return () => {
       offLegacyReconcile?.();
+      clearReconcileRetryTimer();
+      reconcileRetryCountRef.current = 0;
       if (reconcilePendingRef.current === selectedRunId) {
         reconcilePendingRef.current = null;
       }

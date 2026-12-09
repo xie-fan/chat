@@ -567,6 +567,23 @@ export function mergeSubagentRuns(
         if (observedTs) {
           noteLegacyApprovalFloor(run.id, observedTs);
         }
+      } else if (
+        !hasBothRevs &&
+        opts?.live &&
+        cur.status === "waiting_approval" &&
+        run.status === "waiting_approval"
+      ) {
+        const curAtt = latestSubagentAttemptIndex(cur);
+        const runAtt = latestSubagentAttemptIndex(run);
+        if (runRev !== undefined || (curAtt !== null && runAtt !== null && runAtt > curAtt)) {
+          legacyApprovalFloor.delete(run.id);
+        } else if (curAtt === null || runAtt === null || curAtt === runAtt) {
+          const floorEntry = legacyApprovalFloor.get(cur.id);
+          if (floorEntry !== undefined) {
+            legacyApprovalEpochSeq += 1;
+            floorEntry.epoch = legacyApprovalEpochSeq;
+          }
+        }
       } else {
         const curAtt = latestSubagentAttemptIndex(cur);
         const runAtt = latestSubagentAttemptIndex(run);
@@ -604,6 +621,22 @@ export function mergeSubagentRuns(
             if (!reconcileIds) reconcileIds = new Set();
             reconcileIds.add(run.id);
           }
+        }
+      } else if (
+        !hasBothRevs &&
+        opts?.live &&
+        cur.status === "waiting_approval" &&
+        run.status === "waiting_approval"
+      ) {
+        const curAtt = latestSubagentAttemptIndex(cur);
+        const runAtt = latestSubagentAttemptIndex(run);
+        const floorEntry = legacyApprovalFloor.get(cur.id);
+        if (
+          floorEntry !== undefined &&
+          (curAtt === null || runAtt === null || curAtt === runAtt)
+        ) {
+          legacyApprovalEpochSeq += 1;
+          floorEntry.epoch = legacyApprovalEpochSeq;
         }
       }
     } else if (
