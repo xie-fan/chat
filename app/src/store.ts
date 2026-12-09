@@ -1125,7 +1125,7 @@ export function applyLocalHostEvent(s: AppState, ev: HostBridgeEvent): Partial<A
       };
     }
     case "subagent_upserted":
-      return { subagentRuns: mergeSubagentRuns(s.subagentRuns, [ev.run]) };
+      return { subagentRuns: upsertById(s.subagentRuns, ev.run, false) };
     case "subagent_turn": {
       const nextTurns = upsertById(s.subagentTurns[ev.run_id] ?? [], ev.turn).sort(
         (a, b) => a.seq - b.seq,

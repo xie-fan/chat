@@ -1580,24 +1580,73 @@ describe("bounded eviction caps", () => {
     expect(mergeSubagentRuns([completedTie], [runningTie])[0].status).toBe("completed");
     expect(mergeSubagentRuns([runningTie], [completedTie])[0].status).toBe("completed");
 
-    // 2. Out-of-order WS / host events (subagent_upserted & applySubagentStreamEvent)
-    //    do not regress a completed run back to running.
-    setState((s) =>
-      applyLocalHostEvent(s, {
-        type: "subagent_upserted",
-        run: completedNew,
-      }),
+    // 2. Live host push events (subagent_upserted & applySubagentStreamEvent) arrive in host
+    //    emission order and must apply sequential approval transitions directly
+    //    (running -> waiting_approval -> running -> waiting_approval), even if a live
+    //    waiting_approval event carries an older updated_at than the prior resumed running event.
+    const step1Running = makeRun("run-seq-appr", "running", "2026-01-01T00:00:01.000000Z");
+    const step2Waiting1 = makeRun(
+      "run-seq-appr",
+      "waiting_approval",
+      "2026-01-01T00:00:02.000000Z",
     );
-    setState((s) =>
-      applyLocalHostEvent(s, {
-        type: "subagent_upserted",
-        run: runningOld,
-      }),
+    const step3ResumedRunning = makeRun("run-seq-appr", "running", "2026-01-01T00:00:03.000000Z");
+    // Simulate a live second waiting_approval carrying a stale updated_at (older than step3)
+    const step4Waiting2StaleTs = makeRun(
+      "run-seq-appr",
+      "waiting_approval",
+      "2026-01-01T00:00:01.500000Z",
     );
-    expect(getState().subagentRuns.find((r) => r.id === "run-1")?.status).toBe("completed");
 
-    setState((s) => applySubagentStreamEvent(s, "run-1", { run: runningOld }));
-    expect(getState().subagentRuns.find((r) => r.id === "run-1")?.status).toBe("completed");
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step1Running }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("running");
+
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step2Waiting1 }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe(
+      "waiting_approval",
+    );
+
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step3ResumedRunning }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe("running");
+
+    setState((s) =>
+      applyLocalHostEvent(s, { type: "subagent_upserted", run: step4Waiting2StaleTs }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === "run-seq-appr")?.status).toBe(
+      "waiting_approval",
+    );
+
+    // Same sequential approval transitions over remote WS subagent_stream
+    const streamRunId = "run-seq-stream";
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        run: makeRun(streamRunId, "running", "2026-01-01T00:00:01.000000Z"),
+      }),
+    );
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        run: makeRun(streamRunId, "waiting_approval", "2026-01-01T00:00:02.000000Z"),
+      }),
+    );
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        run: makeRun(streamRunId, "running", "2026-01-01T00:00:03.000000Z"),
+      }),
+    );
+    setState((s) =>
+      applySubagentStreamEvent(s, streamRunId, {
+        run: makeRun(streamRunId, "waiting_approval", "2026-01-01T00:00:01.500000Z"),
+      }),
+    );
+    expect(getState().subagentRuns.find((r) => r.id === streamRunId)?.status).toBe(
+      "waiting_approval",
+    );
 
     // 3. Component-level SubagentDrawer race:
     //    Drawer opens on run-drawer and starts a slow getSubagentDetail; before it resolves,

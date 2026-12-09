@@ -2512,6 +2512,7 @@ impl SupervisorEngine {
             let (base_commit, base_dirty) = snapshot_git_baseline(&exec_dir);
             run.baseline_commit = base_commit;
             run.baseline_dirty_files = base_dirty.clone();
+            run.updated_at = Utc::now().to_rfc3339();
             sync_bound_source_server_id(&eng.store, &mut run);
             let _ = eng.store.upsert_subagent_run(&run);
 
@@ -2901,11 +2902,13 @@ impl SupervisorEngine {
                         && pending_perms.lock().unwrap().is_empty()
                     {
                         run.status = "running".into();
+                        run.updated_at = Utc::now().to_rfc3339();
                     }
                     // 拦截真实生效 thinking_level
                     if kind == "thinking_applied" {
                         if let Some(act) = ev["actual"].as_str().filter(|s| !s.is_empty()) {
                             run.thinking_actual = act.to_string();
+                            run.updated_at = Utc::now().to_rfc3339();
                             sync_bound_source_server_id(&eng.store, &mut run);
                             let _ = eng.store.upsert_subagent_run(&run);
                             eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
@@ -2980,6 +2983,7 @@ impl SupervisorEngine {
                             .insert(appr_id.clone(), wtx);
                         let _ = eng.store.upsert_approval(&appr);
                         run.status = "waiting_approval".into();
+                        run.updated_at = Utc::now().to_rfc3339();
                         let _ = eng.store.upsert_subagent_run(&run);
                         eng.emit_local(json!({ "type": "subagent_upserted", "run": run }));
                         eng.push_remote_run_status(&run);
@@ -3059,6 +3063,7 @@ impl SupervisorEngine {
                         if let Some(act) = sr.thinking_actual.filter(|s| !s.is_empty()) {
                             run.thinking_actual = act;
                         }
+                        run.updated_at = Utc::now().to_rfc3339();
                         sync_bound_source_server_id(&eng.store, &mut run);
                         let _ = eng.store.upsert_subagent_run(&run);
                     }
@@ -5654,6 +5659,284 @@ rl.on('line', (line) => {
         let turns6 = eng.store.list_subagent_turns(&rid6, None, 50).unwrap();
         assert!(turns6.iter().any(|t| t.role == "system" && t.payload["kind"] == "mcp_skipped"));
         assert_eq!(eng.store.get_identity("id-nomcp").unwrap().unwrap().custom_mcp_servers.len(), 1);
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sequential_permission_requests_advance_subagent_updated_at() {
+        use crate::auth::{ExecConfirmRequest, HostCallbacks};
+        use crate::store::IdentityProfileBinding;
+
+        if !node_available() {
+            return;
+        }
+
+        struct CaptureCallbacks {
+            upserts: Arc<Mutex<Vec<(String, String)>>>,
+            approvals: Arc<Mutex<Vec<String>>>,
+        }
+        impl HostCallbacks for CaptureCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                match event["type"].as_str() {
+                    Some("subagent_upserted") => {
+                        if let (Some(st), Some(ts)) = (
+                            event["run"]["status"].as_str(),
+                            event["run"]["updated_at"].as_str(),
+                        ) {
+                            self.upserts
+                                .lock()
+                                .unwrap()
+                                .push((st.to_string(), ts.to_string()));
+                        }
+                    }
+                    Some("approval_created") => {
+                        if let Some(id) = event["approval"]["id"].as_str() {
+                            self.approvals.lock().unwrap().push(id.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn confirm_exec(&self, _req: ExecConfirmRequest) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let (dir, eng) = temp_engine("seq-appr");
+        let work_dir = dir.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let upserts: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+        let approvals: Arc<Mutex<Vec<String>>> = Default::default();
+        *eng.callbacks.lock().unwrap() = Some(Arc::new(CaptureCallbacks {
+            upserts: upserts.clone(),
+            approvals: approvals.clone(),
+        }));
+
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+const curSession = 'sess-seq-appr-' + process.pid;
+let promptId = null;
+let step = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === 901 && step === 1) {
+    step = 2;
+    setTimeout(() => {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: 902, method: 'session/request_permission',
+        params: {
+          sessionId: curSession,
+          toolCall: { toolCallId: 'tc-perm-2', kind: 'execute', title: 'rm -rf demo-2', locations: [] },
+          options: [
+            { optionId: 'allow', kind: 'allow_once' },
+            { optionId: 'deny', kind: 'reject_once' }
+          ]
+        }
+      }));
+    }, 15);
+    return;
+  }
+  if (msg.id === 902 && step === 2) {
+    step = 3;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: curSession, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'both approved' } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }));
+    return;
+  }
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: curSession } }));
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    step = 1;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: 901, method: 'session/request_permission',
+      params: {
+        sessionId: curSession,
+        toolCall: { toolCallId: 'tc-perm-1', kind: 'execute', title: 'rm -rf demo-1', locations: [] },
+        options: [
+          { optionId: 'allow', kind: 'allow_once' },
+          { optionId: 'deny', kind: 'reject_once' }
+        ]
+      }
+    }));
+  } else if (msg.id !== undefined) {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  }
+});
+"#;
+        let cmd = write_fake_acp_script(&dir, "fake_seq_appr.cjs", script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-seq-appr".into(),
+                preset: "codex".into(),
+                name: "SeqAppr".into(),
+                cmd,
+                supports_mcp: true,
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_model_profile(&ModelProfile {
+                id: "p-seq-appr".into(),
+                name: "SeqApprProfile".into(),
+                agent_id: "ag-seq-appr".into(),
+                model: "gpt-test".into(),
+                thinking_level: "medium".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        eng.store
+            .upsert_identity(&SubagentIdentity {
+                id: "id-seq-appr".into(),
+                name: "连续审批测试".into(),
+                mode: "read".into(),
+                permission_policy: "ask".into(),
+                profiles: vec![IdentityProfileBinding {
+                    profile_id: "p-seq-appr".into(),
+                    preference: "".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let now_proj = Utc::now().to_rfc3339();
+        eng.store
+            .upsert_project(&crate::store::Project {
+                id: "proj-seq-appr".into(),
+                name: "seq-appr-repo".into(),
+                path: work_dir.to_string_lossy().into_owned(),
+                description: "test".into(),
+                is_favorite: false,
+                created_at: now_proj.clone(),
+                updated_at: now_proj,
+            })
+            .unwrap();
+
+        let ctx = ToolCallContext {
+            brain_run_id: "br-seq-appr".into(),
+            conversation_id: "conv-seq-appr".into(),
+            conv_type: "dm".into(),
+            source_client_msg_id: "cmsg-seq-appr".into(),
+            source_server_msg_id: None,
+            requester_user_id: "u1".into(),
+            requester_host_role: Some("owner".into()),
+            trigger_kind: "chat_message".into(),
+            host_id: eng.host_id(),
+        };
+
+        let resp = eng
+            .spawn_subagent_from_tool(
+                ctx,
+                json!({
+                    "prompt": "run two commands",
+                    "identity_name": "连续审批测试",
+                    "cwd": work_dir.to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = resp["run_id"].as_str().unwrap().to_string();
+
+        // Wait for approval #1
+        let deadline1 = Instant::now() + Duration::from_secs(10);
+        let appr1_id = loop {
+            if let Some(id) = approvals.lock().unwrap().first().cloned() {
+                break id;
+            }
+            if Instant::now() >= deadline1 {
+                let r = eng.store.get_subagent_run(&run_id).unwrap();
+                panic!(
+                    "timed out waiting for approval #1; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eng.apply_approval_decision(&appr1_id, "allow_once", Some("owner"))
+            .unwrap();
+
+        // Wait for approval #2
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        let appr2_id = loop {
+            if let Some(id) = approvals.lock().unwrap().get(1).cloned() {
+                break id;
+            }
+            if Instant::now() >= deadline2 {
+                let r = eng.store.get_subagent_run(&run_id).unwrap();
+                panic!(
+                    "timed out waiting for approval #2; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eng.apply_approval_decision(&appr2_id, "allow_once", Some("owner"))
+            .unwrap();
+
+        // Wait for completion
+        let deadline3 = Instant::now() + Duration::from_secs(10);
+        let final_run = loop {
+            let r = eng.store.get_subagent_run(&run_id).unwrap().unwrap();
+            if r.status == "completed" || r.status == "failed" {
+                break r;
+            }
+            if Instant::now() >= deadline3 {
+                panic!(
+                    "timed out waiting for completion; run={r:?}, upserts={:?}",
+                    upserts.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_run.status, "completed");
+
+        let events = upserts.lock().unwrap().clone();
+        // Verify we observed: running -> waiting_approval -> running -> waiting_approval -> ... -> completed
+        let mut waiting_indices = Vec::new();
+        for (i, (st, _)) in events.iter().enumerate() {
+            if st == "waiting_approval" {
+                waiting_indices.push(i);
+            }
+        }
+        assert_eq!(
+            waiting_indices.len(),
+            2,
+            "expected 2 waiting_approval transitions, got events: {events:?}"
+        );
+        let first_wait_idx = waiting_indices[0];
+        let second_wait_idx = waiting_indices[1];
+        let resumed_running_idx = ((first_wait_idx + 1)..second_wait_idx)
+            .find(|&i| events[i].0 == "running")
+            .expect("expected a resumed running event between the two waiting_approval events");
+
+        let first_wait_ts = chrono::DateTime::parse_from_rfc3339(&events[first_wait_idx].1).unwrap();
+        let resumed_running_ts =
+            chrono::DateTime::parse_from_rfc3339(&events[resumed_running_idx].1).unwrap();
+        let second_wait_ts =
+            chrono::DateTime::parse_from_rfc3339(&events[second_wait_idx].1).unwrap();
+
+        assert!(
+            resumed_running_ts >= first_wait_ts,
+            "resumed running updated_at ({}) must be >= first waiting_approval ({})",
+            events[resumed_running_idx].1,
+            events[first_wait_idx].1
+        );
+        assert!(
+            second_wait_ts > resumed_running_ts,
+            "second waiting_approval updated_at ({}) must be > resumed running ({})",
+            events[second_wait_idx].1,
+            events[resumed_running_idx].1
+        );
 
         eng.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

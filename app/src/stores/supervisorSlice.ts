@@ -499,11 +499,8 @@ export function applySubagentStreamEvent(
     }
     const run = item.run as SubagentRunView | undefined;
     if (run && typeof run.id === "string") {
-      const nextRuns = mergeSubagentRuns(curRuns, [run]);
-      if (nextRuns !== curRuns) {
-        curRuns = nextRuns;
-        runsChanged = true;
-      }
+      curRuns = upsertById(curRuns, run, false);
+      runsChanged = true;
     }
   }
   const patch: Partial<SupervisorState> = {};
