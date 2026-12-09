@@ -12,7 +12,9 @@ use crate::acp_client::{
     WarmTurnOutcome,
 };
 use crate::auth::HostCallbacks;
+use crate::context_store::ContextStore;
 use crate::cron::CronExpr;
+use crate::direct_api_driver::DirectApiDriver;
 use crate::loopback_proxy::{LocalToolHandler, LoopbackProxy};
 use crate::permission::PermissionCache;
 use crate::security::GateError;
@@ -86,6 +88,7 @@ pub struct DriverTurnInput {
     pub conversation_id: String,
     pub cold_prompt: String,
     pub warm_prompt: String,
+    pub initial_context: Option<String>,
     pub agent: LocalAgent,
     pub config: SupervisorLocalConfig,
     pub tool_ctx: ToolCallContext,
@@ -528,8 +531,9 @@ pub struct SupervisorEngine {
     bridge: Arc<Mutex<EngineBridge>>,
     dir_write_locks: DirWriteLocks,
     tools: Arc<Mutex<Option<Arc<LocalToolExecutor>>>>,
-    driver: Arc<Mutex<Option<Arc<dyn SupervisorDriver>>>>,
+    custom_driver: Arc<Mutex<Option<Arc<dyn SupervisorDriver>>>>,
     warm_driver: Arc<Mutex<Option<Arc<AcpWarmDriver>>>>,
+    direct_driver: Arc<Mutex<Option<Arc<DirectApiDriver>>>>,
     conv_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_brain_cancels: Arc<Mutex<HashMap<String, (String, watch::Sender<bool>)>>>,
@@ -697,7 +701,8 @@ impl SupervisorEngine {
             });
             let tools = Arc::new(LocalToolExecutor::new(store.clone(), hooks));
             let warm = Arc::new(AcpWarmDriver::new(tools.clone()));
-            let drv: Arc<dyn SupervisorDriver> = warm.clone();
+            let context_store = Arc::new(ContextStore::new(store.clone()));
+            let direct = Arc::new(DirectApiDriver::new(tools.clone(), context_store));
             Self {
                 store,
                 host_id: Arc::new(Mutex::new("local".into())),
@@ -706,8 +711,9 @@ impl SupervisorEngine {
                 bridge: Arc::new(Mutex::new(EngineBridge::default())),
                 dir_write_locks: DirWriteLocks::default(),
                 tools: Arc::new(Mutex::new(Some(tools))),
-                driver: Arc::new(Mutex::new(Some(drv))),
+                custom_driver: Arc::new(Mutex::new(None)),
                 warm_driver: Arc::new(Mutex::new(Some(warm))),
+                direct_driver: Arc::new(Mutex::new(Some(direct))),
                 conv_locks: Arc::new(TokioMutex::new(HashMap::new())),
                 active_subagent_cancels: Default::default(),
                 active_brain_cancels: Default::default(),
@@ -727,13 +733,37 @@ impl SupervisorEngine {
         *self.bridge_exe.lock().unwrap() = Some(exe.clone());
         if let Some(tools) = self.tools.lock().unwrap().clone() {
             let warm = Arc::new(AcpWarmDriver::new(tools).with_bridge_exe(exe));
-            *self.warm_driver.lock().unwrap() = Some(warm.clone());
-            *self.driver.lock().unwrap() = Some(warm);
+            *self.warm_driver.lock().unwrap() = Some(warm);
         }
     }
 
     pub fn set_custom_driver(&self, drv: Arc<dyn SupervisorDriver>) {
-        *self.driver.lock().unwrap() = Some(drv);
+        *self.custom_driver.lock().unwrap() = Some(drv);
+    }
+
+    pub fn set_direct_driver(&self, drv: Arc<DirectApiDriver>) {
+        *self.direct_driver.lock().unwrap() = Some(drv);
+    }
+
+    fn select_driver(&self, cfg: &SupervisorLocalConfig) -> Result<Arc<dyn SupervisorDriver>, String> {
+        if let Some(custom) = self.custom_driver.lock().unwrap().clone() {
+            return Ok(custom);
+        }
+        if cfg.driver_kind == "builtin_api" {
+            return self
+                .direct_driver
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|d| d as Arc<dyn SupervisorDriver>)
+                .ok_or_else(|| "builtin_api supervisor driver unavailable".to_string());
+        }
+        self.warm_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|d| d as Arc<dyn SupervisorDriver>)
+            .ok_or_else(|| "acp_cli supervisor driver unavailable".to_string())
     }
 
     pub fn set_host_id(&self, host_id: impl Into<String>) {
@@ -989,8 +1019,16 @@ impl SupervisorEngine {
     }
 
     pub async fn invalidate_conversation(&self, conv_id: &str) {
-        let drv = { self.driver.lock().unwrap().clone() };
-        if let Some(drv) = drv {
+        let custom = { self.custom_driver.lock().unwrap().clone() };
+        if let Some(drv) = custom {
+            drv.invalidate_session(conv_id).await;
+        }
+        let warm = { self.warm_driver.lock().unwrap().clone() };
+        if let Some(drv) = warm {
+            drv.invalidate_session(conv_id).await;
+        }
+        let direct = { self.direct_driver.lock().unwrap().clone() };
+        if let Some(drv) = direct {
             drv.invalidate_session(conv_id).await;
         }
     }
@@ -1027,8 +1065,16 @@ impl SupervisorEngine {
         for tx in del_cancels {
             let _ = tx.send(true);
         }
-        let drv = { self.driver.lock().unwrap().clone() };
-        if let Some(drv) = drv {
+        let custom = { self.custom_driver.lock().unwrap().clone() };
+        if let Some(drv) = custom {
+            drv.shutdown().await;
+        }
+        let warm = { self.warm_driver.lock().unwrap().clone() };
+        if let Some(drv) = warm {
+            drv.shutdown().await;
+        }
+        let direct = { self.direct_driver.lock().unwrap().clone() };
+        if let Some(drv) = direct {
             drv.shutdown().await;
         }
     }
@@ -1101,23 +1147,42 @@ impl SupervisorEngine {
             "chat_message" | "subagent_done" | "approval_resolved"
         );
 
-        let agent = match self.resolve_supervisor_agent(&cfg) {
-            Ok(a) => a,
-            Err(err) => {
+        let is_builtin_api = cfg.driver_kind == "builtin_api";
+        let agent = if is_builtin_api {
+            LocalAgent {
+                id: "builtin_api".into(),
+                preset: "builtin_api".into(),
+                name: "直连模型 API".into(),
+                default_model: (!cfg.model.trim().is_empty()).then(|| cfg.model.clone()),
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            }
+        } else {
+            let a = match self.resolve_supervisor_agent(&cfg) {
+                Ok(a) => a,
+                Err(err) => {
+                    return self
+                        .finish_brain_error(run, &req, err, is_chat_trigger)
+                        .await;
+                }
+            };
+            if let Err(err) = self.check_agent_exec(&a, None) {
                 return self
                     .finish_brain_error(run, &req, err, is_chat_trigger)
                     .await;
             }
+            a
         };
-        if let Err(err) = self.check_agent_exec(&agent, None) {
-            return self
-                .finish_brain_error(run, &req, err, is_chat_trigger)
-                .await;
-        }
 
         let recent_lines = self.fetch_recent_lines(&req.conversation_id, 16).await;
         let cold_prompt = self.build_cold_prompt(&cfg, &req, &recent_lines);
         let warm_prompt = self.build_warm_prompt(&req);
+        let initial_context = if is_builtin_api {
+            self.build_direct_initial_context(&req, &recent_lines)
+        } else {
+            None
+        };
         let tool_ctx = ToolCallContext {
             brain_run_id: brain_run_id.clone(),
             conversation_id: req.conversation_id.clone(),
@@ -1159,6 +1224,55 @@ impl SupervisorEngine {
                 match kind {
                     "warm_resume" => {
                         saw_resumed = true;
+                    }
+                    "direct_api_start" => {
+                        saw_resumed = false;
+                        let m = ev["model"].as_str().unwrap_or("API");
+                        eng_ev.emit_step_ext(
+                            &ev_conv,
+                            &ev_run,
+                            "thinking",
+                            &format!("正在调用直连模型 ({m})…"),
+                            None,
+                            false,
+                            active_req_thinking.as_deref(),
+                            active_act_thinking.as_deref(),
+                            false,
+                        );
+                    }
+                    "text_delta" => {
+                        let chunk = ev["text"].as_str().unwrap_or("");
+                        if !chunk.is_empty() && last_thought_push.elapsed() >= Duration::from_millis(800) {
+                            last_thought_push = Instant::now();
+                            let snippet: String = chunk.trim().chars().take(60).collect();
+                            if !snippet.is_empty() {
+                                eng_ev.emit_step_ext(
+                                    &ev_conv,
+                                    &ev_run,
+                                    "reply",
+                                    "正在生成回复…",
+                                    Some(snippet),
+                                    false,
+                                    active_req_thinking.as_deref(),
+                                    active_act_thinking.as_deref(),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    "tool_call" => {
+                        let tname = ev["tool_name"].as_str().unwrap_or("tool");
+                        eng_ev.emit_step_ext(
+                            &ev_conv,
+                            &ev_run,
+                            "tool",
+                            &format!("准备调用工具：{tname}"),
+                            None,
+                            false,
+                            active_req_thinking.as_deref(),
+                            active_act_thinking.as_deref(),
+                            false,
+                        );
                     }
                     "cold_start" => {
                         saw_resumed = false;
@@ -1299,12 +1413,12 @@ impl SupervisorEngine {
             saw_resumed
         });
 
-        let drv = self
-            .driver
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "supervisor driver unavailable".to_string())?;
+        let drv = self.select_driver(&cfg)?;
+        let turn_timeout = if is_builtin_api {
+            Duration::from_secs(cfg.resolve_builtin_api().timeout_secs)
+        } else {
+            Duration::from_secs(180)
+        };
         let driver_res = drv
             .execute_turn(
                 DriverTurnInput {
@@ -1312,10 +1426,11 @@ impl SupervisorEngine {
                     conversation_id: req.conversation_id.clone(),
                     cold_prompt,
                     warm_prompt,
+                    initial_context,
                     agent,
                     config: cfg,
                     tool_ctx,
-                    turn_timeout: Duration::from_secs(180),
+                    turn_timeout,
                 },
                 sink_tx,
                 cancel_rx,
@@ -1531,6 +1646,54 @@ impl SupervisorEngine {
                 )
             })
             .collect()
+    }
+
+    fn build_direct_initial_context(
+        &self,
+        req: &WakeupRequest,
+        recent_lines: &[String],
+    ) -> Option<String> {
+        let mut s = String::new();
+        let can_view = req
+            .requester_host_role
+            .as_deref()
+            .is_some_and(|r| matches!(r, "owner" | "operator" | "viewer"));
+        let projects = self.store.list_projects().unwrap_or_default();
+        if !projects.is_empty() {
+            s.push_str("## 常用/已登记项目\n");
+            for p in projects.iter().take(20) {
+                let fav = if p.is_favorite { "★ " } else { "" };
+                let path = if can_view { p.path.as_str() } else { "[redacted]" };
+                s.push_str(&format!("- {fav}{} ({path}) id={}\n", p.name, p.id));
+            }
+            s.push('\n');
+        }
+        if can_view {
+            let active = self
+                .store
+                .list_active_subagent_runs(Some(&req.conversation_id))
+                .unwrap_or_default();
+            if !active.is_empty() {
+                s.push_str("## 当前活跃子代理\n");
+                for r in active {
+                    s.push_str(&format!(
+                        "- run_id={} [{}] {} @ {} ({})\n",
+                        r.id, r.status, r.identity_name, r.project_name, r.title
+                    ));
+                }
+                s.push('\n');
+            }
+        }
+        if !recent_lines.is_empty() {
+            s.push_str("## 最近会话消息\n");
+            for line in recent_lines {
+                s.push_str(line);
+                s.push('\n');
+            }
+            s.push('\n');
+        }
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     fn build_cold_prompt(

@@ -1034,6 +1034,10 @@ export interface SupervisorLocalConfig {
   max_parallel_subagents: number;
   max_blocked_tool_calls: number;
   approval_timeout_secs: number;
+  api_base_url?: string;
+  api_key?: string;
+  api_timeout_secs?: number;
+  api_max_steps?: number;
 }
 
 export interface LocalAgent {

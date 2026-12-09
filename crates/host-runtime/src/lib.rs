@@ -8,8 +8,11 @@ pub mod pi_rpc_client;
 pub mod stream_buf;
 
 pub mod auth;
+pub mod context_store;
 pub mod cron;
+pub mod direct_api_driver;
 pub mod job_object;
+pub mod llm_provider;
 pub mod loopback_proxy;
 pub mod mcp_bridge;
 pub mod run_survival;
@@ -31,14 +34,22 @@ pub use daemon::{HostRuntime, HostRuntimeOptions, PairStatus};
 pub use mcp_bridge::maybe_run_mcp_bridge;
 pub use mcp_bridge::SUPERVISOR_TOOL_NAMES;
 
-pub(crate) fn http_client() -> reqwest::Client {
+pub(crate) fn ensure_rustls_provider() {
     static PROVIDER: OnceLock<()> = OnceLock::new();
     PROVIDER.get_or_init(|| {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+pub(crate) fn http_client() -> reqwest::Client {
+    http_client_with_timeout(std::time::Duration::from_secs(30))
+}
+
+pub(crate) fn http_client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
+    ensure_rustls_provider();
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }

@@ -100,7 +100,11 @@ async fn handle_request(request: &Value, proxy: &str, mode: &str, nonce: &str) -
     })
 }
 
-fn tool_definitions(mode: &str) -> Vec<Value> {
+pub fn supervisor_tool_definitions() -> Vec<Value> {
+    tool_definitions("supervisor")
+}
+
+pub fn tool_definitions(mode: &str) -> Vec<Value> {
     let supervisor = SUPERVISOR_TOOL_NAMES
         .iter()
         .map(|name| tool_schema(name))
@@ -237,7 +241,7 @@ async fn call_tool(params: &Value, proxy: &str, mode: &str, nonce: &str) -> Resu
     )
 }
 
-fn canonical_name(name: &str) -> &str {
+pub fn canonical_name(name: &str) -> &str {
     match name {
         "get_capabilities" => "list_capabilities",
         "get_identities" => "list_identities",
@@ -250,7 +254,8 @@ fn canonical_name(name: &str) -> &str {
         _ => name,
     }
 }
-fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), String> {
+
+pub fn supervisor_tool_path(name: &str) -> Result<String, String> {
     let path = match canonical_name(name) {
         "list_capabilities" => "list-capabilities",
         "list_identities" => "list-identities",
@@ -268,9 +273,13 @@ fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), S
         "report_progress" => "report-progress",
         _ => return Err("未知工具".into()),
     };
+    Ok(format!("/v1/supervisor-tools/{path}"))
+}
+
+fn route(name: &str, args: &Value) -> Result<(reqwest::Method, String, Value), String> {
     Ok((
         reqwest::Method::POST,
-        format!("/v1/supervisor-tools/{path}"),
+        supervisor_tool_path(name)?,
         args.clone(),
     ))
 }

@@ -58,6 +58,18 @@ pub struct SupervisorLocalConfig {
     pub max_blocked_tool_calls: u32,
     #[serde(default = "approval")]
     pub approval_timeout_secs: u64,
+    /// Local-only OpenAI-compatible API base URL for `builtin_api` driver (never synced to server).
+    #[serde(default)]
+    pub api_base_url: String,
+    /// Local-only API key for `builtin_api` driver (stored ONLY in host SQLite, never synced to server).
+    #[serde(default)]
+    pub api_key: String,
+    /// Per-request / turn timeout in seconds for `builtin_api` driver.
+    #[serde(default = "api_timeout")]
+    pub api_timeout_secs: u64,
+    /// Maximum ReAct tool-calling steps per turn for `builtin_api` driver.
+    #[serde(default = "api_max_steps")]
+    pub api_max_steps: u32,
 }
 fn driver() -> String {
     "acp_cli".into()
@@ -80,6 +92,12 @@ fn blocked() -> u32 {
 fn approval() -> u64 {
     600
 }
+fn api_timeout() -> u64 {
+    120
+}
+fn api_max_steps() -> u32 {
+    16
+}
 impl Default for SupervisorLocalConfig {
     fn default() -> Self {
         Self {
@@ -95,6 +113,78 @@ impl Default for SupervisorLocalConfig {
             max_parallel_subagents: 3,
             max_blocked_tool_calls: 5,
             approval_timeout_secs: 600,
+            api_base_url: String::new(),
+            api_key: String::new(),
+            api_timeout_secs: api_timeout(),
+            api_max_steps: api_max_steps(),
+        }
+    }
+}
+
+/// Effective `builtin_api` runtime settings after applying environment variable fallbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBuiltinApiConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub timeout_secs: u64,
+    pub max_steps: u32,
+}
+
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl SupervisorLocalConfig {
+    /// Resolves `builtin_api` settings with precedence: local SQLite config -> env vars -> defaults.
+    pub fn resolve_builtin_api(&self) -> ResolvedBuiltinApiConfig {
+        let base_url = if !self.api_base_url.trim().is_empty() {
+            self.api_base_url.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_BASE_URL", "OPENAI_BASE_URL"])
+                .unwrap_or_else(|| "https://api.openai.com/v1".into())
+        };
+        let api_key = if !self.api_key.trim().is_empty() {
+            self.api_key.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_KEY", "OPENAI_API_KEY"]).unwrap_or_default()
+        };
+        let model = if !self.model.trim().is_empty() {
+            self.model.trim().to_string()
+        } else {
+            first_non_empty_env(&["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"]).unwrap_or_default()
+        };
+        let env_timeout = first_non_empty_env(&["CHAT_SUPERVISOR_API_TIMEOUT_SECS"])
+            .and_then(|s| s.parse::<u64>().ok());
+        let timeout_secs = if self.api_timeout_secs != api_timeout() && self.api_timeout_secs > 0 {
+            self.api_timeout_secs
+        } else {
+            env_timeout.unwrap_or(self.api_timeout_secs.max(10))
+        }
+        .clamp(10, 600);
+        let env_steps = first_non_empty_env(&["CHAT_SUPERVISOR_API_MAX_STEPS"])
+            .and_then(|s| s.parse::<u32>().ok());
+        let max_steps = if self.api_max_steps != api_max_steps() && self.api_max_steps > 0 {
+            self.api_max_steps
+        } else {
+            env_steps.unwrap_or(self.api_max_steps.max(1))
+        }
+        .clamp(1, 64);
+
+        ResolvedBuiltinApiConfig {
+            base_url,
+            api_key,
+            model,
+            timeout_secs,
+            max_steps,
         }
     }
 }
@@ -497,7 +587,10 @@ CREATE TABLE IF NOT EXISTS direct_sessions(id TEXT PRIMARY KEY,agent_id TEXT NOT
 CREATE TABLE IF NOT EXISTS direct_turns(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,seq INTEGER NOT NULL,role TEXT NOT NULL,status TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entity_json(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(kind,id));
 CREATE TABLE IF NOT EXISTS cached_messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,seq INTEGER NOT NULL,sender_id TEXT NOT NULL,sender_name TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at);
+CREATE TABLE IF NOT EXISTS supervisor_context_epochs(conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,system_prompt TEXT NOT NULL,system_prompt_hash TEXT NOT NULL,tools_hash TEXT NOT NULL,summary_prefix TEXT,status TEXT NOT NULL DEFAULT 'active',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(conversation_id,epoch));
+CREATE TABLE IF NOT EXISTS supervisor_context_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,turn_index INTEGER NOT NULL DEFAULT 0,role TEXT NOT NULL,content TEXT,tool_calls_json TEXT,tool_call_id TEXT,tool_name TEXT,approx_tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,UNIQUE(conversation_id,epoch,seq));
+CREATE TABLE IF NOT EXISTS supervisor_compaction_drafts(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,source_epoch INTEGER NOT NULL,from_turn INTEGER NOT NULL,to_turn INTEGER NOT NULL,summary_text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'staged',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id,started_at); CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status); CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status); CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled,next_run_at); CREATE INDEX IF NOT EXISTS idx_sup_ctx_msgs ON supervisor_context_messages(conversation_id,epoch,seq); CREATE INDEX IF NOT EXISTS idx_sup_compact_drafts ON supervisor_compaction_drafts(conversation_id,source_epoch,status);
 "#;
 
 impl HostStore {
