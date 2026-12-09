@@ -397,6 +397,48 @@ function pickFresherTurn(existing: AcpTurn, incoming: AcpTurn): AcpTurn {
   return incoming;
 }
 
+function isStrictlyFresherTurn(a: AcpTurn, b: AcpTurn): boolean {
+  const tsCmp = compareRfc3339(a.updated_at, b.updated_at);
+  if (tsCmp !== null && tsCmp !== 0) {
+    return tsCmp > 0;
+  }
+  const aTerminal = TERMINAL_TURN_STATUSES.has(a.status);
+  const bTerminal = TERMINAL_TURN_STATUSES.has(b.status);
+  if (aTerminal !== bTerminal) {
+    return aTerminal;
+  }
+  return false;
+}
+
+/**
+ * Compare two turn snapshots from the same subagent run (where host turns are append-only).
+ * Returns `1` if `a` strictly dominates `b`, `-1` if `b` strictly dominates `a`,
+ * or `0` if both snapshots have equivalent turns or neither strictly dominates the other.
+ */
+export function compareTurnSnapshots(a: AcpTurn[], b: AcpTurn[]): -1 | 0 | 1 {
+  const aById = new Map<string, AcpTurn>(a.map((t) => [t.id, t]));
+  const bById = new Map<string, AcpTurn>(b.map((t) => [t.id, t]));
+  let aHasFresher = false;
+  let bHasFresher = false;
+  for (const [id, tA] of aById) {
+    const tB = bById.get(id);
+    if (!tB || isStrictlyFresherTurn(tA, tB)) {
+      aHasFresher = true;
+      break;
+    }
+  }
+  for (const [id, tB] of bById) {
+    const tA = aById.get(id);
+    if (!tA || isStrictlyFresherTurn(tB, tA)) {
+      bHasFresher = true;
+      break;
+    }
+  }
+  if (aHasFresher && !bHasFresher) return 1;
+  if (bHasFresher && !aHasFresher) return -1;
+  return 0;
+}
+
 /**
  * Merge a fetched detail snapshot with live turns already in the store by `id`,
  * keeping the fresher version on collision and sorting ascending by `seq`.

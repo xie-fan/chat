@@ -5,6 +5,7 @@ import { isLocalAcpHost } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
 import {
   compareRfc3339,
+  compareTurnSnapshots,
   getActiveSubagentRunId,
   getLegacyApprovalEpoch,
   getState,
@@ -391,11 +392,45 @@ export default function SubagentDrawer({
   selectedRunIdRef.current = selectedRunId;
   const foregroundLoadGenRef = useRef(0);
   const reconcileInflightRef = useRef<Set<string>>(new Set());
-  const reconcilePendingRef = useRef<Set<string>>(new Set());
+  const reconcilePendingRef = useRef<Map<string, boolean>>(new Map());
   const reconcileRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const reconcileRetryCountsRef = useRef<Map<string, number>>(new Map());
   const reconcileSuccessSeqRef = useRef<number>(0);
+  const legacyDetailCommitSeqRef = useRef<number>(0);
+  const lastLegacyDetailByRunRef = useRef<
+    Map<
+      string,
+      {
+        seq: number;
+        status: SubagentRunView["status"];
+        updatedAt: string;
+        attemptIndex: number | null;
+        turns: AcpTurn[];
+      }
+    >
+  >(new Map());
   const mountedRef = useRef(true);
+
+  const recordLegacyDetailCommit = useCallback(
+    (runId: string, run: SubagentRunView, turns: AcpTurn[]) => {
+      if (
+        (run.status_rev != null && Number.isFinite(run.status_rev)) ||
+        !isSubagentActive(run.status)
+      ) {
+        lastLegacyDetailByRunRef.current.delete(runId);
+        return;
+      }
+      legacyDetailCommitSeqRef.current += 1;
+      lastLegacyDetailByRunRef.current.set(runId, {
+        seq: legacyDetailCommitSeqRef.current,
+        status: run.status,
+        updatedAt: run.updated_at || run.started_at,
+        attemptIndex: latestSubagentAttemptIndex(run),
+        turns,
+      });
+    },
+    [],
+  );
 
   const clearReconcileRetryTimer = useCallback((runId?: string) => {
     if (runId !== undefined) {
@@ -420,16 +455,19 @@ export default function SubagentDrawer({
       clearReconcileRetryTimer();
       reconcileRetryCountsRef.current.clear();
       reconcileSuccessSeqRef.current = 0;
+      legacyDetailCommitSeqRef.current = 0;
+      lastLegacyDetailByRunRef.current.clear();
       errSourceRef.current = null;
     };
   }, [clearReconcileRetryTimer]);
 
   const reconcileLegacyApproval = useCallback(
-    async (runId: string): Promise<void> => {
+    async (runId: string, opts?: { force?: boolean }): Promise<void> => {
       if (isLocal || !resolvedSup || !resolvedSup.host_online) return;
       clearReconcileRetryTimer(runId);
       if (reconcileInflightRef.current.has(runId)) {
-        reconcilePendingRef.current.add(runId);
+        const prevForce = reconcilePendingRef.current.get(runId) ?? false;
+        reconcilePendingRef.current.set(runId, prevForce || Boolean(opts?.force));
         return;
       }
       const beforeRun = getState().subagentRuns.find((r) => r.id === runId);
@@ -443,7 +481,8 @@ export default function SubagentDrawer({
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
       const isAmbiguousWaitingApproval = beforeRun.status === "running";
       const isAmbiguousLegacyResume =
-        beforeRun.status === "waiting_approval" && legacyApprovalEpoch > 0;
+        beforeRun.status === "waiting_approval" &&
+        (legacyApprovalEpoch > 0 || Boolean(opts?.force));
       if (!isAmbiguousWaitingApproval && !isAmbiguousLegacyResume) {
         reconcileRetryCountsRef.current.delete(runId);
         return;
@@ -451,6 +490,7 @@ export default function SubagentDrawer({
       const observedStatus = beforeRun.status;
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
       const observedAttempt = latestSubagentAttemptIndex(beforeRun);
+      const startDetailCommitSeq = lastLegacyDetailByRunRef.current.get(runId)?.seq ?? 0;
       reconcileInflightRef.current.add(runId);
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);
@@ -464,6 +504,7 @@ export default function SubagentDrawer({
             setErrWithSource("", null);
           }
         }
+        const detailTurns = detail.turns ?? [];
         const currentRun = getState().subagentRuns.find((r) => r.id === runId);
         const currentUpdatedAt = currentRun ? currentRun.updated_at || currentRun.started_at : "";
         const currentAttempt = currentRun ? latestSubagentAttemptIndex(currentRun) : null;
@@ -473,10 +514,13 @@ export default function SubagentDrawer({
           currentUpdatedAt && observedUpdatedAt
             ? compareRfc3339(currentUpdatedAt, observedUpdatedAt)
             : null;
+        const detailIsLegacy =
+          detail.run.status_rev == null || !Number.isFinite(detail.run.status_rev);
+        const detailAttempt = latestSubagentAttemptIndex(detail.run);
         const isLegacyDetailWaitingApproval =
           observedStatus === "running" &&
           detail.run.status === "waiting_approval" &&
-          (detail.run.status_rev == null || !Number.isFinite(detail.run.status_rev)) &&
+          detailIsLegacy &&
           currentRun !== undefined &&
           currentRun.status === "running" &&
           (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
@@ -490,15 +534,63 @@ export default function SubagentDrawer({
             setState((cur) => ({
               subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], { live: true }),
             }));
+            recordLegacyDetailCommit(runId, detail.run, detailTurns);
           }
           // Otherwise currentRun is running on the same attempt with a different updated_at
           // (forward advance or NTP clock rollback); skip overwriting it with the stale
           // waiting_approval snapshot (even if severe rollback made t_rollback <= detail.run.updated_at).
         } else {
-          upsertRuns([detail.run], { legacyApprovalEpoch });
+          const prevCommit = lastLegacyDetailByRunRef.current.get(runId);
+          const supersededByNewerEpoch =
+            detail.run.status === "running" &&
+            getLegacyApprovalEpoch(runId) > legacyApprovalEpoch;
+          const hasOverlappingContradiction =
+            detailIsLegacy &&
+            !supersededByNewerEpoch &&
+            (detail.run.status === "running" || detail.run.status === "waiting_approval") &&
+            prevCommit !== undefined &&
+            prevCommit.seq > startDetailCommitSeq &&
+            prevCommit.status !== detail.run.status &&
+            (prevCommit.status === "running" || prevCommit.status === "waiting_approval") &&
+            (prevCommit.attemptIndex === null ||
+              detailAttempt === null ||
+              prevCommit.attemptIndex === detailAttempt) &&
+            currentRun !== undefined &&
+            currentRun.status === prevCommit.status &&
+            (currentRun.status_rev == null || !Number.isFinite(currentRun.status_rev)) &&
+            (currentAttempt === null || detailAttempt === null || currentAttempt === detailAttempt);
+          if (hasOverlappingContradiction) {
+            const turnsCmp = compareTurnSnapshots(detailTurns, prevCommit.turns);
+            if (turnsCmp > 0) {
+              if (detail.run.status === "waiting_approval" && currentRun.status === "running") {
+                noteLiveSubagentTimestamp(runId, currentUpdatedAt);
+                noteLegacyApprovalFloor(runId, currentUpdatedAt);
+                setState((cur) => ({
+                  subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], {
+                    live: true,
+                  }),
+                }));
+              } else {
+                upsertRuns([detail.run], { legacyApprovalEpoch });
+              }
+              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+            } else if (turnsCmp === 0) {
+              // Overlapping legacy HTTP detail responses contradicted each other with
+              // equivalent turns (e.g. delayed reconcile "running" vs newer manual refresh
+              // "waiting_approval" on the same epoch). Keep current state and run one
+              // authoritative follow-up reconcile after both requests have settled.
+              reconcilePendingRef.current.set(runId, true);
+            }
+            // When turnsCmp < 0, prevCommit strictly dominates detail.turns -> skip overwrite.
+          } else {
+            upsertRuns([detail.run], { legacyApprovalEpoch });
+            if (!supersededByNewerEpoch) {
+              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+            }
+          }
         }
         if (isSelectedNow) {
-          setSubagentTurnsDetail(runId, detail.turns ?? [], {
+          setSubagentTurnsDetail(runId, detailTurns, {
             requestGen: getSubagentDetailGen(),
           });
         }
@@ -517,19 +609,27 @@ export default function SubagentDrawer({
           clearReconcileRetryTimer(runId);
           const timer = setTimeout(() => {
             reconcileRetryTimersRef.current.delete(runId);
-            void reconcileLegacyApproval(runId);
+            void reconcileLegacyApproval(runId, opts);
           }, delayMs);
           reconcileRetryTimersRef.current.set(runId, timer);
         }
       } finally {
         reconcileInflightRef.current.delete(runId);
         if (reconcilePendingRef.current.has(runId) && mountedRef.current) {
+          const pendingForce = reconcilePendingRef.current.get(runId) ?? false;
           reconcilePendingRef.current.delete(runId);
-          void reconcileLegacyApproval(runId);
+          void reconcileLegacyApproval(runId, pendingForce ? { force: true } : undefined);
         }
       }
     },
-    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer, setErrWithSource],
+    [
+      isLocal,
+      resolvedSup,
+      upsertRuns,
+      clearReconcileRetryTimer,
+      setErrWithSource,
+      recordLegacyDetailCommit,
+    ],
   );
 
   const loadRunDetail = useCallback(
@@ -539,6 +639,7 @@ export default function SubagentDrawer({
       const reqGen = nextSubagentDetailRequestGen();
       const legacyApprovalEpoch = getLegacyApprovalEpoch(runId);
       const startReconcileSuccessSeq = reconcileSuccessSeqRef.current;
+      const startDetailCommitSeq = lastLegacyDetailByRunRef.current.get(runId)?.seq ?? 0;
       const isCurrent = () =>
         getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
       const isLatestForeground = () =>
@@ -572,18 +673,70 @@ export default function SubagentDrawer({
             runId,
           );
           if (!isCurrent()) return null;
+          const detailTurns = detail.turns ?? [];
           const curBefore = getState().subagentRuns.find((r) => r.id === runId);
-          const resolvedAmbiguity =
-            !isSubagentActive(detail.run.status) ||
-            (detail.run.status_rev != null && Number.isFinite(detail.run.status_rev)) ||
-            (curBefore !== undefined && detail.run.status !== curBefore.status);
-          if (resolvedAmbiguity) {
-            clearReconcileRetryTimer(runId);
-            reconcileRetryCountsRef.current.delete(runId);
-          }
+          const detailIsLegacy =
+            detail.run.status_rev == null || !Number.isFinite(detail.run.status_rev);
+          const detailAttempt = latestSubagentAttemptIndex(detail.run);
+          const curAttempt = curBefore ? latestSubagentAttemptIndex(curBefore) : null;
+          const prevCommit = lastLegacyDetailByRunRef.current.get(runId);
+          const supersededByNewerEpoch =
+            detail.run.status === "running" &&
+            getLegacyApprovalEpoch(runId) > legacyApprovalEpoch;
+          const hasOverlappingContradiction =
+            detailIsLegacy &&
+            !supersededByNewerEpoch &&
+            (detail.run.status === "running" || detail.run.status === "waiting_approval") &&
+            prevCommit !== undefined &&
+            prevCommit.seq > startDetailCommitSeq &&
+            prevCommit.status !== detail.run.status &&
+            (prevCommit.status === "running" || prevCommit.status === "waiting_approval") &&
+            (prevCommit.attemptIndex === null ||
+              detailAttempt === null ||
+              prevCommit.attemptIndex === detailAttempt) &&
+            curBefore !== undefined &&
+            curBefore.status === prevCommit.status &&
+            (curBefore.status_rev == null || !Number.isFinite(curBefore.status_rev)) &&
+            (curAttempt === null || detailAttempt === null || curAttempt === detailAttempt);
           setRemoteOffline(false);
-          upsertRuns([detail.run], { legacyApprovalEpoch });
-          setSubagentTurnsDetail(runId, detail.turns ?? [], { requestGen: reqGen });
+          let needConflictReconcile = false;
+          if (hasOverlappingContradiction) {
+            const turnsCmp = compareTurnSnapshots(detailTurns, prevCommit.turns);
+            if (turnsCmp > 0) {
+              if (detail.run.status === "waiting_approval" && curBefore.status === "running") {
+                const curUpdatedAt = curBefore.updated_at || curBefore.started_at;
+                noteLiveSubagentTimestamp(runId, curUpdatedAt);
+                noteLegacyApprovalFloor(runId, curUpdatedAt);
+                setState((cur) => ({
+                  subagentRuns: mergeSubagentRuns(cur.subagentRuns, [detail.run], {
+                    live: true,
+                  }),
+                }));
+              } else {
+                upsertRuns([detail.run], { legacyApprovalEpoch });
+              }
+              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+            } else if (turnsCmp === 0) {
+              needConflictReconcile = true;
+            }
+          } else {
+            const resolvedAmbiguity =
+              !isSubagentActive(detail.run.status) ||
+              !detailIsLegacy ||
+              (curBefore !== undefined && detail.run.status !== curBefore.status);
+            if (resolvedAmbiguity) {
+              clearReconcileRetryTimer(runId);
+              reconcileRetryCountsRef.current.delete(runId);
+            }
+            upsertRuns([detail.run], { legacyApprovalEpoch });
+            if (!supersededByNewerEpoch) {
+              recordLegacyDetailCommit(runId, detail.run, detailTurns);
+            }
+          }
+          setSubagentTurnsDetail(runId, detailTurns, { requestGen: reqGen });
+          if (needConflictReconcile) {
+            void reconcileLegacyApproval(runId, { force: true });
+          }
           return detail.run;
         }
         return null;
@@ -601,7 +754,15 @@ export default function SubagentDrawer({
         if (isLatestForeground()) setLoading(false);
       }
     },
-    [isLocal, resolvedSup, upsertRuns, clearReconcileRetryTimer, setErrWithSource],
+    [
+      isLocal,
+      resolvedSup,
+      upsertRuns,
+      clearReconcileRetryTimer,
+      setErrWithSource,
+      recordLegacyDetailCommit,
+      reconcileLegacyApproval,
+    ],
   );
 
   useEffect(() => {

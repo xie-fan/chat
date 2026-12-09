@@ -5019,6 +5019,214 @@ describe("bounded eviction caps", () => {
         expect(host.textContent).toContain(`ntp rollback resumed output (${caseTag})`);
         expect(host.textContent).not.toContain("待审批");
       }
+
+      // 32. PR #48 issue comment #7539698091 (Codex P2) — Overlapping legacy HTTP detail
+      //     contradiction on the SAME approval epoch (no new WS push yet):
+      //     (a) Order 1 (manual refresh waiting_approval resolves FIRST, stale reconcile running
+      //         resolves SECOND, equivalent turns): must NOT regress to "运行中"; triggers one
+      //         follow-up reconcile confirming "待审批".
+      //     (b) Order 1 with newer permission turn on manual refresh: stays "待审批" with the
+      //         permission turn intact and needs 0 extra follow-up fetches.
+      //     (c) Order 2 (stale reconcile running resolves FIRST, manual refresh waiting_approval
+      //         resolves SECOND, equivalent turns): triggers one follow-up reconcile and
+      //         converges to "待审批" instead of staying stuck on "运行中".
+      //     (d) Order 2 with newer permission turn on manual refresh: immediately commits
+      //         "待审批" with the permission turn and needs 0 extra follow-up fetches.
+      //     (e) Order 1 where host truly resumed running(t4) with equivalent turns: follow-up
+      //         reconcile confirms "运行中".
+      for (const variant of [
+        "order1-same-turns-confirm-waiting",
+        "order1-newer-turn-waiting",
+        "order2-same-turns-confirm-waiting",
+        "order2-newer-turn-waiting",
+        "order1-same-turns-confirm-running",
+      ] as const) {
+        const conflictRunId = `run-legacy-overlap-conflict-${variant}`;
+        const conflictRunningT2 = makeLegacyRun(conflictRunId, "running", t2);
+        const conflictWaitingT1 = makeLegacyRun(conflictRunId, "waiting_approval", t1);
+        const conflictRunningT3 = makeLegacyRun(conflictRunId, "running", t3);
+        const conflictRunningT4 = makeLegacyRun(conflictRunId, "running", t4);
+        const conflictTurn1: AcpTurn = {
+          ...makeTurn(conflictRunId, 1),
+          updated_at: t1,
+        };
+        const conflictApproval2Turn: AcpTurn = {
+          ...makeTurn(conflictRunId, 2),
+          role: "permission",
+          status: "pending",
+          payload: { reason: `second approval prompt (${variant})` },
+          updated_at: t3,
+        };
+
+        listSpy.mockResolvedValue({ host_online: true, runs: [conflictRunningT2] });
+        detailSpy.mockResolvedValue({
+          run: conflictRunningT2,
+          turns: [conflictTurn1],
+        });
+        await act(async () => {
+          root.render(
+            <SubagentDrawer
+              supervisor={supervisorProp}
+              conversationId="conv-legacy"
+              hostId="host-legacy-1"
+              initialRunId={conflictRunId}
+              onClose={() => {}}
+            />,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        // Establish legacyApprovalFloor(t2, epoch=E) on waiting_approval(t1)
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, conflictRunId, {
+              kind: "run_status",
+              run: conflictRunningT2,
+            }),
+          );
+          setState((s) =>
+            applySubagentStreamEvent(s, conflictRunId, {
+              kind: "run_status",
+              run: conflictWaitingT1,
+            }),
+          );
+          await Promise.resolve();
+        });
+        expect(getState().subagentRuns.find((r) => r.id === conflictRunId)?.status).toBe(
+          "waiting_approval",
+        );
+
+        let resolveConflictReconcile!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const conflictReconcilePromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveConflictReconcile = resolve;
+        });
+        let resolveConflictRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+        const conflictRefreshPromise = new Promise<{
+          run: SubagentRunView;
+          turns: AcpTurn[];
+        }>((resolve) => {
+          resolveConflictRefresh = resolve;
+        });
+
+        const followUpRun =
+          variant === "order1-same-turns-confirm-running" ? conflictRunningT4 : conflictWaitingT1;
+        detailSpy
+          .mockReturnValueOnce(conflictReconcilePromise)
+          .mockReturnValueOnce(conflictRefreshPromise)
+          .mockResolvedValueOnce({
+            run: followUpRun,
+            turns: [conflictTurn1],
+          });
+
+        // Step 1: Approval #1 resumes -> live running(t3) triggers background reconcileLegacyApproval
+        await act(async () => {
+          setState((s) =>
+            applySubagentStreamEvent(s, conflictRunId, {
+              kind: "run_status",
+              run: conflictRunningT3,
+            }),
+          );
+          await Promise.resolve();
+        });
+
+        // Step 2: User clicks "刷新" -> manual loadRunDetail starts on the SAME approval epoch
+        const conflictRefreshBtn = host.querySelector(
+          'button[aria-label="刷新"]',
+        ) as HTMLButtonElement | null;
+        expect(conflictRefreshBtn).not.toBeNull();
+        await act(async () => {
+          conflictRefreshBtn!.click();
+          await Promise.resolve();
+        });
+
+        const callsBeforeResolutions = detailSpy.mock.calls.length;
+        const refreshTurns = variant.includes("newer-turn")
+          ? [conflictTurn1, conflictApproval2Turn]
+          : [conflictTurn1];
+        const reconcileRun =
+          variant === "order1-same-turns-confirm-running" ? conflictRunningT4 : conflictRunningT3;
+
+        if (variant.startsWith("order1")) {
+          // Manual refresh resolves FIRST with waiting_approval(t1)
+          await act(async () => {
+            resolveConflictRefresh({
+              run: conflictWaitingT1,
+              turns: refreshTurns,
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          expect(getState().subagentRuns.find((r) => r.id === conflictRunId)?.status).toBe(
+            "waiting_approval",
+          );
+
+          // Delayed background reconcile resolves SECOND with running
+          await act(async () => {
+            resolveConflictReconcile({
+              run: reconcileRun,
+              turns: [conflictTurn1],
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+        } else {
+          // Background reconcile resolves FIRST with stale running(t3)
+          await act(async () => {
+            resolveConflictReconcile({
+              run: reconcileRun,
+              turns: [conflictTurn1],
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          expect(getState().subagentRuns.find((r) => r.id === conflictRunId)?.status).toBe(
+            "running",
+          );
+
+          // Manual refresh resolves SECOND with Approval #2 waiting_approval(t1)
+          await act(async () => {
+            resolveConflictRefresh({
+              run: conflictWaitingT1,
+              turns: refreshTurns,
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+        }
+
+        if (variant === "order1-same-turns-confirm-running") {
+          expect(detailSpy.mock.calls.length).toBe(callsBeforeResolutions + 1);
+          expect(getState().subagentRuns.find((r) => r.id === conflictRunId)?.status).toBe(
+            "running",
+          );
+          expect(host.textContent).toContain("运行中");
+          expect(host.textContent).not.toContain("待审批");
+        } else {
+          const expectedExtraFetches = variant.includes("newer-turn") ? 0 : 1;
+          expect(detailSpy.mock.calls.length).toBe(callsBeforeResolutions + expectedExtraFetches);
+          expect(getState().subagentRuns.find((r) => r.id === conflictRunId)?.status).toBe(
+            "waiting_approval",
+          );
+          expect(host.textContent).toContain("待审批");
+          expect(host.textContent).not.toContain("运行中");
+          if (variant.includes("newer-turn")) {
+            expect(
+              getState().subagentTurns[conflictRunId]?.some(
+                (t) => t.id === conflictApproval2Turn.id,
+              ),
+            ).toBe(true);
+            expect(host.textContent).toContain(`second approval prompt (${variant})`);
+          }
+        }
+      }
     } finally {
       await act(async () => {
         root.unmount();
