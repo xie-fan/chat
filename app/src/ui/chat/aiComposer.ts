@@ -370,54 +370,104 @@ function charLength(text: string): number {
 }
 
 /**
- * 构造「问主管」草稿文本：
+ * 按完整账号匹配正文中是否已包含 `@username`（与服务端 `parse_mentions` 口径一致：
+ * 提取 `@` 后连续的 `[A-Za-z0-9_]+` 账号，避免 `@bot_admin` 或 `@bot2` 误判为已提及 `@bot`）。
+ */
+export function hasExactMention(text: string, username: string): boolean {
+  const target = username.trim();
+  if (!target) return false;
+  const parts = text.split("@");
+  for (let i = 1; i < parts.length; i++) {
+    const m = /^[A-Za-z0-9_]+/.exec(parts[i]);
+    if (m && m[0] === target) return true;
+  }
+  return false;
+}
+
+export interface SupervisorDraftResult {
+  text: string;
+  /** 群聊已有草稿未包含目标主管完整 @，且追加 `@username ` 会超过字数上限时为 true */
+  mentionOmittedForLimit: boolean;
+  /** 为补加 `@username ` 至少需要腾出的字符数（仅 mentionOmittedForLimit 为 true 时 > 0） */
+  charsNeeded: number;
+}
+
+function planMentionedDraft(
+  base: string,
+  emptyDefault: string,
+  mentionUsername?: string,
+  maxChars = MAX_CHAT_MESSAGE_CHARS,
+): SupervisorDraftResult {
+  const targetUser = mentionUsername?.trim() || "";
+  const mentionPrefix = targetUser ? `@${targetUser} ` : "";
+  const trimmed = base.trim();
+  if (!trimmed) {
+    return {
+      text: `${mentionPrefix}${emptyDefault}`,
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    };
+  }
+  if (targetUser && !hasExactMention(base, targetUser)) {
+    const candidate = `${mentionPrefix}${base}`;
+    const overflow = charLength(candidate) - maxChars;
+    if (overflow <= 0) {
+      return { text: candidate, mentionOmittedForLimit: false, charsNeeded: 0 };
+    }
+    return { text: base, mentionOmittedForLimit: true, charsNeeded: overflow };
+  }
+  return { text: base, mentionOmittedForLimit: false, charsNeeded: 0 };
+}
+
+/**
+ * 规划「问主管」草稿文本与群聊 @ 空间检查：
  * - 群聊中无论被点消息是否由主管发出，均尽量将目标主管 `@username` 写入草稿，
  *   避免切换会话清空临时 `replyingTo` 后失去群聊唤醒条件；
- * - 若已有草稿加上 `@username ` 后会超过服务端 4000 字符上限，则保留原草稿不自动加长，
- *   避免把原本可发送的草稿改坏为超长消息。
+ * - 若已有草稿未包含目标主管完整 `@username` 且加上 `@username ` 后会超过服务端 4000 字符上限，
+ *   保留原草稿并标记 `mentionOmittedForLimit: true` 与 `charsNeeded`，由调用方决定提示或走回复唤醒。
  */
+export function planAskSupervisorDraft(
+  base: string,
+  mentionUsername?: string,
+  maxChars = MAX_CHAT_MESSAGE_CHARS,
+): SupervisorDraftResult {
+  return planMentionedDraft(base, "请结合这条消息帮我分析/说明：", mentionUsername, maxChars);
+}
+
 export function buildAskSupervisorDraft(
   base: string,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
 ): string {
-  const mention = mentionUsername?.trim() ? `@${mentionUsername.trim()}` : "";
-  const mentionPrefix = mention ? `${mention} ` : "";
-  const trimmed = base.trim();
-  if (!trimmed) {
-    return `${mentionPrefix}请结合这条消息帮我分析/说明：`;
-  }
-  if (mention && !trimmed.includes(mention)) {
-    const candidate = `${mentionPrefix}${base}`;
-    if (charLength(candidate) <= maxChars) {
-      return candidate;
-    }
-  }
-  return base;
+  return planAskSupervisorDraft(base, mentionUsername, maxChars).text;
 }
 
 /**
- * 构造批量「AI 总结」草稿文本：
+ * 规划批量「AI 总结」草稿文本与群聊 @ 空间检查：
  * - 若当前草稿为空，填充默认总结指令；
- * - 若当前已有非空草稿，保留原草稿不直接覆盖（仅在群聊且未包含 `@主管`、且拼接后不超过 4000 字符上限时补全 `@主管 `）。
+ * - 若当前已有非空草稿，保留原草稿不直接覆盖（群聊未包含目标主管完整 `@username` 时补全 `@username `）；
+ * - 若补全后会超过 4000 字符上限，保留原草稿并标记 `mentionOmittedForLimit: true` 与 `charsNeeded`，
+ *   避免在未添加唤醒主管所需的 `@` 时静默附加引用并允许发出。
  */
+export function planSummarizeSelectedDraft(
+  base: string,
+  count: number,
+  mentionUsername?: string,
+  maxChars = MAX_CHAT_MESSAGE_CHARS,
+): SupervisorDraftResult {
+  return planMentionedDraft(
+    base,
+    `请总结以上 ${count} 条消息的核心结论、关键风险与后续待办。`,
+    mentionUsername,
+    maxChars,
+  );
+}
+
 export function buildSummarizeSelectedDraft(
   base: string,
   count: number,
   mentionUsername?: string,
   maxChars = MAX_CHAT_MESSAGE_CHARS,
 ): string {
-  const mention = mentionUsername?.trim() ? `@${mentionUsername.trim()}` : "";
-  const mentionPrefix = mention ? `${mention} ` : "";
-  const trimmed = base.trim();
-  if (!trimmed) {
-    return `${mentionPrefix}请总结以上 ${count} 条消息的核心结论、关键风险与后续待办。`;
-  }
-  if (mention && !trimmed.includes(mention)) {
-    const candidate = `${mentionPrefix}${base}`;
-    if (charLength(candidate) <= maxChars) {
-      return candidate;
-    }
-  }
-  return base;
+  return planSummarizeSelectedDraft(base, count, mentionUsername, maxChars).text;
 }

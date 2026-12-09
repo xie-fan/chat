@@ -13,7 +13,10 @@ import {
   extractMentionPrefix,
   extractSlashQuery,
   filterSlashItems,
+  hasExactMention,
   loadPromptTemplates,
+  planAskSupervisorDraft,
+  planSummarizeSelectedDraft,
   promptTemplatesKey,
   renderTemplateBody,
   resolveSlashReplacementRange,
@@ -247,8 +250,60 @@ describe("resolveSlashReplacementRange & scoped prompt template storage", () => 
       "@supervisor_bot 重点看风险",
     );
     expect(buildSummarizeSelectedDraft("已有私聊草稿", 4, undefined)).toBe("已有私聊草稿");
-    // 已有草稿接近/达到 4000 字符上限：保留原草稿不超长
+    // 已有草稿接近/达到 4000 字符上限：保留原草稿不超长，并明确标记 mentionOmittedForLimit 与所需空间
     const draft4000 = "x".repeat(MAX_CHAT_MESSAGE_CHARS);
     expect(buildSummarizeSelectedDraft(draft4000, 5, "supervisor_bot")).toBe(draft4000);
+    const overPlan = planSummarizeSelectedDraft(draft4000, 5, "supervisor_bot");
+    expect(overPlan).toEqual({
+      text: draft4000,
+      mentionOmittedForLimit: true,
+      charsNeeded: "@supervisor_bot ".length,
+    });
+    const nearPlan = planSummarizeSelectedDraft(
+      "y".repeat(MAX_CHAT_MESSAGE_CHARS - 5),
+      5,
+      "supervisor_bot",
+    );
+    expect(nearPlan).toEqual({
+      text: "y".repeat(MAX_CHAT_MESSAGE_CHARS - 5),
+      mentionOmittedForLimit: true,
+      charsNeeded: "@supervisor_bot ".length - 5,
+    });
+    // 已有完整 @supervisor_bot 时即使满 4000 字也无需额外空间
+    const draft4000WithMention = `@supervisor_bot ${"z".repeat(MAX_CHAT_MESSAGE_CHARS - "@supervisor_bot ".length)}`;
+    expect(planSummarizeSelectedDraft(draft4000WithMention, 5, "supervisor_bot")).toEqual({
+      text: draft4000WithMention,
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+  });
+
+  it("hasExactMention matches full username token only (never prefix collisions like @bot_admin)", () => {
+    expect(hasExactMention("@bot 请看下", "bot")).toBe(true);
+    expect(hasExactMention("请@bot帮我总结", "bot")).toBe(true);
+    expect(hasExactMention("结尾 @bot", "bot")).toBe(true);
+    expect(hasExactMention("@bot, 帮我看下", "bot")).toBe(true);
+    // 前缀碰撞：@bot_admin / @bot2 / 大小写不同均不算完整匹配 @bot
+    expect(hasExactMention("@bot_admin 请看下", "bot")).toBe(false);
+    expect(hasExactMention("@bot2 请看下", "bot")).toBe(false);
+    expect(hasExactMention("@Bot 请看下", "bot")).toBe(false);
+    // 草稿中只有 @bot_admin 时，批量总结与问主管仍必须补加 @bot
+    expect(planSummarizeSelectedDraft("@bot_admin 已看过", 2, "bot")).toEqual({
+      text: "@bot @bot_admin 已看过",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+    expect(planAskSupervisorDraft("@bot_admin 已看过", "bot")).toEqual({
+      text: "@bot @bot_admin 已看过",
+      mentionOmittedForLimit: false,
+      charsNeeded: 0,
+    });
+    // 满 4000 字且只含 @bot_admin 时，必须判定缺少 @bot 并提示需留出空间
+    const longPrefixCollision = `@bot_admin ${"a".repeat(MAX_CHAT_MESSAGE_CHARS - "@bot_admin ".length)}`;
+    expect(planSummarizeSelectedDraft(longPrefixCollision, 2, "bot")).toEqual({
+      text: longPrefixCollision,
+      mentionOmittedForLimit: true,
+      charsNeeded: "@bot ".length,
+    });
   });
 });

@@ -175,8 +175,6 @@ import {
 } from "../supervisor/supervisorMeta";
 import {
   aiContextChips,
-  buildAskSupervisorDraft,
-  buildSummarizeSelectedDraft,
   capReferencedMessages,
   cleanAiContext,
   deletePromptTemplate,
@@ -185,7 +183,10 @@ import {
   filterSlashItems,
   loadPromptTemplates,
   MAX_AI_REFERENCED_MESSAGES,
+  MAX_CHAT_MESSAGE_CHARS,
   PERMISSION_OPTIONS,
+  planAskSupervisorDraft,
+  planSummarizeSelectedDraft,
   renderTemplateBody,
   resolveSlashReplacementRange,
   THINKING_OPTIONS,
@@ -1893,8 +1894,6 @@ export default function ChatView() {
       sender_name: x.sender_name,
       content: x.content.slice(0, 400),
     }));
-    setAiRefMsgs(refItems);
-    syncAiDraft({ refMsgs: refItems });
     const supIsAuthor =
       activeSupervisorTarget?.bot_user_id === m.sender_id ||
       members.some((mem) => mem.user.id === m.sender_id && isSupervisorUser(mem.user));
@@ -1902,10 +1901,34 @@ export default function ChatView() {
       ? m.sender_username || activeSupervisorTarget?.username
       : activeSupervisorTarget?.username;
     const wasEditing = Boolean(getState().editingMessage);
-    let restoredBase: string | null = null;
+    const base = wasEditing ? draftBeforeEdit.current : text;
+    const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
+    const planned = planAskSupervisorDraft(base, groupMentionUsername);
+    if (
+      conv.kind === "group" &&
+      !supIsAuthor &&
+      planned.mentionOmittedForLimit &&
+      groupMentionUsername
+    ) {
+      if (wasEditing) {
+        draftRevision.current++;
+        draftBeforeEdit.current = "";
+        setState({ editingMessage: null });
+        setText(base);
+        setDraft(conv.id, base);
+      }
+      showHint(
+        `草稿接近 ${MAX_CHAT_MESSAGE_CHARS} 字上限，无法添加 @${groupMentionUsername} 唤醒主管，请先删减至少 ${planned.charsNeeded} 字后重试`,
+      );
+      setSlash(null);
+      setShowTemplates(false);
+      window.requestAnimationFrame(() => taRef.current?.focus());
+      return;
+    }
+    setAiRefMsgs(refItems);
+    syncAiDraft({ refMsgs: refItems });
     if (wasEditing) {
       draftRevision.current++;
-      restoredBase = draftBeforeEdit.current;
       draftBeforeEdit.current = "";
     }
     if (conv.kind === "group" && supIsAuthor) {
@@ -1913,11 +1936,8 @@ export default function ChatView() {
     } else if (wasEditing) {
       setState({ editingMessage: null });
     }
-    const groupMentionUsername = conv.kind === "group" ? targetSupUsername : undefined;
-    const base = restoredBase ?? text;
-    const next = buildAskSupervisorDraft(base, groupMentionUsername);
-    setText(next);
-    setDraft(conv.id, next);
+    setText(planned.text);
+    setDraft(conv.id, planned.text);
     setSlash(null);
     setShowTemplates(false);
     window.requestAnimationFrame(() => taRef.current?.focus());
@@ -1933,14 +1953,29 @@ export default function ChatView() {
     const { items, capped } = capReferencedMessages(selectedMsgs, MAX_AI_REFERENCED_MESSAGES);
     if (items.length === 0) return;
     const wasEditing = Boolean(getState().editingMessage);
-    let restoredBase: string | null = null;
+    const base = wasEditing ? draftBeforeEdit.current : text;
+    const groupMentionUsername =
+      conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
+    const planned = planSummarizeSelectedDraft(base, items.length, groupMentionUsername);
+    setMs(null);
     if (wasEditing) {
       draftRevision.current++;
-      restoredBase = draftBeforeEdit.current;
       draftBeforeEdit.current = "";
       setState({ editingMessage: null });
     }
-    setMs(null);
+    if (conv.kind === "group" && planned.mentionOmittedForLimit && groupMentionUsername) {
+      if (wasEditing) {
+        setText(base);
+        setDraft(conv.id, base);
+      }
+      showHint(
+        `草稿接近 ${MAX_CHAT_MESSAGE_CHARS} 字上限，无法添加 @${groupMentionUsername} 唤醒主管，请先删减至少 ${planned.charsNeeded} 字后重试`,
+      );
+      setSlash(null);
+      setShowTemplates(false);
+      window.requestAnimationFrame(() => taRef.current?.focus());
+      return;
+    }
     const refItems: DraftAiRefMsg[] = items.map((x) => ({
       id: x.id,
       sender_name: x.sender_name,
@@ -1948,13 +1983,9 @@ export default function ChatView() {
     }));
     setAiRefMsgs(refItems);
     syncAiDraft({ refMsgs: refItems });
-    const groupMentionUsername =
-      conv.kind === "group" ? activeSupervisorTarget?.username : undefined;
-    const base = restoredBase ?? text;
     const preservedDraft = Boolean(base.trim());
-    const next = buildSummarizeSelectedDraft(base, items.length, groupMentionUsername);
-    setText(next);
-    setDraft(conv.id, next);
+    setText(planned.text);
+    setDraft(conv.id, planned.text);
     if (preservedDraft) {
       showHint(
         capped

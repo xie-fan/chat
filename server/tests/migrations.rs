@@ -782,56 +782,219 @@ async fn upgrade_0057_message_ai_context_empty_and_merged_0055_0056() {
             }
         }
     }
-    let mig_0055 = r#"
-        ALTER TABLE messages ADD COLUMN record_preview jsonb;
-        DROP VIEW message_views;
-        CREATE VIEW message_views AS
-        SELECT
-            m.id, m.conversation_id, m.seq, m.sender_id,
-            u.username::text AS sender_username,
-            u.display_name AS sender_name,
-            CASE WHEN m.deleted_at IS NULL THEN m.content ELSE '消息已撤回' END AS content,
-            m.kind,
-            CASE WHEN m.deleted_at IS NULL THEN a.id END AS att_id,
-            CASE WHEN m.deleted_at IS NULL THEN a.file_name END AS att_name,
-            CASE WHEN m.deleted_at IS NULL THEN a.mime END AS att_mime,
-            CASE WHEN m.deleted_at IS NULL THEN a.size END AS att_size,
-            CASE WHEN m.deleted_at IS NULL THEN mmx.mentions END AS mentions,
-            m.created_at,
-            m.reply_to_id,
-            CASE WHEN m.reply_to_id IS NULL THEN NULL ELSE jsonb_build_object(
-                'message_id', rm.id,
-                'seq', rm.seq,
-                'sender_name', ru.display_name,
-                'excerpt', CASE WHEN rm.deleted_at IS NULL THEN left(rm.content, 120) ELSE '' END,
-                'kind', rm.kind,
-                'deleted', rm.deleted_at IS NOT NULL,
-                'recalled_by_name', rdu.display_name
-            ) END AS reply_to,
-            m.edited_at, m.edit_version, m.deleted_at,
-            COALESCE(rx.reactions, '[]'::jsonb) AS reactions,
-            CASE WHEN m.deleted_at IS NULL THEN pz.poll END AS poll,
-            CASE WHEN m.deleted_at IS NULL THEN a.width END AS att_width,
-            CASE WHEN m.deleted_at IS NULL THEN a.height END AS att_height,
-            CASE WHEN m.deleted_at IS NULL THEN a.thumb_path IS NOT NULL END AS att_has_thumb,
-            CASE WHEN m.deleted_at IS NULL THEN a.duration_ms END AS att_duration_ms,
-            u.avatar_version AS sender_avatar_version,
-            u.avatar_path IS NOT NULL AS sender_has_avatar,
-            m.forwarded_from,
-            m.deleted_by AS recalled_by,
-            du.display_name AS recalled_by_name,
-            CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record_preview END AS record_preview
-        FROM messages m
-        JOIN users u ON u.id = m.sender_id
-        LEFT JOIN attachments a ON a.id = m.attachment_id AND m.deleted_at IS NULL
-        LEFT JOIN users du ON du.id = m.deleted_by
-        LEFT JOIN messages rm ON rm.id = m.reply_to_id
-        LEFT JOIN users ru ON ru.id = rm.sender_id
-        LEFT JOIN users rdu ON rdu.id = rm.deleted_by
-        LEFT JOIN LATERAL (SELECT array_agg(user_id) AS mentions FROM message_mentions WHERE message_id = m.id) mmx ON true
-        LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('emoji', t.emoji, 'users', t.users)) AS reactions FROM (SELECT emoji, array_agg(user_id) AS users FROM message_reactions WHERE message_id = m.id GROUP BY emoji) t) rx ON true
-        LEFT JOIN LATERAL (SELECT NULL::jsonb AS poll) pz ON true;
-    "#;
+    // 使用 #60（2398502）实际 0055_record_preview.sql（原位保留 record，末尾追加 record_preview）
+    let mig_0055 = r###"
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS record_preview jsonb;
+
+DO $mig0055$
+DECLARE
+    has_ai_context boolean;
+    ai_context_col text := '';
+BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'messages'
+          AND column_name = 'ai_context'
+    ) INTO has_ai_context;
+
+    IF has_ai_context THEN
+        ai_context_col := E',\n    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.ai_context END AS ai_context';
+    END IF;
+
+    EXECUTE
+$view_prefix$
+CREATE OR REPLACE VIEW message_views AS
+SELECT
+    m.id,
+    m.conversation_id,
+    m.seq,
+    m.sender_id,
+    u.username::text AS sender_username,
+    u.display_name AS sender_name,
+    CASE WHEN m.deleted_at IS NULL THEN m.content ELSE '消息已撤回' END AS content,
+    m.kind,
+    CASE WHEN m.deleted_at IS NULL THEN a.id END AS att_id,
+    CASE WHEN m.deleted_at IS NULL THEN a.file_name END AS att_name,
+    CASE WHEN m.deleted_at IS NULL THEN a.mime END AS att_mime,
+    CASE WHEN m.deleted_at IS NULL THEN a.size END AS att_size,
+    CASE WHEN m.deleted_at IS NULL THEN mmx.mentions END AS mentions,
+    m.created_at,
+    m.reply_to_id,
+    CASE WHEN m.reply_to_id IS NULL THEN NULL ELSE jsonb_build_object(
+        'message_id', rm.id,
+        'seq', rm.seq,
+        'sender_name', ru.display_name,
+        'excerpt', CASE WHEN rm.deleted_at IS NULL THEN left(rm.content, 120) ELSE '' END,
+        'kind', rm.kind,
+        'deleted', rm.deleted_at IS NOT NULL,
+        'recalled_by_name', rdu.display_name
+    ) END AS reply_to,
+    m.edited_at,
+    m.edit_version,
+    m.deleted_at,
+    COALESCE(rx.reactions, '[]'::jsonb) AS reactions,
+    CASE WHEN m.deleted_at IS NULL THEN pz.poll END AS poll,
+    CASE WHEN m.deleted_at IS NULL THEN a.width END AS att_width,
+    CASE WHEN m.deleted_at IS NULL THEN a.height END AS att_height,
+    CASE WHEN m.deleted_at IS NULL THEN a.thumb_path IS NOT NULL END AS att_has_thumb,
+    CASE WHEN m.deleted_at IS NULL THEN a.duration_ms END AS att_duration_ms,
+    u.avatar_version AS sender_avatar_version,
+    u.avatar_path IS NOT NULL AS sender_has_avatar,
+    m.forwarded_from,
+    m.deleted_by AS recalled_by,
+    du.display_name AS recalled_by_name,
+    CASE WHEN m.deleted_at IS NOT NULL THEN NULL ELSE m.record END AS record$view_prefix$
+    || ai_context_col
+    || $view_suffix$,
+    CASE
+        WHEN m.deleted_at IS NOT NULL THEN NULL
+        WHEN m.record_preview IS NOT NULL THEN m.record_preview
+        WHEN m.record IS NOT NULL THEN
+            CASE
+                WHEN jsonb_typeof(m.record) = 'object' AND jsonb_typeof(m.record->'title') = 'string' THEN
+                    jsonb_build_object(
+                        'title', m.record->>'title',
+                        'count', CASE
+                            WHEN jsonb_typeof(m.record->'count') = 'number'
+                                 AND (m.record->>'count') ~ '^-?[0-9]{1,18}$'
+                            THEN (m.record->>'count')::bigint
+                            ELSE 0::bigint
+                        END,
+                        'items', CASE
+                            WHEN jsonb_typeof(m.record->'items') = 'array' THEN
+                                COALESCE(
+                                    (
+                                        SELECT jsonb_agg(
+                                            jsonb_build_object(
+                                                'sender_name', CASE
+                                                    WHEN jsonb_typeof(elem.it->'sender_name') = 'string'
+                                                    THEN elem.it->>'sender_name'
+                                                    ELSE ''
+                                                END,
+                                                'kind', CASE
+                                                    WHEN jsonb_typeof(elem.it->'kind') = 'string'
+                                                    THEN elem.it->>'kind'
+                                                    ELSE ''
+                                                END,
+                                                'text', left(
+                                                    CASE
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'chat_record' THEN
+                                                            '[聊天记录] ' || CASE
+                                                                WHEN jsonb_typeof(elem.it->'record') = 'object'
+                                                                     AND jsonb_typeof(elem.it->'record'->'title') = 'string'
+                                                                THEN elem.it->'record'->>'title'
+                                                                ELSE ''
+                                                            END
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'image'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[图片]'
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'audio'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[语音]'
+                                                        WHEN (CASE WHEN jsonb_typeof(elem.it->'kind') = 'string' THEN elem.it->>'kind' ELSE '' END) = 'file'
+                                                             AND elem.it->'attachment' IS NOT NULL
+                                                             AND jsonb_typeof(elem.it->'attachment') <> 'null' THEN
+                                                            '[文件] ' || CASE
+                                                                WHEN jsonb_typeof(elem.it->'attachment') = 'object'
+                                                                     AND jsonb_typeof(elem.it->'attachment'->'file_name') = 'string'
+                                                                THEN elem.it->'attachment'->>'file_name'
+                                                                ELSE ''
+                                                            END
+                                                        ELSE
+                                                            CASE
+                                                                WHEN jsonb_typeof(elem.it->'content') = 'string'
+                                                                THEN elem.it->>'content'
+                                                                ELSE ''
+                                                            END
+                                                    END,
+                                                    60
+                                                )
+                                            )
+                                            ORDER BY elem.ord
+                                        )
+                                        FROM (
+                                            SELECT it, ord
+                                            FROM jsonb_array_elements(m.record->'items') WITH ORDINALITY AS t(it, ord)
+                                            ORDER BY ord
+                                            LIMIT 4
+                                        ) elem
+                                    ),
+                                    '[]'::jsonb
+                                )
+                            ELSE '[]'::jsonb
+                        END
+                    )
+                ELSE NULL
+            END
+        ELSE NULL
+    END AS record_preview
+FROM messages m
+JOIN users u ON u.id = m.sender_id
+LEFT JOIN attachments a ON a.id = m.attachment_id AND m.deleted_at IS NULL
+LEFT JOIN users du ON du.id = m.deleted_by
+LEFT JOIN messages rm ON rm.id = m.reply_to_id
+LEFT JOIN users ru ON ru.id = rm.sender_id
+LEFT JOIN users rdu ON rdu.id = rm.deleted_by
+LEFT JOIN LATERAL (
+    SELECT array_agg(user_id) AS mentions
+    FROM message_mentions
+    WHERE message_id = m.id
+) mmx ON true
+LEFT JOIN LATERAL (
+    SELECT jsonb_agg(jsonb_build_object('emoji', t.emoji, 'users', t.users)) AS reactions
+    FROM (
+        SELECT emoji, array_agg(user_id) AS users
+        FROM message_reactions
+        WHERE message_id = m.id
+        GROUP BY emoji
+    ) t
+) rx ON true
+LEFT JOIN LATERAL (
+    SELECT jsonb_build_object(
+        'question',       p.question,
+        'allow_multiple', p.allow_multiple,
+        'anonymous',      p.anonymous,
+        'closed_at',      p.closed_at,
+        'expires_at',     p.expires_at,
+        'expired',        (p.expires_at IS NOT NULL AND p.expires_at <= now()),
+        'version',        p.version,
+        'total_voters',   COALESCE(tv.n, 0),
+        'options',        COALESCE(opts.items, '[]'::jsonb)
+    ) AS poll
+    FROM polls p
+    LEFT JOIN LATERAL (
+        SELECT count(DISTINCT v.user_id) AS n
+        FROM poll_votes v
+        WHERE v.poll_id = p.message_id
+    ) tv ON true
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+            jsonb_build_object(
+                'id',     o.id,
+                'index',  o.option_index,
+                'label',  o.label,
+                'count',  COALESCE(oc.cnt, 0),
+                'voters', COALESCE(oc.voters, '[]'::jsonb)
+            ) ORDER BY o.option_index
+        ) AS items
+        FROM poll_options o
+        LEFT JOIN LATERAL (
+            SELECT count(*) AS cnt, jsonb_agg(v.user_id) AS voters
+            FROM poll_votes v
+            WHERE v.poll_id = o.poll_id AND v.option_id = o.id
+        ) oc ON true
+        WHERE o.poll_id = p.message_id
+    ) opts ON true
+    WHERE p.message_id = m.id
+) pz ON true
+$view_suffix$;
+END
+$mig0055$;
+"###;
     let mig_0056 = "CREATE INDEX IF NOT EXISTS idx_friendships_user_b ON friendships(user_b, user_a);";
     std::fs::write(merged_dir.join("0055_record_preview.sql"), mig_0055).unwrap();
     std::fs::write(merged_dir.join("0056_friendships_user_b_index.sql"), mig_0056).unwrap();
@@ -846,19 +1009,22 @@ async fn upgrade_0057_message_ai_context_empty_and_merged_0055_0056() {
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
-        let last_col: String = sqlx::query_scalar(
+        let tail_cols: Vec<String> = sqlx::query_scalar(
             "SELECT column_name FROM information_schema.columns
-              WHERE table_schema = 'public' AND table_name = 'message_views'
-              ORDER BY ordinal_position DESC LIMIT 1",
+              WHERE table_schema = current_schema() AND table_name = 'message_views'
+              ORDER BY ordinal_position DESC LIMIT 2",
         )
-        .fetch_one(&pool)
+        .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(last_col, "ai_context");
+        assert_eq!(
+            tail_cols,
+            vec!["ai_context".to_string(), "record".to_string()]
+        );
         pool.close().await;
     }
 
-    // 2) 合并版空库直接跑 sqlx::migrate::Migrator（0001..0053 + 0055 + 0056 + 0057）
+    // 2) 合并版空库直接跑 sqlx::migrate::Migrator（0001..0053 + #60 实际 0055 + #62 实际 0056 + #51 实际 0057）
     {
         let db = testdb::TempDb::create(&format!("chat_t_m57me_{}", Uuid::new_v4().simple())).await;
         let pool = PgPoolOptions::new()
@@ -873,22 +1039,26 @@ async fn upgrade_0057_message_ai_context_empty_and_merged_0055_0056() {
 
         let tail_cols: Vec<String> = sqlx::query_scalar(
             "SELECT column_name FROM information_schema.columns
-              WHERE table_schema = 'public' AND table_name = 'message_views'
-              ORDER BY ordinal_position DESC LIMIT 2",
+              WHERE table_schema = current_schema() AND table_name = 'message_views'
+              ORDER BY ordinal_position DESC LIMIT 3",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
         assert_eq!(
             tail_cols,
-            vec!["ai_context".to_string(), "record_preview".to_string()]
+            vec![
+                "ai_context".to_string(),
+                "record_preview".to_string(),
+                "record".to_string(),
+            ]
         );
         pool.close().await;
     }
 
     // 3) 合并版既有库升级（先用 Migrator 跑到 v0.13.0 / 0053，写入历史 chat_record，
-    //    再用合并版 Migrator 升级到 0055 + 0056 + 0057）：验证不触发视图改名错误，
-    //    且保留 record_preview（含未回填兼容与撤回掩码）并追加 ai_context。
+    //    再用合并版 Migrator 升级到 #60 0055 + #62 0056 + #51 0057）：验证不触发视图改名错误，
+    //    保留 record, record_preview 顺序与名称并追加 ai_context，三列均保留撤回掩码。
     let db = testdb::TempDb::create(&format!("chat_t_m57mu_{}", Uuid::new_v4().simple())).await;
     let pool = PgPoolOptions::new()
         .max_connections(3)
@@ -961,18 +1131,30 @@ async fn upgrade_0057_message_ai_context_empty_and_merged_0055_0056() {
 
     let tail_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name = 'message_views'
-          ORDER BY ordinal_position DESC LIMIT 2",
+          WHERE table_schema = current_schema() AND table_name = 'message_views'
+          ORDER BY ordinal_position DESC LIMIT 3",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(
         tail_cols,
-        vec!["ai_context".to_string(), "record_preview".to_string()]
+        vec![
+            "ai_context".to_string(),
+            "record_preview".to_string(),
+            "record".to_string(),
+        ]
     );
 
-    // 写入 ai_context 并撤回 seq=2，验证未撤回行保留 record_preview 回填兼容与 ai_context，撤回行两列均掩 NULL
+    let has_idx: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_friendships_user_b')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(has_idx, "0056 的 idx_friendships_user_b 必须存在");
+
+    // 写入 ai_context 并撤回 seq=2，验证未撤回行保留 record/record_preview(含回填兼容)/ai_context，撤回行三列均掩 NULL
     sqlx::query("UPDATE messages SET ai_context = '{\"project_id\":\"p57\"}'::jsonb WHERE conversation_id = $1")
         .bind(conv)
         .execute(&pool)
@@ -984,24 +1166,34 @@ async fn upgrade_0057_message_ai_context_empty_and_merged_0055_0056() {
         .await
         .unwrap();
 
-    let (rp1, ai1): (Option<serde_json::Value>, Option<serde_json::Value>) = sqlx::query_as(
-        "SELECT record_preview, ai_context FROM message_views WHERE conversation_id = $1 AND seq = 1",
+    let (r1, rp1, ai1): (
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+    ) = sqlx::query_as(
+        "SELECT record, record_preview, ai_context FROM message_views WHERE conversation_id = $1 AND seq = 1",
     )
     .bind(conv)
     .fetch_one(&pool)
     .await
     .unwrap();
+    assert_eq!(r1.as_ref().unwrap()["title"], "历史记录");
     assert_eq!(rp1.as_ref().unwrap()["title"], "历史记录");
     assert_eq!(rp1.as_ref().unwrap()["items"][0]["text"], "旧记录内容");
     assert_eq!(ai1.as_ref().unwrap()["project_id"], "p57");
 
-    let (rp2, ai2): (Option<serde_json::Value>, Option<serde_json::Value>) = sqlx::query_as(
-        "SELECT record_preview, ai_context FROM message_views WHERE conversation_id = $1 AND seq = 2",
+    let (r2, rp2, ai2): (
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+    ) = sqlx::query_as(
+        "SELECT record, record_preview, ai_context FROM message_views WHERE conversation_id = $1 AND seq = 2",
     )
     .bind(conv)
     .fetch_one(&pool)
     .await
     .unwrap();
+    assert!(r2.is_none(), "墓碑消息的 record 必须掩去");
     assert!(rp2.is_none(), "墓碑消息的 record_preview 必须掩去");
     assert!(ai2.is_none(), "墓碑消息的 ai_context 必须掩去");
 
