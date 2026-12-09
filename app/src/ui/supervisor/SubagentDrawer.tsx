@@ -404,9 +404,11 @@ export default function SubagentDrawer({
         return;
       }
       const observedUpdatedAt = beforeRun.updated_at || beforeRun.started_at;
-      const reqGen = nextSubagentDetailRequestGen();
+      const reqGen = getSubagentDetailGen();
       const isCurrent = () =>
-        getSubagentDetailGen() === reqGen && selectedRunIdRef.current === runId;
+        mountedRef.current &&
+        getSubagentDetailGen() === reqGen &&
+        selectedRunIdRef.current === runId;
       reconcileInflightRef.current = runId;
       try {
         const detail = await supervisorsApi.getSubagentDetail(resolvedSup.bot_user_id, runId);

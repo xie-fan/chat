@@ -2670,6 +2670,138 @@ describe("bounded eviction caps", () => {
         "waiting_approval",
       );
       expect(host.textContent).toContain("待审批");
+
+      // 12. Devin #4852708957 — Queued follow-up reconcileLegacyApproval rejecting with 503
+      //     while a foreground manual refresh (loadRunDetail) is in-flight must NOT invalidate
+      //     the foreground refresh's shared detail request generation; when the manual refresh
+      //     resolves with completed + a new turn, UI must show "已完成", display the new turn,
+      //     and re-enable "刷新".
+      const race503RunId = "run-legacy-queued-reconcile-503";
+      const race503RunningT2 = makeLegacyRun(race503RunId, "running", t2);
+      const race503WaitingT1 = makeLegacyRun(race503RunId, "waiting_approval", t1);
+      const race503CompletedT3 = makeLegacyRun(race503RunId, "completed", t3, {
+        finished_at: t3,
+      });
+      const race503NewTurn: AcpTurn = {
+        ...makeTurn(race503RunId, 2),
+        payload: { text: "manual refresh final output" },
+        updated_at: t3,
+      };
+      listSpy.mockResolvedValue({ host_online: true, runs: [race503RunningT2] });
+      detailSpy.mockResolvedValue({
+        run: race503RunningT2,
+        turns: [{ ...makeTurn(race503RunId, 1), updated_at: t1 }],
+      });
+      await act(async () => {
+        root.render(
+          <SubagentDrawer
+            supervisor={supervisorProp}
+            conversationId="conv-legacy"
+            hostId="host-legacy-1"
+            initialRunId={race503RunId}
+            onClose={() => {}}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(getState().subagentRuns.find((r) => r.id === race503RunId)?.status).toBe("running");
+      expect(host.textContent).toContain("运行中");
+
+      const race503RefreshBtn = host.querySelector(
+        'button[aria-label="刷新"]',
+      ) as HTMLButtonElement | null;
+      expect(race503RefreshBtn).not.toBeNull();
+      expect(race503RefreshBtn!.disabled).toBe(false);
+
+      // Prepare controlled HTTP responses in call order:
+      // 1) First reconcileLegacyApproval (in-flight)
+      // 2) Foreground manual refresh loadRunDetail (in-flight)
+      // 3) Queued second reconcileLegacyApproval (rejects with 503)
+      let resolveReconcile1!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      let resolveManualRefresh!: (val: { run: SubagentRunView; turns: AcpTurn[] }) => void;
+      let rejectReconcile2!: (err: Error) => void;
+      const reconcile1Promise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveReconcile1 = resolve;
+        },
+      );
+      const manualRefreshPromise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (resolve) => {
+          resolveManualRefresh = resolve;
+        },
+      );
+      const reconcile2Promise = new Promise<{ run: SubagentRunView; turns: AcpTurn[] }>(
+        (_resolve, reject) => {
+          rejectReconcile2 = reject;
+        },
+      );
+      detailSpy
+        .mockReturnValueOnce(reconcile1Promise)
+        .mockReturnValueOnce(manualRefreshPromise)
+        .mockReturnValueOnce(reconcile2Promise);
+
+      // Step 1: First legacy waiting_approval starts reconcile #1 (in-flight)
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, race503RunId, {
+            kind: "run_status",
+            run: race503WaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 1b: Second legacy waiting_approval arrives while reconcile #1 is in-flight -> queues reconcilePendingRef
+      await act(async () => {
+        setState((s) =>
+          applySubagentStreamEvent(s, race503RunId, {
+            kind: "run_status",
+            run: race503WaitingT1,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Step 2: User clicks "刷新" (starts foreground loadRunDetail)
+      await act(async () => {
+        race503RefreshBtn!.click();
+        await Promise.resolve();
+      });
+      expect(race503RefreshBtn!.disabled).toBe(true);
+
+      // Step 3: First reconcile finishes -> triggers queued second silent reconcile, which rejects with 503
+      await act(async () => {
+        resolveReconcile1({
+          run: race503RunningT2,
+          turns: [{ ...makeTurn(race503RunId, 1), updated_at: t1 }],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        rejectReconcile2(new Error("HTTP 503: host send queue busy"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Step 4: Foreground manual refresh resolves with completed + new turn
+      await act(async () => {
+        resolveManualRefresh({
+          run: race503CompletedT3,
+          turns: [{ ...makeTurn(race503RunId, 1), updated_at: t1 }, race503NewTurn],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Step 5: Verify UI updates to "已完成", displays the new turn, and re-enables "刷新"
+      expect(getState().subagentRuns.find((r) => r.id === race503RunId)?.status).toBe("completed");
+      expect(getState().subagentTurns[race503RunId]?.some((t) => t.id === race503NewTurn.id)).toBe(
+        true,
+      );
+      expect(host.textContent).toContain("已完成");
+      expect(host.textContent).toContain("manual refresh final output");
+      expect(race503RefreshBtn!.disabled).toBe(false);
     } finally {
       await act(async () => {
         root.unmount();
