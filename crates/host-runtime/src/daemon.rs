@@ -8255,7 +8255,7 @@ mod tests {
     {
         use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
         use futures_util::future::BoxFuture;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct EventRecorder {
             events: Arc<Mutex<Vec<Value>>>,
@@ -8275,40 +8275,48 @@ mod tests {
         }
 
         struct LockableDriver {
-            fail_driver: Arc<AtomicBool>,
-            calls: Arc<AtomicUsize>,
-            entered: Arc<tokio::sync::Notify>,
-            proceed: Arc<tokio::sync::Notify>,
+            fail_first_driver: Arc<AtomicBool>,
+            first_wakeup_id: String,
+            executed_ids: Arc<Mutex<Vec<String>>>,
+            first_entered: Arc<tokio::sync::Notify>,
+            first_proceed: Arc<tokio::sync::Notify>,
         }
 
         impl SupervisorDriver for LockableDriver {
             fn execute_turn(
                 &self,
-                _input: DriverTurnInput,
+                input: DriverTurnInput,
                 _event_sink: mpsc::Sender<Value>,
                 _cancel: watch::Receiver<bool>,
             ) -> BoxFuture<'static, Result<DriverTurnOutput, String>> {
-                let fail_driver = self.fail_driver.clone();
-                let calls = self.calls.clone();
-                let entered = self.entered.clone();
-                let proceed = self.proceed.clone();
+                let fail_first_driver = self.fail_first_driver.clone();
+                let is_first = input.brain_run_id == self.first_wakeup_id;
+                let run_id = input.brain_run_id.clone();
+                let executed_ids = self.executed_ids.clone();
+                let first_entered = self.first_entered.clone();
+                let first_proceed = self.first_proceed.clone();
                 Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    entered.notify_one();
-                    proceed.notified().await;
-                    if fail_driver.load(Ordering::SeqCst) {
-                        Err("simulated driver failure".into())
-                    } else {
-                        Ok(DriverTurnOutput {
-                            final_text: "final answer".into(),
-                            resumed: false,
-                            model: "mock".into(),
-                            thinking_requested: String::new(),
-                            thinking_actual: String::new(),
-                            blocked_tools: Vec::new(),
-                            cancelled: false,
-                        })
+                    executed_ids.lock().unwrap().push(run_id.clone());
+                    if is_first {
+                        first_entered.notify_one();
+                        first_proceed.notified().await;
+                        if fail_first_driver.load(Ordering::SeqCst) {
+                            return Err("simulated driver failure".into());
+                        }
                     }
+                    Ok(DriverTurnOutput {
+                        final_text: if is_first {
+                            "final answer 1".into()
+                        } else {
+                            "final answer 2".into()
+                        },
+                        resumed: false,
+                        model: "mock".into(),
+                        thinking_requested: String::new(),
+                        thinking_actual: String::new(),
+                        blocked_tools: Vec::new(),
+                        cancelled: false,
+                    })
                 })
             }
 
@@ -8328,6 +8336,8 @@ mod tests {
                 Uuid::new_v4()
             ));
             let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+            rt.store.set_busy_timeout_ms(120).unwrap();
+            rt.engine.set_finalize_retry_delays_ms(vec![40, 40, 40]);
             let mut cfg = rt.store.config().unwrap();
             cfg.driver_kind = "builtin_api".into();
             rt.store.set_config(&cfg).unwrap();
@@ -8337,20 +8347,25 @@ mod tests {
                 events: events.clone(),
             }));
 
-            let fail_driver = Arc::new(AtomicBool::new(test_error_path));
-            let calls = Arc::new(AtomicUsize::new(0));
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let proceed = Arc::new(tokio::sync::Notify::new());
+            let wakeup_id_1 =
+                format!("wakeup-lock-{}-1", if test_error_path { "err" } else { "ok" });
+            let wakeup_id_2 =
+                format!("wakeup-lock-{}-2", if test_error_path { "err" } else { "ok" });
+
+            let fail_first_driver = Arc::new(AtomicBool::new(test_error_path));
+            let executed_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+            let first_entered = Arc::new(tokio::sync::Notify::new());
+            let first_proceed = Arc::new(tokio::sync::Notify::new());
             rt.engine.set_custom_driver(Arc::new(LockableDriver {
-                fail_driver: fail_driver.clone(),
-                calls: calls.clone(),
-                entered: entered.clone(),
-                proceed: proceed.clone(),
+                fail_first_driver: fail_first_driver.clone(),
+                first_wakeup_id: wakeup_id_1.clone(),
+                executed_ids: executed_ids.clone(),
+                first_entered: first_entered.clone(),
+                first_proceed: first_proceed.clone(),
             }));
 
-            let wakeup_id = format!("wakeup-lock-{}", if test_error_path { "err" } else { "ok" });
             let now = Utc::now().to_rfc3339();
-            let req = WakeupRequest {
+            let req1 = WakeupRequest {
                 conversation_id: "conv-fin-lock".into(),
                 conv_type: "dm".into(),
                 trigger_kind: "chat_message".into(),
@@ -8359,7 +8374,233 @@ mod tests {
                 requester_user_id: "u1".into(),
                 requester_name: "Alice".into(),
                 requester_host_role: None,
-                content: "commit-failure-test".into(),
+                content: "commit-failure-test-1".into(),
+                reply_to_id: None,
+                reply_to_preview: None,
+                attachments: Vec::new(),
+                extra_subagent_refs: Vec::new(),
+            };
+            let req2 = WakeupRequest {
+                conversation_id: "conv-fin-lock".into(),
+                conv_type: "dm".into(),
+                trigger_kind: "chat_message".into(),
+                source_client_msg_id: String::new(),
+                source_server_msg_id: Some("srv-fin-lock-2".into()),
+                requester_user_id: "u1".into(),
+                requester_name: "Alice".into(),
+                requester_host_role: None,
+                content: "commit-failure-test-2".into(),
+                reply_to_id: None,
+                reply_to_preview: None,
+                attachments: Vec::new(),
+                extra_subagent_refs: Vec::new(),
+            };
+            for (seq, srv_id, wid, req) in [
+                (1i64, "srv-fin-lock-1", &wakeup_id_1, &req1),
+                (2i64, "srv-fin-lock-2", &wakeup_id_2, &req2),
+            ] {
+                rt.store
+                    .commit_inbox_message_with_wakeup(
+                        &ProcessedMessage {
+                            dedupe_key: format!("server:{srv_id}"),
+                            conversation_id: "conv-fin-lock".into(),
+                            client_msg_id: None,
+                            server_msg_id: Some(srv_id.into()),
+                            server_seq: Some(seq),
+                            created_at: now.clone(),
+                        },
+                        &CachedMessage {
+                            id: srv_id.into(),
+                            conversation_id: "conv-fin-lock".into(),
+                            seq,
+                            sender_id: "u1".into(),
+                            sender_name: "Alice".into(),
+                            content: req.content.clone(),
+                            attachment: None,
+                            reply_to_preview: None,
+                            created_at: now.clone(),
+                        },
+                        &PendingWakeup {
+                            id: wid.clone(),
+                            conversation_id: "conv-fin-lock".into(),
+                            seq,
+                            request_json: serde_json::to_string(req).unwrap(),
+                            created_at: now.clone(),
+                        },
+                    )
+                    .unwrap();
+            }
+
+            // Enqueue BOTH wakeups in the same conversation via worker queue
+            rt.engine
+                .trigger_persisted_wakeup(wakeup_id_1.clone(), req1.clone());
+            rt.engine
+                .trigger_persisted_wakeup(wakeup_id_2.clone(), req2.clone());
+
+            // Wait until task #1 enters execute_turn (after initial running upsert)
+            tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
+                .await
+                .expect("driver should start task #1");
+
+            // Hold external SQLite write lock so finalize_brain_run_with_replies MUST fail transiently
+            let lock_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
+            lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+            // Release task #1 driver so it attempts finalization under the SQLite lock
+            first_proceed.notify_one();
+
+            // Wait long enough for multiple busy_timeout (120ms) + retry backoff (40ms) cycles to fail
+            tokio::time::sleep(Duration::from_millis(450)).await;
+
+            // While SQLite write lock is held:
+            // 1. NO terminal brain_run_upserted emitted for task #1 (or #2)
+            let saw_terminal_while_locked = events.lock().unwrap().iter().any(|ev| {
+                ev["type"] == "brain_run_upserted"
+                    && matches!(
+                        ev["run"]["status"].as_str(),
+                        Some("completed") | Some("failed") | Some("cancelled")
+                    )
+            });
+            assert!(
+                !saw_terminal_while_locked,
+                "failed finalization commit (error_path={test_error_path}) must NOT emit terminal brain_run_upserted"
+            );
+
+            // 2. Task #2 MUST NOT have started or jumped ahead of task #1!
+            assert_eq!(
+                *executed_ids.lock().unwrap(),
+                vec![wakeup_id_1.clone()],
+                "task #2 must wait until task #1 finalization commits, and task #1 must not re-invoke driver"
+            );
+
+            // 3. Both pending_wakeups rows remain persisted and task #1 brain_run remains non-terminal
+            let pending_while_locked = rt.store.list_pending_wakeups().unwrap();
+            assert_eq!(
+                pending_while_locked.len(),
+                2,
+                "both pending_wakeups must remain while head finalization is transiently failing"
+            );
+            let br1_locked = rt.store.get_brain_run(&wakeup_id_1).unwrap().unwrap();
+            assert_eq!(
+                br1_locked.status, "running",
+                "brain_run must remain non-terminal while finalization commit is failing"
+            );
+
+            // Release external write lock — DO NOT restart host and DO NOT call recover_pending_wakeups()!
+            lock_conn.execute_batch("ROLLBACK;").unwrap();
+            drop(lock_conn);
+
+            // Live host must automatically retry ONLY the finalization transaction for task #1,
+            // commit its terminal state, and THEN execute & commit task #2 in strict order!
+            let expected_status_1 = if test_error_path { "failed" } else { "completed" };
+            let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let pending_now = rt.store.list_pending_wakeups().unwrap();
+                let status_1 = rt
+                    .store
+                    .get_brain_run(&wakeup_id_1)
+                    .unwrap()
+                    .map(|r| r.status);
+                let status_2 = rt
+                    .store
+                    .get_brain_run(&wakeup_id_2)
+                    .unwrap()
+                    .map(|r| r.status);
+                if pending_now.is_empty()
+                    && status_1.as_deref() == Some(expected_status_1)
+                    && status_2.as_deref() == Some("completed")
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < rec_deadline,
+                    "timed out waiting for live-host finalization retry to converge (pending={}, s1={:?}, s2={:?})",
+                    pending_now.len(),
+                    status_1,
+                    status_2
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Driver was called ONCE for task #1 and ONCE for task #2 (never re-invoked model on commit retry!)
+            assert_eq!(
+                *executed_ids.lock().unwrap(),
+                vec![wakeup_id_1.clone(), wakeup_id_2.clone()],
+                "head task must retry only finalization transaction without re-invoking driver, then run task #2"
+            );
+
+            // Verify strict event ordering: task #1 terminal brain_run_upserted BEFORE task #2 started/completed
+            let ev_snapshot = events.lock().unwrap().clone();
+            let pos_t1_terminal = ev_snapshot
+                .iter()
+                .position(|ev| {
+                    ev["type"] == "brain_run_upserted"
+                        && ev["run"]["id"].as_str() == Some(wakeup_id_1.as_str())
+                        && ev["run"]["status"].as_str() == Some(expected_status_1)
+                })
+                .expect("task #1 terminal brain_run_upserted must be emitted");
+            let pos_t2_running = ev_snapshot
+                .iter()
+                .position(|ev| {
+                    ev["type"] == "brain_run_upserted"
+                        && ev["run"]["id"].as_str() == Some(wakeup_id_2.as_str())
+                        && ev["run"]["status"].as_str() == Some("running")
+                })
+                .expect("task #2 running brain_run_upserted must be emitted");
+            assert!(
+                pos_t1_terminal < pos_t2_running,
+                "task #1 terminal event (idx {pos_t1_terminal}) must precede task #2 start (idx {pos_t2_running})"
+            );
+
+            // Both replies persisted in SQLite
+            let replies = rt
+                .store
+                .list_pending_replies(Some("conv-fin-lock"), None)
+                .unwrap();
+            assert_eq!(replies.len(), 2, "both task #1 and task #2 should have replies");
+
+            rt.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Also verify shutdown during finalization retry exits cleanly without emitting terminal event or deleting pending_wakeups
+        {
+            let dir = std::env::temp_dir().join(format!("chat-finalize-shutdown-{}", Uuid::new_v4()));
+            let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+            rt.store.set_busy_timeout_ms(120).unwrap();
+            rt.engine.set_finalize_retry_delays_ms(vec![40, 40, 40]);
+            let mut cfg = rt.store.config().unwrap();
+            cfg.driver_kind = "builtin_api".into();
+            rt.store.set_config(&cfg).unwrap();
+
+            let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+            rt.set_callbacks(Arc::new(EventRecorder {
+                events: events.clone(),
+            }));
+
+            let wakeup_id = "wakeup-lock-shutdown".to_string();
+            let executed_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+            let first_entered = Arc::new(tokio::sync::Notify::new());
+            let first_proceed = Arc::new(tokio::sync::Notify::new());
+            rt.engine.set_custom_driver(Arc::new(LockableDriver {
+                fail_first_driver: Arc::new(AtomicBool::new(false)),
+                first_wakeup_id: wakeup_id.clone(),
+                executed_ids: executed_ids.clone(),
+                first_entered: first_entered.clone(),
+                first_proceed: first_proceed.clone(),
+            }));
+
+            let now = Utc::now().to_rfc3339();
+            let req = WakeupRequest {
+                conversation_id: "conv-fin-shutdown".into(),
+                conv_type: "dm".into(),
+                trigger_kind: "chat_message".into(),
+                source_client_msg_id: String::new(),
+                source_server_msg_id: Some("srv-fin-sd-1".into()),
+                requester_user_id: "u1".into(),
+                requester_name: "Alice".into(),
+                requester_host_role: None,
+                content: "shutdown-under-lock".into(),
                 reply_to_id: None,
                 reply_to_preview: None,
                 attachments: Vec::new(),
@@ -8368,27 +8609,27 @@ mod tests {
             rt.store
                 .commit_inbox_message_with_wakeup(
                     &ProcessedMessage {
-                        dedupe_key: "server:srv-fin-lock-1".into(),
-                        conversation_id: "conv-fin-lock".into(),
+                        dedupe_key: "server:srv-fin-sd-1".into(),
+                        conversation_id: "conv-fin-shutdown".into(),
                         client_msg_id: None,
-                        server_msg_id: Some("srv-fin-lock-1".into()),
+                        server_msg_id: Some("srv-fin-sd-1".into()),
                         server_seq: Some(1),
                         created_at: now.clone(),
                     },
                     &CachedMessage {
-                        id: "srv-fin-lock-1".into(),
-                        conversation_id: "conv-fin-lock".into(),
+                        id: "srv-fin-sd-1".into(),
+                        conversation_id: "conv-fin-shutdown".into(),
                         seq: 1,
                         sender_id: "u1".into(),
                         sender_name: "Alice".into(),
-                        content: "commit-failure-test".into(),
+                        content: req.content.clone(),
                         attachment: None,
                         reply_to_preview: None,
                         created_at: now.clone(),
                     },
                     &PendingWakeup {
                         id: wakeup_id.clone(),
-                        conversation_id: "conv-fin-lock".into(),
+                        conversation_id: "conv-fin-shutdown".into(),
                         seq: 1,
                         request_json: serde_json::to_string(&req).unwrap(),
                         created_at: now.clone(),
@@ -8396,116 +8637,36 @@ mod tests {
                 )
                 .unwrap();
 
-            // Enqueue via worker queue (same path as production)
             rt.engine
                 .trigger_persisted_wakeup(wakeup_id.clone(), req.clone());
-
-            // Wait until the driver is inside execute_turn (after initial running upsert)
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
                 .await
                 .expect("driver should start");
 
-            // Hold external SQLite write lock so finalize_brain_run_with_replies MUST fail
             let lock_conn = rusqlite::Connection::open(dir.join("host-runtime.db")).unwrap();
             lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            first_proceed.notify_one();
+            tokio::time::sleep(Duration::from_millis(250)).await;
 
-            // Release driver so it attempts finalization under the SQLite lock
-            proceed.notify_one();
+            // Shutdown while locked must return promptly (not hang)
+            tokio::time::timeout(Duration::from_secs(3), rt.shutdown_all())
+                .await
+                .expect("shutdown_all must not hang while finalization retry is blocked");
 
-            // Wait for worker to finish the failed finalization attempt
-            // (HostStore busy_timeout is 5s; wait until lock is hit and worker finishes)
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                // Check if pending_wakeup_ids has cleared (worker finished attempt)
-                // We can probe via recover_pending_wakeups only AFTER checking state, so sleep briefly
-                // until busy_timeout (~5s) has elapsed or run_wakeup_with_id returned.
-                // Let's check by waiting 5.5s max? Better: shorten busy_timeout on store?
-                // Actually let's check if worker already exited the attempt by waiting until 6s or using a second check.
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                // Once 5.5s elapsed after proceed, SQLite busy_timeout (5000ms) has definitely returned Err
-                if deadline - tokio::time::Instant::now() < Duration::from_millis(4200) {
-                    break;
-                }
-            }
-
-            // Release external write lock
             lock_conn.execute_batch("ROLLBACK;").unwrap();
             drop(lock_conn);
 
-            // Assert NO terminal brain_run_upserted was emitted while commit failed
-            let saw_terminal_event = events.lock().unwrap().iter().any(|ev| {
+            let saw_terminal = events.lock().unwrap().iter().any(|ev| {
                 ev["type"] == "brain_run_upserted"
                     && matches!(
                         ev["run"]["status"].as_str(),
                         Some("completed") | Some("failed") | Some("cancelled")
                     )
             });
-            assert!(
-                !saw_terminal_event,
-                "failed finalization commit (error_path={test_error_path}) must NOT emit terminal brain_run_upserted"
-            );
-
-            // Assert pending_wakeups row was NOT deleted by the worker thread!
+            assert!(!saw_terminal, "shutdown during failed finalization must not emit terminal event");
             let pending = rt.store.list_pending_wakeups().unwrap();
-            assert_eq!(
-                pending.len(),
-                1,
-                "failed finalization commit (error_path={test_error_path}) must retain pending_wakeups for recovery"
-            );
+            assert_eq!(pending.len(), 1, "pending_wakeups must remain for next restart recovery");
             assert_eq!(pending[0].id, wakeup_id);
-
-            // Assert brain_run in SQLite is NOT marked terminal
-            let br = rt.store.get_brain_run(&wakeup_id).unwrap().unwrap();
-            assert_eq!(
-                br.status, "running",
-                "brain_run must remain non-terminal when finalization commit fails"
-            );
-            assert!(
-                !rt.store.is_wakeup_already_finalized(&wakeup_id).unwrap(),
-                "uncommitted wakeup must remain recoverable"
-            );
-
-            // Now recover after DB is unlocked: should re-run, commit terminal state, emit terminal event, and delete pending_wakeups
-            let recovered = rt.recover_pending_wakeups();
-            assert_eq!(recovered, 1, "retained pending wakeup must be recovered");
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .expect("recovered driver should start");
-            proceed.notify_one();
-
-            let expected_status = if test_error_path { "failed" } else { "completed" };
-            let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let pending_now = rt.store.list_pending_wakeups().unwrap();
-                let status_now = rt
-                    .store
-                    .get_brain_run(&wakeup_id)
-                    .unwrap()
-                    .map(|r| r.status);
-                if pending_now.is_empty() && status_now.as_deref() == Some(expected_status) {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < rec_deadline,
-                    "timed out waiting for recovered wakeup to commit terminal status {expected_status}"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-
-            let saw_terminal_after_recovery = events.lock().unwrap().iter().any(|ev| {
-                ev["type"] == "brain_run_upserted"
-                    && ev["run"]["status"].as_str() == Some(expected_status)
-            });
-            assert!(
-                saw_terminal_after_recovery,
-                "terminal brain_run_upserted ({expected_status}) must be emitted once commit succeeds"
-            );
-            assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-            rt.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

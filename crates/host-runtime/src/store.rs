@@ -1910,6 +1910,13 @@ impl HostStore {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(inserted_indices)
     }
+
+    #[cfg(test)]
+    pub fn set_busy_timeout_ms(&self, ms: u64) -> Result<(), String> {
+        self.db()
+            .execute_batch(&format!("PRAGMA busy_timeout = {ms};"))
+            .map_err(|e| e.to_string())
+    }
     pub fn bind_processed_server_id(&self, c: &str, s: &str, seq: i64) -> Result<bool, String> {
         let db = self.db();
         let updated = db

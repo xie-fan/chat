@@ -558,6 +558,7 @@ pub struct SupervisorEngine {
     wakeup_shutdown_tx: watch::Sender<bool>,
     shutting_down: Arc<AtomicBool>,
     pending_wakeup_ids: Arc<Mutex<HashSet<String>>>,
+    finalize_retry_delays_ms: Arc<Mutex<Option<Vec<u64>>>>,
     active_subagent_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_brain_cancels: Arc<Mutex<HashMap<String, (String, watch::Sender<bool>)>>>,
     active_direct_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -744,6 +745,7 @@ impl SupervisorEngine {
                 wakeup_shutdown_tx: watch::channel(false).0,
                 shutting_down: Arc::new(AtomicBool::new(false)),
                 pending_wakeup_ids: Default::default(),
+                finalize_retry_delays_ms: Arc::new(Mutex::new(None)),
                 active_subagent_cancels: Default::default(),
                 active_brain_cancels: Default::default(),
                 active_direct_cancels: Default::default(),
@@ -772,6 +774,88 @@ impl SupervisorEngine {
 
     pub fn set_direct_driver(&self, drv: Arc<DirectApiDriver>) {
         *self.direct_driver.lock().unwrap() = Some(drv);
+    }
+
+    #[cfg(test)]
+    pub fn set_finalize_retry_delays_ms(&self, delays: Vec<u64>) {
+        *self.finalize_retry_delays_ms.lock().unwrap() = Some(delays);
+    }
+
+    fn next_finalize_retry_delay_ms(&self, attempt: usize) -> u64 {
+        const DEFAULT_FINALIZE_RETRY_DELAYS_MS: &[u64] =
+            &[50, 100, 250, 500, 1_000, 2_000, 5_000];
+        let custom = self.finalize_retry_delays_ms.lock().unwrap();
+        let slice = custom.as_deref().unwrap_or(DEFAULT_FINALIZE_RETRY_DELAYS_MS);
+        if slice.is_empty() {
+            return 50;
+        }
+        slice[attempt.min(slice.len() - 1)]
+    }
+
+    /// 保留已算出的终态结果并重试结算事务，直到事务提交成功或宿主进入关闭状态。
+    /// 绝不重复调用模型，也绝不丢弃队首结果放行同会话后续任务。
+    async fn commit_finalization_with_retry(
+        &self,
+        run: &BrainRun,
+        final_text_event: Option<&str>,
+        replies: &mut Vec<PendingReply>,
+        delete_pending_wakeup: bool,
+    ) -> Result<Vec<usize>, String> {
+        let mut shutdown_rx = self.wakeup_shutdown_tx.subscribe();
+        let mut attempt = 0usize;
+        loop {
+            if self.is_shutting_down() || *shutdown_rx.borrow() {
+                return Err("supervisor engine shutting down".into());
+            }
+            let store = self.store.clone();
+            let run_clone = run.clone();
+            let final_text_owned = final_text_event.map(str::to_owned);
+            let mut attempt_replies = replies.clone();
+            let delete_flag = delete_pending_wakeup && !self.is_shutting_down();
+            let res = tokio::task::spawn_blocking(move || {
+                let inserted = store.finalize_brain_run_with_replies(
+                    &run_clone,
+                    final_text_owned.as_deref(),
+                    &mut attempt_replies,
+                    delete_flag,
+                )?;
+                Ok::<(Vec<usize>, Vec<PendingReply>), String>((inserted, attempt_replies))
+            })
+            .await
+            .map_err(|e| format!("finalize task join error: {e}"))
+            .and_then(|inner| inner);
+
+            match res {
+                Ok((inserted, committed_replies)) => {
+                    *replies = committed_replies;
+                    return Ok(inserted);
+                }
+                Err(e) => {
+                    if attempt == 0 || attempt % 5 == 0 {
+                        eprintln!(
+                            "[supervisor] transient failure committing terminal brain_run {} (attempt {}): {}",
+                            run.id,
+                            attempt + 1,
+                            e
+                        );
+                    }
+                    if self.is_shutting_down() || *shutdown_rx.borrow() {
+                        return Err(e);
+                    }
+                    let delay_ms = self.next_finalize_retry_delay_ms(attempt);
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() || self.is_shutting_down() {
+                                return Err(e);
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                }
+            }
+        }
     }
 
     fn select_driver(&self, cfg: &SupervisorLocalConfig) -> Result<Arc<dyn SupervisorDriver>, String> {
@@ -1718,12 +1802,15 @@ impl SupervisorEngine {
                     }
                 }
                 let delete_pending_wakeup = !out.cancelled || !self.is_shutting_down();
-                let inserted_reply_indices = match self.store.finalize_brain_run_with_replies(
-                    &run,
-                    (!trimmed.is_empty()).then_some(trimmed.as_str()),
-                    &mut auto_replies,
-                    delete_pending_wakeup,
-                ) {
+                let inserted_reply_indices = match self
+                    .commit_finalization_with_retry(
+                        &run,
+                        (!trimmed.is_empty()).then_some(trimmed.as_str()),
+                        &mut auto_replies,
+                        delete_pending_wakeup,
+                    )
+                    .await
+                {
                     Ok(indices) => indices,
                     Err(e) => {
                         eprintln!(
@@ -1777,12 +1864,15 @@ impl SupervisorEngine {
             Vec::new()
         };
         let delete_pending_wakeup = !self.is_shutting_down();
-        let inserted_reply_indices = match self.store.finalize_brain_run_with_replies(
-            &run,
-            None,
-            &mut err_replies,
-            delete_pending_wakeup,
-        ) {
+        let inserted_reply_indices = match self
+            .commit_finalization_with_retry(
+                &run,
+                None,
+                &mut err_replies,
+                delete_pending_wakeup,
+            )
+            .await
+        {
             Ok(indices) => indices,
             Err(commit_err) => {
                 eprintln!(
