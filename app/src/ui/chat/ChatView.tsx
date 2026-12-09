@@ -377,38 +377,72 @@ export default function ChatView() {
         )),
   );
 
-  const acpFetchGuardRef = useRef<{ sess: number; prevWsReady: boolean; attempted: Set<string> }>({
+  const acpFetchGuardRef = useRef<{
+    sess: number;
+    prevWsReady: boolean;
+    inflight: Map<string, number>;
+    resolvedMissing: Set<string>;
+    reqSeq: number;
+    appliedSeq: number;
+  }>({
     sess: -1,
     prevWsReady: s.wsReady,
-    attempted: new Set(),
+    inflight: new Map(),
+    resolvedMissing: new Set(),
+    reqSeq: 0,
+    appliedSeq: 0,
   });
   const missingSupervisorHostId = activeSupervisor?.host_id ?? null;
 
   // 非桌面端启动时跳过 ACP 全量拉取；打开主管会话时若尚未加载 ACP 或当前主管宿主不在本地快照中，按需补拉宿主列表，
-  // 确保「主管与子代理身份配置」按钮立即可用（同会话内按宿主 ID 去重，避免无权限宿主触发无限重试，重连/切会话时重置）
+  // 确保「主管与子代理身份配置」按钮立即可用（区分在途/失败与「成功但确实无该宿主」，并按请求序号防止乱序覆写）
   useEffect(() => {
     const sess = session();
     const guard = acpFetchGuardRef.current;
-    if (guard.sess !== sess || (!guard.prevWsReady && s.wsReady)) {
+    if (guard.sess !== sess) {
       guard.sess = sess;
-      guard.attempted.clear();
+      guard.inflight.clear();
+      guard.resolvedMissing.clear();
+      guard.appliedSeq = ++guard.reqSeq;
+    } else if (!guard.prevWsReady && s.wsReady) {
+      guard.inflight.clear();
+      guard.resolvedMissing.clear();
     }
     guard.prevWsReady = s.wsReady;
 
     if (!activeConvHasSupervisor || activeSupervisorHost) return;
     if (s.acpLoaded && !missingSupervisorHostId) return;
     const attemptKey = missingSupervisorHostId ? `host:${missingSupervisorHostId}` : "__initial__";
-    if (guard.attempted.has(attemptKey)) return;
-    guard.attempted.add(attemptKey);
+    if (guard.inflight.has(attemptKey) || guard.resolvedMissing.has(attemptKey)) return;
+    const seq = ++guard.reqSeq;
+    guard.inflight.set(attemptKey, seq);
 
     void acp
       .bootstrap({ includeTurns: false })
       .then((bs) => {
-        if (sess !== session()) return;
+        if (guard.inflight.get(attemptKey) === seq) {
+          guard.inflight.delete(attemptKey);
+        }
+        if (sess !== session() || seq <= guard.appliedSeq) return;
+        guard.appliedSeq = seq;
+        const hostFound = missingSupervisorHostId
+          ? bs.hosts.some((h) => h.id === missingSupervisorHostId)
+          : Boolean(
+              activeConvObj?.kind === "dm" &&
+                activeConvObj.peer &&
+                bs.hosts.some((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id),
+            );
+        if (!hostFound) {
+          guard.resolvedMissing.add(attemptKey);
+        }
         setState((cur) => applyAcpBootstrap(cur, bs));
       })
-      .catch(() => {});
-  }, [activeConvHasSupervisor, s.acpLoaded, activeSupervisorHost, missingSupervisorHostId, s.wsReady]);
+      .catch(() => {
+        if (guard.inflight.get(attemptKey) === seq) {
+          guard.inflight.delete(attemptKey);
+        }
+      });
+  }, [activeConvHasSupervisor, s.acpLoaded, activeSupervisorHost, missingSupervisorHostId, s.wsReady, s.activeConv]);
 
   // 打开包含主管的会话时，刷新一次可见子代理摘要（本机走 SQLite IPC，远端在线走 RPC）
   useEffect(() => {

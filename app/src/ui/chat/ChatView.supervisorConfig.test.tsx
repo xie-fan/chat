@@ -305,4 +305,182 @@ describe("ChatView supervisor DM config button on Web/Android", () => {
     expect(acpSpy).toHaveBeenCalledTimes(2);
     expect(container!.querySelector('[data-testid="chat-supervisor-config-btn"]')).not.toBeNull();
   });
+
+  it("retries on-demand acp.bootstrap on reopen after an HTTP 500 failure on the same WS connection", async () => {
+    const normalPeer: UserPublic = {
+      id: "u2",
+      username: "bob",
+      display_name: "Bob",
+      role: "user",
+      last_seen_at: null,
+    };
+    const normalConv: ConversationView = {
+      ...supConv,
+      id: "conv-normal-dm",
+      peer: normalPeer,
+    };
+
+    const acpSpy = vi
+      .spyOn(acp, "bootstrap")
+      .mockRejectedValueOnce(new Error("HTTP 500"))
+      .mockResolvedValueOnce({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+
+    setState({
+      me,
+      conversations: [supConv, normalConv],
+      activeConv: supConv.id,
+      supervisors: [supView],
+      acpHosts: [],
+      acpLoaded: false,
+      wsReady: true,
+      historyLoaded: { [supConv.id]: true, [normalConv.id]: true },
+      messages: { [supConv.id]: [], [normalConv.id]: [] },
+    });
+
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+    expect(container!.querySelector('[data-testid="chat-supervisor-config-btn"]')).toBeNull();
+
+    // Switch to a normal conversation and back on the same WS connection -> retries and succeeds
+    await act(async () => {
+      setState({ activeConv: normalConv.id });
+    });
+    await act(async () => {
+      setState({ activeConv: supConv.id });
+    });
+
+    expect(acpSpy).toHaveBeenCalledTimes(2);
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1"]);
+    const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
+  });
+
+  it("ignores delayed out-of-order acp.bootstrap responses so a newer snapshot is not overwritten", async () => {
+    const supPeerB: UserPublic = {
+      id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      role: "user",
+      last_seen_at: null,
+      is_bot: true,
+      account_kind: "supervisor",
+    };
+    const supConvB: ConversationView = {
+      ...supConv,
+      id: "conv-sup-dm-b",
+      peer: supPeerB,
+    };
+    const supViewB: SupervisorView = {
+      ...supView,
+      bot_user_id: "sup-bot-2",
+      username: "sup_linux",
+      display_name: "Linux 主管",
+      host_id: "host-2",
+      host_name: "LinuxBox",
+    };
+    const authorizedHostB: AcpHost = {
+      ...authorizedHost,
+      id: "host-2",
+      name: "LinuxBox",
+      os: "linux",
+      supervisor: {
+        bot_user_id: supViewB.bot_user_id,
+        username: supViewB.username,
+        display_name: supViewB.display_name,
+        driver_kind: supViewB.driver_kind,
+        disabled: false,
+      },
+    };
+
+    let resolveReq1!: (val: {
+      settings: { default_permission: "ask" };
+      hosts: AcpHost[];
+      agents: [];
+      workspaces: [];
+      sessions: [];
+    }) => void;
+    let resolveReq2!: (val: {
+      settings: { default_permission: "ask" };
+      hosts: AcpHost[];
+      agents: [];
+      workspaces: [];
+      sessions: [];
+    }) => void;
+
+    const acpSpy = vi
+      .spyOn(acp, "bootstrap")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReq1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReq2 = resolve;
+          }),
+      );
+
+    setState({
+      me,
+      conversations: [supConv, supConvB],
+      activeConv: supConv.id,
+      supervisors: [supView, supViewB],
+      acpHosts: [],
+      acpLoaded: false,
+      wsReady: true,
+      historyLoaded: { [supConv.id]: true, [supConvB.id]: true },
+      messages: { [supConv.id]: [], [supConvB.id]: [] },
+    });
+
+    // 1. Open supervisor A (host-1) -> triggers request #1 (delayed)
+    await act(async () => {
+      root!.render(<ChatView />);
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Switch to supervisor B (host-2) -> triggers request #2
+    await act(async () => {
+      setState({ activeConv: supConvB.id });
+    });
+    expect(acpSpy).toHaveBeenCalledTimes(2);
+
+    // 3. Request #2 resolves first with both host-1 and host-2
+    await act(async () => {
+      resolveReq2({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost, authorizedHostB],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+    });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1", "host-2"]);
+    expect(container!.querySelector('[data-testid="chat-supervisor-config-btn"]')).not.toBeNull();
+
+    // 4. Delayed request #1 resolves later with only host-1 -> must be ignored
+    await act(async () => {
+      resolveReq1({
+        settings: { default_permission: "ask" },
+        hosts: [authorizedHost],
+        agents: [],
+        workspaces: [],
+        sessions: [],
+      });
+    });
+    expect(getState().acpHosts.map((h) => h.id)).toEqual(["host-1", "host-2"]);
+    const btn = container!.querySelector('[data-testid="chat-supervisor-config-btn"]');
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute("title")).toBe("主管与子代理身份配置");
+  });
 });

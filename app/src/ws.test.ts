@@ -817,4 +817,52 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().friendsLoaded).toBe(true);
     expect(getState().acpLoaded).toBe(false);
   });
+
+  it("applies earlier successful bootstrap when a newer post-open bootstrap fails with 500", async () => {
+    setState({
+      me: { ...me, display_name: "Cached" },
+      conversations: [],
+      friends: [],
+      friendsLoaded: false,
+    });
+    let bootCount = 0;
+    let resolveFirst!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.endsWith("/ws/ticket")) return Promise.resolve(Response.json({ ticket: "t" }));
+      if (url.endsWith("/v1/bootstrap")) {
+        bootCount++;
+        if (bootCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve(new Response("server error", { status: 500 }));
+      }
+      // All fallback endpoints for request #2 also return 500 so request #2 fails completely
+      return Promise.resolve(new Response("server error", { status: 500 }));
+    }));
+
+    // 1. Boot bootstrap (#1) starts and stays in-flight
+    const firstP = runBootstrap();
+    // 2. WS opens and triggers post-open bootstrap (#2) which fails with 500
+    await open();
+    expect(bootCount).toBe(2);
+    expect(getState().me?.display_name).toBe("Cached");
+    expect(getState().friendsLoaded).toBe(false);
+
+    // 3. Boot bootstrap (#1) resolves with 200 -> must still apply me & friendsLoaded
+    resolveFirst(Response.json({
+      me: { ...me, display_name: "Fresh From #1" },
+      conversations: [conversation()],
+      friends: [],
+      requests: { incoming: [], outgoing: [] },
+      supervisors: [],
+    }));
+    await firstP;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().me?.display_name).toBe("Fresh From #1");
+    expect(getState().conversations.map((c) => c.id)).toEqual(["c"]);
+    expect(getState().friendsLoaded).toBe(true);
+  });
 });

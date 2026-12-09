@@ -56,8 +56,10 @@ let reconnectTimer: number | null = null;
 let attempts = 0;
 let stopped = false;
 let catalogGen = 0;
+let appliedCatalogGen = 0;
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
 let bootstrapGen = 0;
+let appliedBootstrapGen = 0;
 let pendingNotificationRead: { id: string; session: number } | null = null;
 let connectionAttempt = 0;
 let heartbeat: ReturnType<typeof setTimeout> | null = null;
@@ -199,8 +201,8 @@ export function stopWs() {
   window.removeEventListener?.("online", onOnline);
   stopped = true;
   wsGen = -1; // 使在途连接/回调全部失效（P1-10）
-  catalogGen++; // 使在途目录刷新失效
-  bootstrapGen++; // 使在途 bootstrap 失效
+  appliedCatalogGen = ++catalogGen; // 使在途目录刷新失效
+  appliedBootstrapGen = ++bootstrapGen; // 使在途 bootstrap 失效
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   outbox.length = 0;
@@ -244,7 +246,8 @@ export async function refreshCatalogs(): Promise<void> {
     friendsApi.list(),
     friendsApi.requests(),
   ]);
-  if (gen !== catalogGen || sess !== session()) return;
+  if (gen < appliedCatalogGen || sess !== session()) return;
+  appliedCatalogGen = gen;
   setState((s) => {
     let next = {
       ...s,
@@ -319,7 +322,12 @@ async function connect() {
 }
 
 function applyBootstrapResult(bs: BootstrapResult, catGen: number) {
-  const applyCatalog = catGen === catalogGen;
+  const hasCatalogFields =
+    bs.conversations !== undefined || bs.friends !== undefined || bs.requests !== undefined;
+  const applyCatalog = catGen >= appliedCatalogGen;
+  if (applyCatalog && hasCatalogFields) {
+    appliedCatalogGen = catGen;
+  }
   setState((s) => {
     let next: AppState = { ...s };
     if (bs.me !== undefined) {
@@ -383,7 +391,7 @@ function retryDegradedOptionalSections(
   bsGen: number,
   sess: number,
 ) {
-  const stillValid = () => bsGen === bootstrapGen && sess === session();
+  const stillValid = () => bsGen >= appliedBootstrapGen && sess === session();
   if (degraded.includes("supervisors")) {
     void supervisors
       .list()
@@ -412,7 +420,8 @@ async function runBootstrapInternal(): Promise<void> {
   const catGen = ++catalogGen;
   try {
     const bs = await bootstrap.fetch({ includeAcp: isDesktopShell() });
-    if (bsGen !== bootstrapGen || sess !== session()) return;
+    if (bsGen < appliedBootstrapGen || sess !== session()) return;
+    appliedBootstrapGen = bsGen;
     applyBootstrapResult(bs, catGen);
     if (bs.degraded?.length) {
       retryDegradedOptionalSections(bs.degraded, bsGen, sess);
