@@ -2,10 +2,11 @@ import { currentAccountId, getServer, isDesktopShell, registerAndroidPush, sessi
 import { notifyEnabled } from "./notify";
 
 function android() {
-  return "__TAURI_INTERNALS__" in window && !isDesktopShell();
+  return __IS_DESKTOP_TARGET__ && "__TAURI_INTERNALS__" in window && !isDesktopShell();
 }
 
 async function registration(account: string | null, enabled: boolean) {
+  if (!__IS_DESKTOP_TARGET__) return null;
   const server = account === null ? null : getServer();
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<AndroidPushRegistration | null>("android_push_registration", { account, server, enabled });

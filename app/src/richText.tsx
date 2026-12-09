@@ -151,10 +151,14 @@ export function tokenize(text: string, opts: { mentions?: MentionNames } = {}): 
 
 // ---------- 渲染 ----------
 
-const isTauri = () => "__TAURI_INTERNALS__" in window;
+const isTauri = () => __IS_DESKTOP_TARGET__ && "__TAURI_INTERNALS__" in window;
 
 /** Tauri 壳内用系统浏览器打开外链（WebView 不跳转），插件失败再退回 window.open */
 export function openExternal(url: string) {
+  if (!__IS_DESKTOP_TARGET__) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
   void import("@tauri-apps/plugin-opener")
     .then((m) => m.openUrl(url))
     .catch(() => window.open(url, "_blank", "noopener,noreferrer"));

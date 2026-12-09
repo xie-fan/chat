@@ -81,26 +81,28 @@ export type HostBridgeEvent =
   | { type: "direct_turn"; session_id: string; turn: AcpTurn };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isDesktopShell()) {
-    throw new Error("仅桌面客户端支持本机宿主直连操作");
+  if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
+    const core = await import("@tauri-apps/api/core");
+    return core.invoke<T>(cmd, args);
   }
-  const core = await import("@tauri-apps/api/core");
-  return core.invoke<T>(cmd, args);
+  throw new Error("仅桌面客户端支持本机宿主直连操作");
 }
 
 export async function listenHostEvents(
   handler: (event: HostBridgeEvent) => void,
 ): Promise<() => void> {
-  if (!isDesktopShell()) return () => {};
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<HostBridgeEvent>("host:event", (ev) => {
-    if (ev.payload && typeof ev.payload.type === "string") {
-      handler(ev.payload);
-    }
-  });
+  if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<HostBridgeEvent>("host:event", (ev) => {
+      if (ev.payload && typeof ev.payload.type === "string") {
+        handler(ev.payload);
+      }
+    });
+  }
+  return () => {};
 }
 
-export const hostBridge = {
+const desktopHostBridge = {
   // ---- Pairing & lifecycle ----
   pairStatus: (): Promise<HostPairStatus> =>
     isDesktopShell()
@@ -326,3 +328,7 @@ export const hostBridge = {
   replyDirectPermission: (reqId: string, optionId: string) =>
     invoke<void>("host_direct_permission_reply", { reqId, optionId }),
 };
+
+export const hostBridge: typeof desktopHostBridge = __IS_DESKTOP_TARGET__
+  ? desktopHostBridge
+  : ({} as typeof desktopHostBridge);

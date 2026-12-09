@@ -1,5 +1,5 @@
 import { newClientId } from "../../clientId";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ApiError, convs, files, msgs as msgsApi, serverInfo, serverScope, serverSupportsRecall, session, supervisors } from "../../api";
 import {
   applyApprovalUpdated,
@@ -51,9 +51,9 @@ import type {
 } from "../../types";
 import { discardSend, retrySend, sendChat,
   sendMeeting, sendTyping } from "../../ws";
+import { ChunkErrorBoundary, LazyFallback } from "../ChunkErrorBoundary";
 import { confirmDialog } from "../Modal";
 import RichText from "../../richText";
-import { AcpMarkdown } from "../acp/AcpMarkdown";
 import AnnouncementBar from "./AnnouncementBar";
 import AttachmentImage from "./AttachmentImage";
 import AudioBubble from "./AudioBubble";
@@ -68,7 +68,7 @@ import NewPollModal from "./NewPollModal";
 import PollCard from "./PollCard";
 import ChatRecordView, { ChatRecordCard, type RecordViewState } from "./ChatRecordView";
 import { imageBubbleSize } from "../mediaFormat";
-import FilePreview, { type FilePreviewTarget } from "../FilePreview";
+import type { FilePreviewTarget } from "../FilePreview";
 import EmptyState from "../EmptyState";
 import Skeleton from "../Skeleton";
 import Avatar from "../Avatar";
@@ -160,16 +160,21 @@ import {
   SmileIcon,
   VideoIcon,
 } from "../icons";
-import ApprovalInlineBar from "../supervisor/ApprovalInlineBar";
-import SubagentDrawer from "../supervisor/SubagentDrawer";
-import SubagentRefPills from "../supervisor/SubagentRefPills";
-import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
-import SupervisorStepBar from "../supervisor/SupervisorStepBar";
 import {
   hostRoleRank,
   isSubagentActive,
   isSupervisorUser,
 } from "../supervisor/supervisorMeta";
+
+const AcpMarkdown = lazy(() =>
+  import("../acp/AcpMarkdown").then((m) => ({ default: m.AcpMarkdown })),
+);
+const FilePreview = lazy(() => import("../FilePreview"));
+const ApprovalInlineBar = lazy(() => import("../supervisor/ApprovalInlineBar"));
+const SubagentDrawer = lazy(() => import("../supervisor/SubagentDrawer"));
+const SubagentRefPills = lazy(() => import("../supervisor/SubagentRefPills"));
+const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
+const SupervisorStepBar = lazy(() => import("../supervisor/SupervisorStepBar"));
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -365,7 +370,9 @@ export default function ChatView() {
     : activeConvObj?.kind === "dm" && activeConvObj.peer
       ? s.acpHosts.find((h) => h.supervisor?.bot_user_id === activeConvObj.peer!.id) ?? null
       : null;
-  const isLocalSupDm = Boolean(activeConvObj && isLocalSupervisorDm(activeConvObj.id));
+  const isLocalSupDm = Boolean(
+    __IS_DESKTOP_TARGET__ && activeConvObj && isLocalSupervisorDm(activeConvObj.id),
+  );
   const activeConvHasSupervisor = Boolean(
     activeConvObj &&
       (activeSupervisor ||
@@ -381,7 +388,7 @@ export default function ChatView() {
     if (!activeConvObj || !activeConvHasSupervisor) return;
     let alive = true;
     const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
-    if (hostId && isLocalAcpHost(hostId)) {
+    if (__IS_DESKTOP_TARGET__ && hostId && isLocalAcpHost(hostId)) {
       void Promise.all([
         hostBridge.listSubagents(activeConvObj.id, 60).catch(() => []),
         hostBridge.listPendingReplies(activeConvObj.id).catch(() => []),
@@ -445,7 +452,9 @@ export default function ChatView() {
     decision: ApprovalDecision,
   ) => {
     const serverId = approval.server_approval_id ?? (approval.host_id ? approval.id : null);
-    const localHost = isLocalAcpHost(approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+    const localHost =
+      __IS_DESKTOP_TARGET__ &&
+      isLocalAcpHost(approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id);
     if (s.wsReady && serverId && !serverId.startsWith("local:")) {
       try {
         const updated = await supervisors.resolveApproval(serverId, decision);
@@ -461,7 +470,7 @@ export default function ChatView() {
         if (!localHost) throw e;
       }
     }
-    if (localHost) {
+    if (__IS_DESKTOP_TARGET__ && localHost) {
       const updated = await hostBridge.resolveApprovalLocal({
         approvalId: approval.id,
         decision,
@@ -489,8 +498,10 @@ export default function ChatView() {
       return;
     }
     let cancelled = false;
-    const localHost = isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
-    if (localHost) {
+    const localHost =
+      __IS_DESKTOP_TARGET__ &&
+      isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id);
+    if (__IS_DESKTOP_TARGET__ && localHost) {
       void Promise.all([
         hostBridge.listIdentities(),
         hostBridge.listProjects(),
@@ -580,8 +591,10 @@ export default function ChatView() {
     if (cancellingBrain) return;
     setCancellingBrain(true);
     try {
-      const localHost = isLocalAcpHost(activeSupervisor?.host_id ?? activeSupervisorHost?.id);
-      if (localHost) {
+      const localHost =
+        __IS_DESKTOP_TARGET__ &&
+        isLocalAcpHost(activeSupervisor?.host_id ?? activeSupervisorHost?.id);
+      if (__IS_DESKTOP_TARGET__ && localHost) {
         await hostBridge.cancelBrainRun({
           runId: runId ?? null,
           conversationId: convId,
@@ -2712,30 +2725,34 @@ export default function ChatView() {
                             </div>
                           </div>
                         ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
-                          <ApprovalInlineBar
-                            approval={m.supervisor_approval}
-                            canOperate={
-                              isLocalAcpHost(
-                                m.supervisor_approval.host_id ??
-                                  activeSupervisor?.host_id ??
-                                  activeSupervisorHost?.id,
-                              ) || hostRoleRank(activeSupervisor?.my_role) >= 2
-                            }
-                            onResolve={handleResolveApproval}
-                            onOpenSubagent={(runId, approval) =>
-                              setSupDrawer({
-                                open: true,
-                                tab: "subagents",
-                                runId,
-                                hostId:
-                                  approval.host_id ??
-                                  activeSupervisor?.host_id ??
-                                  activeSupervisorHost?.id ??
-                                  null,
-                                fallbackApproval: approval,
-                              })
-                            }
-                          />
+                          <Suspense fallback={null}>
+                            <ApprovalInlineBar
+                              approval={m.supervisor_approval}
+                              canOperate={
+                                (__IS_DESKTOP_TARGET__ &&
+                                  isLocalAcpHost(
+                                    m.supervisor_approval.host_id ??
+                                      activeSupervisor?.host_id ??
+                                      activeSupervisorHost?.id,
+                                  )) ||
+                                hostRoleRank(activeSupervisor?.my_role) >= 2
+                              }
+                              onResolve={handleResolveApproval}
+                              onOpenSubagent={(runId, approval) =>
+                                setSupDrawer({
+                                  open: true,
+                                  tab: "subagents",
+                                  runId,
+                                  hostId:
+                                    approval.host_id ??
+                                    activeSupervisor?.host_id ??
+                                    activeSupervisorHost?.id ??
+                                    null,
+                                  fallbackApproval: approval,
+                                })
+                              }
+                            />
+                          </Suspense>
                         ) : m.kind === "poll" && m.poll ? (
                           <PollCard
                             m={m}
@@ -2750,7 +2767,9 @@ export default function ChatView() {
                         ) : (
                           showText(m) &&
                             (isSupervisorMsg && !m.forwarded_from && m.mentions.length === 0 ? (
-                              <AcpMarkdown text={m.content} />
+                              <Suspense fallback={<span>{m.content}</span>}>
+                                <AcpMarkdown text={m.content} />
+                              </Suspense>
                             ) : (
                               <RichText
                                 text={m.content}
@@ -2776,19 +2795,21 @@ export default function ChatView() {
                       </div>
                     )}
                     {visibleSubagentRefs.length > 0 && (
-                      <SubagentRefPills
-                        refs={visibleSubagentRefs}
-                        liveRuns={s.subagentRuns}
-                        onOpenSubagent={(ref) =>
-                          setSupDrawer({
-                            open: true,
-                            tab: "subagents",
-                            runId: ref.run_id,
-                            hostId: ref.host_id,
-                            fallbackRef: ref,
-                          })
-                        }
-                      />
+                      <Suspense fallback={null}>
+                        <SubagentRefPills
+                          refs={visibleSubagentRefs}
+                          liveRuns={s.subagentRuns}
+                          onOpenSubagent={(ref) =>
+                            setSupDrawer({
+                              open: true,
+                              tab: "subagents",
+                              runId: ref.run_id,
+                              hostId: ref.host_id,
+                              fallbackRef: ref,
+                            })
+                          }
+                        />
+                      </Suspense>
                     )}
                     {(m.reactions?.length ?? 0) > 0 && (
                       <div className="reactions">
@@ -2827,28 +2848,32 @@ export default function ChatView() {
         })()}
         {(s.localApprovals[conv.id] ?? []).map((appr) => (
           <div key={`local-appr-${appr.id}`} className="sup-local-appr-wrap">
-            <ApprovalInlineBar
-              approval={appr}
-              canOperate={
-                isLocalAcpHost(
-                  appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-                ) || hostRoleRank(activeSupervisor?.my_role) >= 2
-              }
-              onResolve={handleResolveApproval}
-              onOpenSubagent={(runId, approval) =>
-                setSupDrawer({
-                  open: true,
-                  tab: "subagents",
-                  runId,
-                  hostId:
-                    approval.host_id ??
-                    activeSupervisor?.host_id ??
-                    activeSupervisorHost?.id ??
-                    null,
-                  fallbackApproval: approval,
-                })
-              }
-            />
+            <Suspense fallback={null}>
+              <ApprovalInlineBar
+                approval={appr}
+                canOperate={
+                  (__IS_DESKTOP_TARGET__ &&
+                    isLocalAcpHost(
+                      appr.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
+                    )) ||
+                  hostRoleRank(activeSupervisor?.my_role) >= 2
+                }
+                onResolve={handleResolveApproval}
+                onOpenSubagent={(runId, approval) =>
+                  setSupDrawer({
+                    open: true,
+                    tab: "subagents",
+                    runId,
+                    hostId:
+                      approval.host_id ??
+                      activeSupervisor?.host_id ??
+                      activeSupervisorHost?.id ??
+                      null,
+                    fallbackApproval: approval,
+                  })
+                }
+              />
+            </Suspense>
           </div>
         ))}
         {s.supervisorActivity[conv.id] && (() => {
@@ -2863,25 +2888,28 @@ export default function ChatView() {
           );
           const canCancelBrain = Boolean(
             activeSupervisor &&
-              (isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id) ||
+              ((__IS_DESKTOP_TARGET__ &&
+                isLocalAcpHost(activeSupervisor.host_id ?? activeSupervisorHost?.id)) ||
                 (activeSupervisor.host_online && hostRoleRank(activeSupervisor.my_role) >= 2)),
           );
           return (
-            <SupervisorStepBar
-              supervisorName={
-                activeSupervisor?.display_name ??
-                (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
-                "机器主管"
-              }
-              activity={act}
-              compactError={dupInBubble}
-              cancelling={cancellingBrain}
-              onCancel={
-                canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
-              }
-              onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
-              onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
-            />
+            <Suspense fallback={null}>
+              <SupervisorStepBar
+                supervisorName={
+                  activeSupervisor?.display_name ??
+                  (conv.kind === "dm" ? conv.peer?.display_name : undefined) ??
+                  "机器主管"
+                }
+                activity={act}
+                compactError={dupInBubble}
+                cancelling={cancellingBrain}
+                onCancel={
+                  canCancelBrain ? () => void handleCancelBrainRun(conv.id, act.run_id) : undefined
+                }
+                onOpenBrain={() => setSupDrawer({ open: true, tab: "brain", runId: null })}
+                onDismissError={() => setState((cur) => clearSupervisorActivity(cur, conv.id))}
+              />
+            </Suspense>
           );
         })()}
         {typingFresh && <div className="msg-sys">{typing.user.display_name} 正在输入…</div>}
@@ -3304,87 +3332,91 @@ export default function ChatView() {
 
       {/* 附件预览 / 大图查看器（桌面端居中弹窗，移动端右侧可收起/展开覆盖层；支持已发/已收与待发文件） */}
       {activePreviewTarget && (
-        <FilePreview
-          variant="chat"
-          target={activePreviewTarget}
-          openSeq={previewSeq}
-          onClose={closeAllPreview}
-          shouldIgnoreClick={() => isGhostClick(previewAt.current)}
-          onMobileCollapsedChange={setPreviewCollapsed}
-          toolbarActions={
-            preview ? (
-              preview.rec ? (
-                /* MF2-C8 记录上下文：恰为 下载 → 转发（关闭在右侧 pv-head 固定位置） */
-                <>
-                  <button
-                    type="button"
-                    className="pv-act"
-                    data-testid="viewer-download"
-                    onClick={() => {
-                      if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
-                    }}
-                  >
-                    <DownloadIcon />
-                    <span>下载</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="pv-act"
-                    data-testid="viewer-forward"
-                    onClick={() => {
-                      if (isGhostClick(previewAt.current)) return;
-                      setFwdRecord({
-                        outerId: preview.rec!.outerId,
-                        attachmentId: preview.rec!.attachmentId,
-                        fileName: preview.att.file_name,
-                      });
-                    }}
-                  >
-                    <ForwardIcon />
-                    <span>转发</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  {preview.m &&
-                    itemsFor(preview.m)
-                      .filter((it) => ["reply", "forward", "recall"].includes(it.action))
-                      .map((it) => (
+        <ChunkErrorBoundary fallbackTitle="文件预览加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载预览…" />}>
+            <FilePreview
+              variant="chat"
+              target={activePreviewTarget}
+              openSeq={previewSeq}
+              onClose={closeAllPreview}
+              shouldIgnoreClick={() => isGhostClick(previewAt.current)}
+              onMobileCollapsedChange={setPreviewCollapsed}
+              toolbarActions={
+                preview ? (
+                  preview.rec ? (
+                    /* MF2-C8 记录上下文：恰为 下载 → 转发（关闭在右侧 pv-head 固定位置） */
+                    <>
+                      <button
+                        type="button"
+                        className="pv-act"
+                        data-testid="viewer-download"
+                        onClick={() => {
+                          if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
+                        }}
+                      >
+                        <DownloadIcon />
+                        <span>下载</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pv-act"
+                        data-testid="viewer-forward"
+                        onClick={() => {
+                          if (isGhostClick(previewAt.current)) return;
+                          setFwdRecord({
+                            outerId: preview.rec!.outerId,
+                            attachmentId: preview.rec!.attachmentId,
+                            fileName: preview.att.file_name,
+                          });
+                        }}
+                      >
+                        <ForwardIcon />
+                        <span>转发</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {preview.m &&
+                        itemsFor(preview.m)
+                          .filter((it) => ["reply", "forward", "recall"].includes(it.action))
+                          .map((it) => (
+                            <button
+                              key={it.action}
+                              type="button"
+                              className={`pv-act ${it.danger ? "danger" : ""}`}
+                              data-testid={`viewer-${it.action}`}
+                              title={it.label}
+                              onClick={() => {
+                                if (isGhostClick(previewAt.current)) return;
+                                const m = preview.m!;
+                                closeAllPreview();
+                                runMenuAction(m, it.action);
+                              }}
+                            >
+                              {menuIcon(it.action)}
+                              <span>{it.label}</span>
+                            </button>
+                          ))}
+                      {!preview.att.recalled && (
                         <button
-                          key={it.action}
                           type="button"
-                          className={`pv-act ${it.danger ? "danger" : ""}`}
-                          data-testid={`viewer-${it.action}`}
-                          title={it.label}
+                          className="pv-act"
+                          data-testid="viewer-download"
                           onClick={() => {
-                            if (isGhostClick(previewAt.current)) return;
-                            const m = preview.m!;
-                            closeAllPreview();
-                            runMenuAction(m, it.action);
+                            if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
                           }}
                         >
-                          {menuIcon(it.action)}
-                          <span>{it.label}</span>
+                          <DownloadIcon />
+                          <span>下载</span>
                         </button>
-                      ))}
-                  {!preview.att.recalled && (
-                    <button
-                      type="button"
-                      className="pv-act"
-                      data-testid="viewer-download"
-                      onClick={() => {
-                        if (!isGhostClick(previewAt.current)) void saveAttachment(preview.att);
-                      }}
-                    >
-                      <DownloadIcon />
-                      <span>下载</span>
-                    </button>
-                  )}
-                </>
-              )
-            ) : undefined
-          }
-        />
+                      )}
+                    </>
+                  )
+                ) : undefined
+              }
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       {/* MM2：统一消息菜单（图标+文字）；附件不再有单独的右键菜单 */}
@@ -3452,36 +3484,44 @@ export default function ChatView() {
       )}
 
       {supDrawer.open && (
-        <SubagentDrawer
-          supervisor={activeSupervisor}
-          conversationId={conv.id}
-          hostId={
-            supDrawer.hostId ??
-            activeSupervisor?.host_id ??
-            activeSupervisorHost?.id ??
-            null
-          }
-          initialTab={supDrawer.tab}
-          initialRunId={supDrawer.runId}
-          initialFallbackRef={supDrawer.fallbackRef ?? null}
-          initialFallbackApproval={supDrawer.fallbackApproval ?? null}
-          onOpenConfig={
-            activeSupervisorHost
-              ? () => {
-                  setSupDrawer({ open: false, tab: "subagents", runId: null });
-                  setShowSupConfig(true);
-                }
-              : undefined
-          }
-          onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
-        />
+        <ChunkErrorBoundary fallbackTitle="子代理面板加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载子代理面板…" />}>
+            <SubagentDrawer
+              supervisor={activeSupervisor}
+              conversationId={conv.id}
+              hostId={
+                supDrawer.hostId ??
+                activeSupervisor?.host_id ??
+                activeSupervisorHost?.id ??
+                null
+              }
+              initialTab={supDrawer.tab}
+              initialRunId={supDrawer.runId}
+              initialFallbackRef={supDrawer.fallbackRef ?? null}
+              initialFallbackApproval={supDrawer.fallbackApproval ?? null}
+              onOpenConfig={
+                activeSupervisorHost
+                  ? () => {
+                      setSupDrawer({ open: false, tab: "subagents", runId: null });
+                      setShowSupConfig(true);
+                    }
+                  : undefined
+              }
+              onClose={() => setSupDrawer({ open: false, tab: "subagents", runId: null })}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       {showSupConfig && activeSupervisorHost && (
-        <SupervisorConfigModal
-          host={activeSupervisorHost}
-          onClose={() => setShowSupConfig(false)}
-        />
+        <ChunkErrorBoundary fallbackTitle="主管配置加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载主管配置…" />}>
+            <SupervisorConfigModal
+              host={activeSupervisorHost}
+              onClose={() => setShowSupConfig(false)}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       {/* 轻量操作反馈 */}

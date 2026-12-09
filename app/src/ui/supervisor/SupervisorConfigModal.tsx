@@ -97,7 +97,7 @@ export default function SupervisorConfigModal({
   const idPrefix = rawIdPrefix.replace(/[^a-zA-Z0-9_-]/g, "");
   const dialogRef = useLightDismissDialog(onClose);
 
-  const isLocal = isLocalAcpHost(host.id);
+  const isLocal = __IS_DESKTOP_TARGET__ && isLocalAcpHost(host.id);
   const existing = useMemo(
     () => s.supervisors.find((x) => x.host_id === host.id) ?? null,
     [s.supervisors, host.id],
@@ -185,65 +185,66 @@ export default function SupervisorConfigModal({
   }, [existing]);
 
   const loadLocalData = useCallback(async () => {
-    if (!isLocal) return;
-    setLoadWarn("");
-    const labels = [
-      "主管运行配置",
-      "本机 Agent",
-      "模型档位",
-      "子代理",
-      "扫描根目录",
-      "常用项目",
-      "定时巡检",
-      "审批规则",
-    ] as const;
-    const results = await Promise.allSettled([
-      hostBridge.getSupervisorConfig(),
-      hostBridge.listAgents(),
-      hostBridge.listModelProfiles(),
-      hostBridge.listIdentities(),
-      hostBridge.listScanRoots(),
-      hostBridge.listProjects(),
-      hostBridge.listSchedules(),
-      hostBridge.listPermissionRules(),
-    ]);
-    const failed: string[] = [];
-    const pick = <T,>(idx: number, fallback: T): T => {
-      const r = results[idx];
-      if (r.status === "fulfilled") return r.value as T;
-      const reason = r.reason instanceof Error ? r.reason.message : String(r.reason ?? "未知错误");
-      failed.push(`${labels[idx]}（${reason}）`);
-      return fallback;
-    };
-    const cfg = pick<SupervisorLocalConfig>(0, DEFAULT_LOCAL_CFG);
-    const ags = pick<LocalAgent[]>(1, []);
-    const profs = pick<ModelProfile[]>(2, []);
-    const idents = pick<SubagentIdentity[]>(3, []);
-    const roots = pick<ScanRoot[]>(4, []);
-    const projs = pick<LocalProject[]>(5, []);
-    const scheds = pick<LocalScheduleView[]>(6, []);
-    const perms = pick<PermissionRuleView[]>(7, []);
+    if (__IS_DESKTOP_TARGET__ && isLocal) {
+      setLoadWarn("");
+      const labels = [
+        "主管运行配置",
+        "本机 Agent",
+        "模型档位",
+        "子代理",
+        "扫描根目录",
+        "常用项目",
+        "定时巡检",
+        "审批规则",
+      ] as const;
+      const results = await Promise.allSettled([
+        hostBridge.getSupervisorConfig(),
+        hostBridge.listAgents(),
+        hostBridge.listModelProfiles(),
+        hostBridge.listIdentities(),
+        hostBridge.listScanRoots(),
+        hostBridge.listProjects(),
+        hostBridge.listSchedules(),
+        hostBridge.listPermissionRules(),
+      ]);
+      const failed: string[] = [];
+      const pick = <T,>(idx: number, fallback: T): T => {
+        const r = results[idx];
+        if (r.status === "fulfilled") return r.value as T;
+        const reason = r.reason instanceof Error ? r.reason.message : String(r.reason ?? "未知错误");
+        failed.push(`${labels[idx]}（${reason}）`);
+        return fallback;
+      };
+      const cfg = pick<SupervisorLocalConfig>(0, DEFAULT_LOCAL_CFG);
+      const ags = pick<LocalAgent[]>(1, []);
+      const profs = pick<ModelProfile[]>(2, []);
+      const idents = pick<SubagentIdentity[]>(3, []);
+      const roots = pick<ScanRoot[]>(4, []);
+      const projs = pick<LocalProject[]>(5, []);
+      const scheds = pick<LocalScheduleView[]>(6, []);
+      const perms = pick<PermissionRuleView[]>(7, []);
 
-    if (results[0].status === "fulfilled") {
-      setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
-      setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
-    }
-    if (results[1].status === "fulfilled") setAgents(ags);
-    if (results[2].status === "fulfilled") setProfiles(profs);
-    if (results[3].status === "fulfilled") setIdentities(idents);
-    if (results[4].status === "fulfilled") setScanRoots(roots);
-    if (results[5].status === "fulfilled") setProjects(projs);
-    if (results[6].status === "fulfilled") setSchedules(scheds);
-    if (results[7].status === "fulfilled") setRules(perms);
-    setState({
-      ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
-      ...(results[2].status === "fulfilled" ? { modelProfiles: profs } : {}),
-      ...(results[3].status === "fulfilled" ? { subagentIdentities: idents } : {}),
-      ...(results[5].status === "fulfilled" ? { localProjects: projs } : {}),
-      ...(results[4].status === "fulfilled" ? { scanRoots: roots } : {}),
-    });
-    if (failed.length > 0) {
-      setLoadWarn(`部分本机配置读取失败：${failed.join("；")}`);
+      if (results[0].status === "fulfilled") {
+        setLocalCfg({ ...DEFAULT_LOCAL_CFG, ...cfg });
+        setMcpPrefixInput((cfg.allowed_global_mcp_prefixes ?? []).join(", "));
+      }
+      if (results[1].status === "fulfilled") setAgents(ags);
+      if (results[2].status === "fulfilled") setProfiles(profs);
+      if (results[3].status === "fulfilled") setIdentities(idents);
+      if (results[4].status === "fulfilled") setScanRoots(roots);
+      if (results[5].status === "fulfilled") setProjects(projs);
+      if (results[6].status === "fulfilled") setSchedules(scheds);
+      if (results[7].status === "fulfilled") setRules(perms);
+      setState({
+        ...(results[1].status === "fulfilled" ? { localAgents: ags } : {}),
+        ...(results[2].status === "fulfilled" ? { modelProfiles: profs } : {}),
+        ...(results[3].status === "fulfilled" ? { subagentIdentities: idents } : {}),
+        ...(results[5].status === "fulfilled" ? { localProjects: projs } : {}),
+        ...(results[4].status === "fulfilled" ? { scanRoots: roots } : {}),
+      });
+      if (failed.length > 0) {
+        setLoadWarn(`部分本机配置读取失败：${failed.join("；")}`);
+      }
     }
   }, [isLocal]);
 
@@ -355,8 +356,10 @@ export default function SupervisorConfigModal({
           profile_md: profileMd,
           allowed_global_mcp_prefixes: prefixes,
         };
-        const saved = await hostBridge.setSupervisorConfig(nextLocal);
-        setLocalCfg(saved);
+        if (__IS_DESKTOP_TARGET__) {
+          const saved = await hostBridge.setSupervisorConfig(nextLocal);
+          setLocalCfg(saved);
+        }
       }
       setNotice("主管配置已保存");
     } catch (e) {
@@ -404,125 +407,135 @@ export default function SupervisorConfigModal({
   };
 
   const handleSaveProfile = async (draft: ModelProfileDraft, saveAsNew: boolean) => {
-    setBusy(true);
-    setErr("");
-    setNotice("");
-    try {
-      await hostBridge.upsertModelProfile({
-        id: saveAsNew ? undefined : draft.id,
+    if (__IS_DESKTOP_TARGET__) {
+      setBusy(true);
+      setErr("");
+      setNotice("");
+      try {
+        await hostBridge.upsertModelProfile({
+          id: saveAsNew ? undefined : draft.id,
+          name: draft.name.trim(),
+          description: draft.description.trim(),
+          agent_id: draft.agent_id,
+          model: draft.model.trim(),
+          thinking_level: draft.thinking_level.trim(),
+        });
+        await loadLocalData();
+        setNotice(saveAsNew ? "已另存为新模型档位" : "模型档位已保存");
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "保存模型档位失败";
+        setErr(msg);
+        throw new Error(msg);
+      } finally {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleCreateInlineProfile = async (draft: ModelProfileDraft): Promise<ModelProfile> => {
+    if (__IS_DESKTOP_TARGET__) {
+      setErr("");
+      setNotice("");
+      const saved = await hostBridge.upsertModelProfile({
         name: draft.name.trim(),
         description: draft.description.trim(),
         agent_id: draft.agent_id,
         model: draft.model.trim(),
         thinking_level: draft.thinking_level.trim(),
       });
-      await loadLocalData();
-      setNotice(saveAsNew ? "已另存为新模型档位" : "模型档位已保存");
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "保存模型档位失败";
-      setErr(msg);
-      throw new Error(msg);
-    } finally {
-      setBusy(false);
+      const nextProfiles = [...profiles.filter((p) => p.id !== saved.id), saved];
+      setProfiles(nextProfiles);
+      setState({ modelProfiles: nextProfiles });
+      setNotice(`已新建并绑定模型档位「${saved.name}」`);
+      return saved;
     }
-  };
-
-  const handleCreateInlineProfile = async (draft: ModelProfileDraft): Promise<ModelProfile> => {
-    setErr("");
-    setNotice("");
-    const saved = await hostBridge.upsertModelProfile({
-      name: draft.name.trim(),
-      description: draft.description.trim(),
-      agent_id: draft.agent_id,
-      model: draft.model.trim(),
-      thinking_level: draft.thinking_level.trim(),
-    });
-    const nextProfiles = [...profiles.filter((p) => p.id !== saved.id), saved];
-    setProfiles(nextProfiles);
-    setState({ modelProfiles: nextProfiles });
-    setNotice(`已新建并绑定模型档位「${saved.name}」`);
-    return saved;
+    throw new Error("仅桌面端支持新建本机模型档位");
   };
 
   const handleDeleteProfile = async (prof: ModelProfile, refNames: string[]) => {
-    if (refNames.length > 0) {
-      setErr(`模型档位「${prof.name}」仍被以下子代理引用，无法删除：${refNames.join("、")}`);
-      return;
-    }
-    if (
-      !(await confirmDialog(`确定删除模型档位「${prof.name}」？`, {
-        danger: true,
-        okText: "删除",
-      }))
-    ) {
-      return;
-    }
-    setBusy(true);
-    setErr("");
-    try {
-      await hostBridge.deleteModelProfile(prof.id);
-      await loadLocalData();
-      setNotice(`已删除模型档位「${prof.name}」`);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "删除模型档位失败");
-    } finally {
-      setBusy(false);
+    if (__IS_DESKTOP_TARGET__) {
+      if (refNames.length > 0) {
+        setErr(`模型档位「${prof.name}」仍被以下子代理引用，无法删除：${refNames.join("、")}`);
+        return;
+      }
+      if (
+        !(await confirmDialog(`确定删除模型档位「${prof.name}」？`, {
+          danger: true,
+          okText: "删除",
+        }))
+      ) {
+        return;
+      }
+      setBusy(true);
+      setErr("");
+      try {
+        await hostBridge.deleteModelProfile(prof.id);
+        await loadLocalData();
+        setNotice(`已删除模型档位「${prof.name}」`);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "删除模型档位失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
   const handleSaveIdentity = async () => {
-    if (!editingIdent) return;
-    if (!editingIdent.name.trim()) {
-      setErr("请填写子代理名称（如：开发 / 代码审查官）");
-      return;
-    }
-    if (editingIdent.profiles.length === 0) {
-      setErr("请至少为子代理绑定 1 个模型档位");
-      return;
-    }
-    setBusy(true);
-    setErr("");
-    setNotice("");
-    try {
-      // 不再因绑定 Pi 档位而清空 builtin_tools / custom_mcp_servers；MCP 归属身份，运行时按 attempt 跳过。
-      await hostBridge.upsertIdentity({
-        id: editingIdent.id,
-        name: editingIdent.name.trim(),
-        description: editingIdent.description.trim(),
-        profiles: editingIdent.profiles.map((b) => ({
-          profile_id: b.profile_id,
-          preference: b.preference.trim(),
-        })),
-        permission_policy: editingIdent.permission_policy,
-        mode: editingIdent.mode,
-        use_worktree: editingIdent.mode === "write" ? editingIdent.use_worktree : false,
-        system_prompt: editingIdent.system_prompt,
-        builtin_tools: editingIdent.builtin_tools,
-        custom_mcp_servers: editingIdent.custom_mcp_servers,
-      });
-      setEditingIdent(null);
-      await loadLocalData();
-      setNotice("子代理已保存");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "保存子代理失败");
-    } finally {
-      setBusy(false);
+    if (__IS_DESKTOP_TARGET__ && editingIdent) {
+      if (!editingIdent.name.trim()) {
+        setErr("请填写子代理名称（如：开发 / 代码审查官）");
+        return;
+      }
+      if (editingIdent.profiles.length === 0) {
+        setErr("请至少为子代理绑定 1 个模型档位");
+        return;
+      }
+      setBusy(true);
+      setErr("");
+      setNotice("");
+      try {
+        // 不再因绑定 Pi 档位而清空 builtin_tools / custom_mcp_servers；MCP 归属身份，运行时按 attempt 跳过。
+        await hostBridge.upsertIdentity({
+          id: editingIdent.id,
+          name: editingIdent.name.trim(),
+          description: editingIdent.description.trim(),
+          profiles: editingIdent.profiles.map((b) => ({
+            profile_id: b.profile_id,
+            preference: b.preference.trim(),
+          })),
+          permission_policy: editingIdent.permission_policy,
+          mode: editingIdent.mode,
+          use_worktree: editingIdent.mode === "write" ? editingIdent.use_worktree : false,
+          system_prompt: editingIdent.system_prompt,
+          builtin_tools: editingIdent.builtin_tools,
+          custom_mcp_servers: editingIdent.custom_mcp_servers,
+        });
+        setEditingIdent(null);
+        await loadLocalData();
+        setNotice("子代理已保存");
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "保存子代理失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
   const handleDeleteIdentity = async (ident: SubagentIdentity) => {
-    if (!(await confirmDialog(`确定删除身份「${ident.name}」？`, { danger: true, okText: "删除" }))) {
-      return;
-    }
-    setBusy(true);
-    setErr("");
-    try {
-      await hostBridge.deleteIdentity(ident.id);
-      await loadLocalData();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "删除身份失败");
-    } finally {
-      setBusy(false);
+    if (__IS_DESKTOP_TARGET__) {
+      if (!(await confirmDialog(`确定删除身份「${ident.name}」？`, { danger: true, okText: "删除" }))) {
+        return;
+      }
+      setBusy(true);
+      setErr("");
+      try {
+        await hostBridge.deleteIdentity(ident.id);
+        await loadLocalData();
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "删除身份失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
@@ -564,83 +577,88 @@ export default function SupervisorConfigModal({
   };
 
   const handleAddScanRoot = async () => {
-    if (!newRootPath.trim()) return;
-    setBusy(true);
-    setErr("");
-    try {
-      await hostBridge.upsertScanRoot({
-        path: newRootPath.trim(),
-        label: newRootLabel.trim() || newRootPath.trim().split(/[\\/]/).pop() || "",
-      });
-      setNewRootPath("");
-      setNewRootLabel("");
-      await loadLocalData();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "添加扫描根目录失败");
-    } finally {
-      setBusy(false);
+    if (__IS_DESKTOP_TARGET__ && newRootPath.trim()) {
+      setBusy(true);
+      setErr("");
+      try {
+        await hostBridge.upsertScanRoot({
+          path: newRootPath.trim(),
+          label: newRootLabel.trim() || newRootPath.trim().split(/[\\/]/).pop() || "",
+        });
+        setNewRootPath("");
+        setNewRootLabel("");
+        await loadLocalData();
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "添加扫描根目录失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
   const handleAddProject = async () => {
-    if (!newProjName.trim() || !newProjPath.trim()) return;
-    setBusy(true);
-    setErr("");
-    try {
-      await hostBridge.upsertProject({
-        name: newProjName.trim(),
-        path: newProjPath.trim(),
-        description: newProjDesc.trim(),
-        is_favorite: true,
-      });
-      setNewProjName("");
-      setNewProjPath("");
-      setNewProjDesc("");
-      await loadLocalData();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "添加常用项目失败");
-    } finally {
-      setBusy(false);
+    if (__IS_DESKTOP_TARGET__ && newProjName.trim() && newProjPath.trim()) {
+      setBusy(true);
+      setErr("");
+      try {
+        await hostBridge.upsertProject({
+          name: newProjName.trim(),
+          path: newProjPath.trim(),
+          description: newProjDesc.trim(),
+          is_favorite: true,
+        });
+        setNewProjName("");
+        setNewProjPath("");
+        setNewProjDesc("");
+        await loadLocalData();
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "添加常用项目失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
   const handleProbeProjects = async () => {
-    setErr("");
-    try {
-      const hits = await hostBridge.findProjects(probeQuery, true);
-      setProbeHits(hits);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "检索项目失败");
+    if (__IS_DESKTOP_TARGET__) {
+      setErr("");
+      try {
+        const hits = await hostBridge.findProjects(probeQuery, true);
+        setProbeHits(hits);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "检索项目失败");
+      }
     }
   };
 
   const handleAddSchedule = async () => {
-    if (!schedName.trim() || !schedPrompt.trim()) return;
-    const convId = existing?.dm_conversation_id ?? s.activeConv ?? "";
-    if (!convId) {
-      setErr("请先打开与主管的私聊会话后再创建定时任务");
-      return;
-    }
-    setBusy(true);
-    setErr("");
-    try {
-      await hostBridge.upsertSchedule({
-        conversation_id: convId,
-        name: schedName.trim(),
-        schedule_kind: schedKind,
-        cron_expr: schedKind === "cron" ? schedExpr.trim() : null,
-        interval_secs: schedKind === "interval" ? Math.max(60, schedInterval) : null,
-        prompt: schedPrompt.trim(),
-        enabled: true,
-      });
-      setSchedName("");
-      setSchedPrompt("");
-      await loadLocalData();
-      setNotice("定时巡检已保存（本机宿主时钟驱动）");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "保存定时任务失败");
-    } finally {
-      setBusy(false);
+    if (__IS_DESKTOP_TARGET__ && schedName.trim() && schedPrompt.trim()) {
+      const convId = existing?.dm_conversation_id ?? s.activeConv ?? "";
+      if (!convId) {
+        setErr("请先打开与主管的私聊会话后再创建定时任务");
+        return;
+      }
+      setBusy(true);
+      setErr("");
+      try {
+        await hostBridge.upsertSchedule({
+          conversation_id: convId,
+          name: schedName.trim(),
+          schedule_kind: schedKind,
+          cron_expr: schedKind === "cron" ? schedExpr.trim() : null,
+          interval_secs: schedKind === "interval" ? Math.max(60, schedInterval) : null,
+          prompt: schedPrompt.trim(),
+          enabled: true,
+        });
+        setSchedName("");
+        setSchedPrompt("");
+        await loadLocalData();
+        setNotice("定时巡检已保存（本机宿主时钟驱动）");
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "保存定时任务失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
@@ -1642,9 +1660,11 @@ export default function SupervisorConfigModal({
                           type="button"
                           className="icon-btn"
                           aria-label={`删除根目录 ${r.path}`}
-                          onClick={() =>
-                            void hostBridge.deleteScanRoot(r.id).then(loadLocalData)
-                          }
+                          onClick={() => {
+                            if (__IS_DESKTOP_TARGET__) {
+                              void hostBridge.deleteScanRoot(r.id).then(loadLocalData);
+                            }
+                          }}
                         >
                           <TrashIcon size={13} />
                         </button>
@@ -1710,9 +1730,11 @@ export default function SupervisorConfigModal({
                           type="button"
                           className="icon-btn"
                           aria-label={`删除项目 ${p.name}`}
-                          onClick={() =>
-                            void hostBridge.deleteProject(p.id).then(loadLocalData)
-                          }
+                          onClick={() => {
+                            if (__IS_DESKTOP_TARGET__) {
+                              void hostBridge.deleteProject(p.id).then(loadLocalData);
+                            }
+                          }}
                         >
                           <TrashIcon size={13} />
                         </button>
@@ -1854,9 +1876,11 @@ export default function SupervisorConfigModal({
                         type="button"
                         className="icon-btn"
                         aria-label={`删除定时任务 ${sc.name}`}
-                        onClick={() =>
-                          void hostBridge.deleteSchedule(sc.id).then(loadLocalData)
-                        }
+                        onClick={() => {
+                          if (__IS_DESKTOP_TARGET__) {
+                            void hostBridge.deleteSchedule(sc.id).then(loadLocalData);
+                          }
+                        }}
                       >
                         <TrashIcon size={13} />
                       </button>
@@ -1889,9 +1913,11 @@ export default function SupervisorConfigModal({
                       <button
                         type="button"
                         className="btn-ghost sup-mini-btn"
-                        onClick={() =>
-                          void hostBridge.deletePermissionRule(r.id).then(loadLocalData)
-                        }
+                        onClick={() => {
+                          if (__IS_DESKTOP_TARGET__) {
+                            void hostBridge.deletePermissionRule(r.id).then(loadLocalData);
+                          }
+                        }}
                       >
                         撤销
                       </button>
@@ -2153,7 +2179,7 @@ export default function SupervisorConfigModal({
         )}
       </div>
 
-      {dirPickerTarget && (
+      {__IS_DESKTOP_TARGET__ && dirPickerTarget && (
         <DirPickerModal
           title={dirPickerTarget === "scan_root" ? "选择扫描根目录" : "选择常用项目目录"}
           initialPath={dirPickerTarget === "scan_root" ? newRootPath : newProjPath}

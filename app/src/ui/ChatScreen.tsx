@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
@@ -15,9 +15,7 @@ import {
 } from "../theme";
 import { openConversation, refreshCatalogs } from "../ws";
 import Avatar from "./Avatar";
-import ContactsPanel from "./ContactsPanel";
-import AcpWorkspaceView from "./acp/AcpWorkspaceView";
-import AdminPanel from "./admin/AdminPanel";
+import { ChunkErrorBoundary, LazyFallback } from "./ChunkErrorBoundary";
 import ChatView from "./chat/ChatView";
 import ConvList from "./chat/ConvList";
 import { consumeBack } from "./chat/backStack";
@@ -32,7 +30,13 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "./icons";
-import MePanel from "./me/MePanel";
+
+const ContactsPanel = lazy(() => import("./ContactsPanel"));
+const MePanel = lazy(() => import("./me/MePanel"));
+const AdminPanel = lazy(() => import("./admin/AdminPanel"));
+const AcpWorkspaceView = __IS_DESKTOP_TARGET__
+  ? lazy(() => import("./acp/AcpWorkspaceView"))
+  : null;
 
 export default function ChatScreen() {
   const s = useApp();
@@ -59,7 +63,7 @@ export default function ChatScreen() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  const desktop = isDesktopShell();
+  const desktop = __IS_DESKTOP_TARGET__ && isDesktopShell();
   useEffect(() => {
     if (!desktop && s.tab === "agents") {
       setState({ tab: "chats" });
@@ -174,10 +178,34 @@ export default function ChatScreen() {
           <ChatView />
         </>
       )}
-      {s.tab === "contacts" && <ContactsPanel />}
-      {s.tab === "agents" && desktop && <AcpWorkspaceView />}
-      {s.tab === "me" && <MePanel />}
-      {s.tab === "admin" && s.me?.role === "admin" && <AdminPanel />}
+      {s.tab === "contacts" && (
+        <ChunkErrorBoundary fallbackTitle="联系人模块加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载联系人…" />}>
+            <ContactsPanel />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+      {__IS_DESKTOP_TARGET__ && s.tab === "agents" && desktop && AcpWorkspaceView && (
+        <ChunkErrorBoundary fallbackTitle="Agent 工作区加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载 Agent 工作区…" />}>
+            <AcpWorkspaceView />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+      {s.tab === "me" && (
+        <ChunkErrorBoundary fallbackTitle="设置模块加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载设置…" />}>
+            <MePanel />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+      {s.tab === "admin" && s.me?.role === "admin" && (
+        <ChunkErrorBoundary fallbackTitle="管理后台加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载管理后台…" />}>
+            <AdminPanel />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
 
       <div className="toasts" aria-live="polite">
         {s.toasts.map((t) => (

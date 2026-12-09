@@ -90,7 +90,8 @@ import type {
 const DEFAULT_DESKTOP_SERVER = "https://chat.287152.xyz";
 const SS_CUR_SERVER = "chat_cur_server";
 
-export const inTauri = () => "__TAURI_INTERNALS__" in globalThis || "__TAURI__" in globalThis;
+export const inTauri = () =>
+  __IS_DESKTOP_TARGET__ && ("__TAURI_INTERNALS__" in globalThis || "__TAURI__" in globalThis);
 
 /** 兜底服务器：Web 端 = 同源（规范化后恰为 location.origin）；桌面端 = 正式部署地址 */
 function defaultServer(): string {
@@ -807,6 +808,7 @@ export function deviceLabel(): string {
 
 /** Tauri 桌面壳（Windows / macOS / Linux）；网页与 Android 为 false */
 export function isDesktopShell(): boolean {
+  if (!__IS_DESKTOP_TARGET__) return false;
   const w = globalThis as { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown; navigator?: { userAgent?: string } };
   if (!w.__TAURI_INTERNALS__ && !w.__TAURI__) return false;
   return !/Android/i.test(w.navigator?.userAgent ?? "");
@@ -1257,6 +1259,9 @@ export const admin = {
       xhr.send(fd);
     }),
   restoreDroppedBackup: async (id: string, onProgress: (pct: number) => void) => {
+    if (!__IS_DESKTOP_TARGET__) {
+      throw new Error("仅桌面客户端支持原生拖拽恢复备份");
+    }
     const { Channel, invoke } = await import("@tauri-apps/api/core");
     requireIdentity();
     const progress = new Channel<number>();

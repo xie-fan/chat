@@ -48,7 +48,7 @@ export default function BackupPanel() {
   }, [load]);
 
   useEffect(() => {
-    if (!isLinuxDesktop() || busy) return;
+    if (!__IS_DESKTOP_TARGET__ || !isLinuxDesktop() || busy) return;
     let disposed = false;
     const subscription = listenForNativeDrops(async (paths, target) => {
       const input = fileRef.current;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useState } from "react";
 import { acp, isDesktopShell, supervisors } from "../../api";
 
 declare const __CHAT_DEV_API_TARGET__: string | undefined;
@@ -33,9 +33,8 @@ import {
   UsersIcon,
   XIcon,
 } from "../icons";
+import { ChunkErrorBoundary, LazyFallback } from "../ChunkErrorBoundary";
 import { confirmDialog } from "../Modal";
-import HostGrantsModal from "../supervisor/HostGrantsModal";
-import SupervisorConfigModal from "../supervisor/SupervisorConfigModal";
 import {
   hostRoleLabel,
   hostRoleRank,
@@ -43,6 +42,9 @@ import {
   LOCAL_PRESET_DEFAULTS,
   presetMeta,
 } from "../supervisor/supervisorMeta";
+
+const HostGrantsModal = lazy(() => import("../supervisor/HostGrantsModal"));
+const SupervisorConfigModal = lazy(() => import("../supervisor/SupervisorConfigModal"));
 
 const GLOBAL_POLICIES: {
   v: AcpPermissionPolicy;
@@ -90,7 +92,7 @@ function formatEnvLines(env?: Record<string, string> | null): string {
 export default function AgentSettingsSection() {
   const s = useApp();
   const idPrefix = useId();
-  const desktop = isDesktopShell();
+  const desktop = __IS_DESKTOP_TARGET__ && isDesktopShell();
 
   const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(() => new Set());
   const [customInputs, setCustomInputs] = useState<Record<string, string>>({});
@@ -129,15 +131,16 @@ export default function AgentSettingsSection() {
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
 
   const reloadLocalAgents = useCallback(async () => {
-    if (!desktop) return;
-    try {
-      const list = await hostBridge.listAgents();
-      setState({ localAgents: list });
-    } catch {}
+    if (__IS_DESKTOP_TARGET__ && desktop) {
+      try {
+        const list = await hostBridge.listAgents();
+        setState({ localAgents: list });
+      } catch {}
+    }
   }, [desktop]);
 
   useEffect(() => {
-    if (desktop) {
+    if (__IS_DESKTOP_TARGET__ && desktop) {
       void getLocalPolicy().then((p) => {
         setLocalAllowAllState(p.allow_all_local);
         setCloudControlState(p.cloud_control_enabled);
@@ -165,7 +168,7 @@ export default function AgentSettingsSection() {
   const setPolicy = async (policy: AcpPermissionPolicy) => {
     setErr("");
     setInfoMsg("");
-    if (desktop && policy === "allow_all" && !localAllowAll) {
+    if (__IS_DESKTOP_TARGET__ && desktop && policy === "allow_all" && !localAllowAll) {
       const ok = await confirmDialog(
         "开启「完全自动执行 (Full Auto)」将同时打开本机全局放行 (allow_all)，允许自动执行工作目录内的读写与终端命令，确定继续？",
         { danger: true, okText: "确认开启" },
@@ -279,93 +282,97 @@ export default function AgentSettingsSection() {
   };
 
   const handleSaveLocalAgent = async () => {
-    if (!newName.trim() || !newCmd.trim()) {
-      setErr("请填写 Agent 名称与启动命令");
-      return;
-    }
-    setAddingAgent(true);
-    setErr("");
-    try {
-      const prev = editingAgentId
-        ? s.localAgents.find((a) => a.id === editingAgentId) ?? null
-        : null;
-      const pi = isPiPreset(newPreset, newCmd);
-      const trimmedModel = newModel.trim();
-      const modelOptions = Array.from(
-        new Set([...(prev?.model_options ?? []), ...(trimmedModel ? [trimmedModel] : [])]),
-      );
-      const saved = await hostBridge.upsertAgent({
-        ...(prev ? { id: prev.id } : {}),
-        preset: newPreset,
-        name: newName.trim(),
-        cmd: newCmd.trim(),
-        env: parseEnvLines(newEnvText),
-        default_model: trimmedModel || null,
-        model_options: modelOptions,
-        supports_mcp: !pi,
-        supports_supervisor: !pi,
-      });
-      setState((cur) => ({
-        localAgents: prev
-          ? cur.localAgents.map((a) => (a.id === saved.id ? saved : a))
-          : [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
-      }));
-      setShowAddAgent(false);
-      setEditingAgentId(null);
-      setNewModel("");
-      setNewEnvText("");
-      setInfoMsg(
-        prev
-          ? `已更新本机 Agent「${saved.name}」`
-          : `已保存本机 Agent「${saved.name}」（直存本机 SQLite）`,
-      );
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "保存本机 Agent 失败");
-    } finally {
-      setAddingAgent(false);
+    if (__IS_DESKTOP_TARGET__) {
+      if (!newName.trim() || !newCmd.trim()) {
+        setErr("请填写 Agent 名称与启动命令");
+        return;
+      }
+      setAddingAgent(true);
+      setErr("");
+      try {
+        const prev = editingAgentId
+          ? s.localAgents.find((a) => a.id === editingAgentId) ?? null
+          : null;
+        const pi = isPiPreset(newPreset, newCmd);
+        const trimmedModel = newModel.trim();
+        const modelOptions = Array.from(
+          new Set([...(prev?.model_options ?? []), ...(trimmedModel ? [trimmedModel] : [])]),
+        );
+        const saved = await hostBridge.upsertAgent({
+          ...(prev ? { id: prev.id } : {}),
+          preset: newPreset,
+          name: newName.trim(),
+          cmd: newCmd.trim(),
+          env: parseEnvLines(newEnvText),
+          default_model: trimmedModel || null,
+          model_options: modelOptions,
+          supports_mcp: !pi,
+          supports_supervisor: !pi,
+        });
+        setState((cur) => ({
+          localAgents: prev
+            ? cur.localAgents.map((a) => (a.id === saved.id ? saved : a))
+            : [...cur.localAgents.filter((a) => a.id !== saved.id), saved],
+        }));
+        setShowAddAgent(false);
+        setEditingAgentId(null);
+        setNewModel("");
+        setNewEnvText("");
+        setInfoMsg(
+          prev
+            ? `已更新本机 Agent「${saved.name}」`
+            : `已保存本机 Agent「${saved.name}」（直存本机 SQLite）`,
+        );
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "保存本机 Agent 失败");
+      } finally {
+        setAddingAgent(false);
+      }
     }
   };
 
   const handleProbeLocalAgent = async (ag: LocalAgent) => {
-    if (probingAgents[ag.id]) return;
-    setErr("");
-    setInfoMsg("");
-    setProbingAgents((m) => ({ ...m, [ag.id]: true }));
-    try {
-      const probed = await hostBridge.probeAgent({
-        preset: ag.preset,
-        cmd: ag.cmd,
-        env: ag.env,
-      });
-      if (probed.error) {
-        setErr(probed.error);
-        return;
+    if (__IS_DESKTOP_TARGET__) {
+      if (probingAgents[ag.id]) return;
+      setErr("");
+      setInfoMsg("");
+      setProbingAgents((m) => ({ ...m, [ag.id]: true }));
+      try {
+        const probed = await hostBridge.probeAgent({
+          preset: ag.preset,
+          cmd: ag.cmd,
+          env: ag.env,
+        });
+        if (probed.error) {
+          setErr(probed.error);
+          return;
+        }
+        const mergedModels = Array.from(
+          new Set([...(probed.models ?? []), ...(ag.model_options ?? [])].filter(Boolean)),
+        );
+        const nextDefault =
+          probed.default_model ||
+          (ag.default_model && mergedModels.includes(ag.default_model)
+            ? ag.default_model
+            : mergedModels[0] ?? ag.default_model ?? null);
+        const saved = await hostBridge.upsertAgent({
+          ...ag,
+          default_model: nextDefault,
+          model_options: mergedModels,
+        });
+        setState((cur) => ({
+          localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
+        }));
+        setInfoMsg(
+          mergedModels.length > 0
+            ? `探测完成：${saved.name} 发现 ${mergedModels.length} 个模型`
+            : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
+        );
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "探测模型失败");
+      } finally {
+        setProbingAgents((m) => ({ ...m, [ag.id]: false }));
       }
-      const mergedModels = Array.from(
-        new Set([...(probed.models ?? []), ...(ag.model_options ?? [])].filter(Boolean)),
-      );
-      const nextDefault =
-        probed.default_model ||
-        (ag.default_model && mergedModels.includes(ag.default_model)
-          ? ag.default_model
-          : mergedModels[0] ?? ag.default_model ?? null);
-      const saved = await hostBridge.upsertAgent({
-        ...ag,
-        default_model: nextDefault,
-        model_options: mergedModels,
-      });
-      setState((cur) => ({
-        localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
-      }));
-      setInfoMsg(
-        mergedModels.length > 0
-          ? `探测完成：${saved.name} 发现 ${mergedModels.length} 个模型`
-          : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
-      );
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "探测模型失败");
-    } finally {
-      setProbingAgents((m) => ({ ...m, [ag.id]: false }));
     }
   };
 
@@ -374,18 +381,20 @@ export default function AgentSettingsSection() {
     modelOptions: string[],
     defaultModel: string | null,
   ) => {
-    setErr("");
-    try {
-      const saved = await hostBridge.upsertAgent({
-        ...ag,
-        model_options: modelOptions,
-        default_model: defaultModel,
-      });
-      setState((cur) => ({
-        localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
-      }));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "更新模型列表失败");
+    if (__IS_DESKTOP_TARGET__) {
+      setErr("");
+      try {
+        const saved = await hostBridge.upsertAgent({
+          ...ag,
+          model_options: modelOptions,
+          default_model: defaultModel,
+        });
+        setState((cur) => ({
+          localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
+        }));
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "更新模型列表失败");
+      }
     }
   };
 
@@ -404,21 +413,23 @@ export default function AgentSettingsSection() {
   };
 
   const removeLocalAgent = async (ag: LocalAgent) => {
-    if (
-      !(await confirmDialog(`确定移除本机 Agent「${ag.name}」？`, {
-        danger: true,
-        okText: "移除",
-      }))
-    ) {
-      return;
-    }
-    try {
-      await hostBridge.deleteAgent(ag.id);
-      setState((cur) => ({
-        localAgents: cur.localAgents.filter((a) => a.id !== ag.id),
-      }));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "移除失败");
+    if (__IS_DESKTOP_TARGET__) {
+      if (
+        !(await confirmDialog(`确定移除本机 Agent「${ag.name}」？`, {
+          danger: true,
+          okText: "移除",
+        }))
+      ) {
+        return;
+      }
+      try {
+        await hostBridge.deleteAgent(ag.id);
+        setState((cur) => ({
+          localAgents: cur.localAgents.filter((a) => a.id !== ag.id),
+        }));
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "移除失败");
+      }
     }
   };
 
@@ -443,42 +454,46 @@ export default function AgentSettingsSection() {
   };
 
   const handlePairLocal = async () => {
-    setPairBusy(true);
-    setErr("");
-    setInfoMsg("");
-    try {
-      const next = await pairLocalHost();
-      setPairStatus(next);
-      setInfoMsg("本机已配对独立宿主凭据，切换聊天账号不会断开连接。");
-      const bs = await acp.bootstrap({ includeTurns: false }).catch(() => null);
-      if (bs) setState((cur) => applyAcpBootstrap(cur, bs));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "配对本机宿主失败");
-    } finally {
-      setPairBusy(false);
+    if (__IS_DESKTOP_TARGET__) {
+      setPairBusy(true);
+      setErr("");
+      setInfoMsg("");
+      try {
+        const next = await pairLocalHost();
+        setPairStatus(next);
+        setInfoMsg("本机已配对独立宿主凭据，切换聊天账号不会断开连接。");
+        const bs = await acp.bootstrap({ includeTurns: false }).catch(() => null);
+        if (bs) setState((cur) => applyAcpBootstrap(cur, bs));
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "配对本机宿主失败");
+      } finally {
+        setPairBusy(false);
+      }
     }
   };
 
   const handleUnpairLocal = async () => {
-    if (
-      !(await confirmDialog("确定清除本机独立宿主凭据？本机将停止连接云端中继。", {
-        danger: true,
-        okText: "清除配对",
-      }))
-    ) {
-      return;
-    }
-    setPairBusy(true);
-    setErr("");
-    setInfoMsg("");
-    try {
-      const next = await unpairLocalHost();
-      setPairStatus(next);
-      setInfoMsg("已解除本机独立配对凭据（本地 SQLite 配置与记录已保留）。");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "解除配对失败");
-    } finally {
-      setPairBusy(false);
+    if (__IS_DESKTOP_TARGET__) {
+      if (
+        !(await confirmDialog("确定清除本机独立宿主凭据？本机将停止连接云端中继。", {
+          danger: true,
+          okText: "清除配对",
+        }))
+      ) {
+        return;
+      }
+      setPairBusy(true);
+      setErr("");
+      setInfoMsg("");
+      try {
+        const next = await unpairLocalHost();
+        setPairStatus(next);
+        setInfoMsg("已解除本机独立配对凭据（本地 SQLite 配置与记录已保留）。");
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "解除配对失败");
+      } finally {
+        setPairBusy(false);
+      }
     }
   };
 
@@ -557,7 +572,7 @@ export default function AgentSettingsSection() {
           })}
         </div>
 
-        {desktop && (
+        {__IS_DESKTOP_TARGET__ && desktop && (
           <>
             <div
               className="row between"
@@ -702,7 +717,7 @@ export default function AgentSettingsSection() {
         )}
       </section>
 
-      {desktop && (
+      {__IS_DESKTOP_TARGET__ && desktop && (
         <section className="st-card">
           <div className="st-card-head">
             <div>
@@ -1077,7 +1092,7 @@ export default function AgentSettingsSection() {
             {s.acpHosts.map((h) => {
               const open = !collapsedHosts.has(h.id);
               const isOwner = hostRoleRank(h.my_role) >= 3;
-              const isLocal = isLocalAcpHost(h.id);
+              const isLocal = __IS_DESKTOP_TARGET__ && isLocalAcpHost(h.id);
               return (
                 <div key={h.id} className="host-group-card">
                   <div
@@ -1106,7 +1121,14 @@ export default function AgentSettingsSection() {
                             className="btn-accent"
                             onClick={() => {
                               setErr("");
-                              void renameHostLocalFirst(h.id, hostNameDraft.trim())
+                              const nextName = hostNameDraft.trim();
+                              void (__IS_DESKTOP_TARGET__
+                                ? renameHostLocalFirst(h.id, nextName)
+                                : acp.renameHost(h.id, nextName).then((uh) => {
+                                    setState((cur) => ({
+                                      acpHosts: cur.acpHosts.map((x) => (x.id === uh.id ? uh : x)),
+                                    }));
+                                  }))
                                 .then(() => setRenamingHostId(null))
                                 .catch((e) =>
                                   setErr(e instanceof Error ? e.message : "重命名主机失败"),
@@ -1226,16 +1248,24 @@ export default function AgentSettingsSection() {
       </section>
 
       {grantsHost && (
-        <HostGrantsModal
-          host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
-          onClose={() => setGrantsHost(null)}
-        />
+        <ChunkErrorBoundary fallbackTitle="权限面板加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载权限配置…" />}>
+            <HostGrantsModal
+              host={s.acpHosts.find((x) => x.id === grantsHost.id) ?? grantsHost}
+              onClose={() => setGrantsHost(null)}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
       {supHost && (
-        <SupervisorConfigModal
-          host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
-          onClose={() => setSupHost(null)}
-        />
+        <ChunkErrorBoundary fallbackTitle="主管配置加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载主管配置…" />}>
+            <SupervisorConfigModal
+              host={s.acpHosts.find((x) => x.id === supHost.id) ?? supHost}
+              onClose={() => setSupHost(null)}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
     </div>
   );

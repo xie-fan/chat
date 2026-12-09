@@ -768,7 +768,7 @@ function markFailed(clientMsgId: string, reason: string) {
   item.sentOn = undefined;
   saveOutbox();
   setOptimisticError(item, reason);
-  if (isLocalSupervisorDm(item.convId)) {
+  if (__IS_DESKTOP_TARGET__ && isLocalSupervisorDm(item.convId)) {
     void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
   }
 }
@@ -788,7 +788,7 @@ export function discardSend(clientMsgId: string) {
   const item = takeOutbox(clientMsgId);
   if (item) {
     setState((s) => dropOptimistic(s, item.convId, clientMsgId));
-    if (isLocalSupervisorDm(item.convId)) {
+    if (__IS_DESKTOP_TARGET__ && isLocalSupervisorDm(item.convId)) {
       void hostBridge.discardLocalSupervisorMessage(clientMsgId).catch(() => {});
     }
   }
@@ -959,7 +959,7 @@ export function sendChat(
   }));
   flushOutbox();
   // Host-First 回声驱动同步：桌面端给本机主管发纯文本私聊时，同时经 IPC 立即本地唤醒（离线可用；零新发信字段）
-  if (!attachment && content.trim() && isLocalSupervisorDm(convId)) {
+  if (__IS_DESKTOP_TARGET__ && !attachment && content.trim() && isLocalSupervisorDm(convId)) {
     const serverReplyId =
       replyTo && !replyTo.id.startsWith("client:") && !replyTo.id.startsWith("local:")
         ? replyTo.id

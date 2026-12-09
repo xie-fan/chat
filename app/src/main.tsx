@@ -16,7 +16,7 @@ applyAccent(readAccentChoice(localStorage));
 if (
   import.meta.env.PROD &&
   "serviceWorker" in navigator &&
-  !("__TAURI_INTERNALS__" in globalThis)
+  (!__IS_DESKTOP_TARGET__ || !("__TAURI_INTERNALS__" in globalThis))
 ) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch(() => {});

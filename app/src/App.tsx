@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { auth, clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, serverScope } from "./api";
 import { startAcpHost, stopAcpHost } from "./acpHost";
 import { clearAndroidPush, watchAndroidPush } from "./androidPush";
@@ -8,9 +8,11 @@ import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache"
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
 import { flushDrafts, getState, resetSessionState, setState, useApp } from "./store";
 import { openConversationFromNotification, startWs, stopWs } from "./ws";
-import AuthScreen from "./ui/AuthScreen";
-import ChatScreen from "./ui/ChatScreen";
+import { ChunkErrorBoundary, LazyFallback } from "./ui/ChunkErrorBoundary";
 import { DialogHost, dismissAllDialogs } from "./ui/Modal";
+
+const AuthScreen = lazy(() => import("./ui/AuthScreen"));
+const ChatScreen = lazy(() => import("./ui/ChatScreen"));
 
 export default function App() {
   const s = useApp();
@@ -47,6 +49,7 @@ export default function App() {
 
   // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
   useEffect(() => {
+    if (!__IS_DESKTOP_TARGET__) return;
     if (s.me) {
       void startAcpHost(getServer());
     } else {
@@ -55,26 +58,27 @@ export default function App() {
   }, [s.me?.id, bootSeq]);
 
   useEffect(() => {
+    if (!__IS_DESKTOP_TARGET__) return;
     if (s.me) return watchAndroidPush();
   }, [s.me?.id, bootSeq]);
 
   // 401/403 或手动登出：清敏感暂存与复用附件 chip；切账号仅切换视图态并保留多账号隔离数据
   useEffect(() => {
     const onBeforeSwitch = () => {
-      clearAndroidPush();
+      if (__IS_DESKTOP_TARGET__) clearAndroidPush();
       flushDrafts();
     };
     const onSwitch = () => {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost({ keepPaired: true });
+      if (__IS_DESKTOP_TARGET__) void stopAcpHost({ keepPaired: true });
       setState(resetSessionState());
       setBooting(loadSession() !== null);
       setBootSeq((n) => n + 1);
     };
     const onLogout = () => {
-      clearAndroidPush();
+      if (__IS_DESKTOP_TARGET__) clearAndroidPush();
       const { me, drafts } = getState();
       const scope = serverScope();
       const clean = Object.fromEntries(
@@ -95,7 +99,7 @@ export default function App() {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost();
+      if (__IS_DESKTOP_TARGET__) void stopAcpHost();
       setState(resetSessionState());
       setBooting(false);
     };
@@ -163,9 +167,17 @@ export default function App() {
           </div>
         </div>
       ) : s.me ? (
-        <ChatScreen />
+        <ChunkErrorBoundary fallbackTitle="主界面加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载会话…" />}>
+            <ChatScreen />
+          </Suspense>
+        </ChunkErrorBoundary>
       ) : (
-        <AuthScreen />
+        <ChunkErrorBoundary fallbackTitle="登录页加载失败">
+          <Suspense fallback={<LazyFallback label="正在加载登录页…" />}>
+            <AuthScreen />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
       <DialogHost />
     </>

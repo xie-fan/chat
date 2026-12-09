@@ -6,7 +6,7 @@ COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY app/package.json app/
 RUN pnpm install --frozen-lockfile
 COPY app ./app
-RUN pnpm -F app build
+RUN VITE_APP_TARGET=web pnpm -F app build
 
 # ---------- 后端构建 ----------
 FROM rust:1-bookworm AS server

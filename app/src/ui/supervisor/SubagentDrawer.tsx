@@ -226,7 +226,7 @@ export default function SubagentDrawer({
         : null),
     [supervisor, resolvedHostId, s.supervisors],
   );
-  const isLocal = isLocalAcpHost(resolvedHostId);
+  const isLocal = __IS_DESKTOP_TARGET__ && isLocalAcpHost(resolvedHostId);
   const hostOnline = isLocal || Boolean(resolvedSup?.host_online);
   const canOperate = isLocal || hostRoleRank(resolvedSup?.my_role) >= 2;
 
@@ -297,7 +297,7 @@ export default function SubagentDrawer({
     setLoading(true);
     setErr("");
     try {
-      if (isLocal) {
+      if (__IS_DESKTOP_TARGET__ && isLocal) {
         setRemoteOffline(false);
         const rows = await hostBridge.listSubagents(conversationId ?? null, 80);
         upsertRuns(rows);
@@ -320,7 +320,7 @@ export default function SubagentDrawer({
     setLoading(true);
     setErr("");
     try {
-      if (isLocal) {
+      if (__IS_DESKTOP_TARGET__ && isLocal) {
         setRemoteOffline(false);
         const rows = await hostBridge.listBrainRuns(conversationId ?? null, 40);
         setBrainRuns(rows);
@@ -358,7 +358,7 @@ export default function SubagentDrawer({
       setLoading(true);
       setErr("");
       try {
-        if (isLocal) {
+        if (__IS_DESKTOP_TARGET__ && isLocal) {
           setRemoteOffline(false);
           const detail = await hostBridge.getSubagentDetail(runId);
           upsertRuns([detail.run]);
@@ -624,7 +624,7 @@ export default function SubagentDrawer({
     setActing(true);
     setErr("");
     try {
-      if (isLocal) {
+      if (__IS_DESKTOP_TARGET__ && isLocal) {
         await hostBridge.cancelSubagent(run.id, "用户手动取消");
       } else if (resolvedSup) {
         await supervisorsApi.cancelSubagent(resolvedSup.bot_user_id, run.id, "用户手动取消");
@@ -643,7 +643,7 @@ export default function SubagentDrawer({
     setActing(true);
     setErr("");
     try {
-      if (isLocal) {
+      if (__IS_DESKTOP_TARGET__ && isLocal) {
         await hostBridge.followupSubagent(run.id, text);
       } else if (resolvedSup) {
         await supervisorsApi.followupSubagent(resolvedSup.bot_user_id, run.id, text);
@@ -658,40 +658,44 @@ export default function SubagentDrawer({
   };
 
   const handleMergeWorktree = async (run: SubagentRunView) => {
-    if (!(await confirmDialog(`将 worktree 分支 ${run.worktree_branch ?? ""} 的改动合回主工作区？`, { okText: "合回" }))) {
-      return;
-    }
-    setActing(true);
-    setErr("");
-    setWorktreeMsg("");
-    try {
-      const res = await hostBridge.mergeWorktree(run.id);
-      if (!res.ok) {
-        setErr(res.message || "合回失败");
-      } else {
-        setWorktreeMsg(res.message || "已合回主工作区");
+    if (__IS_DESKTOP_TARGET__) {
+      if (!(await confirmDialog(`将 worktree 分支 ${run.worktree_branch ?? ""} 的改动合回主工作区？`, { okText: "合回" }))) {
+        return;
       }
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "合回失败");
-    } finally {
-      setActing(false);
+      setActing(true);
+      setErr("");
+      setWorktreeMsg("");
+      try {
+        const res = await hostBridge.mergeWorktree(run.id);
+        if (!res.ok) {
+          setErr(res.message || "合回失败");
+        } else {
+          setWorktreeMsg(res.message || "已合回主工作区");
+        }
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "合回失败");
+      } finally {
+        setActing(false);
+      }
     }
   };
 
   const handleCleanupWorktree = async (run: SubagentRunView) => {
-    if (!(await confirmDialog("确定清理该子代理的临时 worktree 目录？", { danger: true, okText: "清理" }))) {
-      return;
-    }
-    setActing(true);
-    setErr("");
-    try {
-      await hostBridge.cleanupWorktree(run.id);
-      setWorktreeMsg("worktree 已清理");
-      await loadRunDetail(run.id);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "清理失败");
-    } finally {
-      setActing(false);
+    if (__IS_DESKTOP_TARGET__) {
+      if (!(await confirmDialog("确定清理该子代理的临时 worktree 目录？", { danger: true, okText: "清理" }))) {
+        return;
+      }
+      setActing(true);
+      setErr("");
+      try {
+        await hostBridge.cleanupWorktree(run.id);
+        setWorktreeMsg("worktree 已清理");
+        await loadRunDetail(run.id);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : "清理失败");
+      } finally {
+        setActing(false);
+      }
     }
   };
 
