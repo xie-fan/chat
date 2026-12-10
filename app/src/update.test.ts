@@ -4,6 +4,7 @@ import {
   apkProgressText,
   assetFor,
   assetLabel,
+  formatUpdateNotes,
   hasInstaller,
   isApkPermissionDenied,
   isApkSignatureError,
@@ -121,5 +122,69 @@ describe("apkProgressText", () => {
   it("未知总长度 → 只报已收", () => {
     expect(apkProgressText(3 * MB, -1)).toBe("已下载 3.0 MB");
     expect(apkProgressText(0, -1)).toBe("已下载 0.0 MB");
+  });
+});
+
+describe("formatUpdateNotes", () => {
+  it("剥离 release/版本号前缀，并将长条目折叠到 detail", () => {
+    const raw = [
+      "release: v0.14.1 - 直连模型列表自动获取、本地 CLI 真实思考档位探测与热会话思考缓存修复",
+      "",
+      "- 直连模型 API（builtin_api）：支持 OpenAI 兼容 GET /models 自动获取模型列表（本机直连与远端 Owner RPC），支持 reasoning_effort 配置与下发。",
+      "- 本地 CLI（ACP CLI / Pi RPC）：自动探测并持久化各模型真实思考档位，在主管设置、模型档位、Agent 管理与直连工作台按所选模型动态联动显示。",
+      "- 本地 CLI 热会话（WarmAcpSession）：修复切换思考档位后缓存未更新导致切回原档位被跳过的问题。",
+    ].join("\n");
+    const res = formatUpdateNotes(raw, "0.14.1");
+    expect(res).toEqual({
+      summary: ["直连模型列表自动获取、本地 CLI 真实思考档位探测与热会话思考缓存修复"],
+      detail: expect.stringContaining("- 直连模型 API（builtin_api）"),
+    });
+  });
+
+  it("剥离 conventional commit 前缀与末尾版本号/PR 号", () => {
+    const raw = "fix(supervisor): 修复主管唤醒无回复问题 (v0.11.1)\n\n根因与修复：\n- 补齐 schema 字段";
+    expect(formatUpdateNotes(raw, "0.11.1")).toEqual({
+      summary: ["修复主管唤醒无回复问题"],
+      detail: "根因与修复：\n- 补齐 schema 字段",
+    });
+  });
+
+  it("优先只提取 ## 更新说明 小节，忽略工程/测试细节", () => {
+    const raw = [
+      "feat(chat): 优化消息操作栏 (#68)",
+      "",
+      "## 更新说明",
+      "- 优化消息悬浮操作栏样式，修复短消息文字换行",
+      "- 精简应用更新说明展示",
+      "",
+      "## 验证范围",
+      "- vitest 全量通过",
+    ].join("\n");
+    expect(formatUpdateNotes(raw, "0.14.2")).toEqual({
+      summary: ["优化消息悬浮操作栏样式，修复短消息文字换行", "精简应用更新说明展示"],
+      detail: "",
+    });
+  });
+
+  it("短条目直接展示，不生成多余详情折叠", () => {
+    const raw = "v0.14.2\n本次更新：\n- 优化消息操作栏\n- 修复断线重连提示";
+    expect(formatUpdateNotes(raw, "0.14.2")).toEqual({
+      summary: ["优化消息操作栏", "修复断线重连提示"],
+      detail: "",
+    });
+  });
+
+  it("超过 3 条的纯列表保留前两条摘要并折叠完整列表", () => {
+    const raw = ["- 优化 1", "- 优化 2", "- 优化 3", "- 优化 4"].join("\n");
+    expect(formatUpdateNotes(raw, "0.14.2")).toEqual({
+      summary: ["优化 1", "优化 2"],
+      detail: raw,
+    });
+  });
+
+  it("仅含版本号或空白时返回 null", () => {
+    expect(formatUpdateNotes("", "0.14.1")).toBeNull();
+    expect(formatUpdateNotes("v0.14.1\n", "0.14.1")).toBeNull();
+    expect(formatUpdateNotes("Release v0.14.1", "0.14.1")).toBeNull();
   });
 });

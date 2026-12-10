@@ -53,9 +53,12 @@ describe("悬停时间零布局位移（HS1）", () => {
     expect(cs.left).toBe("auto");
   });
 
-  it("悬停动作条仍在文档流外", () => {
+  it("悬停动作条仍在文档流外且不随短气泡宽度折行", () => {
     mountRow();
-    expect(getComputedStyle(document.querySelector(".msg-actions")!).position).toBe("absolute");
+    const cs = getComputedStyle(document.querySelector(".msg-actions")!);
+    expect(cs.position).toBe("absolute");
+    expect(cs.whiteSpace).toBe("nowrap");
+    expect(cs.width).toBe("max-content");
   });
 
   it("bubble-wrap 提供定位上下文", () => {

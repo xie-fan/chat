@@ -13,6 +13,7 @@ import {
   apkDownloadProgress,
   errText,
   fetchLatest,
+  formatUpdateNotes,
   installUpdateApk,
   isApkPermissionDenied,
   isApkSignatureError,
@@ -110,8 +111,7 @@ function ShellUpdate() {
   const names = latest?.assets.map((a) => a.name) ?? [];
   const macPackage = os === "macOS" ? assetFor(os, names) : undefined;
   const hasNew = newer && (os === "macOS" ? !!macPackage : hasInstaller(os, names));
-  // tag 说明第一行常就是版本号，不重复显示
-  const notes = latest?.notes.replace(new RegExp(`^v?${latest.version}\\s*\\n`), "").trim();
+  const formattedNotes = latest ? formatUpdateNotes(latest.notes, latest.version) : null;
 
   const checkUpdate = async () => {
     setChecking(true);
@@ -229,7 +229,25 @@ function ShellUpdate() {
         <>
           当前版本 {current}
           {latest && ` · 最新版本 ${latest.version}`}
-          {hasNew && notes && <div style={{ whiteSpace: "pre-wrap" }}>{notes}</div>}
+          {hasNew && formattedNotes && (
+            <div className={cx("update-notes")}>
+              {formattedNotes.summary.length === 1 ? (
+                <div className={cx("update-notes-summary")}>{formattedNotes.summary[0]}</div>
+              ) : (
+                <ul className={cx("update-notes-list")}>
+                  {formattedNotes.summary.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              )}
+              {formattedNotes.detail && (
+                <details className={cx("set-more update-notes-more")}>
+                  <summary>查看详情</summary>
+                  <div className={cx("update-notes-detail")}>{formattedNotes.detail}</div>
+                </details>
+              )}
+            </div>
+          )}
           {checked && !hasNew && (
             <div>{!latest ? "暂时无法获取更新信息" : newer ? "这个平台暂时没有可用的安装包" : isNewer(current, latest.version) ? "当前版本高于最新发布版本" : "已是最新版本"}</div>
           )}

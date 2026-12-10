@@ -3,10 +3,11 @@
 [release.yml](../.github/workflows/release.yml) 有两条入口，跑的是同一条链：
 
 - **合入 main（自动）**：push 动了 `app/src-tauri/tauri.conf.json` 就触发。`gate` 读出
-  version，若 `v<version>` 还没发过版，`tag` job 自动建注解标签（说明取合并 PR 的
-  标题+正文，找不到就用 commit message），同一 run 内继续发版——GITHUB_TOKEN 推的
+  version，若 `v<version>` 还没发过版，`tag` job 自动建注解标签（优先提取合并 PR / commit
+  中的 `## 更新说明` 小节，否则取标题+正文并去掉冗余的提交前缀和版本号），同一 run 内继续发版——GITHUB_TOKEN 推的
   tag 不会再触发工作流，所以必须在同一个 run 完成。version 没变（tag/Release 已存在）
   就干净跳过，不会重复发版。
+- **更新说明写法**：面向最终用户尽量简洁，1～3 条短句说明可见改动即可，不写内部类名、接口路径或测试清单；PR 正文包含工程细节时，把给用户看的说明写在 `## 更新说明` 小节下。
 - **手动推 `v*` 标签（特殊场合）**：照旧发版，标签必须等于 `v`+version，标签注解
   就是客户端看到的更新说明。
 

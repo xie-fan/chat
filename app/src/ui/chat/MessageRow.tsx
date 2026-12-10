@@ -21,7 +21,7 @@ import { discardSend, retrySend } from "../../ws";
 import Avatar from "../Avatar";
 import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
-import { CpuIcon } from "../icons";
+import { CopyIcon, CpuIcon, ForwardIcon, MoreVerticalIcon, ReplyIcon } from "../icons";
 import ChatApprovalBar from "./ChatApprovalBar";
 import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AttachmentImage from "./AttachmentImage";
@@ -116,6 +116,51 @@ export interface MessageRowProps {
 }
 
 const EMPTY_PENDING: Record<string, boolean> = {};
+
+const SUPPORTS_FOCUSGROUP =
+  typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype;
+
+function syncToolbarTabStops(bar: HTMLDivElement | null) {
+  if (!bar || SUPPORTS_FOCUSGROUP) return;
+  const btns = Array.from(bar.querySelectorAll<HTMLButtonElement>("button"));
+  if (!btns.length) return;
+  const active = btns.find((b) => b.getAttribute("tabindex") === "0") ?? btns[0];
+  for (const b of btns) b.tabIndex = b === active ? 0 : -1;
+}
+
+function handleToolbarFocusIn(e: React.FocusEvent<HTMLDivElement>) {
+  if (SUPPORTS_FOCUSGROUP) return;
+  const bar = e.currentTarget;
+  const target = e.target instanceof HTMLButtonElement ? e.target : null;
+  if (!target || !bar.contains(target)) return;
+  for (const b of bar.querySelectorAll<HTMLButtonElement>("button")) {
+    b.tabIndex = b === target ? 0 : -1;
+  }
+}
+
+function handleToolbarKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+  if (SUPPORTS_FOCUSGROUP) return;
+  const bar = e.currentTarget;
+  const btns = Array.from(bar.querySelectorAll<HTMLButtonElement>("button"));
+  if (!btns.length) return;
+  const cur = btns.indexOf(document.activeElement as HTMLButtonElement);
+  const rtl = getComputedStyle(bar).direction === "rtl";
+  let next = -1;
+  if (e.key === "ArrowRight") {
+    next = cur < 0 ? 0 : (cur + (rtl ? -1 : 1) + btns.length) % btns.length;
+  } else if (e.key === "ArrowLeft") {
+    next = cur < 0 ? btns.length - 1 : (cur + (rtl ? 1 : -1) + btns.length) % btns.length;
+  } else if (e.key === "Home") {
+    next = 0;
+  } else if (e.key === "End") {
+    next = btns.length - 1;
+  } else {
+    return;
+  }
+  e.preventDefault();
+  for (const b of btns) b.tabIndex = b === btns[next] ? 0 : -1;
+  btns[next].focus();
+}
 
 const MessageRow = memo(function MessageRow({
   m,
@@ -292,15 +337,29 @@ const MessageRow = memo(function MessageRow({
               <div className={cx("msg-sender")}>{m.sender_name}</div>
             )}
             <div className={cx("bubble-wrap")}>
-              {/* UI6：悬停显示时间 + 回复/复制/转发/更多 */}
+              {/* UI6：悬停显示时间 + 回复/复制/转发/问主管/更多 */}
               {!msMode &&
                 !FEATURE_HOVER_TOOLBAR &&
                 !isTombstone(m) &&
                 m.kind !== "supervisor_approval" && (
-                  <div className={cx("msg-actions")} data-testid="msg-hover-actions">
+                  <div
+                    ref={syncToolbarTabStops}
+                    role="toolbar"
+                    aria-label="消息操作"
+                    {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
+                    className={cx("msg-actions")}
+                    data-testid="msg-hover-actions"
+                    onFocus={handleToolbarFocusIn}
+                    onKeyDown={handleToolbarKeyDown}
+                  >
                     {canActMsg && (
-                      <button type="button" title="回复" aria-label="回复" onClick={() => onStartReply(m)}>
-                        ↩
+                      <button
+                        type="button"
+                        title="回复"
+                        aria-label="回复"
+                        onClick={() => onStartReply(m)}
+                      >
+                        <ReplyIcon />
                       </button>
                     )}
                     <button
@@ -309,7 +368,7 @@ const MessageRow = memo(function MessageRow({
                       aria-label="复制"
                       onClick={() => onCopy(m)}
                     >
-                      复制
+                      <CopyIcon />
                     </button>
                     {canForwardMsg && (
                       <button
@@ -318,34 +377,52 @@ const MessageRow = memo(function MessageRow({
                         aria-label="转发"
                         onClick={() => onForward(m)}
                       >
-                        ➦
+                        <ForwardIcon />
                       </button>
                     )}
                     {canActMsg && onAskSupervisor && (
-                      <button
-                        type="button"
-                        className={cx("ask-sup-btn")}
-                        data-testid="hover-ask-supervisor"
-                        title="问主管"
-                        aria-label="问主管"
-                        onClick={() => onAskSupervisor(m)}
-                      >
-                        问主管
-                      </button>
+                      <>
+                        <span
+                          className={cx("msg-actions-sep")}
+                          role="separator"
+                          aria-orientation="vertical"
+                        />
+                        <button
+                          type="button"
+                          className={cx("ask-sup-btn")}
+                          data-testid="hover-ask-supervisor"
+                          title="问主管"
+                          aria-label="问主管"
+                          onClick={() => onAskSupervisor(m)}
+                        >
+                          <CpuIcon size={14} />
+                          <span>问主管</span>
+                        </button>
+                      </>
                     )}
                     {itemsFor(m).length > 0 && (
-                      <button
-                        type="button"
-                        title="更多"
-                        aria-label="更多"
-                        onClick={(e) => {
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          const fromKey = e.clientX === 0 && e.clientY === 0;
-                          onOpenMenu(m, fromKey ? rect.left : e.clientX, fromKey ? rect.bottom : e.clientY);
-                        }}
-                      >
-                        ···
-                      </button>
+                      <>
+                        {canActMsg && onAskSupervisor && (
+                          <span
+                            className={cx("msg-actions-sep")}
+                            role="separator"
+                            aria-orientation="vertical"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          title="更多"
+                          aria-label="更多"
+                          aria-haspopup="menu"
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const fromKey = e.clientX === 0 && e.clientY === 0;
+                            onOpenMenu(m, fromKey ? rect.left : e.clientX, fromKey ? rect.bottom : e.clientY);
+                          }}
+                        >
+                          <MoreVerticalIcon size={15} />
+                        </button>
+                      </>
                     )}
                   </div>
                 )}

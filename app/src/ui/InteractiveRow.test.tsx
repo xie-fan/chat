@@ -379,9 +379,30 @@ describe("ChatView accessibility", () => {
     const el = await mount(<ChatView />);
     const actions = el.querySelector<HTMLElement>('[data-testid="msg-hover-actions"]')!;
     expect(actions).not.toBeNull();
+    expect(actions.getAttribute("role")).toBe("toolbar");
+    expect(actions.getAttribute("aria-label")).toBe("消息操作");
+    const buttons = Array.from(actions.querySelectorAll<HTMLButtonElement>("button"));
+    expect(buttons.length).toBeGreaterThanOrEqual(3);
+    // 所有图标按钮均使用 SVG 图标，不混用裸文「复制」或原始 Unicode 符号
+    for (const b of buttons) {
+      expect(b.querySelector("svg")).not.toBeNull();
+    }
+    expect(actions.querySelector('button[aria-label="复制"]')?.textContent?.trim()).toBe("");
+    // 工具栏方向键导航（roving tabindex）
+    await act(async () => {
+      buttons[0].focus();
+      buttons[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(buttons[1]);
+    await act(async () => {
+      buttons[1].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(buttons[buttons.length - 1]);
+
     const moreBtn = actions.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!;
     expect(moreBtn).not.toBeNull();
     expect(moreBtn.type).toBe("button");
+    expect(moreBtn.getAttribute("aria-haspopup")).toBe("menu");
 
     await activateWithKey(moreBtn, "Enter");
 

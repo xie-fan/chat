@@ -149,14 +149,16 @@
 .pf-chip b:hover { color: var(--danger-fg); }
 .bubble-wrap { position: relative; display: inline-block; max-width: 100%; }
 .msg-actions {
-  position: absolute; top: -15px; left: 6px; z-index: 20;
-  display: flex; align-items: center; gap: 1px; padding: 2px;
-  background: var(--panel); border: 1px solid var(--line);
-  border-radius: 6px; box-shadow: 0 2px 8px var(--shadow);
+  position: absolute; bottom: calc(100% - 6px); left: 4px; z-index: 20;
+  display: inline-flex; align-items: center; gap: 2px;
+  width: max-content; padding: 3px;
+  background: var(--bg-elevated); border: 1px solid var(--border-color);
+  border-radius: 10px; box-shadow: var(--shadow-md);
+  white-space: nowrap;
   opacity: 0;
   pointer-events: none;
 }
-.msg-row.mine .msg-actions { left: auto; right: 6px; }
+.msg-row.mine .msg-actions { left: auto; right: 4px; }
 .bubble-wrap:hover > .msg-actions {
   opacity: 1;
   pointer-events: auto; }
@@ -167,11 +169,74 @@
   opacity: 1;
   pointer-events: auto; }
 .msg-actions button {
-  border: none; background: transparent; cursor: pointer;
-  font-size: 13px; padding: 4px 7px; border-radius: 4px; line-height: 1.2;
+  appearance: none;
+  border: none; background: transparent; color: var(--text-secondary); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-inline-size: 28px; min-block-size: 28px; padding: 0 6px;
+  border-radius: 7px; font-family: inherit; font-size: 12px; font-weight: 500;
+  line-height: 1; white-space: nowrap; flex: 0 0 auto;
 }
-.msg-actions button:hover { background: var(--bg); }
+.msg-actions button svg {
+  width: 15px; height: 15px; flex: none; display: block;
+}
+.msg-actions button.ask-sup-btn {
+  color: var(--accent-fg); padding: 0 8px; font-weight: 500;
+}
+.msg-actions button.ask-sup-btn svg {
+  width: 14px; height: 14px;
+}
+.msg-actions-sep {
+  display: block; inline-size: 0; block-size: 14px;
+  border-inline-start: 1px solid var(--border-color);
+  margin-inline: 2px; flex: none;
+}
+@media (hover: hover) {
+  .msg-actions button:hover:not(:disabled) {
+    background: var(--bg-subtle); color: var(--text-main);
+  }
+  .msg-actions button.ask-sup-btn:hover:not(:disabled) {
+    background: var(--accent-soft); color: var(--accent-fg);
+  }
+}
+.msg-actions button:active:not(:disabled) { background: var(--bg-subtle); }
+.msg-actions button.ask-sup-btn:active:not(:disabled) { background: var(--accent-ring); }
 .msg-actions button:disabled { opacity: 0.5; cursor: default; }
+@media (prefers-reduced-motion: no-preference) {
+  .msg-actions {
+    transform: translateY(3px);
+    transition: opacity 0.14s ease-out, transform 0.14s ease-out;
+  }
+  .bubble-wrap:hover > .msg-actions,
+  .msg-actions:focus-within,
+  .msg-actions.open {
+    transform: translateY(0);
+  }
+  .msg-actions button {
+    transition: background-color 0.12s ease-out, color 0.12s ease-out, scale 0.1s ease-out;
+  }
+  .msg-actions button:active:not(:disabled) {
+    scale: 0.96;
+  }
+}
+@media (pointer: coarse) {
+  .msg-actions button {
+    min-inline-size: 36px; min-block-size: 36px;
+  }
+}
+@media (forced-colors: active) {
+  .msg-actions {
+    border-color: CanvasText;
+  }
+  .msg-actions button {
+    color: ButtonText;
+  }
+  .msg-actions button:focus-visible {
+    outline-color: Highlight;
+  }
+  .msg-actions-sep {
+    border-inline-start-color: CanvasText;
+  }
+}
 .rx-pick { font-size: 15px; }
 .bubble.deleted {
   color: var(--muted); font-style: italic;
@@ -937,11 +1002,15 @@ button.rv-item.rv-item-trigger:hover .rv-item-body {
 button.msg-file:focus-visible,
 .record-card-trigger:focus-visible,
 .rv-item-trigger:focus-visible,
-.record-more:focus-visible,
-.msg-actions button:focus-visible {
+.record-more:focus-visible {
   outline: 2px solid var(--focus-outline);
   outline-offset: 2px;
   border-radius: 4px;
+}
+.msg-actions button:focus-visible {
+  outline: 2px solid var(--focus-outline);
+  outline-offset: 2px;
+  border-radius: 7px;
 }
 .msg-row.mine .record-card-trigger:focus-visible,
 .msg-row.mine .record-more:focus-visible,
@@ -1278,14 +1347,6 @@ button.msg-file:focus-visible,
   gap: 8px;
 }
 .composer-tpl-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.msg-actions button.ask-sup-btn {
-  color: var(--accent);
-  font-weight: 600;
-}
-.msg-actions button.ask-sup-btn:hover {
   background: var(--accent-soft);
   color: var(--accent);
 }

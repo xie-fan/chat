@@ -12,6 +12,147 @@ export interface ClientLatest {
   assets: { name: string; size: number }[];
 }
 
+export interface FormattedUpdateNotes {
+  /** 默认直接展示的精简说明（1～3 条，已去除冗余版本号与 commit 前缀） */
+  summary: string[];
+  /** 原文包含详细条目或超出摘要长度时，折叠在「查看详情」里的内容 */
+  detail: string;
+}
+
+const RELEASE_SECTION_RE =
+  /^#{1,3}\s*(?:更新说明|更新内容|release\s*notes|what['’]?s\s+changed)\s*$/i;
+const MARKDOWN_HEADING_RE = /^#{1,3}\s+\S/;
+const LIST_ITEM_RE = /^\s*(?:[-*•▪▸]|\d+[.)])\s+(.+)$/;
+const COMMIT_PREFIX_RE =
+  /^(?:release|feat|fix|chore|refactor|perf|style|docs|build|ci)(?:\([^)]*\))?\s*[:：]\s*/i;
+const LEADIN_LINE_RE =
+  /^(?:本次(?:发布|更新)|更新说明|更新内容|主要改动|改动如下|根因与修复|变更说明)\s*[:：]?$/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripInlineMarkdown(s: string): string {
+  return s
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanHeadline(line: string, version?: string): string {
+  let out = line.trim().replace(/^#{1,6}\s+/, "");
+  const verPattern = version ? escapeRegExp(version) : "\\d+\\.\\d+\\.\\d+[\\w.-]*";
+  const bareVersionRe = new RegExp(`^(?:release\\s+)?v?${verPattern}$`, "i");
+  const versionPrefixRe = new RegExp(`^(?:release\\s+)?v?${verPattern}\\s*(?:[-–—:：|·]\\s*)+`, "i");
+  const trailingTagRe = new RegExp(`(?:\\s*[（(]\\s*(?:v?${verPattern}|#\\d+)\\s*[）)])+$`, "i");
+
+  if (bareVersionRe.test(out)) return "";
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(COMMIT_PREFIX_RE, "").replace(versionPrefixRe, "").trim();
+  }
+  out = out.replace(trailingTagRe, "").trim();
+  if (bareVersionRe.test(out)) return "";
+  return stripInlineMarkdown(out);
+}
+
+function extractReleaseNotesSection(text: string): string | null {
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => RELEASE_SECTION_RE.test(line.trim()));
+  if (start < 0) return null;
+  const body: string[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (MARKDOWN_HEADING_RE.test(lines[i].trim())) break;
+    body.push(lines[i]);
+  }
+  const joined = body.join("\n").trim();
+  return joined || null;
+}
+
+function truncateLine(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, maxChars - 1).join("").trimEnd()}…`;
+}
+
+/**
+ * 将 Release 原文整理成面向用户的简洁更新说明：
+ * 1. 若含 `## 更新说明` / `## Release Notes` 小节，优先只提取该小节；
+ * 2. 去掉首行重复版本号、`release: vX.Y.Z -` / `fix(...):` 等提交前缀；
+ * 3. 短条目（≤3 条且总字数 ≤110）直接展示；带详细正文的说明默认只显示摘要，其余折叠进 detail。
+ */
+export function formatUpdateNotes(raw: string, version?: string): FormattedUpdateNotes | null {
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return null;
+
+  const source = extractReleaseNotesSection(normalized) ?? normalized;
+  const rawLines = source.split("\n");
+
+  const verPattern = version ? escapeRegExp(version) : "\\d+\\.\\d+\\.\\d+[\\w.-]*";
+  const bareVersionRe = new RegExp(`^#{0,6}\\s*(?:release\\s+)?v?${verPattern}\\s*$`, "i");
+
+  let firstIdx = 0;
+  while (firstIdx < rawLines.length) {
+    const trimmed = rawLines[firstIdx].trim();
+    if (!trimmed || bareVersionRe.test(trimmed) || LEADIN_LINE_RE.test(trimmed)) {
+      firstIdx++;
+      continue;
+    }
+    break;
+  }
+  const trimmedLines = rawLines.slice(firstIdx);
+  const nonEmpty = trimmedLines.map((l) => l.trim()).filter(Boolean);
+  if (!nonEmpty.length) return null;
+
+  const isBullet = (line: string) => LIST_ITEM_RE.test(line);
+  const stripBullet = (line: string) => stripInlineMarkdown(line.replace(LIST_ITEM_RE, "$1"));
+
+  if (nonEmpty.every(isBullet)) {
+    const bullets = nonEmpty.map(stripBullet).filter(Boolean);
+    if (!bullets.length) return null;
+    const totalChars = bullets.reduce((n, b) => n + Array.from(b).length, 0);
+    if (bullets.length <= 3 && totalChars <= 110 && bullets.every((b) => Array.from(b).length <= 72)) {
+      return { summary: bullets, detail: "" };
+    }
+    return {
+      summary: bullets.slice(0, 2).map((b) => truncateLine(b, 56)),
+      detail: trimmedLines.join("\n").trim(),
+    };
+  }
+
+  const headline = cleanHeadline(nonEmpty[0], version);
+  const restLines = trimmedLines.slice(1);
+  const restText = restLines.join("\n").trim();
+
+  if (!headline) {
+    return restText ? formatUpdateNotes(restText, version) : null;
+  }
+
+  if (!restText) {
+    if (Array.from(headline).length <= 80) {
+      return { summary: [headline], detail: "" };
+    }
+    return { summary: [truncateLine(headline, 72)], detail: headline };
+  }
+
+  if (
+    !nonEmpty.some(isBullet) &&
+    nonEmpty.length <= 3 &&
+    nonEmpty.every((l) => !MARKDOWN_HEADING_RE.test(l))
+  ) {
+    const plainLines = [headline, ...nonEmpty.slice(1).map(stripInlineMarkdown)].filter(Boolean);
+    const totalChars = plainLines.reduce((n, l) => n + Array.from(l).length, 0);
+    if (totalChars <= 110 && plainLines.every((l) => Array.from(l).length <= 72)) {
+      return { summary: plainLines, detail: "" };
+    }
+  }
+
+  return {
+    summary: [truncateLine(headline, 72)],
+    detail: restText,
+  };
+}
+
 /** "1.2.10" > "1.2.9"；缺的段按 0，非数字段按 0 */
 export function isNewer(latest: string, current: string): boolean {
   const p = (v: string) => v.split(/[.+-]/).slice(0, 3).map((x) => parseInt(x, 10) || 0);

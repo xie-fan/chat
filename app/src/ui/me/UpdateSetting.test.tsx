@@ -228,6 +228,43 @@ describe("非 Android 平台不变", () => {
     expect(callsOf("download_update_apk")).toHaveLength(0);
   });
 
+  it("长更新说明默认只展示去前缀后的简洁摘要，详细内容折叠在「查看详情」内", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        ...LATEST,
+        notes: [
+          "release: v0.7.1 - 自动获取模型列表并修复思考档位缓存",
+          "",
+          "- 直连模型 API（builtin_api）：支持 OpenAI 兼容 GET /models 自动获取模型列表。",
+          "- 本地 CLI 热会话（WarmAcpSession）：修复切换思考档位后缓存未更新的问题。",
+        ].join("\n"),
+      }),
+    } as Response);
+    await renderOn(UA.windows);
+    expect(host.textContent).toContain("自动获取模型列表并修复思考档位缓存");
+    expect(host.textContent).not.toContain("release: v0.7.1 -");
+    const details = host.querySelector<HTMLDetailsElement>("details");
+    expect(details).not.toBeNull();
+    expect(details!.open).toBe(false);
+    expect(details!.querySelector("summary")?.textContent).toBe("查看详情");
+    expect(details!.textContent).toContain("WarmAcpSession");
+  });
+
+  it("简短条目式更新说明直接以列表展示，不显示多余的「查看详情」", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        ...LATEST,
+        notes: "- 优化消息操作栏图标\n- 精简更新说明展示",
+      }),
+    } as Response);
+    await renderOn(UA.windows);
+    const items = Array.from(host.querySelectorAll("ul li")).map((li) => li.textContent);
+    expect(items).toEqual(["优化消息操作栏图标", "精简更新说明展示"]);
+    expect(host.querySelector("details")).toBeNull();
+  });
+
   it("macOS 提供 DMG 手动下载而不是自动安装", async () => {
     const name = "Chat_0.7.1_universal.dmg";
     vi.mocked(fetch).mockResolvedValueOnce({

@@ -166,6 +166,7 @@ jobs:
           shopt -s inherit_errexit
           # 更新说明：优先取本 commit 关联的「已合入默认分支」的 PR（标题+正文，
           # merge_commit_sha 正好是本提交的排最前）；找不到就用完整 commit message。
+          # 若正文包含 `## 更新说明` / `## Release Notes` 小节，仅提取该小节，避免把开发验证细节带进客户端。
           # PR 内容直接经 --jq 落盘，不走表达式插值——标题里塞脚本也不会被执行。
           default_branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
           DEFAULT_BRANCH="$default_branch" gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" \
@@ -175,9 +176,57 @@ jobs:
                         | (.[0] // empty)
                         | .title + "\n\n" + (.body // ""))
                   end' \
-            | tr -d '\r' > notes.md
-          [ -s notes.md ] || git log -1 --format=%B "$SHA" | tr -d '\r' > notes.md
-          [ -s notes.md ] || echo "Release $TAG" > notes.md
+            | tr -d '\r' > raw_notes.md
+          [ -s raw_notes.md ] || git log -1 --format=%B "$SHA" | tr -d '\r' > raw_notes.md
+          python3 - "$TAG" raw_notes.md notes.md <<'PY'
+          import re, sys
+
+          tag, src_path, dst_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          ver = tag.lstrip("v")
+          raw = open(src_path, encoding="utf-8").read().replace("\r\n", "\n").strip()
+
+          section_re = re.compile(r"^#{1,3}\s*(?:更新说明|更新内容|release\s*notes|what['’]?s\s+changed)\s*$", re.I)
+          heading_re = re.compile(r"^#{1,3}\s+\S")
+          commit_prefix_re = re.compile(r"^(?:release|feat|fix|chore|refactor|perf|style|docs|build|ci)(?:\([^)]*\))?\s*[:：]\s*", re.I)
+          ver_esc = re.escape(ver)
+          bare_ver_re = re.compile(rf"^#{{0,6}}\s*(?:release\s+)?v?{ver_esc}\s*$", re.I)
+          ver_prefix_re = re.compile(rf"^(?:release\s+)?v?{ver_esc}\s*(?:[-–—:：|·]\s*)+", re.I)
+          trailing_tag_re = re.compile(rf"(?:\s*[（(]\s*(?:v?{ver_esc}|#\d+)\s*[）)])+$", re.I)
+
+          lines = raw.split("\n")
+          extracted = None
+          for i, line in enumerate(lines):
+              if section_re.match(line.strip()):
+                  body = []
+                  for nxt in lines[i + 1 :]:
+                      if heading_re.match(nxt.strip()):
+                          break
+                      body.append(nxt)
+                  candidate = "\n".join(body).strip()
+                  if candidate:
+                      extracted = candidate
+                  break
+
+          out_lines = (extracted if extracted is not None else raw).split("\n")
+          while out_lines and (not out_lines[0].strip() or bare_ver_re.match(out_lines[0].strip())):
+              out_lines.pop(0)
+          if out_lines and not re.match(r"^\s*(?:[-*•▪▸]|\d+[.)])\s+", out_lines[0]):
+              head = out_lines[0].strip()
+              for _ in range(2):
+                  head = ver_prefix_re.sub("", commit_prefix_re.sub("", head)).strip()
+              head = trailing_tag_re.sub("", head).strip()
+              if bare_ver_re.match(head):
+                  head = ""
+              if head:
+                  out_lines[0] = head
+              else:
+                  out_lines.pop(0)
+
+          text = "\n".join(out_lines).strip()
+          with open(dst_path, "w", encoding="utf-8") as f:
+              f.write((text or f"Release {tag}") + "\n")
+          PY
+          rm -f raw_notes.md
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           git tag -a --cleanup=verbatim -F notes.md "$TAG" "$SHA"
