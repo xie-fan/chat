@@ -9,7 +9,7 @@ use super::stream_buf::StreamCoalescer;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,6 +77,12 @@ pub type PendingPerms = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
 pub struct ProbedModels {
     pub default_model: Option<String>,
     pub model_options: Vec<String>,
+    #[serde(default)]
+    pub default_thinking: Option<String>,
+    #[serde(default)]
+    pub thinking_options: Vec<String>,
+    #[serde(default)]
+    pub model_thinking_options: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,6 +188,7 @@ struct Driver<W> {
     blocked_guard: BlockedToolTracker,
     turn_text: String,
     policy_violation: Option<String>,
+    latest_config_options: Option<Value>,
 }
 
 pub async fn run_prompt_task(
@@ -559,11 +566,47 @@ pub(super) async fn emit_agent_models(
             "session_id": session_id.filter(|s| !s.is_empty()),
             "default_model": models.default_model,
             "model_options": models.model_options,
+            "default_thinking": models.default_thinking,
+            "thinking_options": models.thinking_options,
+            "model_thinking_options": models.model_thinking_options,
         }))
         .await;
 }
 
+fn is_thinking_config_option(o: &Value) -> bool {
+    o["category"].as_str() == Some("thought_level")
+        || matches!(
+            o["id"].as_str(),
+            Some("reasoning_effort" | "thinking_level" | "thought_level" | "effort")
+        )
+}
+
+pub fn extract_acp_thinking_options(config_opts: &Value) -> (bool, Option<String>, Vec<String>) {
+    let Some(opt) = config_opts
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| is_thinking_config_option(o)))
+    else {
+        return (false, None, Vec::new());
+    };
+    let mut options = collect_config_option_values(&opt["options"]);
+    let cur = opt["currentValue"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref c) = cur {
+        if !options.iter().any(|x| x == c) {
+            options.insert(0, c.clone());
+        }
+    }
+    let default_thinking = cur.or_else(|| options.first().cloned());
+    (true, default_thinking, options)
+}
+
 pub fn extract_acp_model_catalog(session_res: &Value) -> ProbedModels {
+    let (has_thought_cfg, default_thinking, thinking_options) =
+        extract_acp_thinking_options(&session_res["configOptions"]);
+
     if let Some(arr) = session_res["configOptions"].as_array() {
         if let Some(opt) = arr
             .iter()
@@ -582,9 +625,18 @@ pub fn extract_acp_model_catalog(session_res: &Value) -> ProbedModels {
             }
             if !options.is_empty() {
                 let default_model = cur.or_else(|| options.first().cloned());
+                let mut model_thinking_options = BTreeMap::new();
+                if has_thought_cfg || !thinking_options.is_empty() {
+                    if let Some(ref m) = default_model {
+                        model_thinking_options.insert(m.clone(), thinking_options.clone());
+                    }
+                }
                 return ProbedModels {
                     default_model,
                     model_options: options,
+                    default_thinking,
+                    thinking_options,
+                    model_thinking_options,
                 };
             }
         }
@@ -624,9 +676,18 @@ pub fn extract_acp_model_catalog(session_res: &Value) -> ProbedModels {
     } else {
         cur.or_else(|| legacy_opts.first().cloned())
     };
+    let mut model_thinking_options = BTreeMap::new();
+    if has_thought_cfg || !thinking_options.is_empty() {
+        if let Some(ref m) = default_model {
+            model_thinking_options.insert(m.clone(), thinking_options.clone());
+        }
+    }
     ProbedModels {
         default_model,
         model_options: legacy_opts,
+        default_thinking,
+        thinking_options,
+        model_thinking_options,
     }
 }
 
@@ -824,6 +885,7 @@ where
         blocked_guard: BlockedToolTracker::new(5),
         turn_text: String::new(),
         policy_violation: None,
+        latest_config_options: None,
     };
 
     let init = drv
@@ -845,9 +907,74 @@ where
     let new_res = drv
         .call("session/new", json!({ "cwd": dir, "mcpServers": [] }))
         .await?;
-    let catalog = extract_acp_model_catalog(&new_res);
+    let mut catalog = extract_acp_model_catalog(&new_res);
 
     if let Some(sid) = new_res["sessionId"].as_str().filter(|s| !s.is_empty()) {
+        // 若 Agent 在 session/new 中暴露了 thought_level 配置项，逐模型探测各自的真实思考档位。
+        let model_cfg_id = new_res["configOptions"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|o| {
+                    o["category"].as_str() == Some("model") || o["id"].as_str() == Some("model")
+                })
+            })
+            .and_then(|o| o["id"].as_str())
+            .map(str::to_string);
+        let has_thought_cfg = new_res["configOptions"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(is_thinking_config_option));
+
+        if has_thought_cfg {
+            if let Some(ref cfg_id) = model_cfg_id {
+                let probe_start = Instant::now();
+                let mut consecutive_errors = 0usize;
+                for m in catalog.model_options.iter().take(24) {
+                    if catalog.default_model.as_deref() == Some(m.as_str()) {
+                        continue;
+                    }
+                    if probe_start.elapsed() >= Duration::from_secs(6) {
+                        break;
+                    }
+                    drv.latest_config_options = None;
+                    let set_res = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        drv.call(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": sid,
+                                "configId": cfg_id,
+                                "value": m,
+                            }),
+                        ),
+                    )
+                    .await;
+                    match set_res {
+                        Ok(Ok(val)) => {
+                            consecutive_errors = 0;
+                            let opts_val = val
+                                .get("configOptions")
+                                .filter(|v| v.is_array())
+                                .cloned()
+                                .or_else(|| drv.latest_config_options.take());
+                            if let Some(ref opts_arr) = opts_val {
+                                let (_has_t, _def_t, t_opts) =
+                                    extract_acp_thinking_options(opts_arr);
+                                catalog
+                                    .model_thinking_options
+                                    .insert(m.clone(), t_opts);
+                            }
+                        }
+                        _ => {
+                            consecutive_errors += 1;
+                            if consecutive_errors >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let cleanup_method = if caps
             .pointer("/sessionCapabilities/delete")
             .is_some_and(|v| !v.is_null() && *v != json!(false))
@@ -1072,6 +1199,7 @@ where
         blocked_guard: BlockedToolTracker::new(5),
         turn_text: String::new(),
         policy_violation: None,
+        latest_config_options: None,
     };
 
     let init = drv
@@ -1127,7 +1255,7 @@ where
     }
 
     let was_resumed = resumed.is_some();
-    let (resolved_sid, session_res) = if let Some(pair) = resumed {
+    let (resolved_sid, mut session_res) = if let Some(pair) = resumed {
         pair
     } else {
         let new_res = drv
@@ -1178,7 +1306,7 @@ where
     let _applied_thinking = apply_acp_session_preferences(
         &mut drv,
         &resolved_sid,
-        &session_res,
+        &mut session_res,
         &msg.model,
         &msg.thinking_level,
     )
@@ -1428,25 +1556,97 @@ fn extract_tool_preview(tool: &Value) -> String {
     }
     String::new()
 }
+fn is_model_config_option(o: &Value) -> bool {
+    o["category"].as_str() == Some("model") || o["id"].as_str() == Some("model")
+}
+
+/// Keeps cached `session_res["configOptions"]` in sync after `session/set_config_option`.
+/// Handles full snapshots (containing the `model` option), partial deltas (e.g. only `reasoning_effort`),
+/// and empty `{}` acknowledgements by patching `currentValue` in place.
+fn sync_config_options_after_set(
+    session_res: &mut Value,
+    updated_opts: Option<Value>,
+    cfg_id: &str,
+    new_val: &str,
+) {
+    let mut merged: Vec<Value> = match (
+        session_res.get("configOptions").and_then(Value::as_array),
+        updated_opts.and_then(|v| match v {
+            Value::Array(arr) => Some(arr),
+            _ => None,
+        }),
+    ) {
+        (Some(existing), Some(incoming)) => {
+            let incoming_full_snapshot = incoming.iter().any(|o| {
+                is_model_config_option(o) && o.get("options").and_then(Value::as_array).is_some()
+            });
+            if incoming_full_snapshot || existing.is_empty() {
+                incoming
+            } else {
+                let mut out = existing.clone();
+                for inc in incoming {
+                    let inc_id = inc["id"].as_str().unwrap_or("");
+                    if !inc_id.is_empty() {
+                        if let Some(slot) = out
+                            .iter_mut()
+                            .find(|cur| cur["id"].as_str() == Some(inc_id))
+                        {
+                            if let (Some(slot_obj), Some(inc_obj)) =
+                                (slot.as_object_mut(), inc.as_object())
+                            {
+                                for (k, v) in inc_obj {
+                                    slot_obj.insert(k.clone(), v.clone());
+                                }
+                            } else {
+                                *slot = inc;
+                            }
+                            continue;
+                        }
+                    }
+                    out.push(inc);
+                }
+                out
+            }
+        }
+        (None, Some(incoming)) => incoming,
+        (Some(existing), None) => existing.clone(),
+        (None, None) => return,
+    };
+
+    if let Some(opt) = merged.iter_mut().find(|o| {
+        o["id"].as_str() == Some(cfg_id)
+            || (cfg_id == "model" && is_model_config_option(o))
+            || (is_thinking_config_option(o)
+                && matches!(
+                    cfg_id,
+                    "reasoning_effort" | "thinking_level" | "thought_level" | "effort"
+                ))
+    }) {
+        if let Some(obj) = opt.as_object_mut() {
+            obj.insert("currentValue".into(), Value::String(new_val.to_string()));
+        }
+    }
+
+    if let Some(root) = session_res.as_object_mut() {
+        root.insert("configOptions".into(), Value::Array(merged));
+    }
+}
+
 async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
     drv: &mut Driver<W>,
     session_id: &str,
-    session_res: &Value,
+    session_res: &mut Value,
     raw_model: &str,
     raw_thinking: &str,
 ) -> Option<String> {
-    let mut config_opts = session_res.get("configOptions").cloned();
     let want_model = raw_model.trim();
 
     if !want_model.is_empty() && !pi_rpc_client::is_default_model_placeholder(want_model) {
-        let model_cfg = config_opts
-            .as_ref()
+        let model_cfg = session_res
+            .get("configOptions")
             .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter().find(|o| {
-                    o["category"].as_str() == Some("model") || o["id"].as_str() == Some("model")
-                })
-            });
+            .and_then(|arr| arr.iter().find(|o| is_model_config_option(o)))
+            .cloned();
 
         if let Some(opt) = model_cfg {
             let cfg_id = opt["id"].as_str().unwrap_or("model").to_string();
@@ -1461,6 +1661,7 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
             });
             if let Some(target_val) = matched {
                 if cur_val.as_deref() != Some(target_val.as_str()) {
+                    drv.latest_config_options = None;
                     if let Ok(resp) = drv
                         .call(
                             "session/set_config_option",
@@ -1478,9 +1679,25 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
                             &format!("{cfg_id}={target_val}"),
                         )
                         .await;
-                        if resp.get("configOptions").is_some() {
-                            config_opts = resp.get("configOptions").cloned();
-                        }
+                        let updated_opts = resp
+                            .get("configOptions")
+                            .filter(|v| v.is_array())
+                            .cloned()
+                            .or_else(|| drv.latest_config_options.take());
+                        let confirmed_model = updated_opts
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.iter().find(|o| is_model_config_option(o)))
+                            .and_then(|o| o["currentValue"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| target_val.clone());
+                        sync_config_options_after_set(
+                            session_res,
+                            updated_opts,
+                            &cfg_id,
+                            &confirmed_model,
+                        );
                     }
                 }
             }
@@ -1514,9 +1731,10 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
             });
             let cur_legacy = session_res
                 .pointer("/models/currentModelId")
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .map(str::to_string);
             if let Some(target_id) = matched {
-                if cur_legacy != Some(target_id.as_str()) {
+                if cur_legacy.as_deref() != Some(target_id.as_str()) {
                     if drv
                         .call(
                             "session/set_model",
@@ -1526,6 +1744,12 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
                         .is_ok()
                     {
                         drv.log_rpc("out", "session/set_model", &target_id).await;
+                        if let Some(models_obj) = session_res
+                            .get_mut("models")
+                            .and_then(Value::as_object_mut)
+                        {
+                            models_obj.insert("currentModelId".into(), json!(target_id));
+                        }
                     }
                 }
             }
@@ -1534,57 +1758,81 @@ async fn apply_acp_session_preferences<W: AsyncWrite + Unpin + Send>(
 
     let mut applied_thinking: Option<String> = None;
     let effort_candidates = acp_thinking_candidates(raw_thinking);
-    let effort_cfg = config_opts
-        .as_ref()
+    let effort_cfg = session_res
+        .get("configOptions")
         .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter().find(|o| {
-                o["category"].as_str() == Some("thought_level")
-                    || matches!(
-                        o["id"].as_str(),
-                        Some("reasoning_effort" | "thinking_level" | "thought_level")
-                    )
-            })
-        });
+        .and_then(|arr| arr.iter().find(|o| is_thinking_config_option(o)))
+        .cloned();
     if let Some(opt) = effort_cfg {
         let cfg_id = opt["id"].as_str().unwrap_or("reasoning_effort").to_string();
         let cur_val = opt["currentValue"].as_str().map(str::to_string);
         applied_thinking = cur_val.clone();
         if !effort_candidates.is_empty() {
             let avail = collect_config_option_values(&opt["options"]);
+            let pairs = collect_config_option_pairs(&opt["options"]);
             let chosen = effort_candidates
                 .iter()
-                .find_map(|cand| avail.iter().find(|v| v.eq_ignore_ascii_case(cand)).cloned());
+                .find_map(|cand| avail.iter().find(|v| v.eq_ignore_ascii_case(cand)).cloned())
+                .or_else(|| {
+                    effort_candidates
+                        .iter()
+                        .find_map(|cand| match_option_pair(&pairs, cand))
+                })
+                .or_else(|| {
+                    if avail.is_empty() {
+                        effort_candidates.first().cloned()
+                    } else {
+                        None
+                    }
+                });
             if let Some(target_level) = chosen {
                 if cur_val.as_deref() == Some(target_level.as_str()) {
                     applied_thinking = Some(target_level);
-                } else if let Ok(resp) = drv
-                    .call(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": cfg_id,
-                            "value": target_level,
-                        }),
-                    )
-                    .await
-                {
-                    let confirmed = resp
-                        .get("configOptions")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| {
-                            arr.iter().find(|o| o["id"].as_str() == Some(cfg_id.as_str()))
-                        })
-                        .and_then(|o| o["currentValue"].as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| target_level.clone());
-                    applied_thinking = Some(confirmed);
-                    drv.log_rpc(
-                        "out",
-                        "session/set_config_option",
-                        &format!("{cfg_id}={target_level}"),
-                    )
-                    .await;
+                } else {
+                    drv.latest_config_options = None;
+                    if let Ok(resp) = drv
+                        .call(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": session_id,
+                                "configId": cfg_id,
+                                "value": target_level,
+                            }),
+                        )
+                        .await
+                    {
+                        let updated_opts = resp
+                            .get("configOptions")
+                            .filter(|v| v.is_array())
+                            .cloned()
+                            .or_else(|| drv.latest_config_options.take());
+                        let confirmed = updated_opts
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find(|o| {
+                                    o["id"].as_str() == Some(cfg_id.as_str())
+                                        || is_thinking_config_option(o)
+                                })
+                            })
+                            .and_then(|o| o["currentValue"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| target_level.clone());
+                        sync_config_options_after_set(
+                            session_res,
+                            updated_opts,
+                            &cfg_id,
+                            &confirmed,
+                        );
+                        applied_thinking = Some(confirmed);
+                        drv.log_rpc(
+                            "out",
+                            "session/set_config_option",
+                            &format!("{cfg_id}={target_level}"),
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1641,6 +1889,7 @@ pub fn acp_thinking_candidates(raw: &str) -> Vec<String> {
     let key = raw.trim().to_ascii_lowercase();
     let values: &[&str] = match key.as_str() {
         "关" | "off" | "none" => &["none", "off", "minimal", "low"],
+        "minimal" => &["minimal", "low", "none", "off"],
         "低" | "low" => &["low", "minimal", "medium"],
         "中" | "medium" => &["medium", "high", "low"],
         "高" | "high" => &["high", "medium", "xhigh"],
@@ -1937,10 +2186,19 @@ impl<W: AsyncWrite + Unpin + Send> Driver<W> {
     }
 
     async fn on_notify(&mut self, method: &str, params: &Value) {
-        if method != "session/update" || self.suppress_chunks {
+        if method != "session/update" {
             return;
         }
         let upd = &params["update"];
+        if upd["sessionUpdate"].as_str() == Some("config_option_update") {
+            if let Some(opts) = upd.get("configOptions").filter(|v| v.is_array()) {
+                self.latest_config_options = Some(opts.clone());
+            }
+            return;
+        }
+        if self.suppress_chunks {
+            return;
+        }
         match upd["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 let text = upd
@@ -3042,6 +3300,9 @@ pub struct WarmAcpSession {
     session_id: String,
     session_res: Value,
     image_ok: bool,
+    default_model: String,
+    default_thinking: String,
+    model_default_thinking: HashMap<String, String>,
     current_model: String,
     applied_thinking: String,
     turns: u32,
@@ -3191,6 +3452,7 @@ impl WarmAcpSession {
             blocked_guard: BlockedToolTracker::new(cfg.max_blocked_tool_calls),
             turn_text: String::new(),
             policy_violation: None,
+            latest_config_options: None,
         };
 
         let init_res = tokio::time::timeout(startup_timeout, async {
@@ -3212,7 +3474,7 @@ impl WarmAcpSession {
                 .and_then(|p| p.get("image"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let new_res = drv
+            let mut new_res = drv
                 .call(
                     "session/new",
                     json!({ "cwd": cfg.cwd, "mcpServers": cfg.mcp_servers }),
@@ -3226,20 +3488,61 @@ impl WarmAcpSession {
             if cfg.supervisor_mode {
                 apply_supervisor_mode(&mut drv, &sid, &new_res).await;
             }
+            let initial_catalog = extract_acp_model_catalog(&new_res);
+            let default_model = initial_catalog.default_model.unwrap_or_default();
+            let default_thinking = initial_catalog.default_thinking.unwrap_or_default();
+            let mut model_default_thinking = HashMap::new();
+            if !default_model.is_empty() && !default_thinking.is_empty() {
+                model_default_thinking
+                    .insert(default_model.to_ascii_lowercase(), default_thinking.clone());
+            }
             let applied_thinking = apply_acp_session_preferences(
                 &mut drv,
                 &sid,
-                &new_res,
+                &mut new_res,
                 &cfg.model,
                 &cfg.thinking_level,
             )
             .await
             .unwrap_or_default();
-            Ok::<_, String>((sid, new_res, applied_thinking, image_ok))
+            let current_model = extract_acp_model_catalog(&new_res)
+                .default_model
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !cfg.model.trim().is_empty() {
+                        cfg.model.trim().to_string()
+                    } else {
+                        default_model.clone()
+                    }
+                });
+            if !current_model.is_empty() && cfg.thinking_level.trim().is_empty() && !applied_thinking.is_empty() {
+                model_default_thinking
+                    .entry(current_model.to_ascii_lowercase())
+                    .or_insert_with(|| applied_thinking.clone());
+            }
+            Ok::<_, String>((
+                sid,
+                new_res,
+                default_model,
+                default_thinking,
+                model_default_thinking,
+                current_model,
+                applied_thinking,
+                image_ok,
+            ))
         })
         .await;
 
-        let (session_id, session_res, applied_thinking, image_ok) = match init_res {
+        let (
+            session_id,
+            session_res,
+            default_model,
+            default_thinking,
+            model_default_thinking,
+            current_model,
+            applied_thinking,
+            image_ok,
+        ) = match init_res {
             Ok(Ok(tuple)) => tuple,
             Ok(Err(e)) => {
                 command::kill_child_tree(&mut child).await;
@@ -3263,7 +3566,10 @@ impl WarmAcpSession {
             session_id,
             session_res,
             image_ok,
-            current_model: cfg.model,
+            default_model,
+            default_thinking,
+            model_default_thinking,
+            current_model,
             applied_thinking,
             turns: 0,
             last_used: Instant::now(),
@@ -3326,22 +3632,52 @@ impl WarmAcpSession {
 
         let req_model = model.trim();
         let req_thinking = thinking_level.trim();
-        if (!req_model.is_empty() && req_model != self.current_model)
-            || (!req_thinking.is_empty() && !req_thinking.eq_ignore_ascii_case(&self.applied_thinking))
+        let target_model = if !req_model.is_empty() {
+            req_model
+        } else {
+            self.default_model.as_str()
+        };
+        let model_changed =
+            !target_model.is_empty() && !target_model.eq_ignore_ascii_case(&self.current_model);
+        let fallback_thinking = self
+            .model_default_thinking
+            .get(&target_model.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or(self.default_thinking.as_str());
+        let target_thinking = if !req_thinking.is_empty() {
+            req_thinking
+        } else if !model_changed
+            || self
+                .model_default_thinking
+                .contains_key(&target_model.to_ascii_lowercase())
         {
-            if let Some(actual) = apply_acp_session_preferences(
+            fallback_thinking
+        } else {
+            ""
+        };
+        let thinking_changed = !target_thinking.is_empty()
+            && !target_thinking.eq_ignore_ascii_case(&self.applied_thinking);
+
+        if model_changed || thinking_changed {
+            self.applied_thinking = apply_acp_session_preferences(
                 &mut self.drv,
                 &self.session_id,
-                &self.session_res,
-                req_model,
-                req_thinking,
+                &mut self.session_res,
+                target_model,
+                target_thinking,
             )
             .await
-            {
-                self.applied_thinking = actual;
-            }
-            if !req_model.is_empty() {
-                self.current_model = req_model.to_string();
+            .unwrap_or_default();
+            if !target_model.is_empty() {
+                self.current_model = extract_acp_model_catalog(&self.session_res)
+                    .default_model
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| target_model.to_string());
+                if req_thinking.is_empty() && !self.applied_thinking.is_empty() {
+                    self.model_default_thinking
+                        .entry(self.current_model.to_ascii_lowercase())
+                        .or_insert_with(|| self.applied_thinking.clone());
+                }
             }
         }
 
@@ -4478,5 +4814,317 @@ mod tests {
             "src.js"
         );
         assert_eq!(extract_tool_preview(&json!({})), "");
+    }
+
+    #[tokio::test]
+    async fn probe_acp_stdio_discovers_per_model_thinking_and_config_option_update() {
+        let dir = std::env::temp_dir().join(format!("acp_probe_think_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (client_read, mut agent_write) = tokio::io::duplex(32 * 1024);
+        let (mut agent_read, client_write) = tokio::io::duplex(32 * 1024);
+
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut agent_read).lines();
+
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r1["method"], "initialize");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": r1["id"],
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": { "sessionCapabilities": { "delete": {} } }
+                            }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r2["method"], "session/new");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": r2["id"],
+                            "result": {
+                                "sessionId": "probe-think-1",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "category": "model",
+                                        "currentValue": "gpt-5.3-codex",
+                                        "options": [
+                                            { "value": "gpt-5.3-codex" },
+                                            { "value": "gpt-5-mini" },
+                                            { "value": "fast-no-think" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "reasoning_effort",
+                                        "category": "thought_level",
+                                        "currentValue": "high",
+                                        "options": [
+                                            { "value": "low" },
+                                            { "value": "medium" },
+                                            { "value": "high" },
+                                            { "value": "xhigh" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Model 2: gpt-5-mini returns configOptions via session/update config_option_update notification!
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r3["method"], "session/set_config_option");
+            assert_eq!(r3["params"]["configId"], "model");
+            assert_eq!(r3["params"]["value"], "gpt-5-mini");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n{}\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "probe-think-1",
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": [
+                                        {
+                                            "id": "reasoning_effort",
+                                            "category": "thought_level",
+                                            "currentValue": "medium",
+                                            "options": [
+                                                { "value": "minimal" },
+                                                { "value": "low" },
+                                                { "value": "medium" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                        json!({ "jsonrpc": "2.0", "id": r3["id"], "result": {} })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Model 3: fast-no-think omits thought_level entirely -> explicitly recorded as empty []
+            let r4: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r4["method"], "session/set_config_option");
+            assert_eq!(r4["params"]["value"], "fast-no-think");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": r4["id"],
+                            "result": {
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "category": "model",
+                                        "currentValue": "fast-no-think",
+                                        "options": [
+                                            { "value": "gpt-5.3-codex" },
+                                            { "value": "gpt-5-mini" },
+                                            { "value": "fast-no-think" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let r5: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r5["method"], "session/delete");
+            agent_write
+                .write_all(
+                    format!("{}\n", json!({ "jsonrpc": "2.0", "id": r5["id"], "result": {} }))
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let probed = probe_acp_stdio(client_read, client_write, &dir)
+            .await
+            .unwrap();
+        assert_eq!(probed.default_model.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(probed.default_thinking.as_deref(), Some("high"));
+        assert_eq!(probed.thinking_options, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            probed.model_thinking_options.get("gpt-5.3-codex"),
+            Some(&vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string()
+            ])
+        );
+        assert_eq!(
+            probed.model_thinking_options.get("gpt-5-mini"),
+            Some(&vec![
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string()
+            ])
+        );
+        assert_eq!(
+            probed.model_thinking_options.get("fast-no-think"),
+            Some(&Vec::<String>::new())
+        );
+
+        agent_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn apply_acp_session_preferences_updates_cached_session_res_so_switch_back_is_sent() {
+        let dir = std::env::temp_dir().join(format!("acp_switch_back_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (client_read, mut agent_write) = tokio::io::duplex(32 * 1024);
+        let (mut agent_read, client_write) = tokio::io::duplex(32 * 1024);
+        let (tx, rx) = mpsc::unbounded_channel::<Option<Value>>();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(client_read).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if tx.send(Some(v)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                }
+            }
+        });
+        let (sink, _sink_rx) = mpsc::channel::<Value>(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Value>();
+        let mut drv = Driver {
+            session_id: "s-sb".into(),
+            cwd: dir.clone(),
+            policy: "ask".into(),
+            writer: client_write,
+            rx,
+            outbound_tx,
+            outbound_rx,
+            next_id: 1,
+            suppress_chunks: true,
+            startup_text: None,
+            stream: StreamCoalescer::new(),
+            plan_run_key: String::new(),
+            tool_starts: HashMap::new(),
+            tool_titles: HashMap::new(),
+            tool_terminals: Arc::new(Mutex::new(HashMap::new())),
+            last_activity: (String::new(), String::new()),
+            sink,
+            pending_perms: Arc::new(Mutex::new(HashMap::new())),
+            perm_cache: Arc::new(Mutex::new(PermissionCache::default())),
+            cancel: cancel_rx,
+            terminals: HashMap::new(),
+            supervisor_mode: true,
+            read_only_subagent: false,
+            allowed_mcp_prefix: "chat-supervisor".into(),
+            allowed_global_mcp_prefixes: Vec::new(),
+            blocked_guard: BlockedToolTracker::new(5),
+            turn_text: String::new(),
+            policy_violation: None,
+            latest_config_options: None,
+        };
+
+        let mut session_res = json!({
+            "sessionId": "sid-1",
+            "configOptions": [
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }]
+                }
+            ]
+        });
+
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut agent_read).lines();
+            let mut set_calls = Vec::new();
+            for _ in 0..2 {
+                let req: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(req["method"], "session/set_config_option");
+                set_calls.push((
+                    req["params"]["configId"].as_str().unwrap().to_string(),
+                    req["params"]["value"].as_str().unwrap().to_string(),
+                ));
+                // Return sparse response `{}` (no configOptions echoed) to prove local cache still updates!
+                agent_write
+                    .write_all(
+                        format!("{}\n", json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            set_calls
+        });
+
+        // Turn 1: high -> low
+        let t1 = apply_acp_session_preferences(&mut drv, "sid-1", &mut session_res, "", "low")
+            .await
+            .unwrap();
+        assert_eq!(t1, "low");
+        assert_eq!(session_res["configOptions"][0]["currentValue"], "low");
+
+        // Turn 2: low -> high (must NOT be skipped by stale session_res!)
+        let t2 = apply_acp_session_preferences(&mut drv, "sid-1", &mut session_res, "", "high")
+            .await
+            .unwrap();
+        assert_eq!(t2, "high");
+        assert_eq!(session_res["configOptions"][0]["currentValue"], "high");
+
+        let calls = agent_task.await.unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("reasoning_effort".to_string(), "low".to_string()),
+                ("reasoning_effort".to_string(), "high".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

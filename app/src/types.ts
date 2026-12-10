@@ -1084,6 +1084,11 @@ export type SupervisorLocalConfigPatch = Partial<
   api_max_steps?: number | null;
 };
 
+export interface DirectApiModelsResult {
+  models: string[];
+  default_model?: string | null;
+}
+
 export interface LocalAgent {
   id: string;
   preset: string;
@@ -1096,6 +1101,14 @@ export interface LocalAgent {
   has_env_secrets?: boolean;
   default_model?: string | null;
   model_options: string[];
+  /** CLI 探测到的默认思考档位 */
+  default_thinking?: string | null;
+  /** CLI 探测到的可用思考档位（Agent 级默认） */
+  thinking_options?: string[];
+  /** CLI 探测到的按模型区分的真实思考档位映射（空数组表示该模型不支持调节思考） */
+  model_thinking_options?: Record<string, string[]>;
+  /** 是否已完成过思考档位探测（避免未暴露思考选项的旧 CLI 重复自动探测） */
+  thinking_probed?: boolean;
   supports_mcp: boolean;
   supports_supervisor: boolean;
   created_at: string;

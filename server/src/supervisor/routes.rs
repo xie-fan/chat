@@ -28,6 +28,10 @@ pub fn router() -> Router<SharedState> {
             get(host_get_local_config).put(host_set_local_config),
         )
         .route(
+            "/acp/hosts/{host_id}/direct-api/models",
+            post(host_list_direct_api_models),
+        )
+        .route(
             "/acp/hosts/{host_id}/operations/{op_id}",
             get(host_get_operation),
         )
@@ -1217,6 +1221,21 @@ async fn host_set_local_config(
         return Err(AppError::bad_request("config payload must be a JSON object"));
     }
     owner_host_rpc(&st, &headers, host_id, "host_set_supervisor_config", body).await
+}
+
+async fn host_list_direct_api_models(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(host_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    owner_host_rpc(
+        &st,
+        &headers,
+        host_id,
+        "host_list_direct_api_models",
+        json!({}),
+    )
+    .await
 }
 
 async fn host_get_operation(

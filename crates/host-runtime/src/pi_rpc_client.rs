@@ -6,7 +6,7 @@ use super::permission::{self, PermissionCache};
 use super::stream_buf::{BlockKind, StreamCoalescer};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -293,7 +293,7 @@ where
             .ok()
             .filter(|r| r["success"].as_bool() == Some(true));
         if let Some(ref mr) = models_resp {
-            let catalog = extract_pi_model_catalog(&state_resp["data"], &mr["data"]["models"]);
+            let catalog = extract_pi_model_catalog(&state_resp["data"], &mr["data"]["models"], None);
             emit_agent_models(
                 &drv.sink,
                 msg.agent.id.as_deref(),
@@ -558,6 +558,14 @@ where
         .await
         .unwrap_or(Value::Null);
     let models_resp = drv.call(json!({ "type": "get_available_models" })).await?;
+    let levels_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        drv.call(json!({ "type": "get_available_thinking_levels" })),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|r| r["success"].as_bool() == Some(true));
     drop(drv.writer);
     if models_resp["success"].as_bool() != Some(true) {
         let err = models_resp["error"]
@@ -569,11 +577,17 @@ where
     Ok(extract_pi_model_catalog(
         &state_resp["data"],
         &models_resp["data"]["models"],
+        levels_resp.as_ref().map(|r| &r["data"]["levels"]),
     ))
 }
 
-pub(super) fn extract_pi_model_catalog(state_data: &Value, models: &Value) -> ProbedModels {
+pub(super) fn extract_pi_model_catalog(
+    state_data: &Value,
+    models: &Value,
+    levels: Option<&Value>,
+) -> ProbedModels {
     let mut opts = Vec::new();
+    let mut reasoning_flags: Vec<(String, bool)> = Vec::new();
     if let Some(arr) = models.as_array() {
         for m in arr {
             let provider = m["provider"].as_str().unwrap_or("").trim();
@@ -587,7 +601,10 @@ pub(super) fn extract_pi_model_catalog(state_data: &Value, models: &Value) -> Pr
                 format!("{provider}/{id}")
             };
             if !opts.iter().any(|x| x == &full) {
-                opts.push(full);
+                opts.push(full.clone());
+            }
+            if let Some(r) = m["reasoning"].as_bool() {
+                reasoning_flags.push((full, r));
             }
         }
     }
@@ -620,9 +637,57 @@ pub(super) fn extract_pi_model_catalog(state_data: &Value, models: &Value) -> Pr
     } else {
         cur.or_else(|| opts.first().cloned())
     };
+
+    let mut thinking_options: Vec<String> = levels
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut out = Vec::new();
+            for v in arr {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !out.iter().any(|x| x == s) {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    let cur_thinking = state_data["thinkingLevel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if !thinking_options.is_empty() {
+        if let Some(ref ct) = cur_thinking {
+            if !thinking_options.iter().any(|x| x == ct) {
+                thinking_options.insert(0, ct.clone());
+            }
+        }
+    }
+    let default_thinking = cur_thinking.or_else(|| thinking_options.first().cloned());
+
+    let mut model_thinking_options = BTreeMap::new();
+    for (full, supports_reasoning) in reasoning_flags {
+        if !supports_reasoning {
+            model_thinking_options.insert(full, Vec::new());
+        } else if !thinking_options.is_empty() {
+            model_thinking_options.insert(full, thinking_options.clone());
+        }
+    }
+    if !thinking_options.is_empty() {
+        if let Some(ref dm) = default_model {
+            model_thinking_options
+                .entry(dm.clone())
+                .or_insert_with(|| thinking_options.clone());
+        }
+    }
+
     ProbedModels {
         default_model,
         model_options: opts,
+        default_thinking,
+        thinking_options,
+        model_thinking_options,
     }
 }
 
@@ -2665,5 +2730,106 @@ mod tests {
         assert_eq!(clean_cache.get(&key), None);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn probe_stdio_extracts_thinking_levels_and_non_reasoning_models() {
+        let (client_read, mut agent_write) = tokio::io::duplex(32 * 1024);
+        let (mut agent_read, client_write) = tokio::io::duplex(32 * 1024);
+
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut agent_read).lines();
+
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r1["type"], "get_state");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "id": r1["id"],
+                            "type": "response",
+                            "command": "get_state",
+                            "success": true,
+                            "data": {
+                                "model": { "provider": "openai", "id": "gpt-5" },
+                                "thinkingLevel": "medium"
+                            }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r2["type"], "get_available_models");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "id": r2["id"],
+                            "type": "response",
+                            "command": "get_available_models",
+                            "success": true,
+                            "data": {
+                                "models": [
+                                    { "provider": "openai", "id": "gpt-5", "reasoning": true },
+                                    { "provider": "openai", "id": "gpt-4o-mini", "reasoning": false }
+                                ]
+                            }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let r3: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r3["type"], "get_available_thinking_levels");
+            agent_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "id": r3["id"],
+                            "type": "response",
+                            "command": "get_available_thinking_levels",
+                            "success": true,
+                            "data": { "levels": ["off", "low", "medium", "high", "xhigh"] }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let probed = probe_stdio(client_read, client_write).await.unwrap();
+        assert_eq!(probed.default_model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(probed.default_thinking.as_deref(), Some("medium"));
+        assert_eq!(
+            probed.thinking_options,
+            vec!["off", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            probed.model_thinking_options.get("openai/gpt-5"),
+            Some(&vec![
+                "off".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string()
+            ])
+        );
+        assert_eq!(
+            probed.model_thinking_options.get("openai/gpt-4o-mini"),
+            Some(&Vec::<String>::new())
+        );
+        agent_task.await.unwrap();
     }
 }

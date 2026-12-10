@@ -5558,6 +5558,126 @@ rl.on('line', (line) => {
     }
 
     #[tokio::test]
+    async fn warm_pool_switches_thinking_back_to_initial_value_and_resets_after_ai_context_override() {
+        if !node_available() {
+            return;
+        }
+        let (dir, eng) = temp_engine("warm-think-switch");
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let turn = 0;
+let thinking = 'high';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: {
+        sessionId: 'warm-ts-' + process.pid,
+        configOptions: [{
+          id: 'reasoning_effort', category: 'thought_level', currentValue: thinking,
+          options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }]
+        }]
+      }
+    }));
+  } else if (msg.method === 'session/set_config_option') {
+    if (msg.params.configId === 'reasoning_effort') {
+      thinking = msg.params.value;
+    }
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/prompt') {
+    turn += 1;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'turn=' + turn + ',thinking=' + thinking + ',pid=' + process.pid }
+        }
+      }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+  }
+});
+"#;
+        let cmd = write_fake_acp_script(&dir, "fake_warm_think_switch.js", script);
+        eng.store
+            .upsert_agent(&LocalAgent {
+                id: "ag-sup".into(),
+                preset: "custom".into(),
+                name: "FakeSup".into(),
+                cmd,
+                supports_mcp: true,
+                supports_supervisor: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.agent_id = Some("ag-sup".into());
+        cfg.thinking_level = String::new();
+        eng.store.set_config(&cfg).unwrap();
+
+        let mk_req = |id: &str, override_think: Option<&str>| WakeupRequest {
+            conversation_id: "c-warm-ts".into(),
+            conv_type: "dm".into(),
+            trigger_kind: "chat_message".into(),
+            source_client_msg_id: id.into(),
+            source_server_msg_id: Some(format!("s-{id}")),
+            requester_user_id: "u1".into(),
+            requester_name: "Alice".into(),
+            requester_host_role: Some("owner".into()),
+            content: id.into(),
+            ai_context: override_think.map(|t| crate::tools::AiContext {
+                thinking_level: Some(t.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Turn 1: default ("high")
+        let r1 = eng.run_wakeup(mk_req("cm-1", None)).await.unwrap();
+        assert!(!r1.resumed);
+        assert!(r1.final_text.as_deref().unwrap().contains("thinking=high"), "r1={:?}", r1.final_text);
+
+        // Turn 2: ai_context override -> "low"
+        let r2 = eng.run_wakeup(mk_req("cm-2", Some("low"))).await.unwrap();
+        assert!(r2.resumed);
+        assert!(r2.final_text.as_deref().unwrap().contains("thinking=low"), "r2={:?}", r2.final_text);
+        assert_eq!(r2.thinking_actual, "low");
+
+        // Turn 3: empty thinking_level -> MUST reset live process back to "high"!
+        let r3 = eng.run_wakeup(mk_req("cm-3", None)).await.unwrap();
+        assert!(r3.resumed);
+        assert!(
+            r3.final_text.as_deref().unwrap().contains("thinking=high"),
+            "empty req_thinking must restore initial CLI default high, got: {:?}",
+            r3.final_text
+        );
+        assert_eq!(r3.thinking_actual, "high");
+
+        // Turn 4: explicit "low" -> Turn 5: explicit "high" (must NOT be skipped by stale cache!)
+        let r4 = eng.run_wakeup(mk_req("cm-4", Some("low"))).await.unwrap();
+        assert!(r4.resumed);
+        assert!(r4.final_text.as_deref().unwrap().contains("thinking=low"), "r4={:?}", r4.final_text);
+
+        let r5 = eng.run_wakeup(mk_req("cm-5", Some("high"))).await.unwrap();
+        assert!(r5.resumed);
+        assert!(
+            r5.final_text.as_deref().unwrap().contains("thinking=high"),
+            "switching back from low to initial value high must actually dispatch set_config_option, got: {:?}",
+            r5.final_text
+        );
+        assert_eq!(r5.thinking_actual, "high");
+
+        eng.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn graded_mcp_guard_recovers_single_block_and_aborts_after_threshold_and_blocks_fs() {
         if !node_available() {
             return;
@@ -7476,6 +7596,7 @@ rl.on('line', (line) => {
             supports_supervisor: true,
             created_at: String::new(),
             updated_at: String::new(),
+            ..Default::default()
         };
         store.upsert_agent(&ag).unwrap();
         let mut cfg = store.config().unwrap();

@@ -7,8 +7,9 @@
 
 use crate::context_store::{sha256_hex, CompactionPolicy, ContextStore, NoopCompactionPolicy};
 use crate::llm_provider::{
-    LlmFinishReason, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
-    LlmToolCall, LlmToolDefinition, OpenAiCompatibleProvider, OpenAiProviderConfig,
+    normalize_openai_reasoning_effort, LlmFinishReason, LlmMessage, LlmProvider, LlmRequest,
+    LlmResponse, LlmStreamEvent, LlmToolCall, LlmToolDefinition, OpenAiCompatibleProvider,
+    OpenAiProviderConfig,
 };
 use crate::mcp_bridge::{
     canonical_name, supervisor_tool_definitions, supervisor_tool_path, BlockedToolTracker,
@@ -128,6 +129,18 @@ fn finalize_aborted_tool_batch(
         .map(|_| ())
 }
 
+fn is_reasoning_effort_downgraded(requested: &str, actual: &str) -> bool {
+    let req_key = requested.trim().to_ascii_lowercase();
+    let canonical_req = match req_key.as_str() {
+        "关" | "off" | "none" => "none",
+        "低" | "low" => "low",
+        "中" | "medium" => "medium",
+        "高" | "high" => "high",
+        other => other,
+    };
+    !canonical_req.is_empty() && !actual.is_empty() && !canonical_req.eq_ignore_ascii_case(actual)
+}
+
 /// Embedded ReAct driver for `driver_kind = "builtin_api"`.
 pub struct DirectApiDriver {
     tools: Arc<LocalToolExecutor>,
@@ -226,6 +239,25 @@ impl SupervisorDriver for DirectApiDriver {
             let turn_index = context_store.next_turn_index(&input.conversation_id, epoch.epoch)?;
             let resumed = !epoch.is_new && turn_index > 1;
 
+            let thinking_requested = input.config.thinking_level.trim().to_string();
+            let reasoning_effort = normalize_openai_reasoning_effort(&thinking_requested);
+            let thinking_actual = reasoning_effort.clone().unwrap_or_default();
+
+            if !thinking_requested.is_empty() || !thinking_actual.is_empty() {
+                let downgraded =
+                    is_reasoning_effort_downgraded(&thinking_requested, &thinking_actual);
+                let _ = event_sink
+                    .send(json!({
+                        "type": "session_update",
+                        "session_id": input.brain_run_id,
+                        "kind": "thinking_applied",
+                        "requested": thinking_requested,
+                        "actual": thinking_actual,
+                        "downgraded": downgraded,
+                    }))
+                    .await;
+            }
+
             let _ = event_sink
                 .send(json!({
                     "type": "session_update",
@@ -261,7 +293,6 @@ impl SupervisorDriver for DirectApiDriver {
             let brain_run_id = input.brain_run_id.clone();
             let conversation_id = input.conversation_id.clone();
             let tool_ctx = input.tool_ctx.clone();
-            let thinking_requested = input.config.thinking_level.clone();
 
             let loop_fut = async move {
                 let mut blocked_guard =
@@ -273,7 +304,7 @@ impl SupervisorDriver for DirectApiDriver {
                             resumed,
                             model: model.clone(),
                             thinking_requested: thinking_requested.clone(),
-                            thinking_actual: String::new(),
+                            thinking_actual: thinking_actual.clone(),
                             blocked_tools: blocked_guard.into_blocked_tools(),
                             cancelled: true,
                         });
@@ -286,6 +317,7 @@ impl SupervisorDriver for DirectApiDriver {
                         tools: tool_defs.clone(),
                         temperature: None,
                         max_tokens: None,
+                        reasoning_effort: reasoning_effort.clone(),
                     };
 
                     let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(128);
@@ -345,7 +377,7 @@ impl SupervisorDriver for DirectApiDriver {
                             resumed,
                             model: model.clone(),
                             thinking_requested: thinking_requested.clone(),
-                            thinking_actual: String::new(),
+                            thinking_actual: thinking_actual.clone(),
                             blocked_tools: blocked_guard.into_blocked_tools(),
                             cancelled: true,
                         });
@@ -382,7 +414,7 @@ impl SupervisorDriver for DirectApiDriver {
                             resumed,
                             model: model.clone(),
                             thinking_requested: thinking_requested.clone(),
-                            thinking_actual: String::new(),
+                            thinking_actual: thinking_actual.clone(),
                             blocked_tools: blocked_guard.into_blocked_tools(),
                             cancelled: false,
                         });
@@ -417,7 +449,7 @@ impl SupervisorDriver for DirectApiDriver {
                                 resumed,
                                 model: model.clone(),
                                 thinking_requested: thinking_requested.clone(),
-                                thinking_actual: String::new(),
+                                thinking_actual: thinking_actual.clone(),
                                 blocked_tools: blocked_guard.into_blocked_tools(),
                                 cancelled: true,
                             });
@@ -1830,6 +1862,119 @@ mod tests {
                 .iter()
                 .any(|m| m.tool_call_id.as_deref() == Some("tc_ok_1")),
             "subsequent turn must include persisted tc_ok_1 tool result so model will not re-submit"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_api_driver_forwards_reasoning_effort_handles_ai_context_and_downgrade() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let mut cfg = SupervisorLocalConfig::default();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.model = "o3".into();
+        cfg.thinking_level = String::new();
+        store.set_config(&cfg).unwrap();
+
+        let engine = SupervisorEngine::new(store.clone());
+        let activities: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let act_clone = activities.clone();
+        engine.set_bridge(crate::supervisor_engine::EngineBridge {
+            on_remote_activity: Some(Arc::new(move |ev| {
+                act_clone.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        });
+
+        let ok_resp = |text: &str| {
+            Ok(LlmResponse {
+                text: text.into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some(LlmFinishReason::Stop),
+                usage: None,
+            })
+        };
+        let mock = Arc::new(MockLlmProvider::new(vec![
+            ok_resp("r1"),
+            ok_resp("r2"),
+            ok_resp("r3"),
+            ok_resp("r4"),
+        ]));
+        let ctx_store = Arc::new(ContextStore::new(store.clone()));
+        let direct = Arc::new(
+            DirectApiDriver::new(engine.tools(), ctx_store).with_provider(mock.clone()),
+        );
+        engine.set_direct_driver(direct);
+
+        // 1. Default empty thinking_level omits `reasoning_effort`.
+        let r1 = engine
+            .run_wakeup(make_wakeup("conv-think-1", "默认思考"))
+            .await
+            .unwrap();
+        assert_eq!(r1.thinking_requested, "");
+        assert_eq!(r1.thinking_actual, "");
+
+        // 2. Per-turn ai_context.thinking_level overrides default empty config.
+        let mut w2 = make_wakeup("conv-think-2", "单轮指定 medium");
+        w2.ai_context = Some(crate::tools::AiContext {
+            thinking_level: Some("medium".into()),
+            ..Default::default()
+        });
+        let r2 = engine.run_wakeup(w2).await.unwrap();
+        assert_eq!(r2.thinking_requested, "medium");
+        assert_eq!(r2.thinking_actual, "medium");
+
+        // 3. Supervisor local config thinking_level ("high") forwards reasoning_effort="high".
+        cfg.thinking_level = "high".into();
+        store.set_config(&cfg).unwrap();
+        let r3 = engine
+            .run_wakeup(make_wakeup("conv-think-3", "配置 high"))
+            .await
+            .unwrap();
+        assert_eq!(r3.thinking_requested, "high");
+        assert_eq!(r3.thinking_actual, "high");
+
+        // 4. Non-OpenAI alias "max" maps to standard "xhigh" and emits downgrade notice.
+        cfg.thinking_level = "max".into();
+        store.set_config(&cfg).unwrap();
+        let r4 = engine
+            .run_wakeup(make_wakeup("conv-think-4", "配置 max"))
+            .await
+            .unwrap();
+        assert_eq!(r4.thinking_requested, "max");
+        assert_eq!(r4.thinking_actual, "xhigh");
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].reasoning_effort, None);
+        assert!(OpenAiCompatibleProvider::build_request_body(&reqs[0])
+            .get("reasoning_effort")
+            .is_none());
+        assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            OpenAiCompatibleProvider::build_request_body(&reqs[1])["reasoning_effort"],
+            json!("medium")
+        );
+        assert_eq!(reqs[2].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(reqs[3].reasoning_effort.as_deref(), Some("xhigh"));
+
+        let frames = activities.lock().unwrap().clone();
+        assert!(
+            frames.iter().any(|f| {
+                f["type"] == "supervisor_activity"
+                    && f["thinking_requested"] == "high"
+                    && f["thinking_actual"] == "high"
+            }),
+            "expected activity carrying high thinking metadata, got: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| {
+                f["type"] == "supervisor_activity"
+                    && f["phase"] == "notice"
+                    && f["thinking_requested"] == "max"
+                    && f["thinking_actual"] == "xhigh"
+            }),
+            "expected downgrade notice for max -> xhigh, got: {frames:?}"
         );
     }
 }

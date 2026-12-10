@@ -1693,3 +1693,15 @@ button.sup-diff-ln.is-quoteable:hover {
 .sup-diff-row.is-highlight .sup-diff-ln {
   color: var(--text-main);
 }
+.sup-field-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted, var(--muted));
+  word-break: break-word;
+}
+.sup-field-err {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--danger-fg);
+  word-break: break-word;
+}

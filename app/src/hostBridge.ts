@@ -14,6 +14,7 @@ import type {
   BrainEventView,
   BrainRunDetailView,
   BrainRunView,
+  DirectApiModelsResult,
   DirectSessionView,
   HostPairStatus,
   IdentityProfileBinding,
@@ -66,7 +67,9 @@ export interface ProbedAgentResult {
   installable?: boolean;
   default_model?: string | null;
   models: string[];
+  default_thinking?: string | null;
   thinking_options?: string[];
+  model_thinking_options?: Record<string, string[]>;
   error?: string | null;
 }
 
@@ -242,6 +245,11 @@ const desktopHostBridge = {
     invoke<SupervisorConfigCasResult>("host_compare_and_swap_supervisor_config", {
       expectedVersion,
       config,
+    }),
+  listDirectApiModels: (args?: { apiBaseUrl?: string; apiKey?: string }) =>
+    invoke<DirectApiModelsResult>("host_list_direct_api_models", {
+      apiBaseUrl: args?.apiBaseUrl ?? null,
+      apiKey: args?.apiKey ?? null,
     }),
 
   listSchedules: (conversationId?: string) =>
@@ -453,6 +461,13 @@ export function createHostControl(target: HostControlTarget) {
       useLocal
         ? hostBridge.setSupervisorConfig(config as SupervisorLocalConfig)
         : hostControlApi.setSupervisorConfig(hostId, config),
+    listDirectApiModels: (args?: {
+      apiBaseUrl?: string;
+      apiKey?: string;
+    }): Promise<DirectApiModelsResult> =>
+      useLocal
+        ? hostBridge.listDirectApiModels(args)
+        : hostControlApi.listDirectApiModels(hostId),
 
     listAgents: (): Promise<LocalAgent[]> =>
       useLocal ? hostBridge.listAgents() : hostControlApi.listAgents(hostId),

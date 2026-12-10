@@ -24,9 +24,10 @@ import {
 } from "../icons";
 import { confirmDialog } from "../Modal";
 import {
+  formatThinkingOptionLabel,
   isPiPreset,
   presetMeta,
-  THINKING_LEVEL_OPTIONS,
+  resolveAgentThinkingOptions,
 } from "../supervisor/supervisorMeta";
 import {
   AcpTurnItem,
@@ -320,6 +321,15 @@ export default function AcpWorkspaceView() {
       ].filter(Boolean),
     ),
   );
+  const thinkingCatalog = resolveAgentThinkingOptions(activeAgent, modelOverride);
+  const thinkingSelectOptions = thinkingCatalog.unsupportedForModel
+    ? []
+    : thinkingLevel && !thinkingCatalog.options.some((o) => o.value === thinkingLevel)
+      ? [
+          ...thinkingCatalog.options,
+          { value: thinkingLevel, label: formatThinkingOptionLabel(thinkingLevel) },
+        ]
+      : thinkingCatalog.options;
 
   return (
     <div className={cx("acp-shell")} data-drawer-host="" data-testid="acp-local-workspace">
@@ -630,14 +640,19 @@ export default function AcpWorkspaceView() {
                 <select
                   id={`${idPrefix}-think`}
                   className={cx("acp-select")}
-                  value={thinkingLevel}
+                  disabled={thinkingCatalog.unsupportedForModel}
+                  value={thinkingCatalog.unsupportedForModel ? "" : thinkingLevel}
                   onChange={(e) => setThinkingLevel(e.target.value)}
                 >
-                  {THINKING_LEVEL_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      思考: {opt.label}
-                    </option>
-                  ))}
+                  {thinkingCatalog.unsupportedForModel ? (
+                    <option value="">思考: 当前模型不支持</option>
+                  ) : (
+                    thinkingSelectOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        思考: {opt.label}
+                      </option>
+                    ))
+                  )}
                 </select>
 
                 <label htmlFor={`${idPrefix}-perm`} className={cx("visually-hidden")}>

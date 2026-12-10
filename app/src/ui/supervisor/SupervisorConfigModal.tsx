@@ -34,9 +34,12 @@ import DirPickerModal from "./DirPickerModal";
 import IdentityProfileBinder from "./IdentityProfileBinder";
 import ModelProfileManager, { type ModelProfileDraft } from "./ModelProfileManager";
 import {
+  DIRECT_API_THINKING_LEVEL_OPTIONS,
   driverKindLabel,
+  hasProbedThinking,
   isPiPreset,
-  THINKING_LEVEL_OPTIONS,
+  mergeProbedAgentMetadata,
+  resolveAgentThinkingOptions,
 } from "./supervisorMeta";
 import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "../useLightDismissDialog";
 
@@ -79,11 +82,15 @@ const DEFAULT_LOCAL_CFG: SupervisorLocalConfig = {
 };
 
 function normalizeLocalConfig(cfg: Partial<SupervisorLocalConfig>): SupervisorLocalConfig {
+  const driverKind: SupervisorDriverKind =
+    cfg.driver_kind === "builtin_api" ? "builtin_api" : "acp_cli";
   return {
-    driver_kind: cfg.driver_kind === "builtin_api" ? "builtin_api" : "acp_cli",
+    driver_kind: driverKind,
     agent_id: cfg.agent_id ?? null,
     model: cfg.model ?? "",
-    thinking_level: cfg.thinking_level ?? DEFAULT_LOCAL_CFG.thinking_level,
+    thinking_level:
+      cfg.thinking_level ??
+      (driverKind === "builtin_api" ? "" : DEFAULT_LOCAL_CFG.thinking_level),
     profile_md: cfg.profile_md ?? "",
     allowed_global_mcp_prefixes: Array.isArray(cfg.allowed_global_mcp_prefixes)
       ? [...cfg.allowed_global_mcp_prefixes]
@@ -114,6 +121,15 @@ function normalizeLocalConfig(cfg: Partial<SupervisorLocalConfig>): SupervisorLo
         ? Math.max(0, Math.floor(cfg.config_version))
         : 0,
   };
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 function formatLocalConfigSummary(cfg: SupervisorLocalConfig): string {
@@ -239,6 +255,10 @@ export default function SupervisorConfigModal({
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [supModelCustom, setSupModelCustom] = useState(false);
   const [supThinkCustom, setSupThinkCustom] = useState(false);
+  const [probingCliAgentId, setProbingCliAgentId] = useState<string | null>(null);
+  const [cliProbeError, setCliProbeError] = useState("");
+  const probedCliAgentsRef = useRef<Set<string>>(new Set());
+  const cliProbeSeqRef = useRef(0);
 
   // ---- Server-side routing / identity fields ----
   const [username, setUsername] = useState(
@@ -270,6 +290,32 @@ export default function SupervisorConfigModal({
   const [localCfgLoaded, setLocalCfgLoaded] = useState(false);
   const persistedLocalCfgRef = useRef<SupervisorLocalConfig | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [apiModels, setApiModels] = useState<string[]>([]);
+  const [apiEnvModel, setApiEnvModel] = useState<string | null>(null);
+  const [apiModelsLoading, setApiModelsLoading] = useState(false);
+  const [apiModelsError, setApiModelsError] = useState("");
+  const [apiModelsFetched, setApiModelsFetched] = useState(false);
+  const [apiModelCustom, setApiModelCustom] = useState(false);
+  const apiModelsFetchSeqRef = useRef(0);
+  const lastAutoFetchKeyRef = useRef<string | null>(null);
+  const apiModelsEndpointKeyRef = useRef<string | null>(null);
+  const apiModelsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const apiModelInputRef = useRef<HTMLInputElement | null>(null);
+  const apiModelSelectRef = useRef<HTMLSelectElement | null>(null);
+  const apiModelCustomInputRef = useRef<HTMLInputElement | null>(null);
+  const restoreApiModelFocusRef = useRef<"select" | "custom" | null>(null);
+  const mountedRef = useRef(true);
+  const localCfgModelRef = useRef(localCfg.model);
+  localCfgModelRef.current = localCfg.model;
+  const localCfgApiRef = useRef({
+    baseUrl: localCfg.api_base_url ?? "",
+    apiKey: localCfg.api_key ?? "",
+  });
+  localCfgApiRef.current = {
+    baseUrl: localCfg.api_base_url ?? "",
+    apiKey: localCfg.api_key ?? "",
+  };
   const [loadedLocalCfg, setLoadedLocalCfg] = useState<SupervisorLocalConfig | null>(null);
   const [localCfgState, setLocalCfgState] = useState<"idle" | "loading" | "loaded" | "error">(
     "idle",
@@ -322,6 +368,8 @@ export default function SupervisorConfigModal({
   const loadLocalData = useCallback(async () => {
     const reqSeq = ++loadSeqRef.current;
     const reqHostId = host.id;
+    lastAutoFetchKeyRef.current = null;
+    probedCliAgentsRef.current.clear();
     if (!canManageHost) {
       setLocalCfgState("idle");
       setLoadedLocalCfg(null);
@@ -427,6 +475,304 @@ export default function SupervisorConfigModal({
     void loadRemoteSummary();
   }, [loadRemoteSummary]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      apiModelsFetchSeqRef.current += 1;
+      if (apiModelsTimerRef.current !== null) {
+        clearTimeout(apiModelsTimerRef.current);
+        apiModelsTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    apiModelsFetchSeqRef.current += 1;
+    cliProbeSeqRef.current += 1;
+    lastAutoFetchKeyRef.current = null;
+    apiModelsEndpointKeyRef.current = null;
+    probedCliAgentsRef.current.clear();
+    if (apiModelsTimerRef.current !== null) {
+      clearTimeout(apiModelsTimerRef.current);
+      apiModelsTimerRef.current = null;
+    }
+    setApiModels([]);
+    setApiEnvModel(null);
+    setApiModelsLoading(false);
+    setApiModelsError("");
+    setApiModelsFetched(false);
+    setApiModelCustom(false);
+    setProbingCliAgentId(null);
+    setCliProbeError("");
+  }, [host.id]);
+
+  const handleProbeCliAgent = useCallback(
+    async (ag: LocalAgent, opts?: { manual?: boolean }) => {
+      if (!canManageHost) return;
+      const key = `${host.id}|${ag.id}`;
+      if (!opts?.manual && probedCliAgentsRef.current.has(key)) return;
+      probedCliAgentsRef.current.add(key);
+
+      const seq = ++cliProbeSeqRef.current;
+      const reqHostId = host.id;
+      setProbingCliAgentId(ag.id);
+      setCliProbeError("");
+      try {
+        const probed = await hostControl.probeAgent({
+          agentId: ag.id,
+          preset: ag.preset,
+          cmd: ag.cmd,
+          env: ag.env,
+        });
+        if (
+          !mountedRef.current ||
+          cliProbeSeqRef.current !== seq ||
+          activeHostIdRef.current !== reqHostId
+        ) {
+          return;
+        }
+        if (!probed || typeof probed !== "object" || Array.isArray(probed)) {
+          return;
+        }
+        if (probed.error) {
+          setCliProbeError(probed.error);
+          return;
+        }
+        if (probed.installed === false) {
+          setCliProbeError(`未检测到 ${ag.name} 可执行文件，无法探测思考档位`);
+          return;
+        }
+        const merged = mergeProbedAgentMetadata(ag, probed);
+        const optimistic: LocalAgent = { ...ag, ...merged };
+        setAgents((cur) => cur.map((a) => (a.id === ag.id ? optimistic : a)));
+        if (isLocal) {
+          setState((cur) => ({
+            localAgents: cur.localAgents.map((a) => (a.id === ag.id ? optimistic : a)),
+          }));
+        }
+        try {
+          const saved = await hostControl.upsertAgent({
+            ...ag,
+            env: isLocal ? ag.env : undefined,
+            ...merged,
+          });
+          if (
+            mountedRef.current &&
+            activeHostIdRef.current === reqHostId &&
+            saved &&
+            typeof saved === "object" &&
+            "id" in saved
+          ) {
+            setAgents((cur) => cur.map((a) => (a.id === saved.id ? saved : a)));
+            if (isLocal) {
+              setState((cur) => ({
+                localAgents: cur.localAgents.map((a) => (a.id === saved.id ? saved : a)),
+              }));
+            }
+          }
+        } catch {
+          // 即使远端云控关闭导致无法回写 SQLite，本次弹窗内仍保留已探测到的真实选项。
+        }
+      } catch (e) {
+        if (
+          !mountedRef.current ||
+          cliProbeSeqRef.current !== seq ||
+          activeHostIdRef.current !== reqHostId
+        ) {
+          return;
+        }
+        setCliProbeError(e instanceof Error ? e.message : "探测 CLI 思考档位失败");
+      } finally {
+        if (
+          mountedRef.current &&
+          cliProbeSeqRef.current === seq &&
+          activeHostIdRef.current === reqHostId
+        ) {
+          setProbingCliAgentId((cur) => (cur === ag.id ? null : cur));
+        }
+      }
+    },
+    [canManageHost, host.id, hostControl, isLocal],
+  );
+
+  const fetchDirectApiModels = useCallback(
+    async (opts?: { manual?: boolean; baseUrl?: string; apiKey?: string }) => {
+      if (!canManageHost || localCfgState !== "loaded") return;
+      const trimmedBaseUrl = (opts?.baseUrl ?? localCfgApiRef.current.baseUrl).trim();
+      const trimmedApiKey = (opts?.apiKey ?? localCfgApiRef.current.apiKey).trim();
+      if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
+        if (opts?.manual) {
+          setApiModelsError("模型 API Base URL 必须以 http:// 或 https:// 开头");
+        }
+        return;
+      }
+      const savedBaseUrl = (loadedLocalCfg?.api_base_url ?? "").trim();
+      if (!isLocal && trimmedBaseUrl !== savedBaseUrl) {
+        if (opts?.manual) {
+          setApiModelsError("修改远端 API Base URL 后请先保存配置，再获取模型列表");
+        }
+        return;
+      }
+      if (apiModelsTimerRef.current !== null) {
+        clearTimeout(apiModelsTimerRef.current);
+        apiModelsTimerRef.current = null;
+      }
+      const fetchKey = isLocal
+        ? `${host.id}|local|${trimmedBaseUrl}|${trimmedApiKey}`
+        : `${host.id}|remote|${savedBaseUrl}|${loadedLocalCfg?.has_api_key ? "1" : "0"}|${loadedLocalCfg?.config_version ?? 0}`;
+      if (!opts?.manual && lastAutoFetchKeyRef.current === fetchKey) return;
+      lastAutoFetchKeyRef.current = fetchKey;
+
+      const seq = ++apiModelsFetchSeqRef.current;
+      const reqHostId = host.id;
+      setApiModelsLoading(true);
+      setApiModelsError("");
+      try {
+        const raw = await hostControl.listDirectApiModels(
+          isLocal
+            ? { apiBaseUrl: trimmedBaseUrl, apiKey: trimmedApiKey }
+            : undefined,
+        );
+        if (
+          !mountedRef.current ||
+          apiModelsFetchSeqRef.current !== seq ||
+          activeHostIdRef.current !== reqHostId
+        ) {
+          return;
+        }
+        const models = Array.isArray(raw)
+          ? raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : Array.isArray(raw?.models)
+            ? raw.models.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            : [];
+        const envModel =
+          !Array.isArray(raw) && typeof raw?.default_model === "string" && raw.default_model.trim()
+            ? raw.default_model.trim()
+            : null;
+        const wasModelInputFocused =
+          typeof document !== "undefined" &&
+          apiModelInputRef.current !== null &&
+          document.activeElement === apiModelInputRef.current;
+        const curModel = localCfgModelRef.current;
+        if (wasModelInputFocused && models.length > 0) {
+          restoreApiModelFocusRef.current =
+            curModel && !models.includes(curModel) ? "custom" : "select";
+        }
+        apiModelsEndpointKeyRef.current = fetchKey;
+        setApiModels(models);
+        setApiEnvModel(envModel);
+        setApiModelsFetched(true);
+        if (models.length > 0 && curModel && models.includes(curModel)) {
+          setApiModelCustom(false);
+        }
+      } catch (e) {
+        if (
+          !mountedRef.current ||
+          apiModelsFetchSeqRef.current !== seq ||
+          activeHostIdRef.current !== reqHostId
+        ) {
+          return;
+        }
+        if (apiModelsEndpointKeyRef.current !== fetchKey) {
+          apiModelsEndpointKeyRef.current = null;
+          setApiModels([]);
+          setApiEnvModel(null);
+          setApiModelsFetched(false);
+        }
+        setApiModelsError(e instanceof Error ? e.message : "获取模型列表失败");
+      } finally {
+        if (
+          mountedRef.current &&
+          apiModelsFetchSeqRef.current === seq &&
+          activeHostIdRef.current === reqHostId
+        ) {
+          setApiModelsLoading(false);
+        }
+      }
+    },
+    [
+      canManageHost,
+      host.id,
+      hostControl,
+      isLocal,
+      loadedLocalCfg?.api_base_url,
+      loadedLocalCfg?.config_version,
+      loadedLocalCfg?.has_api_key,
+      localCfgState,
+    ],
+  );
+
+  useEffect(() => {
+    if (apiModelsTimerRef.current !== null) {
+      clearTimeout(apiModelsTimerRef.current);
+      apiModelsTimerRef.current = null;
+    }
+    if (!canManageHost || driverKind !== "builtin_api" || localCfgState !== "loaded") {
+      return;
+    }
+    const trimmedBaseUrl = (localCfg.api_base_url ?? "").trim();
+    const trimmedApiKey = (localCfg.api_key ?? "").trim();
+    if (isLocal) {
+      if (!trimmedBaseUrl && !trimmedApiKey) return;
+      if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) return;
+      const isInitialPersisted =
+        persistedLocalCfgRef.current !== null &&
+        trimmedBaseUrl === (persistedLocalCfgRef.current.api_base_url ?? "").trim() &&
+        trimmedApiKey === (persistedLocalCfgRef.current.api_key ?? "").trim();
+      if (isInitialPersisted) {
+        void fetchDirectApiModels({ baseUrl: trimmedBaseUrl, apiKey: trimmedApiKey });
+      } else {
+        apiModelsTimerRef.current = setTimeout(() => {
+          apiModelsTimerRef.current = null;
+          void fetchDirectApiModels({ baseUrl: trimmedBaseUrl, apiKey: trimmedApiKey });
+        }, 500);
+      }
+    } else {
+      const savedBaseUrl = (loadedLocalCfg?.api_base_url ?? "").trim();
+      const hasRemoteCreds = Boolean(savedBaseUrl || loadedLocalCfg?.has_api_key);
+      if (!hasRemoteCreds || trimmedBaseUrl !== savedBaseUrl) return;
+      void fetchDirectApiModels({ baseUrl: trimmedBaseUrl });
+    }
+    return () => {
+      if (apiModelsTimerRef.current !== null) {
+        clearTimeout(apiModelsTimerRef.current);
+        apiModelsTimerRef.current = null;
+      }
+    };
+  }, [
+    canManageHost,
+    driverKind,
+    localCfgState,
+    isLocal,
+    localCfg.api_base_url,
+    localCfg.api_key,
+    loadedLocalCfg?.api_base_url,
+    loadedLocalCfg?.has_api_key,
+    loadedLocalCfg?.config_version,
+    fetchDirectApiModels,
+  ]);
+
+  useEffect(() => {
+    const target = restoreApiModelFocusRef.current;
+    if (!target || apiModels.length === 0) return;
+    restoreApiModelFocusRef.current = null;
+    if (target === "custom") {
+      const el = apiModelCustomInputRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // ignore non-selectable input types
+        }
+      }
+    } else {
+      apiModelSelectRef.current?.focus();
+    }
+  }, [apiModels.length, apiModelCustom]);
+
   // 白名单选择器：加载主机授权成员，与好友列表合并去重
   useEffect(() => {
     if (triggerPolicy !== "allowlist" || !isOwner) return;
@@ -503,14 +849,7 @@ export default function SupervisorConfigModal({
     }
     const trimmedBaseUrl = (localCfg.api_base_url ?? "").trim();
     if (canManageHost && driverKind === "builtin_api" && trimmedBaseUrl) {
-      let validUrl = false;
-      try {
-        const parsed = new URL(trimmedBaseUrl);
-        validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
-      } catch {
-        validUrl = false;
-      }
-      if (!validUrl) {
+      if (!isValidHttpUrl(trimmedBaseUrl)) {
         setErr("模型 API Base URL 必须以 http:// 或 https:// 开头");
         return;
       }
@@ -536,6 +875,7 @@ export default function SupervisorConfigModal({
         const nextLocal: SupervisorLocalConfig = {
           ...localCfg,
           driver_kind: driverKind,
+          thinking_level: (localCfg.thinking_level ?? "").trim(),
           profile_md: profileMd,
           allowed_global_mcp_prefixes: prefixes,
           api_base_url: trimmedBaseUrl,
@@ -631,6 +971,7 @@ export default function SupervisorConfigModal({
           const nextLocal: SupervisorLocalConfig = {
             ...localCfg,
             driver_kind: driverKind,
+            thinking_level: (localCfg.thinking_level ?? "").trim(),
             profile_md: profileMd,
             allowed_global_mcp_prefixes: prefixes,
             api_base_url: trimmedBaseUrl,
@@ -724,12 +1065,11 @@ export default function SupervisorConfigModal({
               }
               const saved = await hostControl.setSupervisorConfig(patch);
               // The host echoes unset options as JSON null; keep the editor's empty baseline.
-              const mergedSaved: SupervisorLocalConfig = {
-                ...DEFAULT_LOCAL_CFG,
+              const mergedSaved = normalizeLocalConfig({
                 ...saved,
                 api_timeout_secs: saved.api_timeout_secs ?? undefined,
                 api_max_steps: saved.api_max_steps ?? undefined,
-              };
+              });
               setLocalCfg(mergedSaved);
               setLoadedLocalCfg(mergedSaved);
             }
@@ -1043,12 +1383,50 @@ export default function SupervisorConfigModal({
     }
   };
 
-  const supervisorAgents = agents.filter(
-    (a) => a.supports_supervisor && !isPiPreset(a.preset, a.cmd),
+  const supervisorAgents = useMemo(
+    () => agents.filter((a) => a.supports_supervisor && !isPiPreset(a.preset, a.cmd)),
+    [agents],
   );
   const selectedSupAgent = agents.find((a) => a.id === localCfg.agent_id) ?? null;
-  const supModelOpts = selectedSupAgent?.model_options ?? [];
-  const thinkValues = useMemo(() => new Set(THINKING_LEVEL_OPTIONS.map((o) => o.value)), []);
+  const effectiveSupAgent = selectedSupAgent ?? supervisorAgents[0] ?? null;
+  const supModelOpts = effectiveSupAgent?.model_options ?? [];
+  const supThinkingCatalog = useMemo(
+    () => resolveAgentThinkingOptions(effectiveSupAgent, localCfg.model),
+    [effectiveSupAgent, localCfg.model],
+  );
+  const thinkValues = useMemo(
+    () => new Set(supThinkingCatalog.options.map((o) => o.value)),
+    [supThinkingCatalog.options],
+  );
+  const isProbingSupAgent = Boolean(
+    effectiveSupAgent && probingCliAgentId === effectiveSupAgent.id,
+  );
+  const supThinkHintId = `${idPrefix}-think-hint`;
+  const hasSupThinkHint = Boolean(
+    cliProbeError ||
+      isProbingSupAgent ||
+      supThinkingCatalog.probed ||
+      supThinkingCatalog.probedEmpty,
+  );
+
+  useEffect(() => {
+    if (!canManageHost || driverKind !== "acp_cli" || localCfgState !== "loaded") return;
+    if (!effectiveSupAgent || hasProbedThinking(effectiveSupAgent)) return;
+    void handleProbeCliAgent(effectiveSupAgent, { manual: false });
+  }, [canManageHost, driverKind, localCfgState, effectiveSupAgent, handleProbeCliAgent]);
+
+  const isRemoteUrlDirty =
+    !isLocal &&
+    localCfgState === "loaded" &&
+    (localCfg.api_base_url ?? "").trim() !== (loadedLocalCfg?.api_base_url ?? "").trim();
+  const apiModelHintId = `${idPrefix}-api-model-hint`;
+  const hasApiModelHint = Boolean(
+    apiModelsError || isRemoteUrlDirty || apiModelsLoading || apiModelsFetched,
+  );
+  const directApiThinkValues = useMemo(
+    () => new Set(DIRECT_API_THINKING_LEVEL_OPTIONS.map((o) => o.value)),
+    [],
+  );
   const remoteOnline = !canManageHost && Boolean(remoteSummary?.host_online);
   const profCount = canManageHost
     ? profiles.length
@@ -1253,7 +1631,10 @@ export default function SupervisorConfigModal({
                     id={`${idPrefix}-driver`}
                     value={driverKind}
                     disabled={!isOwner}
-                    onChange={(e) => setDriverKind(e.target.value as SupervisorDriverKind)}
+                    onChange={(e) => {
+                      setDriverKind(e.target.value as SupervisorDriverKind);
+                      setSupThinkCustom(false);
+                    }}
                   >
                     <option value="acp_cli">{driverKindLabel("acp_cli")}</option>
                     <option value="builtin_api">{driverKindLabel("builtin_api")}</option>
@@ -1419,10 +1800,23 @@ export default function SupervisorConfigModal({
                           <input
                             id={`${idPrefix}-api-url`}
                             className={cx("sup-mono")}
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
                             value={localCfg.api_base_url ?? ""}
-                            onChange={(e) =>
-                              setLocalCfg({ ...localCfg, api_base_url: e.target.value })
-                            }
+                            onChange={(e) => {
+                              setApiModelsError("");
+                              setLocalCfg({ ...localCfg, api_base_url: e.target.value });
+                            }}
+                            onBlur={(e) => {
+                              if (!isLocal || localCfgState !== "loaded") return;
+                              const nextUrl = e.currentTarget.value.trim();
+                              const curKey = localCfgApiRef.current.apiKey.trim();
+                              if (!nextUrl && !curKey) return;
+                              if (nextUrl && !isValidHttpUrl(nextUrl)) return;
+                              if (!curKey && e.relatedTarget === apiKeyInputRef.current) return;
+                              void fetchDirectApiModels({ baseUrl: nextUrl, apiKey: curKey });
+                            }}
                             placeholder="https://api.openai.com/v1"
                           />
                         </div>
@@ -1431,20 +1825,34 @@ export default function SupervisorConfigModal({
                           {isLocal ? (
                             <div className={cx("row")} style={{ gap: 6 }}>
                               <input
+                                ref={apiKeyInputRef}
                                 id={`${idPrefix}-api-key`}
                                 className={cx("sup-mono")}
-                                style={{ flex: 1 }}
+                                style={{ flex: 1, minWidth: 0 }}
                                 type={showApiKey ? "text" : "password"}
                                 autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
                                 value={localCfg.api_key ?? ""}
-                                onChange={(e) =>
-                                  setLocalCfg({ ...localCfg, api_key: e.target.value })
-                                }
+                                onChange={(e) => {
+                                  setApiModelsError("");
+                                  setLocalCfg({ ...localCfg, api_key: e.target.value });
+                                }}
+                                onBlur={(e) => {
+                                  if (!isLocal || localCfgState !== "loaded") return;
+                                  const nextKey = e.currentTarget.value.trim();
+                                  const curUrl = localCfgApiRef.current.baseUrl.trim();
+                                  if (!curUrl && !nextKey) return;
+                                  if (curUrl && !isValidHttpUrl(curUrl)) return;
+                                  void fetchDirectApiModels({ baseUrl: curUrl, apiKey: nextKey });
+                                }}
                                 placeholder="sk-...（留空则读取环境变量）"
                               />
                               <button
                                 type="button"
                                 className={cx("btn-ghost sup-mini-btn")}
+                                aria-pressed={showApiKey}
                                 onClick={() => setShowApiKey((v) => !v)}
                               >
                                 {showApiKey ? "隐藏" : "显示"}
@@ -1462,14 +1870,187 @@ export default function SupervisorConfigModal({
                         </div>
                         <div className={cx("sup-field")}>
                           <label htmlFor={`${idPrefix}-api-model`}>主管模型</label>
-                          <input
-                            id={`${idPrefix}-api-model`}
-                            className={cx("sup-mono")}
-                            value={localCfg.model}
-                            onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
-                            placeholder="如 gpt-4o、deepseek-chat、claude-sonnet-4"
-                          />
+                          <div className={cx("row")} style={{ gap: 6 }}>
+                            {apiModels.length > 0 ? (
+                              <select
+                                ref={apiModelSelectRef}
+                                id={`${idPrefix}-api-model`}
+                                className={cx("sup-mono")}
+                                style={{ flex: 1, minWidth: 0 }}
+                                aria-describedby={hasApiModelHint ? apiModelHintId : undefined}
+                                value={
+                                  apiModelCustom ||
+                                  (localCfg.model && !apiModels.includes(localCfg.model))
+                                    ? "__custom__"
+                                    : localCfg.model
+                                }
+                                onChange={(e) => {
+                                  if (e.target.value === "__custom__") {
+                                    setApiModelCustom(true);
+                                  } else {
+                                    setApiModelCustom(false);
+                                    setLocalCfg({ ...localCfg, model: e.target.value });
+                                  }
+                                }}
+                              >
+                                <option value="">
+                                  （留空读环境变量
+                                  {apiEnvModel ? `：${apiEnvModel}` : ""}）
+                                </option>
+                                {apiModels.map((m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                ))}
+                                <option value="__custom__">自定义模型…</option>
+                              </select>
+                            ) : (
+                              <input
+                                ref={apiModelInputRef}
+                                id={`${idPrefix}-api-model`}
+                                className={cx("sup-mono")}
+                                style={{ flex: 1, minWidth: 0 }}
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                aria-describedby={hasApiModelHint ? apiModelHintId : undefined}
+                                value={localCfg.model}
+                                onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
+                                placeholder={
+                                  apiEnvModel
+                                    ? `${apiEnvModel}（留空读环境变量）`
+                                    : "如 gpt-4o、deepseek-chat、claude-sonnet-4"
+                                }
+                              />
+                            )}
+                            <button
+                              type="button"
+                              className={cx("btn-ghost sup-mini-btn")}
+                              data-testid="fetch-api-models-btn"
+                              disabled={apiModelsLoading}
+                              aria-label={
+                                apiModelsLoading
+                                  ? "获取中…"
+                                  : apiModels.length > 0
+                                    ? "刷新模型列表"
+                                    : "获取模型列表"
+                              }
+                              onClick={() => void fetchDirectApiModels({ manual: true })}
+                            >
+                              <RefreshIcon size={12} />
+                              {apiModelsLoading
+                                ? "获取中…"
+                                : apiModels.length > 0
+                                  ? "刷新"
+                                  : "获取模型"}
+                            </button>
+                          </div>
+                          {apiModels.length > 0 &&
+                            (apiModelCustom ||
+                              (localCfg.model && !apiModels.includes(localCfg.model))) && (
+                              <>
+                                <input
+                                  ref={apiModelCustomInputRef}
+                                  aria-label="自定义主管模型"
+                                  className={cx("sup-mono")}
+                                  list={`${idPrefix}-api-models-datalist`}
+                                  autoCorrect="off"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                  value={localCfg.model}
+                                  onChange={(e) =>
+                                    setLocalCfg({ ...localCfg, model: e.target.value })
+                                  }
+                                  placeholder="输入模型 ID…"
+                                />
+                                <datalist id={`${idPrefix}-api-models-datalist`}>
+                                  {apiModels.map((m) => (
+                                    <option key={m} value={m} />
+                                  ))}
+                                </datalist>
+                              </>
+                            )}
+                          {apiModelsError ? (
+                            <div
+                              id={apiModelHintId}
+                              className={cx("sup-field-err")}
+                              role="alert"
+                              data-testid="api-models-error"
+                            >
+                              {apiModelsError}（仍可手动输入模型 ID）
+                            </div>
+                          ) : isRemoteUrlDirty ? (
+                            <div
+                              id={apiModelHintId}
+                              className={cx("sup-field-hint")}
+                              data-testid="api-models-hint"
+                            >
+                              API Base URL 已修改，保存后将自动获取模型列表
+                            </div>
+                          ) : apiModelsLoading ? (
+                            <div
+                              id={apiModelHintId}
+                              className={cx("sup-field-hint")}
+                              data-testid="api-models-hint"
+                            >
+                              正在获取模型列表…
+                            </div>
+                          ) : apiModelsFetched ? (
+                            <div
+                              id={apiModelHintId}
+                              className={cx("sup-field-hint")}
+                              role="status"
+                              data-testid="api-models-hint"
+                            >
+                              {apiModels.length > 0
+                                ? `已获取 ${apiModels.length} 个模型${apiEnvModel ? `（环境变量默认：${apiEnvModel}）` : ""}`
+                                : "接口未返回可用模型，可手动输入模型 ID"}
+                            </div>
+                          ) : null}
                         </div>
+                        <div className={cx("sup-field")}>
+                          <label htmlFor={`${idPrefix}-think`}>思考强度（reasoning_effort）</label>
+                          <select
+                            id={`${idPrefix}-think`}
+                            value={
+                              supThinkCustom ||
+                              (localCfg.thinking_level &&
+                                !directApiThinkValues.has(localCfg.thinking_level))
+                                ? "__custom__"
+                                : localCfg.thinking_level
+                            }
+                            onChange={(e) => {
+                              if (e.target.value === "__custom__") {
+                                setSupThinkCustom(true);
+                              } else {
+                                setSupThinkCustom(false);
+                                setLocalCfg({ ...localCfg, thinking_level: e.target.value });
+                              }
+                            }}
+                          >
+                            <option value="">（跟随默认 / 不传）</option>
+                            {DIRECT_API_THINKING_LEVEL_OPTIONS.map((o) => (
+                              <option key={o.value} value={o.value}>
+                                {o.label}
+                              </option>
+                            ))}
+                            <option value="__custom__">自定义…</option>
+                          </select>
+                          {(supThinkCustom ||
+                            (localCfg.thinking_level &&
+                              !directApiThinkValues.has(localCfg.thinking_level))) && (
+                            <input
+                              aria-label="自定义思考强度"
+                              value={localCfg.thinking_level}
+                              onChange={(e) =>
+                                setLocalCfg({ ...localCfg, thinking_level: e.target.value })
+                              }
+                              placeholder="如 low、medium、high、xhigh…"
+                            />
+                          )}
+                        </div>
+                      </div>
+                      <div className={cx("sup-form-grid sup-grid-4")}>
                         <div className={cx("sup-field")}>
                           <label htmlFor={`${idPrefix}-api-timeout`}>单轮超时 (秒)</label>
                           <input
@@ -1488,8 +2069,6 @@ export default function SupervisorConfigModal({
                             }}
                           />
                         </div>
-                      </div>
-                      <div className={cx("sup-form-grid sup-grid-4")}>
                         <div className={cx("sup-field")}>
                           <label htmlFor={`${idPrefix}-api-steps`}>最大工具步数</label>
                           <input
@@ -1587,8 +2166,8 @@ export default function SupervisorConfigModal({
                           >
                             <option value="">
                               （跟随 Agent 默认
-                              {selectedSupAgent?.default_model
-                                ? `：${selectedSupAgent.default_model}`
+                              {effectiveSupAgent?.default_model
+                                ? `：${effectiveSupAgent.default_model}`
                                 : ""}
                               ）
                             </option>
@@ -1603,6 +2182,9 @@ export default function SupervisorConfigModal({
                             (localCfg.model && !supModelOpts.includes(localCfg.model))) && (
                             <input
                               aria-label="自定义主管模型"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
                               value={localCfg.model}
                               onChange={(e) =>
                                 setLocalCfg({ ...localCfg, model: e.target.value })
@@ -1614,46 +2196,75 @@ export default function SupervisorConfigModal({
                       ) : (
                         <input
                           id={`${idPrefix}-model`}
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
                           value={localCfg.model}
                           onChange={(e) => setLocalCfg({ ...localCfg, model: e.target.value })}
                           placeholder={
-                            selectedSupAgent?.default_model || "可在设置页探测模型，或手动输入"
+                            effectiveSupAgent?.default_model || "可在右侧探测模型，或手动输入"
                           }
                         />
                       )}
                     </div>
                     <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-think`}>思考强度</label>
-                      <select
-                        id={`${idPrefix}-think`}
-                        value={
-                          supThinkCustom ||
-                          (localCfg.thinking_level && !thinkValues.has(localCfg.thinking_level))
-                            ? "__custom__"
-                            : localCfg.thinking_level
-                        }
-                        onChange={(e) => {
-                          if (e.target.value === "__custom__") {
-                            setSupThinkCustom(true);
-                          } else {
-                            setSupThinkCustom(false);
-                            setLocalCfg({ ...localCfg, thinking_level: e.target.value });
+                      <div className={cx("row")} style={{ gap: 6 }}>
+                        <select
+                          id={`${idPrefix}-think`}
+                          style={{ flex: 1, minWidth: 0 }}
+                          aria-describedby={hasSupThinkHint ? supThinkHintId : undefined}
+                          value={
+                            supThinkCustom ||
+                            (localCfg.thinking_level && !thinkValues.has(localCfg.thinking_level))
+                              ? "__custom__"
+                              : localCfg.thinking_level
                           }
-                        }}
-                      >
-                        <option value="">（跟随默认）</option>
-                        {THINKING_LEVEL_OPTIONS.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
+                          onChange={(e) => {
+                            if (e.target.value === "__custom__") {
+                              setSupThinkCustom(true);
+                            } else {
+                              setSupThinkCustom(false);
+                              setLocalCfg({ ...localCfg, thinking_level: e.target.value });
+                            }
+                          }}
+                        >
+                          <option value="">
+                            {supThinkingCatalog.unsupportedForModel
+                              ? "（当前模型不支持思考）"
+                              : `（跟随默认${supThinkingCatalog.defaultThinking ? `：${supThinkingCatalog.defaultThinking}` : ""}）`}
                           </option>
-                        ))}
-                        <option value="__custom__">自定义…</option>
-                      </select>
+                          {supThinkingCatalog.options.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                          <option value="__custom__">自定义…</option>
+                        </select>
+                        {effectiveSupAgent && (
+                          <button
+                            type="button"
+                            className={cx("btn-ghost sup-mini-btn")}
+                            data-testid="probe-sup-thinking-btn"
+                            disabled={isProbingSupAgent}
+                            aria-label={isProbingSupAgent ? "探测中…" : "探测模型与思考档位"}
+                            onClick={() =>
+                              void handleProbeCliAgent(effectiveSupAgent, { manual: true })
+                            }
+                          >
+                            <RefreshIcon size={12} />
+                            {isProbingSupAgent ? "探测中…" : "探测"}
+                          </button>
+                        )}
+                      </div>
                       {(supThinkCustom ||
                         (localCfg.thinking_level &&
                           !thinkValues.has(localCfg.thinking_level))) && (
                         <input
                           aria-label="自定义思考强度"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
                           value={localCfg.thinking_level}
                           onChange={(e) =>
                             setLocalCfg({ ...localCfg, thinking_level: e.target.value })
@@ -1661,6 +2272,50 @@ export default function SupervisorConfigModal({
                           placeholder="输入自定义思考档位…"
                         />
                       )}
+                      {cliProbeError ? (
+                        <div
+                          id={supThinkHintId}
+                          className={cx("sup-field-err")}
+                          role="alert"
+                          data-testid="sup-think-error"
+                        >
+                          {cliProbeError}
+                        </div>
+                      ) : isProbingSupAgent ? (
+                        <div
+                          id={supThinkHintId}
+                          className={cx("sup-field-hint")}
+                          data-testid="sup-think-hint"
+                        >
+                          正在探测 CLI 模型与思考档位…
+                        </div>
+                      ) : supThinkingCatalog.unsupportedForModel ? (
+                        <div
+                          id={supThinkHintId}
+                          className={cx("sup-field-hint")}
+                          role="status"
+                          data-testid="sup-think-hint"
+                        >
+                          已探测：当前模型未提供可调思考档位
+                        </div>
+                      ) : supThinkingCatalog.probed ? (
+                        <div
+                          id={supThinkHintId}
+                          className={cx("sup-field-hint")}
+                          role="status"
+                          data-testid="sup-think-hint"
+                        >
+                          已从 {effectiveSupAgent?.name} 获取 {supThinkingCatalog.options.length} 个真实思考档位
+                        </div>
+                      ) : supThinkingCatalog.probedEmpty ? (
+                        <div
+                          id={supThinkHintId}
+                          className={cx("sup-field-hint")}
+                          data-testid="sup-think-hint"
+                        >
+                          该 CLI 未上报思考档位，已显示通用预设
+                        </div>
+                      ) : null}
                     </div>
                     <div className={cx("sup-field")}>
                       <label htmlFor={`${idPrefix}-mcp-allow`}>允许放行的全局 MCP 前缀</label>
@@ -1785,6 +2440,9 @@ export default function SupervisorConfigModal({
               profiles={profiles}
               identities={identities}
               busy={busy}
+              probingAgentId={probingCliAgentId}
+              probeError={cliProbeError}
+              onProbeAgent={handleProbeCliAgent}
               onSaveProfile={handleSaveProfile}
               onDeleteProfile={handleDeleteProfile}
             />

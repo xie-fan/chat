@@ -3800,6 +3800,7 @@ describe("echo-driven store reducers & preview helpers", () => {
         has_env_secrets: true,
         default_model: "claude-sonnet-4",
         model_options: ["claude-sonnet-4"],
+        thinking_probed: true,
         supports_mcp: true,
         supports_supervisor: true,
         created_at: "2026-12-08T00:00:00Z",
@@ -4655,5 +4656,600 @@ describe("echo-driven store reducers & preview helpers", () => {
     expect(elReopen.querySelector('[data-testid="sup-cfg-save"]')).not.toBeNull();
     expect(elReopen.textContent).toContain("创建主管");
     expect(elReopen.textContent).not.toContain("你当前角色为 viewer");
+  });
+
+  it("auto-fetches builtin_api models on local desktop load and allows selecting & saving", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const listModelCalls: Array<Record<string, unknown>> = [];
+    const savedLocalCalls: Array<Record<string, unknown>> = [];
+    let storedLocalCfg: Record<string, unknown> = {
+      driver_kind: "builtin_api",
+      agent_id: null,
+      model: "",
+      thinking_level: "high",
+      profile_md: "",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 3,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "https://api.openai.com/v1",
+      api_key: "sk-local-auto",
+      config_version: 3,
+    };
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") return { ...storedLocalCfg };
+      if (cmd === "host_list_direct_api_models") {
+        listModelCalls.push(args ?? {});
+        return {
+          models: ["claude-sonnet-4", "deepseek-chat", "gpt-4o"],
+          default_model: "gpt-4o",
+        };
+      }
+      if (cmd === "host_compare_and_swap_supervisor_config") {
+        const previous = { ...storedLocalCfg };
+        const nextCfg = {
+          ...((args?.config ?? {}) as Record<string, unknown>),
+          config_version: Number(args?.expectedVersion ?? 0) + 1,
+        };
+        savedLocalCalls.push(nextCfg);
+        storedLocalCfg = nextCfg;
+        return { status: "updated", config: { ...storedLocalCfg }, previous };
+      }
+      return [];
+    });
+    const sup: SupervisorView = { ...baseSup, driver_kind: "builtin_api" };
+    vi.spyOn(supervisors, "update").mockResolvedValue(sup);
+    setState({ acpHosts: [baseHost], supervisors: [sup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+
+    await vi.waitFor(() => {
+      expect(listModelCalls).toHaveLength(1);
+      expect(el.querySelector('select[id$="-api-model"]')).toBeTruthy();
+    });
+    expect(listModelCalls[0]).toEqual({
+      apiBaseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-local-auto",
+    });
+
+    const modelSelect = el.querySelector('select[id$="-api-model"]') as HTMLSelectElement;
+    const optionValues = Array.from(modelSelect.options).map((o) => o.value);
+    expect(optionValues).toEqual([
+      "",
+      "claude-sonnet-4",
+      "deepseek-chat",
+      "gpt-4o",
+      "__custom__",
+    ]);
+    expect(el.querySelector('[data-testid="api-models-hint"]')?.textContent).toContain(
+      "已获取 3 个模型（环境变量默认：gpt-4o）",
+    );
+
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setSelect.call(modelSelect, "deepseek-chat");
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(savedLocalCalls).toHaveLength(1);
+    });
+    expect(savedLocalCalls[0].model).toBe("deepseek-chat");
+  });
+
+  it("auto-fetches local builtin_api models on API key blur with unsaved values, supports custom input, and recovers from errors", async () => {
+    enableDesktop(true);
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const listModelCalls: Array<Record<string, unknown>> = [];
+    let shouldFail = true;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: null,
+          model: "",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          api_base_url: "",
+          api_key: "",
+          config_version: 1,
+        };
+      }
+      if (cmd === "host_list_direct_api_models") {
+        listModelCalls.push(args ?? {});
+        if (shouldFail) {
+          throw new Error("获取模型列表失败（HTTP 401）：Incorrect API key");
+        }
+        return { models: ["gpt-4o", "gpt-4o-mini"] };
+      }
+      return [];
+    });
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    const setInput = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+
+    const driverSelect = el.querySelector('select[id$="-driver"]') as HTMLSelectElement;
+    await act(async () => {
+      setSelect.call(driverSelect, "builtin_api");
+      driverSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    // Blank URL & Key must not trigger an unwanted initial fetch.
+    expect(listModelCalls).toHaveLength(0);
+
+    const urlInput = el.querySelector('input[id$="-api-url"]') as HTMLInputElement;
+    const keyInput = el.querySelector('input[id$="-api-key"]') as HTMLInputElement;
+    await act(async () => {
+      setInput.call(urlInput, "https://api.example.com/v1");
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+      setInput.call(keyInput, "sk-bad-key");
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      keyInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(listModelCalls).toHaveLength(1);
+      expect(el.querySelector('[data-testid="api-models-error"]')).toBeTruthy();
+    });
+    expect(listModelCalls[0]).toEqual({
+      apiBaseUrl: "https://api.example.com/v1",
+      apiKey: "sk-bad-key",
+    });
+    expect(el.querySelector('[data-testid="api-models-error"]')?.textContent).toContain("HTTP 401");
+    // Input remains editable on failure; focus it to verify focus transfers cleanly when models load.
+    const fallbackModelInput = el.querySelector('input[id$="-api-model"]') as HTMLInputElement;
+    expect(fallbackModelInput).toBeTruthy();
+
+    // Retry manually after fixing key -> upgrades to select + supports custom option with datalist.
+    shouldFail = false;
+    await act(async () => {
+      setInput.call(keyInput, "sk-good-key");
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    // Error clears immediately on editing key.
+    expect(el.querySelector('[data-testid="api-models-error"]')).toBeNull();
+
+    // Blur API key straight into the empty model input (mirrors user typing URL/Key then clicking model field).
+    await act(async () => {
+      fallbackModelInput.focus();
+      keyInput.dispatchEvent(
+        new FocusEvent("focusout", { bubbles: true, relatedTarget: fallbackModelInput }),
+      );
+    });
+    await vi.waitFor(() => {
+      expect(el.querySelector('select[id$="-api-model"]')).toBeTruthy();
+    });
+    expect(listModelCalls[1]).toEqual({
+      apiBaseUrl: "https://api.example.com/v1",
+      apiKey: "sk-good-key",
+    });
+    expect(document.activeElement).toBe(el.querySelector('select[id$="-api-model"]'));
+
+    // Manual refresh button forces a fresh request even for the same credentials.
+    const fetchBtn = el.querySelector('[data-testid="fetch-api-models-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      fetchBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(listModelCalls).toHaveLength(3);
+    });
+
+    const modelSelect = el.querySelector('select[id$="-api-model"]') as HTMLSelectElement;
+    await act(async () => {
+      setSelect.call(modelSelect, "__custom__");
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const customInput = el.querySelector('input[aria-label="自定义主管模型"]') as HTMLInputElement;
+    expect(customInput).toBeTruthy();
+    const listId = customInput.getAttribute("list");
+    expect(listId).toBeTruthy();
+    const datalist = el.querySelector(`datalist#${listId}`);
+    expect(datalist?.querySelectorAll("option").length).toBe(2);
+  });
+
+  it("auto-fetches remote builtin_api models via host RPC, warns when remote URL is unsaved, and refetches after save", async () => {
+    const host = { ...baseHost, id: "remote-models-host" };
+    const sup: SupervisorView = { ...baseSup, host_id: host.id, driver_kind: "builtin_api" };
+    setState({ acpHosts: [host], supervisors: [sup] });
+    vi.spyOn(supervisors, "update").mockResolvedValue(sup);
+
+    let config: Record<string, unknown> = {
+      driver_kind: "builtin_api",
+      model: "",
+      profile_md: "",
+      api_base_url: "https://api.openai.com/v1",
+      has_api_key: true,
+      config_version: 5,
+    };
+    const modelFetchRequests: Array<{ url: string; method?: string; body?: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/acp/hosts/${host.id}/local-config`)) {
+        if (init?.method === "PUT") {
+          const { expected_version: _v, ...changed } = JSON.parse(String(init.body));
+          config = { ...config, ...changed, config_version: Number(config.config_version) + 1 };
+        }
+        return Response.json(config);
+      }
+      if (url.endsWith(`/acp/hosts/${host.id}/direct-api/models`)) {
+        modelFetchRequests.push({
+          url,
+          method: init?.method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        const models =
+          config.api_base_url === "https://api.deepseek.com/v1"
+            ? ["deepseek-chat", "deepseek-reasoner"]
+            : ["gpt-4o", "gpt-4o-mini"];
+        return Response.json({ models });
+      }
+      return Response.json([]);
+    });
+
+    const el = await mount(<SupervisorConfigModal host={host} onClose={() => {}} />);
+
+    await vi.waitFor(() => {
+      expect(modelFetchRequests).toHaveLength(1);
+      expect(el.querySelector('select[id$="-api-model"]')).toBeTruthy();
+    });
+    expect(modelFetchRequests[0].method).toBe("POST");
+    expect(modelFetchRequests[0].body).toBe("{}");
+
+    // Editing remote URL without saving shows dirty hint and does not call direct-api/models yet.
+    const urlInput = el.querySelector('input[id$="-api-url"]') as HTMLInputElement;
+    const setInput = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setInput.call(urlInput, "https://api.deepseek.com/v1");
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="api-models-hint"]')?.textContent).toContain(
+      "保存后将自动获取模型列表",
+    );
+    expect(modelFetchRequests).toHaveLength(1);
+
+    // Saving persists the new URL and triggers automatic refetch with updated models.
+    const saveBtn = el.querySelector('[data-testid="sup-cfg-save"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(modelFetchRequests).toHaveLength(2);
+      const opts = Array.from(
+        (el.querySelector('select[id$="-api-model"]') as HTMLSelectElement).options,
+      ).map((o) => o.value);
+      expect(opts).toContain("deepseek-reasoner");
+    });
+  });
+
+  it("renders builtin_api reasoning_effort selector defaulting to unset and patches edits on remote host", async () => {
+    const host = { ...baseHost, id: "remote-api-think" };
+    const sup: SupervisorView = { ...baseSup, host_id: host.id, driver_kind: "builtin_api" };
+    setState({ supervisors: [sup] });
+    vi.spyOn(supervisors, "update").mockResolvedValue(sup);
+    let config: Record<string, unknown> = {
+      driver_kind: "builtin_api",
+      model: "o3",
+      profile_md: "",
+      api_base_url: "https://api.openai.com/v1",
+      config_version: 5,
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/acp/hosts/${host.id}/local-config`)) {
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          patches.push(body);
+          const { expected_version: _v, ...changed } = body;
+          config = { ...config, ...changed, config_version: Number(config.config_version) + 1 };
+        }
+        return Response.json(config);
+      }
+      if (url.endsWith(`/acp/hosts/${host.id}/direct-api/models`)) {
+        return Response.json({ models: ["o3", "gpt-4o"] });
+      }
+      return Response.json([]);
+    });
+
+    const el = await mount(<SupervisorConfigModal host={host} onClose={() => {}} />);
+    const thinkSelect = el.querySelector<HTMLSelectElement>('select[id$="-think"]')!;
+    expect(thinkSelect).not.toBeNull();
+    // Missing thinking_level for builtin_api defaults to empty ("跟随默认 / 不传").
+    expect(thinkSelect.value).toBe("");
+    const optionValues = Array.from(thinkSelect.options).map((o) => o.value);
+    expect(optionValues).toEqual(["", "none", "minimal", "low", "medium", "high", "xhigh", "__custom__"]);
+
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    const saveBtn = el.querySelector<HTMLButtonElement>('[data-testid="sup-cfg-save"]')!;
+
+    // Selecting "high" patches thinking_level="high".
+    await act(async () => {
+      setSelect.call(thinkSelect, "high");
+      thinkSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(patches).toEqual([{ thinking_level: "high", expected_version: 5 }]);
+
+    // Clearing back to default patches thinking_level="".
+    await act(async () => {
+      setSelect.call(thinkSelect, "");
+      thinkSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(patches[1]).toEqual({ thinking_level: "", expected_version: 6 });
+    expect(thinkSelect.value).toBe("");
+  });
+
+  it("auto-probes local CLI agent thinking options once, switches per-model thinking dynamically, and supports manual refresh", async () => {
+    enableDesktop(true);
+    (globalThis as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__ = {
+      invoke: (...args: unknown[]) => invokeMock(...args),
+    };
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    let storedAgent: Record<string, unknown> = {
+      id: "ag-codex",
+      preset: "codex",
+      name: "Codex CLI",
+      cmd: "codex-acp",
+      env: {},
+      default_model: "gpt-5.3-codex",
+      model_options: ["gpt-5.3-codex"],
+      supports_mcp: true,
+      supports_supervisor: true,
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    const probeCalls: Array<Record<string, unknown>> = [];
+    const upsertCalls: Array<Record<string, unknown>> = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: "ag-codex",
+          model: "",
+          thinking_level: "",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          config_version: 1,
+        };
+      }
+      if (cmd === "host_list_agents") return [{ ...storedAgent }];
+      if (cmd === "acp_host_probe_agent") {
+        probeCalls.push(args ?? {});
+        return {
+          installed: true,
+          default_model: "gpt-5.3-codex",
+          models: ["gpt-5.3-codex", "gpt-5-mini", "fast-no-think"],
+          default_thinking: "medium",
+          thinking_options: ["low", "medium", "high", "xhigh"],
+          model_thinking_options: {
+            "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
+            "gpt-5-mini": ["minimal", "low", "medium"],
+            "fast-no-think": [],
+          },
+          error: null,
+        };
+      }
+      if (cmd === "host_upsert_agent") {
+        const next = { ...storedAgent, ...((args?.agent ?? {}) as Record<string, unknown>) };
+        upsertCalls.push(next);
+        storedAgent = next;
+        return { ...storedAgent };
+      }
+      return [];
+    });
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+
+    // Auto-probes unprobed CLI agent once on load and persists thinking metadata.
+    await vi.waitFor(() => {
+      expect(probeCalls).toHaveLength(1);
+      expect(upsertCalls).toHaveLength(1);
+      const thinkOpts = Array.from(
+        (el.querySelector('select[id$="-think"]') as HTMLSelectElement).options,
+      ).map((o) => o.value);
+      expect(thinkOpts).toEqual(["", "low", "medium", "high", "xhigh", "__custom__"]);
+    });
+    expect(upsertCalls[0]).toMatchObject({
+      thinking_probed: true,
+      default_thinking: "medium",
+      thinking_options: ["low", "medium", "high", "xhigh"],
+    });
+    expect(el.querySelector('[data-testid="sup-think-hint"]')?.textContent).toContain(
+      "4 个真实思考档位",
+    );
+
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    const modelSelect = el.querySelector('select[id$="-model"]') as HTMLSelectElement;
+
+    // Switching model to gpt-5-mini updates thinking options to ["minimal", "low", "medium"].
+    await act(async () => {
+      setSelect.call(modelSelect, "gpt-5-mini");
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const miniThinkOpts = Array.from(
+      (el.querySelector('select[id$="-think"]') as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(miniThinkOpts).toEqual(["", "minimal", "low", "medium", "__custom__"]);
+
+    // Switching model to fast-no-think shows unsupported hint with no fake levels.
+    await act(async () => {
+      setSelect.call(modelSelect, "fast-no-think");
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const noThinkOpts = Array.from(
+      (el.querySelector('select[id$="-think"]') as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(noThinkOpts).toEqual(["", "__custom__"]);
+    expect(el.querySelector('[data-testid="sup-think-hint"]')?.textContent).toContain(
+      "未提供可调思考档位",
+    );
+
+    // Manual probe button triggers a fresh re-probe.
+    const probeBtn = el.querySelector('[data-testid="probe-sup-thinking-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      probeBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(probeCalls).toHaveLength(2);
+    });
+  });
+
+  it("skips redundant auto-probe when CLI agent is already thinking_probed and updates ModelProfileForm per model", async () => {
+    enableDesktop(true);
+    (globalThis as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__ = {
+      invoke: (...args: unknown[]) => invokeMock(...args),
+    };
+    localStorage.setItem(
+      `chat_acp_local_host_v1:${encodeURIComponent("http://127.0.0.1:18080")}`,
+      "host-1",
+    );
+    const probedAgent = {
+      id: "ag-agy",
+      preset: "antigravity",
+      name: "Antigravity",
+      cmd: "agy acp",
+      env: {},
+      default_model: "gemini-pro",
+      model_options: ["gemini-pro", "gemini-flash"],
+      default_thinking: "high",
+      thinking_options: ["low", "high"],
+      model_thinking_options: {
+        "gemini-pro": ["low", "high"],
+        "gemini-flash": ["minimal", "low", "medium", "high"],
+      },
+      thinking_probed: true,
+      supports_mcp: true,
+      supports_supervisor: true,
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    const probeCalls: unknown[] = [];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "host_get_supervisor_config") {
+        return {
+          driver_kind: "acp_cli",
+          agent_id: "ag-agy",
+          model: "",
+          thinking_level: "high",
+          profile_md: "",
+          allowed_global_mcp_prefixes: [],
+          isolate_default_customizations: true,
+          warm_ttl_secs: 900,
+          warm_max_turns: 20,
+          max_parallel_subagents: 3,
+          max_blocked_tool_calls: 5,
+          approval_timeout_secs: 600,
+          config_version: 1,
+        };
+      }
+      if (cmd === "host_list_agents") return [probedAgent];
+      if (cmd === "acp_host_probe_agent") {
+        probeCalls.push(cmd);
+        return { installed: true, models: [] };
+      }
+      return [];
+    });
+    setState({ acpHosts: [baseHost], supervisors: [baseSup] });
+
+    const el = await mount(<SupervisorConfigModal host={baseHost} onClose={() => {}} />);
+    await vi.waitFor(() => {
+      const fs = el.querySelector('[data-testid="sup-runtime-fieldset"]') as HTMLFieldSetElement | null;
+      expect(fs?.disabled).toBe(false);
+    });
+    expect(probeCalls).toHaveLength(0);
+
+    // Switch to ModelProfile tab and open new profile form -> thinking options follow chosen model.
+    const profilesTab = el.querySelector('[data-testid="sup-cfg-tab-profiles"]') as HTMLButtonElement;
+    await act(async () => {
+      profilesTab.click();
+    });
+    const newBtn = el.querySelector('[data-testid="new-model-profile-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      newBtn.click();
+    });
+
+    const pModelSelect = el.querySelector('select[id$="-pmodel"]') as HTMLSelectElement;
+    const pThinkSelect = el.querySelector('select[id$="-pthink"]') as HTMLSelectElement;
+    expect(Array.from(pThinkSelect.options).map((o) => o.value)).toEqual([
+      "",
+      "low",
+      "high",
+      "__custom__",
+    ]);
+
+    const setSelect = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setSelect.call(pModelSelect, "gemini-flash");
+      pModelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(Array.from(pThinkSelect.options).map((o) => o.value)).toEqual([
+      "",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "__custom__",
+    ]);
+    expect(probeCalls).toHaveLength(0);
   });
 });

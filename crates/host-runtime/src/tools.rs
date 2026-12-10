@@ -1797,6 +1797,7 @@ mod tests {
                 supports_supervisor: false,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
+                ..Default::default()
             })
             .unwrap();
         store

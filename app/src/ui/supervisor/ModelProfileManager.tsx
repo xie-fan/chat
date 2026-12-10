@@ -1,7 +1,11 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { LocalAgent, ModelProfile, SubagentIdentity } from "../../types";
-import { PlusIcon, TrashIcon } from "../icons";
-import { isPiPreset, THINKING_LEVEL_OPTIONS } from "./supervisorMeta";
+import { PlusIcon, RefreshIcon, TrashIcon } from "../icons";
+import {
+  hasProbedThinking,
+  isPiPreset,
+  resolveAgentThinkingOptions,
+} from "./supervisorMeta";
 import { bindStyles } from "../../styles/cx";
 import styles from "./supervisor.module.css";
 
@@ -33,6 +37,9 @@ export interface ModelProfileFormProps {
   refIdentityNames?: string[];
   compact?: boolean;
   submitLabel?: string;
+  probingAgentId?: string | null;
+  probeError?: string;
+  onProbeAgent?: (agent: LocalAgent, opts?: { manual?: boolean }) => Promise<void>;
   onSave: (draft: ModelProfileDraft, saveAsNew: boolean) => Promise<void>;
   onCancel: () => void;
 }
@@ -44,6 +51,9 @@ export function ModelProfileForm({
   refIdentityNames = [],
   compact = false,
   submitLabel,
+  probingAgentId = null,
+  probeError = "",
+  onProbeAgent,
   onSave,
   onCancel,
 }: ModelProfileFormProps) {
@@ -54,16 +64,27 @@ export function ModelProfileForm({
   const [thinkCustom, setThinkCustom] = useState(false);
   const [localErr, setLocalErr] = useState("");
 
-  const thinkValues = useMemo(
-    () => new Set(THINKING_LEVEL_OPTIONS.map((o) => o.value)),
-    [],
-  );
   const chosenAgent = useMemo(
     () => agents.find((a) => a.id === draft.agent_id) ?? null,
     [agents, draft.agent_id],
   );
+  const thinkingCatalog = useMemo(
+    () => resolveAgentThinkingOptions(chosenAgent, draft.model),
+    [chosenAgent, draft.model],
+  );
+  const thinkValues = useMemo(
+    () => new Set(thinkingCatalog.options.map((o) => o.value)),
+    [thinkingCatalog.options],
+  );
   const modelOpts = chosenAgent?.model_options ?? [];
   const chosenIsPi = chosenAgent ? isPiPreset(chosenAgent.preset, chosenAgent.cmd) : false;
+  const isProbingChosen = Boolean(chosenAgent && probingAgentId === chosenAgent.id);
+
+  useEffect(() => {
+    if (!chosenAgent || !onProbeAgent) return;
+    if (hasProbedThinking(chosenAgent)) return;
+    void onProbeAgent(chosenAgent, { manual: false });
+  }, [chosenAgent, onProbeAgent]);
 
   const triggerSave = async (saveAsNew: boolean) => {
     const name = draft.name.trim();
@@ -208,38 +229,91 @@ export function ModelProfileForm({
         </div>
         <div className={cx("sup-field")}>
           <label htmlFor={`${idPrefix}-pthink`}>思考强度</label>
-          <select
-            id={`${idPrefix}-pthink`}
-            value={
-              thinkCustom || (draft.thinking_level && !thinkValues.has(draft.thinking_level))
-                ? "__custom__"
-                : draft.thinking_level
-            }
-            onChange={(e) => {
-              if (e.target.value === "__custom__") {
-                setThinkCustom(true);
-              } else {
-                setThinkCustom(false);
-                setDraft({ ...draft, thinking_level: e.target.value });
+          <div className={cx("row")} style={{ gap: 6 }}>
+            <select
+              id={`${idPrefix}-pthink`}
+              style={{ flex: 1, minWidth: 0 }}
+              aria-describedby={
+                probeError || isProbingChosen || thinkingCatalog.probed || thinkingCatalog.probedEmpty
+                  ? `${idPrefix}-pthink-hint`
+                  : undefined
               }
-            }}
-          >
-            <option value="">（跟随默认）</option>
-            {THINKING_LEVEL_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
+              value={
+                thinkCustom || (draft.thinking_level && !thinkValues.has(draft.thinking_level))
+                  ? "__custom__"
+                  : draft.thinking_level
+              }
+              onChange={(e) => {
+                if (e.target.value === "__custom__") {
+                  setThinkCustom(true);
+                } else {
+                  setThinkCustom(false);
+                  setDraft({ ...draft, thinking_level: e.target.value });
+                }
+              }}
+            >
+              <option value="">
+                {thinkingCatalog.unsupportedForModel
+                  ? "（当前模型不支持思考）"
+                  : `（跟随默认${thinkingCatalog.defaultThinking ? `：${thinkingCatalog.defaultThinking}` : ""}）`}
               </option>
-            ))}
-            <option value="__custom__">自定义…</option>
-          </select>
+              {thinkingCatalog.options.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+              <option value="__custom__">自定义…</option>
+            </select>
+            {chosenAgent && onProbeAgent && (
+              <button
+                type="button"
+                className={cx("btn-ghost sup-mini-btn")}
+                data-testid="probe-profile-thinking-btn"
+                disabled={isProbingChosen}
+                aria-label={isProbingChosen ? "探测中…" : "探测思考档位"}
+                onClick={() => void onProbeAgent(chosenAgent, { manual: true })}
+              >
+                <RefreshIcon size={12} />
+                {isProbingChosen ? "探测中…" : "探测"}
+              </button>
+            )}
+          </div>
           {(thinkCustom || (draft.thinking_level && !thinkValues.has(draft.thinking_level))) && (
             <input
               aria-label="自定义档位思考强度"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               value={draft.thinking_level}
               onChange={(e) => setDraft({ ...draft, thinking_level: e.target.value })}
               placeholder="输入自定义思考档位…"
             />
           )}
+          {probeError ? (
+            <div
+              id={`${idPrefix}-pthink-hint`}
+              className={cx("sup-field-err")}
+              role="alert"
+            >
+              {probeError}
+            </div>
+          ) : isProbingChosen ? (
+            <div id={`${idPrefix}-pthink-hint`} className={cx("sup-field-hint")}>
+              正在探测 CLI 模型与思考档位…
+            </div>
+          ) : thinkingCatalog.unsupportedForModel ? (
+            <div id={`${idPrefix}-pthink-hint`} className={cx("sup-field-hint")} role="status">
+              已探测：当前模型未提供可调思考档位
+            </div>
+          ) : thinkingCatalog.probed ? (
+            <div id={`${idPrefix}-pthink-hint`} className={cx("sup-field-hint")} role="status">
+              已从 CLI 获取 {thinkingCatalog.options.length} 个真实思考档位
+            </div>
+          ) : thinkingCatalog.probedEmpty ? (
+            <div id={`${idPrefix}-pthink-hint`} className={cx("sup-field-hint")}>
+              该 CLI 未上报思考档位，已显示通用预设
+            </div>
+          ) : null}
         </div>
       </div>
       {chosenIsPi && (
@@ -290,6 +364,9 @@ export interface ModelProfileManagerProps {
   profiles: ModelProfile[];
   identities: SubagentIdentity[];
   busy: boolean;
+  probingAgentId?: string | null;
+  probeError?: string;
+  onProbeAgent?: (agent: LocalAgent, opts?: { manual?: boolean }) => Promise<void>;
   onSaveProfile: (draft: ModelProfileDraft, saveAsNew: boolean) => Promise<void>;
   onDeleteProfile: (profile: ModelProfile, refNames: string[]) => Promise<void>;
 }
@@ -299,6 +376,9 @@ export default function ModelProfileManager({
   profiles,
   identities,
   busy,
+  probingAgentId = null,
+  probeError = "",
+  onProbeAgent,
   onSaveProfile,
   onDeleteProfile,
 }: ModelProfileManagerProps) {
@@ -353,6 +433,9 @@ export default function ModelProfileManager({
           agents={agents}
           initialDraft={editing}
           busy={busy}
+          probingAgentId={probingAgentId}
+          probeError={probeError}
+          onProbeAgent={onProbeAgent}
           refIdentityNames={editing.id ? refsByProfile.get(editing.id) ?? [] : []}
           onSave={handleSave}
           onCancel={() => setEditing(null)}

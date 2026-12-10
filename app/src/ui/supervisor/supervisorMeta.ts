@@ -1,6 +1,7 @@
 import type {
   ApprovalStatus,
   HostRole,
+  LocalAgent,
   SubagentRunStatus,
   SupervisorDriverKind,
   SupervisorTriggerPolicy,
@@ -165,6 +166,154 @@ export const THINKING_LEVEL_OPTIONS: ReadonlyArray<{ value: string; label: strin
   { value: "xhigh", label: "xhigh（极高）" },
   { value: "max", label: "max（最大）" },
   { value: "ultra", label: "ultra（超高）" },
+];
+
+const THINKING_LABEL_MAP: Record<string, string> = {
+  off: "off（关闭）",
+  none: "none（关闭）",
+  minimal: "minimal（极低）",
+  low: "low（低）",
+  medium: "medium（中）",
+  high: "high（高）",
+  xhigh: "xhigh（极高）",
+  max: "max（最大）",
+  ultra: "ultra（超高）",
+  auto: "auto（自动）",
+};
+
+export function formatThinkingOptionLabel(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return THINKING_LABEL_MAP[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function hasProbedThinking(agent?: LocalAgent | null): boolean {
+  if (!agent) return false;
+  if (agent.thinking_probed) return true;
+  if ((agent.thinking_options?.length ?? 0) > 0) return true;
+  if (agent.model_thinking_options && Object.keys(agent.model_thinking_options).length > 0) {
+    return true;
+  }
+  return false;
+}
+
+export interface ResolvedThinkingCatalog {
+  options: ReadonlyArray<{ value: string; label: string }>;
+  /** 是否来自 CLI 真实探测的思考档位列表 */
+  probed: boolean;
+  /** 是否已完成探测但 CLI 未上报任何思考档位 */
+  probedEmpty: boolean;
+  /** 探测结果明确表明当前模型不支持可调思考档位 */
+  unsupportedForModel: boolean;
+  /** CLI 探测到的默认思考档位 */
+  defaultThinking: string | null;
+}
+
+export function resolveAgentThinkingOptions(
+  agent?: LocalAgent | null,
+  selectedModel?: string | null,
+): ResolvedThinkingCatalog {
+  const effectiveModel = selectedModel?.trim() || agent?.default_model?.trim() || "";
+  const map = agent?.model_thinking_options;
+  if (map && effectiveModel) {
+    let matchedKey: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(map, effectiveModel)) {
+      matchedKey = effectiveModel;
+    } else {
+      const lower = effectiveModel.toLowerCase();
+      matchedKey = Object.keys(map).find((k) => k.toLowerCase() === lower);
+    }
+    if (matchedKey !== undefined) {
+      const list = (map[matchedKey] ?? []).map((v) => v.trim()).filter(Boolean);
+      if (list.length === 0) {
+        return {
+          options: [],
+          probed: true,
+          probedEmpty: false,
+          unsupportedForModel: true,
+          defaultThinking: null,
+        };
+      }
+      return {
+        options: list.map((v) => ({ value: v, label: formatThinkingOptionLabel(v) })),
+        probed: true,
+        probedEmpty: false,
+        unsupportedForModel: false,
+        defaultThinking: agent?.default_thinking?.trim() || null,
+      };
+    }
+  }
+
+  const agentLevels = (agent?.thinking_options ?? []).map((v) => v.trim()).filter(Boolean);
+  if (agentLevels.length > 0) {
+    return {
+      options: agentLevels.map((v) => ({ value: v, label: formatThinkingOptionLabel(v) })),
+      probed: true,
+      probedEmpty: false,
+      unsupportedForModel: false,
+      defaultThinking: agent?.default_thinking?.trim() || null,
+    };
+  }
+
+  return {
+    options: THINKING_LEVEL_OPTIONS,
+    probed: false,
+    probedEmpty: Boolean(agent?.thinking_probed),
+    unsupportedForModel: false,
+    defaultThinking: null,
+  };
+}
+
+export function mergeProbedAgentMetadata(
+  ag: LocalAgent,
+  probed: {
+    default_model?: string | null;
+    models?: string[];
+    default_thinking?: string | null;
+    thinking_options?: string[];
+    model_thinking_options?: Record<string, string[]>;
+  },
+) {
+  const mergedModels = Array.from(
+    new Set([...(probed.models ?? []), ...(ag.model_options ?? [])].filter(Boolean)),
+  );
+  const nextDefaultModel =
+    probed.default_model ||
+    (ag.default_model && mergedModels.includes(ag.default_model)
+      ? ag.default_model
+      : (mergedModels[0] ?? ag.default_model ?? null));
+  const thinkingOptions = Array.from(
+    new Set((probed.thinking_options ?? []).map((v) => v.trim()).filter(Boolean)),
+  );
+  const modelThinkingOptions: Record<string, string[]> = {};
+  for (const [k, list] of Object.entries(probed.model_thinking_options ?? {})) {
+    const mk = k.trim();
+    if (!mk || !Array.isArray(list)) continue;
+    modelThinkingOptions[mk] = Array.from(
+      new Set(list.map((v) => String(v).trim()).filter(Boolean)),
+    );
+  }
+  const defaultThinking =
+    typeof probed.default_thinking === "string" && probed.default_thinking.trim()
+      ? probed.default_thinking.trim()
+      : null;
+  return {
+    default_model: nextDefaultModel,
+    model_options: mergedModels,
+    default_thinking: defaultThinking,
+    thinking_options: thinkingOptions,
+    model_thinking_options: modelThinkingOptions,
+    thinking_probed: true,
+  };
+}
+
+export const DIRECT_API_THINKING_LEVEL_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "none", label: "none（关闭）" },
+  { value: "minimal", label: "minimal（极低）" },
+  { value: "low", label: "low（低）" },
+  { value: "medium", label: "medium（中）" },
+  { value: "high", label: "high（高）" },
+  { value: "xhigh", label: "xhigh（极高）" },
 ];
 
 export function normalizeThinkingDisplay(raw?: string | null): string {

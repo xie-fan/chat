@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
@@ -174,6 +174,10 @@ fn first_non_empty_env(keys: &[&str]) -> Option<String> {
     None
 }
 
+pub fn env_builtin_api_model() -> Option<String> {
+    first_non_empty_env(&["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"])
+}
+
 impl SupervisorLocalConfig {
     /// Resolves `builtin_api` settings with precedence: local SQLite config -> env vars -> defaults.
     pub fn resolve_builtin_api(&self) -> ResolvedBuiltinApiConfig {
@@ -191,7 +195,7 @@ impl SupervisorLocalConfig {
         let model = if !self.model.trim().is_empty() {
             self.model.trim().to_string()
         } else {
-            first_non_empty_env(&["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"]).unwrap_or_default()
+            env_builtin_api_model().unwrap_or_default()
         };
         let timeout_secs = self
             .api_timeout_secs
@@ -264,6 +268,10 @@ pub struct LocalAgent {
     pub env: HashMap<String, String>,
     pub default_model: Option<String>,
     pub model_options: Vec<String>,
+    pub default_thinking: Option<String>,
+    pub thinking_options: Vec<String>,
+    pub model_thinking_options: BTreeMap<String, Vec<String>>,
+    pub thinking_probed: bool,
     pub supports_mcp: bool,
     pub supports_supervisor: bool,
     pub created_at: String,
