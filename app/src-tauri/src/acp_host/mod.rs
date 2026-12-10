@@ -12,6 +12,7 @@ use host_runtime::auth::{ExecConfirmRequest, HostCallbacks};
 use host_runtime::command;
 use host_runtime::daemon::{probe_agent_full, HostRuntime, HostRuntimeOptions, PairStatus};
 use host_runtime::dirs;
+use host_runtime::llm_provider::DirectApiModelsResult;
 use host_runtime::security::{self, ProjectCandidate};
 use base64::Engine as _;
 use host_runtime::store::{
@@ -23,7 +24,7 @@ use host_runtime::supervisor_engine::approval_to_view;
 use host_runtime::worktree;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, State};
@@ -330,6 +331,14 @@ pub struct UpsertAgentInput {
     #[serde(default)]
     pub model_options: Vec<String>,
     #[serde(default)]
+    pub default_thinking: Option<String>,
+    #[serde(default)]
+    pub thinking_options: Option<Vec<String>>,
+    #[serde(default)]
+    pub model_thinking_options: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    pub thinking_probed: Option<bool>,
+    #[serde(default)]
     pub supports_mcp: Option<bool>,
     #[serde(default)]
     pub supports_supervisor: Option<bool>,
@@ -374,6 +383,66 @@ pub async fn host_upsert_agent(
     }
     let now = Utc::now().to_rfc3339();
     let is_pi = agent.preset.eq_ignore_ascii_case("pi");
+    let cmd_changed = existing.as_ref().is_some_and(|e| e.cmd != cmd);
+    let default_thinking = match agent.default_thinking {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        None if !cmd_changed => existing.as_ref().and_then(|e| e.default_thinking.clone()),
+        None => None,
+    };
+    let has_explicit_thinking =
+        agent.thinking_options.is_some() || agent.model_thinking_options.is_some();
+    let thinking_options = match agent.thinking_options {
+        Some(list) => {
+            let mut out = Vec::new();
+            for s in list.iter().map(|v| v.trim()).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+            out
+        }
+        None if !cmd_changed => existing
+            .as_ref()
+            .map(|e| e.thinking_options.clone())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let model_thinking_options = match agent.model_thinking_options {
+        Some(map) => map
+            .into_iter()
+            .filter_map(|(k, vals)| {
+                let mk = k.trim();
+                if mk.is_empty() {
+                    return None;
+                }
+                let mut clean = Vec::new();
+                for s in vals.iter().map(|v| v.trim()).filter(|s| !s.is_empty()) {
+                    if !clean.iter().any(|x| x == s) {
+                        clean.push(s.to_string());
+                    }
+                }
+                Some((mk.to_string(), clean))
+            })
+            .collect(),
+        None if !cmd_changed => existing
+            .as_ref()
+            .map(|e| e.model_thinking_options.clone())
+            .unwrap_or_default(),
+        None => BTreeMap::new(),
+    };
+    let thinking_probed = match agent.thinking_probed {
+        Some(v) => v,
+        None if has_explicit_thinking => true,
+        None if !cmd_changed => existing.as_ref().map(|e| e.thinking_probed).unwrap_or(false),
+        None => false,
+    };
     let rec = LocalAgent {
         id,
         preset: agent.preset.trim().to_string(),
@@ -382,6 +451,10 @@ pub async fn host_upsert_agent(
         env: agent.env,
         default_model: agent.default_model,
         model_options: agent.model_options,
+        default_thinking,
+        thinking_options,
+        model_thinking_options,
+        thinking_probed,
         supports_mcp: agent.supports_mcp.unwrap_or(!is_pi),
         supports_supervisor: agent.supports_supervisor.unwrap_or(!is_pi),
         created_at: existing
@@ -785,6 +858,23 @@ pub async fn host_compare_and_swap_supervisor_config(
     let rt = state.bind_app(&app);
     validate_and_normalize_supervisor_config(&mut config)?;
     rt.store.compare_and_swap_config(expected_version, &config)
+}
+
+#[tauri::command]
+pub async fn host_list_direct_api_models(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    api_base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<DirectApiModelsResult, String> {
+    let mut cfg = state.bind_app(&app).store.config()?;
+    if let Some(url) = api_base_url {
+        cfg.api_base_url = url;
+    }
+    if let Some(key) = api_key {
+        cfg.api_key = key;
+    }
+    host_runtime::llm_provider::list_direct_api_models(&cfg).await
 }
 
 #[tauri::command]

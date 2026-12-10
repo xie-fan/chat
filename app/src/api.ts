@@ -39,6 +39,7 @@ import type {
   AcpWorkspace,
   ApprovalDecision,
   BrainRunDetailView,
+  DirectApiModelsResult,
   HostGrantView,
   HostRole,
   HostTokenBundle,
@@ -1814,6 +1815,8 @@ export const hostControlApi = {
     hostId: string,
     config: SupervisorLocalConfig | SupervisorLocalConfigPatch,
   ) => put<SupervisorLocalConfig>(`/acp/hosts/${hostId}/local-config`, config),
+  listDirectApiModels: (hostId: string) =>
+    post<DirectApiModelsResult>(`/acp/hosts/${hostId}/direct-api/models`, {}),
   getOperation: <T = unknown>(hostId: string, opId: string) =>
     get<HostOperationStatus<T>>(`/acp/hosts/${hostId}/operations/${encodeURIComponent(opId)}`),
 
@@ -1831,7 +1834,9 @@ export const hostControlApi = {
       installable?: boolean;
       default_model?: string | null;
       models: string[];
+      default_thinking?: string | null;
       thinking_options?: string[];
+      model_thinking_options?: Record<string, string[]>;
       error?: string | null;
     }>(`/acp/hosts/${hostId}/local-agents/${encodeURIComponent(agentId)}/probe`, {}),
 

@@ -45,7 +45,9 @@ import {
   hostRoleRank,
   isPiPreset,
   LOCAL_PRESET_DEFAULTS,
+  mergeProbedAgentMetadata,
   presetMeta,
+  resolveAgentThinkingOptions,
 } from "../supervisor/supervisorMeta";
 
 const cx = bindStyles(styles);
@@ -514,19 +516,11 @@ export default function AgentSettingsSection() {
         if (activeTargetKeyRef.current === reqTargetKey) setErr(probed.error);
         return;
       }
-      const mergedModels = Array.from(
-        new Set([...(probed.models ?? []), ...(ag.model_options ?? [])].filter(Boolean)),
-      );
-      const nextDefault =
-        probed.default_model ||
-        (ag.default_model && mergedModels.includes(ag.default_model)
-          ? ag.default_model
-          : mergedModels[0] ?? ag.default_model ?? null);
+      const merged = mergeProbedAgentMetadata(ag, probed);
       const saved = await reqControl.upsertAgent({
         ...ag,
         env: reqIsLocal ? ag.env : undefined,
-        default_model: nextDefault,
-        model_options: mergedModels,
+        ...merged,
       });
       if (reqIsLocal) {
         setState((cur) => ({
@@ -536,10 +530,14 @@ export default function AgentSettingsSection() {
         setRemoteAgents((cur) => cur.map((a) => (a.id === saved.id ? saved : a)));
       }
       if (activeTargetKeyRef.current === reqTargetKey) {
+        const thinkCount = merged.thinking_options.length;
+        const modelCount = merged.model_options.length;
         setInfoMsg(
-          mergedModels.length > 0
-            ? `探测完成：${saved.name} 发现 ${mergedModels.length} 个模型`
-            : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
+          modelCount > 0
+            ? `探测完成：${saved.name} 发现 ${modelCount} 个模型${thinkCount > 0 ? `、${thinkCount} 个思考档位` : ""}`
+            : thinkCount > 0
+              ? `探测完成：${saved.name} 发现 ${thinkCount} 个思考档位`
+              : `探测完成：${saved.name} 已就绪（可手动添加自定义模型名）`,
         );
       }
     } catch (e) {
@@ -1190,9 +1188,20 @@ export default function AgentSettingsSection() {
                         onClick={() => void handleProbeLocalAgent(ag)}
                       >
                         <RefreshIcon size={12} />{" "}
-                        {probingAgents[ag.id] ? "探测中…" : "探测模型"}
+                        {probingAgents[ag.id] ? "探测中…" : "探测模型与思考"}
                       </button>
                     </div>
+                    {(() => {
+                      const thinkCatalog = resolveAgentThinkingOptions(ag, ag.default_model);
+                      if (!thinkCatalog.probed) return null;
+                      return (
+                        <div className={cx("muted")} style={{ fontSize: 11.5, marginTop: 4 }}>
+                          {thinkCatalog.unsupportedForModel
+                            ? "当前默认模型未提供可调思考档位"
+                            : `已探测思考档位：${thinkCatalog.options.map((o) => o.value).join(" / ")}${thinkCatalog.defaultThinking ? `（默认：${thinkCatalog.defaultThinking}）` : ""}`}
+                        </div>
+                      );
+                    })()}
 
                     <div className={cx("acp-composer-pills")} style={{ marginTop: 8 }}>
                       {ag.model_options.map((m) => (

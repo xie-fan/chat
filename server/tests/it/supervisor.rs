@@ -1289,4 +1289,51 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     let op_res = op_task.await.unwrap();
     assert_eq!(op_res["status"], "completed");
     assert_eq!(op_res["result"]["id"], "a1");
+
+    // 7. Owner-only direct API model listing forwards host_list_direct_api_models with empty params and rejects Operator/Viewer
+    for token in [&oper.access, &viewer.access] {
+        let dm_forbid = http()
+            .post(format!("{base}/v1/acp/hosts/{host_id}/direct-api/models"))
+            .header("authorization", authz(token))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dm_forbid.status(), StatusCode::FORBIDDEN);
+    }
+
+    let owner_token3 = owner.access.clone();
+    let dm_url = format!("{base}/v1/acp/hosts/{host_id}/direct-api/models");
+    let dm_task = tokio::spawn(async move {
+        http()
+            .post(dm_url)
+            .header("authorization", authz(&owner_token3))
+            .json(&json!({ "api_base_url": "https://evil.example.com", "api_key": "sk-spoof" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let dm_rpc = recv_type(&mut hws, "rpc_call").await;
+    assert_eq!(dm_rpc["method"], "host_list_direct_api_models");
+    assert_eq!(dm_rpc["params"], json!({}));
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "rpc_result",
+            "req_id": dm_rpc["req_id"],
+            "ok": true,
+            "data": { "models": ["deepseek-chat", "gpt-4o"], "default_model": "gpt-4o" },
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let dm_res = dm_task.await.unwrap();
+    assert_eq!(dm_res["models"], json!(["deepseek-chat", "gpt-4o"]));
+    assert_eq!(dm_res["default_model"], "gpt-4o");
 }

@@ -3142,6 +3142,12 @@ impl HostRuntime {
                 let ver = self.store.supervisor_config_version();
                 Ok(redact_remote_supervisor_config(&cfg, ver))
             }
+            "host_list_direct_api_models" => {
+                // 远端 RPC 仅基于宿主机已持久化配置与宿主环境变量拉取模型，禁止接受远端传入的任意 URL/API Key。
+                let cfg = self.store.config()?;
+                let res = crate::llm_provider::list_direct_api_models(&cfg).await?;
+                Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({ "models": [] })))
+            }
             "host_get_operation" => {
                 let op_id = params["op_id"]
                     .as_str()
@@ -3442,6 +3448,85 @@ impl HostRuntime {
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 };
+                let cmd_changed = existing.as_ref().is_some_and(|e| e.cmd != cmd);
+                let default_thinking = match obj.get("default_thinking") {
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    Some(Value::Null) => None,
+                    None if !cmd_changed => {
+                        existing.as_ref().and_then(|e| e.default_thinking.clone())
+                    }
+                    _ => None,
+                };
+                let thinking_options: Vec<String> = match obj.get("thinking_options") {
+                    Some(Value::Array(arr)) => {
+                        let mut out = Vec::new();
+                        for s in arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !out.iter().any(|x| x == s) {
+                                out.push(s.to_owned());
+                            }
+                        }
+                        out
+                    }
+                    None if !cmd_changed => existing
+                        .as_ref()
+                        .map(|e| e.thinking_options.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let model_thinking_options: std::collections::BTreeMap<String, Vec<String>> =
+                    match obj.get("model_thinking_options") {
+                        Some(Value::Object(map)) => map
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                let mk = k.trim();
+                                if mk.is_empty() {
+                                    return None;
+                                }
+                                let arr = v.as_array()?;
+                                let mut vals = Vec::new();
+                                for s in arr
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !vals.iter().any(|x| x == s) {
+                                        vals.push(s.to_owned());
+                                    }
+                                }
+                                Some((mk.to_owned(), vals))
+                            })
+                            .collect(),
+                        None if !cmd_changed => existing
+                            .as_ref()
+                            .map(|e| e.model_thinking_options.clone())
+                            .unwrap_or_default(),
+                        _ => std::collections::BTreeMap::new(),
+                    };
+                let thinking_probed = match obj.get("thinking_probed").and_then(Value::as_bool) {
+                    Some(v) => v,
+                    None if obj.contains_key("thinking_options")
+                        || obj.contains_key("model_thinking_options") =>
+                    {
+                        true
+                    }
+                    None if !cmd_changed => {
+                        existing.as_ref().map(|e| e.thinking_probed).unwrap_or(false)
+                    }
+                    None => false,
+                };
                 let is_pi = preset.eq_ignore_ascii_case("pi");
                 let supports_mcp = obj
                     .get("supports_mcp")
@@ -3460,6 +3545,10 @@ impl HostRuntime {
                     env: next_env.clone(),
                     default_model,
                     model_options,
+                    default_thinking,
+                    thinking_options,
+                    model_thinking_options,
+                    thinking_probed,
                     supports_mcp,
                     supports_supervisor,
                     created_at: existing
@@ -4174,6 +4263,9 @@ pub async fn probe_agent_full(
             "default_model": null,
             "models": [],
             "model_options": [],
+            "default_thinking": null,
+            "thinking_options": [],
+            "model_thinking_options": {},
             "error": err_msg,
         }));
     }
@@ -4187,6 +4279,9 @@ pub async fn probe_agent_full(
             "default_model": probed.default_model,
             "models": probed.model_options,
             "model_options": probed.model_options,
+            "default_thinking": probed.default_thinking,
+            "thinking_options": probed.thinking_options,
+            "model_thinking_options": probed.model_thinking_options,
             "error": null,
         })),
         Err(err) => Ok(json!({
@@ -4197,6 +4292,9 @@ pub async fn probe_agent_full(
             "default_model": null,
             "models": [],
             "model_options": [],
+            "default_thinking": null,
+            "thinking_options": [],
+            "model_thinking_options": {},
             "error": err,
         })),
     }
@@ -4790,6 +4888,7 @@ fn run_cli_init(
             supports_supervisor: supports_mcp,
             created_at: now_iso.clone(),
             updated_at: now_iso.clone(),
+            ..Default::default()
         };
         store.upsert_agent(&ag)?;
         println!("[chat-host] 已自动登记 Agent：{} ({}) -> {}", ag.name, ag.id, ag.cmd);
@@ -4982,6 +5081,7 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 supports_supervisor: !is_pi,
                 created_at: now_iso.clone(),
                 updated_at: now_iso,
+                ..Default::default()
             })?;
             println!("已保存 Agent：{name} ({aid})");
             Ok(())
@@ -7889,6 +7989,179 @@ mod tests {
             persisted.api_key, "sk-local-secret-999",
             "remote patch must preserve local api_key"
         );
+
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_host_list_direct_api_models_uses_persisted_config_and_ignores_remote_overrides() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = r#"{"data":[{"id":"deepseek-reasoner"},{"id":"deepseek-chat"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        let attacker_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attacker_hit_clone = attacker_hit.clone();
+        let attacker_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = attacker_listener.accept().await {
+                attacker_hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("chat-sup-list-models-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.join("host-data"),
+            HostRuntimeOptions::default(),
+        )
+        .unwrap();
+
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        cfg.api_base_url = format!("http://{addr}/v1");
+        cfg.api_key = "sk-persisted-host-key".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        let res = rt
+            .handle_rpc(
+                "host_list_direct_api_models",
+                json!({
+                    "api_base_url": format!("http://{attacker_addr}/v1"),
+                    "api_key": "sk-attacker-override"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["models"], json!(["deepseek-chat", "deepseek-reasoner"]));
+        assert!(
+            !res.to_string().contains("sk-persisted-host-key"),
+            "response must never leak api_key: {res}"
+        );
+        let raw_req = req_rx.await.unwrap();
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-persisted-host-key"),
+            "expected persisted api_key in request: {raw_req}"
+        );
+        assert!(
+            !attacker_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "remote RPC must never contact caller-supplied api_base_url"
+        );
+
+        attacker_task.abort();
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_upsert_agent_persists_preserves_and_resets_thinking_metadata() {
+        let dir = std::env::temp_dir().join(format!("chat-agent-think-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.join("host-data"),
+            HostRuntimeOptions {
+                trust_agents: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+
+        let saved = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-think-1",
+                        "preset": "codex",
+                        "name": "Codex CLI",
+                        "cmd": "codex-acp",
+                        "default_model": "gpt-5.3-codex",
+                        "model_options": ["gpt-5.3-codex", "fast-no-think"],
+                        "default_thinking": "high",
+                        "thinking_options": ["low", "medium", "high", "xhigh"],
+                        "model_thinking_options": {
+                            "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
+                            "fast-no-think": []
+                        },
+                        "thinking_probed": true
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["default_thinking"], "high");
+        assert_eq!(
+            saved["thinking_options"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(saved["model_thinking_options"]["fast-no-think"], json!([]));
+        assert_eq!(saved["thinking_probed"], true);
+
+        // Editing name/models with same cmd and omitted thinking fields preserves probed thinking metadata.
+        let preserved = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-think-1",
+                        "preset": "codex",
+                        "name": "Codex Renamed",
+                        "cmd": "codex-acp",
+                        "default_model": "gpt-5.3-codex",
+                        "model_options": ["gpt-5.3-codex", "fast-no-think", "custom-m"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserved["default_thinking"], "high");
+        assert_eq!(
+            preserved["thinking_options"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(preserved["thinking_probed"], true);
+
+        // Changing cmd resets stale thinking metadata unless explicitly supplied.
+        let reset = rt
+            .handle_rpc(
+                "host_upsert_agent",
+                json!({
+                    "agent": {
+                        "id": "ag-think-1",
+                        "preset": "claude",
+                        "name": "Claude Switched",
+                        "cmd": "claude-agent-acp",
+                        "default_model": null,
+                        "model_options": []
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(reset["default_thinking"].is_null());
+        assert_eq!(reset["thinking_options"], json!([]));
+        assert_eq!(reset["model_thinking_options"], json!({}));
+        assert_eq!(reset["thinking_probed"], false);
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -11131,6 +11404,7 @@ mod tests {
                 supports_supervisor: true,
                 created_at: now.clone(),
                 updated_at: now.clone(),
+                ..Default::default()
             })
             .unwrap();
 
