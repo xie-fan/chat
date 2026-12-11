@@ -1,6 +1,6 @@
 import { bindStyles } from "../../styles/cx";
 import styles from "./ConvList.module.css";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { convs } from "../../api";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -41,7 +41,16 @@ function muteLabel(c: ConversationView): string {
   return "已静音";
 }
 
-const ConvList = memo(function ConvList() {
+const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) {
+  const asideRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const el = asideRef.current;
+    if (!el) return;
+    el.inert = inert;
+    return () => {
+      el.inert = false;
+    };
+  }, [inert]);
   const conversations = useAppSelector((s) => s.conversations);
   const meId = useAppSelector((s) => s.me?.id);
   const wsReady = useAppSelector((s) => s.wsReady);
@@ -112,7 +121,7 @@ const ConvList = memo(function ConvList() {
   };
 
   return (
-    <aside className={cx("conv-list")} data-testid="conv-list">
+    <aside ref={asideRef} className={cx("conv-list")} data-testid="conv-list">
       <div className={cx("conv-header-wrap")}>
         <div className={cx("conv-head-top")}>
           <div className={cx("conv-head-title-row")}>

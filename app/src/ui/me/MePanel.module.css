@@ -2,8 +2,8 @@
 .sess-row { align-items: flex-start; }
 .sess-head { display: flex; align-items: center; gap: 6px; }
 .sess-current {
-  color: var(--accent-fg); border: 1px solid var(--green); border-radius: 4px;
-  font-size: 10px; padding: 0 4px; flex-shrink: 0;
+  color: var(--accent-fg); border: 1px solid var(--accent-ring); background: var(--accent-soft);
+  border-radius: 999px; font-size: 10.5px; font-weight: 600; padding: 1px 7px; flex-shrink: 0;
 }
 .sess-ua {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -36,10 +36,10 @@
   min-width: 0;
   word-break: break-all;
   font-size: 12px;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
+  padding: 7px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-subtle);
 }
 .push-actions {
   display: flex;
@@ -93,9 +93,9 @@ input.switch:checked { background: var(--accent-bg); }
 input.switch:checked::after { transform: translateX(16px); }
 input.switch:disabled { opacity: 0.5; cursor: default; }
 input.switch:focus-visible { outline: 2px solid var(--focus-outline); outline-offset: 2px; }
-.seg { display: inline-flex; flex-shrink: 0; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
-.seg-opt { padding: 4px 12px; border-radius: 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
-.seg-opt:global(.on) { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px var(--shadow-soft); }
+.seg { display: inline-flex; flex-shrink: 0; padding: 3px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-subtle); }
+.seg-opt { padding: 4px 12px; border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--muted); cursor: pointer; }
+.seg-opt:global(.on) { background: var(--panel); color: var(--text); box-shadow: var(--shadow-sm); font-weight: 600; }
 .seg-opt input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
 .seg-opt:has(input:focus-visible) { outline: 2px solid var(--focus-outline); }
 :global(.avatar):global(.bot-avatar) {

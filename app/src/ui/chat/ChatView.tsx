@@ -61,6 +61,9 @@ import type {
 import { refreshAcpBootstrap, sendMeeting, isLocalAttachmentId, getPendingLocalFile } from "../../ws";
 import EmptyState from "../EmptyState";
 import { confirmDialog } from "../Modal";
+import { hasOpenModalDialog } from "../useLightDismissDialog";
+import { useMobileLayout } from "../useMobileViewport";
+import { useSwipeBack } from "../useSwipeBack";
 import { extractRemoteBrainHistoryRuns, mergeBrainRunsWithLiveEvents, mergeRefreshedBrainRuns } from "../supervisor/supervisorSteps";
 import { isSubagentActive, isSupervisorUser } from "../supervisor/supervisorMeta";
 import ChatComposer from "./ChatComposer";
@@ -68,7 +71,7 @@ import ChatHeader from "./ChatHeader";
 import ChatOverlays from "./ChatOverlays";
 import type { RecordViewState } from "./ChatRecordView";
 import MessageTimeline from "./MessageTimeline";
-import { resetBackLayers } from "./backStack";
+import { BACK_PRIORITY, pushBackLayer, resetBackLayers } from "./backStack";
 import {
   editRejected,
   ownsEditResult,
@@ -1085,15 +1088,49 @@ export default function ChatView() {
 
   const previewBlocksBack = Boolean((preview || stagedPreview) && !previewCollapsed);
   const fwdOpen = Boolean(fwdMsg || fwdBatch || fwdRecord);
+  const isMobileLayout = useMobileLayout();
+
+  const handleCloseInfo = useCallback(() => setShowInfo(false), []);
+  const handleCloseSheet = useCallback(() => setSheet(null), []);
+  const handleCloseConversation = useCallback(() => setState({ activeConv: null }), []);
+
+  // 移动端全屏会话页注册为 page 级返回层（低于所有浮层/弹窗）
+  useEffect(() => {
+    if (!isMobileLayout || !convId) return;
+    return pushBackLayer(handleCloseConversation, { priority: BACK_PRIORITY.page });
+  }, [isMobileLayout, convId, handleCloseConversation]);
+
+  const hasChatOverlayOpen = Boolean(
+    showInfo ||
+      showPoll ||
+      fwdOpen ||
+      recordView ||
+      previewBlocksBack ||
+      msgMenu ||
+      sheet ||
+      supDrawer.open ||
+      supConfigHost ||
+      msMode,
+  );
+
+  useSwipeBack({
+    ref: chatViewRef,
+    enabled: isMobileLayout && Boolean(convId) && !hasChatOverlayOpen,
+    canStart: () => !hasOpenModalDialog(),
+    onBack: handleCloseConversation,
+  });
 
   useChatKeyboard({
     msMode,
+    showInfo,
     recordView,
     previewBlocksBack,
     fwdOpen,
     msgMenuOpen: Boolean(msgMenu),
     sheetOpen: Boolean(sheet),
     onExitMultiSelect: exitMultiSelect,
+    onCloseInfo: handleCloseInfo,
+    onCloseSheet: handleCloseSheet,
     onPopRecordLevel: popRecordLevel,
     onCloseRecordView: closeRecordView,
     onCloseAllPreview: closeAllPreview,
@@ -1760,7 +1797,6 @@ export default function ChatView() {
   }, []);
 
   const handleToggleInfo = useCallback(() => setShowInfo((v) => !v), []);
-  const handleCloseInfo = useCallback(() => setShowInfo(false), []);
   const handleOpenSupConfig = useCallback(() => {
     if (activeSupervisorHost) setSupConfigHostId(activeSupervisorHost.id);
   }, [activeSupervisorHost]);
@@ -1775,7 +1811,6 @@ export default function ChatView() {
   const handleClosePoll = useCallback(() => setShowPoll(false), []);
   const handleClearEmojiPick = useCallback(() => setEmojiPick(null), []);
   const handleCloseMsgMenu = useCallback(() => setMsgMenu(null), []);
-  const handleCloseSheet = useCallback(() => setSheet(null), []);
   const handleCloseFwdMsg = useCallback(() => setFwdMsg(null), []);
   const handleCloseFwdBatch = useCallback(() => setFwdBatch(null), []);
   const handleCloseFwdRecord = useCallback(() => setFwdRecord(null), []);

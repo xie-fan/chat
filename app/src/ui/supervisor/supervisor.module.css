@@ -72,14 +72,15 @@
   display: inline-flex;
   align-items: stretch;
   flex-shrink: 0;
-  margin: 6px 12px 10px;
-  padding: 5px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  margin: 6px 20px 8px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
   background: var(--bg-panel);
-  font-size: 12px;
+  box-shadow: var(--shadow-sm);
+  font-size: 12.5px;
   color: var(--text);
-  max-width: min(560px, calc(100% - 24px));
+  max-width: min(600px, calc(100% - 40px));
   flex-direction: column;
   align-self: flex-start;
   width: fit-content;
@@ -193,13 +194,14 @@
 .sup-appr-bar {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 8px 11px;
-  border-radius: 10px;
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.08);
-  font-size: 12px;
-  max-width: min(540px, 100%);
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.06);
+  box-shadow: var(--shadow-sm);
+  font-size: 12.5px;
+  max-width: min(560px, 100%);
   min-width: 0;
   overflow: hidden;
 }
@@ -263,44 +265,47 @@
 }
 .sup-appr-cmd-full {
   margin: 0;
-  padding: 7px 9px;
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0F172A;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   font-family: var(--mono, ui-monospace, monospace);
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 180px;
   overflow-y: auto;
-  color: var(--text-main);
+  color: #E2E8F0;
 }
 .sup-appr-btns {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 .sup-appr-btn {
   appearance: none;
-  border: 1px solid var(--border-strong);
-  background: var(--panel, var(--surface, var(--bg)));
+  border: 1px solid var(--border-color);
+  background: var(--bg-panel);
   color: var(--text);
-  border-radius: 7px;
-  padding: 4px 10px;
-  min-block-size: 26px;
-  font-size: 11.5px;
+  border-radius: 8px;
+  padding: 5px 12px;
+  min-block-size: 28px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  transition: background .15s, border-color .15s;
 }
 .sup-appr-btn.is-allow {
   background: var(--accent-bg);
   border-color: var(--accent-bg);
   color: var(--on-accent);
+  box-shadow: 0 2px 6px var(--accent-ring);
 }
 .sup-appr-btn.is-deny {
   color: var(--danger-fg);
@@ -440,10 +445,10 @@
 .sup-drawer-panel {
   width: 100%;
   height: 100%;
-  background: var(--panel, var(--surface, var(--bg)));
+  background: var(--bg-panel);
   color: var(--text);
-  border-left: 1px solid var(--border-strong);
-  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.16);
+  border-left: 1px solid var(--border-color);
+  box-shadow: -8px 0 32px rgba(15, 23, 42, 0.08);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -465,11 +470,11 @@
 .sup-modal-panel {
   width: 100%;
   max-height: 90dvh;
-  background: var(--panel, var(--surface, var(--bg)));
+  background: var(--bg-panel);
   color: var(--text);
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.26);
+  border: 1px solid var(--border-color);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -496,7 +501,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 16px;
+  height: 60px;
+  padding: 0 18px;
   border-bottom: 1px solid var(--border-color);
   flex-shrink: 0;
 }
@@ -514,7 +520,8 @@
 .sup-drawer-title {
   margin: 0;
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -600,23 +607,29 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  border-top: 1px solid var(--border);
-  background: var(--bg);
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-panel);
   flex-shrink: 0;
 }
 .sup-followup-bar input {
   flex: 1;
   min-width: 0;
-  min-height: 34px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
   color: var(--text-main);
   font-family: inherit;
   font-size: 13px;
   line-height: 1.35;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.sup-followup-bar input:focus {
+  border-color: var(--focus-outline);
+  background: var(--bg-panel);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .sup-task-list {
@@ -658,36 +671,41 @@
   appearance: none;
   width: 100%;
   text-align: left;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--bg-panel);
   color: var(--text);
-  padding: 9px 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 .sup-brain-item {
   appearance: none;
   width: 100%;
   text-align: left;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--bg-panel);
   color: var(--text);
-  padding: 9px 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
+  box-shadow: var(--shadow-sm);
 }
 .sup-task-row:hover {
   border-color: var(--accent-ring);
-  background: var(--accent-soft);
+  background: var(--bg-panel);
+  box-shadow: 0 4px 12px var(--accent-soft);
 }
 .sup-task-row-title {
   font-weight: 600;
-  font-size: 13px;
+  font-size: 13.5px;
+  letter-spacing: -0.005em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -699,6 +717,7 @@
   flex-wrap: wrap;
   gap: 6px;
   font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted, var(--muted));
 }
 .sup-brain-head {
@@ -708,6 +727,7 @@
   flex-wrap: wrap;
   gap: 6px;
   font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted, var(--muted));
 }
 .sup-task-row-prog {

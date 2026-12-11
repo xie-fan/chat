@@ -1,4 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { BACK_PRIORITY, pushBackLayer } from "./chat/backStack";
+import { hasOpenModalDialog } from "./useLightDismissDialog";
+import { useMobileLayout } from "./useMobileViewport";
+import { useSwipeBack } from "./useSwipeBack";
 import { bindStyles } from "../styles/cx";
 import styles from "./SettingsShell.module.css";
 
@@ -29,6 +33,36 @@ export default function SettingsShell({ sections }: { sections: SettingsSection[
   const [folded, setFolded] = useState<Set<string>>(new Set());
   const cur = all.find((x) => x.id === id) ?? all[0];
 
+  const isMobile = useMobileLayout();
+  const navRef = useRef<HTMLElement>(null);
+  const scrimRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const closeSection = useCallback(() => setOpened(false), []);
+
+  // 移动端设置子页：接入系统返回栈（page 级）与页内右滑返回
+  useEffect(() => {
+    if (!isMobile || !opened) return;
+    return pushBackLayer(closeSection, { priority: BACK_PRIORITY.page });
+  }, [isMobile, opened, closeSection]);
+
+  // 移动端打开子页时对底层导航栏置 inert，避免焦点与读屏穿透到被遮挡的列表
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    nav.inert = isMobile && opened;
+    return () => {
+      nav.inert = false;
+    };
+  }, [isMobile, opened]);
+
+  useSwipeBack({
+    ref: bodyRef,
+    scrimRef,
+    enabled: isMobile && opened,
+    canStart: () => !hasOpenModalDialog(),
+    onBack: closeSection,
+  });
+
   const item = (x: SettingsSection, sub: boolean) => (
     <button
       key={x.id}
@@ -45,7 +79,7 @@ export default function SettingsShell({ sections }: { sections: SettingsSection[
 
   return (
     <main className={cx(`st-shell${opened ? " opened" : ""}`)}>
-      <nav className={cx("st-nav")}>
+      <nav ref={navRef} className={cx("st-nav")}>
         {sections.map((x) => {
           if (!x.children) return item(x, false);
           const open = !folded.has(x.id);
@@ -72,7 +106,8 @@ export default function SettingsShell({ sections }: { sections: SettingsSection[
           );
         })}
       </nav>
-      <div className={cx("st-body")}>
+      <div ref={scrimRef} className={cx("st-swipe-scrim")} aria-hidden="true" />
+      <div ref={bodyRef} className={cx("st-body")}>
         <div className={cx(`st-page${cur.wide ? " wide" : ""}`)}>
           <h2 className={cx("st-head")}>
             <button className={cx("chat-back")} aria-label="返回" onClick={() => setOpened(false)}>

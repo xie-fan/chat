@@ -12,6 +12,8 @@ export type ModalDialogProps = AccessibleNameProps & {
   style?: CSSProperties;
   nonModal?: boolean;
   escapeDismiss?: boolean;
+  backDismiss?: boolean;
+  backPriority?: number;
   shouldIgnoreLightDismiss?: () => boolean;
   restoreFocusTo?: HTMLElement | null;
   "data-testid"?: string;
@@ -32,6 +34,8 @@ export default function ModalDialog({
   style,
   nonModal = false,
   escapeDismiss = true,
+  backDismiss = true,
+  backPriority,
   shouldIgnoreLightDismiss,
   restoreFocusTo,
   "data-testid": testId,
@@ -39,6 +43,8 @@ export default function ModalDialog({
   const dialogRef = useLightDismissDialog(onClose, {
     nonModal,
     escapeDismiss,
+    backDismiss,
+    backPriority,
     shouldIgnoreLightDismiss,
     restoreFocusTo,
   });
