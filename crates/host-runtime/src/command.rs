@@ -268,7 +268,7 @@ pub async fn kill_pid_tree(pid: u32) {
     #[cfg(unix)]
     {
         let mut k = Command::new("kill");
-        k.args(["-KILL", &format!("-{pid}")]);
+        k.args(["-KILL", "--", &format!("-{pid}")]);
         k.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
