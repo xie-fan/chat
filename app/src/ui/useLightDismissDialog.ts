@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { BACK_PRIORITY, pushBackLayer } from "./chat/backStack";
 
 export interface DialogBehaviorOptions {
   /** 为 true 时以非模态 `show()` 打开，不阻断背后聊天输入与滚动 */
@@ -7,6 +8,10 @@ export interface DialogBehaviorOptions {
   enabled?: boolean;
   /** 为 false 时非模态下不响应 Escape 关闭（如移动端已收起的抽屉），默认 true */
   escapeDismiss?: boolean;
+  /** 为 false 时不注册进移动端返回栈（默认模态弹窗自动注册） */
+  backDismiss?: boolean;
+  /** 返回栈优先级（默认 overlay=10；DialogHost 确认/提示框使用 dialog=20） */
+  backPriority?: number;
   /** 关闭前的防误触拦截器（仅拦截指针/点击轻触关窗，不阻止 Escape 或原生 dialog 已关闭后的 onClose 状态清理） */
   shouldIgnoreLightDismiss?: () => boolean;
   /** 指定关闭/卸载时归还焦点的目标元素（如排队弹窗跨项保留初始触发器） */
@@ -41,6 +46,14 @@ export function hasOpenModalDialog(): boolean {
   }
 }
 
+export function isTopModalDialog(dialog: HTMLDialogElement | null): boolean {
+  if (!dialog) return false;
+  if (modalStack.length > 0) {
+    return modalStack[modalStack.length - 1] === dialog;
+  }
+  return dialog.open;
+}
+
 function restoreFocusIfSafe(prev: HTMLElement | null, dialog: HTMLDialogElement) {
   if (!prev || !prev.isConnected || dialog.contains(prev)) return;
   const topModal = modalStack[modalStack.length - 1];
@@ -70,6 +83,8 @@ export function useLightDismissDialog(
     nonModal = false,
     enabled = true,
     escapeDismiss = true,
+    backDismiss = true,
+    backPriority = BACK_PRIORITY.overlay,
     shouldIgnoreLightDismiss,
     restoreFocusTo,
   } = options;
@@ -104,6 +119,12 @@ export function useLightDismissDialog(
     let closingFromUnmount = false;
     let closedEmitted = false;
     let focusRestored = false;
+    let unregisterBack: (() => void) | undefined;
+
+    const releaseBack = () => {
+      unregisterBack?.();
+      unregisterBack = undefined;
+    };
 
     const restoreOnce = () => {
       if (focusRestored) return;
@@ -123,6 +144,7 @@ export function useLightDismissDialog(
         return;
       }
       closedEmitted = true;
+      releaseBack();
       removeModal(dialog);
       dialog.returnValue = "";
       restoreOnce();
@@ -194,6 +216,7 @@ export function useLightDismissDialog(
     const dismiss = (fromPointerDismiss: boolean) => {
       if (closedEmitted) return;
       if (fromPointerDismiss && shouldIgnoreLightDismissRef.current?.()) return;
+      releaseBack();
       if (typeof dialog.close === "function" && dialog.open) {
         dialog.close();
       } else {
@@ -203,6 +226,10 @@ export function useLightDismissDialog(
         onCloseRef.current();
       }
     };
+
+    if (!nonModal && backDismiss) {
+      unregisterBack = pushBackLayer(() => dismiss(false), { priority: backPriority });
+    }
 
     let pressedOutside: boolean | null = null;
     const handlePointerDown = (event: PointerEvent) => {
@@ -277,6 +304,7 @@ export function useLightDismissDialog(
 
     return () => {
       closingFromUnmount = true;
+      releaseBack();
       removeModal(dialog);
       dialog.removeEventListener("cancel", handleCancel);
       dialog.removeEventListener("close", handleClose);
@@ -296,7 +324,7 @@ export function useLightDismissDialog(
       }
       restoreOnce();
     };
-  }, [nonModal, enabled, escapeDismiss]);
+  }, [nonModal, enabled, escapeDismiss, backDismiss, backPriority]);
 
   return ref;
 }

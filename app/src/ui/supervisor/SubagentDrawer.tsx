@@ -57,7 +57,13 @@ import {
   isSubagentActive,
   subagentStateMeta,
 } from "./supervisorMeta";
-import { LIGHT_DISMISS_PROPS, useLightDismissDialog } from "../useLightDismissDialog";
+import {
+  isTopModalDialog,
+  LIGHT_DISMISS_PROPS,
+  useLightDismissDialog,
+} from "../useLightDismissDialog";
+import { pushBackLayer } from "../chat/backStack";
+import { useSwipeBack } from "../useSwipeBack";
 
 const cx = bindStyles(styles);
 
@@ -237,6 +243,7 @@ export default function SubagentDrawer({
   const followupInputId = useId();
   const isWide = useIsWideViewport();
   const dialogRef = useLightDismissDialog(onClose, { nonModal: isWide });
+  const panelRef = useRef<HTMLDivElement>(null);
   const [copiedFallbackCmd, setCopiedFallbackCmd] = useState(false);
 
   const resolvedHostId = hostId ?? supervisor?.host_id ?? initialFallbackRef?.host_id ?? null;
@@ -1189,6 +1196,35 @@ export default function SubagentDrawer({
     else onClose();
   };
 
+  const showingRunDetail = !isWide && topTab === "subagents" && Boolean(selectedRunId);
+
+  // 窄屏/移动端查看单个子代理详情时：系统返回/右滑优先退回子代理列表，再返回才关闭抽屉
+  useEffect(() => {
+    if (!showingRunDetail) return;
+    return pushBackLayer(() => {
+      setSelectedRunId(null);
+      setErrWithSource("", null);
+      setWorktreeMsg("");
+    });
+  }, [showingRunDetail, setErrWithSource]);
+
+  useSwipeBack({
+    ref: panelRef,
+    enabled: !isWide && !resizing,
+    useBuiltInScrim: false,
+    resetAfterCommit: showingRunDetail,
+    canStart: () => isTopModalDialog(dialogRef.current),
+    onBack: () => {
+      if (selectedRunId && topTab === "subagents") {
+        setSelectedRunId(null);
+        setErrWithSource("", null);
+        setWorktreeMsg("");
+      } else {
+        closeDialog();
+      }
+    },
+  });
+
   const activeFallback =
     !selectedRun && selectedRunId && initialFallbackRef?.run_id === selectedRunId
       ? initialFallbackRef
@@ -1224,7 +1260,7 @@ export default function SubagentDrawer({
           onPointerDown={startResize}
         />
       )}
-      <div className={cx("sup-drawer-panel")}>
+      <div ref={panelRef} className={cx("sup-drawer-panel")}>
         <header className={cx("sup-drawer-head")}>
           <div className={cx("row")} style={{ gap: 8, minWidth: 0 }}>
             {selectedRunId && topTab === "subagents" ? (

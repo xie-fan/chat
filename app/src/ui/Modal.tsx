@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useSyncExternalStore } from "react";
+import { BACK_PRIORITY } from "./chat/backStack";
 import ModalDialog from "./ModalDialog";
 import { bindStyles } from "../styles/cx";
 import styles from "./Modal.module.css";
@@ -113,6 +114,7 @@ export function DialogHost() {
     <ModalDialog
       key={d.id}
       labelledBy={titleId}
+      backPriority={BACK_PRIORITY.dialog}
       restoreFocusTo={queueTriggerRef.current}
       onClose={() => resolveDialog(false)}
       data-testid="modal"

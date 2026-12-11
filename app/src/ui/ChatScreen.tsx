@@ -1,6 +1,6 @@
 import { bindStyles } from "../styles/cx";
 import styles from "./ChatScreen.module.css";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
@@ -22,7 +22,8 @@ import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
 import InteractiveRow from "./InteractiveRow";
 import ChatView from "./chat/ChatView";
 import ConvList from "./chat/ConvList";
-import { consumeBack } from "./chat/backStack";
+import { bindBackHistory } from "./chat/backStack";
+import { useMobileLayout } from "./useMobileViewport";
 import {
   ChatBubbleIcon,
   ContactsIcon,
@@ -47,6 +48,7 @@ const AcpWorkspaceView = __IS_DESKTOP_TARGET__
 export default function ChatScreen() {
   const me = useAppSelector((s) => s.me);
   const tab = useAppSelector((s) => s.tab);
+  const hasActiveConv = useAppSelector((s) => Boolean(s.activeConv));
   const wsReady = useAppSelector((s) => s.wsReady);
   const toasts = useAppSelector((s) => s.toasts);
   const totalUnread = useAppSelector((s) =>
@@ -72,15 +74,22 @@ export default function ChatScreen() {
     return () => mq?.removeEventListener("change", sync);
   }, []);
 
-  // Android 硬件返回键支持
+  const isMobile = useMobileLayout();
+  const mobileChatCovered = isMobile && tab === "chats" && hasActiveConv;
+  const railRef = useRef<HTMLElement>(null);
+
+  // 移动端全屏会话覆盖在底部栏与会话列表之上时，对被遮挡的底层区域置 inert 防止焦点穿透
   useEffect(() => {
-    history.pushState({ chat: 1 }, "");
-    const onPop = () => {
-      if (consumeBack()) history.pushState({ chat: 1 }, "");
+    const rail = railRef.current;
+    if (!rail) return;
+    rail.inert = mobileChatCovered;
+    return () => {
+      rail.inert = false;
     };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [mobileChatCovered]);
+
+  // 移动端系统侧滑返回 / Android 返回键 / 浏览器后退历史同步
+  useEffect(() => bindBackHistory(), []);
 
   useEffect(() => {
     if (!desktop && tab === "agents") {
@@ -90,7 +99,7 @@ export default function ChatScreen() {
 
   return (
     <div className={cx("shell")} data-critical="shell">
-      <nav className={cx("rail")} data-critical="rail" aria-label="主导航">
+      <nav ref={railRef} className={cx("rail")} data-critical="rail" aria-label="主导航">
         <button
           type="button"
           className={cx("rail-avatar-btn")}
@@ -185,7 +194,7 @@ export default function ChatScreen() {
 
       {tab === "chats" && (
         <>
-          <ConvList />
+          <ConvList inert={mobileChatCovered} />
           <ChatView />
         </>
       )}

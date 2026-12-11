@@ -6,12 +6,15 @@ import { escClose } from "./msgMenu";
 
 interface UseChatKeyboardOptions {
   msMode: boolean;
+  showInfo: boolean;
   recordView: RecordViewState | null;
   previewBlocksBack: boolean;
   fwdOpen: boolean;
   msgMenuOpen: boolean;
   sheetOpen: boolean;
   onExitMultiSelect: () => void;
+  onCloseInfo: () => void;
+  onCloseSheet: () => void;
   onPopRecordLevel: () => void;
   onCloseRecordView: () => void;
   onCloseAllPreview: () => void;
@@ -20,12 +23,15 @@ interface UseChatKeyboardOptions {
 
 export function useChatKeyboard({
   msMode,
+  showInfo,
   recordView,
   previewBlocksBack,
   fwdOpen,
   msgMenuOpen,
   sheetOpen,
   onExitMultiSelect,
+  onCloseInfo,
+  onCloseSheet,
   onPopRecordLevel,
   onCloseRecordView,
   onCloseAllPreview,
@@ -36,12 +42,15 @@ export function useChatKeyboard({
 
   const stateRef = useRef({
     msMode,
+    showInfo,
     recordView,
     previewBlocksBack,
     fwdOpen,
     msgMenuOpen,
     sheetOpen,
     onExitMultiSelect,
+    onCloseInfo,
+    onCloseSheet,
     onPopRecordLevel,
     onCloseRecordView,
     onCloseAllPreview,
@@ -49,22 +58,32 @@ export function useChatKeyboard({
   });
   stateRef.current = {
     msMode,
+    showInfo,
     recordView,
     previewBlocksBack,
     fwdOpen,
     msgMenuOpen,
     sheetOpen,
     onExitMultiSelect,
+    onCloseInfo,
+    onCloseSheet,
     onPopRecordLevel,
     onCloseRecordView,
     onCloseAllPreview,
     onCloseForward,
   };
 
-  // Android 返回键层栈（顺序由下往上：多选 → 记录查看 → 预览 → 转发弹窗）
+  // 非 <dialog> 浮层注册进返回栈（ForwardModal / FilePreview / NewPollModal /
+  // SubagentDrawer / SupervisorConfigModal / DialogHost 等原生 <dialog> 已由
+  // useLightDismissDialog 自动按打开顺序注册；CtxMenu 与 ChatHeader 搜索自行注册）
   useEffect(
     () => (msMode ? pushBackLayer(() => stateRef.current.onExitMultiSelect()) : undefined),
     [msMode],
+  );
+
+  useEffect(
+    () => (showInfo ? pushBackLayer(() => stateRef.current.onCloseInfo()) : undefined),
+    [showInfo],
   );
 
   const hasRecordView = recordView != null;
@@ -87,14 +106,8 @@ export function useChatKeyboard({
   }, [hasRecordView]);
 
   useEffect(
-    () =>
-      previewBlocksBack ? pushBackLayer(() => stateRef.current.onCloseAllPreview()) : undefined,
-    [previewBlocksBack],
-  );
-
-  useEffect(
-    () => (fwdOpen ? pushBackLayer(() => stateRef.current.onCloseForward()) : undefined),
-    [fwdOpen],
+    () => (sheetOpen ? pushBackLayer(() => stateRef.current.onCloseSheet()) : undefined),
+    [sheetOpen],
   );
 
   // Esc 编排（document 捕获阶段）：只绑定一次，通过 ref 读取最新状态，避免每次渲染反复解绑/重绑。

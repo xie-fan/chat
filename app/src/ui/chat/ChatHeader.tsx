@@ -26,6 +26,7 @@ import {
 import { isSubagentActive, isSupervisorUser } from "../supervisor/supervisorMeta";
 import AnnouncementBar from "./AnnouncementBar";
 import PinnedBar from "./PinnedBar";
+import { pushBackLayer } from "./backStack";
 import type { SupDrawerState } from "./chatTypes";
 import { bindStyles } from "../../styles/cx";
 import styles from "./ChatView.module.css";
@@ -93,6 +94,15 @@ const ChatHeader = memo(function ChatHeader({
     setSearchQ("");
     setSearchRes(null);
   }, [conv.id]);
+
+  useEffect(() => {
+    if (!showSearch) return;
+    return pushBackLayer(() => {
+      setShowSearch(false);
+      setSearchQ("");
+      setSearchRes(null);
+    });
+  }, [showSearch]);
 
   const doSearch = (q: string) => {
     setSearchQ(q);
