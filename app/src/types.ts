@@ -977,6 +977,8 @@ export interface SubagentRefView {
 /** 聊天内紧凑权限审批条（在线由服务端先到先得仲裁，离线 DM 由宿主本地仲裁） */
 export interface SupervisorApprovalView {
   id: string;
+  /** 宿主 IPC 的本地审批 ID。配对后 host_id 也可能存在，尚未同步时 server_approval_id 为 null。 */
+  local_id?: string;
   server_approval_id?: string | null;
   host_id?: string;
   supervisor_bot_id?: string;

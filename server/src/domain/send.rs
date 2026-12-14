@@ -92,13 +92,49 @@ pub struct PollSpec {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ForeignReply {
+    preview: ReplyPreview,
+    viewers: Arc<HashSet<Uuid>>,
+}
+
+#[derive(Clone)]
 pub struct Posted {
+    /// 发起者的 REST 响应或 ACK。再次转发时，发起者自己也可能看不到原文。
     pub message: MessageView,
+    pub(crate) foreign_reply: Option<ForeignReply>,
     pub inserted: bool,
     pub member_ids: Vec<Uuid>,
     /// 本条消息 @到且原已归档的用户：其 archived_at 已在事务内清除，
     /// 广播方负责给这些用户本人推送 preference_updated（仅本人可见）
     pub unarchived: Vec<Uuid>,
+}
+
+impl Posted {
+    pub(crate) fn system(message: MessageView, member_ids: Vec<Uuid>) -> Self {
+        Self {
+            message,
+            foreign_reply: None,
+            inserted: true,
+            member_ids,
+            unarchived: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reply_for(&self, viewer: Uuid) -> Option<&ReplyPreview> {
+        match &self.foreign_reply {
+            Some(reply) => reply.viewers.contains(&viewer).then_some(&reply.preview),
+            None => self.message.reply_to_preview.as_ref(),
+        }
+    }
+
+    pub(crate) fn message_for(&self, viewer: Uuid) -> MessageView {
+        let mut message = self.message.clone();
+        if self.foreign_reply.is_some() {
+            message.reply_to_preview = self.reply_for(viewer).cloned();
+        }
+        message
+    }
 }
 
 pub async fn post_message(pool: &PgPool, msg: PostMessage<'_>) -> Result<Posted, PostError> {
@@ -721,30 +757,35 @@ pub(super) async fn load_posted(
     inserted: bool,
     unarchived: Vec<Uuid>,
 ) -> Result<Posted, sqlx::Error> {
-    let message = view_by_id(&mut **tx, viewer, message_id).await?;
-    let member_ids =
-        sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM memberships WHERE conversation_id = $1")
-            .bind(conv)
-            .fetch_all(&mut **tx)
-            .await?;
+    let member_ids = member_ids(&mut **tx, conv).await?;
+    let mut row = MsgViewRow::for_recipients(tx, message_id, &member_ids).await?;
+    // 单独保留广播所需的跨会话预览，避免用转发者的权限替其他接收者做决定。
+    let foreign_reply = row.reply_viewers.take().and_then(|viewers| {
+        row.take_preview()
+            .map(|preview| ForeignReply { preview, viewers })
+    });
+    let mut message = row.into_view(viewer);
+    if let Some(reply) = &foreign_reply {
+        if reply.viewers.contains(&viewer) {
+            message.reply_to_preview = Some(reply.preview.clone());
+        }
+    }
     Ok(Posted {
         message,
+        foreign_reply,
         inserted,
         member_ids,
         unarchived,
     })
 }
 
-/// 新消息的 reactions 恒为空，view 对任何 viewer 等价；viewer 只影响 reacted_by_me。
+/// 单人回读（包括幂等重放）同样按当前权限过滤引用。
 pub(crate) async fn view_by_id(
-    executor: impl PgExecutor<'_>,
+    conn: &mut sqlx::PgConnection,
     viewer: Uuid,
     id: Uuid,
 ) -> Result<MessageView, sqlx::Error> {
-    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
-        .bind(id)
-        .fetch_one(executor)
-        .await?;
+    let row = MsgViewRow::for_recipients(conn, id, &[viewer]).await?;
     Ok(row.into_view(viewer))
 }
 
@@ -765,7 +806,7 @@ pub(super) async fn load_by_client_key(
     .await
     .map_err(PostError::Db)?
     .ok_or_else(|| PostError::deny("internal", "db error"))?;
-    let message = view_by_id(pool, sender, id).await.map_err(PostError::Db)?;
+    let message = view_by_id(&mut *pool.acquire().await?, sender, id).await?;
     let member_ids =
         sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM memberships WHERE conversation_id = $1")
             .bind(conv)
@@ -774,6 +815,7 @@ pub(super) async fn load_by_client_key(
             .map_err(PostError::Db)?;
     Ok(Posted {
         message,
+        foreign_reply: None,
         inserted: false,
         member_ids,
         // 幂等回放：归档解除已在首个事务生效，不重复推送偏好帧

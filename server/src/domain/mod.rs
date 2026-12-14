@@ -5,6 +5,8 @@ use crate::model::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 mod forward;
@@ -203,11 +205,15 @@ macro_rules! msg_view_select {
         concat!(
             "SELECT id, conversation_id, seq, sender_id, sender_username, sender_name, \
              content, kind, att_id, att_name, att_mime, att_size, mentions, \
-             created_at, reply_to_id, reply_to, edited_at, edit_version, deleted_at, \
+             created_at, reply_to_id, reply_conversation_id, \
+             CASE WHEN reply_conversation_id IS NOT NULL THEN reply_to END AS reply_to, \
+             edited_at, edit_version, deleted_at, \
              reactions, poll, att_width, att_height, att_has_thumb, att_duration_ms, \
              sender_avatar_version, sender_has_avatar, forwarded_from, \
              recalled_by, recalled_by_name, record_preview, ai_context \
-             FROM message_views ",
+             FROM message_views \
+             LEFT JOIN (SELECT id AS original_id, conversation_id AS reply_conversation_id \
+                          FROM messages) original ON original_id = reply_to_id ",
             $suffix
         )
     };
@@ -232,7 +238,10 @@ pub struct MsgViewRow {
     pub mentions: Option<Vec<Uuid>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub reply_to_id: Option<Uuid>,
-    pub reply_to: Option<sqlx::types::Json<ReplyPreview>>,
+    reply_to: Option<sqlx::types::Json<ReplyPreview>>,
+    reply_conversation_id: Option<Uuid>,
+    #[sqlx(skip)]
+    reply_viewers: Option<Arc<HashSet<Uuid>>>,
     pub edited_at: Option<chrono::DateTime<chrono::Utc>>,
     pub edit_version: i32,
     pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -256,9 +265,85 @@ pub struct MsgViewRow {
     pub ai_context: Option<sqlx::types::Json<AiContext>>,
 }
 
+/// 读列表时一批消息对应一个 viewer，广播时一条消息对应一批接收者。
+/// 同会话引用沿用外层成员校验；跨会话只查一次当前成员交集，未加载时默认隐藏。
+pub(crate) async fn hydrate_reply_visibility(
+    executor: impl PgExecutor<'_>,
+    rows: &mut [MsgViewRow],
+    viewers: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let conversations: HashSet<_> = rows.iter().filter_map(MsgViewRow::foreign_reply).collect();
+    if conversations.is_empty() {
+        return Ok(());
+    }
+    let memberships = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT conversation_id, user_id FROM memberships
+          WHERE conversation_id = ANY($1) AND user_id = ANY($2)",
+    )
+    .bind(conversations.into_iter().collect::<Vec<_>>())
+    .bind(viewers)
+    .fetch_all(executor)
+    .await?;
+    let mut allowed = HashMap::<Uuid, Arc<HashSet<Uuid>>>::new();
+    for (conv, uid) in memberships {
+        Arc::make_mut(allowed.entry(conv).or_default()).insert(uid);
+    }
+    for row in rows {
+        row.reply_viewers = row.foreign_reply().and_then(|id| allowed.get(&id).cloned());
+    }
+    Ok(())
+}
+
+async fn message_views(
+    pool: &PgPool,
+    viewer: Uuid,
+    mut rows: Vec<MsgViewRow>,
+) -> AppResult<Vec<MessageView>> {
+    hydrate_reply_visibility(pool, &mut rows, &[viewer]).await?;
+    let mut out: Vec<_> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
+    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    Ok(out)
+}
+
 impl MsgViewRow {
-    /// viewer 决定 reactions 里的 reacted_by_me；广播时必须逐成员分别构造。
-    pub fn into_view(self, viewer: Uuid) -> MessageView {
+    pub(super) async fn for_recipients(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        recipients: &[Uuid],
+    ) -> Result<Self, sqlx::Error> {
+        let mut row = sqlx::query_as::<_, Self>(msg_view_select!("WHERE id = $1"))
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+        hydrate_reply_visibility(conn, std::slice::from_mut(&mut row), recipients).await?;
+        Ok(row)
+    }
+
+    fn foreign_reply(&self) -> Option<Uuid> {
+        self.reply_to_id?;
+        self.reply_to.as_ref()?;
+        self.reply_conversation_id
+            .filter(|id| *id != self.conversation_id)
+    }
+
+    fn take_preview(&mut self) -> Option<ReplyPreview> {
+        let mut p = self.reply_to.take()?.0;
+        // 回复目标是聊天记录：预览固定为首行「[聊天记录] 标题」，不带后续摘要行
+        if p.kind == "chat_record" && !p.deleted {
+            p.excerpt = p.excerpt.lines().next().unwrap_or_default().to_string();
+        }
+        Some(p)
+    }
+
+    /// viewer 决定跨会话引用、投票和 reacted_by_me；广播时必须逐成员分别构造。
+    pub fn into_view(mut self, viewer: Uuid) -> MessageView {
+        let visible = self.reply_to_id.is_some()
+            && (self.reply_conversation_id == Some(self.conversation_id)
+                || self
+                    .reply_viewers
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&viewer)));
+        let reply_to_preview = if visible { self.take_preview() } else { None };
         MessageView {
             id: self.id,
             conversation_id: self.conversation_id,
@@ -280,14 +365,7 @@ impl MsgViewRow {
             }),
             mentions: self.mentions.unwrap_or_default(),
             reply_to_id: self.reply_to_id,
-            reply_to_preview: self.reply_to.map(|j| {
-                let mut p = j.0;
-                // 回复目标是聊天记录：预览固定为首行「[聊天记录] 标题」，不带后续摘要行
-                if p.kind == "chat_record" && !p.deleted {
-                    p.excerpt = p.excerpt.lines().next().unwrap_or_default().to_string();
-                }
-                p
-            }),
+            reply_to_preview,
             edited_at: self.edited_at,
             edit_version: self.edit_version,
             deleted_at: self.deleted_at,
@@ -337,9 +415,7 @@ pub async fn messages_after(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
-    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
-    Ok(out)
+    message_views(pool, viewer, rows).await
 }
 
 pub async fn messages_before(
@@ -360,9 +436,7 @@ pub async fn messages_before(
     .fetch_all(pool)
     .await?;
     rows.reverse();
-    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
-    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
-    Ok(out)
+    message_views(pool, viewer, rows).await
 }
 
 pub async fn messages_latest(
@@ -381,9 +455,7 @@ pub async fn messages_latest(
     .fetch_all(pool)
     .await?;
     rows.reverse();
-    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
-    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
-    Ok(out)
+    message_views(pool, viewer, rows).await
 }
 
 /// ILIKE 子串匹配的字面量转义（% _ \ 不当通配符），两处搜索共用
@@ -484,9 +556,7 @@ pub async fn search_global(
         .await?;
     // ANY 不保序：按候选口径重排（created_at DESC, id DESC）
     rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
-    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
-    Ok((out, has_more))
+    Ok((message_views(pool, viewer, rows).await?, has_more))
 }
 
 /// 重连批量刷新：按 id 回读当前读模型（墓碑/正文/reaction/回复预览均以库为准）。
@@ -505,9 +575,7 @@ pub async fn messages_by_ids(
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    let mut out: Vec<MessageView> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
-    crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
-    Ok(out)
+    message_views(pool, viewer, rows).await
 }
 
 /// 文件传输助手：每人一个 type='self' 单人会话（owner_id=本人、唯一成员 owner）。

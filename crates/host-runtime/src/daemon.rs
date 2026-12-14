@@ -9,10 +9,10 @@ use crate::job_object::{PidRegistry, ProcessJobGuard};
 use crate::permission;
 use crate::security::{self, ExecGateOptions};
 use crate::store::{
-    ApprovalRequest, CachedMessage, CustomMcpServer, GrantEntry, HostStore,
-    IdentityProfileBinding, LocalAgent, LocalPolicy, ModelProfile, PendingReply, PendingWakeup,
-    ProcessedMessage, Project, QuotedMessagePreview, ScanRoot, Schedule, StagedAttachment,
-    SubagentIdentity, SubagentRun, SupervisorLocalConfig,
+    ApprovalRequest, CachedMessage, CustomMcpServer, GrantEntry, HostStore, IdentityProfileBinding,
+    LocalAgent, LocalPolicy, ModelProfile, PendingReply, PendingWakeup, ProcessedMessage, Project,
+    QuotedMessagePreview, ScanRoot, Schedule, StagedAttachment, SubagentIdentity, SubagentRun,
+    SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{approval_to_view, EngineBridge, SupervisorEngine, WakeupRequest};
 use crate::tools::serialize_model_profile_view;
@@ -23,11 +23,11 @@ use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
@@ -39,6 +39,14 @@ enum ConnOutcome {
 
 fn is_fatal_ws_close_code(code: u16) -> bool {
     matches!(code, 4001..=4004)
+}
+
+fn terminal_approval_status(approval: &Value) -> Option<&str> {
+    match approval["status"].as_str()? {
+        status @ ("allow_once" | "allow_always" | "reject_once" | "reject_always" | "timed_out"
+        | "cancelled") => Some(status),
+        _ => None,
+    }
 }
 
 fn redact_remote_supervisor_config(cfg: &SupervisorLocalConfig, version: u64) -> Value {
@@ -352,10 +360,15 @@ enum InboxCommitOutcome {
     TransientFailure(PreparedInboxItem),
 }
 
+const MAX_INBOX_PREPARE_CONCURRENCY: usize = 4;
+const MAX_CONV_READY_COMMITS: usize = 32;
+
 #[derive(Default)]
 struct ConvInboxPipeline {
     pending_seqs: std::collections::BTreeSet<i64>,
     ready_commits: std::collections::BTreeMap<i64, PreparedInboxItem>,
+    // Keep only the wire payload beyond the window, with no task or staged file.
+    deferred: std::collections::BTreeMap<i64, Value>,
     draining: bool,
 }
 
@@ -368,6 +381,32 @@ enum InboxPrepareOutcome {
     Prepared(PreparedInboxItem),
     TransientFailure,
     Invalid,
+}
+
+/// 只在登记和释放时持锁。HTTP 任务被取消时也要释放该 ID。
+struct InFlight<'a> {
+    ids: &'a Mutex<HashSet<String>>,
+    id: &'a str,
+}
+
+impl<'a> InFlight<'a> {
+    fn claim(ids: &'a Mutex<HashSet<String>>, id: &'a str) -> Option<Self> {
+        if !ids.lock().unwrap().insert(id.to_owned()) {
+            return None;
+        }
+        Some(Self { ids, id })
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.ids.lock().unwrap().remove(self.id);
+    }
+}
+
+fn reply_retry_delay(attempts: i64, retry_after: Option<u64>) -> Duration {
+    let seconds = 1_u64 << attempts.clamp(1, 6);
+    Duration::from_secs(seconds.max(retry_after.unwrap_or(0)).min(60))
 }
 
 #[derive(Clone)]
@@ -389,6 +428,11 @@ pub struct HostRuntime {
     inbox_pipeline: Arc<Mutex<InboxPipelineState>>,
     inbox_conn_gen: Arc<std::sync::atomic::AtomicU64>,
     inbox_retry_delays_ms: Arc<Mutex<Option<Vec<u64>>>>,
+    inbox_prepare_semaphore: Arc<Semaphore>,
+    in_flight_reply_ids: Arc<Mutex<HashSet<String>>>,
+    in_flight_approval_ids: Arc<Mutex<HashSet<String>>>,
+    #[cfg(test)]
+    reply_retry_override: Option<Duration>,
     options: HostRuntimeOptions,
 }
 
@@ -404,14 +448,19 @@ impl HostRuntime {
     }
 
     pub fn with_options(options: HostRuntimeOptions) -> Self {
-        Self::with_data_dir(host_data_dir(), options).expect("failed to open host runtime SQLite store")
+        Self::with_data_dir(host_data_dir(), options)
+            .expect("failed to open host runtime SQLite store")
     }
 
     pub fn with_data_dir(data_dir: PathBuf, options: HostRuntimeOptions) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&data_dir);
         let store = Arc::new(HostStore::open(&data_dir)?);
         let job = ProcessJobGuard::new().ok().map(Arc::new);
-        let pids = PidRegistry::open(&data_dir).ok().map(|r| Arc::new(Mutex::new(r)));
+        let pids = PidRegistry::open(&data_dir)
+            .ok()
+            .map(|r| Arc::new(Mutex::new(r)));
+        // 并行单测共用 acp_client 的默认 Job，替换它会杀掉其他测试正在运行的子进程。
+        #[cfg(not(test))]
         if let (Some(j), Some(p)) = (job.clone(), pids.clone()) {
             acp_client::install_process_tracker(j, p);
         }
@@ -455,6 +504,11 @@ impl HostRuntime {
             inbox_pipeline: Arc::new(Mutex::new(InboxPipelineState::default())),
             inbox_conn_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             inbox_retry_delays_ms: Arc::new(Mutex::new(None)),
+            inbox_prepare_semaphore: Arc::new(Semaphore::new(MAX_INBOX_PREPARE_CONCURRENCY)),
+            in_flight_reply_ids: Default::default(),
+            in_flight_approval_ids: Default::default(),
+            #[cfg(test)]
+            reply_retry_override: None,
             options,
         })
     }
@@ -517,7 +571,13 @@ impl HostRuntime {
         self.store.set_local_policy(&p)?;
         if !enabled {
             self.stop_ws_only();
-        } else if self.auth.lock().unwrap().as_ref().is_some_and(HostAuthStore::paired) {
+        } else if self
+            .auth
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(HostAuthStore::paired)
+        {
             let _ = self.start_embedded();
         }
         Ok(p)
@@ -924,49 +984,108 @@ impl HostRuntime {
             return Err("already_resolved: 该审批已处理".into());
         }
 
-        let online_auth = {
-            let st = self.status.lock().unwrap();
-            if st.online {
-                self.auth.lock().unwrap().clone()
-            } else {
-                None
+        let resolved = if let Some(srv_id) = &appr.server_approval_id {
+            if !self.status().online {
+                return Err("该审批已同步，宿主离线，请联网后重试".into());
             }
-        };
-        if let (Some(auth), Some(srv_id)) = (online_auth, appr.server_approval_id.clone()) {
-            if let Some(tok) = auth.host_token.as_deref() {
-                let url = format!(
-                    "{}/v1/host-runtime/approvals/{srv_id}/resolve",
-                    auth.server_url.trim_end_matches('/')
+            let auth = self
+                .auth
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("缺少宿主认证信息，无法提交审批")?;
+            let token = auth
+                .host_token
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .ok_or("缺少宿主令牌，无法提交审批")?;
+            let url = format!(
+                "{}/v1/host-runtime/approvals/{srv_id}/resolve",
+                auth.server_url.trim_end_matches('/')
+            );
+            let response = http_client()
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({"decision": decision, "decided_by_name": decided_by_name}))
+                .send()
+                .await
+                .map_err(|e| format!("提交审批网络错误：{e}"))?;
+            let code = response.status();
+            let conflict = code == reqwest::StatusCode::CONFLICT;
+            if !code.is_success() && !conflict {
+                return Err(format!("服务端审批失败 ({code})，请稍后重试"));
+            }
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| format!("读取审批结果失败：{e}"))?;
+            let body: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("服务端审批响应不是有效 JSON：{e}"))?;
+            let server = body
+                .get("approval")
+                .filter(|value| value.is_object())
+                .ok_or_else(|| "服务端审批响应缺少 approval 对象".to_string())?;
+            let status = terminal_approval_status(server)
+                .ok_or_else(|| "服务端审批响应缺少有效的终态 status".to_string())?;
+            let returned_id = server["id"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| "服务端审批响应缺少 approval.id".to_string())?;
+            if returned_id != srv_id {
+                return Err(format!(
+                    "服务端审批响应 id 不匹配，期望 {srv_id}，实际 {returned_id}"
+                ));
+            }
+            let by = server["decided_by_name"]
+                .as_str()
+                .or(server["decided_by"].as_str())
+                .or(if conflict {
+                    None
+                } else {
+                    decided_by_name.as_deref()
+                });
+            let updated = self.engine.apply_approval_decision(&appr.id, status, by)?;
+            if conflict {
+                return Err("already_resolved: 该审批已被其他成员抢先处理".into());
+            }
+            // 同一裁决的 WS 通知可能先于成功响应到达。
+            match updated {
+                Some(row) => Some(row),
+                None => self
+                    .store
+                    .get_approval(&appr.id)?
+                    .filter(|row| row.status == status),
+            }
+        } else {
+            let online = self.status().online
+                && self
+                    .auth
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|auth| auth.host_token.as_deref())
+                    .is_some_and(|token| !token.trim().is_empty());
+            if online
+                || appr.sync_uncertain
+                || self
+                    .in_flight_approval_ids
+                    .lock()
+                    .unwrap()
+                    .contains(&appr.id)
+            {
+                return Err(
+                    "approval_sync_in_progress: 审批正在同步到服务端或结果待确认，请稍后重试"
+                        .into(),
                 );
-                let resp = http_client()
-                    .post(&url)
-                    .bearer_auth(tok)
-                    .json(&json!({
-                        "decision": decision,
-                        "decided_by_name": decided_by_name,
-                    }))
-                    .send()
-                    .await;
-                if let Ok(r) = resp {
-                    if r.status() == reqwest::StatusCode::CONFLICT {
-                        let body: Value = r.json().await.unwrap_or_default();
-                        let win_status = body["approval"]["status"]
-                            .as_str()
-                            .unwrap_or("cancelled");
-                        let win_by = body["approval"]["decided_by_name"].as_str();
-                        let _ = self
-                            .engine
-                            .apply_approval_decision(&appr.id, win_status, win_by);
-                        return Err("already_resolved: 该审批已被其他成员抢先处理".into());
-                    }
-                }
             }
+            self.engine.commit_approval_decision(
+                &appr.id,
+                decision,
+                decided_by_name.as_deref(),
+                true,
+            )?
         }
-
-        let resolved = self
-            .engine
-            .apply_approval_decision(&appr.id, decision, decided_by_name.as_deref())?
-            .ok_or_else(|| "already_resolved: 该审批已处理".to_string())?;
+        .ok_or_else(|| "already_resolved: 该审批已处理".to_string())?;
         Ok(approval_to_view(
             &resolved,
             &self.engine.host_id(),
@@ -1017,7 +1136,8 @@ impl HostRuntime {
                         "server_msg_id": msg_id,
                         "server_seq": seq,
                     }));
-                    for reply in ready {
+                    // 重复回声也会查到退避中的旧回复，只有首次绑定需要立即发送。
+                    for reply in ready.into_iter().filter(|reply| reply.attempts == 0) {
                         self.emit_reply_status(&reply);
                         self.sync_pending_reply(reply).await;
                     }
@@ -1048,11 +1168,11 @@ impl HostRuntime {
     }
 
     fn reset_inbox_pipeline(&self) {
-        self.inbox_conn_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inbox_ack_blocked_convs.lock().unwrap().clear();
         let drained: Vec<ConvInboxPipeline> = {
             let mut pipe = self.inbox_pipeline.lock().unwrap();
+            self.inbox_conn_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             pipe.convs.drain().map(|(_, v)| v).collect()
         };
         for conv in drained {
@@ -1060,6 +1180,19 @@ impl HostRuntime {
                 item.cleanup_staged_file(&self.store);
             }
         }
+    }
+
+    // Check after taking the lock: a reconnect can reuse the same (conv_id, seq)
+    // while an old prefetch or commit is waiting for the pipeline.
+    fn inbox_for_generation(
+        &self,
+        generation: u64,
+    ) -> Option<std::sync::MutexGuard<'_, InboxPipelineState>> {
+        let pipe = self.inbox_pipeline.lock().unwrap();
+        let current = self
+            .inbox_conn_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (current == generation).then_some(pipe)
     }
 
     fn next_inbox_retry_delay_ms(&self, attempt: usize, default_delays: &[u64]) -> u64 {
@@ -1089,16 +1222,62 @@ impl HostRuntime {
         };
         let _ = msg_id;
         let seq = v["seq"].as_i64().unwrap_or(0);
-        let conn_gen = self
-            .inbox_conn_gen
-            .load(std::sync::atomic::Ordering::SeqCst);
-        {
+        let conn_gen = {
             let mut pipe = self.inbox_pipeline.lock().unwrap();
             let entry = pipe.convs.entry(conv_id.clone()).or_default();
-            if !entry.pending_seqs.insert(seq) {
+            if entry.pending_seqs.contains(&seq) {
                 return;
             }
+            // Incoming frames are ordered per conversation. Reserve a slot until
+            // commit, including during retries, so the head can always make progress.
+            if entry.pending_seqs.len() >= MAX_CONV_READY_COMMITS {
+                entry.deferred.entry(seq).or_insert(v);
+                return;
+            }
+            entry.pending_seqs.insert(seq);
+            self.inbox_conn_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        self.spawn_inbox_prepare(conv_id, seq, v, out, conn_gen);
+    }
+
+    fn advance_inbox_window(
+        &self,
+        conv_id: &str,
+        seq: i64,
+        out: &mpsc::Sender<Value>,
+        conn_gen: u64,
+    ) {
+        let next = {
+            let Some(mut pipe) = self.inbox_for_generation(conn_gen) else {
+                return;
+            };
+            let Some(entry) = pipe.convs.get_mut(conv_id) else {
+                return;
+            };
+            entry.pending_seqs.remove(&seq);
+            let next = entry.deferred.pop_first();
+            if let Some((next_seq, _)) = &next {
+                entry.pending_seqs.insert(*next_seq);
+            }
+            if entry.pending_seqs.is_empty() && !entry.draining {
+                pipe.convs.remove(conv_id);
+            }
+            next
+        };
+        if let Some((seq, frame)) = next {
+            self.spawn_inbox_prepare(conv_id.to_owned(), seq, frame, out.clone(), conn_gen);
         }
+    }
+
+    fn spawn_inbox_prepare(
+        &self,
+        conv_id: String,
+        seq: i64,
+        v: Value,
+        out: mpsc::Sender<Value>,
+        conn_gen: u64,
+    ) {
         let rt = self.clone();
         tokio::spawn(async move {
             const DEFAULT_RETRY_DELAYS_MS: &[u64] =
@@ -1113,22 +1292,12 @@ impl HostRuntime {
                 match rt.prepare_inbox_message_attempt(&v, false).await {
                     InboxPrepareOutcome::Prepared(item) => break item,
                     InboxPrepareOutcome::Invalid => {
-                        if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) == conn_gen {
-                            let mut pipe = rt.inbox_pipeline.lock().unwrap();
-                            if let Some(entry) = pipe.convs.get_mut(&conv_id) {
-                                entry.pending_seqs.remove(&seq);
-                                if entry.pending_seqs.is_empty()
-                                    && entry.ready_commits.is_empty()
-                                    && !entry.draining
-                                {
-                                    pipe.convs.remove(&conv_id);
-                                }
-                            }
-                        }
+                        rt.advance_inbox_window(&conv_id, seq, &out, conn_gen);
                         return;
                     }
                     InboxPrepareOutcome::TransientFailure => {
-                        let delay_ms = rt.next_inbox_retry_delay_ms(attempt, DEFAULT_RETRY_DELAYS_MS);
+                        let delay_ms =
+                            rt.next_inbox_retry_delay_ms(attempt, DEFAULT_RETRY_DELAYS_MS);
                         attempt = attempt.saturating_add(1);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
@@ -1136,13 +1305,13 @@ impl HostRuntime {
             };
 
             let should_drain = {
-                if out.is_closed()
-                    || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
-                {
+                let Some(mut pipe) = rt
+                    .inbox_for_generation(conn_gen)
+                    .filter(|_| !out.is_closed())
+                else {
                     prepared.cleanup_staged_file(&rt.store);
                     return;
-                }
-                let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                };
                 let Some(entry) = pipe.convs.get_mut(&conv_id) else {
                     prepared.cleanup_staged_file(&rt.store);
                     return;
@@ -1169,22 +1338,17 @@ impl HostRuntime {
             let mut highest_acked: Option<i64> = None;
             let mut commit_retry_attempt = 0usize;
             loop {
-                if out.is_closed()
-                    || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen
-                {
-                    if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) == conn_gen {
-                        let mut pipe = rt.inbox_pipeline.lock().unwrap();
-                        if let Some(entry) = pipe.convs.get_mut(&conv_id) {
-                            entry.draining = false;
-                        }
-                    }
-                    break;
-                }
                 let next_item = {
-                    let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                    let Some(mut pipe) = rt.inbox_for_generation(conn_gen) else {
+                        break;
+                    };
                     let Some(entry) = pipe.convs.get_mut(&conv_id) else {
                         break;
                     };
+                    if out.is_closed() {
+                        entry.draining = false;
+                        break;
+                    }
                     let head_seq = entry.pending_seqs.iter().next().copied();
                     match head_seq {
                         Some(s) if entry.ready_commits.contains_key(&s) => {
@@ -1208,13 +1372,7 @@ impl HostRuntime {
                         if let Some((_, ack_seq)) = ack {
                             highest_acked = Some(ack_seq);
                         }
-                        if rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst) != conn_gen {
-                            break;
-                        }
-                        let mut pipe = rt.inbox_pipeline.lock().unwrap();
-                        if let Some(entry) = pipe.convs.get_mut(&conv_id) {
-                            entry.pending_seqs.remove(&head_seq);
-                        }
+                        rt.advance_inbox_window(&conv_id, head_seq, &out, conn_gen);
                     }
                     InboxCommitOutcome::TransientFailure(item) => {
                         // 先刷新前面已提交的连续 ACK 水位，再对当前头序号退避重下，绝不跳过或丢弃附件
@@ -1232,15 +1390,14 @@ impl HostRuntime {
                                     .await;
                             }
                         }
-                        if out.is_closed()
-                            || rt.inbox_conn_gen.load(std::sync::atomic::Ordering::SeqCst)
-                                != conn_gen
                         {
-                            item.cleanup_staged_file(&rt.store);
-                            break;
-                        }
-                        {
-                            let mut pipe = rt.inbox_pipeline.lock().unwrap();
+                            let Some(mut pipe) = rt
+                                .inbox_for_generation(conn_gen)
+                                .filter(|_| !out.is_closed())
+                            else {
+                                item.cleanup_staged_file(&rt.store);
+                                break;
+                            };
                             if let Some(entry) = pipe.convs.get_mut(&conv_id) {
                                 entry.ready_commits.insert(head_seq, item);
                             } else {
@@ -1248,8 +1405,10 @@ impl HostRuntime {
                                 break;
                             }
                         }
-                        let delay_ms = rt
-                            .next_inbox_retry_delay_ms(commit_retry_attempt, DEFAULT_RETRY_DELAYS_MS);
+                        let delay_ms = rt.next_inbox_retry_delay_ms(
+                            commit_retry_attempt,
+                            DEFAULT_RETRY_DELAYS_MS,
+                        );
                         commit_retry_attempt = commit_retry_attempt.saturating_add(1);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
@@ -1349,29 +1508,30 @@ impl HostRuntime {
             .get("reply_to_preview")
             .filter(|q| q.is_object())
             .and_then(|q| serde_json::from_value::<QuotedMessagePreview>(q.clone()).ok());
-        let mut staged_attachment = v.get("attachment").and_then(Value::as_object).map(|a| {
-            StagedAttachment {
-                attachment_id: a.get("id").and_then(Value::as_str).map(str::to_owned),
-                file_name: a
-                    .get("file_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("attachment")
-                    .to_string(),
-                mime: a
-                    .get("mime")
-                    .and_then(Value::as_str)
-                    .unwrap_or("application/octet-stream")
-                    .to_string(),
-                size: a.get("size").and_then(Value::as_i64).unwrap_or(0),
-                width: a.get("width").and_then(Value::as_i64).map(|n| n as i32),
-                height: a.get("height").and_then(Value::as_i64).map(|n| n as i32),
-                duration_ms: a
-                    .get("duration_ms")
-                    .and_then(Value::as_i64)
-                    .map(|n| n as i32),
-                local_path: None,
-            }
-        });
+        let mut staged_attachment =
+            v.get("attachment")
+                .and_then(Value::as_object)
+                .map(|a| StagedAttachment {
+                    attachment_id: a.get("id").and_then(Value::as_str).map(str::to_owned),
+                    file_name: a
+                        .get("file_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("attachment")
+                        .to_string(),
+                    mime: a
+                        .get("mime")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream")
+                        .to_string(),
+                    size: a.get("size").and_then(Value::as_i64).unwrap_or(0),
+                    width: a.get("width").and_then(Value::as_i64).map(|n| n as i32),
+                    height: a.get("height").and_then(Value::as_i64).map(|n| n as i32),
+                    duration_ms: a
+                        .get("duration_ms")
+                        .and_then(Value::as_i64)
+                        .map(|n| n as i32),
+                    local_path: None,
+                });
         if let Some(ref mut att) = staged_attachment {
             if let Some(ref att_id) = att.attachment_id {
                 let dl_res = if allow_inner_retries {
@@ -1408,10 +1568,7 @@ impl HostRuntime {
             reply_to_preview,
             staged_attachment,
             ai_context: crate::tools::AiContext::from_json_opt(v.get("ai_context")),
-            created_at: v["created_at"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or(now),
+            created_at: v["created_at"].as_str().map(str::to_owned).unwrap_or(now),
         }))
     }
 
@@ -1747,6 +1904,11 @@ impl HostRuntime {
         attachment_id: &str,
         file_name: &str,
     ) -> AttachmentDownloadResult {
+        // Shared by initial prefetch and commit-time re-downloads. The permit
+        // covers one attempt only, so neither retry loop sleeps with it held.
+        let Ok(_permit) = self.inbox_prepare_semaphore.acquire().await else {
+            return AttachmentDownloadResult::TransientFailure;
+        };
         let Some(auth) = self.auth.lock().unwrap().clone() else {
             return AttachmentDownloadResult::TransientFailure;
         };
@@ -1824,7 +1986,76 @@ impl HostRuntime {
         }
     }
 
-    pub async fn sync_pending_reply(&self, mut reply: PendingReply) {
+    fn retry_reply(&self, id: &str, error: &str, retry_after: Option<u64>) {
+        let Ok(Some(reply)) =
+            self.store
+                .update_pending_reply_status(id, "ready", None, Some(error), true)
+        else {
+            return;
+        };
+        let delay = reply_retry_delay(reply.attempts, retry_after);
+        #[cfg(test)]
+        let delay = self.reply_retry_override.unwrap_or(delay);
+        let rt = self.clone();
+        let id = reply.id;
+        let attempts = reply.attempts;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if rt.status().online {
+                rt.sync_reply_attempt(&id, attempts).await;
+            }
+        });
+    }
+
+    async fn reply_failed(
+        &self,
+        id: &str,
+        stage: &str,
+        result: Result<reqwest::Response, reqwest::Error>,
+    ) {
+        let response = match result {
+            Ok(response) => response,
+            Err(e) => {
+                self.retry_reply(id, &format!("{stage}网络错误：{e}"), None);
+                return;
+            }
+        };
+        let code = response.status();
+        if matches!(code.as_u16(), 400 | 403 | 404 | 413) {
+            let msg = response.text().await.unwrap_or_default();
+            let error = format!("{stage}被拒绝 ({code})：{msg}");
+            if let Ok(Some(row)) =
+                self.store
+                    .update_pending_reply_status(id, "local_only", None, Some(&error), true)
+            {
+                self.emit_reply_status(&row);
+            }
+            return;
+        }
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok());
+        self.retry_reply(id, &format!("{stage}暂时失败 ({code})"), retry_after);
+    }
+
+    pub async fn sync_pending_reply(&self, snapshot: PendingReply) {
+        self.sync_reply_attempt(&snapshot.id, snapshot.attempts)
+            .await;
+    }
+
+    async fn sync_reply_attempt(&self, id: &str, attempts: i64) {
+        let Some(_guard) = InFlight::claim(&self.in_flight_reply_ids, id) else {
+            return;
+        };
+        // 重连直接使用最新次数补发。旧定时器和旧回声快照在补发后自动失效。
+        let Ok(Some(mut reply)) = self.store.get_pending_reply(id) else {
+            return;
+        };
+        if reply.status != "ready" || reply.attempts != attempts {
+            return;
+        }
         let Some(auth) = self.auth.lock().unwrap().clone() else {
             return;
         };
@@ -1850,10 +2081,7 @@ impl HostRuntime {
                         return;
                     }
                 };
-                let fname = reply
-                    .attachment_name
-                    .as_deref()
-                    .unwrap_or("attachment");
+                let fname = reply.attachment_name.as_deref().unwrap_or("attachment");
                 let mime = reply
                     .attachment_mime
                     .as_deref()
@@ -1881,64 +2109,24 @@ impl HostRuntime {
                     Ok(resp) if resp.status().is_success() => {
                         let v: Value = resp.json().await.unwrap_or_default();
                         let Some(att_id) = v["id"].as_str().filter(|s| !s.is_empty()) else {
-                            let err = "附件上传响应缺少 id".to_string();
-                            let _ = self.store.update_pending_reply_status(
-                                &reply.id,
-                                "ready",
-                                None,
-                                Some(&err),
-                                true,
-                            );
+                            self.retry_reply(&reply.id, "附件上传响应缺少 id", None);
                             return;
                         };
-                        reply.attachment_id = Some(att_id.to_string());
-                        let _ = self
-                            .store
-                            .set_pending_reply_attachment_id(&reply.id, att_id);
-                    }
-                    Ok(resp)
-                        if matches!(
-                            resp.status(),
-                            reqwest::StatusCode::FORBIDDEN
-                                | reqwest::StatusCode::NOT_FOUND
-                                | reqwest::StatusCode::BAD_REQUEST
-                                | reqwest::StatusCode::PAYLOAD_TOO_LARGE
-                        ) =>
-                    {
-                        let code = resp.status();
-                        let msg = resp.text().await.unwrap_or_default();
-                        let err = format!("附件上传被拒绝 ({code})：{msg}");
-                        if let Ok(Some(u)) = self.store.update_pending_reply_status(
-                            &reply.id,
-                            "local_only",
-                            None,
-                            Some(&err),
-                            true,
-                        ) {
-                            self.emit_reply_status(&u);
+                        if let Err(error) = self.store.set_pending_reply_attachment_id(id, att_id) {
+                            self.retry_reply(id, &error, None);
+                            return;
                         }
-                        return;
+                        // 上传期间用户可能已丢弃源消息。
+                        let Ok(Some(current)) = self.store.get_pending_reply(id) else {
+                            return;
+                        };
+                        if current.status != "ready" {
+                            return;
+                        }
+                        reply.attachment_id = Some(att_id.to_string());
                     }
-                    Ok(resp) => {
-                        let err = format!("附件暂未上传 ({})", resp.status());
-                        let _ = self.store.update_pending_reply_status(
-                            &reply.id,
-                            "ready",
-                            None,
-                            Some(&err),
-                            true,
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let err = format!("附件上传网络错误：{e}");
-                        let _ = self.store.update_pending_reply_status(
-                            &reply.id,
-                            "ready",
-                            None,
-                            Some(&err),
-                            true,
-                        );
+                    failure => {
+                        self.reply_failed(&reply.id, "附件上传", failure).await;
                         return;
                     }
                 }
@@ -1959,9 +2147,7 @@ impl HostRuntime {
         if let Some(ref rt) = reply.reply_to_server_msg_id {
             payload["reply_to_id"] = json!(rt);
         }
-        if reply.subagent_refs.is_array()
-            && !reply.subagent_refs.as_array().unwrap().is_empty()
-        {
+        if reply.subagent_refs.is_array() && !reply.subagent_refs.as_array().unwrap().is_empty() {
             payload["subagent_refs"] = reply.subagent_refs.clone();
         }
         match http_client()
@@ -1972,70 +2158,39 @@ impl HostRuntime {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let body: Value = resp.json().await.unwrap_or_default();
+                let body: Value = match resp.json().await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        self.retry_reply(id, &format!("读取消息响应失败：{error}"), None);
+                        return;
+                    }
+                };
                 let srv_id = body["id"].as_str();
-                if let Ok(Some(u)) = self.store.update_pending_reply_status(
-                    &reply.id,
-                    "synced",
-                    srv_id,
-                    None,
-                    true,
-                ) {
+                if let Ok(Some(u)) = self
+                    .store
+                    .update_pending_reply_status(&reply.id, "synced", srv_id, None, true)
+                {
                     self.emit_reply_status(&u);
                 }
             }
-            Ok(resp)
-                if matches!(
-                    resp.status(),
-                    reqwest::StatusCode::FORBIDDEN
-                        | reqwest::StatusCode::NOT_FOUND
-                        | reqwest::StatusCode::BAD_REQUEST
-                ) =>
-            {
-                let code = resp.status();
-                let msg = resp.text().await.unwrap_or_default();
-                let err = format!("同步被拒绝 ({code})：{msg}");
-                if let Ok(Some(u)) = self.store.update_pending_reply_status(
-                    &reply.id,
-                    "local_only",
-                    None,
-                    Some(&err),
-                    true,
-                ) {
-                    self.emit_reply_status(&u);
-                }
-            }
-            Ok(resp) => {
-                let err = format!("暂未同步 ({})", resp.status());
-                let _ = self.store.update_pending_reply_status(
-                    &reply.id,
-                    "ready",
-                    None,
-                    Some(&err),
-                    true,
-                );
-            }
-            Err(e) => {
-                let err = format!("网络错误：{e}");
-                let _ = self.store.update_pending_reply_status(
-                    &reply.id,
-                    "ready",
-                    None,
-                    Some(&err),
-                    true,
-                );
-            }
+            failure => self.reply_failed(&reply.id, "同步", failure).await,
         }
     }
 
-    pub async fn sync_approval_to_server(&self, mut appr: ApprovalRequest) {
-        if appr.server_approval_id.is_some() {
+    pub async fn sync_approval_to_server(&self, snapshot: ApprovalRequest) {
+        let Some(_guard) = InFlight::claim(&self.in_flight_approval_ids, &snapshot.id) else {
+            return;
+        };
+        if !self.status().online {
             return;
         }
         let Some(auth) = self.auth.lock().unwrap().clone() else {
             return;
         };
-        let Some(token) = auth.host_token.as_deref() else {
+        let Some(token) = auth.host_token.as_deref().filter(|t| !t.trim().is_empty()) else {
+            return;
+        };
+        let Ok(Some(appr)) = self.store.set_approval_sync_uncertain(&snapshot.id, true) else {
             return;
         };
         let url = format!(
@@ -2059,13 +2214,99 @@ impl HostRuntime {
             }))
             .send()
             .await;
-        if let Ok(r) = resp {
-            if r.status().is_success() {
-                if let Ok(body) = r.json::<Value>().await {
-                    if let Some(sid) = body["approval"]["id"].as_str() {
-                        appr.server_approval_id = Some(sid.to_string());
-                        let _ = self.store.upsert_approval(&appr);
+        let Ok(response) = resp else { return };
+        if !response.status().is_success() {
+            // A rejection of a retry says nothing about a previous lost response.
+            if !appr.sync_uncertain && matches!(response.status().as_u16(), 400 | 403 | 404) {
+                let _ = self.store.set_approval_sync_uncertain(&appr.id, false);
+            }
+            return;
+        }
+        let Ok(body) = response.json::<Value>().await else {
+            return;
+        };
+        self.bind_server_approval(&appr.id, &body["approval"]);
+    }
+
+    fn bind_server_approval(&self, local_id: &str, server: &Value) {
+        let Some(sid) = server["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        if let Ok(Some(updated)) = self.store.attach_server_approval_id(local_id, sid) {
+            self.engine.emit_local(json!({
+                "type": "approval_updated",
+                "conversation_id": updated.conversation_id,
+                "approval": approval_to_view(
+                    &updated,
+                    &self.engine.host_id(),
+                    self.engine.supervisor_bot_id().as_deref(),
+                ),
+            }));
+            self.merge_server_approval(local_id, server);
+        }
+    }
+
+    fn merge_server_approval(&self, local_id: &str, server: &Value) {
+        if let Some(status) = terminal_approval_status(server) {
+            let by = server["decided_by_name"].as_str();
+            let _ = self.engine.apply_approval_decision(local_id, status, by);
+        }
+    }
+
+    async fn reconcile_synced_approvals(&self) {
+        let Some(auth) = self.auth.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(token) = auth.host_token.as_deref() else {
+            return;
+        };
+        let url = format!(
+            "{}/v1/host-runtime/approvals",
+            auth.server_url.trim_end_matches('/')
+        );
+        let pending = self.store.list_approvals(None, true).unwrap_or_default();
+        let synced: Vec<_> = pending
+            .iter()
+            .filter_map(|a| {
+                let id = a
+                    .server_approval_id
+                    .as_deref()
+                    .or_else(|| a.sync_uncertain.then_some(a.id.as_str()))?;
+                Some((id, a))
+            })
+            .collect();
+        for batch in synced.chunks(100) {
+            if !self.status().online {
+                return;
+            }
+            let ids = batch
+                .iter()
+                .map(|(sid, _)| *sid)
+                .collect::<Vec<_>>()
+                .join(",");
+            let Ok(query) = url::Url::parse_with_params(&url, &[("ids", ids)]) else {
+                return;
+            };
+            let Ok(response) = http_client().get(query).bearer_auth(token).send().await else {
+                continue;
+            };
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(rows) = response.json::<Vec<Value>>().await else {
+                continue;
+            };
+            for &(sid, local) in batch {
+                let server = rows.iter().find(|row| row["id"].as_str() == Some(sid));
+                if local.server_approval_id.is_some() {
+                    if let Some(server) = server {
+                        self.merge_server_approval(&local.id, server);
                     }
+                } else if let Some(server) = server {
+                    self.bind_server_approval(&local.id, server);
+                } else {
+                    // An empty lookup can race an outstanding POST. Retry with the same ID.
+                    self.sync_approval_to_server(local.clone()).await;
                 }
             }
         }
@@ -2074,7 +2315,10 @@ impl HostRuntime {
     async fn flush_unsynced_approvals(&self) {
         let pending = self.store.list_approvals(None, true).unwrap_or_default();
         for a in pending {
-            if a.server_approval_id.is_none() {
+            if !self.status().online {
+                return;
+            }
+            if a.server_approval_id.is_none() && !a.sync_uncertain {
                 self.sync_approval_to_server(a).await;
             }
         }
@@ -2387,7 +2631,9 @@ impl HostRuntime {
                 Box::pin(async move {
                     let Some(tok) = tok else { return };
                     let _ = http_client()
-                        .post(format!("{base}/v1/host-runtime/delegations/{del_id}/complete"))
+                        .post(format!(
+                            "{base}/v1/host-runtime/delegations/{del_id}/complete"
+                        ))
                         .bearer_auth(tok)
                         .json(&json!({
                             "state": state,
@@ -2439,7 +2685,12 @@ impl HostRuntime {
                     auth.server_url,
                     hid.as_deref().unwrap_or("-")
                 );
-                if self.store.list_agents().map(|v| v.is_empty()).unwrap_or(false) {
+                if self
+                    .store
+                    .list_agents()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false)
+                {
                     println!("[chat-host] 提示：本机尚未登记 Agent；无头环境可运行 `chat-host init --with-defaults` 自动探测并初始化。");
                 }
                 if let Some(cb) = self.callbacks() {
@@ -2447,9 +2698,25 @@ impl HostRuntime {
                 }
                 self.reset_inbox_pipeline();
                 let rt = self.clone();
+                let connection = out.clone();
                 tokio::spawn(async move {
-                    rt.flush_ready_replies().await;
-                    rt.flush_unsynced_approvals().await;
+                    tokio::join!(
+                        rt.flush_ready_replies(),
+                        rt.reconcile_synced_approvals(),
+                        rt.flush_unsynced_approvals(),
+                    );
+                    // 本次 WS 连接存活期间，补偿创建失败以及遗漏的裁决通知。
+                    loop {
+                        tokio::select! {
+                            _ = connection.closed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                                if !rt.status().online {
+                                    break;
+                                }
+                                tokio::join!(rt.reconcile_synced_approvals(), rt.flush_unsynced_approvals());
+                            }
+                        }
+                    }
                 });
             }
             Some("force_logout") | Some("host_superseded") => return true,
@@ -2469,20 +2736,13 @@ impl HostRuntime {
                             .collect()
                     })
                     .unwrap_or_default();
-                let hid = auth
-                    .host_id
-                    .as_deref()
-                    .or_else(|| v["host_id"].as_str());
+                let hid = auth.host_id.as_deref().or_else(|| v["host_id"].as_str());
                 let authoritative = self
                     .grants_awaiting_sync
                     .swap(false, std::sync::atomic::Ordering::SeqCst);
-                let _ = self.store.replace_grants_for_host(
-                    hid,
-                    &grants,
-                    version,
-                    ttl,
-                    authoritative,
-                );
+                let _ =
+                    self.store
+                        .replace_grants_for_host(hid, &grants, version, ttl, authoritative);
             }
             Some("supervisor_config_sync") => {
                 self.apply_supervisor_config_sync(&v["supervisor"]);
@@ -2499,8 +2759,12 @@ impl HostRuntime {
                 tokio::spawn(async move {
                     let res = rt.handle_rpc(&method, params).await;
                     let frame = match res {
-                        Ok(data) => json!({ "type": "rpc_result", "req_id": req_id, "ok": true, "data": data }),
-                        Err(err) => json!({ "type": "rpc_result", "req_id": req_id, "ok": false, "error": err }),
+                        Ok(data) => {
+                            json!({ "type": "rpc_result", "req_id": req_id, "ok": true, "data": data })
+                        }
+                        Err(err) => {
+                            json!({ "type": "rpc_result", "req_id": req_id, "ok": false, "error": err })
+                        }
                     };
                     let _ = out_tx.send(frame).await;
                 });
@@ -2584,11 +2848,8 @@ impl HostRuntime {
                 }
             }
             Some("approval_resolved") => {
-                if let (Some(aid), Some(st)) =
-                    (v["approval_id"].as_str(), v["status"].as_str())
-                {
-                    let by = v["decided_by_name"].as_str();
-                    let _ = self.engine.apply_approval_decision(aid, st, by);
+                if let Some(aid) = v["approval_id"].as_str() {
+                    self.merge_server_approval(aid, &v);
                 }
             }
             Some("delegation_dispatch") => {
@@ -2782,7 +3043,9 @@ impl HostRuntime {
 
     fn require_cloud_control(&self) -> Result<(), String> {
         if !self.local_policy().cloud_control_enabled {
-            return Err("宿主机已关闭云端远程控制（cloud_control_enabled=false），已拒绝远端变更".into());
+            return Err(
+                "宿主机已关闭云端远程控制（cloud_control_enabled=false），已拒绝远端变更".into(),
+            );
         }
         Ok(())
     }
@@ -2849,9 +3112,11 @@ impl HostRuntime {
         if !self.options.allow_cwds.is_empty() {
             let resolved = permission::resolve_path(&expanded)
                 .ok_or_else(|| format!("目录路径无效：{}", expanded.display()))?;
-            let allowed = self.options.allow_cwds.iter().any(|root| {
-                permission::path_inside_root(&resolved.to_string_lossy(), root)
-            });
+            let allowed = self
+                .options
+                .allow_cwds
+                .iter()
+                .any(|root| permission::path_inside_root(&resolved.to_string_lossy(), root));
             if !allowed {
                 return Err(format!(
                     "目录 {} 未在 --allow-cwd 允许范围内",
@@ -3231,9 +3496,9 @@ impl HostRuntime {
                             .to_string();
                     }
                     if let Some(v) = obj.get("allowed_global_mcp_prefixes") {
-                        let arr = v
-                            .as_array()
-                            .ok_or_else(|| "allowed_global_mcp_prefixes 必须为字符串数组".to_string())?;
+                        let arr = v.as_array().ok_or_else(|| {
+                            "allowed_global_mcp_prefixes 必须为字符串数组".to_string()
+                        })?;
                         cfg.allowed_global_mcp_prefixes = arr
                             .iter()
                             .filter_map(Value::as_str)
@@ -3243,9 +3508,9 @@ impl HostRuntime {
                             .collect();
                     }
                     if let Some(v) = obj.get("isolate_default_customizations") {
-                        cfg.isolate_default_customizations = v
-                            .as_bool()
-                            .ok_or_else(|| "isolate_default_customizations 必须为布尔值".to_string())?;
+                        cfg.isolate_default_customizations = v.as_bool().ok_or_else(|| {
+                            "isolate_default_customizations 必须为布尔值".to_string()
+                        })?;
                     }
                     if let Some(v) = obj.get("warm_ttl_secs") {
                         let n = v
@@ -3282,7 +3547,8 @@ impl HostRuntime {
                             .as_str()
                             .ok_or_else(|| "api_base_url 必须为字符串".to_string())?
                             .trim();
-                        if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://") {
+                        if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://")
+                        {
                             return Err("api_base_url 必须以 http:// 或 https:// 开头".into());
                         }
                         cfg.api_base_url = s.to_string();
@@ -3383,10 +3649,9 @@ impl HostRuntime {
                             Some((key.to_string(), v.as_str()?.to_string()))
                         })
                         .collect(),
-                    Some(Value::Null) | None => existing
-                        .as_ref()
-                        .map(|e| e.env.clone())
-                        .unwrap_or_default(),
+                    Some(Value::Null) | None => {
+                        existing.as_ref().map(|e| e.env.clone()).unwrap_or_default()
+                    }
                     Some(_) => return Err("env 必须为键值对对象".into()),
                 };
                 if security::has_unsafe_probe_env(&next_env) {
@@ -3394,9 +3659,7 @@ impl HostRuntime {
                 }
                 let cmd_or_env_changed = match &existing {
                     Some(prev) => prev.cmd != cmd || prev.env != next_env,
-                    None => {
-                        !next_env.is_empty() || !security::is_default_preset_cmd(&preset, &cmd)
-                    }
+                    None => !next_env.is_empty() || !security::is_default_preset_cmd(&preset, &cmd),
                 };
                 let needs_desktop_confirm = cmd_or_env_changed
                     && !(self.options.trust_agents
@@ -3522,9 +3785,10 @@ impl HostRuntime {
                     {
                         true
                     }
-                    None if !cmd_changed => {
-                        existing.as_ref().map(|e| e.thinking_probed).unwrap_or(false)
-                    }
+                    None if !cmd_changed => existing
+                        .as_ref()
+                        .map(|e| e.thinking_probed)
+                        .unwrap_or(false),
                     None => false,
                 };
                 let is_pi = preset.eq_ignore_ascii_case("pi");
@@ -3573,12 +3837,11 @@ impl HostRuntime {
                         .await
                         {
                             Ok(()) => {
-                                match store.upsert_agent_checked(&rec, expected_snapshot.as_deref()) {
+                                match store.upsert_agent_checked(&rec, expected_snapshot.as_deref())
+                                {
                                     Ok(()) => {
                                         let _ = security::record_trusted_agent_config(
-                                            &store,
-                                            &rec.cmd,
-                                            &rec.env,
+                                            &store, &rec.cmd, &rec.env,
                                         );
                                         Self::finish_pending_op(
                                             &ops,
@@ -3597,13 +3860,9 @@ impl HostRuntime {
                                     ),
                                 }
                             }
-                            Err(e) => Self::finish_pending_op(
-                                &ops,
-                                &op_id_bg,
-                                "rejected",
-                                None,
-                                Some(e),
-                            ),
+                            Err(e) => {
+                                Self::finish_pending_op(&ops, &op_id_bg, "rejected", None, Some(e))
+                            }
                         }
                     });
                     return Ok(json!({
@@ -3647,8 +3906,8 @@ impl HostRuntime {
                     #[serde(default)]
                     thinking_level: String,
                 }
-                let input: UpsertProfileInput = serde_json::from_value(raw)
-                    .map_err(|e| format!("模型档位参数无效：{e}"))?;
+                let input: UpsertProfileInput =
+                    serde_json::from_value(raw).map_err(|e| format!("模型档位参数无效：{e}"))?;
                 let id = input
                     .id
                     .filter(|s| !s.trim().is_empty())
@@ -3723,8 +3982,8 @@ impl HostRuntime {
                     #[serde(default)]
                     expected_updated_at: Option<String>,
                 }
-                let mut input: UpsertIdentityInput = serde_json::from_value(raw)
-                    .map_err(|e| format!("子代理身份参数无效：{e}"))?;
+                let mut input: UpsertIdentityInput =
+                    serde_json::from_value(raw).map_err(|e| format!("子代理身份参数无效：{e}"))?;
                 let name = input.name.trim().to_string();
                 if name.is_empty() {
                     return Err("子代理身份名称不能为空".into());
@@ -3790,32 +4049,34 @@ impl HostRuntime {
                     }
                     None => !input.custom_mcp_servers.is_empty(),
                 };
-                let mcp_confirm: Option<(Arc<dyn HostCallbacks>, String)> =
-                    if mcp_changed && !input.custom_mcp_servers.is_empty() && !self.options.trust_agents {
-                        let summary = input
-                            .custom_mcp_servers
-                            .iter()
-                            .map(|s| {
-                                if let Some(cmd) = &s.command {
-                                    format!("{}: {} {}", s.name, cmd, s.args.join(" "))
-                                } else {
-                                    format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        match self.callbacks() {
-                            Some(cb) => Some((cb, summary)),
-                            None => {
-                                return Err(
+                let mcp_confirm: Option<(Arc<dyn HostCallbacks>, String)> = if mcp_changed
+                    && !input.custom_mcp_servers.is_empty()
+                    && !self.options.trust_agents
+                {
+                    let summary = input
+                        .custom_mcp_servers
+                        .iter()
+                        .map(|s| {
+                            if let Some(cmd) = &s.command {
+                                format!("{}: {} {}", s.name, cmd, s.args.join(" "))
+                            } else {
+                                format!("{}: {}", s.name, s.url.as_deref().unwrap_or(""))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    match self.callbacks() {
+                        Some(cb) => Some((cb, summary)),
+                        None => {
+                            return Err(
                                     "远端修改自定义 MCP 配置需要宿主机启用 --trust-agents 或在桌面端确认"
                                         .into(),
                                 );
-                            }
                         }
-                    } else {
-                        None
-                    };
+                    }
+                } else {
+                    None
+                };
 
                 let now = Utc::now().to_rfc3339();
                 let id_clone = id.clone();
@@ -3869,7 +4130,8 @@ impl HostRuntime {
                                 .upsert_identity_checked(&rec, expected_snapshot.as_deref())
                             {
                                 Ok(()) => {
-                                    let saved = store.get_identity(&id_clone).ok().flatten().unwrap_or(rec);
+                                    let saved =
+                                        store.get_identity(&id_clone).ok().flatten().unwrap_or(rec);
                                     Self::finish_pending_op(
                                         &ops,
                                         &op_id_bg,
@@ -3886,13 +4148,9 @@ impl HostRuntime {
                                     Some(e),
                                 ),
                             },
-                            Err(e) => Self::finish_pending_op(
-                                &ops,
-                                &op_id_bg,
-                                "rejected",
-                                None,
-                                Some(e),
-                            ),
+                            Err(e) => {
+                                Self::finish_pending_op(&ops, &op_id_bg, "rejected", None, Some(e))
+                            }
                         }
                     });
                     return Ok(json!({
@@ -3932,8 +4190,8 @@ impl HostRuntime {
                     #[serde(default)]
                     label: Option<String>,
                 }
-                let input: UpsertScanRootInput = serde_json::from_value(raw)
-                    .map_err(|e| format!("扫描根目录参数无效：{e}"))?;
+                let input: UpsertScanRootInput =
+                    serde_json::from_value(raw).map_err(|e| format!("扫描根目录参数无效：{e}"))?;
                 let expanded = self.verify_remote_dir_path(&input.path)?;
                 let clean = dirs::clean_path_str(&expanded);
                 let label = input
@@ -3987,8 +4245,8 @@ impl HostRuntime {
                     #[serde(default)]
                     is_favorite: Option<bool>,
                 }
-                let input: UpsertProjectInput = serde_json::from_value(raw)
-                    .map_err(|e| format!("项目参数无效：{e}"))?;
+                let input: UpsertProjectInput =
+                    serde_json::from_value(raw).map_err(|e| format!("项目参数无效：{e}"))?;
                 let name = input.name.trim().to_string();
                 if name.is_empty() {
                     return Err("项目名称不能为空".into());
@@ -4065,8 +4323,8 @@ impl HostRuntime {
                     #[serde(default)]
                     next_run_at: Option<String>,
                 }
-                let input: UpsertScheduleInput = serde_json::from_value(raw)
-                    .map_err(|e| format!("定时任务参数无效：{e}"))?;
+                let input: UpsertScheduleInput =
+                    serde_json::from_value(raw).map_err(|e| format!("定时任务参数无效：{e}"))?;
                 let now = Utc::now();
                 let (interval_secs, cron_expr, next_run_at) =
                     crate::cron::normalize_schedule_input(
@@ -4190,7 +4448,9 @@ impl HostRuntime {
                             }
                         }))
                     }
-                    Err(err) => Ok(json!({ "ok": false, "merged": false, "cleaned": false, "message": err })),
+                    Err(err) => Ok(
+                        json!({ "ok": false, "merged": false, "cleaned": false, "message": err }),
+                    ),
                 }
             }
             "subagent_cleanup_worktree" => {
@@ -4251,9 +4511,7 @@ pub async fn probe_agent_full(
         .unwrap_or(false);
     let installable = basic["installable"].as_bool().unwrap_or(false);
     let package = basic["package"].as_str();
-    let err_msg = basic["error"]
-        .as_str()
-        .or_else(|| basic["reason"].as_str());
+    let err_msg = basic["error"].as_str().or_else(|| basic["reason"].as_str());
     if !installed {
         return Ok(json!({
             "ok": false,
@@ -4500,7 +4758,10 @@ fn parse_run_flags(args: &[String], is_pair_subcmd: bool) -> Result<RunCliArgs, 
 
 fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
     let args: Vec<String> = raw.iter().skip(1).cloned().collect();
-    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+    if args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "help")
+    {
         return Ok(CliAction::Help);
     }
     let Some(first) = args.first().map(String::as_str) else {
@@ -4629,8 +4890,11 @@ fn parse_cli_args(raw: &[String]) -> Result<CliAction, String> {
             Some("add") => {
                 let (mut name, mut agent_id) = (None, None);
                 let mut profiles: Vec<(String, String)> = Vec::new();
-                let (mut mode, mut policy, mut thinking) =
-                    ("read".to_string(), "auto_read".to_string(), "high".to_string());
+                let (mut mode, mut policy, mut thinking) = (
+                    "read".to_string(),
+                    "auto_read".to_string(),
+                    "high".to_string(),
+                );
                 let (mut model, mut desc, mut prompt, mut worktree) =
                     (String::new(), String::new(), String::new(), false);
                 let (mut model_set, mut thinking_set) = (false, false);
@@ -4891,7 +5155,10 @@ fn run_cli_init(
             ..Default::default()
         };
         store.upsert_agent(&ag)?;
-        println!("[chat-host] 已自动登记 Agent：{} ({}) -> {}", ag.name, ag.id, ag.cmd);
+        println!(
+            "[chat-host] 已自动登记 Agent：{} ({}) -> {}",
+            ag.name, ag.id, ag.cmd
+        );
         agents.push(ag);
         added_agents += 1;
     }
@@ -4913,7 +5180,8 @@ fn run_cli_init(
     }
 
     if with_defaults {
-        if let Some(default_aid) = first_sup_agent.or_else(|| agents.first().map(|a| a.id.clone())) {
+        if let Some(default_aid) = first_sup_agent.or_else(|| agents.first().map(|a| a.id.clone()))
+        {
             let default_agent_name = agents
                 .iter()
                 .find(|a| a.id == default_aid)
@@ -5040,8 +5308,16 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
             println!(
                 "supervisor: agent={} model={} thinking={}",
                 cfg.agent_id.as_deref().unwrap_or("(auto)"),
-                if cfg.model.is_empty() { "(default)" } else { &cfg.model },
-                if cfg.thinking_level.is_empty() { "(default)" } else { &cfg.thinking_level }
+                if cfg.model.is_empty() {
+                    "(default)"
+                } else {
+                    &cfg.model
+                },
+                if cfg.thinking_level.is_empty() {
+                    "(default)"
+                } else {
+                    &cfg.thinking_level
+                }
             );
             println!("agents: {}", store.list_agents()?.len());
             println!("model_profiles: {}", store.list_model_profiles()?.len());
@@ -5093,10 +5369,7 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
         }
         CliAction::ProjectList => {
             for p in store.list_projects()? {
-                println!(
-                    "{}\t{}\tfav={}\t{}",
-                    p.id, p.name, p.is_favorite, p.path
-                );
+                println!("{}\t{}\tfav={}\t{}", p.id, p.name, p.is_favorite, p.path);
             }
             Ok(())
         }
@@ -5158,8 +5431,16 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                     p.name,
                     ag_label,
                     p.agent_id,
-                    if p.model.is_empty() { "(default)" } else { &p.model },
-                    if p.thinking_level.is_empty() { "(default)" } else { &p.thinking_level },
+                    if p.model.is_empty() {
+                        "(default)"
+                    } else {
+                        &p.model
+                    },
+                    if p.thinking_level.is_empty() {
+                        "(default)"
+                    } else {
+                        &p.thinking_level
+                    },
                     refs
                 );
             }
@@ -5185,7 +5466,9 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 agent_id,
                 model,
                 thinking_level: thinking,
-                created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now_iso.clone()),
+                created_at: existing
+                    .map(|e| e.created_at)
+                    .unwrap_or_else(|| now_iso.clone()),
                 updated_at: now_iso,
             })?;
             println!("已保存模型档位：{name} ({pid})");
@@ -5278,7 +5561,9 @@ fn execute_cli_store_action(action: CliAction, data_dir: &PathBuf) -> Result<(),
                 let existing_match = all_profiles.iter().find(|p| {
                     p.agent_id == aid
                         && p.model.trim() == model.trim()
-                        && p.thinking_level.trim().eq_ignore_ascii_case(thinking.trim())
+                        && p.thinking_level
+                            .trim()
+                            .eq_ignore_ascii_case(thinking.trim())
                 });
                 let pid = if let Some(found) = existing_match {
                     found.id.clone()
@@ -5463,7 +5748,8 @@ pub fn run_cli() {
         std::process::exit(1);
     };
     let exit_code = rt.block_on(async move {
-        if let (Some(server_url), Some(code)) = (run_args.server.as_deref(), run_args.pair.as_deref())
+        if let (Some(server_url), Some(code)) =
+            (run_args.server.as_deref(), run_args.pair.as_deref())
         {
             match runtime
                 .pair(server_url, code, run_args.name.as_deref())
@@ -5517,6 +5803,9 @@ pub fn run_cli() {
         std::process::exit(exit_code);
     }
 }
+
+#[cfg(test)]
+mod sync_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5598,8 +5887,17 @@ mod tests {
         ));
         security::record_trusted_agent_config(&rt.store, "echo", &HashMap::new()).unwrap();
 
-        rt.send_local_supervisor_message("conv-1", "cm-echo-1", "hi", "u1", "Alice", None, None, None)
-            .unwrap();
+        rt.send_local_supervisor_message(
+            "conv-1",
+            "cm-echo-1",
+            "hi",
+            "u1",
+            "Alice",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let waiting = loop {
             let rows = rt
@@ -5635,13 +5933,20 @@ mod tests {
         assert!(is_echo);
         assert_eq!(ack, Some(("conv-1".into(), 42)));
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "must NOT double-wakeup on echo");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "must NOT double-wakeup on echo"
+        );
         let ready = rt
             .store
             .list_pending_replies(Some("conv-1"), Some("ready"))
             .unwrap();
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].reply_to_server_msg_id.as_deref(), Some("srv-msg-1"));
+        assert_eq!(
+            ready[0].reply_to_server_msg_id.as_deref(),
+            Some("srv-msg-1")
+        );
 
         // Echo ACK binding when a SubagentRun completed concurrently must bind only
         // source_server_msg_id, preserve completed status/summary/finished_at/updated_at/status_rev,
@@ -5667,7 +5972,9 @@ mod tests {
             updated_at: "2026-12-07T00:01:00Z".into(),
             ..Default::default()
         };
-        rt.store.upsert_subagent_run_monotone(&mut done_run).unwrap();
+        rt.store
+            .upsert_subagent_run_monotone(&mut done_run)
+            .unwrap();
         let rev_before = done_run.status_rev;
         let updated_before = done_run.updated_at.clone();
         let calls_before = calls.load(Ordering::SeqCst);
@@ -5806,7 +6113,11 @@ mod tests {
 
         for (run_id, terminal_status, summary) in [
             ("run-window-completed", "completed", Some("finished work")),
-            ("run-window-cancelled", "cancelled", Some("cancelled by user")),
+            (
+                "run-window-cancelled",
+                "cancelled",
+                Some("cancelled by user"),
+            ),
         ] {
             let mut run = crate::store::SubagentRun {
                 id: run_id.into(),
@@ -5927,8 +6238,12 @@ mod tests {
 
         // Fill the bounded outbound queue completely before subagent_subscribe arrives.
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(2);
-        out_tx.try_send(json!({ "type": "filler", "idx": 1 })).unwrap();
-        out_tx.try_send(json!({ "type": "filler", "idx": 2 })).unwrap();
+        out_tx
+            .try_send(json!({ "type": "filler", "idx": 1 }))
+            .unwrap();
+        out_tx
+            .try_send(json!({ "type": "filler", "idx": 2 }))
+            .unwrap();
 
         let raw = json!({
             "type": "subagent_subscribe",
@@ -5997,7 +6312,9 @@ mod tests {
         // Unsafe probe env blocked
         let mut bad_env = HashMap::new();
         bad_env.insert("NODE_OPTIONS".into(), "--require evil.js".into());
-        assert!(probe_agent_full("codex", "codex-acp", &bad_env).await.is_err());
+        assert!(probe_agent_full("codex", "codex-acp", &bad_env)
+            .await
+            .is_err());
 
         // Remote allow_all downgraded when allow_all_local=false + --trust-agents=false rejects
         let mut msg = crate::PromptStartMsg {
@@ -6089,7 +6406,9 @@ mod tests {
             })
             .unwrap();
         assert!(rt
-            .send_local_supervisor_message("c1", "cm-race", "dup", "u-owner", "Owner", None, None, None)
+            .send_local_supervisor_message(
+                "c1", "cm-race", "dup", "u-owner", "Owner", None, None, None
+            )
             .is_err());
 
         // 3. P1 #5: viewer lease rejected; disabled supervisor blocks local send & cron
@@ -6097,8 +6416,14 @@ mod tests {
             .replace_grants_for_host(
                 Some("h1"),
                 &[
-                    GrantEntry { user_id: "u-owner".into(), role: "owner".into() },
-                    GrantEntry { user_id: "u-view".into(), role: "viewer".into() },
+                    GrantEntry {
+                        user_id: "u-owner".into(),
+                        role: "owner".into(),
+                    },
+                    GrantEntry {
+                        user_id: "u-view".into(),
+                        role: "viewer".into(),
+                    },
                 ],
                 9,
                 3600,
@@ -6106,7 +6431,9 @@ mod tests {
             )
             .unwrap();
         assert!(rt
-            .send_local_supervisor_message("c1", "cm-view", "hi", "u-view", "Viewer", None, None, None)
+            .send_local_supervisor_message(
+                "c1", "cm-view", "hi", "u-view", "Viewer", None, None, None
+            )
             .is_err());
         rt.store
             .put_kv(
@@ -6115,7 +6442,9 @@ mod tests {
             )
             .unwrap();
         assert!(rt
-            .send_local_supervisor_message("c1", "cm-dis", "hi", "u-owner", "Owner", None, None, None)
+            .send_local_supervisor_message(
+                "c1", "cm-dis", "hi", "u-owner", "Owner", None, None, None
+            )
             .is_err());
         assert_eq!(rt.engine.tick_due_schedules(), 0);
 
@@ -6123,17 +6452,27 @@ mod tests {
         rt.store
             .replace_grants_for_host(
                 Some("h1"),
-                &[GrantEntry { user_id: "u-new".into(), role: "operator".into() }],
+                &[GrantEntry {
+                    user_id: "u-new".into(),
+                    role: "operator".into(),
+                }],
                 1,
                 3600,
                 false,
             )
             .unwrap();
-        assert_eq!(rt.store.list_grants().unwrap().len(), 2, "non-authoritative regression dropped");
+        assert_eq!(
+            rt.store.list_grants().unwrap().len(),
+            2,
+            "non-authoritative regression dropped"
+        );
         rt.store
             .replace_grants_for_host(
                 Some("h1"),
-                &[GrantEntry { user_id: "u-new".into(), role: "operator".into() }],
+                &[GrantEntry {
+                    user_id: "u-new".into(),
+                    role: "operator".into(),
+                }],
                 1,
                 3600,
                 true,
@@ -6144,8 +6483,14 @@ mod tests {
         assert_eq!(after[0].user_id, "u-new");
 
         // 5. P2 #21: append_brain_event returns real incrementing rowid
-        let e1 = rt.store.append_brain_event("br1", "c1", "step", &json!({"label":"a"})).unwrap();
-        let e2 = rt.store.append_brain_event("br1", "c1", "step", &json!({"label":"b"})).unwrap();
+        let e1 = rt
+            .store
+            .append_brain_event("br1", "c1", "step", &json!({"label":"a"}))
+            .unwrap();
+        let e2 = rt
+            .store
+            .append_brain_event("br1", "c1", "step", &json!({"label":"b"}))
+            .unwrap();
         assert!(e2.id > e1.id);
         assert_eq!((e1.seq, e2.seq), (1, 2));
 
@@ -6172,17 +6517,53 @@ mod tests {
             attachments: Vec::new(),
             ai_context: None,
         };
-        assert_eq!(tools.read_only.get_subagent(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
-        assert_eq!(tools.read_only.read_subagent_output(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
-        assert_eq!(tools.read_only.read_subagent_diff(&no_grant_ctx, &json!({"run_id":"run-secret"})).0, 403);
+        assert_eq!(
+            tools
+                .read_only
+                .get_subagent(&no_grant_ctx, &json!({"run_id":"run-secret"}))
+                .0,
+            403
+        );
+        assert_eq!(
+            tools
+                .read_only
+                .read_subagent_output(&no_grant_ctx, &json!({"run_id":"run-secret"}))
+                .0,
+            403
+        );
+        assert_eq!(
+            tools
+                .read_only
+                .read_subagent_diff(&no_grant_ctx, &json!({"run_id":"run-secret"}))
+                .0,
+            403
+        );
         let other_conv_ctx = crate::tools::ToolCallContext {
             conversation_id: "c-other".into(),
             requester_host_role: Some("viewer".into()),
             ..no_grant_ctx
         };
-        assert_eq!(tools.read_only.get_subagent(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
-        assert_eq!(tools.read_only.read_subagent_output(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
-        assert_eq!(tools.read_only.read_subagent_diff(&other_conv_ctx, &json!({"run_id":"run-secret"})).0, 404);
+        assert_eq!(
+            tools
+                .read_only
+                .get_subagent(&other_conv_ctx, &json!({"run_id":"run-secret"}))
+                .0,
+            404
+        );
+        assert_eq!(
+            tools
+                .read_only
+                .read_subagent_output(&other_conv_ctx, &json!({"run_id":"run-secret"}))
+                .0,
+            404
+        );
+        assert_eq!(
+            tools
+                .read_only
+                .read_subagent_diff(&other_conv_ctx, &json!({"run_id":"run-secret"}))
+                .0,
+            404
+        );
 
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -6226,7 +6607,10 @@ mod tests {
         .collect();
         assert!(matches!(parse_cli_args(&legacy), Ok(CliAction::Run(_))));
 
-        let bad: Vec<String> = ["chat-host", "--bogus"].into_iter().map(String::from).collect();
+        let bad: Vec<String> = ["chat-host", "--bogus"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         assert!(parse_cli_args(&bad).is_err());
 
         let missing_code: Vec<String> = ["chat-host", "pair", "--server", "http://127.0.0.1:28080"]
@@ -6237,7 +6621,15 @@ mod tests {
 
         // identity add 禁止混传 --profile 与兼容参数 --agent / --model / --thinking
         let mix_agent: Vec<String> = [
-            "chat-host", "identity", "add", "--name", "dev", "--profile", "p1", "--agent", "a1",
+            "chat-host",
+            "identity",
+            "add",
+            "--name",
+            "dev",
+            "--profile",
+            "p1",
+            "--agent",
+            "a1",
         ]
         .into_iter()
         .map(String::from)
@@ -6245,7 +6637,15 @@ mod tests {
         assert!(parse_cli_args(&mix_agent).is_err());
 
         let mix_model: Vec<String> = [
-            "chat-host", "identity", "add", "--name", "dev", "--profile", "p1", "--model", "m1",
+            "chat-host",
+            "identity",
+            "add",
+            "--name",
+            "dev",
+            "--profile",
+            "p1",
+            "--model",
+            "m1",
         ]
         .into_iter()
         .map(String::from)
@@ -6253,7 +6653,15 @@ mod tests {
         assert!(parse_cli_args(&mix_model).is_err());
 
         let mix_thinking: Vec<String> = [
-            "chat-host", "identity", "add", "--name", "dev", "--profile", "p1", "--thinking", "low",
+            "chat-host",
+            "identity",
+            "add",
+            "--name",
+            "dev",
+            "--profile",
+            "p1",
+            "--thinking",
+            "low",
         ]
         .into_iter()
         .map(String::from)
@@ -6300,7 +6708,12 @@ mod tests {
 
         let args: Vec<String> = [
             "chat-host",
-            "identity", "add", "--name", "精确ID测试", "--profile", "prof-b=后端",
+            "identity",
+            "add",
+            "--name",
+            "精确ID测试",
+            "--profile",
+            "prof-b=后端",
         ]
         .into_iter()
         .map(String::from)
@@ -6361,7 +6774,9 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             for _ in 0..3 {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = vec![0u8; 65536];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 if n == 0 {
@@ -6378,7 +6793,10 @@ mod tests {
                     let _ = sock.write_all(header.as_bytes()).await;
                     let _ = sock.write_all(body).await;
                 } else if first_line.starts_with("POST /v1/host-runtime/files") {
-                    assert!(req.contains("multipart/form-data"), "expected multipart upload");
+                    assert!(
+                        req.contains("multipart/form-data"),
+                        "expected multipart upload"
+                    );
                     *seen_upload_clone.lock().unwrap() = true;
                     let resp_body = json!({
                         "id": "att-out-99",
@@ -6455,12 +6873,17 @@ mod tests {
         assert_eq!(att.file_name, "photo.png");
         assert!(std::path::Path::new(att.local_path.as_deref().unwrap()).exists());
         assert_eq!(
-            cached[0].reply_to_preview.as_ref().map(|q| q.sender_name.as_str()),
+            cached[0]
+                .reply_to_preview
+                .as_ref()
+                .map(|q| q.sender_name.as_str()),
             Some("Bot")
         );
 
         // 2) sync_pending_reply 先上传附件再发送带 attachment_id 的消息
-        let out_staged = rt.stage_local_attachment("out.txt", "text/plain", b"hello").unwrap();
+        let out_staged = rt
+            .stage_local_attachment("out.txt", "text/plain", b"hello")
+            .unwrap();
         let out_path = out_staged.local_path.clone().unwrap();
         assert_eq!(rt.read_staged_attachment(&out_path).unwrap(), b"hello");
 
@@ -6487,8 +6910,15 @@ mod tests {
         rt.store.insert_pending_reply(&reply).unwrap();
         rt.sync_pending_reply(reply).await;
 
-        assert!(*seen_upload.lock().unwrap(), "file upload endpoint should be called");
-        let posted = seen_msg_body.lock().unwrap().clone().expect("message posted");
+        assert!(
+            *seen_upload.lock().unwrap(),
+            "file upload endpoint should be called"
+        );
+        let posted = seen_msg_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("message posted");
         assert_eq!(posted["attachment_id"], "att-out-99");
         assert_eq!(posted["content"], "");
 
@@ -6565,7 +6995,8 @@ mod tests {
                         let _ = sock.write_all(body).await;
                     }
                 } else if first_line.starts_with("GET /v1/host-runtime/files/att-missing") {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 }
             }
@@ -6631,8 +7062,16 @@ mod tests {
         let (ack1, echo1) = rt.handle_inbox_message(&msg_down).await;
         assert_eq!(ack1, None);
         assert!(!echo1);
-        assert!(rt.store.get_processed_by_server_id("sm-down-1").unwrap().is_none());
-        assert!(rt.store.list_cached_messages("conv-retry", 10).unwrap().is_empty());
+        assert!(rt
+            .store
+            .get_processed_by_server_id("sm-down-1")
+            .unwrap()
+            .is_none());
+        assert!(rt
+            .store
+            .list_cached_messages("conv-retry", 10)
+            .unwrap()
+            .is_empty());
 
         // Subsequent message (seq=2) in the same conversation must NOT emit ACK while seq=1 is blocked
         let msg_later = json!({
@@ -6654,7 +7093,11 @@ mod tests {
         let (ack2, echo2) = rt.handle_inbox_message(&msg_down).await;
         assert_eq!(ack2, Some(("conv-retry".to_string(), 1)));
         assert!(!echo2);
-        assert!(rt.store.get_processed_by_server_id("sm-down-1").unwrap().is_some());
+        assert!(rt
+            .store
+            .get_processed_by_server_id("sm-down-1")
+            .unwrap()
+            .is_some());
 
         // Permanent 404 (seq=3) -> ACKs and records message without local_path so inbox doesn't stall
         let msg_missing = json!({
@@ -6675,7 +7118,10 @@ mod tests {
         let (ack3, _) = rt.handle_inbox_message(&msg_missing).await;
         assert_eq!(ack3, Some(("conv-retry".to_string(), 3)));
         let cached_all = rt.store.list_cached_messages("conv-retry", 10).unwrap();
-        let m3 = cached_all.iter().find(|m| m.id == "sm-missing-3").expect("m3 cached");
+        let m3 = cached_all
+            .iter()
+            .find(|m| m.id == "sm-missing-3")
+            .expect("m3 cached");
         assert!(m3.attachment.as_ref().unwrap().local_path.is_none());
 
         let _ = server_task.await;
@@ -6738,7 +7184,8 @@ mod tests {
         });
 
         let rt_inbox = rt.clone();
-        let inbox_task = tokio::spawn(async move { rt_inbox.handle_inbox_message(&inbox_frame).await });
+        let inbox_task =
+            tokio::spawn(async move { rt_inbox.handle_inbox_message(&inbox_frame).await });
 
         // Wait until inbox handler is actively paused inside the HTTP attachment GET
         req_arrived_rx.await.unwrap();
@@ -6772,7 +7219,10 @@ mod tests {
             .expect("client processed row bound");
         assert_eq!(bound.server_msg_id.as_deref(), Some("sm-race-1"));
         assert!(
-            rt.store.list_cached_messages("conv-race", 10).unwrap().is_empty(),
+            rt.store
+                .list_cached_messages("conv-race", 10)
+                .unwrap()
+                .is_empty(),
             "echo hit after download must not duplicate cached message or trigger second wakeup"
         );
 
@@ -6782,7 +7232,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_inbox_message_recovers_on_same_connection_after_repeated_503_and_acks_in_order() {
+    async fn dispatch_inbox_message_recovers_on_same_connection_after_repeated_503_and_acks_in_order(
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -6886,7 +7337,11 @@ mod tests {
             .iter()
             .find(|m| m.id == "sm-10")
             .expect("seq=10 cached after in-connection recovery");
-        assert!(m10.attachment.as_ref().and_then(|a| a.local_path.as_deref()).is_some());
+        assert!(m10
+            .attachment
+            .as_ref()
+            .and_then(|a| a.local_path.as_deref())
+            .is_some());
 
         let _ = server_task.await;
         rt.shutdown_all().await;
@@ -6959,8 +7414,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_inbox_message_prefetches_concurrently_but_commits_context_and_wakeups_in_seq_order()
-    {
+    async fn inbox_reconnect_replays_a_full_page_without_duplicate_wakeups() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt =
+            HostRuntime::with_data_dir(dir.path().to_path_buf(), HostRuntimeOptions::default())
+                .unwrap();
+        // Hold the first wakeup at reference lookup so every durable enqueue stays observable.
+        rt.engine
+            .set_bridge(crate::supervisor_engine::EngineBridge {
+                fetch_messages_by_ids: Some(Arc::new(|_, _| Box::pin(std::future::pending()))),
+                ..Default::default()
+            });
+        let mut cfg = rt.store.config().unwrap();
+        cfg.driver_kind = "builtin_api".into();
+        rt.store.set_config(&cfg).unwrap();
+
+        for last in [201, 403] {
+            let (tx, mut rx) = mpsc::channel(16);
+            for seq in 1..=last {
+                rt.dispatch_inbox_message(
+                    json!({
+                        "type": "supervisor_inbox_msg",
+                        "conversation_id": "replay",
+                        "message_id": format!("m-{seq}"),
+                        "seq": seq,
+                        "sender_id": "alice",
+                        "sender_host_role": "owner",
+                        "content": "hello",
+                        "ai_context": {"referenced_message_ids": ["hold"]},
+                    }),
+                    tx.clone(),
+                );
+            }
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut through = 0;
+                while let Some(ack) = rx.recv().await {
+                    assert_eq!(ack["type"], "supervisor_inbox_ack");
+                    assert_eq!(ack["conversation_id"], "replay");
+                    let seq = ack["seq"].as_i64().unwrap();
+                    assert!(seq > through);
+                    for n in through + 1..=seq {
+                        let row = rt
+                            .store
+                            .get_processed_by_server_id(&format!("m-{n}"))
+                            .unwrap();
+                        assert_eq!(row.unwrap().server_seq, Some(n));
+                    }
+                    through = seq;
+                }
+                assert_eq!(through, last);
+            })
+            .await
+            .expect("inbox drain stalled");
+            let pending = rt.store.list_pending_wakeups().unwrap();
+            assert_eq!(pending.len(), last as usize);
+            assert!(pending.iter().map(|w| w.seq).eq(1..=last));
+            // Lose all ACKs on the wire. The next connection replays the same server IDs.
+            rt.reset_inbox_pipeline();
+        }
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_inbox_message_prefetches_concurrently_but_commits_context_and_wakeups_in_seq_order(
+    ) {
         use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
         use futures_util::future::BoxFuture;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7263,7 +7781,10 @@ mod tests {
         assert_eq!(cfg.api_timeout_secs, Some(90));
         assert_eq!(cfg.api_max_steps, Some(12));
 
-        let summary = rt.handle_rpc("supervisor_summary", json!({})).await.unwrap();
+        let summary = rt
+            .handle_rpc("supervisor_summary", json!({}))
+            .await
+            .unwrap();
         let summary_str = summary.to_string();
         assert!(!summary_str.contains("sk-local-only-999"));
         assert!(!summary_str.contains("api_key"));
@@ -7300,7 +7821,10 @@ mod tests {
         assert_eq!(cfg.thinking_level, "high");
         assert_eq!(cfg.warm_ttl_secs, 1200);
         assert_eq!(cfg.max_parallel_subagents, 4);
-        assert_eq!(cfg.allowed_global_mcp_prefixes, vec!["ai-memory".to_string()]);
+        assert_eq!(
+            cfg.allowed_global_mcp_prefixes,
+            vec!["ai-memory".to_string()]
+        );
         assert_eq!(rt.engine.supervisor_bot_id().as_deref(), Some("bot-123"));
 
         rt.shutdown_all().await;
@@ -7390,7 +7914,9 @@ mod tests {
 
         // Seed secret env directly in store and verify read & write-only update never leak it
         let mut stored = rt.store.get_agent(&agent_id).unwrap().unwrap();
-        stored.env.insert("OPENAI_API_KEY".into(), "sk-super-secret".into());
+        stored
+            .env
+            .insert("OPENAI_API_KEY".into(), "sk-super-secret".into());
         rt.store.upsert_agent(&stored).unwrap();
 
         let listed = rt.handle_rpc("host_list_agents", json!({})).await.unwrap();
@@ -7422,7 +7948,13 @@ mod tests {
         assert_eq!(updated["has_env_secrets"], json!(true));
         assert!(!updated.to_string().contains("sk-super-secret"));
         assert_eq!(
-            rt.store.get_agent(&agent_id).unwrap().unwrap().env.get("OPENAI_API_KEY").map(String::as_str),
+            rt.store
+                .get_agent(&agent_id)
+                .unwrap()
+                .unwrap()
+                .env
+                .get("OPENAI_API_KEY")
+                .map(String::as_str),
             Some("sk-super-secret")
         );
 
@@ -7466,11 +7998,20 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let idents = rt.handle_rpc("host_list_identities", json!({})).await.unwrap();
+        let idents = rt
+            .handle_rpc("host_list_identities", json!({}))
+            .await
+            .unwrap();
         assert!(!idents.to_string().contains("tok-secret"));
         assert!(!idents.to_string().contains("top-secret"));
-        assert_eq!(idents["identities"][0]["custom_mcp_servers"][0]["env"], json!({}));
-        assert_eq!(idents["identities"][0]["custom_mcp_servers"][0]["headers"], json!({}));
+        assert_eq!(
+            idents["identities"][0]["custom_mcp_servers"][0]["env"],
+            json!({})
+        );
+        assert_eq!(
+            idents["identities"][0]["custom_mcp_servers"][0]["headers"],
+            json!({})
+        );
         assert_eq!(
             idents["identities"][0]["custom_mcp_servers"][0]["header_keys"],
             json!(["Authorization"])
@@ -7685,7 +8226,10 @@ mod tests {
                         args: vec![],
                         env: HashMap::new(),
                         url: Some("https://mcp.internal.example/v1".into()),
-                        headers: HashMap::from([("Authorization".into(), "Bearer secret-http".into())]),
+                        headers: HashMap::from([(
+                            "Authorization".into(),
+                            "Bearer secret-http".into(),
+                        )]),
                     },
                     CustomMcpServer {
                         name: "local-tool".into(),
@@ -7733,11 +8277,17 @@ mod tests {
         .unwrap();
         let stored_same = rt.store.get_identity("ident-mcp").unwrap().unwrap();
         assert_eq!(
-            stored_same.custom_mcp_servers[0].headers.get("Authorization").map(String::as_str),
+            stored_same.custom_mcp_servers[0]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
             Some("Bearer secret-http")
         );
         assert_eq!(
-            stored_same.custom_mcp_servers[1].env.get("API_KEY").map(String::as_str),
+            stored_same.custom_mcp_servers[1]
+                .env
+                .get("API_KEY")
+                .map(String::as_str),
             Some("secret-stdio")
         );
 
@@ -7887,7 +8437,8 @@ mod tests {
         run_git(&repo, &["commit", "-m", "release edit"]);
         run_git(&repo, &["checkout", "main"]);
 
-        let wt2 = crate::worktree::ensure_worktree(&repo, "task-merge-conflict", Some("main")).unwrap();
+        let wt2 =
+            crate::worktree::ensure_worktree(&repo, "task-merge-conflict", Some("main")).unwrap();
         std::fs::write(wt2.path.join("README.md"), "wt-conflict-edit\n").unwrap();
         run_git(&wt2.path, &["add", "."]);
         run_git(&wt2.path, &["commit", "-m", "wt conflict"]);
@@ -7940,11 +8491,8 @@ mod tests {
     async fn remote_supervisor_config_redacts_api_key_and_preserves_it_on_patch() {
         let dir = std::env::temp_dir().join(format!("chat-sup-cfg-redact-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let rt = HostRuntime::with_data_dir(
-            dir.join("host-data"),
-            HostRuntimeOptions::default(),
-        )
-        .unwrap();
+        let rt = HostRuntime::with_data_dir(dir.join("host-data"), HostRuntimeOptions::default())
+            .unwrap();
 
         let mut cfg = rt.store.config().unwrap();
         cfg.driver_kind = "builtin_api".into();
@@ -7995,7 +8543,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_host_list_direct_api_models_uses_persisted_config_and_ignores_remote_overrides() {
+    async fn remote_host_list_direct_api_models_uses_persisted_config_and_ignores_remote_overrides()
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8029,11 +8578,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("chat-sup-list-models-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let rt = HostRuntime::with_data_dir(
-            dir.join("host-data"),
-            HostRuntimeOptions::default(),
-        )
-        .unwrap();
+        let rt = HostRuntime::with_data_dir(dir.join("host-data"), HostRuntimeOptions::default())
+            .unwrap();
 
         let mut cfg = rt.store.config().unwrap();
         cfg.driver_kind = "builtin_api".into();
@@ -8168,7 +8714,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_cancels_queued_unstarted_wakeups_rejects_new_tasks_and_waits_for_worker_exit() {
+    async fn shutdown_cancels_queued_unstarted_wakeups_rejects_new_tasks_and_waits_for_worker_exit()
+    {
         use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
         use futures_util::future::BoxFuture;
 
@@ -8325,7 +8872,10 @@ mod tests {
                 let started_turns = self.started_turns.clone();
                 let first_started_tx = self.first_started_tx.clone();
                 Box::pin(async move {
-                    started_turns.lock().unwrap().push(input.warm_prompt.clone());
+                    started_turns
+                        .lock()
+                        .unwrap()
+                        .push(input.warm_prompt.clone());
                     if let Some(tx) = first_started_tx.lock().unwrap().take() {
                         let _ = tx.send(());
                     }
@@ -8466,9 +9016,9 @@ mod tests {
             );
             let pending = rt1.store.list_pending_wakeups().unwrap();
             assert!(
-                pending
-                    .iter()
-                    .any(|p| p.request_json.contains("queued-second-msg-must-survive-restart")),
+                pending.iter().any(|p| p
+                    .request_json
+                    .contains("queued-second-msg-must-survive-restart")),
                 "unstarted seq=11 wakeup must remain persisted in pending_wakeups: {pending:?}"
             );
         }
@@ -8647,10 +9197,11 @@ mod tests {
 
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let notify = Arc::new(tokio::sync::Notify::new());
-        rt.engine.set_custom_driver(Arc::new(PayloadVerifyingDriver {
-            recorded: recorded.clone(),
-            notify: notify.clone(),
-        }));
+        rt.engine
+            .set_custom_driver(Arc::new(PayloadVerifyingDriver {
+                recorded: recorded.clone(),
+                notify: notify.clone(),
+            }));
         *rt.auth.lock().unwrap() = Some(HostAuthStore {
             server_url: format!("http://127.0.0.1:{port}"),
             host_id: Some("host-1".into()),
@@ -8921,7 +9472,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(max_ack, 11, "ACK must advance to seq=11 after SQLite retry succeeds");
+        assert_eq!(
+            max_ack, 11,
+            "ACK must advance to seq=11 after SQLite retry succeeds"
+        );
 
         let turns = recorded.lock().unwrap().clone();
         assert_eq!(turns.len(), 2);
@@ -9016,8 +9570,8 @@ mod tests {
 
         // --- Run 1: Normal atomic completion + inject both crash-before-cleanup boundaries ---
         {
-            let rt1 =
-                HostRuntime::with_data_dir(data_dir.clone(), HostRuntimeOptions::default()).unwrap();
+            let rt1 = HostRuntime::with_data_dir(data_dir.clone(), HostRuntimeOptions::default())
+                .unwrap();
             let mut cfg = rt1.store.config().unwrap();
             cfg.driver_kind = "builtin_api".into();
             rt1.store.set_config(&cfg).unwrap();
@@ -9203,7 +9757,10 @@ mod tests {
                 let tools = self.tools.clone();
                 let done_notify = self.done_notify.clone();
                 Box::pin(async move {
-                    executed_ids.lock().unwrap().push(input.brain_run_id.clone());
+                    executed_ids
+                        .lock()
+                        .unwrap()
+                        .push(input.brain_run_id.clone());
                     // Re-emit the exact same mid-turn progress reply (must dedupe!)
                     let (s1, _) = tools
                         .messaging
@@ -9340,7 +9897,10 @@ mod tests {
             fn on_local_event(&self, event: Value) {
                 self.events.lock().unwrap().push(event);
             }
-            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
                 Box::pin(async { false })
             }
             fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
@@ -9409,7 +9969,8 @@ mod tests {
                 if test_error_path { "err" } else { "ok" },
                 Uuid::new_v4()
             ));
-            let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+            let rt =
+                HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
             rt.store.set_busy_timeout_ms(120).unwrap();
             rt.engine.set_finalize_retry_delays_ms(vec![40, 40, 40]);
             let mut cfg = rt.store.config().unwrap();
@@ -9421,10 +9982,14 @@ mod tests {
                 events: events.clone(),
             }));
 
-            let wakeup_id_1 =
-                format!("wakeup-lock-{}-1", if test_error_path { "err" } else { "ok" });
-            let wakeup_id_2 =
-                format!("wakeup-lock-{}-2", if test_error_path { "err" } else { "ok" });
+            let wakeup_id_1 = format!(
+                "wakeup-lock-{}-1",
+                if test_error_path { "err" } else { "ok" }
+            );
+            let wakeup_id_2 = format!(
+                "wakeup-lock-{}-2",
+                if test_error_path { "err" } else { "ok" }
+            );
 
             let fail_first_driver = Arc::new(AtomicBool::new(test_error_path));
             let executed_ids = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -9568,7 +10133,11 @@ mod tests {
 
             // Live host must automatically retry ONLY the finalization transaction for task #1,
             // commit its terminal state, and THEN execute & commit task #2 in strict order!
-            let expected_status_1 = if test_error_path { "failed" } else { "completed" };
+            let expected_status_1 = if test_error_path {
+                "failed"
+            } else {
+                "completed"
+            };
             let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 let pending_now = rt.store.list_pending_wakeups().unwrap();
@@ -9633,7 +10202,11 @@ mod tests {
                 .store
                 .list_pending_replies(Some("conv-fin-lock"), None)
                 .unwrap();
-            assert_eq!(replies.len(), 2, "both task #1 and task #2 should have replies");
+            assert_eq!(
+                replies.len(),
+                2,
+                "both task #1 and task #2 should have replies"
+            );
 
             rt.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
@@ -9641,8 +10214,10 @@ mod tests {
 
         // Also verify shutdown during finalization retry exits cleanly without emitting terminal event or deleting pending_wakeups
         {
-            let dir = std::env::temp_dir().join(format!("chat-finalize-shutdown-{}", Uuid::new_v4()));
-            let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("chat-finalize-shutdown-{}", Uuid::new_v4()));
+            let rt =
+                HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
             rt.store.set_busy_timeout_ms(120).unwrap();
             rt.engine.set_finalize_retry_delays_ms(vec![40, 40, 40]);
             let mut cfg = rt.store.config().unwrap();
@@ -9740,9 +10315,16 @@ mod tests {
                         Some("completed") | Some("failed") | Some("cancelled")
                     )
             });
-            assert!(!saw_terminal, "shutdown during failed finalization must not emit terminal event");
+            assert!(
+                !saw_terminal,
+                "shutdown during failed finalization must not emit terminal event"
+            );
             let pending = rt.store.list_pending_wakeups().unwrap();
-            assert_eq!(pending.len(), 1, "pending_wakeups must remain for next restart recovery");
+            assert_eq!(
+                pending.len(),
+                1,
+                "pending_wakeups must remain for next restart recovery"
+            );
             assert_eq!(pending[0].id, wakeup_id);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -9891,12 +10473,8 @@ mod tests {
 
         // Fill 199 hard-protected staged slots so seq=10 evicts seq=11's prefetched attachment
         for i in 0..199 {
-            let p = crate::media::stage_bytes(
-                &dir,
-                &format!("hard_{i:03}.bin"),
-                b"hard-pinned",
-            )
-            .unwrap();
+            let p = crate::media::stage_bytes(&dir, &format!("hard_{i:03}.bin"), b"hard-pinned")
+                .unwrap();
             rt.store
                 .pin_staged_media(&p.to_string_lossy(), &format!("hard-owner-{i}"))
                 .unwrap();
@@ -10063,7 +10641,10 @@ mod tests {
             fn on_local_event(&self, event: Value) {
                 self.events.lock().unwrap().push(event);
             }
-            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
                 Box::pin(async { true })
             }
             fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
@@ -10197,8 +10778,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_during_in_flight_sqlite_busy_timeout_runs_driver_shutdown_and_preserves_pending_wakeup()
-    {
+    async fn shutdown_during_in_flight_sqlite_busy_timeout_runs_driver_shutdown_and_preserves_pending_wakeup(
+    ) {
         use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
         use futures_util::future::BoxFuture;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -10250,7 +10831,10 @@ mod tests {
             fn on_local_event(&self, event: Value) {
                 self.events.lock().unwrap().push(event);
             }
-            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
                 Box::pin(async { true })
             }
             fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
@@ -10452,7 +11036,11 @@ mod tests {
             ..Default::default()
         };
         rt.store.upsert_subagent_run_monotone(&mut run_b).unwrap();
-        let mut stale_run_b = rt.store.get_subagent_run("run-echo-first").unwrap().unwrap();
+        let mut stale_run_b = rt
+            .store
+            .get_subagent_run("run-echo-first")
+            .unwrap()
+            .unwrap();
         assert!(stale_run_b.source_server_msg_id.is_none());
 
         // Block seq 10 in SQLite commit so seq 11 & 12 echo ACKs MUST wait and never skip seq 10
@@ -10510,7 +11098,9 @@ mod tests {
         let mut ack_seqs = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while ack_seqs.last().copied().unwrap_or(0) < 12 && tokio::time::Instant::now() < deadline {
-            if let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await
+            {
                 if frame["type"] == "supervisor_inbox_ack" && frame["conversation_id"] == conv_id {
                     if let Some(seq) = frame["seq"].as_i64() {
                         ack_seqs.push(seq);
@@ -10519,7 +11109,9 @@ mod tests {
             }
         }
         assert!(
-            !ack_seqs.is_empty() && ack_seqs.windows(2).all(|w| w[0] <= w[1]) && *ack_seqs.last().unwrap() == 12,
+            !ack_seqs.is_empty()
+                && ack_seqs.windows(2).all(|w| w[0] <= w[1])
+                && *ack_seqs.last().unwrap() == 12,
             "ACKs must advance monotonically up to 12 after seq 10 persists; got {ack_seqs:?}"
         );
 
@@ -10544,11 +11136,18 @@ mod tests {
         );
 
         // Verify Ordering A ("task completes first"): source_server_msg_id bound, completed data & status_rev untouched
-        let stored_a = rt.store.get_subagent_run("run-task-first").unwrap().unwrap();
+        let stored_a = rt
+            .store
+            .get_subagent_run("run-task-first")
+            .unwrap()
+            .unwrap();
         assert_eq!(stored_a.source_server_msg_id.as_deref(), Some("srv-msg-11"));
         assert_eq!(stored_a.status, "completed");
         assert_eq!(stored_a.summary.as_deref(), Some("task-first output"));
-        assert_eq!(stored_a.finished_at.as_deref(), Some("2026-12-09T00:01:00Z"));
+        assert_eq!(
+            stored_a.finished_at.as_deref(),
+            Some("2026-12-09T00:01:00Z")
+        );
         assert_eq!(stored_a.updated_at, updated_a_before);
         assert_eq!(stored_a.status_rev, rev_a_before);
 
@@ -10557,10 +11156,19 @@ mod tests {
         stale_run_b.summary = Some("echo-first output".into());
         stale_run_b.finished_at = Some("2026-12-09T00:02:00Z".into());
         stale_run_b.updated_at = "2026-12-09T00:02:00Z".into();
-        rt.store.upsert_subagent_run_monotone(&mut stale_run_b).unwrap();
-        assert_eq!(stale_run_b.source_server_msg_id.as_deref(), Some("srv-msg-12"));
+        rt.store
+            .upsert_subagent_run_monotone(&mut stale_run_b)
+            .unwrap();
+        assert_eq!(
+            stale_run_b.source_server_msg_id.as_deref(),
+            Some("srv-msg-12")
+        );
 
-        let stored_b = rt.store.get_subagent_run("run-echo-first").unwrap().unwrap();
+        let stored_b = rt
+            .store
+            .get_subagent_run("run-echo-first")
+            .unwrap()
+            .unwrap();
         assert_eq!(stored_b.source_server_msg_id.as_deref(), Some("srv-msg-12"));
         assert_eq!(stored_b.status, "completed");
         assert_eq!(stored_b.summary.as_deref(), Some("echo-first output"));
@@ -10571,7 +11179,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbox_echo_write_failure_blocks_ack_retries_without_rewake_and_sends_waiting_reply_after_unlock() {
+    async fn inbox_echo_write_failure_blocks_ack_retries_without_rewake_and_sends_waiting_reply_after_unlock(
+    ) {
         use crate::supervisor_engine::{DriverTurnInput, DriverTurnOutput, SupervisorDriver};
         use futures_util::future::BoxFuture;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10683,7 +11292,10 @@ mod tests {
             fn on_local_event(&self, event: Value) {
                 self.events.lock().unwrap().push(event);
             }
-            fn confirm_exec(&self, _req: crate::auth::ExecConfirmRequest) -> BoxFuture<'static, bool> {
+            fn confirm_exec(
+                &self,
+                _req: crate::auth::ExecConfirmRequest,
+            ) -> BoxFuture<'static, bool> {
                 Box::pin(async { true })
             }
             fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
@@ -10828,7 +11440,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while max_ack < 21 {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for ACK to reach 21 (max_ack={max_ack})");
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for ACK to reach 21 (max_ack={max_ack})"
+            );
             if let Ok(Some(frame)) = tokio::time::timeout(rem, out_rx.recv()).await {
                 if frame["type"] == "supervisor_inbox_ack"
                     && frame["conversation_id"] == "conv-echo-lock"
@@ -10842,13 +11457,19 @@ mod tests {
         let reply_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while posted_messages.lock().unwrap().is_empty() {
             let rem = reply_deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for waiting_echo reply to be sent");
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for waiting_echo reply to be sent"
+            );
             let _ = tokio::time::timeout(rem, posted_notify.notified()).await;
         }
         let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while driver_calls.load(Ordering::SeqCst) < 1 {
             let rem = turn_deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for seq=21 supervisor turn");
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for seq=21 supervisor turn"
+            );
             let _ = tokio::time::timeout(rem, driver_notify.notified()).await;
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -10876,7 +11497,10 @@ mod tests {
             .get_subagent_run("sub-echo-lock-1")
             .unwrap()
             .unwrap();
-        assert_eq!(sub_after.source_server_msg_id.as_deref(), Some("srv-echo-20"));
+        assert_eq!(
+            sub_after.source_server_msg_id.as_deref(),
+            Some("srv-echo-20")
+        );
         assert_eq!(sub_after.status, "completed");
         assert_eq!(sub_after.summary.as_deref(), Some("done"));
 
@@ -10914,7 +11538,10 @@ mod tests {
             .iter()
             .filter(|ev| ev["type"] == "message_id_bound")
             .count();
-        assert_eq!(bound_events, 1, "message_id_bound must be emitted once after commit");
+        assert_eq!(
+            bound_events, 1,
+            "message_id_bound must be emitted once after commit"
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -11157,13 +11784,19 @@ mod tests {
             .any(|m| m["client_msg_id"] == "rcm-echo-ok-1")
         {
             let rem = post_deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for waiting_echo reply sync");
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for waiting_echo reply sync"
+            );
             let _ = tokio::time::timeout(rem, posted_notify.notified()).await;
         }
         let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while driver_calls.load(Ordering::SeqCst) < 1 {
             let rem = turn_deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for seq=31 supervisor turn");
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for seq=31 supervisor turn"
+            );
             let _ = tokio::time::timeout(rem, driver_notify.notified()).await;
         }
 
@@ -11178,12 +11811,11 @@ mod tests {
         assert_eq!(proc_after.server_msg_id.as_deref(), Some("srv-echo-30"));
         assert_eq!(proc_after.server_seq, Some(30));
 
-        let sub_after = rt
-            .store
-            .get_subagent_run("sub-echo-ok-1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(sub_after.source_server_msg_id.as_deref(), Some("srv-echo-30"));
+        let sub_after = rt.store.get_subagent_run("sub-echo-ok-1").unwrap().unwrap();
+        assert_eq!(
+            sub_after.source_server_msg_id.as_deref(),
+            Some("srv-echo-30")
+        );
         assert_eq!(sub_after.status, "completed");
         assert_eq!(sub_after.summary.as_deref(), Some("healthy-run"));
 
@@ -11706,8 +12338,9 @@ mod tests {
         use crate::supervisor_engine::EngineBridge;
 
         let dir = tempfile::tempdir().unwrap();
-        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), HostRuntimeOptions::default())
-            .unwrap();
+        let rt =
+            HostRuntime::with_data_dir(dir.path().to_path_buf(), HostRuntimeOptions::default())
+                .unwrap();
         let mut cfg = rt.store.config().unwrap();
         cfg.driver_kind = "builtin_api".into();
         rt.store.set_config(&cfg).unwrap();
@@ -11739,7 +12372,9 @@ mod tests {
             "permission_policy": "ask",
             "referenced_message_ids": [" old-message ", "old-message"]
         });
-        let attachment = rt.stage_local_attachment("note.txt", "text/plain", b"note").unwrap();
+        let attachment = rt
+            .stage_local_attachment("note.txt", "text/plain", b"note")
+            .unwrap();
         let local_run_id = rt
             .send_local_supervisor_message_with_context(
                 "local-conv",
@@ -11803,7 +12438,10 @@ mod tests {
                 assert_eq!(wakeup.attachments[0].file_name, "note.txt");
                 assert!(wakeup.content.is_empty());
             } else {
-                assert_eq!(wakeup.source_server_msg_id.as_deref(), Some("new-remote-msg"));
+                assert_eq!(
+                    wakeup.source_server_msg_id.as_deref(),
+                    Some("new-remote-msg")
+                );
             }
         }
 
@@ -11826,8 +12464,7 @@ mod tests {
             "permission_policy": "auto_read",
             "referenced_message_ids": ["m1", "m2"]
         });
-        let parsed: Option<crate::tools::AiContext> =
-            serde_json::from_value(valid).ok();
+        let parsed: Option<crate::tools::AiContext> = serde_json::from_value(valid).ok();
         let ctx = parsed.expect("valid ai_context should parse");
         assert_eq!(ctx.project_id.as_deref(), Some("p1"));
         assert_eq!(ctx.model_override.as_deref(), Some("claude-3.7-sonnet"));
@@ -11835,8 +12472,7 @@ mod tests {
 
         // Malformed ai_context (e.g. unexpected scalar or wrong field type) safely falls back to None
         let malformed = json!({ "referenced_message_ids": "not-an-array" });
-        let parsed_bad: Option<crate::tools::AiContext> =
-            serde_json::from_value(malformed).ok();
+        let parsed_bad: Option<crate::tools::AiContext> = serde_json::from_value(malformed).ok();
         assert!(parsed_bad.is_none());
     }
 }

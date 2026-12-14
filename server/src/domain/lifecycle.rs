@@ -211,12 +211,9 @@ pub(super) async fn finish_edit(
     conv: Uuid,
     message_id: Uuid,
 ) -> Result<Edited, PostError> {
-    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
-        .bind(message_id)
-        .fetch_one(&mut **tx)
-        .await?;
-    let edit_version = row.edit_version;
     let member_ids = member_ids(&mut **tx, conv).await?;
+    let row = MsgViewRow::for_recipients(tx, message_id, &member_ids).await?;
+    let edit_version = row.edit_version;
     Ok(Edited {
         conversation_id: conv,
         row,
@@ -310,21 +307,20 @@ pub(super) async fn recall_in_tx(
     // 附件仍在保留期且发起者是上传者时照常给出 recalled_attachment_id——
     // 客户端可拿它补齐首次响应丢失的取回能力；已过期/被清扫的行不给（给了也 404）。
     if m.deleted_at.is_some() {
-        let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
-            .bind(message_id)
-            .fetch_one(&mut **tx)
-            .await?;
+        let row = MsgViewRow::for_recipients(tx, message_id, &member_ids).await?;
         let recalled_attachment_id = match m.attachment_id {
-            Some(att) => sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM attachments
+            Some(att) => {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT id FROM attachments
                   WHERE id = $1 AND uploader_id = $2 AND recalled_at IS NOT NULL
                     AND recalled_at + make_interval(secs => $3) > now()",
-            )
-            .bind(att)
-            .bind(uid)
-            .bind(ttl_secs as f64)
-            .fetch_optional(&mut **tx)
-            .await?,
+                )
+                .bind(att)
+                .bind(uid)
+                .bind(ttl_secs as f64)
+                .fetch_optional(&mut **tx)
+                .await?
+            }
             None => None,
         };
         return Ok(Recalled {
@@ -338,7 +334,10 @@ pub(super) async fn recall_in_tx(
 
     // 仅发送者本人撤回受 24h 限制；群主撤他人消息不限时
     if is_sender && m.recall_expired {
-        return Err(PostError::deny("recall_expired", "超过 24 小时的消息不能撤回"));
+        return Err(PostError::deny(
+            "recall_expired",
+            "超过 24 小时的消息不能撤回",
+        ));
     }
 
     // content 物理清空为占位文本（视图同样掩去，双保险；CHECK 要求非空）。
@@ -398,10 +397,7 @@ pub(super) async fn recall_in_tx(
         .await?;
     }
 
-    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
-        .bind(message_id)
-        .fetch_one(&mut **tx)
-        .await?;
+    let row = MsgViewRow::for_recipients(tx, message_id, &member_ids).await?;
     Ok(Recalled {
         conversation_id: m.conversation_id,
         row,
@@ -674,7 +670,7 @@ pub async fn pinned_message_views(
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|r| r.into_view(viewer)).collect())
+    message_views(pool, viewer, rows).await
 }
 
 pub(super) async fn finish_pin(
@@ -789,11 +785,8 @@ pub(super) async fn reaction_in_tx(
             .await?;
     }
 
-    let row = sqlx::query_as::<_, MsgViewRow>(super::msg_view_select!("WHERE id = $1"))
-        .bind(message_id)
-        .fetch_one(&mut **tx)
-        .await?;
     let member_ids = member_ids(&mut **tx, m.conversation_id).await?;
+    let row = MsgViewRow::for_recipients(tx, message_id, &member_ids).await?;
 
     Ok(ReactionChange {
         conversation_id: m.conversation_id,

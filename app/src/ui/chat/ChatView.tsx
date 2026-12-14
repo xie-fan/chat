@@ -1608,39 +1608,44 @@ export default function ChatView() {
 
   const handleResolveApproval = useCallback(
     async (approval: SupervisorApprovalView, decision: ApprovalDecision) => {
-      const serverId = approval.server_approval_id ?? (approval.host_id ? approval.id : null);
-      const localHost = isLocalAcpHost(
-        approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-      );
-      if (getState().wsReady && serverId && !serverId.startsWith("local:")) {
-        try {
-          const updated = await supervisors.resolveApproval(serverId, decision);
-          setState((cur) =>
-            applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
-          );
-          return;
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 409) {
-            setHint("该审批已被其他端处理");
-            return;
-          }
-          if (!localHost) throw e;
-        }
-      }
-      if (localHost) {
-        const updated = await hostBridge.resolveApprovalLocal({
-          approvalId: approval.id,
-          decision,
-          decidedByName: getState().me?.display_name,
-        });
+      const hasExplicitServerId = Object.prototype.hasOwnProperty.call(approval, "server_approval_id");
+      const isHostLocalSource = Boolean(approval.local_id) || hasExplicitServerId;
+      const serverId = isHostLocalSource
+        ? (approval.server_approval_id ?? null)
+        : (approval.host_id ? approval.id : null);
+      const isSyncedServerApproval = !!serverId && !serverId.startsWith("local:");
+      const applyDecision = (updated: SupervisorApprovalView) =>
         setState((cur) =>
           applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
         );
+      if (isSyncedServerApproval) {
+        if (!getState().wsReady) {
+          throw new Error("当前已断开服务器连接，已同步审批需等待重连后由服务端确认");
+        }
+        try {
+          applyDecision(await supervisors.resolveApproval(serverId, decision));
+        } catch (e) {
+          if (!(e instanceof ApiError && e.status === 409)) throw e;
+          if (e.approval?.id === serverId && e.approval.conversation_id === approval.conversation_id) {
+            applyDecision(e.approval);
+          }
+          showHint("该审批已被其他端处理");
+        }
         return;
       }
-      throw new Error("当前离线且非本机宿主，无法提交审批");
+      const localHost = isLocalAcpHost(
+        approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
+      );
+      if (!localHost || conv?.kind !== "dm") {
+        throw new Error("未同步审批仅可在本机宿主的私聊中处理");
+      }
+      applyDecision(await hostBridge.resolveApprovalLocal({
+        approvalId: approval.id,
+        decision,
+        decidedByName: getState().me?.display_name,
+      }));
     },
-    [activeSupervisor?.host_id, activeSupervisorHost?.id],
+    [activeSupervisor?.host_id, activeSupervisorHost?.id, conv?.kind, showHint],
   );
 
   const handleCancelBrainRun = useCallback(async (

@@ -48,7 +48,9 @@ const AcpWorkspaceView = __IS_DESKTOP_TARGET__
 export default function ChatScreen() {
   const me = useAppSelector((s) => s.me);
   const tab = useAppSelector((s) => s.tab);
-  const hasActiveConv = useAppSelector((s) => Boolean(s.activeConv));
+  const hasActiveConv = useAppSelector(
+    (s) => Boolean(s.activeConv) && s.conversations.some((c) => c.id === s.activeConv),
+  );
   const wsReady = useAppSelector((s) => s.wsReady);
   const toasts = useAppSelector((s) => s.toasts);
   const totalUnread = useAppSelector((s) =>

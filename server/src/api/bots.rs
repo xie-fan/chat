@@ -513,7 +513,7 @@ async fn take_updates(st: &SharedState, bot: Uuid, limit: usize) -> AppResult<Ve
     // 先取得完整消息。查询失败时，交付游标与当前事务一起回退。
     let mut events = Vec::with_capacity(ids.len());
     if !ids.is_empty() {
-        let messages = sqlx::query_as::<_, domain::MsgViewRow>(domain::msg_view_select!(
+        let mut messages = sqlx::query_as::<_, domain::MsgViewRow>(domain::msg_view_select!(
             "WHERE id = ANY($1) ORDER BY created_at, seq"
         ))
         .bind(&ids)
@@ -522,6 +522,7 @@ async fn take_updates(st: &SharedState, bot: Uuid, limit: usize) -> AppResult<Ve
         if messages.len() != ids.len() {
             return Err(AppError::conflict("消息在拉取期间变更，请重试"));
         }
+        domain::hydrate_reply_visibility(&mut *tx, &mut messages, &[bot]).await?;
         for message in messages {
             let conv = message.conversation_id;
             events.push(bot_event(bot, conv, &kinds[&conv], &message.into_view(bot)));
@@ -568,13 +569,14 @@ fn bot_event(bot: Uuid, conv: Uuid, kind: &str, msg: &MessageView) -> Value {
 /// 新消息落库后调用：叫醒在 GET /bot/updates 上等着的 bot；有回调地址的再异步 POST 过去，不拖慢广播。
 /// 私聊里 bot 是对方就算发给它；群里只算被 @ 的 bot。bot 发的消息不算给任何 bot（防互相 @ 死循环）。
 /// 主人被禁用、或 bot 自己被管理员禁用时都不回调（令牌那边由 bot_auth / require_user 挡）。
-pub(crate) fn dispatch(st: &SharedState, conv: Uuid, msg: &MessageView) {
+pub(crate) fn dispatch(st: &SharedState, conv: Uuid, posted: &domain::Posted) {
     use std::sync::atomic::Ordering;
 
     let epoch = st.restore_epoch.load(Ordering::Acquire);
     let st = st.clone();
-    let msg = msg.clone();
+    let posted = posted.clone();
     tokio::spawn(async move {
+        let msg = &posted.message;
         let Some(storage) = crate::backup::storage_operation(&st) else {
             return;
         };
@@ -605,7 +607,7 @@ pub(crate) fn dispatch(st: &SharedState, conv: Uuid, msg: &MessageView) {
                 Vec::new()
             }
         };
-        crate::supervisor::relay::dispatch_chat_message(&st, conv, &msg).await;
+        crate::supervisor::relay::dispatch_chat_message(&st, conv, &posted).await;
         drop(storage);
         for (bot, url, secret, kind) in targets {
             if let Some(w) = st.bot_wake.get(&bot) {
@@ -615,7 +617,7 @@ pub(crate) fn dispatch(st: &SharedState, conv: Uuid, msg: &MessageView) {
                 continue;
             }
             let st = st.clone();
-            let msg = msg.clone();
+            let msg = posted.message_for(bot);
             tokio::spawn(async move {
                 if st.restore_epoch.load(Ordering::Acquire) != epoch
                     || st.maintenance.load(Ordering::Acquire)

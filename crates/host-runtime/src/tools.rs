@@ -1533,6 +1533,7 @@ impl MessagingCapability {
         let appr = ApprovalRequest {
             id: Uuid::new_v4().to_string(),
             server_approval_id: None,
+            sync_uncertain: false,
             conversation_id: ctx.conversation_id.clone(),
             subagent_run_id: scoped_subagent_run_id,
             identity_id: run_meta.as_ref().and_then(|r| r.identity_id.clone()),

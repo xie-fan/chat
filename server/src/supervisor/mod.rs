@@ -839,17 +839,16 @@ pub async fn hydrate_supervisor_cards(
 
 pub async fn broadcast_supervisor_message(
     st: &SharedState,
-    member_ids: &[Uuid],
+    posted: &crate::domain::Posted,
     host_id: Uuid,
-    base_msg: &MessageView,
     full_refs: Option<&[SubagentRefView]>,
     full_approval: Option<&SupervisorApprovalView>,
     client_msg_id: Option<&str>,
 ) {
-    let roles = members_host_roles(&st.pool, host_id, member_ids).await;
-    for &uid in member_ids {
+    let roles = members_host_roles(&st.pool, host_id, &posted.member_ids).await;
+    for &uid in &posted.member_ids {
         let role = roles.get(&uid).copied();
-        let mut msg = base_msg.clone();
+        let mut msg = posted.message_for(uid);
         if let Some(refs) = full_refs {
             if !refs.is_empty() {
                 msg.subagent_refs = Some(refs.iter().map(|r| r.for_role(role)).collect());
@@ -930,7 +929,7 @@ pub fn spawn_background_loops(st: SharedState) {
                     }
                 }
                 if let Some(conn) = st.acp_hosts.get(&host_id) {
-                    let _ = conn.tx.try_send(ConnMsg::Frame(
+                    conn.push_control(ConnMsg::Frame(
                         json!({
                             "type": "approval_resolved",
                             "approval_id": appr.id,

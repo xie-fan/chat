@@ -2616,11 +2616,54 @@ async fn upgrade_0057_message_ai_context_empty_db() {
     pool.close().await;
 }
 
+const V013_MIGRATION_COUNT: usize = 51;
+
+// v0.13.0 (77456669): SHA-256 over each version (i64 big-endian) and SQLx SHA-384.
+fn assert_v013_history(migrator: &sqlx::migrate::Migrator) {
+    use sha2::{Digest, Sha256};
+
+    let mut historical = Sha256::new();
+    for migration in migrator.iter().take(V013_MIGRATION_COUNT) {
+        historical.update(migration.version.to_be_bytes());
+        historical.update(&migration.checksum);
+    }
+    assert_eq!(
+        hex::encode(historical.finalize()),
+        "39df37c2bbe09c5226d3276bc7a9961af7b2029be381b281cb0a5b4cfa135317",
+        "migration history differs from v0.13.0"
+    );
+}
+
+#[test]
+fn migration_files_use_lf_and_preserve_v013_checksums() {
+    let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for entry in std::fs::read_dir(server.join("migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "sql") {
+            assert!(
+                !std::fs::read(&path).unwrap().contains(&b'\r'),
+                "{} must use LF line endings for stable SQLx checksums",
+                path.display()
+            );
+        }
+    }
+
+    let attributes = std::fs::read_to_string(server.join("../.gitattributes"))
+        .expect("missing repository .gitattributes");
+    let rule = ["server/migrations/*.sql", "text", "eol=lf"];
+    assert!(
+        attributes
+            .lines()
+            .any(|line| line.split_whitespace().eq(rule)),
+        ".gitattributes must pin server/migrations/*.sql to LF"
+    );
+    assert_v013_history(&sqlx::migrate!("./migrations"));
+}
+
 /// 验证候选版本实际迁移目录（0054 + 0055 + 0057 + 0058）的空库初始化与 v0.13.0 原地升级。
 /// 旧版迁移保留至 0053；禁止使用副本替换候选版本的迁移。验证视图列序和撤回掩码。
 #[tokio::test]
 async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
-    use sha2::{Digest, Sha256};
 
     async fn assert_ledger(pool: &sqlx::PgPool, expected: &[(i64, bool, Vec<u8>)]) {
         let actual: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
@@ -2655,26 +2698,15 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
         }
     }
     let migrator = sqlx::migrate!("./migrations");
+    assert_v013_history(&migrator);
     let expected: Vec<_> = migrator
         .iter()
         .map(|m| (m.version, true, m.checksum.to_vec()))
         .collect();
-    let (v013, added) = expected.split_at(51);
+    let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
         vec![54, 55, 57, 58]
-    );
-    // v0.13.0 (77456669): SHA-256 over each version (i64 big-endian) and SQLx SHA-384.
-    // Pin the released prefix before trusting the old scripts copied from this checkout.
-    let mut historical = Sha256::new();
-    for (version, _, checksum) in v013 {
-        historical.update(version.to_be_bytes());
-        historical.update(checksum);
-    }
-    assert_eq!(
-        hex::encode(historical.finalize()),
-        "39df37c2bbe09c5226d3276bc7a9961af7b2029be381b281cb0a5b4cfa135317",
-        "migration history differs from v0.13.0"
     );
 
     // 1) 空库直接使用候选版本迁移。

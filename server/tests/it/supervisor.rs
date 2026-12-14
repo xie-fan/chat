@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 type WsConn = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+mod inbox;
+
 async fn pair_and_connect_host(
     base: &str,
     owner: &TestUser,
@@ -74,6 +76,17 @@ async fn reconnect_host(
     let ready = recv_type(&mut ws, "host_ready").await;
     assert!(ready["host_id"].as_str().is_some());
     ws
+}
+
+async fn disconnect_host(ws: &mut WsConn, st: &chat_server::state::SharedState, host_id: Uuid) {
+    ws.close(None).await.unwrap();
+    tokio::time::timeout(Dur::from_secs(5), async {
+        while st.acp_hosts.contains_key(&host_id) {
+            tokio::time::sleep(Dur::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("host did not disconnect");
 }
 
 async fn recv_type(ws: &mut WsConn, want: &str) -> Value {
@@ -248,6 +261,26 @@ async fn sup_crud_rejects_custom_http_and_removes_legacy_routes() {
 }
 
 #[tokio::test]
+async fn forward_quote_uses_supervisor_membership_for_live_and_catchup() {
+    let (_db, base, _st, _files) = spawn_backup_env("sup_quote").await;
+    let owner = register(&base, &format!("sqo_{}", uniq())).await;
+    let (host_id, install_id, token, mut host) =
+        pair_and_connect_host(&base, &owner, "Quote", &["host_first_v1"]).await;
+    recv_type(&mut host, "host_grants_sync").await;
+    let (_, dm) = create_sup(&base, &owner, host_id, &format!("sq_{}", &uniq()[..8])).await;
+    let original = forward::forward_private_reply(&base, &owner, &dm.to_string()).await;
+    let live = recv_type(&mut host, "supervisor_inbox_msg").await;
+    forward::assert_quote(&live, &original, None);
+
+    // 不发 ACK，重连后校验同一条消息的独立 SQL 投影。
+    host.close(None).await.unwrap();
+    let mut host = reconnect_host(&base, install_id, &token, "Quote", &["host_first_v1"]).await;
+    let replay = recv_type(&mut host, "supervisor_inbox_msg").await;
+    assert_eq!(live["message_id"], replay["message_id"]);
+    forward::assert_quote(&replay, &original, None);
+}
+
+#[tokio::test]
 async fn sup_inbox_relay_offline_catchup_grants_sync_and_legacy_notice() {
     let (_db, base, st, _files) = spawn_backup_env("sup_inbox").await;
     let owner = register(&base, &format!("supi_{}", uniq())).await;
@@ -277,7 +310,8 @@ async fn sup_inbox_relay_offline_catchup_grants_sync_and_legacy_notice() {
         .0;
 
     // Online DM -> host receives supervisor_inbox_msg with client_msg_id & seq
-    send_ws_text(&mut uws, dm_id, "cm-online-1", "hello online").await;
+    let online = send_ws_text(&mut uws, dm_id, "cm-online-1", "hello online").await;
+    assert_eq!(online["client_msg_id"], "cm-online-1", "{online}");
     let inbox1 = recv_type(&mut hws, "supervisor_inbox_msg").await;
     assert_eq!(inbox1["client_msg_id"], "cm-online-1");
     let seq1 = inbox1["seq"].as_i64().unwrap();
@@ -288,25 +322,37 @@ async fn sup_inbox_relay_offline_catchup_grants_sync_and_legacy_notice() {
     ))
     .await
     .unwrap();
-    tokio::time::sleep(Dur::from_millis(80)).await;
+    inbox::ack_barrier(&mut hws).await;
 
-    // Disconnect host, send offline DM, reconnect -> catches up ONLY seq > seq1
-    let _ = hws.close(None).await;
-    tokio::time::sleep(Dur::from_millis(80)).await;
-    send_ws_text(&mut uws, dm_id, "cm-offline-2", "hello offline").await;
+    // Finish the offline relay before reconnecting. The normal WS broadcast spawns
+    // this callback and it could otherwise run against the later legacy connection.
+    disconnect_host(&mut hws, &st, host_id).await;
+    let mut msg =
+        chat_server::domain::PostMessage::text(dm_id, owner.id.parse().unwrap(), "hello offline");
+    msg.client_msg_id = Some("cm-offline-2");
+    let offline = chat_server::domain::post_message(&st.pool, msg)
+        .await
+        .unwrap();
+    chat_server::supervisor::relay::dispatch_chat_message(&st, dm_id, &offline).await;
 
-    let mut hws2 = reconnect_host(&base, inst_id, &host_token, "BoxRelay", &["host_first_v1"]).await;
+    let mut hws2 =
+        reconnect_host(&base, inst_id, &host_token, "BoxRelay", &["host_first_v1"]).await;
     let inbox2 = recv_type(&mut hws2, "supervisor_inbox_msg").await;
     assert_eq!(inbox2["client_msg_id"], "cm-offline-2");
     assert!(inbox2["seq"].as_i64().unwrap() > seq1);
-    let _ = hws2.close(None).await;
-    tokio::time::sleep(Dur::from_millis(80)).await;
+    disconnect_host(&mut hws2, &st, host_id).await;
 
     // Legacy host (without host_first_v1) sends visible upgrade notice
     let mut hws_old = reconnect_host(&base, inst_id, &host_token, "BoxRelay", &[]).await;
-    send_ws_text(&mut uws, dm_id, "cm-legacy-3", "ping old host").await;
+    let legacy = send_ws_text(&mut uws, dm_id, "cm-legacy-3", "ping old host").await;
+    assert_eq!(legacy["client_msg_id"], "cm-legacy-3", "{legacy}");
     let notice = recv_type(&mut uws, "message").await;
-    assert_eq!(notice["message"]["sender_id"], bot_id.to_string());
+    assert_eq!(
+        notice["message"]["sender_id"],
+        bot_id.to_string(),
+        "{notice}"
+    );
+    assert_eq!(notice["message"]["reply_to_id"], legacy["message"]["id"]);
     assert!(notice["message"]["content"]
         .as_str()
         .unwrap()
@@ -411,7 +457,10 @@ async fn sup_host_messages_redaction_hydration_idempotency_and_ratelimit() {
         .iter()
         .find(|c| c["id"] == grp_id.to_string())
         .unwrap();
-    assert_eq!(bob_g["last_message"]["subagent_refs"][0]["can_drill_down"], false);
+    assert_eq!(
+        bob_g["last_message"]["subagent_refs"][0]["can_drill_down"],
+        false
+    );
 
     // Idempotent replay with same client_msg_id does not insert duplicate
     let r2: Value = http()
@@ -451,7 +500,9 @@ async fn sup_host_messages_redaction_hydration_idempotency_and_ratelimit() {
 
     // Recent messages endpoint works for member DM
     let recent = http()
-        .get(format!("{base}/v1/host-runtime/conversations/{dm_id}/recent?limit=5"))
+        .get(format!(
+            "{base}/v1/host-runtime/conversations/{dm_id}/recent?limit=5"
+        ))
         .header("authorization", format!("Bearer {host_token}"))
         .send()
         .await
@@ -474,6 +525,85 @@ async fn sup_host_messages_redaction_hydration_idempotency_and_ratelimit() {
         }
     }
     assert!(hit_429, "expected 429 after 60 host messages/min");
+}
+
+#[tokio::test]
+async fn sup_approval_reconciliation_is_host_scoped_and_bounded() {
+    let base = spawn().await;
+    let owner = register(&base, &format!("srec_{}", uniq())).await;
+    let (host, _, token, mut ws) =
+        pair_and_connect_host(&base, &owner, "First", &["host_first_v1"]).await;
+    let (_, dm) = create_sup(&base, &owner, host, &format!("ra_{}", &uniq()[..8])).await;
+    let (other, _, other_token, _other_ws) =
+        pair_and_connect_host(&base, &owner, "Second", &["host_first_v1"]).await;
+    create_sup(&base, &owner, other, &format!("rb_{}", &uniq()[..8])).await;
+    let url = format!("{base}/v1/host-runtime/approvals");
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in ids {
+        http()
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": id, "conversation_id": dm, "subagent_run_id":"run",
+                "identity_name":"Reviewer", "tool_title":"test", "command_preview":"cargo test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    ws.close(None).await.unwrap();
+    let winner: Value = http()
+        .post(format!("{base}/v1/supervisor-approvals/{}/resolve", ids[0]))
+        .bearer_auth(&owner.access)
+        .json(&json!({"decision":"reject_once"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let query = format!("{url}?ids={},{},{}", ids[0], ids[1], Uuid::new_v4());
+    assert_eq!(
+        http().get(&query).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let read = |token: String| async {
+        http()
+            .get(&query)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<Value>>()
+            .await
+            .unwrap()
+    };
+    assert!(read(other_token).await.is_empty());
+    let rows = read(token.clone()).await;
+    assert_eq!(rows.len(), 2);
+    let resolved = rows.iter().find(|r| r["id"] == json!(ids[0])).unwrap();
+    assert_eq!(resolved.as_object().unwrap().len(), 4);
+    assert_eq!(resolved["status"], "reject_once");
+    assert_eq!(resolved["decided_by_name"], winner["decided_by_name"]);
+    assert!(resolved["decided_at"].is_string());
+    assert!(rows
+        .iter()
+        .any(|r| r["id"] == json!(ids[1]) && r["status"] == "pending"));
+    for ids in ["invalid".into(), vec![ids[0].to_string(); 101].join(",")] {
+        let response = http()
+            .get(format!("{url}?ids={ids}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]
@@ -576,7 +706,9 @@ async fn sup_approvals_first_writer_wins_409_and_rpc_authz() {
     assert_eq!(lose_body["code"], "already_resolved");
 
     let lose_host = http()
-        .post(format!("{base}/v1/host-runtime/approvals/{appr_id}/resolve"))
+        .post(format!(
+            "{base}/v1/host-runtime/approvals/{appr_id}/resolve"
+        ))
         .header("authorization", format!("Bearer {host_token}"))
         .json(&json!({ "decision": "reject_once" }))
         .send()
@@ -586,7 +718,9 @@ async fn sup_approvals_first_writer_wins_409_and_rpc_authz() {
 
     // Remote RPC authz: Viewer cannot cancel/followup (403)
     let c_deny = http()
-        .post(format!("{base}/v1/supervisors/{bot_id}/subagents/run-1/cancel"))
+        .post(format!(
+            "{base}/v1/supervisors/{bot_id}/subagents/run-1/cancel"
+        ))
         .header("authorization", authz(&viewer.access))
         .json(&json!({}))
         .send()
@@ -643,7 +777,10 @@ async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation
         .await
         .unwrap();
     assert!(
-        matches!(spoof.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        matches!(
+            spoof.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
         "spoofed requester_user_id must be rejected, got {}",
         spoof.status()
     );
@@ -657,7 +794,10 @@ async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation
         .await
         .unwrap();
     assert_eq!(self_r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(self_r.json::<Value>().await.unwrap()["code"], "delegation_loop");
+    assert_eq!(
+        self_r.json::<Value>().await.unwrap()["code"],
+        "delegation_loop"
+    );
 
     // A -> B delegation (hop 1) with idempotency_key
     let d1: Value = http()
@@ -691,18 +831,25 @@ async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation
     let cyc = http()
         .post(format!("{base}/v1/host-runtime/delegations"))
         .header("authorization", format!("Bearer {t2}"))
-        .json(&json!({ "target_host_id": h1, "parent_delegation_id": d1["id"], "goal": "back to A" }))
+        .json(
+            &json!({ "target_host_id": h1, "parent_delegation_id": d1["id"], "goal": "back to A" }),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(cyc.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(cyc.json::<Value>().await.unwrap()["code"], "delegation_loop");
+    assert_eq!(
+        cyc.json::<Value>().await.unwrap()["code"],
+        "delegation_loop"
+    );
 
     // B -> C child delegation (hop 2)
     let d2: Value = http()
         .post(format!("{base}/v1/host-runtime/delegations"))
         .header("authorization", format!("Bearer {t2}"))
-        .json(&json!({ "target_host_id": h3, "parent_delegation_id": d1["id"], "goal": "inspect C" }))
+        .json(
+            &json!({ "target_host_id": h3, "parent_delegation_id": d1["id"], "goal": "inspect C" }),
+        )
         .send()
         .await
         .unwrap()
@@ -717,7 +864,10 @@ async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation
 
     // Cancel root d1 -> cascades to d2, notifies both ws2 & ws3
     let c_res: Value = http()
-        .post(format!("{base}/v1/host-runtime/delegations/{}/cancel", d1["id"].as_str().unwrap()))
+        .post(format!(
+            "{base}/v1/host-runtime/delegations/{}/cancel",
+            d1["id"].as_str().unwrap()
+        ))
         .header("authorization", format!("Bearer {t1}"))
         .json(&json!({ "reason": "user_abort" }))
         .send()
@@ -734,7 +884,10 @@ async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation
 
     // Cancelled delegation cannot be completed (409)
     let late = http()
-        .post(format!("{base}/v1/host-runtime/delegations/{}/complete", d1["id"].as_str().unwrap()))
+        .post(format!(
+            "{base}/v1/host-runtime/delegations/{}/complete",
+            d1["id"].as_str().unwrap()
+        ))
         .header("authorization", format!("Bearer {t2}"))
         .json(&json!({ "state": "completed", "result_summary": "late" }))
         .send()
@@ -776,7 +929,8 @@ async fn sup_activity_redaction_and_subagent_stream_forwarding() {
     befriend(&base, &owner, &bob).await;
     let (host_id, _inst, _tok, mut hws) =
         pair_and_connect_host(&base, &owner, "BoxStream", &["host_first_v1"]).await;
-    let (bot_id, _dm_id) = create_sup(&base, &owner, host_id, &format!("ss_{}", &uniq()[..8])).await;
+    let (bot_id, _dm_id) =
+        create_sup(&base, &owner, host_id, &format!("ss_{}", &uniq()[..8])).await;
 
     let grp: Value = http()
         .post(format!("{base}/v1/conversations/group"))
@@ -937,7 +1091,14 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
     let _init_sync = recv_type(&mut hws, "supervisor_config_sync").await;
 
     // 1. Create rejects non-integer / out-of-range timeout_secs
-    for bad in [json!("900"), json!(300.5), json!(true), json!(null), json!(9), json!(3601)] {
+    for bad in [
+        json!("900"),
+        json!(300.5),
+        json!(true),
+        json!(null),
+        json!(9),
+        json!(3601),
+    ] {
         let r = http()
             .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
             .header("authorization", authz(&owner.access))
@@ -977,7 +1138,10 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
     assert_eq!(created["driver_config"]["timeout_secs"], 420);
     let bot_id = created["bot_user_id"].as_str().unwrap();
     let create_sync = recv_type(&mut hws, "supervisor_config_sync").await;
-    assert_eq!(create_sync["supervisor"]["driver_config"]["timeout_secs"], 420);
+    assert_eq!(
+        create_sync["supervisor"]["driver_config"]["timeout_secs"],
+        420
+    );
 
     // 3. Patch rejects string/float/out-of-range timeout_secs
     for bad in [json!("900"), json!(900.5), json!(5), json!(4000)] {
@@ -1010,7 +1174,10 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
         .unwrap();
     assert_eq!(patched["driver_config"]["timeout_secs"], 900);
     let patch_sync = recv_type(&mut hws, "supervisor_config_sync").await;
-    assert_eq!(patch_sync["supervisor"]["driver_config"]["timeout_secs"], 900);
+    assert_eq!(
+        patch_sync["supervisor"]["driver_config"]["timeout_secs"],
+        900
+    );
 }
 
 #[tokio::test]
@@ -1136,11 +1303,16 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
         .unwrap();
     let sync = recv_type(&mut hws, "supervisor_config_sync").await;
     assert_eq!(sync["supervisor"]["profile_md"], "# Remote Persona");
-    assert_eq!(sync["supervisor"]["driver_config"]["model"], "claude-sonnet");
+    assert_eq!(
+        sync["supervisor"]["driver_config"]["model"],
+        "claude-sonnet"
+    );
     assert_eq!(sync["supervisor"]["driver_config"]["warm_ttl_secs"], 180);
     assert_eq!(sync["supervisor"]["driver_config"]["timeout_secs"], 120);
     assert!(sync["supervisor"]["driver_config"].get("api_key").is_none());
-    assert!(sync["supervisor"]["driver_config"].get("secret_token").is_none());
+    assert!(sync["supervisor"]["driver_config"]
+        .get("secret_token")
+        .is_none());
 
     // 2. Owner-only host config endpoints reject Operator & Viewer with 403
     for token in [&oper.access, &viewer.access] {

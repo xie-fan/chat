@@ -4,8 +4,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acp, convs, hostControlApi, saveSession, supervisors } from "../../api";
-import { getState, resetSessionState, resolveEffectiveHostRole, setState } from "../../store";
-import type { AcpHost, ConversationView, MessageView, SupervisorView, UserPublic } from "../../types";
+import * as acpHost from "../../acpHost";
+import { hostBridge } from "../../hostBridge";
+import { applyLocalHostEvent, getState, resetSessionState, resolveEffectiveHostRole, setState } from "../../store";
+import type { AcpHost, ConversationView, MessageView, SupervisorApprovalView, SupervisorView, UserPublic } from "../../types";
 import { refreshAcpBootstrap } from "../../ws";
 import ChatView from "./ChatView";
 
@@ -109,6 +111,112 @@ afterEach(async () => {
   container = null;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("ChatView approval arbitration on the local host", () => {
+  const approval: SupervisorApprovalView = {
+    id: "9b99a1ec-f957-47bc-b57b-fb2a5786ca43", host_id: supView.host_id, conversation_id: supConv.id, message_id: "msg",
+    identity_name: "Agent", project_name: "demo", tool_kind: "exec", tool_title: "test",
+    command_preview: "pnpm test", status: "pending", created_at: supConv.created_at, can_operate: true,
+  };
+  const localId = "2096363a-9861-43a9-aab2-a5c4807deff1";
+  const hostApproval: SupervisorApprovalView = {
+    ...approval, id: localId, local_id: localId, message_id: null, server_approval_id: null,
+  };
+
+  async function renderApproval(wsReady: boolean, item = approval) {
+    const message: MessageView = {
+      id: "msg", conversation_id: supConv.id, seq: 1, sender_id: supPeer.id,
+      sender_username: supPeer.username, sender_name: supPeer.display_name, content: "审批",
+      kind: "supervisor_approval", attachment: null, mentions: [], created_at: item.created_at,
+      supervisor_approval: item,
+    };
+    setState({
+      me, wsReady, conversations: [supConv], activeConv: supConv.id, supervisors: [supView],
+      acpLoaded: true, acpHosts: [authorizedHost], historyLoaded: { [supConv.id]: true },
+      messages: { [supConv.id]: item.message_id ? [message] : [] },
+      localApprovals: { [supConv.id]: item.message_id ? [] : [item] },
+    });
+    await act(async () => {
+      await import("../supervisor/ApprovalInlineBar");
+      root!.render(<ChatView />);
+    });
+    vi.spyOn(acpHost, "isLocalAcpHost").mockReturnValue(true);
+    const local = vi.spyOn(hostBridge, "resolveApprovalLocal").mockResolvedValue({ ...item, status: "allow_once" });
+    const server = vi.spyOn(supervisors, "resolveApproval");
+    const card = container!.querySelector(`[data-testid="approval-pending-${item.id}"]`)!;
+    const button = Array.from(card.querySelectorAll("button")).find((b) => b.textContent === "允许一次")!;
+    return { local, server, click: () => act(async () => button.click()) };
+  }
+
+  const status = () => getState().messages[supConv.id][0].supervisor_approval?.status;
+
+  it("resolves a paired host's unsynced UUID approval offline", async () => {
+    const { local, server, click } = await renderApproval(false, hostApproval);
+    await click();
+    expect(server).not.toHaveBeenCalled();
+    expect(local).toHaveBeenCalledWith({ approvalId: localId, decision: "allow_once", decidedByName: "Alice" });
+    expect(getState().localApprovals[supConv.id][0].status).toBe("allow_once");
+  });
+
+  it("requires server arbitration offline once approval_updated associates the host UUID", async () => {
+    const { local, server, click } = await renderApproval(false, hostApproval);
+    await act(async () => {
+      setState((s) => applyLocalHostEvent(s, {
+        type: "approval_updated", conversation_id: supConv.id,
+        approval: { ...hostApproval, server_approval_id: approval.id },
+      }));
+    });
+    expect(getState().localApprovals[supConv.id]).toEqual([{ ...hostApproval, server_approval_id: approval.id }]);
+    await click();
+    expect(local).not.toHaveBeenCalled();
+    expect(server).not.toHaveBeenCalled();
+    expect(container!.textContent).toContain("已同步审批需等待重连");
+  });
+
+  it("applies the server result for a synced approval", async () => {
+    const { local, server, click } = await renderApproval(true, { ...approval, id: "local:1", server_approval_id: approval.id });
+    server.mockResolvedValue({ ...approval, status: "allow_once" });
+    await click();
+    expect(server).toHaveBeenCalledWith(approval.id, "allow_once");
+    expect(local).not.toHaveBeenCalled();
+    expect(status()).toBe("allow_once");
+  });
+
+  it("reconciles the winning approval in a real HTTP 409 response immediately", async () => {
+    const { local, click } = await renderApproval(true);
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+      error: "already_resolved", code: "already_resolved", approval: { ...approval, status: "reject_once" },
+    }, { status: 409 }));
+    await click();
+    expect(local).not.toHaveBeenCalled();
+    expect(container!.textContent).toContain("该审批已被其他端处理");
+    expect(status()).toBe("reject_once");
+  });
+
+  it.each(["offline", "503", "500", "network"])("keeps a synced approval pending on %s", async (failure) => {
+    const { local, server, click } = await renderApproval(failure !== "offline");
+    if (failure === "network") vi.mocked(fetch).mockRejectedValueOnce(new TypeError("network error"));
+    else if (failure !== "offline") vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: "业务失败" }, { status: Number(failure) }));
+    await click();
+    expect(server).toHaveBeenCalledTimes(failure === "offline" ? 0 : 1);
+    expect(local).not.toHaveBeenCalled();
+    expect(status()).toBe("pending");
+    expect(container!.textContent).toContain(
+      failure === "offline" ? "已同步审批" : failure === "network" ? "network error" : "业务失败",
+    );
+  });
+
+  it.each([
+    { id: "local:1", host_id: supView.host_id },
+    { id: "unsynced", host_id: undefined },
+  ])("resolves an unsynced DM approval locally ($id)", async (item) => {
+    const { local, server, click } = await renderApproval(false, { ...approval, ...item });
+    await click();
+    expect(server).not.toHaveBeenCalled();
+    expect(local).toHaveBeenCalledWith({ approvalId: item.id, decision: "allow_once", decidedByName: "Alice" });
+    expect(status()).toBe("allow_once");
+  });
 });
 
 describe("ChatView supervisor DM config button on Web/Android", () => {

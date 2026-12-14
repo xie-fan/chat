@@ -572,7 +572,7 @@ async fn delete_host(
     };
     cancel_sessions_on_hosts(&st, uid, &running_sessions);
     if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
-        let _ = conn.tx.try_send(ConnMsg::Shutdown(
+        conn.push_control(ConnMsg::Shutdown(
             json!({ "type": "force_logout", "reason": "host_removed" }).to_string(),
         ));
     }
@@ -1996,7 +1996,7 @@ async fn reply_permission(
     );
 
     if let Some(conn) = st.acp_hosts.get(&host_id) {
-        let _ = conn.tx.try_send(ConnMsg::Frame(
+        conn.push_control(ConnMsg::Frame(
             json!({
                 "type": "permission_reply",
                 "session_id": sess_id,

@@ -1086,7 +1086,7 @@ async fn resolve_approval(
             .await;
         }
     }
-    relay::notify_host_frame(
+    relay::notify_host_control_frame(
         &st,
         host_id,
         &json!({

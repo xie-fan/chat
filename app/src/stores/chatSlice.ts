@@ -196,16 +196,23 @@ export function convAvatarText(c: ConversationView): string {
  * 统一 id+version 合并规则：incoming.edit_version（缺省按 0）低于缓存版本时丢弃，
  * 保证迟到的旧生命周期事件不覆盖较新的编辑/删除/reaction 状态。
  */
+function mergeReplyPreview(
+  local: MessageView["reply_to_preview"],
+  incoming: MessageView["reply_to_preview"],
+): MessageView["reply_to_preview"] {
+  if (incoming === undefined) return local;
+  if (incoming === null) return null;
+  if (local?.deleted && !incoming.deleted) return local;
+  return incoming;
+}
+
 export function selectMessage(local: MessageView, incoming: MessageView): MessageView {
   const delta = (incoming.edit_version ?? 0) - (local.edit_version ?? 0);
   if (delta < 0) return local;
   if (delta > 0) return incoming;
   return {
     ...local,
-    reply_to_preview:
-      local.deleted_at || local.reply_to_preview?.deleted
-        ? local.reply_to_preview
-        : incoming.reply_to_preview ?? local.reply_to_preview,
+    reply_to_preview: mergeReplyPreview(local.reply_to_preview, incoming.reply_to_preview),
     ...(incoming.subagent_refs !== undefined ? { subagent_refs: incoming.subagent_refs } : {}),
     ...(incoming.supervisor_approval !== undefined
       ? { supervisor_approval: incoming.supervisor_approval }

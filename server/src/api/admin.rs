@@ -199,7 +199,7 @@ pub(super) async fn admin_disable(
     .await?;
     for host_id in host_ids {
         if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
-            let _ = conn.tx.try_send(crate::state::ConnMsg::Shutdown(
+            conn.push_control(crate::state::ConnMsg::Shutdown(
                 serde_json::json!({ "type": "force_logout", "reason": "owner_disabled" })
                     .to_string(),
             ));

@@ -486,6 +486,8 @@ pub struct SubagentTurn {
 pub struct ApprovalRequest {
     pub id: String,
     pub server_approval_id: Option<String>,
+    /// Written before POST so cancellation or restart cannot reopen offline arbitration.
+    pub sync_uncertain: bool,
     pub conversation_id: String,
     pub subagent_run_id: Option<String>,
     pub identity_id: Option<String>,
@@ -744,7 +746,9 @@ impl HostStore {
             .is_some();
         if !has_v3 {
             if let Err(e) = migrate_v3_schedule_min_interval(&conn) {
-                eprintln!("[host-runtime] 警告：schema v3 定时任务最小间隔迁移跳过（不阻塞启动）：{e}");
+                eprintln!(
+                    "[host-runtime] 警告：schema v3 定时任务最小间隔迁移跳过（不阻塞启动）：{e}"
+                );
             }
         }
         conn.execute(
@@ -836,7 +840,9 @@ impl HostStore {
             .prepare("SELECT key, value FROM kv_meta WHERE key LIKE ?1 ORDER BY key")
             .map_err(|e| e.to_string())?;
         let rows = st
-            .query_map([like], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([like], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
@@ -1183,9 +1189,7 @@ impl HostStore {
             let current = get_entity_raw_conn(&tx, "agent", &a.id)?;
             if current.as_deref() != expected {
                 return Err(match (expected, current) {
-                    (Some(_), None) => {
-                        "Agent 配置在等待确认期间已被删除，请重新加载后再试".into()
-                    }
+                    (Some(_), None) => "Agent 配置在等待确认期间已被删除，请重新加载后再试".into(),
                     (None, Some(_)) => {
                         "Agent 配置在等待确认期间已被其他窗口创建，请重新加载后再试".into()
                     }
@@ -1816,6 +1820,49 @@ impl HostStore {
     pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalRequest>, String> {
         self.get_entity("approval", id)
     }
+    /// Return the previous state. Share the same lock as offline resolution so only
+    /// a still-pending, unbound approval can enter the HTTP creation path.
+    pub(crate) fn set_approval_sync_uncertain(
+        &self,
+        id: &str,
+        uncertain: bool,
+    ) -> Result<Option<ApprovalRequest>, String> {
+        let db = self.db();
+        let Some(mut item) = get_entity_conn::<ApprovalRequest>(&db, "approval", id)? else {
+            return Ok(None);
+        };
+        if item.status != "pending" || item.server_approval_id.is_some() {
+            return Ok(None);
+        }
+        if item.sync_uncertain != uncertain {
+            let previous = item.clone();
+            item.sync_uncertain = uncertain;
+            put_entity_conn(&db, "approval", id, &item)?;
+            return Ok(Some(previous));
+        }
+        Ok(Some(item))
+    }
+    /// HTTP 创建响应可能晚于 approval_resolved，只在当前记录上补齐服务端 ID。
+    pub fn attach_server_approval_id(
+        &self,
+        local_id: &str,
+        server_id: &str,
+    ) -> Result<Option<ApprovalRequest>, String> {
+        let db = self.db();
+        let Some(mut item) = get_entity_conn::<ApprovalRequest>(&db, "approval", local_id)? else {
+            return Ok(None);
+        };
+        if let Some(existing) = &item.server_approval_id {
+            if existing != server_id {
+                return Err("审批已绑定其他服务端 ID".into());
+            }
+        } else {
+            item.server_approval_id = Some(server_id.into());
+            item.sync_uncertain = false;
+            put_entity_conn(&db, "approval", local_id, &item)?;
+        }
+        Ok(Some(item))
+    }
     pub fn get_approval_by_server_id(&self, id: &str) -> Result<Option<ApprovalRequest>, String> {
         Ok(self
             .list_entities::<ApprovalRequest>("approval", None)?
@@ -1842,6 +1889,15 @@ impl HostStore {
         status: &str,
         decided_by: Option<&str>,
     ) -> Result<Option<ApprovalRequest>, String> {
+        self.resolve_pending_approval(id, status, decided_by, false)
+    }
+    pub(crate) fn resolve_pending_approval(
+        &self,
+        id: &str,
+        status: &str,
+        decided_by: Option<&str>,
+        require_unsynced: bool,
+    ) -> Result<Option<ApprovalRequest>, String> {
         // Hold the SQLite connection mutex across read + conditional write so concurrent resolves are atomic.
         let db = self.db();
         let mut st = db
@@ -1866,15 +1922,16 @@ impl HostStore {
         if item.status != "pending" {
             return Ok(None);
         }
+        if require_unsynced && item.sync_uncertain {
+            return Err("approval_sync_in_progress: 审批同步结果待确认，请联网后重试".into());
+        }
+        if require_unsynced && item.server_approval_id.is_some() {
+            return Err("审批已同步，请重试以提交服务端仲裁".into());
+        }
         item.status = status.into();
         item.decided_by = decided_by.map(str::to_owned);
         item.decided_at = Some(now());
-        db.execute(
-            "INSERT INTO entity_json(kind,id,payload,created_at,updated_at) VALUES('approval',?1,?2,?3,?3)
-             ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at",
-            params![item.id, encode(&item), now()],
-        )
-        .map_err(|e| e.to_string())?;
+        put_entity_conn(&db, "approval", &item.id, &item)?;
         Ok(Some(item))
     }
     pub fn get_processed_by_client_id(&self, id: &str) -> Result<Option<ProcessedMessage>, String> {
@@ -1998,7 +2055,8 @@ impl HostStore {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
     pub fn delete_pending_wakeup(&self, id: &str) -> Result<usize, String> {
         self.db()
@@ -2246,7 +2304,10 @@ impl HostStore {
     }
     pub fn unpin_staged_media_by_owner(&self, owner_id: &str) -> Result<usize, String> {
         self.db()
-            .execute("DELETE FROM staged_media_pins WHERE owner_id=?1", [owner_id])
+            .execute(
+                "DELETE FROM staged_media_pins WHERE owner_id=?1",
+                [owner_id],
+            )
             .map_err(|e| e.to_string())
     }
     pub fn pin_prefetched_staged_path(&self, path: &Path) {
@@ -2322,10 +2383,7 @@ impl HostStore {
     }
     /// 单锁原子写入 `pending_replies`：若 `source_client_msg_id` 的服务端回声已先到达，
     /// 直接将 `status` 提升为 `ready` 并补全 `reply_to_server_msg_id`，杜绝永久卡在 `waiting_echo`。
-    pub fn insert_pending_reply_with_echo_check(
-        &self,
-        x: &mut PendingReply,
-    ) -> Result<(), String> {
+    pub fn insert_pending_reply_with_echo_check(&self, x: &mut PendingReply) -> Result<(), String> {
         let db = self.db();
         insert_pending_reply_with_echo_check_conn(&db, x).map(|_| ())
     }
@@ -2350,6 +2408,19 @@ impl HostStore {
             attachment_id: r.get(16)?,
             brain_run_id: r.get(17)?,
         })
+    }
+    pub fn get_pending_reply(&self, id: &str) -> Result<Option<PendingReply>, String> {
+        self.db()
+            .query_row(
+                "SELECT id,conversation_id,source_client_msg_id,reply_to_server_msg_id,server_msg_id,
+                        reply_client_msg_id,content,subagent_refs_json,status,error_text,attempts,
+                        created_at,updated_at,attachment_path,attachment_name,attachment_mime,
+                        attachment_id,brain_run_id FROM pending_replies WHERE id=?1",
+                [id],
+                Self::row_reply,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
     }
     pub fn list_pending_replies(
         &self,
@@ -2417,13 +2488,21 @@ impl HostStore {
         err: Option<&str>,
         inc: bool,
     ) -> Result<Option<PendingReply>, String> {
-        self.db().execute("UPDATE pending_replies SET status=?2,server_msg_id=COALESCE(?3,server_msg_id),error_text=?4,attempts=attempts+?5,updated_at=?6 WHERE id=?1",params![id,status,server,err,if inc{1}else{0},now()]).map_err(|e|e.to_string())?;
-        self.list_pending_replies(None, None)?
-            .into_iter()
-            .find(|x| x.id == id)
-            .map(Ok)
-            .transpose()
+        // 发送期间用户可能已丢弃源消息，迟到的 HTTP 结果不能重新激活 local_only。
+        let changed = self
+            .db()
+            .execute(
+                "UPDATE pending_replies SET status=?2,server_msg_id=COALESCE(?3,server_msg_id),
+             error_text=?4,attempts=attempts+?5,updated_at=?6 WHERE id=?1 AND status='ready'",
+                params![id, status, server, err, inc, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_pending_reply(id)
     }
+
     pub fn get_tool_idempotency(&self, key: &str) -> Result<Option<Value>, String> {
         self.db()
             .query_row(
@@ -2656,11 +2735,7 @@ fn put_entity_conn<T: Serialize>(
     .map_err(|e| e.to_string())
 }
 
-fn get_entity_raw_conn(
-    conn: &Connection,
-    kind: &str,
-    id: &str,
-) -> Result<Option<String>, String> {
+fn get_entity_raw_conn(conn: &Connection, kind: &str, id: &str) -> Result<Option<String>, String> {
     conn.query_row(
         "SELECT payload FROM entity_json WHERE kind=?1 AND id=?2",
         params![kind, id],
@@ -2675,7 +2750,9 @@ fn get_entity_conn<T: DeserializeOwned>(
     kind: &str,
     id: &str,
 ) -> Result<Option<T>, String> {
-    get_entity_raw_conn(conn, kind, id)?.map(|s| decode(&s)).transpose()
+    get_entity_raw_conn(conn, kind, id)?
+        .map(|s| decode(&s))
+        .transpose()
 }
 
 fn bind_subagent_source_server_msg_id_conn(
@@ -2723,7 +2800,10 @@ fn bind_subagent_source_server_msg_id_conn(
     Ok(updated)
 }
 
-fn list_entities_conn<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<Vec<T>, String> {
+fn list_entities_conn<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+) -> Result<Vec<T>, String> {
     let mut st = conn
         .prepare("SELECT payload FROM entity_json WHERE kind=?1 ORDER BY updated_at DESC")
         .map_err(|e| e.to_string())?;
@@ -2745,7 +2825,9 @@ fn list_entities_conn_tolerant<T: DeserializeOwned>(
         .prepare("SELECT id, payload FROM entity_json WHERE kind=?1 ORDER BY updated_at DESC")
         .map_err(|e| e.to_string())?;
     let rows = st
-        .query_map([kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([kind], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for row in rows {
@@ -2830,10 +2912,8 @@ fn read_supervisor_config_conn(conn: &Connection) -> Result<SupervisorLocalConfi
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| e.to_string())?;
-    let mut cfg: SupervisorLocalConfig = raw_cfg
-        .map(|v| decode(&v))
-        .transpose()?
-        .unwrap_or_default();
+    let mut cfg: SupervisorLocalConfig =
+        raw_cfg.map(|v| decode(&v)).transpose()?.unwrap_or_default();
     let ver = raw_ver
         .as_deref()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -2954,59 +3034,61 @@ pub fn resolve_identity_profiles_pure(
             .profiles
             .iter()
             .enumerate()
-            .map(|(idx, binding)| match profiles_by_id.get(&binding.profile_id) {
-                Some(prof) => match agents_by_id.get(&prof.agent_id) {
-                    Some(ag) => ResolvedIdentityProfile {
-                        order: idx + 1,
-                        profile_id: prof.id.clone(),
-                        profile_name: prof.name.clone(),
-                        description: prof.description.clone(),
-                        agent_id: prof.agent_id.clone(),
-                        agent_name: Some(ag.name.clone()),
-                        agent_preset: Some(ag.preset.clone()),
-                        supports_mcp: agent_effective_supports_mcp(ag),
-                        model: if prof.model.trim().is_empty() {
-                            ag.default_model.clone().unwrap_or_default()
-                        } else {
-                            prof.model.clone()
+            .map(
+                |(idx, binding)| match profiles_by_id.get(&binding.profile_id) {
+                    Some(prof) => match agents_by_id.get(&prof.agent_id) {
+                        Some(ag) => ResolvedIdentityProfile {
+                            order: idx + 1,
+                            profile_id: prof.id.clone(),
+                            profile_name: prof.name.clone(),
+                            description: prof.description.clone(),
+                            agent_id: prof.agent_id.clone(),
+                            agent_name: Some(ag.name.clone()),
+                            agent_preset: Some(ag.preset.clone()),
+                            supports_mcp: agent_effective_supports_mcp(ag),
+                            model: if prof.model.trim().is_empty() {
+                                ag.default_model.clone().unwrap_or_default()
+                            } else {
+                                prof.model.clone()
+                            },
+                            thinking_level: prof.thinking_level.clone(),
+                            preference: binding.preference.clone(),
+                            missing_profile: false,
+                            missing_agent: false,
                         },
-                        thinking_level: prof.thinking_level.clone(),
-                        preference: binding.preference.clone(),
-                        missing_profile: false,
-                        missing_agent: false,
+                        None => ResolvedIdentityProfile {
+                            order: idx + 1,
+                            profile_id: prof.id.clone(),
+                            profile_name: prof.name.clone(),
+                            description: prof.description.clone(),
+                            agent_id: prof.agent_id.clone(),
+                            agent_name: None,
+                            agent_preset: None,
+                            supports_mcp: false,
+                            model: prof.model.clone(),
+                            thinking_level: prof.thinking_level.clone(),
+                            preference: binding.preference.clone(),
+                            missing_profile: false,
+                            missing_agent: true,
+                        },
                     },
                     None => ResolvedIdentityProfile {
                         order: idx + 1,
-                        profile_id: prof.id.clone(),
-                        profile_name: prof.name.clone(),
-                        description: prof.description.clone(),
-                        agent_id: prof.agent_id.clone(),
+                        profile_id: binding.profile_id.clone(),
+                        profile_name: format!("（已删除档位 {}）", binding.profile_id),
+                        description: String::new(),
+                        agent_id: String::new(),
                         agent_name: None,
                         agent_preset: None,
                         supports_mcp: false,
-                        model: prof.model.clone(),
-                        thinking_level: prof.thinking_level.clone(),
+                        model: String::new(),
+                        thinking_level: String::new(),
                         preference: binding.preference.clone(),
-                        missing_profile: false,
+                        missing_profile: true,
                         missing_agent: true,
                     },
                 },
-                None => ResolvedIdentityProfile {
-                    order: idx + 1,
-                    profile_id: binding.profile_id.clone(),
-                    profile_name: format!("（已删除档位 {}）", binding.profile_id),
-                    description: String::new(),
-                    agent_id: String::new(),
-                    agent_name: None,
-                    agent_preset: None,
-                    supports_mcp: false,
-                    model: String::new(),
-                    thinking_level: String::new(),
-                    preference: binding.preference.clone(),
-                    missing_profile: true,
-                    missing_agent: true,
-                },
-            })
+            )
             .collect();
     }
     // 兼容未迁移的旧版单值身份（例如迁移时宿主尚无任何 LocalAgent）
@@ -3116,7 +3198,12 @@ fn migrate_v2_model_profiles(conn: &Connection) -> Result<(), String> {
                 .get(&aid)
                 .map(|a| a.name.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("已删除 Agent ({})", &aid.chars().take(8).collect::<String>()));
+                .unwrap_or_else(|| {
+                    format!(
+                        "已删除 Agent ({})",
+                        &aid.chars().take(8).collect::<String>()
+                    )
+                });
             let mut parts = vec![agent_label];
             if !model.is_empty() {
                 parts.push(model.clone());
@@ -3290,6 +3377,7 @@ mod tests {
             .upsert_approval(&ApprovalRequest {
                 id: "ap1".into(),
                 server_approval_id: Some("sap1".into()),
+                sync_uncertain: false,
                 conversation_id: "c1".into(),
                 subagent_run_id: Some("run-protected".into()),
                 identity_id: None,
@@ -3598,8 +3686,14 @@ mod tests {
                 id: "id-dup".into(),
                 name: "Dup".into(),
                 profiles: vec![
-                    IdentityProfileBinding { profile_id: "p-1".into(), preference: "".into() },
-                    IdentityProfileBinding { profile_id: "p-1".into(), preference: "again".into() },
+                    IdentityProfileBinding {
+                        profile_id: "p-1".into(),
+                        preference: "".into()
+                    },
+                    IdentityProfileBinding {
+                        profile_id: "p-1".into(),
+                        preference: "again".into()
+                    },
                 ],
                 ..Default::default()
             })
@@ -3668,7 +3762,10 @@ mod tests {
             .cancel_pending_approvals_for_run("run-stale", "2026-12-07T00:00:00Z")
             .unwrap();
         assert_eq!(cancelled.len(), 1);
-        assert_eq!(store.get_approval("ap-1").unwrap().unwrap().status, "cancelled");
+        assert_eq!(
+            store.get_approval("ap-1").unwrap().unwrap().status,
+            "cancelled"
+        );
 
         store
             .upsert_subagent_run(&SubagentRun {
@@ -3752,7 +3849,11 @@ mod tests {
             resumed.updated_at
         );
         assert_eq!(
-            store.get_subagent_run("run-wait").unwrap().unwrap().status_rev,
+            store
+                .get_subagent_run("run-wait")
+                .unwrap()
+                .unwrap()
+                .status_rev,
             3
         );
         assert!(store
@@ -3951,7 +4052,10 @@ mod tests {
         );
         assert!(dup_res.is_err());
         assert_eq!(store.list_model_profiles().unwrap().len(), before_profs);
-        assert!(store.get_model_profile("prof-orphan-check").unwrap().is_none());
+        assert!(store
+            .get_model_profile("prof-orphan-check")
+            .unwrap()
+            .is_none());
 
         // config_version 持久化在 kv_meta，跨连接/外部进程写入后立即反映为 stale
         let cur_ver = store.config_version();
@@ -3994,9 +4098,15 @@ mod tests {
             created_at: ts.clone(),
             updated_at: ts.clone(),
         };
-        store.upsert_schedule(&mk("s-30", "interval", Some(30), None)).unwrap();
-        store.upsert_schedule(&mk("s-59", "interval", Some(59), None)).unwrap();
-        store.upsert_schedule(&mk("s-120", "interval", Some(120), None)).unwrap();
+        store
+            .upsert_schedule(&mk("s-30", "interval", Some(30), None))
+            .unwrap();
+        store
+            .upsert_schedule(&mk("s-59", "interval", Some(59), None))
+            .unwrap();
+        store
+            .upsert_schedule(&mk("s-120", "interval", Some(120), None))
+            .unwrap();
         store
             .upsert_schedule(&mk("s-cron", "cron", None, Some("*/5 * * * *")))
             .unwrap();
@@ -4028,7 +4138,8 @@ mod tests {
         std::env::set_var("CHAT_SUPERVISOR_API_MAX_STEPS", "6");
 
         // 1. Unset (`None`) falls back to environment variables
-        let unset_cfg: SupervisorLocalConfig = serde_json::from_str(r#"{"driver_kind":"builtin_api"}"#).unwrap();
+        let unset_cfg: SupervisorLocalConfig =
+            serde_json::from_str(r#"{"driver_kind":"builtin_api"}"#).unwrap();
         assert_eq!(unset_cfg.api_timeout_secs, None);
         assert_eq!(unset_cfg.api_max_steps, None);
         let resolved_unset = unset_cfg.resolve_builtin_api();
@@ -4171,8 +4282,14 @@ mod tests {
             .iter()
             .filter(|r| matches!(r, SupervisorConfigCasResult::Conflict { .. }))
             .count();
-        assert_eq!(updated_count, 1, "exactly one concurrent CAS writer must win");
-        assert_eq!(conflict_count, 1, "the other concurrent CAS writer must conflict");
+        assert_eq!(
+            updated_count, 1,
+            "exactly one concurrent CAS writer must win"
+        );
+        assert_eq!(
+            conflict_count, 1,
+            "the other concurrent CAS writer must conflict"
+        );
 
         let final_cfg = store.config().unwrap();
         assert_eq!(final_cfg.config_version, 1);

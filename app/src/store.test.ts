@@ -320,6 +320,40 @@ describe("acceptance: stale creation snapshots", () => {
 });
 
 describe("acceptance: dependent reply previews", () => {
+  it.each([null, undefined])("merges a same-version forwarded reply preview of %s in the timeline and catalog", (preview) => {
+    const reply = msg({
+      id: "forwarded", seq: 2, reply_to_id: "source",
+      reply_to_preview: { message_id: "source", seq: 1, sender_name: "A", excerpt: "secret", kind: "text", deleted: false },
+    });
+    const incoming = { ...reply, reply_to_preview: preview };
+    const s = state({ messages: { [CONV]: [reply] }, conversations: [conv(CONV, { last_message: reply })] });
+    const expected = { reply_to_id: "source", reply_to_preview: preview === null ? null : reply.reply_to_preview };
+    for (const patch of [applyRefreshed(s, CONV, [incoming]), applyUpdatedMessage(s, incoming)]) {
+      expect(patch.messages?.[CONV][0]).toMatchObject(expected);
+      expect(patch.conversations?.[0].last_message).toMatchObject(expected);
+    }
+    const catalog = mergeConversationLists(s.conversations, [conv(CONV, { last_message: incoming })]);
+    expect(catalog[0].last_message).toMatchObject(expected);
+  });
+
+  it("does not rebuild an explicitly cleared preview from a cached source", () => {
+    const source = msg({ content: "secret" });
+    const reply = msg({ id: "reply", seq: 2, reply_to_id: source.id, reply_to_preview: null });
+    const s = state({ messages: { [CONV]: [source] } });
+    expect(applyRefreshed(s, CONV, [reply]).messages?.[CONV][1]).toMatchObject({
+      reply_to_id: source.id, reply_to_preview: null,
+    });
+  });
+
+  it("keeps a recalled preview on delayed content but clears it when access is lost", () => {
+    const preview = { message_id: "source", seq: 1, sender_name: "A", excerpt: "", kind: "text", deleted: true };
+    const reply = msg({ id: "reply", seq: 2, reply_to_id: "source", reply_to_preview: preview });
+    const s = state({ messages: { [CONV]: [reply] } });
+    const delayed = { ...reply, reply_to_preview: { ...preview, deleted: false, excerpt: "secret" } };
+    expect(applyUpdatedMessage(s, delayed).messages?.[CONV][0].reply_to_preview).toEqual(preview);
+    expect(applyUpdatedMessage(s, { ...reply, reply_to_preview: null }).messages?.[CONV][0].reply_to_preview).toBeNull();
+  });
+
   it.each([false, true])("refreshes every cached reply and last_message from the latest source (deleted=%s)", (deleted) => {
     const source = msg();
     const reply = msg({ id: "reply", seq: 2, content: "reply body", reply_to_id: source.id, reply_to_preview: { message_id: source.id, seq: 1, sender_name: "A", excerpt: "v0", kind: "text", deleted: false } });

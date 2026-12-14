@@ -54,10 +54,7 @@ pub fn params_remove(actor_name: &str, target_name: &str) -> Map<String, Value> 
 }
 
 /// 当前用户展示名（缺省回落 username）。
-pub async fn display_name(
-    executor: impl PgExecutor<'_>,
-    uid: Uuid,
-) -> Result<String, sqlx::Error> {
+pub async fn display_name(executor: impl PgExecutor<'_>, uid: Uuid) -> Result<String, sqlx::Error> {
     let row = sqlx::query_as::<_, (String, String)>(
         "SELECT display_name, username::text FROM users WHERE id = $1",
     )
@@ -164,10 +161,5 @@ pub async fn post_system(
             .fetch_all(&mut *tx)
             .await?;
     tx.commit().await?;
-    Ok(Posted {
-        message,
-        inserted: true,
-        member_ids,
-        unarchived: Vec::new(),
-    })
+    Ok(Posted::system(message, member_ids))
 }

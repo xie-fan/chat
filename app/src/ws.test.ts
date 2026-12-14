@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, files, resetBootstrapFallback, saveSession, session } from "./api";
+import { bootstrap, clearSession, convs, files, getServer, resetBootstrapFallback, saveSession, session, setServer } from "./api";
 import { hostBridge } from "./hostBridge";
 import { getState, isReadonlyDm, setState } from "./store";
 import type { ConversationView, HostGrantView, MessageView } from "./types";
@@ -14,6 +14,7 @@ import {
   isLocalAttachmentId,
   kickReasonText,
   leaveGroup,
+  openConversation,
   openConversationFromNotification,
   refreshAcpBootstrap,
   refreshCatalogs,
@@ -592,6 +593,223 @@ describe("WebSocket delivery", () => {
 
 
 // ===== P0-1：退群后列表更新 + 错误中文化 =====
+describe("conversation catalogs and read receipts", () => {
+  const unread = (seq: number, id = "c"): ConversationView => ({
+    ...conversation(), id, last_seq: seq, unread_count: seq, has_mention: true,
+    last_message: { ...message(seq, ["me"]), conversation_id: id },
+  });
+  const reads = (socket: Socket) => socket.sent.filter((frame) => frame.type === "read");
+  const read = (seq: number, id = "c") => ({ type: "read", conversation_id: id, seq });
+  let remote: ConversationView[];
+
+  beforeEach(() => {
+    remote = [unread(7)];
+    setState({ conversations: [], friendsLoaded: false, pendingJump: null });
+    vi.spyOn(bootstrap, "fetch").mockImplementation(async () => ({ conversations: remote, friends: [] }));
+    vi.spyOn(convs, "list").mockImplementation(async () => remote);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  async function reconnect() {
+    await vi.advanceTimersByTimeAsync(1_000);
+    const socket = Socket.all[Socket.all.length - 1];
+    socket.onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+    return socket;
+  }
+
+  it.each(["removed", "dissolved"])("drops the active group and its sync state when %s", async (reason) => {
+    setState({ messages: { c: [message(1)] }, historyLoaded: { c: true }, hasMore: { c: true } });
+    const socket = await open();
+    openConversation("c");
+    setState({ pendingJump: { convId: "c", messageId: "m1", seq: 1 } });
+    remote = [unread(2, "other")];
+    if (reason === "removed") {
+      socket.frame({ type: "invalidate", what: "conversations" });
+      await vi.advanceTimersByTimeAsync(0);
+    } else {
+      await runBootstrap();
+    }
+    expect(getState()).toMatchObject({ activeConv: null, pendingJump: null });
+    socket.frame({
+      type: "sync_messages", conversation_id: "c", messages: [message(2)], has_more: false,
+      request_id: socket.sent.find((frame) => frame.type === "sync")?.request_id,
+    });
+    expect(getState().messages.c).toBeUndefined();
+    expect(getState().historyLoaded.c).toBeUndefined();
+    expect(getState().hasMore.c).toBeUndefined();
+    socket.close();
+    expect(reads(await reconnect())).toEqual([]);
+  });
+
+  it("keeps a startup notification through partial bootstrap until a catalog excludes it", async () => {
+    openConversationFromNotification("gone");
+    expect(convs.list).not.toHaveBeenCalled();
+    vi.mocked(bootstrap.fetch).mockResolvedValueOnce({ friends: [] });
+    await runBootstrap();
+    expect(getState().activeConv).toBe("gone");
+    const socket = await open();
+    expect(getState().activeConv).toBeNull();
+    expect(reads(socket)).toEqual([]);
+  });
+
+  it("waits for the first conversation catalog even if a cached notification target and friends are available", async () => {
+    setState({ conversations: [unread(4)] });
+    openConversationFromNotification("c");
+    vi.mocked(bootstrap.fetch).mockResolvedValueOnce({ friends: [] });
+    const socket = await open();
+    expect(getState().activeConv).toBe("c");
+    expect(reads(socket)).toEqual([]);
+    await refreshCatalogs();
+    expect(reads(socket)).toEqual([read(7)]);
+    expect(getState().conversations[0].unread_count).toBe(0);
+  });
+
+  it("reads a notification after refresh and rechecks a missing target against a fresh catalog", async () => {
+    const socket = await open();
+    await refreshCatalogs();
+    openConversationFromNotification("c");
+    expect(reads(socket)).toEqual([read(7)]);
+    await refreshCatalogs();
+    expect(getState().conversations[0].unread_count).toBe(0);
+    openConversationFromNotification("gone");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().activeConv).toBeNull();
+    expect(reads(socket)).toEqual([read(7)]);
+  });
+
+  it.each(["bootstrap", "refresh"])("keeps a new notification target when an older %s finishes before the fresh catalog", async (request) => {
+    let finishOld!: (value: ConversationView[]) => void;
+    let finishFresh!: (value: ConversationView[]) => void;
+    const old = new Promise<ConversationView[]>((resolve) => { finishOld = resolve; });
+    const fresh = new Promise<ConversationView[]>((resolve) => { finishFresh = resolve; });
+    if (request === "bootstrap") {
+      vi.mocked(bootstrap.fetch).mockImplementationOnce(async () => ({ conversations: await old }));
+    }
+    const socket = await open();
+    if (request === "refresh") {
+      vi.mocked(convs.list).mockReturnValueOnce(old);
+      void refreshCatalogs();
+    }
+    vi.mocked(convs.list).mockReturnValueOnce(fresh);
+    openConversationFromNotification("new-group");
+    finishOld([unread(8)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().conversations[0].last_seq).toBe(8);
+    expect(getState().activeConv).toBe("new-group");
+    expect(reads(socket)).toEqual([]);
+    finishFresh([unread(8), unread(3, "new-group")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().activeConv).toBe("new-group");
+    expect(reads(socket)).toEqual([read(3, "new-group")]);
+    expect(getState().conversations.find((c) => c.id === "new-group")?.unread_count).toBe(0);
+  });
+
+  it("retires a lost read_sync when the reconnect catalog confirms the pending read", async () => {
+    remote = [unread(100)];
+    const first = await open();
+    openConversation("c");
+    expect(reads(first)).toEqual([read(100)]);
+    first.close();
+    remote = [{ ...unread(100), unread_count: 0, has_mention: false }];
+    const second = await reconnect();
+    expect(reads(second)).toEqual([]);
+    second.close();
+    expect(reads(await reconnect())).toEqual([]);
+  });
+
+  it.each([7, 9])("replays offline reads through the latest foreground seq %i exactly once", async (seq) => {
+    (await open()).close();
+    openConversation("c");
+    expect(getState().conversations[0].unread_count).toBe(0);
+    await refreshCatalogs();
+    expect(getState().conversations[0]).toMatchObject({ unread_count: 0, has_mention: false });
+    remote = [unread(seq)];
+    const socket = await reconnect();
+    expect(reads(socket)).toEqual([read(seq)]);
+    expect(getState().conversations[0]).toMatchObject({ unread_count: 0, has_mention: false });
+    socket.frame({ type: "read_sync", conversation_id: "c", seq });
+    socket.close();
+    await refreshCatalogs();
+    expect(getState().conversations[0].unread_count).toBe(0);
+    expect(reads(await reconnect())).toEqual([]);
+  });
+
+  it("preserves only newer unread messages in background and replays independent unconfirmed maxima", async () => {
+    remote.push(unread(4, "d"));
+    (await open()).close();
+    openConversation("c");
+    openConversation("d");
+    vi.stubGlobal("document", { hidden: true, hasFocus: () => false });
+    remote = [unread(8), unread(6, "d")];
+    const socket = await reconnect();
+    expect(reads(socket)).toEqual([read(7), read(4, "d")]);
+    expect(getState().conversations.map((c) => c.unread_count)).toEqual([1, 2]);
+    socket.frame({ type: "read_sync", conversation_id: "c", seq: 7 });
+    socket.frame({ type: "read_sync", conversation_id: "d", seq: 3 });
+    socket.close();
+    expect(reads(await reconnect())).toEqual([read(4, "d")]);
+  });
+
+  it("replays the highest live or sync read even when its confirmation was lost", async () => {
+    setState({ messages: { c: [message(7)] } });
+    const socket = await open();
+    openConversation("c");
+    socket.frame({ type: "message", message: message(8) });
+    socket.frame({
+      type: "sync_messages", conversation_id: "c", messages: [message(9)], has_more: false,
+      request_id: socket.sent.find((frame) => frame.type === "sync")?.request_id,
+    });
+    expect(reads(socket)).toEqual([read(7), read(8), read(9)]);
+    socket.frame({ type: "read_sync", conversation_id: "c", seq: 8 });
+    setState({ activeConv: null });
+    socket.close();
+    remote = [unread(9)];
+    expect(reads(await reconnect())).toEqual([read(9)]);
+  });
+
+  it("reads new messages on foreground reconnect even without an earlier pending read", async () => {
+    remote = [{ ...unread(7), unread_count: 0, has_mention: false }];
+    const first = await open();
+    openConversation("c");
+    expect(reads(first)).toEqual([]);
+    first.close();
+    remote = [unread(8)];
+    expect(reads(await reconnect())).toEqual([read(8)]);
+    expect(getState().conversations[0].unread_count).toBe(0);
+  });
+
+  it("forgets unconfirmed reads when leaving a group even if the next bootstrap is partial", async () => {
+    const socket = await open();
+    openConversation("c");
+    expect(reads(socket)).toEqual([read(7)]);
+    vi.spyOn(convs, "leave").mockResolvedValue(undefined);
+    await leaveGroup("c");
+    socket.close();
+    vi.mocked(bootstrap.fetch).mockResolvedValueOnce({ friends: [] });
+    expect(reads(await reconnect())).toEqual([]);
+  });
+
+  it.each(["account", "server"])("isolates unconfirmed reads after a %s switch", async (change) => {
+    const originalServer = getServer();
+    const oldSocket = await open();
+    oldSocket.close();
+    openConversation("c");
+    try {
+      if (change === "server") setServer("https://second.example.test");
+      const user = change === "account" ? { ...me, id: "second" } : me;
+      saveSession({ user, access_token: "b", refresh_token: "s", access_expires_in: 900 });
+      setState({ me: user, activeConv: null, conversations: [] });
+      const socket = await open();
+      oldSocket.frame({ type: "read_sync", conversation_id: "c", seq: 7 });
+      expect(reads(socket)).toEqual([]);
+      expect(getState().conversations[0].unread_count).toBe(7);
+    } finally {
+      setServer(originalServer);
+    }
+  });
+});
+
 describe("leaveGroup", () => {
   it("removes the group locally without re-fetching its detail and clears the selection", async () => {
     setState({ conversations: [conversation(), { ...conversation(), id: "d" }], activeConv: "c" });

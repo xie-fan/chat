@@ -3289,10 +3289,23 @@ impl SupervisorEngine {
         decision: &str,
         decided_by: Option<&str>,
     ) -> Result<Option<ApprovalRequest>, String> {
-        let updated = self
-            .store
-            .resolve_approval_if_pending(approval_id, decision, decided_by)?;
-        let Some(appr) = updated else {
+        self.commit_approval_decision(approval_id, decision, decided_by, false)
+    }
+
+    pub(crate) fn commit_approval_decision(
+        self: &Arc<Self>,
+        approval_id: &str,
+        decision: &str,
+        decided_by: Option<&str>,
+        require_unsynced: bool,
+    ) -> Result<Option<ApprovalRequest>, String> {
+        let Some(appr) = self.store.resolve_pending_approval(
+            approval_id,
+            decision,
+            decided_by,
+            require_unsynced,
+        )?
+        else {
             return Ok(None);
         };
         if matches!(decision, "allow_always" | "reject_always")
@@ -4109,6 +4122,7 @@ impl SupervisorEngine {
                         let appr = ApprovalRequest {
                             id: Uuid::new_v4().to_string(),
                             server_approval_id: None,
+                            sync_uncertain: false,
                             conversation_id: run.conversation_id.clone(),
                             subagent_run_id: Some(run_id.clone()),
                             identity_id: run.identity_id.clone(),
@@ -5220,6 +5234,7 @@ pub fn approval_to_view(
     json!({
         "id": a.server_approval_id.as_deref().unwrap_or(&a.id),
         "local_id": a.id,
+        "server_approval_id": a.server_approval_id,
         "host_id": host_id,
         "supervisor_bot_id": supervisor_bot_id,
         "conversation_id": a.conversation_id,

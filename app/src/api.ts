@@ -532,11 +532,18 @@ export class ApiError extends Error {
   code?: string;
   /** 响应体是否是带 "error" 字段的 JSON（区分业务 404 与路由不存在的裸 404） */
   hasErrorField?: boolean;
-  constructor(status: number, msg: string, opts?: { code?: string; hasErrorField?: boolean }) {
+  /** 审批冲突时服务端返回的最终裁决。 */
+  approval?: SupervisorApprovalView;
+  constructor(status: number, msg: string, opts?: {
+    code?: string;
+    hasErrorField?: boolean;
+    approval?: SupervisorApprovalView;
+  }) {
     super(msg);
     this.status = status;
     this.code = opts?.code;
     this.hasErrorField = opts?.hasErrorField;
+    this.approval = opts?.approval;
   }
 }
 
@@ -817,13 +824,15 @@ async function callWithResponse<T>(
     let msg = text;
     let code: string | undefined;
     let hasErrorField = false;
+    let approval: SupervisorApprovalView | undefined;
     try {
-      const j = JSON.parse(text) as { error?: unknown; code?: unknown };
+      const j = JSON.parse(text) as { error?: unknown; code?: unknown; approval?: SupervisorApprovalView };
       if (typeof j?.error === "string") {
         msg = j.error;
         hasErrorField = true;
       }
       if (typeof j?.code === "string") code = j.code;
+      if (res.status === 409 && j?.approval) approval = j.approval;
     } catch {}
     // 账号被禁用：服务端对本会话一切 API 一律 403——与 refresh 被拒同等对待，踢回登录页
     if (res.status === 403 && msg === REFRESH_DENIED_403 && !NO_REFRESH_PATHS.has(path)) {
@@ -841,7 +850,7 @@ async function callWithResponse<T>(
       code ??= "unknown_api";
       msg = "服务端版本较旧，不支持这个操作，请更新服务端";
     }
-    throw new ApiError(res.status, msg, { code, hasErrorField });
+    throw new ApiError(res.status, msg, { code, hasErrorField, approval });
   }
   return { data: JSON.parse(text) as T, res };
 }
