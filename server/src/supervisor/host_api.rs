@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -755,9 +756,4 @@ pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
             "/conversations/{id}/messages",
             get(messages_by_ids_for_host),
         )
-        .route("/approvals", post(create_approval).get(approvals_by_ids))
-        .route("/approvals/{id}/resolve", post(resolve_approval_from_host))
-        .route("/delegations", post(create_delegation))
-        .route("/delegations/{id}/complete", post(complete_delegation))
-        .route("/delegations/{id}/cancel", post(cancel_delegation))
 }

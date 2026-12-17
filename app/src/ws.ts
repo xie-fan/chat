@@ -8,6 +8,7 @@ import {
   convs,
   files,
   friends as friendsApi,
+  harnessApi,
   isDesktopShell,
   msgs,
   serverScope,
@@ -27,6 +28,7 @@ import {
   applyAcpEvent,
   applyApprovalUpdated,
   applyGroupLeft,
+  applyHarnessEvent,
   applyLiveMessage,
   applyPrefUpdate,
   applyReadWatermark,
@@ -49,12 +51,13 @@ import {
   resolveAck,
   setState,
   shouldNotify,
+  sortHarnessSessions,
   updateDrafts,
   upsertMessage,
 } from "./store";
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
 import { SyncCoordinator } from "./syncCoordinator";
-import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
+import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessSessionView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -1664,6 +1667,34 @@ function dispatch(f: WsOut) {
         new CustomEvent("chat:pins", { detail: f.conversation_id }),
       );
       break;
+    case "harness_event": {
+      setState((cur) => applyHarnessEvent(cur, f.event, f.data));
+      if (f.event === "message_created") {
+        const sess = f.data.session as HarnessSessionView | undefined;
+        const msg = f.data.message as HarnessMessageView | undefined;
+        if (sess?.id && msg?.sender === "harness") {
+          const cur = getState();
+          const viewingTask =
+            cur.tab === "tasks" &&
+            cur.activeHarnessSessionId === sess.id &&
+            (typeof document === "undefined" || !document.hidden);
+          if (viewingTask) {
+            void harnessApi.markRead(sess.id).catch(() => {});
+          } else {
+            const title = `${sess.machine_name} · ${sess.session_name}`;
+            const text =
+              msg.content?.trim() ||
+              (msg.attachment ? `[文件] ${msg.attachment.file_name}` : "有新动态");
+            pushToast({
+              harnessSessionId: sess.id,
+              title,
+              text,
+            });
+          }
+        }
+      }
+      break;
+    }
     case "acp_event":
       if (f.event === "bootstrap_changed") {
         const connGen = wsGen;
@@ -2534,4 +2565,28 @@ function markConversationRead(c: ConversationView | undefined) {
       x.id === c.id ? { ...x, unread_count: 0, has_mention: false } : x,
     ),
   }));
+}
+
+/** 拉取当前用户的全部外部 Harness 任务会话（按最近消息时间倒序）。 */
+export async function refreshHarnessSessions(): Promise<HarnessSessionView[]> {
+  const sess = session();
+  const list = await harnessApi.listSessions();
+  if (sess !== session()) return list;
+  const sorted = sortHarnessSessions(list);
+  setState({ harnessSessions: sorted, harnessLoaded: true });
+  return sorted;
+}
+
+/** 跳转到「任务」页并打开指定外部 Harness 任务会话，同时清空未读。 */
+export function openHarnessSession(sessionId: string) {
+  setState({ tab: "tasks", activeHarnessSessionId: sessionId });
+  const existing = getState().harnessSessions.find((x) => x.id === sessionId);
+  if (existing && existing.unread_count > 0) {
+    setState((cur) => ({
+      harnessSessions: cur.harnessSessions.map((x) =>
+        x.id === sessionId ? { ...x, unread_count: 0, user_read_seq: x.last_seq } : x,
+      ),
+    }));
+    void harnessApi.markRead(sessionId).catch(() => {});
+  }
 }

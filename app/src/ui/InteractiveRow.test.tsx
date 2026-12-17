@@ -247,6 +247,25 @@ describe("ConvList accessibility", () => {
     expect(row.classList.contains(convStyles["menu-open"])).toBe(false);
     expect(document.activeElement).toBe(menuBtn);
   });
+
+  it("disables WebView tap-highlight overlay globally and scopes ConvList hover to hover-capable pointers with active press feedback", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const criticalCss = fs.readFileSync(path.resolve(__dirname, "../styles/critical.css"), "utf8");
+    const convCss = fs.readFileSync(path.resolve(__dirname, "chat/ConvList.module.css"), "utf8");
+
+    expect(criticalCss).toMatch(/html\s*\{[^}]*-webkit-tap-highlight-color:\s*transparent;/s);
+    const hoverMediaMatch = convCss.match(/@media\s*\(hover:\s*hover\)\s*\{([\s\S]*?)\n\}/);
+    expect(hoverMediaMatch).not.toBeNull();
+    const hoverBlock = hoverMediaMatch![1];
+    expect(hoverBlock).toContain(".conv-item:hover");
+    expect(hoverBlock).toContain(".conv-item:hover .conv-menu-btn");
+    expect(hoverBlock).toContain(".conv-item:hover .conv-right");
+    expect(hoverBlock).toContain("button.conv-item:hover");
+    const outsideHoverMedia = convCss.replace(hoverMediaMatch![0], "");
+    expect(outsideHoverMedia).not.toMatch(/\.conv-item:hover/);
+    expect(convCss).toMatch(/\.conv-item(?::not\(:global\(\.on\)\))?:active/);
+  });
 });
 
 describe("SearchPanel accessibility", () => {

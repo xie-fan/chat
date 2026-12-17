@@ -13,7 +13,7 @@
 .conv-item { position: relative;
   display: flex; gap: 12px; padding: 10px 12px; margin: 2px 8px; border-radius: 12px;
   cursor: pointer; align-items: center; transition: background .12s; }
-.conv-item:hover { background: var(--bg-hover); }
+.conv-item:not(:global(.on)):active { background: var(--bg-hover); }
 .conv-item:global(.on) {
   background: var(--accent-soft); box-shadow: none; }
 .conv-mid { flex: 1; min-width: 0; }
@@ -38,9 +38,6 @@
   opacity: 0;
   pointer-events: none;
 }
-.conv-item:hover .conv-menu-btn {
-  opacity: 1;
-  pointer-events: auto; }
 .conv-menu-btn:focus-visible {
   opacity: 1;
   pointer-events: auto; }
@@ -70,7 +67,6 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .gs-empty { color: var(--muted); text-align: center; padding: 24px 0; font-size: 13px; }
-.conv-item:hover .conv-right { margin-right: 30px; }
 .conv-item:focus-within .conv-right { margin-right: 30px; }
 .conv-header-wrap {
   padding: 16px 16px 12px; border-bottom: 1px solid var(--border-color);
@@ -128,8 +124,14 @@ button.conv-item {
   text-align: left;
   width: calc(100% - 16px);
 }
-button.conv-item:hover {
+button.conv-item:active {
   background: var(--bg-hover);
+}
+@media (hover: hover) {
+  .conv-item:hover { background: var(--bg-hover); }
+  .conv-item:hover .conv-menu-btn { opacity: 1; pointer-events: auto; }
+  .conv-item:hover .conv-right { margin-right: 30px; }
+  button.conv-item:hover { background: var(--bg-hover); }
 }
 button.conv-item:focus-visible,
 :global(.interactive-row-trigger).conv-item-trigger:focus-visible {

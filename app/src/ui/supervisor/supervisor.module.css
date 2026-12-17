@@ -1279,11 +1279,6 @@ button.sup-diff-ln.is-quoteable:hover {
 .sup-bind-row:hover {
   border-color: var(--accent-ring);
 }
-.sup-bind-row.is-dragging {
-  opacity: 0.55;
-  border-style: dashed;
-  border-color: var(--accent);
-}
 .sup-bind-row.is-over {
   border-color: var(--accent);
   background: var(--accent-soft);

@@ -160,6 +160,8 @@ pub struct AppState {
     /// bot id → 在 GET /bot/updates 上长轮询的请求；有发给它的新消息时 notify_waiters 叫醒。
     /// 和 conns 一样是单实例内存状态。
     pub bot_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
+    /// harness session id → 在 GET /harness/ext/sessions/{id}/wait 上长轮询的请求；用户回复时叫醒。
+    pub harness_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
     /// 机器主管事件调度唤醒信号
     pub supervisor_wake: tokio::sync::Notify,
     /// `acp_cli` 驱动等待宿主回传 `wakeup_done` 的一次性通道：wakeup_id -> sender
@@ -212,6 +214,7 @@ impl AppState {
             storage_barrier: Default::default(),
             backup_busy: AtomicBool::new(false),
             bot_wake: DashMap::new(),
+            harness_wake: DashMap::new(),
             supervisor_wake: tokio::sync::Notify::new(),
             wakeup_waiters: DashMap::new(),
             wakeup_msg_counts: DashMap::new(),

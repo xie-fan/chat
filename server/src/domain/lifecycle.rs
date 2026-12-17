@@ -245,6 +245,9 @@ pub async fn storage_used(pool: &PgPool, uid: Uuid) -> Result<i64, sqlx::Error> 
             + COALESCE((SELECT SUM(size)::bigint
                           FROM acp_attachments
                          WHERE user_id = (SELECT COALESCE(bot_owner_id, id) FROM users WHERE id = $1)), 0)
+            + COALESCE((SELECT SUM(size)::bigint
+                          FROM harness_attachments
+                         WHERE user_id = (SELECT COALESCE(bot_owner_id, id) FROM users WHERE id = $1)), 0)
         )::bigint",
     )
     .bind(uid)

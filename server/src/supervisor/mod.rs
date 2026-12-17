@@ -315,9 +315,9 @@ pub fn merge_driver_config(existing: &Value, incoming: &Value) -> Value {
     Value::Object(base)
 }
 
-/// ADR-003 显式移除 `custom_http` 驱动，仅允许 `acp_cli` 与 `builtin_api`。
+/// 仅允许内置直连模型 API 驱动（`builtin_api`），外部 CLI/ACP 驱动已移除。
 pub fn is_valid_driver_kind(k: &str) -> bool {
-    matches!(k, "acp_cli" | "builtin_api")
+    k == "builtin_api"
 }
 
 pub fn is_valid_trigger_policy(p: &str) -> bool {

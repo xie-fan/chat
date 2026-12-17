@@ -7,21 +7,12 @@ use url::Url;
 
 pub type HostId = String;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ExecConfirmRequest {
-    pub req_id: String,
-    pub session_id: Option<String>,
-    pub cwd: String,
-    pub command: String,
-    #[serde(default)]
-    pub env: serde_json::Map<String, Value>,
-}
-
 pub trait HostCallbacks: Send + Sync + 'static {
     fn on_status(&self, online: bool, host_id: Option<String>);
     fn on_local_event(&self, event: Value);
-    fn confirm_exec(&self, req: ExecConfirmRequest) -> BoxFuture<'static, bool>;
-    fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>>;
+    fn request_legacy_ticket(&self) -> BoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("legacy ticket flow removed".into()) })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,7 +232,7 @@ impl HostAuthStore {
             "ip": ip,
             "roots": roots,
             "run_ids": true,
-            "capabilities": ["mcp_bridge", "worktree", "run_survival", "resume_state", "host_first_v1"],
+            "capabilities": ["host_first_v1", "builtin_api_only"],
         });
         if let Some(host_id) = &self.host_id {
             hello["host_id"] = json!(host_id);

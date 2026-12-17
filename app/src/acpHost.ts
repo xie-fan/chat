@@ -1,20 +1,7 @@
 import { acp, getServer, isDesktopShell, serverScope } from "./api";
-import {
-  hostBridge,
-  listenHostEvents,
-  type ExecConfirmPayload,
-  type LocalPolicyView,
-} from "./hostBridge";
-import { applyLocalHostEvent, getState, mergeSubagentRunHosts, setState } from "./store";
-import type {
-  AcpDirListing,
-  AcpHost,
-  AcpHostFileContent,
-  HostPairStatus,
-  PendingReplyView,
-  SupervisorApprovalView,
-} from "./types";
-import { confirmDialog } from "./ui/Modal";
+import { hostBridge, listenHostEvents, type LocalPolicyView } from "./hostBridge";
+import { applyLocalHostEvent, getState, setState } from "./store";
+import type { AcpHost, HostPairStatus, PendingReplyView } from "./types";
 
 export type { LocalPolicyView };
 
@@ -103,24 +90,10 @@ async function fetchLocalHostMeta() {
   }
 }
 
-async function promptExecConfirm(p: ExecConfirmPayload) {
-  const envKeys = Object.keys(p.env ?? {});
-  const envHint = envKeys.length > 0 ? `\n环境变量键：${envKeys.join(", ")}` : "";
-  const ok = await confirmDialog(
-    `宿主请求执行或信任以下命令：\n目录：${p.cwd || "(默认)"}\n命令：${p.command}${envHint}\n\n确认后将记录指纹并放行。`,
-    { title: "确认执行本机命令", okText: "允许并记住" },
-  );
-  await hostBridge.confirmExec(p.req_id, ok).catch(() => {});
-}
-
 async function ensureHostEventBridge(): Promise<void> {
   if (!isDesktopShell() || unlistenHost) return;
   try {
     unlistenHost = await listenHostEvents((ev) => {
-      if (ev.type === "exec_confirm_request") {
-        void promptExecConfirm(ev);
-        return;
-      }
       if (ev.type === "host_status" && ev.host_id) {
         setLocalAcpHostId(ev.host_id);
       }
@@ -129,56 +102,17 @@ async function ensureHostEventBridge(): Promise<void> {
   } catch {}
 }
 
-/** 启动/预热桌面端本机宿主，订阅 host:event 并加载本地 SQLite 配置与待补传回复 */
+/** 启动/预热桌面端本机宿主，订阅 host:event 并加载本地待补传回复 */
 export async function hydrateLocalHostState(): Promise<void> {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
   try {
-    const [
-      agents,
-      modelProfiles,
-      identities,
-      projects,
-      scanRoots,
-      subagents,
-      replies,
-      approvals,
-      directSessions,
-    ] = await Promise.all([
-      hostBridge.listAgents().catch(() => []),
-      hostBridge.listModelProfiles().catch(() => []),
-      hostBridge.listIdentities().catch(() => []),
-      hostBridge.listProjects().catch(() => []),
-      hostBridge.listScanRoots().catch(() => []),
-      hostBridge.listSubagents(null, 80).catch(() => []),
-      hostBridge.listPendingReplies(null).catch(() => []),
-      hostBridge.listPendingApprovals(null).catch(() => []),
-      hostBridge.listDirectSessions().catch(() => []),
-    ]);
+    const replies = await hostBridge.listPendingReplies(null).catch(() => []);
     const localPendingReplies: Record<string, PendingReplyView[]> = {};
     for (const r of replies) {
       if (r.status === "synced") continue;
       (localPendingReplies[r.conversation_id] ??= []).push(r);
     }
-    const localApprovals: Record<string, SupervisorApprovalView[]> = {};
-    for (const a of approvals) {
-      (localApprovals[a.conversation_id] ??= []).push(a);
-    }
-    const localHostId = getLocalAcpHostId();
-    setState((cur) => {
-      const subagentRunHosts = mergeSubagentRunHosts(cur.subagentRunHosts, subagents, localHostId);
-      return {
-        localAgents: agents,
-        modelProfiles,
-        subagentIdentities: identities,
-        localProjects: projects,
-        scanRoots,
-        subagentRuns: subagents,
-        ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
-        localPendingReplies,
-        localApprovals,
-        directSessions,
-      };
-    });
+    setState({ localPendingReplies });
   } catch {}
 }
 
@@ -290,7 +224,6 @@ export async function setLocalAllowAll(enabled: boolean): Promise<LocalPolicyVie
   return hostBridge.setLocalAllowAll(enabled);
 }
 
-/** 开关云端控制：Host-First 下数据永驻本机 SQLite，无需搬迁快照；关闭后立即断开内嵌 WS */
 export async function setCloudControlEnabled(enabled: boolean): Promise<LocalPolicyView> {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
@@ -314,24 +247,6 @@ export async function renameHostLocalFirst(hostId: string, name: string): Promis
     acpHosts: cur.acpHosts.map((x) => (x.id === uh.id ? uh : x)),
   }));
   return uh;
-}
-
-export async function listDirsLocalFirst(hostId: string, path = ""): Promise<AcpDirListing> {
-  if (__IS_DESKTOP_TARGET__ && isLocalAcpHost(hostId)) {
-    return hostBridge.listDir(path);
-  }
-  return acp.listDirs(hostId, path);
-}
-
-export async function readHostFileLocalFirst(
-  hostId: string,
-  path: string,
-  cwd?: string,
-): Promise<AcpHostFileContent> {
-  if (__IS_DESKTOP_TARGET__ && isLocalAcpHost(hostId)) {
-    return hostBridge.readFile(path, cwd);
-  }
-  return acp.readHostFile(hostId, path, cwd);
 }
 
 const PLACEHOLDER_MODELS = new Set([

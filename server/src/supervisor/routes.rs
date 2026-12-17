@@ -1,4 +1,5 @@
-//! Machine Supervisor Agent 精简控制面 REST 路由（ADR-003 Host-First，Axum 0.8 `{param}` 语法）。
+#![allow(dead_code)]
+//! Built-in Host Agent (Machine Supervisor) 控制面精简 REST 路由（Axum 0.8 `{param}` 语法）。
 
 use super::*;
 use crate::acp::authz::{self, HostRole};
@@ -32,69 +33,12 @@ pub fn router() -> Router<SharedState> {
             post(host_list_direct_api_models),
         )
         .route(
-            "/acp/hosts/{host_id}/operations/{op_id}",
-            get(host_get_operation),
-        )
-        .route(
-            "/acp/hosts/{host_id}/local-agents",
-            get(host_list_local_agents).post(host_upsert_local_agent),
-        )
-        .route(
-            "/acp/hosts/{host_id}/local-agents/{agent_id}",
-            delete(host_delete_local_agent),
-        )
-        .route(
-            "/acp/hosts/{host_id}/local-agents/{agent_id}/probe",
-            post(host_probe_local_agent),
-        )
-        .route(
-            "/acp/hosts/{host_id}/model-profiles",
-            get(host_list_model_profiles).post(host_upsert_model_profile),
-        )
-        .route(
-            "/acp/hosts/{host_id}/model-profiles/{profile_id}",
-            delete(host_delete_model_profile),
-        )
-        .route(
-            "/acp/hosts/{host_id}/identities",
-            get(host_list_identities).post(host_upsert_identity),
-        )
-        .route(
-            "/acp/hosts/{host_id}/identities/{identity_id}",
-            delete(host_delete_identity),
-        )
-        .route(
-            "/acp/hosts/{host_id}/scan-roots",
-            get(host_list_scan_roots).post(host_upsert_scan_root),
-        )
-        .route(
-            "/acp/hosts/{host_id}/scan-roots/{root_id}",
-            delete(host_delete_scan_root),
-        )
-        .route(
-            "/acp/hosts/{host_id}/projects",
-            get(host_list_projects).post(host_upsert_project),
-        )
-        .route("/acp/hosts/{host_id}/projects/find", get(host_find_projects))
-        .route(
-            "/acp/hosts/{host_id}/projects/{project_id}",
-            delete(host_delete_project),
-        )
-        .route(
             "/acp/hosts/{host_id}/schedules",
             get(host_list_schedules).post(host_upsert_schedule),
         )
         .route(
             "/acp/hosts/{host_id}/schedules/{schedule_id}",
             delete(host_delete_schedule),
-        )
-        .route(
-            "/acp/hosts/{host_id}/permission-rules",
-            get(host_list_permission_rules),
-        )
-        .route(
-            "/acp/hosts/{host_id}/permission-rules/{rule_id}",
-            delete(host_delete_permission_rule),
         )
         .route("/supervisors", get(list_supervisors))
         .route(
@@ -104,32 +48,9 @@ pub fn router() -> Router<SharedState> {
                 .delete(delete_supervisor),
         )
         .route("/supervisors/{id}/dm", post(open_supervisor_dm))
-        .route("/supervisors/{id}/subagents", get(list_subagents))
-        .route(
-            "/supervisors/{id}/subagents/{run_id}",
-            get(get_subagent_detail),
-        )
-        .route(
-            "/supervisors/{id}/subagents/{run_id}/cancel",
-            post(cancel_subagent),
-        )
-        .route(
-            "/supervisors/{id}/subagents/{run_id}/followup",
-            post(followup_subagent),
-        )
-        .route(
-            "/supervisors/{id}/subagents/{run_id}/worktree/merge",
-            post(merge_subagent_worktree),
-        )
-        .route(
-            "/supervisors/{id}/subagents/{run_id}/worktree/cleanup",
-            post(cleanup_subagent_worktree),
-        )
         .route("/supervisors/{id}/brain", get(get_brain_history))
         .route("/supervisors/{id}/brain/cancel", post(cancel_brain_run))
         .route("/supervisors/{id}/summary", get(get_supervisor_summary))
-        .route("/supervisors/{id}/delegations", get(list_delegations))
-        .route("/supervisor-approvals/{id}/resolve", post(resolve_approval))
 }
 
 fn valid_username(s: &str) -> bool {
@@ -271,11 +192,13 @@ async fn create_supervisor(
     let driver_kind = req
         .driver_kind
         .as_deref()
-        .unwrap_or("acp_cli")
+        .unwrap_or("builtin_api")
         .trim()
         .to_string();
     if !is_valid_driver_kind(&driver_kind) {
-        return Err(AppError::bad_request("invalid driver_kind"));
+        return Err(AppError::bad_request(
+            "外部 CLI 驱动已移除，仅支持内置直连模型驱动 builtin_api",
+        ));
     }
     if let Some(aid) = req.driver_agent_id {
         ensure_agent_on_host(&st.pool, host_id, aid).await?;
@@ -482,11 +405,13 @@ async fn update_supervisor(
         Some(k) => {
             let k = k.trim().to_string();
             if !is_valid_driver_kind(&k) {
-                return Err(AppError::bad_request("invalid driver_kind"));
+                return Err(AppError::bad_request(
+                    "外部 CLI 驱动已移除，仅支持内置直连模型驱动 builtin_api",
+                ));
             }
             k
         }
-        None => cur.driver_kind.clone(),
+        None => "builtin_api".to_string(),
     };
     let driver_agent_id = match req.driver_agent_id {
         Some(Some(aid)) => {

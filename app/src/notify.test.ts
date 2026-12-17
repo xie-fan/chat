@@ -84,6 +84,10 @@ function conv(patch: Partial<ConversationView> = {}): ConversationView {
 function state(patch: Partial<AppState> = {}): AppState {
   return {
     me,
+    harnessSessions: [],
+    harnessLoaded: false,
+    activeHarnessSessionId: null,
+    harnessMessages: {},
     drafts: {},
     conversations: [conv()],
     messages: {},

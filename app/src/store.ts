@@ -91,6 +91,16 @@ import {
   type ContactsState,
 } from "./stores/contactsSlice";
 import {
+  applyHarnessEvent,
+  createHarnessSlice,
+  harnessRailSummary,
+  initialHarnessState,
+  sortHarnessSessions,
+  upsertHarnessMessage,
+  upsertHarnessSession,
+  type HarnessState,
+} from "./stores/harnessSlice";
+import {
   createPresenceSlice,
   initialPresenceState,
   type PresenceState,
@@ -174,6 +184,12 @@ export {
   MAX_MESSAGES_PER_CONV,
   // Contacts helpers
   isReadonlyDm,
+  // Harness helpers
+  applyHarnessEvent,
+  harnessRailSummary,
+  sortHarnessSessions,
+  upsertHarnessMessage,
+  upsertHarnessSession,
   // ACP helpers
   pendingAcpApprovalsCount,
   reconcileAcpSelection,
@@ -222,6 +238,7 @@ export type {
   ChatState,
   PresenceState,
   ContactsState,
+  HarnessState,
   AcpState,
   HostConfirmedRole,
   SupervisorState,
@@ -232,6 +249,7 @@ export type AppState = AuthShellState &
   ChatState &
   PresenceState &
   ContactsState &
+  HarnessState &
   AcpState &
   SupervisorState;
 
@@ -330,6 +348,7 @@ function initialAppState(): AppState {
     ...initialChatState(),
     ...initialPresenceState(),
     ...initialContactsState(),
+    ...initialHarnessState(),
     ...initialAcpState(),
     ...initialSupervisorState(),
   };
@@ -382,6 +401,7 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createChatSlice<AppState>()(...a),
   ...createPresenceSlice<AppState>()(...a),
   ...createContactsSlice<AppState>()(...a),
+  ...createHarnessSlice<AppState>()(...a),
   ...createAcpSlice<AppState>()(...a),
   ...createSupervisorSlice<AppState>()(...a),
 }));

@@ -420,8 +420,8 @@ const ChatOverlays = memo(function ChatOverlays({
       )}
 
       {supDrawer.open && (
-        <LazyErrorBoundary label="子代理面板" onDismiss={onCloseSupDrawer}>
-          <Suspense fallback={<LazyFallback label="正在加载子代理面板…" />}>
+        <LazyErrorBoundary label="推理记录" onDismiss={onCloseSupDrawer}>
+          <Suspense fallback={<LazyFallback label="正在加载推理记录…" />}>
             <SubagentDrawer
               supervisor={activeSupervisor}
               conversationId={conv.id}
@@ -431,11 +431,6 @@ const ChatOverlays = memo(function ChatOverlays({
                 activeSupervisorHost?.id ??
                 null
               }
-              initialTab={supDrawer.tab}
-              initialRunId={supDrawer.runId}
-              initialRunHostId={supDrawer.runId ? (supDrawer.hostId ?? null) : null}
-              initialFallbackRef={supDrawer.fallbackRef ?? null}
-              initialFallbackApproval={supDrawer.fallbackApproval ?? null}
               onOpenConfig={onOpenSupConfigFromDrawer}
               onClose={onCloseSupDrawer}
             />

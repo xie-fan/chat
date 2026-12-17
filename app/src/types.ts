@@ -373,6 +373,7 @@ export type WsOut =
   | { type: "pins_updated"; conversation_id: string }
   | { type: "force_logout"; reason: string }
   | { type: "acp_event"; event: string; data: unknown }
+  | { type: "harness_event"; event: string; data: Record<string, unknown> }
   | {
       type: "supervisor_activity";
       conversation_id: string;
@@ -1063,6 +1064,8 @@ export interface SupervisorLocalConfig {
   has_api_key?: boolean;
   api_timeout_secs?: number;
   api_max_steps?: number;
+  /** 允许内置主管执行本机文件读写与命令工具（list_dir/read_file/write_file/run_command） */
+  allow_local_tools?: boolean;
   /** 宿主机单调配置版本（用于远端写入乐观并发校验） */
   config_version?: number;
 }
@@ -1381,4 +1384,57 @@ export interface BootstrapResult {
   supervisors?: SupervisorView[];
   acp?: AcpBootstrap;
   degraded?: BootstrapOptionalSection[];
+}
+
+// ---------- Ephemeral Harness Sessions (v0.15.0) ----------
+export type HarnessSessionStatus = "running" | "waiting" | "done";
+
+export interface HarnessTokenView {
+  id: string;
+  name: string;
+  token: string;
+  created_at: string;
+  last_used_at: string | null;
+  active_sessions: number;
+  waiting_sessions: number;
+}
+
+export interface HarnessSettingsView {
+  auto_cleanup_days: number;
+  done_sessions: number;
+}
+
+export interface HarnessAttachmentView {
+  id: string;
+  file_name: string;
+  mime: string;
+  size: number;
+}
+
+export interface HarnessSessionView {
+  id: string;
+  machine_name: string;
+  harness_name: string;
+  project_name: string;
+  session_name: string;
+  session_key: string | null;
+  status: HarnessSessionStatus;
+  last_seq: number;
+  user_read_seq: number;
+  unread_count: number;
+  last_message_preview: string;
+  last_message_at: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HarnessMessageView {
+  id: string;
+  session_id: string;
+  seq: number;
+  sender: "harness" | "user";
+  content: string;
+  attachment?: HarnessAttachmentView | null;
+  created_at: string;
 }

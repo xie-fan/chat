@@ -340,6 +340,10 @@ fn decode_text_bytes(buf: &[u8]) -> Option<String> {
     }
 }
 
+fn resolve_path_local(p: &Path) -> Option<PathBuf> {
+    p.canonicalize().ok()
+}
+
 pub fn read_file(
     raw_path: &str,
     raw_cwd: Option<&str>,
@@ -369,7 +373,7 @@ pub fn read_file(
         return Err(format!("不是普通文件：{}", target.display()));
     }
 
-    let canon = super::permission::resolve_path(&target)
+    let canon = resolve_path_local(&target)
         .unwrap_or_else(|| target.canonicalize().unwrap_or_else(|_| target.clone()));
     if is_sensitive_path(&canon) {
         return Err("拒绝读取包含密钥或凭证的敏感路径".to_string());
@@ -377,7 +381,7 @@ pub fn read_file(
 
     if !allow_cwds.is_empty() {
         let permitted = allow_cwds.iter().any(|allowed| {
-            super::permission::resolve_path(allowed)
+            resolve_path_local(allowed)
                 .map(|canon_allowed| canon.starts_with(&canon_allowed))
                 .unwrap_or(false)
         });

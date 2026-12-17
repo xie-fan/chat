@@ -6,12 +6,13 @@ import { clearRecent } from "../../localCache";
 import { pushToast, setState, useAppStore } from "../../store";
 import { stopWs } from "../../ws";
 import SettingsShell from "../SettingsShell";
-import { BellIcon, BotIcon, CpuIcon, SlidersIcon, UserIcon } from "../icons";
+import { BellIcon, BotIcon, CpuIcon, SlidersIcon, TerminalIcon, UserIcon } from "../icons";
 import AccountSwitcherCard from "./AccountSwitcherCard";
 import AgentSettingsSection from "./AgentSettingsSection";
 import AutostartSetting from "./AutostartSetting";
 import AvatarSetting from "./AvatarSetting";
 import BotSettings from "./BotSettings";
+import HarnessSettings from "./HarnessSettings";
 import NotifySettings from "./NotifySettings";
 import PushSettings from "./PushSettings";
 import SecuritySettings from "./SecuritySettings";
@@ -42,6 +43,13 @@ export default function MePanel() {
           ),
         },
         {
+          id: "harness",
+          label: "Harness 接入",
+          icon: () => <TerminalIcon size={18} />,
+          wide: true,
+          render: () => <HarnessSettings />,
+        },
+        {
           id: "bots",
           label: "机器人接入",
           icon: BotIcon,
@@ -53,7 +61,7 @@ export default function MePanel() {
         },
         {
           id: "agents",
-          label: "Agent 配置",
+          label: "内置 Agent",
           icon: () => <CpuIcon size={18} />,
           wide: true,
           render: () => <AgentSettingsSection />,

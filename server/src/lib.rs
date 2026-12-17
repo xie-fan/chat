@@ -179,6 +179,11 @@ pub async fn run() {
                     Ok(n) => tracing::info!(swept = n, "orphan acp attachments swept"),
                     Err(e) => tracing::error!(error = %e, "orphan acp attachment sweep failed"),
                 }
+                match api::harness::sweep_expired_harness_sessions(&pool, &files_dir).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(swept = n, "expired harness sessions swept"),
+                    Err(e) => tracing::error!(error = %e, "expired harness session sweep failed"),
+                }
             }
         });
     }

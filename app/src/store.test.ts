@@ -58,6 +58,10 @@ function msg(patch: Partial<MessageView> = {}): MessageView {
 function state(patch: Partial<AppState> = {}): AppState {
   return {
     me: null,
+    harnessSessions: [],
+    harnessLoaded: false,
+    activeHarnessSessionId: null,
+    harnessMessages: {},
     conversations: [
       {
         id: CONV,

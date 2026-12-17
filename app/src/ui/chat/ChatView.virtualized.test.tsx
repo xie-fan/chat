@@ -459,7 +459,6 @@ describe("ChatView virtualized timeline & isolated typing", () => {
                   onReedit={() => {}}
                   onOpenPreview={() => {}}
                   onOpenRecord={() => {}}
-                  onResolveApproval={async () => {}}
                   onCancelBrainRun={() => {}}
                   onOpenSupDrawer={() => {}}
                   onApplyStarterPrompt={() => {}}

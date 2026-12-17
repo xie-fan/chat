@@ -1,106 +1,188 @@
+//! Built-in native tools for the Host-First Built-in Agent (`DirectApiDriver`).
+//!
+//! 6 focused, self-contained tools (zero external CLI/ACP harness dependency):
+//! 1. `post_message`    — send chat reply (optionally attaching a local file)
+//! 2. `schedule_wakeup` — register a local `once` / `interval` / `cron` wakeup
+//! 3. `list_dir`        — list files and subdirectories on this host
+//! 4. `read_file`       — read a UTF-8 text file with optional line range
+//! 5. `write_file`      — write/create a UTF-8 text file on this host
+//! 6. `run_command`     — execute a shell command with timeout & process-tree cleanup
+
 use crate::cron::CronExpr;
 use crate::guardrails::{self, WakeupMessageState};
-use crate::store::{
-    agent_effective_supports_mcp, ApprovalRequest, HostStore, LocalAgent, ModelProfile,
-    PendingReply, Schedule, StagedAttachment, SubagentIdentity,
-};
+use crate::job_object::ProcessJobGuard;
+use crate::store::{HostStore, PendingReply, Schedule, StagedAttachment};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex},
-    time::Instant,
 };
-use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard};
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 pub const MAX_MESSAGE_CHUNKS: usize = 5;
-const MAX_OUTPUT_READS_PER_TURN: u32 = 24;
+const MAX_READ_BYTES: usize = 64 * 1024;
+const MAX_WRITE_BYTES: usize = 512 * 1024;
+const MAX_CMD_OUTPUT_BYTES: usize = 32 * 1024;
+const DEFAULT_CMD_TIMEOUT_SECS: u64 = 60;
+const MAX_CMD_TIMEOUT_SECS: u64 = 300;
 
-/// 结构化 AI 执行上下文（随消息或本机直连发信传入，用于确定性指定项目/身份/模型/思考/权限与引用消息）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AiContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_override: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_policy: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub referenced_message_ids: Vec<String>,
+pub const BUILTIN_TOOL_NAMES: &[&str] = &[
+    "post_message",
+    "schedule_wakeup",
+    "list_dir",
+    "read_file",
+    "write_file",
+    "run_command",
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct BlockedToolTracker {
+    max_blocked_tool_calls: u32,
+    consecutive_blocked: u32,
+    blocked_tools: Vec<String>,
 }
 
-impl AiContext {
-    pub fn from_json_opt(v: Option<&Value>) -> Option<Self> {
-        let raw = v?;
-        if raw.is_null() || !raw.is_object() {
-            return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedToolRecord {
+    pub count: u32,
+    pub max: u32,
+    pub reached_limit: bool,
+}
+
+impl BlockedToolTracker {
+    pub fn new(max_blocked_tool_calls: u32) -> Self {
+        Self {
+            max_blocked_tool_calls: max_blocked_tool_calls.max(1),
+            consecutive_blocked: 0,
+            blocked_tools: Vec::new(),
         }
-        let parsed: Self = serde_json::from_value(raw.clone()).ok()?;
-        parsed.sanitize()
     }
 
-    pub fn sanitize(self) -> Option<Self> {
-        let trim_opt = |v: Option<String>, max_len: usize| -> Option<String> {
-            v.map(|s| s.trim().chars().take(max_len).collect::<String>())
-                .filter(|s| !s.is_empty())
-        };
-        let permission_policy = trim_opt(self.permission_policy, 32)
-            .filter(|p| matches!(p.as_str(), "ask" | "auto_read" | "allow_all"));
-        let mut seen = std::collections::HashSet::new();
-        let referenced_message_ids: Vec<String> = self
-            .referenced_message_ids
-            .into_iter()
-            .filter_map(|id| {
-                let t = id.trim().to_string();
-                if t.is_empty() || t.len() > 64 || !seen.insert(t.clone()) {
-                    None
-                } else {
-                    Some(t)
+    pub fn record_allowed(&mut self) {
+        self.consecutive_blocked = 0;
+    }
+
+    pub fn record_blocked(&mut self, tool_label: impl Into<String>) -> BlockedToolRecord {
+        self.consecutive_blocked = self.consecutive_blocked.saturating_add(1);
+        self.blocked_tools.push(tool_label.into());
+        let max = self.max_blocked_tool_calls.max(1);
+        BlockedToolRecord {
+            count: self.consecutive_blocked,
+            max,
+            reached_limit: self.consecutive_blocked >= max,
+        }
+    }
+
+    pub fn into_blocked_tools(self) -> Vec<String> {
+        self.blocked_tools
+    }
+}
+
+pub fn builtin_tool_definitions(allow_local_tools: bool) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "name": "post_message",
+            "description": "向当前聊天会话发送消息（可选附带本机文件路径 file_path 上传为附件）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "要发送的消息正文" },
+                    "file_path": { "type": "string", "description": "可选：要随消息上传的本机文件路径" },
+                    "conversation_id": { "type": "string", "description": "可选：目标会话 ID（聊天触发时锁定当前会话）" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "schedule_wakeup",
+            "description": "安排本机定时巡检或定时提醒（支持 once / interval / cron）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "任务名称" },
+                    "schedule_kind": { "type": "string", "enum": ["once", "interval", "cron"] },
+                    "interval_secs": { "type": "integer", "description": "interval 模式的秒数（>=60）" },
+                    "cron_expr": { "type": "string", "description": "5 段 cron 表达式（如 '0 9 * * *'）" },
+                    "run_at": { "type": "string", "description": "once 模式的 RFC3339 触发时间" },
+                    "prompt": { "type": "string", "description": "触发时要执行的检查指令" },
+                    "max_runs": { "type": "integer", "description": "可选：最大执行次数" },
+                    "conversation_id": { "type": "string" }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            }
+        }),
+    ];
+
+    if allow_local_tools {
+        tools.extend([
+            json!({
+                "name": "list_dir",
+                "description": "列出本机指定目录中的文件与子目录（跳过敏感密钥目录）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "目标目录路径（支持 ~，空串默认用户主目录）" },
+                        "max_depth": { "type": "integer", "description": "递归深度，默认 1，最大 4" },
+                        "max_entries": { "type": "integer", "description": "最多返回条目数，默认 100，最大 300" }
+                    },
+                    "required": [],
+                    "additionalProperties": false
                 }
-            })
-            .take(20)
-            .collect();
-        let out = Self {
-            project_id: trim_opt(self.project_id, 128),
-            project_name: trim_opt(self.project_name, 128),
-            identity_id: trim_opt(self.identity_id, 128),
-            identity_name: trim_opt(self.identity_name, 128),
-            model_override: trim_opt(self.model_override, 128),
-            thinking_level: trim_opt(self.thinking_level, 32),
-            permission_policy,
-            referenced_message_ids,
-        };
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+            }),
+            json!({
+                "name": "read_file",
+                "description": "读取本机文本文件内容（支持指定起止行号，自动限制读取体积）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "文件路径（支持 ~）" },
+                        "start_line": { "type": "integer", "description": "起始行号（从 1 开始，可选）" },
+                        "end_line": { "type": "integer", "description": "结束行号（包含，可选）" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "write_file",
+                "description": "在本机创建或覆写 UTF-8 文本文件（拒绝写入敏感凭证路径）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "目标文件路径（支持 ~）" },
+                        "content": { "type": "string", "description": "完整文本内容（最大 512 KiB）" },
+                        "create_dirs": { "type": "boolean", "description": "父目录不存在时是否自动创建，默认 true" }
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "run_command",
+                "description": "在本机指定工作目录下执行 Shell 命令并返回 stdout/stderr 与退出码（带超时保护）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "要执行的 Shell 命令" },
+                        "cwd": { "type": "string", "description": "工作目录（可选，默认用户主目录）" },
+                        "timeout_secs": { "type": "integer", "description": "超时秒数，默认 60，最大 300" }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }
+            }),
+        ]);
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.project_id.is_none()
-            && self.project_name.is_none()
-            && self.identity_id.is_none()
-            && self.identity_name.is_none()
-            && self.model_override.is_none()
-            && self.thinking_level.is_none()
-            && self.permission_policy.is_none()
-            && self.referenced_message_ids.is_empty()
-    }
+    tools
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,25 +198,14 @@ pub struct ToolCallContext {
     pub host_id: String,
     #[serde(default)]
     pub attachments: Vec<StagedAttachment>,
-    #[serde(default)]
-    pub ai_context: Option<AiContext>,
 }
 
 impl ToolCallContext {
-    pub fn can_view_paths(&self) -> bool {
-        self.requester_host_role
-            .as_deref()
-            .is_some_and(|r| matches!(r, "owner" | "operator" | "viewer"))
-    }
-
     pub fn can_operate(&self) -> bool {
         self.requester_host_role
             .as_deref()
             .is_some_and(|r| matches!(r, "owner" | "operator"))
-            || matches!(
-                self.trigger_kind.as_str(),
-                "cron" | "subagent_done" | "approval_resolved" | "delegation"
-            )
+            || self.trigger_kind == "cron"
     }
 }
 
@@ -149,957 +220,296 @@ pub struct StepEvent {
     pub ts: i64,
 }
 
-pub trait SubagentRuntimeHooks: Send + Sync {
+pub trait ToolRuntimeHooks: Send + Sync {
     fn on_step(&self, s: StepEvent) -> BoxFuture<'static, ()>;
-    fn dispatch_subagent(
-        &self,
-        ctx: ToolCallContext,
-        args: Value,
-    ) -> BoxFuture<'static, Result<Value, String>>;
-    fn followup_subagent(
-        &self,
-        ctx: ToolCallContext,
-        run_id: String,
-        prompt: String,
-        model: Option<String>,
-        thinking_level: Option<String>,
-    ) -> BoxFuture<'static, Result<Value, String>>;
-    #[allow(clippy::too_many_arguments)]
-    fn followup_subagent_with_profile(
-        &self,
-        ctx: ToolCallContext,
-        run_id: String,
-        prompt: String,
-        profile_id: Option<String>,
-        profile_name: Option<String>,
-        no_fallback: bool,
-        model: Option<String>,
-        thinking_level: Option<String>,
-        media_args: Option<Value>,
-    ) -> BoxFuture<'static, Result<Value, String>> {
-        let _ = (profile_id, profile_name, no_fallback, media_args);
-        self.followup_subagent(ctx, run_id, prompt, model, thinking_level)
-    }
-    fn cancel_subagent(
-        &self,
-        ctx: ToolCallContext,
-        run_id: String,
-        reason: Option<String>,
-    ) -> BoxFuture<'static, Result<Value, String>>;
-    fn delegate_supervisor(
-        &self,
-        ctx: ToolCallContext,
-        args: Value,
-    ) -> BoxFuture<'static, Result<Value, String>>;
-    fn on_local_reply(&self, r: PendingReply) -> BoxFuture<'static, ()>;
-    fn on_approval_created(&self, a: ApprovalRequest) -> BoxFuture<'static, ()>;
-    fn on_worker_progress(
-        &self,
-        run_id: String,
-        kind: String,
-        summary: String,
-    ) -> BoxFuture<'static, ()>;
+    fn on_pending_reply(&self, reply: PendingReply) -> BoxFuture<'static, ()>;
 }
 
-pub struct NoopHooks;
-
-impl SubagentRuntimeHooks for NoopHooks {
-    fn on_step(&self, _: StepEvent) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
+pub fn split_message_chunks(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
-    fn dispatch_subagent(
-        &self,
-        _: ToolCallContext,
-        _: Value,
-    ) -> BoxFuture<'static, Result<Value, String>> {
-        Box::pin(async { Ok(json!({"status":"accepted"})) })
+    if trimmed.chars().count() <= MAX_MESSAGE_CHARS {
+        return vec![trimmed.to_string()];
     }
-    fn followup_subagent(
-        &self,
-        _: ToolCallContext,
-        _: String,
-        _: String,
-        _: Option<String>,
-        _: Option<String>,
-    ) -> BoxFuture<'static, Result<Value, String>> {
-        Box::pin(async { Ok(json!({"status":"accepted"})) })
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for para in trimmed.split("\n\n") {
+        let p_len = para.chars().count();
+        if cur_len > 0 && cur_len + 2 + p_len <= MAX_MESSAGE_CHARS {
+            cur.push_str("\n\n");
+            cur.push_str(para);
+            cur_len += 2 + p_len;
+        } else if p_len <= MAX_MESSAGE_CHARS {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+                if chunks.len() >= MAX_MESSAGE_CHUNKS {
+                    return chunks;
+                }
+            }
+            cur.push_str(para);
+            cur_len = p_len;
+        } else {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+                cur_len = 0;
+                if chunks.len() >= MAX_MESSAGE_CHUNKS {
+                    return chunks;
+                }
+            }
+            let mut slice = String::new();
+            let mut count = 0usize;
+            for ch in para.chars() {
+                slice.push(ch);
+                count += 1;
+                if count >= MAX_MESSAGE_CHARS {
+                    chunks.push(std::mem::take(&mut slice));
+                    count = 0;
+                    if chunks.len() >= MAX_MESSAGE_CHUNKS {
+                        return chunks;
+                    }
+                }
+            }
+            if !slice.is_empty() {
+                cur = slice;
+                cur_len = count;
+            }
+        }
     }
-    fn cancel_subagent(
-        &self,
-        _: ToolCallContext,
-        _: String,
-        _: Option<String>,
-    ) -> BoxFuture<'static, Result<Value, String>> {
-        Box::pin(async { Ok(json!({"status":"accepted"})) })
+    if !cur.is_empty() && chunks.len() < MAX_MESSAGE_CHUNKS {
+        chunks.push(cur);
     }
-    fn delegate_supervisor(
-        &self,
-        _: ToolCallContext,
-        _: Value,
-    ) -> BoxFuture<'static, Result<Value, String>> {
-        Box::pin(async { Ok(json!({"status":"accepted"})) })
-    }
-    fn on_local_reply(&self, _: PendingReply) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
-    }
-    fn on_approval_created(&self, _: ApprovalRequest) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
-    }
-    fn on_worker_progress(&self, _: String, _: String, _: String) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
-    }
+    chunks
 }
 
-/// 同目录写模式串行互斥锁（ADR-003 开关 2：默认同目录串行锁，worktree 显式 opt-in）。
-#[derive(Clone, Default)]
-pub struct DirWriteLocks {
-    locks: Arc<Mutex<HashMap<PathBuf, Arc<TokioMutex<()>>>>>,
-}
-
-impl DirWriteLocks {
-    pub async fn acquire(&self, p: impl AsRef<Path>) -> Result<OwnedMutexGuard<()>, String> {
-        let normalized = crate::permission::resolve_path(p.as_ref())
-            .unwrap_or_else(|| p.as_ref().to_path_buf());
-        let key = PathBuf::from(normalized.to_string_lossy().to_ascii_lowercase());
-        let lock = {
-            let mut m = self
-                .locks
-                .lock()
-                .map_err(|_| "dir write lock poisoned".to_string())?;
-            m.entry(key)
-                .or_insert_with(|| Arc::new(TokioMutex::new(())))
-                .clone()
-        };
-        Ok(lock.lock_owned().await)
-    }
-}
-
-#[derive(Clone)]
-struct OutputPollState {
-    count: u32,
-    last_after_seq: Option<i64>,
-    last_at: Instant,
-}
-
-/// 只读能力切片：`list_capabilities` / `find_projects` / `get_subagent` / `read_subagent_output` / `read_subagent_diff`
-#[derive(Clone)]
-pub struct ReadOnlyCapability {
-    store: Arc<HostStore>,
-    polls: Arc<Mutex<HashMap<(String, String), OutputPollState>>>,
-}
-
-/// 执行能力切片：`dispatch_subagent` / `followup_subagent` / `cancel_subagent` / `schedule_wakeup` / `delegate_supervisor`
-#[derive(Clone)]
-pub struct ExecutionCapability {
-    store: Arc<HostStore>,
-    hooks: Arc<dyn SubagentRuntimeHooks>,
-    runs: Arc<Mutex<HashMap<String, Vec<String>>>>,
-}
-
-/// 消息与审批能力切片：`post_message` / `request_approval` / `report_progress`
-#[derive(Clone)]
-pub struct MessagingCapability {
-    store: Arc<HostStore>,
-    hooks: Arc<dyn SubagentRuntimeHooks>,
-    posted: Arc<Mutex<HashMap<String, WakeupMessageState>>>,
-}
-
-#[derive(Clone)]
 pub struct LocalToolExecutor {
-    pub store: Arc<HostStore>,
-    pub hooks: Arc<dyn SubagentRuntimeHooks>,
-    pub dir_write_locks: DirWriteLocks,
-    pub read_only: ReadOnlyCapability,
-    pub execution: ExecutionCapability,
-    pub messaging: MessagingCapability,
+    store: Arc<HostStore>,
+    hooks: Arc<dyn ToolRuntimeHooks>,
+    wakeup_msgs: Arc<Mutex<HashMap<String, WakeupMessageState>>>,
 }
 
 impl LocalToolExecutor {
-    pub fn new(store: Arc<HostStore>, hooks: Arc<dyn SubagentRuntimeHooks>) -> Self {
-        let read_only = ReadOnlyCapability {
-            store: store.clone(),
-            polls: Default::default(),
-        };
-        let execution = ExecutionCapability {
-            store: store.clone(),
-            hooks: hooks.clone(),
-            runs: Default::default(),
-        };
-        let messaging = MessagingCapability {
-            store: store.clone(),
-            hooks: hooks.clone(),
-            posted: Default::default(),
-        };
+    pub fn new(store: Arc<HostStore>, hooks: Arc<dyn ToolRuntimeHooks>) -> Self {
         Self {
             store,
             hooks,
-            dir_write_locks: Default::default(),
-            read_only,
-            execution,
-            messaging,
+            wakeup_msgs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn posted_to_source_conv(&self, brain_run_id: &str) -> bool {
-        self.messaging
-            .posted
+    pub fn wakeup_message_state(&self, brain_run_id: &str) -> WakeupMessageState {
+        self.wakeup_msgs
             .lock()
-            .ok()
-            .and_then(|m| m.get(brain_run_id).map(|s| s.posted_to_source))
-            .unwrap_or(false)
-    }
-
-    pub fn dispatched_run_ids(&self, brain_run_id: &str) -> Vec<String> {
-        self.execution
-            .runs
-            .lock()
-            .ok()
-            .and_then(|m| m.get(brain_run_id).cloned())
+            .unwrap()
+            .get(brain_run_id)
+            .copied()
             .unwrap_or_default()
     }
 
-    pub fn record_dispatched_run_id(&self, brain_run_id: &str, run_id: String) {
-        if let Ok(mut m) = self.execution.runs.lock() {
-            let entry = m.entry(brain_run_id.to_string()).or_default();
-            if !entry.contains(&run_id) {
-                entry.push(run_id);
-            }
+    pub fn clear_wakeup_state(&self, brain_run_id: &str) {
+        self.wakeup_msgs.lock().unwrap().remove(brain_run_id);
+    }
+
+    fn require_local_tools_enabled(&self, ctx: &ToolCallContext) -> Result<(), (u16, Value)> {
+        guardrails::require_operator(ctx)?;
+        let cfg = self.store.config().unwrap_or_default();
+        if !cfg.allow_local_tools {
+            return Err((
+                403,
+                json!({ "error": "本机原生工具已在主管设置中关闭（allow_local_tools = false）" }),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn execute(&self, ctx: &ToolCallContext, tool_name: &str, args: Value) -> (u16, Value) {
+        let now_ms = Utc::now().timestamp_millis();
+        self.hooks
+            .on_step(StepEvent {
+                conversation_id: ctx.conversation_id.clone(),
+                brain_run_id: ctx.brain_run_id.clone(),
+                phase: "tool".into(),
+                label: format!("调用 {tool_name}"),
+                detail: summarize_tool_args(tool_name, &args),
+                is_error: false,
+                ts: now_ms,
+            })
+            .await;
+
+        let res = match tool_name {
+            "post_message" => self.tool_post_message(ctx, args).await,
+            "schedule_wakeup" => self.tool_schedule_wakeup(ctx, args),
+            "list_dir" => self.tool_list_dir(ctx, args),
+            "read_file" => self.tool_read_file(ctx, args),
+            "write_file" => self.tool_write_file(ctx, args),
+            "run_command" => self.tool_run_command(ctx, args).await,
+            _ => Err((400, json!({ "error": format!("未知工具：{tool_name}") }))),
+        };
+        match res {
+            Ok(v) => (200, v),
+            Err((code, v)) => (code, v),
         }
     }
 
-    pub async fn handle_http(
+    async fn tool_post_message(
         &self,
         ctx: &ToolCallContext,
-        _method: &str,
-        path: &str,
-        body: Value,
-    ) -> (u16, Value) {
-        let slug = path
-            .strip_prefix("/v1/supervisor-tools/")
-            .unwrap_or(path)
-            .trim_matches('/');
-
-        if let Some((phase, label, detail)) = step_meta_for_tool(slug, &body) {
-            self.hooks
-                .on_step(StepEvent {
-                    conversation_id: ctx.conversation_id.clone(),
-                    brain_run_id: ctx.brain_run_id.clone(),
-                    phase: phase.to_string(),
-                    label,
-                    detail,
-                    is_error: false,
-                    ts: Utc::now().timestamp_millis(),
-                })
-                .await;
-        }
-
-        match slug {
-            "list-capabilities" => self.read_only.list_capabilities(ctx),
-            "list-identities" => self.read_only.list_identities(ctx, &body),
-            "find-projects" => self.read_only.find_projects(ctx, &body),
-            "get-subagent" => self.read_only.get_subagent(ctx, &body),
-            "read-subagent-output" => self.read_only.read_subagent_output(ctx, &body),
-            "read-subagent-diff" => self.read_only.read_subagent_diff(ctx, &body),
-            "dispatch-subagent" => self.execution.dispatch_subagent(ctx, body).await,
-            "followup-subagent" => self.execution.followup_subagent(ctx, body).await,
-            "cancel-subagent" => self.execution.cancel_subagent(ctx, body).await,
-            "schedule-wakeup" => self.execution.schedule_wakeup(ctx, &body),
-            "delegate-supervisor" => self.execution.delegate_supervisor(ctx, body).await,
-            "post-message" => self.messaging.post_message(ctx, &body).await,
-            "request-approval" => self.messaging.request_approval(ctx, &body).await,
-            "report-progress" => self.messaging.report_progress(&body).await,
-            _ => (404, json!({ "error": format!("未知或已移除的工具：{slug}") })),
-        }
-    }
-}
-
-fn step_meta_for_tool(slug: &str, body: &Value) -> Option<(&'static str, String, Option<String>)> {
-    match slug {
-        "list-capabilities" => Some(("tool", "读取主机能力".into(), None)),
-        "list-identities" => Some(("tool", "查询子代理身份与档位".into(), None)),
-        "find-projects" => {
-            let q = body
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            Some(("tool", "查找项目".into(), q))
-        }
-        "dispatch-subagent" => {
-            let who = body
-                .get("identity_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("子代理");
-            let detail = body
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            Some(("dispatch", format!("调用 {who}"), detail))
-        }
-        "followup-subagent" => Some(("dispatch", "追问子代理".into(), None)),
-        "get-subagent" | "read-subagent-output" | "read-subagent-diff" => {
-            Some(("tool", "查看子代理输出".into(), None))
-        }
-        "cancel-subagent" => Some(("tool", "取消子代理".into(), None)),
-        "post-message" => Some(("reply", "整理并发送回答".into(), None)),
-        "request-approval" => {
-            let title = body
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            Some(("approval", "请求权限审批".into(), title))
-        }
-        "schedule-wakeup" => Some(("tool", "安排定时唤醒".into(), None)),
-        "delegate-supervisor" => {
-            let target = body
-                .get("target_supervisor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            Some(("dispatch", "委派其他主管".into(), target))
-        }
-        _ => None,
-    }
-}
-
-fn idempotency_key(brain_run_id: &str, tool_name: &str, explicit: Option<&str>, payload: &Value) -> String {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("{brain_run_id}:{tool_name}:key:{raw}");
-    }
-    let mut h = Sha256::new();
-    h.update(brain_run_id.as_bytes());
-    h.update(b":");
-    h.update(tool_name.as_bytes());
-    h.update(b":");
-    h.update(canonical_json_string(payload).as_bytes());
-    format!("{brain_run_id}:{tool_name}:{}", hex::encode(h.finalize()))
-}
-
-fn canonical_json_string(v: &Value) -> String {
-    match v {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let items: Vec<String> = keys
-                .into_iter()
-                .map(|k| format!("{}:{}", json!(k), canonical_json_string(&map[k])))
-                .collect();
-            format!("{{{}}}", items.join(","))
-        }
-        Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(canonical_json_string).collect();
-            format!("[{}]", items.join(","))
-        }
-        _ => serde_json::to_string(v).unwrap_or_default(),
-    }
-}
-
-fn extract_run_id(body: &Value) -> Option<String> {
-    body.get("run_id")
-        .or_else(|| body.get("task_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-/// 统一的只读身份与模型档位视图序列化（`list_identities`、`list_capabilities` 共享，绝不暴露 `cmd`/`env`/`system_prompt`/MCP 凭据）。
-pub fn serialize_identity_view(
-    store: &HostStore,
-    ident: &SubagentIdentity,
-    profiles_by_id: &HashMap<String, ModelProfile>,
-    agents_by_id: &HashMap<String, LocalAgent>,
-) -> Value {
-    let resolved = store.resolve_identity_profiles(ident, profiles_by_id, agents_by_id);
-    let primary = resolved.first();
-    let profile_items: Vec<Value> = resolved
-        .iter()
-        .map(|p| {
-            json!({
-                "order": p.order,
-                "profile_id": p.profile_id,
-                "profile_name": p.profile_name,
-                "agent_id": p.agent_id,
-                "agent_name": p.agent_name,
-                "agent_preset": p.agent_preset,
-                "supports_mcp": p.supports_mcp,
-                "model": p.model,
-                "thinking_level": p.thinking_level,
-                "preference": p.preference,
-                "missing_profile": p.missing_profile,
-                "missing_agent": p.missing_agent,
-            })
-        })
-        .collect();
-    json!({
-        "id": ident.id,
-        "name": ident.name,
-        "description": ident.description,
-        "permission_policy": ident.permission_policy,
-        "mode": ident.mode,
-        "use_worktree": ident.use_worktree,
-        "custom_mcp_count": ident.custom_mcp_servers.len(),
-        "profiles": profile_items,
-        // 兼容字段（镜像主档摘要）
-        "agent_id": primary.map(|p| p.agent_id.clone()).filter(|s| !s.is_empty()).or_else(|| ident.agent_id.clone()),
-        "agent_name": primary.and_then(|p| p.agent_name.clone()),
-        "agent_preset": primary.and_then(|p| p.agent_preset.clone()),
-        "model": primary.map(|p| p.model.clone()).unwrap_or_else(|| ident.model.clone()),
-        "thinking_level": primary.map(|p| p.thinking_level.clone()).unwrap_or_else(|| ident.thinking_level.clone()),
-    })
-}
-
-pub fn serialize_model_profile_view(
-    prof: &ModelProfile,
-    agents_by_id: &HashMap<String, LocalAgent>,
-) -> Value {
-    let ag = agents_by_id.get(&prof.agent_id);
-    json!({
-        "id": prof.id,
-        "name": prof.name,
-        "description": prof.description,
-        "agent_id": prof.agent_id,
-        "agent_name": ag.map(|a| a.name.clone()),
-        "agent_preset": ag.map(|a| a.preset.clone()),
-        "supports_mcp": ag.is_some_and(agent_effective_supports_mcp),
-        "model": if prof.model.trim().is_empty() {
-            ag.and_then(|a| a.default_model.clone()).unwrap_or_default()
-        } else {
-            prof.model.clone()
-        },
-        "thinking_level": prof.thinking_level,
-        "missing_agent": ag.is_none(),
-    })
-}
-
-impl ReadOnlyCapability {
-    /// 实时查询本机子代理身份及其按主备优先级绑定的模型档位与偏好描述。
-    /// 非 `viewer`/`operator`/`owner` 直接返回 403，避免泄露主机模型与策略配置。
-    pub fn list_identities(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if !ctx.can_view_paths() {
-            return (
-                403,
-                json!({ "error": "当前用户缺少主机查看权限（需 viewer/operator/owner）" }),
-            );
-        }
-        let ver = self.store.config_version();
-        let agents = match self.store.list_agents() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let profiles = match self.store.list_model_profiles() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let mut identities = match self.store.list_identities() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let req_iid = body
-            .get("identity_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(iid) = req_iid {
-            identities.retain(|x| x.id == iid);
-        }
-        let req_iname = body
-            .get("identity_name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(iname) = req_iname {
-            identities.retain(|x| x.name.trim().eq_ignore_ascii_case(iname));
-        }
-        let is_filtered = req_iid.is_some() || req_iname.is_some();
-        let agents_by_id: HashMap<String, LocalAgent> =
-            agents.into_iter().map(|a| (a.id.clone(), a)).collect();
-        let profiles_by_id: HashMap<String, ModelProfile> =
-            profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
-        let safe_identities: Vec<Value> = identities
-            .iter()
-            .map(|i| serialize_identity_view(&self.store, i, &profiles_by_id, &agents_by_id))
-            .collect();
-        let safe_profiles: Vec<Value> = profiles
-            .iter()
-            .map(|p| serialize_model_profile_view(p, &agents_by_id))
-            .collect();
-        // 仅在返回完整身份列表时推进整个会话的已读配置版本，避免按单身份过滤（甚至未命中）掩盖其他身份的过期提示。
-        if !is_filtered {
-            self.store.record_identities_seen(&ctx.conversation_id, ver);
-        }
-        (
-            200,
-            json!({
-                "config_version": ver,
-                "identities": safe_identities,
-                "profiles": safe_profiles,
-                "routing_note": "每个身份仅允许使用其自身 `profiles` 列表内绑定的档位；未传 profile_id/profile_name 时按 order 从上到下自动主备回退；指定某档位失败时默认按剩余档位顺序回退（除非 no_fallback=true）。",
-            }),
-        )
-    }
-
-    pub fn list_capabilities(&self, ctx: &ToolCallContext) -> (u16, Value) {
-        let can_view = ctx.can_view_paths();
-        let ver = self.store.config_version();
-        let agents = match self.store.list_agents() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let profiles = match self.store.list_model_profiles() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let identities = match self.store.list_identities() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let projects = match self.store.list_projects() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let scan_roots = match self.store.list_scan_roots() {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let active_runs = self
-            .store
-            .list_active_subagent_runs(Some(&ctx.conversation_id))
-            .unwrap_or_default();
-        let cfg = self.store.config().unwrap_or_default();
-
-        // 安全边界：绝不暴露 agent.cmd / agent.env 或宿主进程环境变量；非 viewer 统一脱敏。
-        let (safe_agents, safe_profiles, safe_identities) = if can_view {
-            let agents_by_id: HashMap<String, LocalAgent> =
-                agents.iter().map(|a| (a.id.clone(), a.clone())).collect();
-            let profiles_by_id: HashMap<String, ModelProfile> =
-                profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
-            let sa: Vec<Value> = agents
-                .into_iter()
-                .map(|a| {
-                    let eff_mcp = agent_effective_supports_mcp(&a);
-                    json!({
-                        "id": a.id,
-                        "preset": a.preset,
-                        "name": a.name,
-                        "default_model": a.default_model,
-                        "model_options": a.model_options,
-                        "supports_mcp": eff_mcp,
-                        "supports_supervisor": a.supports_supervisor,
-                    })
-                })
-                .collect();
-            let sp: Vec<Value> = profiles
-                .iter()
-                .map(|p| serialize_model_profile_view(p, &agents_by_id))
-                .collect();
-            let si: Vec<Value> = identities
-                .iter()
-                .map(|i| serialize_identity_view(&self.store, i, &profiles_by_id, &agents_by_id))
-                .collect();
-            self.store.record_identities_seen(&ctx.conversation_id, ver);
-            (sa, sp, si)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-
-        let safe_projects: Vec<Value> = projects
-            .into_iter()
-            .map(|p| {
-                json!({
-                    "id": p.id,
-                    "name": p.name,
-                    "path": if can_view { p.path } else { "[redacted]".into() },
-                    "description": p.description,
-                    "is_favorite": p.is_favorite,
-                })
-            })
-            .collect();
-
-        let safe_roots: Vec<Value> = scan_roots
-            .into_iter()
-            .map(|r| {
-                json!({
-                    "id": r.id,
-                    "label": r.label,
-                    "path": if can_view { r.path } else { "[redacted]".into() },
-                })
-            })
-            .collect();
-
-        let safe_active: Vec<Value> = active_runs
-            .into_iter()
-            .map(|r| {
-                json!({
-                    "run_id": r.id,
-                    "identity_name": if can_view { r.identity_name } else { String::new() },
-                    "profile_name": if can_view { r.profile_name } else { String::new() },
-                    "project_name": if can_view { r.project_name } else { "[redacted]".into() },
-                    "title": r.title,
-                    "status": r.status,
-                    "mode": r.mode,
-                    "model": if can_view { r.model } else { String::new() },
-                    "thinking_actual": if can_view { r.thinking_actual } else { String::new() },
-                    "started_at": r.started_at,
-                })
-            })
-            .collect();
-
-        (
-            200,
-            json!({
-                "config_version": ver,
-                "agents": safe_agents,
-                "profiles": safe_profiles,
-                "identities": safe_identities,
-                "projects": safe_projects,
-                "scan_roots": safe_roots,
-                "active_subagents": safe_active,
-                "max_parallel_subagents": cfg.max_parallel_subagents,
-                "requester_can_operate": ctx.can_operate(),
-            }),
-        )
-    }
-
-    pub fn find_projects(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        let query = body.get("query").and_then(Value::as_str).unwrap_or("");
-        let allow_scan_roots = body
-            .get("allow_scan_roots")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        match crate::security::find_projects(&self.store, query, allow_scan_roots) {
-            Ok(mut items) => {
-                if !ctx.can_view_paths() {
-                    for item in &mut items {
-                        item.path = "[redacted]".into();
-                    }
-                }
-                (200, json!({ "projects": items, "count": items.len() }))
-            }
-            Err(e) => (500, json!({ "error": e })),
-        }
-    }
-
-    pub fn get_subagent(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if !ctx.can_view_paths() {
-            return (403, json!({ "error": "当前用户缺少主机查看权限（需 viewer 及以上）" }));
-        }
-        let Some(run_id) = extract_run_id(body) else {
-            return (400, json!({ "error": "缺少 run_id" }));
-        };
-        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
-            Ok(Some(run)) => (200, json!(run)),
-            Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
-            Err(e) => (500, json!({ "error": e })),
-        }
-    }
-
-    pub fn read_subagent_output(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if !ctx.can_view_paths() {
-            return (403, json!({ "error": "当前用户缺少主机查看权限（需 viewer 及以上）" }));
-        }
-        let Some(run_id) = extract_run_id(body) else {
-            return (400, json!({ "error": "缺少 run_id" }));
-        };
-        let after_seq = body.get("after_seq").and_then(Value::as_i64);
-        let limit = body
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(40)
-            .clamp(1, 200) as usize;
-
-        // 轻量防忙等限频：同一 brain_run 对同一 subagent 过度轮询时返回 429，提示等待完成事件唤醒。
-        if let Ok(mut polls) = self.polls.lock() {
-            let key = (ctx.brain_run_id.clone(), run_id.clone());
-            let now = Instant::now();
-            let entry = polls.entry(key).or_insert(OutputPollState {
-                count: 0,
-                last_after_seq: None,
-                last_at: now - std::time::Duration::from_secs(10),
-            });
-            entry.count += 1;
-            let same_cursor_burst = entry.count > 1
-                && entry.last_after_seq == after_seq
-                && now.duration_since(entry.last_at) < std::time::Duration::from_millis(800);
-            entry.last_after_seq = after_seq;
-            entry.last_at = now;
-            if entry.count > MAX_OUTPUT_READS_PER_TURN || same_cursor_burst {
-                return (
-                    429,
-                    json!({
-                        "error": "rate_limited",
-                        "message": "轮询子代理输出过于频繁；子代理完成后会自动唤醒主管，请先回复用户或等待。"
-                    }),
-                );
-            }
-        }
-
-        let run = match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                return (404, json!({ "error": format!("未找到子代理：{run_id}") }))
-            }
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let turns = match self.store.list_subagent_turns(&run_id, after_seq, limit) {
-            Ok(t) => t,
-            Err(e) => return (500, json!({ "error": e })),
-        };
-        let last_seq = turns.last().map(|t| t.seq).or(after_seq).unwrap_or(0);
-        (
-            200,
-            json!({
-                "run_id": run.id,
-                "status": run.status,
-                "summary": run.summary,
-                "error_text": run.error_text,
-                "thinking_requested": run.thinking_requested,
-                "thinking_actual": run.thinking_actual,
-                "last_seq": last_seq,
-                "turns": turns,
-            }),
-        )
-    }
-
-    pub fn read_subagent_diff(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if !ctx.can_view_paths() {
-            return (403, json!({ "error": "当前用户缺少主机查看权限（需 viewer 及以上）" }));
-        }
-        let Some(run_id) = extract_run_id(body) else {
-            return (400, json!({ "error": "缺少 run_id" }));
-        };
-        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
-            Ok(Some(run)) => (
-                200,
-                json!({
-                    "run_id": run.id,
-                    "status": run.status,
-                    "project_name": run.project_name,
-                    "cwd": run.cwd,
-                    "use_worktree": run.use_worktree,
-                    "worktree_branch": run.worktree_branch,
-                    "baseline_commit": run.baseline_commit,
-                    "diff": run.diff,
-                }),
-            ),
-            Ok(None) => (404, json!({ "error": format!("未找到子代理：{run_id}") })),
-            Err(e) => (500, json!({ "error": e })),
-        }
-    }
-}
-
-impl ExecutionCapability {
-    pub async fn dispatch_subagent(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if let Err(err) = guardrails::require_operator(ctx) {
-            return err;
-        }
-        let prompt = body
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if prompt.is_empty() {
-            return (400, json!({ "error": "dispatch_subagent 缺少 prompt" }));
-        }
-        let key = idempotency_key(
-            &ctx.brain_run_id,
-            "dispatch_subagent",
-            body.get("idempotency_key").and_then(Value::as_str),
-            &body,
-        );
-        if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
-            if let Some(rid) = cached.get("run_id").and_then(Value::as_str) {
-                self.record_run(&ctx.brain_run_id, rid.to_string());
-            }
-            return (200, cached);
-        }
-
-        let cfg = self.store.config().unwrap_or_default();
-        let active_count = self
-            .store
-            .list_active_subagent_runs(None)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        if cfg.max_parallel_subagents > 0 && active_count >= cfg.max_parallel_subagents as usize {
-            return (
-                409,
-                json!({
-                    "error": "max_parallel_subagents_reached",
-                    "message": format!("当前已有 {active_count} 个运行中的子代理，已达上限 {}", cfg.max_parallel_subagents),
-                }),
-            );
-        }
-
-        match self.hooks.dispatch_subagent(ctx.clone(), body).await {
-            Ok(resp) => {
-                if let Some(rid) = resp.get("run_id").and_then(Value::as_str) {
-                    self.record_run(&ctx.brain_run_id, rid.to_string());
-                }
-                let _ = self
-                    .store
-                    .put_tool_idempotency(&key, &ctx.brain_run_id, "dispatch_subagent", &resp);
-                (200, resp)
-            }
-            Err(e) => (400, json!({ "error": e })),
-        }
-    }
-
-    pub async fn followup_subagent(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if let Err(err) = guardrails::require_operator(ctx) {
-            return err;
-        }
-        let Some(run_id) = extract_run_id(&body) else {
-            return (400, json!({ "error": "缺少 run_id" }));
-        };
-        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
-            Ok(Some(_)) => {}
-            Ok(None) => return (404, json!({ "error": format!("未找到子代理：{run_id}") })),
-            Err(e) => return (500, json!({ "error": e })),
-        }
-        let prompt = body
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if prompt.is_empty() {
-            return (400, json!({ "error": "followup_subagent 缺少 prompt" }));
-        }
-        let profile_id = body
-            .get("profile_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let profile_name = body
-            .get("profile_name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let no_fallback = body
-            .get("no_fallback")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let thinking = body
-            .get("thinking_level")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let key = idempotency_key(&ctx.brain_run_id, "followup_subagent", None, &body);
-        if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
-            return (200, cached);
-        }
-
-        match self
-            .hooks
-            .followup_subagent_with_profile(
-                ctx.clone(),
-                run_id.clone(),
-                prompt,
-                profile_id,
-                profile_name,
-                no_fallback,
-                model,
-                thinking,
-                Some(body),
-            )
-            .await
-        {
-            Ok(resp) => {
-                self.record_run(&ctx.brain_run_id, run_id);
-                let _ = self
-                    .store
-                    .put_tool_idempotency(&key, &ctx.brain_run_id, "followup_subagent", &resp);
-                (200, resp)
-            }
-            Err(e) => (400, json!({ "error": e })),
-        }
-    }
-
-    pub async fn cancel_subagent(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if let Err(err) = guardrails::require_operator(ctx) {
-            return err;
-        }
-        let Some(run_id) = extract_run_id(&body) else {
-            return (400, json!({ "error": "缺少 run_id" }));
-        };
-        match guardrails::load_scoped_subagent_run(&self.store, ctx, &run_id) {
-            Ok(Some(_)) => {}
-            Ok(None) => return (404, json!({ "error": format!("未找到子代理：{run_id}") })),
-            Err(e) => return (500, json!({ "error": e })),
-        }
-        let reason = body
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        match self.hooks.cancel_subagent(ctx.clone(), run_id, reason).await {
-            Ok(resp) => (200, resp),
-            Err(e) => (400, json!({ "error": e })),
-        }
-    }
-
-    pub fn schedule_wakeup(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if let Err(err) = guardrails::require_operator(ctx) {
-            return err;
-        }
-        let prompt = body
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if prompt.is_empty() {
-            return (400, json!({ "error": "schedule_wakeup 缺少 prompt" }));
-        }
-        let conv_id = body
+        args: Value,
+    ) -> Result<Value, (u16, Value)> {
+        let target_conv = args
             .get("conversation_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&ctx.conversation_id)
             .to_string();
-        if let Err(err) =
-            guardrails::validate_target_conversation(&self.store, ctx, &conv_id, "schedule_wakeup")
-        {
-            return err;
-        }
-        let key = idempotency_key(&ctx.brain_run_id, "schedule_wakeup", None, body);
-        if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
-            return (200, cached);
+        guardrails::validate_target_conversation(&self.store, ctx, &target_conv, "post_message")?;
+
+        let text = args
+            .get("content")
+            .or_else(|| args.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let file_path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let staged_file = if let Some(fp) = file_path {
+            self.require_local_tools_enabled(ctx)?;
+            let canon = crate::media::validate_outbound_file_path(fp)
+                .map_err(|e| (400, json!({ "error": e })))?;
+            let bytes =
+                std::fs::read(&canon).map_err(|e| (400, json!({ "error": format!("读取附件失败：{e}") })))?;
+            let fname = canon
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment");
+            let staged = crate::media::stage_bytes(&self.store.data_dir, fname, None, &bytes)
+                .map_err(|e| (400, json!({ "error": e })))?;
+            Some(staged)
+        } else {
+            None
+        };
+
+        if text.is_empty() && staged_file.is_none() {
+            return Err((400, json!({ "error": "content 和 file_path 不能同时为空" })));
         }
 
-        let now = Utc::now();
-        if let Err(err) = guardrails::check_active_schedule_cap(&self.store, now) {
-            return err;
+        let chunks = if text.is_empty() {
+            vec![String::new()]
+        } else {
+            split_message_chunks(&text)
+        };
+        guardrails::reserve_wakeup_message_slot(
+            &self.wakeup_msgs,
+            &ctx.brain_run_id,
+            chunks.len() as u32,
+        )?;
+
+        let mut sent_ids = Vec::new();
+        let ts = Utc::now().to_rfc3339();
+        let initial_status = if ctx.source_server_msg_id.is_some()
+            || ctx.source_client_msg_id.is_empty()
+            || target_conv != ctx.conversation_id
+        {
+            "ready"
+        } else {
+            "waiting_echo"
+        };
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let att = if idx == 0 { staged_file.as_ref() } else { None };
+            let reply = PendingReply {
+                id: Uuid::new_v4().to_string(),
+                conversation_id: target_conv.clone(),
+                source_client_msg_id: ctx.source_client_msg_id.clone(),
+                reply_to_server_msg_id: if target_conv == ctx.conversation_id {
+                    ctx.source_server_msg_id.clone()
+                } else {
+                    None
+                },
+                reply_client_msg_id: Uuid::new_v4().to_string(),
+                content: chunk.clone(),
+                attachment_path: att.map(|a| a.local_path.clone()),
+                attachment_name: att.map(|a| a.file_name.clone()),
+                attachment_mime: att.map(|a| a.mime.clone()),
+                status: initial_status.to_string(),
+                error_text: None,
+                attempts: 0,
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+            };
+            self.store
+                .insert_pending_reply(&reply)
+                .map_err(|e| (500, json!({ "error": e })))?;
+            sent_ids.push(reply.reply_client_msg_id.clone());
+            self.hooks.on_pending_reply(reply).await;
         }
-        let kind = body
+
+        guardrails::commit_wakeup_message_slot(
+            &self.wakeup_msgs,
+            &ctx.brain_run_id,
+            chunks.len() as u32,
+            target_conv == ctx.conversation_id,
+        );
+
+        Ok(json!({
+            "ok": true,
+            "conversation_id": target_conv,
+            "chunks": chunks.len(),
+            "reply_client_msg_ids": sent_ids,
+        }))
+    }
+
+    fn tool_schedule_wakeup(
+        &self,
+        ctx: &ToolCallContext,
+        args: Value,
+    ) -> Result<Value, (u16, Value)> {
+        guardrails::require_operator(ctx)?;
+        let target_conv = args
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.conversation_id)
+            .to_string();
+        guardrails::validate_target_conversation(
+            &self.store,
+            ctx,
+            &target_conv,
+            "schedule_wakeup",
+        )?;
+
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, json!({ "error": "prompt 不能为空" })))?
+            .to_string();
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("定时巡检")
+            .to_string();
+        let kind = args
             .get("schedule_kind")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                if body.get("cron_expr").and_then(Value::as_str).is_some() {
+                if args.get("cron_expr").and_then(Value::as_str).is_some() {
                     "cron"
-                } else if body.get("interval_secs").and_then(Value::as_i64).is_some() {
+                } else if args.get("interval_secs").and_then(Value::as_i64).is_some() {
                     "interval"
                 } else {
                     "once"
@@ -1107,1686 +517,537 @@ impl ExecutionCapability {
             })
             .to_string();
 
+        let now = Utc::now();
         let (interval_secs, cron_expr, next_run_at) = match kind.as_str() {
             "once" => {
-                let raw = body
+                let raw = args
                     .get("run_at")
-                    .or_else(|| body.get("at"))
+                    .or_else(|| args.get("at"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .unwrap_or("");
-                let dt = if raw.is_empty() {
-                    if let Some(secs) = body.get("interval_secs").and_then(Value::as_i64) {
-                        let valid = match guardrails::validate_schedule_interval_secs(secs) {
-                            Ok(s) => s,
-                            Err(err) => return err,
-                        };
-                        now + Duration::seconds(valid)
-                    } else {
-                        return (400, json!({ "error": "once 定时任务需要 RFC3339 格式的 run_at" }));
-                    }
-                } else {
-                    match DateTime::parse_from_rfc3339(raw) {
-                        Ok(parsed) => parsed.with_timezone(&Utc),
-                        Err(_) => return (400, json!({ "error": "run_at 必须是合法 RFC3339 时间" })),
-                    }
+                    .filter(|s| !s.is_empty());
+                let dt = match raw {
+                    Some(s) => DateTime::parse_from_rfc3339(s)
+                        .map_err(|_| (400, json!({ "error": "run_at 需为有效的 RFC3339 时间" })))?
+                        .with_timezone(&Utc),
+                    None => now + Duration::minutes(5),
                 };
-                (None, None, dt)
+                (None, None, dt.to_rfc3339())
             }
             "interval" => {
-                let Some(raw_secs) = body.get("interval_secs").and_then(Value::as_i64) else {
-                    return (
-                        400,
-                        json!({
-                            "error": format!(
-                                "interval_secs 必须在 {}..={} 之间",
-                                guardrails::MIN_SCHEDULE_INTERVAL_SECS,
-                                guardrails::MAX_SCHEDULE_INTERVAL_SECS
-                            )
-                        }),
-                    );
-                };
-                let secs = match guardrails::validate_schedule_interval_secs(raw_secs) {
-                    Ok(s) => s,
-                    Err(err) => return err,
-                };
-                (Some(secs), None, now + Duration::seconds(secs))
+                let secs = args
+                    .get("interval_secs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(3600);
+                (Some(secs), None, (now + Duration::seconds(secs.max(60))).to_rfc3339())
             }
             "cron" => {
-                let expr_str = body
+                let expr_str = args
                     .get("cron_expr")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .unwrap_or("");
-                let parsed = match CronExpr::parse(expr_str) {
-                    Ok(c) => c,
-                    Err(e) => return (400, json!({ "error": format!("cron_expr 无效：{e}") })),
-                };
-                let Some(next) = parsed.next_after(now) else {
-                    return (400, json!({ "error": "cron_expr 无法计算下次触发时间" }));
-                };
-                (None, Some(expr_str.to_string()), next)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (400, json!({ "error": "cron 模式需要 cron_expr" })))?;
+                let parsed = CronExpr::parse(expr_str)
+                    .map_err(|e| (400, json!({ "error": format!("cron 表达式无效：{e}") })))?;
+                let next = parsed
+                    .next_after(now)
+                    .ok_or_else(|| (400, json!({ "error": "无法计算下次 cron 触发时间" })))?;
+                (None, Some(expr_str.to_string()), next.to_rfc3339())
             }
-            _ => return (400, json!({ "error": "schedule_kind 仅支持 once / interval / cron" })),
+            _ => {
+                return Err((
+                    400,
+                    json!({ "error": "schedule_kind 仅支持 once / interval / cron" }),
+                ))
+            }
         };
 
-        let expires_at = match guardrails::resolve_schedule_expires_at(body, now, next_run_at) {
-            Ok(exp) => exp,
-            Err(err) => return err,
-        };
-        let name = body
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| prompt.chars().take(32).collect());
-        let max_runs = body
-            .get("max_runs")
-            .and_then(Value::as_i64)
-            .or_else(|| if kind == "once" { Some(1) } else { None });
-        let now_iso = now.to_rfc3339();
-        let sched = Schedule {
+        let mut sched = Schedule {
             id: Uuid::new_v4().to_string(),
-            conversation_id: conv_id,
+            conversation_id: target_conv,
             name,
-            schedule_kind: kind.clone(),
+            schedule_kind: kind,
             interval_secs,
             cron_expr,
             prompt,
             enabled: true,
-            max_runs,
+            max_runs: args.get("max_runs").and_then(Value::as_i64).filter(|&n| n > 0),
             run_count: 0,
-            next_run_at: next_run_at.to_rfc3339(),
+            next_run_at,
             last_run_at: None,
-            expires_at: Some(expires_at.clone()),
-            created_at: now_iso.clone(),
-            updated_at: now_iso,
+            expires_at: None,
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
         };
-        if let Err(e) = self.store.upsert_schedule(&sched) {
-            return (500, json!({ "error": e }));
-        }
-        let resp = json!({
-            "schedule_id": sched.id,
-            "name": sched.name,
-            "schedule_kind": sched.schedule_kind,
-            "next_run_at": sched.next_run_at,
-            "expires_at": expires_at,
-            "enabled": sched.enabled,
-        });
-        let _ = self
+        guardrails::validate_schedule_bounds(&self.store, &mut sched)?;
+        let saved = self
             .store
-            .put_tool_idempotency(&key, &ctx.brain_run_id, "schedule_wakeup", &resp);
-        (200, resp)
+            .upsert_schedule(sched)
+            .map_err(|e| (500, json!({ "error": e })))?;
+        Ok(json!({ "ok": true, "schedule": saved }))
     }
 
-    pub async fn delegate_supervisor(&self, ctx: &ToolCallContext, body: Value) -> (u16, Value) {
-        if let Err(err) = guardrails::require_operator(ctx) {
-            return err;
+    fn tool_list_dir(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
+        self.require_local_tools_enabled(ctx)?;
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        let root = if raw_path.is_empty() {
+            ::dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            crate::dirs::expand_tilde(raw_path)
+        };
+        let canon = root
+            .canonicalize()
+            .map_err(|e| (400, json!({ "error": format!("目录不存在或无法访问：{e}") })))?;
+        if crate::dirs::is_sensitive_path(&canon) {
+            return Err((403, json!({ "error": "拒绝访问敏感路径" })));
         }
-        let goal = body
-            .get("goal")
-            .or_else(|| body.get("prompt"))
+        if !canon.is_dir() {
+            return Err((400, json!({ "error": "目标路径不是目录" })));
+        }
+        let max_depth = args
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 4) as usize;
+        let max_entries = args
+            .get("max_entries")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 300) as usize;
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        collect_dir_entries(&canon, 1, max_depth, max_entries, &mut entries, &mut truncated);
+        Ok(json!({
+            "path": crate::dirs::clean_path_str(&canon),
+            "count": entries.len(),
+            "truncated": truncated,
+            "entries": entries,
+        }))
+    }
+
+    fn tool_read_file(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
+        self.require_local_tools_enabled(ctx)?;
+        let raw_path = args
+            .get("path")
             .and_then(Value::as_str)
             .map(str::trim)
-            .unwrap_or("");
-        if goal.is_empty() {
-            return (400, json!({ "error": "delegate_supervisor 缺少 goal/prompt" }));
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, json!({ "error": "path 不能为空" })))?;
+        let expanded = crate::dirs::expand_tilde(raw_path);
+        let canon = expanded
+            .canonicalize()
+            .map_err(|e| (400, json!({ "error": format!("文件不存在或无法访问：{e}") })))?;
+        if crate::dirs::is_sensitive_path(&canon) {
+            return Err((403, json!({ "error": "拒绝读取敏感凭证路径" })));
         }
-        let key = idempotency_key(
-            &ctx.brain_run_id,
-            "delegate_supervisor",
-            body.get("idempotency_key").and_then(Value::as_str),
-            &body,
-        );
-        if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
-            return (200, cached);
+        let meta = std::fs::metadata(&canon)
+            .map_err(|e| (400, json!({ "error": format!("读取文件信息失败：{e}") })))?;
+        if !meta.is_file() {
+            return Err((400, json!({ "error": "目标路径不是普通文件" })));
         }
-        match self.hooks.delegate_supervisor(ctx.clone(), body).await {
-            Ok(resp) => {
-                let _ = self
-                    .store
-                    .put_tool_idempotency(&key, &ctx.brain_run_id, "delegate_supervisor", &resp);
-                (200, resp)
-            }
-            Err(e) => (400, json!({ "error": e })),
+        if meta.len() > 2 * 1024 * 1024 {
+            return Err((400, json!({ "error": "文件超过 2 MiB 文本读取上限，请用 run_command 分段查看" })));
         }
+        let raw = std::fs::read_to_string(&canon)
+            .map_err(|e| (400, json!({ "error": format!("无法以 UTF-8 文本读取该文件：{e}") })))?;
+        let lines: Vec<&str> = raw.lines().collect();
+        let total_lines = lines.len();
+        let start = args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|n| n.max(1) as usize)
+            .unwrap_or(1);
+        let end = args
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).min(total_lines.max(1)))
+            .unwrap_or(total_lines);
+
+        let selected = if total_lines == 0 || start > total_lines || end < start {
+            String::new()
+        } else {
+            lines[(start - 1)..end.min(total_lines)].join("\n")
+        };
+        let (content, truncated) = truncate_utf8(&selected, MAX_READ_BYTES);
+        Ok(json!({
+            "path": crate::dirs::clean_path_str(&canon),
+            "total_lines": total_lines,
+            "start_line": start,
+            "end_line": end.min(total_lines),
+            "truncated": truncated,
+            "content": content,
+        }))
     }
 
-    fn record_run(&self, brain_run_id: &str, run_id: String) {
-        if let Ok(mut m) = self.runs.lock() {
-            let entry = m.entry(brain_run_id.to_string()).or_default();
-            if !entry.contains(&run_id) {
-                entry.push(run_id);
-            }
-        }
-    }
-}
-
-impl MessagingCapability {
-    pub async fn post_message(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        let raw = body
+    fn tool_write_file(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
+        self.require_local_tools_enabled(ctx)?;
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, json!({ "error": "path 不能为空" })))?;
+        let content = args
             .get("content")
-            .or_else(|| body.get("text"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let file_path = body
-            .get("file_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if raw.is_empty() && file_path.is_none() {
-            return (400, json!({ "error": "post_message 缺少 content 或 file_path" }));
+            .ok_or_else(|| (400, json!({ "error": "content 必须为字符串" })))?;
+        if content.len() > MAX_WRITE_BYTES {
+            return Err((
+                400,
+                json!({ "error": format!("写入内容超过 {} KiB 上限", MAX_WRITE_BYTES / 1024) }),
+            ));
         }
-        let conv_id = body
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ctx.conversation_id)
-            .to_string();
-        if let Err(err) =
-            guardrails::validate_target_conversation(&self.store, ctx, &conv_id, "post_message")
-        {
-            return err;
+        let target = crate::dirs::expand_tilde(raw_path);
+        if crate::dirs::is_sensitive_path(&target) {
+            return Err((403, json!({ "error": "拒绝写入敏感路径" })));
         }
-        let explicit_reply_to = body
-            .get("reply_to_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let explicit_key = body
-            .get("dedupe_key")
-            .or_else(|| body.get("tool_call_id"))
-            .and_then(Value::as_str);
-        let key = idempotency_key(
-            &ctx.brain_run_id,
-            "post_message",
-            explicit_key,
-            &json!({ "conversation_id": conv_id, "content": raw, "file_path": file_path, "reply_to_id": explicit_reply_to }),
-        );
-        if let Ok(Some(cached)) = self.store.get_tool_idempotency(&key) {
-            if conv_id == ctx.conversation_id {
-                if let Ok(mut m) = self.posted.lock() {
-                    m.entry(ctx.brain_run_id.clone()).or_default().posted_to_source = true;
-                }
-            }
-            return (200, cached);
-        }
-        let stable_call_id = {
-            let mut h = Sha256::new();
-            h.update(key.as_bytes());
-            hex::encode(&h.finalize()[..16])
-        };
-
-        // 先校验待发送附件路径（越界/非法文件不消耗额度也不暂存）
-        let validated_outbound = if let Some(fp) = file_path {
-            let valid_path = match crate::media::validate_outbound_file_path(&self.store, fp) {
-                Ok(p) => p,
-                Err(e) => {
-                    let status = if e.contains("不在已授权") { 403 } else { 400 };
-                    return (status, json!({ "error": e }));
-                }
-            };
-            Some(valid_path)
-        } else {
-            None
-        };
-
-        let chunks = if raw.is_empty() {
-            vec![String::new()]
-        } else {
-            split_message_chunks(raw, MAX_MESSAGE_CHARS, MAX_MESSAGE_CHUNKS)
-        };
-        let is_source_conv = conv_id == ctx.conversation_id;
-        let mut quota_guard = match guardrails::reserve_post_message_quota(
-            Arc::clone(&self.posted),
-            &ctx.brain_run_id,
-            chunks.len() as u32,
-            is_source_conv,
-        ) {
-            Ok(g) => g,
-            Err(err) => return err,
-        };
-
-        // 额度预留通过后再暂存待发送附件（严格限制在已授权项目工作区、子代理目录或暂存目录内）
-        let staged_outbound = if let Some(valid_path) = validated_outbound {
-            let fname = valid_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("attachment")
-                .to_string();
-            let mime = crate::media::guess_mime_from_path(&valid_path);
-            let protected = self.store.list_protected_staged_paths();
-            let soft_protected = self.store.list_prefetched_staged_paths();
-            let (staged_path, _) = match crate::media::stage_file_copy_preserving_with_soft(
-                &self.store.data_dir,
-                &valid_path,
-                &fname,
-                &protected,
-                &soft_protected,
-            ) {
-                Ok(v) => v,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            Some((staged_path.to_string_lossy().into_owned(), fname, mime))
-        } else {
-            None
-        };
-
-        let mut refs: Vec<Value> = Vec::new();
-        if let Some(ids) = body.get("subagent_run_ids").and_then(Value::as_array) {
-            for id_val in ids.iter().take(20) {
-                if let Some(rid) = id_val.as_str() {
-                    if let Ok(Some(run)) =
-                        guardrails::load_scoped_subagent_run(&self.store, ctx, rid)
-                    {
-                        refs.push(run.to_ref(&ctx.host_id));
-                    }
-                }
-            }
-        }
-
-        let waiting_echo = is_source_conv
-            && !ctx.source_client_msg_id.is_empty()
-            && ctx.source_server_msg_id.is_none()
-            && explicit_reply_to.is_none();
-        let reply_to_server = explicit_reply_to.or_else(|| {
-            if is_source_conv {
-                ctx.source_server_msg_id.clone()
-            } else {
-                None
-            }
-        });
-
-        let last_idx = chunks.len().saturating_sub(1);
-        let now_iso = Utc::now().to_rfc3339();
-        let mut replies = Vec::with_capacity(chunks.len());
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let chunk_refs = if idx == last_idx && !refs.is_empty() {
-                Value::Array(refs.clone())
-            } else {
-                Value::Null
-            };
-            let (att_path, att_name, att_mime) = if idx == last_idx {
-                match &staged_outbound {
-                    Some((p, n, m)) => (Some(p.clone()), Some(n.clone()), Some(m.clone())),
-                    None => (None, None, None),
-                }
-            } else {
-                (None, None, None)
-            };
-            replies.push(PendingReply {
-                id: Uuid::new_v4().to_string(),
-                conversation_id: conv_id.clone(),
-                brain_run_id: (!ctx.brain_run_id.is_empty()).then(|| ctx.brain_run_id.clone()),
-                source_client_msg_id: if is_source_conv {
-                    ctx.source_client_msg_id.clone()
+        let create_dirs = args
+            .get("create_dirs")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                if create_dirs {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| (500, json!({ "error": format!("创建目录失败：{e}") })))?;
                 } else {
-                    String::new()
-                },
-                reply_to_server_msg_id: if idx == 0 {
-                    reply_to_server.clone()
-                } else {
-                    None
-                },
-                server_msg_id: None,
-                reply_client_msg_id: format!("sup-tool-{stable_call_id}-{idx}"),
-                content: chunk,
-                subagent_refs: chunk_refs,
-                attachment_path: att_path,
-                attachment_name: att_name,
-                attachment_mime: att_mime,
-                attachment_id: None,
-                status: if waiting_echo {
-                    "waiting_echo".into()
-                } else {
-                    "ready".into()
-                },
-                error_text: None,
-                attempts: 0,
-                created_at: now_iso.clone(),
-                updated_at: now_iso.clone(),
-            });
-        }
-        let (inserted_indices, resp) = match self.store.persist_post_message_replies(
-            &key,
-            &ctx.brain_run_id,
-            &mut replies,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some((ref p, _, _)) = staged_outbound {
-                    let _ = std::fs::remove_file(p);
+                    return Err((400, json!({ "error": "父目录不存在" })));
                 }
-                quota_guard.settle();
-                return (500, json!({ "error": e }));
             }
-        };
-        if let Some((ref p, _, _)) = staged_outbound {
-            if !inserted_indices.contains(&last_idx) {
-                let _ = std::fs::remove_file(p);
+            if let Ok(canon_parent) = parent.canonicalize() {
+                if crate::dirs::is_sensitive_path(&canon_parent) {
+                    return Err((403, json!({ "error": "拒绝写入敏感目录" })));
+                }
             }
         }
-        for _ in 0..inserted_indices.len() {
-            quota_guard.record_enqueued();
-        }
-        quota_guard.settle();
-        if is_source_conv && inserted_indices.is_empty() {
-            if let Ok(mut m) = self.posted.lock() {
-                m.entry(ctx.brain_run_id.clone()).or_default().posted_to_source = true;
-            }
-        }
-        for idx in inserted_indices {
-            if let Some(reply) = replies.get(idx).cloned() {
-                self.hooks.on_local_reply(reply).await;
-            }
-        }
-        (200, resp)
+        std::fs::write(&target, content.as_bytes())
+            .map_err(|e| (500, json!({ "error": format!("写入文件失败：{e}") })))?;
+        let final_path = target
+            .canonicalize()
+            .map(|p| crate::dirs::clean_path_str(&p))
+            .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+        Ok(json!({
+            "ok": true,
+            "path": final_path,
+            "bytes_written": content.len(),
+        }))
     }
 
-    pub async fn request_approval(&self, ctx: &ToolCallContext, body: &Value) -> (u16, Value) {
-        if let Err(err) = guardrails::require_operator(ctx) {
-            return err;
-        }
-        let title = body
-            .get("title")
+    async fn tool_run_command(
+        &self,
+        ctx: &ToolCallContext,
+        args: Value,
+    ) -> Result<Value, (u16, Value)> {
+        self.require_local_tools_enabled(ctx)?;
+        let command = args
+            .get("command")
             .and_then(Value::as_str)
             .map(str::trim)
-            .unwrap_or("");
-        let preview = body
-            .get("command_preview")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if title.is_empty() || preview.is_empty() {
-            return (
-                400,
-                json!({ "error": "request_approval 需要 title 和 command_preview" }),
-            );
-        }
-        let cfg = self.store.config().unwrap_or_default();
-        let timeout_secs = body
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, json!({ "error": "command 不能为空" })))?;
+        let cwd = match args.get("cwd").and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => {
+                let p = crate::dirs::expand_tilde(s);
+                let canon = p
+                    .canonicalize()
+                    .map_err(|e| (400, json!({ "error": format!("工作目录无效：{e}") })))?;
+                if !canon.is_dir() {
+                    return Err((400, json!({ "error": "cwd 不是目录" })));
+                }
+                canon
+            }
+            _ => ::dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        };
+        let timeout_secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
-            .unwrap_or(cfg.approval_timeout_secs.max(60))
-            .clamp(30, 3600);
-        let now = Utc::now();
-        let expires_at = (now + Duration::seconds(timeout_secs as i64)).to_rfc3339();
-        let subagent_run_id = body
-            .get("subagent_run_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let run_meta = match subagent_run_id.as_deref() {
-            Some(rid) => match guardrails::load_scoped_subagent_run(&self.store, ctx, rid) {
-                Ok(run) => run,
-                Err(e) => return (500, json!({ "error": e })),
-            },
-            None => None,
+            .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
+            .clamp(1, MAX_CMD_TIMEOUT_SECS);
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", command]);
+            c
         };
-        let scoped_subagent_run_id = run_meta.as_ref().map(|r| r.id.clone());
-        let appr = ApprovalRequest {
-            id: Uuid::new_v4().to_string(),
-            server_approval_id: None,
-            sync_uncertain: false,
-            conversation_id: ctx.conversation_id.clone(),
-            subagent_run_id: scoped_subagent_run_id,
-            identity_id: run_meta.as_ref().and_then(|r| r.identity_id.clone()),
-            identity_name: body
-                .get("identity_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| run_meta.as_ref().map(|r| r.identity_name.clone()))
-                .unwrap_or_else(|| "子代理".into()),
-            project_name: body
-                .get("project_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| run_meta.as_ref().map(|r| r.project_name.clone()))
-                .unwrap_or_default(),
-            cwd: run_meta.as_ref().map(|r| r.cwd.clone()).unwrap_or_default(),
-            tool_kind: body
-                .get("tool_kind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("execute")
-                .to_string(),
-            tool_title: title.to_string(),
-            normalized_cmd: normalize_command_for_rule(preview),
-            command_preview: preview.chars().take(500).collect(),
-            status: "pending".into(),
-            decided_by: None,
-            expires_at: Some(expires_at.clone()),
-            created_at: now.to_rfc3339(),
-            decided_at: None,
-        };
-        if let Err(e) = self.store.upsert_approval(&appr) {
-            return (500, json!({ "error": e }));
+
+        cmd.current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let job = ProcessJobGuard::new().ok();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| (500, json!({ "error": format!("启动命令失败：{e}") })))?;
+        if let (Some(j), Some(pid)) = (&job, child.id()) {
+            let _ = j.assign_pid(pid);
         }
-        let id = appr.id.clone();
-        self.hooks.on_approval_created(appr).await;
-        // 非阻塞：立即返回 pending，绝不挂起主管本轮！
-        (
-            200,
-            json!({
-                "approval_id": id,
-                "status": "pending",
-                "expires_at": expires_at,
-                "non_blocking": true,
-            }),
+
+        let stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_CMD_OUTPUT_BYTES));
+        let stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_CMD_OUTPUT_BYTES));
+
+        let (timed_out, exit_code) = match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            child.wait(),
         )
-    }
+        .await
+        {
+            Ok(Ok(status)) => (false, status.code()),
+            Ok(Err(e)) => {
+                return Err((500, json!({ "error": format!("等待命令退出失败：{e}") })));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                drop(job);
+                (true, None)
+            }
+        };
 
-    pub async fn report_progress(&self, body: &Value) -> (u16, Value) {
-        let kind = body
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if !matches!(kind, "milestone" | "question" | "blocker") {
-            return (
-                400,
-                json!({ "error": "kind 必须是 milestone / question / blocker" }),
-            );
-        }
-        let summary = body
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if summary.is_empty() {
-            return (400, json!({ "error": "report_progress 缺少 summary" }));
-        }
-        let run_id = extract_run_id(body).unwrap_or_default();
-        self.hooks
-            .on_worker_progress(run_id, kind.to_string(), summary.chars().take(1000).collect())
-            .await;
-        (200, json!({ "ok": true }))
+        let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
+        let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
+        Ok(json!({
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "cwd": crate::dirs::clean_path_str(&cwd),
+            "stdout": stdout,
+            "stdout_truncated": stdout_truncated,
+            "stderr": stderr,
+            "stderr_truncated": stderr_truncated,
+        }))
     }
 }
 
-/// 归一化命令字符串，用于 `permission_rules` 精确/前缀匹配（折叠连续空白）。
-pub fn normalize_command_for_rule(cmd: &str) -> String {
-    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+fn summarize_tool_args(tool_name: &str, args: &Value) -> Option<String> {
+    let raw = match tool_name {
+        "list_dir" | "read_file" | "write_file" => args.get("path").and_then(Value::as_str),
+        "run_command" => args.get("command").and_then(Value::as_str),
+        "post_message" => args.get("content").and_then(Value::as_str),
+        "schedule_wakeup" => args
+            .get("name")
+            .or_else(|| args.get("prompt"))
+            .and_then(Value::as_str),
+        _ => None,
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let short: String = trimmed.chars().take(80).collect();
+    Some(short)
 }
 
-/// 按段落边界切分长消息；单段超 `max_chars` 时按字符切分，最多保留 `max_chunks` 条（超限末尾附加截断提示）。
-pub fn split_message_chunks(content: &str, max_chars: usize, max_chunks: usize) -> Vec<String> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() || max_chars == 0 || max_chunks == 0 {
-        return Vec::new();
-    }
-    let mut pieces: Vec<String> = Vec::new();
-    for para in trimmed.split("\n\n") {
-        let p = para.trim();
-        if p.is_empty() {
+fn collect_dir_entries(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    out: &mut Vec<Value>,
+    truncated: &mut bool,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = rd.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        if out.len() >= max_entries {
+            *truncated = true;
+            return;
+        }
+        let path = entry.path();
+        if crate::dirs::is_sensitive_path(&path) {
             continue;
         }
-        if p.chars().count() <= max_chars {
-            pieces.push(p.to_string());
-        } else {
-            let chars: Vec<char> = p.chars().collect();
-            for slice in chars.chunks(max_chars) {
-                pieces.push(slice.iter().collect());
-            }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        out.push(json!({
+            "name": entry.file_name().to_string_lossy(),
+            "path": crate::dirs::clean_path_str(&path),
+            "kind": if is_dir { "dir" } else { "file" },
+            "size": if is_dir { 0 } else { meta.len() },
+        }));
+        if is_dir && depth < max_depth {
+            collect_dir_entries(&path, depth + 1, max_depth, max_entries, out, truncated);
         }
     }
+}
 
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
+fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> (String, bool) {
+    let Some(mut r) = pipe else {
+        return (String::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
     let mut truncated = false;
-    for piece in pieces {
-        let cur_len = cur.chars().count();
-        let piece_len = piece.chars().count();
-        if !cur.is_empty() && cur_len + 2 + piece_len > max_chars {
-            out.push(cur);
-            cur = String::new();
-            if out.len() >= max_chunks {
-                truncated = true;
-                break;
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = n.min(max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
             }
-        }
-        if !cur.is_empty() {
-            cur.push_str("\n\n");
-        }
-        cur.push_str(&piece);
-    }
-    if !cur.is_empty() {
-        if out.len() < max_chunks {
-            out.push(cur);
-        } else {
-            truncated = true;
+            Err(_) => break,
         }
     }
-    if truncated {
-        if let Some(last) = out.last_mut() {
-            let suffix = "\n…(内容过长已截断)";
-            let suffix_len = suffix.chars().count();
-            let keep = max_chars.saturating_sub(suffix_len);
-            let mut s: String = last.chars().take(keep).collect();
-            s.push_str(suffix);
-            *last = s;
-        }
-    }
-    out
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{LocalAgent, Project, SubagentRun, SubagentTurn};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::tempdir;
 
-    struct CountingHooks {
-        dispatches: AtomicUsize,
-        replies: Mutex<Vec<PendingReply>>,
-        approvals: Mutex<Vec<ApprovalRequest>>,
-    }
-
-    impl CountingHooks {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                dispatches: AtomicUsize::new(0),
-                replies: Default::default(),
-                approvals: Default::default(),
-            })
-        }
-    }
-
-    impl SubagentRuntimeHooks for CountingHooks {
-        fn on_step(&self, _: StepEvent) -> BoxFuture<'static, ()> {
+    struct NoopHooks;
+    impl ToolRuntimeHooks for NoopHooks {
+        fn on_step(&self, _s: StepEvent) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
-        fn dispatch_subagent(
-            &self,
-            _: ToolCallContext,
-            _: Value,
-        ) -> BoxFuture<'static, Result<Value, String>> {
-            let n = self.dispatches.fetch_add(1, Ordering::SeqCst) + 1;
-            Box::pin(async move { Ok(json!({ "run_id": format!("run-{n}"), "status": "running" })) })
-        }
-        fn followup_subagent(
-            &self,
-            _: ToolCallContext,
-            run_id: String,
-            _: String,
-            _: Option<String>,
-            _: Option<String>,
-        ) -> BoxFuture<'static, Result<Value, String>> {
-            Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "running" })) })
-        }
-        fn cancel_subagent(
-            &self,
-            _: ToolCallContext,
-            run_id: String,
-            _: Option<String>,
-        ) -> BoxFuture<'static, Result<Value, String>> {
-            Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "cancelled" })) })
-        }
-        fn delegate_supervisor(
-            &self,
-            _: ToolCallContext,
-            _: Value,
-        ) -> BoxFuture<'static, Result<Value, String>> {
-            Box::pin(async { Ok(json!({ "delegation_id": "del-1", "state": "pending" })) })
-        }
-        fn on_local_reply(&self, r: PendingReply) -> BoxFuture<'static, ()> {
-            self.replies.lock().unwrap().push(r);
-            Box::pin(async {})
-        }
-        fn on_approval_created(&self, a: ApprovalRequest) -> BoxFuture<'static, ()> {
-            self.approvals.lock().unwrap().push(a);
-            Box::pin(async {})
-        }
-        fn on_worker_progress(&self, _: String, _: String, _: String) -> BoxFuture<'static, ()> {
+        fn on_pending_reply(&self, _reply: PendingReply) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
     }
 
-    fn temp_store(tag: &str) -> (PathBuf, Arc<HostStore>) {
-        let dir = std::env::temp_dir().join(format!(
-            "chat-tools-test-{}-{}",
-            tag,
-            Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Arc::new(HostStore::open(&dir).unwrap());
-        (dir, store)
-    }
-
-    fn sample_ctx(role: Option<&str>, server_msg_id: Option<&str>) -> ToolCallContext {
+    fn make_ctx(role: Option<&str>) -> ToolCallContext {
         ToolCallContext {
-            brain_run_id: "br-1".into(),
+            brain_run_id: "run-1".into(),
             conversation_id: "conv-1".into(),
             conv_type: "dm".into(),
-            source_client_msg_id: "cm-1".into(),
-            source_server_msg_id: server_msg_id.map(str::to_owned),
-            requester_user_id: "u-1".into(),
-            requester_host_role: role.map(str::to_owned),
+            source_client_msg_id: "cmsg-1".into(),
+            source_server_msg_id: Some("smsg-1".into()),
+            requester_user_id: "u1".into(),
+            requester_host_role: role.map(str::to_string),
             trigger_kind: "chat_message".into(),
-            host_id: "host-1".into(),
-            attachments: Vec::new(),
-            ai_context: None,
+            host_id: "h1".into(),
+            attachments: vec![],
         }
     }
 
     #[tokio::test]
-    async fn capabilities_hides_cmd_env_and_redacts_paths() {
-        let (dir, store) = temp_store("caps");
-        let mut secret_env = HashMap::new();
-        secret_env.insert("API_KEY".into(), "super-secret-token".into());
-        store
-            .upsert_agent(&LocalAgent {
-                id: "ag-1".into(),
-                preset: "codex".into(),
-                name: "Codex".into(),
-                cmd: "codex-acp --secret-flag".into(),
-                env: secret_env,
-                default_model: Some("gpt-6.2-astra".into()),
-                model_options: vec!["gpt-6.2-astra".into()],
-                supports_mcp: true,
-                supports_supervisor: false,
-                created_at: Utc::now().to_rfc3339(),
-                updated_at: Utc::now().to_rfc3339(),
-                ..Default::default()
-            })
-            .unwrap();
-        store
-            .upsert_project(&Project {
-                id: "p-1".into(),
-                name: "chat".into(),
-                path: dir.to_string_lossy().into_owned(),
-                description: "demo".into(),
-                is_favorite: true,
-                created_at: Utc::now().to_rfc3339(),
-                updated_at: Utc::now().to_rfc3339(),
-            })
-            .unwrap();
-        let exec = LocalToolExecutor::new(store, CountingHooks::new());
-        let (code, body) = exec
-            .handle_http(
-                &sample_ctx(None, Some("sm-1")),
-                "POST",
-                "/v1/supervisor-tools/list-capabilities",
-                json!({}),
+    async fn native_file_dir_and_command_tools_work_and_enforce_permissions() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let exec = LocalToolExecutor::new(store.clone(), Arc::new(NoopHooks));
+        let owner_ctx = make_ctx(Some("owner"));
+        let viewer_ctx = make_ctx(Some("viewer"));
+
+        let work = dir.path().join("sandbox");
+        let file_path = work.join("hello.txt");
+
+        // Viewer is denied local write/read/command
+        let (st, _) = exec
+            .execute(
+                &viewer_ctx,
+                "write_file",
+                json!({ "path": file_path.to_string_lossy(), "content": "hi" }),
             )
             .await;
-        assert_eq!(code, 200);
-        let serialized = body.to_string();
-        assert!(!serialized.contains("super-secret-token"));
-        assert!(!serialized.contains("secret-flag"));
-        assert_eq!(body["projects"][0]["path"], "[redacted]");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        assert_eq!(st, 403);
 
-    #[tokio::test]
-    async fn dispatch_idempotency_persists_in_sqlite_and_blocks_viewer() {
-        let (dir, store) = temp_store("idem");
-        let hooks = CountingHooks::new();
-        let exec1 = LocalToolExecutor::new(store.clone(), hooks.clone());
-        let (c_deny, _) = exec1
-            .handle_http(
-                &sample_ctx(Some("viewer"), Some("sm-1")),
-                "POST",
-                "/v1/supervisor-tools/dispatch-subagent",
-                json!({ "prompt": "review repo" }),
-            )
-            .await;
-        assert_eq!(c_deny, 403);
-
-        let owner = sample_ctx(Some("owner"), Some("sm-1"));
-        let (c1, b1) = exec1
-            .handle_http(
-                &owner,
-                "POST",
-                "/v1/supervisor-tools/dispatch-subagent",
-                json!({ "prompt": "review repo", "title": "review" }),
-            )
-            .await;
-        assert_eq!(c1, 200);
-        assert_eq!(b1["run_id"], "run-1");
-
-        // 模拟冷启动重建执行器后，同 brain_run_id 相同参数不重复派发。
-        let exec2 = LocalToolExecutor::new(store.clone(), hooks.clone());
-        let (c2, b2) = exec2
-            .handle_http(
-                &owner,
-                "POST",
-                "/v1/supervisor-tools/dispatch-subagent",
-                json!({ "title": "review", "prompt": "review repo" }),
-            )
-            .await;
-        assert_eq!(c2, 200);
-        assert_eq!(b2["run_id"], "run-1");
-        assert_eq!(hooks.dispatches.load(Ordering::SeqCst), 1);
-        assert_eq!(exec2.dispatched_run_ids("br-1"), vec!["run-1"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn post_message_splits_persists_and_sets_waiting_echo() {
-        let (dir, store) = temp_store("post");
-        store
-            .upsert_subagent_run(&SubagentRun {
-                id: "run-9".into(),
-                conversation_id: "conv-1".into(),
-                identity_name: "代码审查官".into(),
-                agent_name: "Codex".into(),
-                project_name: "chat".into(),
-                title: "review".into(),
-                status: "completed".into(),
-                diff: Value::Null,
-                ..Default::default()
-            })
-            .unwrap();
-        let hooks = CountingHooks::new();
-        let exec = LocalToolExecutor::new(store.clone(), hooks.clone());
-        let big = "a".repeat(25_000);
-        let (code, body) = exec
-            .handle_http(
-                &sample_ctx(Some("owner"), None),
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": big, "subagent_run_ids": ["run-9"] }),
-            )
-            .await;
-        assert_eq!(code, 200);
-        assert_eq!(body["status"], "waiting_echo");
-        assert_eq!(body["posted_count"], 5);
-        assert!(exec.posted_to_source_conv("br-1"));
-        let rows = store.list_pending_replies(Some("conv-1"), Some("waiting_echo")).unwrap();
-        assert_eq!(rows.len(), 5);
-        assert!(rows.iter().all(|r| r.content.chars().count() <= 4000));
-        assert_eq!(rows[4].subagent_refs[0]["run_id"], "run-9");
-        assert_eq!(hooks.replies.lock().unwrap().len(), 5);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn approval_schedule_output_and_unknown_tool() {
-        let (dir, store) = temp_store("misc");
-        store
-            .upsert_subagent_run(&SubagentRun {
-                id: "r1".into(),
-                conversation_id: "conv-1".into(),
-                status: "running".into(),
-                diff: json!([]),
-                ..Default::default()
-            })
-            .unwrap();
-        store
-            .upsert_subagent_turn(&SubagentTurn {
-                id: "t1".into(),
-                session_id: "r1".into(),
-                seq: 1,
-                role: "assistant".into(),
-                status: "done".into(),
-                payload: json!({ "text": "hello" }),
-                created_at: Utc::now().to_rfc3339(),
-                updated_at: Utc::now().to_rfc3339(),
-            })
-            .unwrap();
-        let hooks = CountingHooks::new();
-        let exec = LocalToolExecutor::new(store.clone(), hooks.clone());
-        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        let (c_out, b_out) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/read-subagent-output",
-                json!({ "run_id": "r1" }),
-            )
-            .await;
-        assert_eq!(c_out, 200);
-        assert_eq!(b_out["turns"].as_array().unwrap().len(), 1);
-        // Immediate same-cursor burst triggers 429 rate limit
-        let (c_burst, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/read-subagent-output",
-                json!({ "run_id": "r1" }),
-            )
-            .await;
-        assert_eq!(c_burst, 429);
-
-        let (c_app, b_app) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/request-approval",
-                json!({ "title": "运行测试", "command_preview": "cargo   test" }),
-            )
-            .await;
-        assert_eq!(c_app, 200);
-        assert_eq!(b_app["status"], "pending");
-        assert_eq!(store.list_approvals(Some("conv-1"), true).unwrap().len(), 1);
-        assert_eq!(hooks.approvals.lock().unwrap()[0].normalized_cmd, "cargo test");
-
-        let (c_sched, b_sched) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({ "schedule_kind": "cron", "cron_expr": "*/5 * * * *", "prompt": "check CI" }),
-            )
-            .await;
-        assert_eq!(c_sched, 200);
-        assert!(b_sched["schedule_id"].as_str().is_some());
-        assert_eq!(store.list_schedules(Some("conv-1")).unwrap().len(), 1);
-
-        let (c_bad, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/propose-memory",
-                json!({}),
-            )
-            .await;
-        assert_eq!(c_bad, 404);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn list_identities_and_capabilities_enforce_viewer_redaction_and_version() {
-        use crate::store::{CustomMcpServer, IdentityProfileBinding};
-
-        let (dir, store) = temp_store("list-ident");
-        let mut secret_env = HashMap::new();
-        secret_env.insert("API_KEY".into(), "top-secret-env".into());
-        store
-            .upsert_agent(&LocalAgent {
-                id: "ag-cx".into(),
-                preset: "codex".into(),
-                name: "Codex".into(),
-                cmd: "codex-acp --secret-arg".into(),
-                env: secret_env,
-                default_model: Some("gpt-6.2".into()),
-                supports_mcp: true,
-                supports_supervisor: true,
-                ..Default::default()
-            })
-            .unwrap();
-        store
-            .upsert_model_profile(&ModelProfile {
-                id: "p-cx".into(),
-                name: "Codex 深度".into(),
-                agent_id: "ag-cx".into(),
-                model: "gpt-6.2".into(),
-                thinking_level: "max".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        store
-            .upsert_identity(&SubagentIdentity {
-                id: "id-dev".into(),
-                name: "开发".into(),
-                description: "全栈开发".into(),
-                mode: "write".into(),
-                permission_policy: "auto_read".into(),
-                system_prompt: "TOP_SECRET_SYSTEM_PROMPT".into(),
-                profiles: vec![IdentityProfileBinding {
-                    profile_id: "p-cx".into(),
-                    preference: "负责后端开发".into(),
-                }],
-                custom_mcp_servers: vec![CustomMcpServer {
-                    name: "db".into(),
-                    transport: "stdio".into(),
-                    command: Some("secret-mcp-bin".into()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .unwrap();
-
-        // 插入一条活跃子代理运行记录，确认非 viewer 在 list_capabilities 中也无法读到 identity_name
-        store
-            .upsert_subagent_run(&SubagentRun {
-                id: "run-active-secret".into(),
-                conversation_id: "conv-1".into(),
-                identity_id: Some("id-dev".into()),
-                identity_name: "开发".into(),
-                profile_name: "Codex 深度".into(),
-                project_name: "secret-proj".into(),
-                status: "running".into(),
-                model: "gpt-6.2".into(),
-                thinking_actual: "max".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        // 非 viewer：list_identities 返回 403，list_capabilities 脱敏返回空列表且隐藏活跃 run 的 identity_name
-        let (c_deny, _) = exec
-            .handle_http(
-                &sample_ctx(None, Some("sm-1")),
-                "POST",
-                "/v1/supervisor-tools/list-identities",
-                json!({}),
-            )
-            .await;
-        assert_eq!(c_deny, 403);
-        let (c_cap_anon, b_cap_anon) = exec
-            .handle_http(
-                &sample_ctx(None, Some("sm-1")),
-                "POST",
-                "/v1/supervisor-tools/list-capabilities",
-                json!({}),
-            )
-            .await;
-        assert_eq!(c_cap_anon, 200);
-        assert_eq!(b_cap_anon["identities"].as_array().unwrap().len(), 0);
-        assert_eq!(b_cap_anon["profiles"].as_array().unwrap().len(), 0);
-        assert_eq!(b_cap_anon["agents"].as_array().unwrap().len(), 0);
-        assert_eq!(b_cap_anon["active_subagents"][0]["identity_name"], "");
-        assert_eq!(b_cap_anon["active_subagents"][0]["profile_name"], "");
-
-        // viewer：返回有序 profiles 与 preference，但绝不泄露 cmd/env/system_prompt/MCP command
-        let (c_ok, b_ok) = exec
-            .handle_http(
-                &sample_ctx(Some("viewer"), Some("sm-1")),
-                "POST",
-                "/v1/supervisor-tools/list-identities",
-                json!({}),
-            )
-            .await;
-        assert_eq!(c_ok, 200);
-        let dump = b_ok.to_string();
-        assert!(!dump.contains("top-secret-env"));
-        assert!(!dump.contains("secret-arg"));
-        assert!(!dump.contains("TOP_SECRET_SYSTEM_PROMPT"));
-        assert!(!dump.contains("secret-mcp-bin"));
-        assert_eq!(b_ok["identities"][0]["name"], "开发");
-        assert_eq!(b_ok["identities"][0]["profiles"][0]["profile_name"], "Codex 深度");
-        assert_eq!(b_ok["identities"][0]["profiles"][0]["preference"], "负责后端开发");
-        assert!(!store.identities_stale_for("conv-1"));
-
-        // 配置变更后标记陈旧：按单身份过滤查询不应推进整个会话版本，仅全量查询才清除过期标记
-        store.bump_config_version();
-        assert!(store.identities_stale_for("conv-1"));
-        let (c_filtered, _) = exec
-            .handle_http(
-                &sample_ctx(Some("viewer"), Some("sm-2")),
-                "POST",
-                "/v1/supervisor-tools/list-identities",
-                json!({ "identity_name": "开发" }),
-            )
-            .await;
-        assert_eq!(c_filtered, 200);
-        assert!(
-            store.identities_stale_for("conv-1"),
-            "filtered list_identities must not clear whole-conversation staleness"
-        );
-        let (c_full, _) = exec
-            .handle_http(
-                &sample_ctx(Some("viewer"), Some("sm-3")),
-                "POST",
-                "/v1/supervisor-tools/list-identities",
-                json!({}),
-            )
-            .await;
-        assert_eq!(c_full, 200);
-        assert!(!store.identities_stale_for("conv-1"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn post_message_with_file_path_validates_workspace_and_allows_empty_caption() {
-        let dir = std::env::temp_dir().join(format!("chat-tools-file-{}", Uuid::new_v4()));
-        let proj_dir = dir.join("proj");
-        let outside_dir = dir.join("outside");
-        std::fs::create_dir_all(&proj_dir).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
-        let allowed_file = proj_dir.join("diagram.png");
-        let outside_file = outside_dir.join("secret.txt");
-        std::fs::write(&allowed_file, b"\x89PNG\r\n\x1a\nfake").unwrap();
-        std::fs::write(&outside_file, b"secret").unwrap();
-
-        let store = Arc::new(HostStore::open(&dir.join("store")).unwrap());
-        store
-            .upsert_project(&Project {
-                id: "p-1".into(),
-                name: "proj".into(),
-                path: proj_dir.to_string_lossy().into_owned(),
-                ..Default::default()
-            })
-            .unwrap();
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        let ctx = sample_ctx(Some("operator"), Some("sm-1"));
-
-        // 越界文件必须返回 403
-        let (code_deny, body_deny) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({
-                    "content": "here is secret",
-                    "file_path": outside_file.to_string_lossy(),
-                }),
-            )
-            .await;
-        assert_eq!(code_deny, 403, "outside file must be rejected: {body_deny}");
-
-        // 允许项目目录内的文件且支持空文本附带附件
-        let (code_ok, body_ok) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({
-                    "content": "",
-                    "file_path": allowed_file.to_string_lossy(),
-                }),
-            )
-            .await;
-        assert_eq!(code_ok, 200, "allowed file should succeed: {body_ok}");
-        let replies = store.list_pending_replies(Some("conv-1"), None).unwrap();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].content, "");
-        assert_eq!(replies[0].attachment_name.as_deref(), Some("diagram.png"));
-        assert_eq!(replies[0].attachment_mime.as_deref(), Some("image/png"));
-        let staged = replies[0].attachment_path.as_deref().expect("staged path");
-        assert!(std::path::Path::new(staged).exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn guardrails_enforce_target_chat_locking_and_notify_conv_allowlist() {
-        let (dir, store) = temp_store("guard-target");
-        store
-            .put_kv(
-                "remote_supervisor_meta",
-                &json!({ "notify_conv_ids": ["conv-notify"] }).to_string(),
-            )
-            .unwrap();
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-
-        // 1) Chat trigger locks post_message and schedule_wakeup to ctx.conversation_id
-        let chat_ctx = sample_ctx(Some("owner"), Some("sm-1"));
-        let (c_pm_other, _) = exec
-            .handle_http(
-                &chat_ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "conversation_id": "conv-notify", "content": "cross-chat leak" }),
-            )
-            .await;
-        assert_eq!(c_pm_other, 403);
-
-        let (c_sw_other, _) = exec
-            .handle_http(
-                &chat_ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({
-                    "conversation_id": "conv-notify",
-                    "schedule_kind": "interval",
-                    "interval_secs": 120,
-                    "prompt": "ping"
-                }),
-            )
-            .await;
-        assert_eq!(c_sw_other, 403);
-
-        // 2) Background trigger allows source conv or notify_conv_ids, rejects others
-        let mut bg_ctx = sample_ctx(Some("owner"), None);
-        bg_ctx.brain_run_id = "br-bg".into();
-        bg_ctx.trigger_kind = "cron".into();
-
-        let (c_bg_deny, _) = exec
-            .handle_http(
-                &bg_ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "conversation_id": "conv-unlisted", "content": "nope" }),
-            )
-            .await;
-        assert_eq!(c_bg_deny, 403);
-
-        let (c_bg_sched_deny, _) = exec
-            .handle_http(
-                &bg_ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({
-                    "conversation_id": "conv-unlisted",
-                    "schedule_kind": "interval",
-                    "interval_secs": 120,
-                    "prompt": "nope"
-                }),
-            )
-            .await;
-        assert_eq!(c_bg_sched_deny, 403);
-
-        let (c_bg_ok, _) = exec
-            .handle_http(
-                &bg_ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "conversation_id": "conv-notify", "content": "allowed alert" }),
-            )
-            .await;
-        assert_eq!(c_bg_ok, 200);
-        assert!(
-            !exec.posted_to_source_conv("br-bg"),
-            "posting only to notify_conv_id must not mark source conv as posted"
-        );
-
-        let (c_bg_sched_ok, _) = exec
-            .handle_http(
-                &bg_ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({
-                    "conversation_id": "conv-notify",
-                    "schedule_kind": "interval",
-                    "interval_secs": 120,
-                    "prompt": "allowed schedule"
-                }),
-            )
-            .await;
-        assert_eq!(c_bg_sched_ok, 200);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn followup_subagent_forwards_media_args_to_hooks() {
-        struct CaptureFollowupHooks {
-            captured_args: Mutex<Option<Value>>,
-        }
-        impl SubagentRuntimeHooks for CaptureFollowupHooks {
-            fn on_step(&self, _: StepEvent) -> BoxFuture<'static, ()> {
-                Box::pin(async {})
-            }
-            fn dispatch_subagent(
-                &self,
-                _: ToolCallContext,
-                _: Value,
-            ) -> BoxFuture<'static, Result<Value, String>> {
-                Box::pin(async { Ok(json!({ "status": "running" })) })
-            }
-            fn followup_subagent(
-                &self,
-                _: ToolCallContext,
-                run_id: String,
-                _: String,
-                _: Option<String>,
-                _: Option<String>,
-            ) -> BoxFuture<'static, Result<Value, String>> {
-                Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "running" })) })
-            }
-            fn followup_subagent_with_profile(
-                &self,
-                _: ToolCallContext,
-                run_id: String,
-                _: String,
-                _: Option<String>,
-                _: Option<String>,
-                _: bool,
-                _: Option<String>,
-                _: Option<String>,
-                media_args: Option<Value>,
-            ) -> BoxFuture<'static, Result<Value, String>> {
-                *self.captured_args.lock().unwrap() = media_args;
-                Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "running" })) })
-            }
-            fn cancel_subagent(
-                &self,
-                _: ToolCallContext,
-                run_id: String,
-                _: Option<String>,
-            ) -> BoxFuture<'static, Result<Value, String>> {
-                Box::pin(async move { Ok(json!({ "run_id": run_id, "status": "cancelled" })) })
-            }
-            fn delegate_supervisor(
-                &self,
-                _: ToolCallContext,
-                _: Value,
-            ) -> BoxFuture<'static, Result<Value, String>> {
-                Box::pin(async { Ok(json!({ "state": "pending" })) })
-            }
-            fn on_local_reply(&self, _: PendingReply) -> BoxFuture<'static, ()> {
-                Box::pin(async {})
-            }
-            fn on_approval_created(&self, _: ApprovalRequest) -> BoxFuture<'static, ()> {
-                Box::pin(async {})
-            }
-            fn on_worker_progress(&self, _: String, _: String, _: String) -> BoxFuture<'static, ()> {
-                Box::pin(async {})
-            }
-        }
-
-        let (dir, store) = temp_store("followup-media");
-        store
-            .upsert_subagent_run(&SubagentRun {
-                id: "run-42".into(),
-                conversation_id: "conv-1".into(),
-                status: "completed".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let hooks = Arc::new(CaptureFollowupHooks {
-            captured_args: Mutex::new(None),
-        });
-        let exec = LocalToolExecutor::new(store, hooks.clone());
-        let ctx = sample_ctx(Some("operator"), Some("sm-1"));
-        let (code, body) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/followup-subagent",
-                json!({
-                    "run_id": "run-42",
-                    "prompt": "check the chart",
-                    "files": ["src/main.rs"],
-                    "attachments": ["chart.png"],
-                    "forward_attachments": false,
-                }),
-            )
-            .await;
-        assert_eq!(code, 200, "body={body}");
-        let captured = hooks.captured_args.lock().unwrap().clone().expect("media_args forwarded");
-        assert_eq!(captured["files"], json!(["src/main.rs"]));
-        assert_eq!(captured["attachments"], json!(["chart.png"]));
-        assert_eq!(captured["forward_attachments"], json!(false));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn guardrails_prevent_cross_chat_subagent_metadata_leak_and_enforce_approval_role() {
-        let (dir, store) = temp_store("guard-cross-subagent");
-        store
-            .upsert_subagent_run(&SubagentRun {
-                id: "run-secret-other".into(),
-                conversation_id: "conv-other".into(),
-                identity_id: Some("id-secret".into()),
-                identity_name: "SecretIdentity".into(),
-                project_name: "SecretProject".into(),
-                cwd: "/secret/path".into(),
-                title: "secret work".into(),
-                status: "completed".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let hooks = CountingHooks::new();
-        let exec = LocalToolExecutor::new(store.clone(), hooks.clone());
-        let owner_ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        // ReadOnlyCapability rejects cross-chat run_id
-        for ep in [
-            "/v1/supervisor-tools/get-subagent",
-            "/v1/supervisor-tools/read-subagent-output",
-            "/v1/supervisor-tools/read-subagent-diff",
-        ] {
-            let (code, _) = exec
-                .handle_http(&owner_ctx, "POST", ep, json!({ "run_id": "run-secret-other" }))
-                .await;
-            assert_eq!(code, 404, "endpoint {ep} must not expose cross-chat run");
-        }
-
-        // post_message omits cross-chat subagent_run_ids
-        let (c_pm, _) = exec
-            .handle_http(
+        // Owner writes, lists, reads
+        let (st, v) = exec
+            .execute(
                 &owner_ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": "hi", "subagent_run_ids": ["run-secret-other"] }),
+                "write_file",
+                json!({ "path": file_path.to_string_lossy(), "content": "line1\nline2\nline3" }),
             )
             .await;
-        assert_eq!(c_pm, 200);
-        let replies = hooks.replies.lock().unwrap().clone();
-        assert_eq!(replies.len(), 1);
-        assert!(replies[0].subagent_refs.is_null());
+        assert_eq!(st, 200, "write_file failed: {v}");
 
-        // request_approval rejects non-operator roles with 403
-        for role in [None, Some("viewer")] {
-            let (c_deny, _) = exec
-                .handle_http(
-                    &sample_ctx(role, Some("sm-1")),
-                    "POST",
-                    "/v1/supervisor-tools/request-approval",
-                    json!({ "title": "run", "command_preview": "ls" }),
-                )
-                .await;
-            assert_eq!(c_deny, 403);
-        }
-
-        // request_approval with cross-chat subagent_run_id does not leak its metadata
-        let (c_appr, _) = exec
-            .handle_http(
+        let (st, v) = exec
+            .execute(
                 &owner_ctx,
-                "POST",
-                "/v1/supervisor-tools/request-approval",
-                json!({
-                    "title": "run",
-                    "command_preview": "cargo test",
-                    "subagent_run_id": "run-secret-other"
-                }),
+                "list_dir",
+                json!({ "path": work.to_string_lossy() }),
             )
             .await;
-        assert_eq!(c_appr, 200);
-        let apprs = hooks.approvals.lock().unwrap().clone();
-        assert_eq!(apprs.len(), 1);
-        assert!(apprs[0].subagent_run_id.is_none());
-        assert!(apprs[0].identity_id.is_none());
-        assert_ne!(apprs[0].identity_name, "SecretIdentity");
-        assert_ne!(apprs[0].project_name, "SecretProject");
-        assert_ne!(apprs[0].cwd, "/secret/path");
+        assert_eq!(st, 200, "list_dir failed: {v}");
+        assert_eq!(v["count"].as_u64(), Some(1));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let (st, v) = exec
+            .execute(
+                &owner_ctx,
+                "read_file",
+                json!({ "path": file_path.to_string_lossy(), "start_line": 2, "end_line": 3 }),
+            )
+            .await;
+        assert_eq!(st, 200, "read_file failed: {v}");
+        assert_eq!(v["content"].as_str(), Some("line2\nline3"));
+
+        // Owner runs a command
+        let (st, v) = exec
+            .execute(
+                &owner_ctx,
+                "run_command",
+                json!({ "command": "echo hello_builtin_tool", "cwd": work.to_string_lossy() }),
+            )
+            .await;
+        assert_eq!(st, 200, "run_command failed: {v}");
+        assert_eq!(v["exit_code"].as_i64(), Some(0));
+        assert!(v["stdout"].as_str().unwrap_or("").contains("hello_builtin_tool"));
+
+        // Disabling allow_local_tools blocks even owner
+        let mut cfg = store.config().unwrap();
+        cfg.allow_local_tools = false;
+        store.set_config(cfg).unwrap();
+        let (st, _) = exec
+            .execute(
+                &owner_ctx,
+                "list_dir",
+                json!({ "path": work.to_string_lossy() }),
+            )
+            .await;
+        assert_eq!(st, 403);
     }
 
     #[tokio::test]
-    async fn guardrails_cap_post_message_at_five_and_preserve_idempotency_replay() {
-        let (dir, store) = temp_store("guard-msg-cap");
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        for i in 1..=5 {
-            let (code, _) = exec
-                .handle_http(
-                    &ctx,
-                    "POST",
-                    "/v1/supervisor-tools/post-message",
-                    json!({ "content": format!("msg-{i}") }),
-                )
-                .await;
-            assert_eq!(code, 200, "message {i} should succeed");
-        }
-        assert!(exec.posted_to_source_conv(&ctx.brain_run_id));
-
-        // Idempotency replay of msg-1 succeeds and does not hit 429 or double-count
-        let (c_replay, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": "msg-1" }),
+    async fn sensitive_paths_are_rejected() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let exec = LocalToolExecutor::new(store, Arc::new(NoopHooks));
+        let owner_ctx = make_ctx(Some("owner"));
+        let env_file = dir.path().join(".env");
+        let (st, _) = exec
+            .execute(
+                &owner_ctx,
+                "write_file",
+                json!({ "path": env_file.to_string_lossy(), "content": "SECRET=1" }),
             )
             .await;
-        assert_eq!(c_replay, 200);
-
-        // 6th distinct message fails with 429
-        let (c_sixth, b_sixth) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": "msg-6" }),
-            )
-            .await;
-        assert_eq!(c_sixth, 429);
-        assert_eq!(b_sixth["error"], "max_messages_per_wakeup_exceeded");
-        assert!(exec.posted_to_source_conv(&ctx.brain_run_id));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn guardrails_enforce_schedule_interval_min_active_cap_and_bounded_ttl() {
-        let (dir, store) = temp_store("guard-sched");
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        // interval_secs < 60 rejected with 400
-        let (c_short, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({ "schedule_kind": "interval", "interval_secs": 30, "prompt": "too fast" }),
-            )
-            .await;
-        assert_eq!(c_short, 400);
-
-        let (c_once_short, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({ "schedule_kind": "once", "interval_secs": 30, "prompt": "too soon" }),
-            )
-            .await;
-        assert_eq!(c_once_short, 400);
-
-        // Create 20 valid active schedules; each must have non-null expires_at
-        for i in 0..20 {
-            let (code, body) = exec
-                .handle_http(
-                    &ctx,
-                    "POST",
-                    "/v1/supervisor-tools/schedule-wakeup",
-                    json!({
-                        "schedule_kind": "interval",
-                        "interval_secs": 60,
-                        "prompt": format!("check-{i}")
-                    }),
-                )
-                .await;
-            assert_eq!(code, 200, "schedule {i} should succeed");
-            assert!(
-                body["expires_at"].as_str().is_some_and(|s| !s.is_empty()),
-                "schedule response must include non-null expires_at"
-            );
-        }
-        let stored = store.list_schedules(Some("conv-1")).unwrap();
-        assert_eq!(stored.len(), 20);
-        assert!(stored.iter().all(|s| s.expires_at.is_some()));
-
-        // 21st active schedule fails with 429
-        let (c_cap, b_cap) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({
-                    "schedule_kind": "interval",
-                    "interval_secs": 60,
-                    "prompt": "check-21"
-                }),
-            )
-            .await;
-        assert_eq!(c_cap, 429);
-        assert_eq!(b_cap["error"], "max_active_schedules_reached");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn guardrails_post_message_quota_counts_chunks_and_serializes_concurrent_calls() {
-        let (dir, store) = temp_store("guard-msg-chunks");
-        let exec = Arc::new(LocalToolExecutor::new(store.clone(), CountingHooks::new()));
-        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        // A single long message that splits into 3 chunks consumes 3 slots
-        let three_chunks = "a".repeat(MAX_MESSAGE_CHARS * 2 + 100);
-        let (c1, b1) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": three_chunks }),
-            )
-            .await;
-        assert_eq!(c1, 200);
-        assert_eq!(b1["posted_count"], 3);
-
-        // Another 3-chunk message must be rejected with 429 (3 + 3 > 5) without enqueuing partial chunks
-        let three_chunks_2 = "b".repeat(MAX_MESSAGE_CHARS * 2 + 100);
-        let (c2, b2) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": three_chunks_2 }),
-            )
-            .await;
-        assert_eq!(c2, 429);
-        assert_eq!(b2["error"], "max_messages_per_wakeup_exceeded");
-
-        // A 2-chunk message fits in the remaining 2 slots (3 + 2 == 5)
-        let two_chunks = "c".repeat(MAX_MESSAGE_CHARS + 100);
-        let (c3, b3) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/post-message",
-                json!({ "content": two_chunks }),
-            )
-            .await;
-        assert_eq!(c3, 200);
-        assert_eq!(b3["posted_count"], 2);
-
-        // Concurrent calls on a fresh brain_run_id cannot exceed 5 total messages
-        let mut ctx2 = sample_ctx(Some("owner"), Some("sm-2"));
-        ctx2.brain_run_id = "br-concurrent".into();
-        let mut handles = Vec::new();
-        for i in 0..8 {
-            let ex = Arc::clone(&exec);
-            let c = ctx2.clone();
-            handles.push(tokio::spawn(async move {
-                ex.handle_http(
-                    &c,
-                    "POST",
-                    "/v1/supervisor-tools/post-message",
-                    json!({ "content": format!("concurrent-msg-{i}") }),
-                )
-                .await
-                .0
-            }));
-        }
-        let mut ok_count = 0;
-        let mut limit_count = 0;
-        for h in handles {
-            match h.await.unwrap() {
-                200 => ok_count += 1,
-                429 => limit_count += 1,
-                other => panic!("unexpected status {other}"),
-            }
-        }
-        assert_eq!(ok_count, 5);
-        assert_eq!(limit_count, 3);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn guardrails_followup_and_cancel_subagent_enforce_conversation_scope() {
-        let (dir, store) = temp_store("guard-followup-cancel-scope");
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        let make_run = |id: &str, conv: &str| SubagentRun {
-            id: id.into(),
-            conversation_id: conv.into(),
-            status: "running".into(),
-            diff: Value::Null,
-            ..Default::default()
-        };
-        store.upsert_subagent_run(&make_run("run-own", "conv-1")).unwrap();
-        store.upsert_subagent_run(&make_run("run-foreign", "conv-2")).unwrap();
-
-        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        // Cross-conversation followup and cancel must return 404
-        let (c_fu_foreign, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/followup-subagent",
-                json!({ "run_id": "run-foreign", "prompt": "hijack" }),
-            )
-            .await;
-        assert_eq!(c_fu_foreign, 404);
-
-        let (c_cancel_foreign, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/cancel-subagent",
-                json!({ "run_id": "run-foreign", "reason": "hijack" }),
-            )
-            .await;
-        assert_eq!(c_cancel_foreign, 404);
-
-        // Same-conversation followup and cancel succeed
-        let (c_fu_own, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/followup-subagent",
-                json!({ "run_id": "run-own", "prompt": "continue" }),
-            )
-            .await;
-        assert_eq!(c_fu_own, 200);
-
-        let (c_cancel_own, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/cancel-subagent",
-                json!({ "run_id": "run-own", "reason": "done" }),
-            )
-            .await;
-        assert_eq!(c_cancel_own, 200);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn guardrails_schedule_wakeup_rejects_expires_at_before_next_run_at() {
-        let (dir, store) = temp_store("guard-sched-exp");
-        let exec = LocalToolExecutor::new(store.clone(), CountingHooks::new());
-        let ctx = sample_ctx(Some("owner"), Some("sm-1"));
-
-        // ttl_secs shorter than interval_secs -> expires_at <= next_run_at -> 400
-        let (c1, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({
-                    "schedule_kind": "interval",
-                    "interval_secs": 300,
-                    "ttl_secs": 60,
-                    "prompt": "dead schedule"
-                }),
-            )
-            .await;
-        assert_eq!(c1, 400);
-
-        // once run_at beyond MAX_SCHEDULE_TTL_DAYS -> default_exp clamped <= next_run_at -> 400
-        let too_far = (Utc::now() + Duration::days(guardrails::MAX_SCHEDULE_TTL_DAYS + 5)).to_rfc3339();
-        let (c2, _) = exec
-            .handle_http(
-                &ctx,
-                "POST",
-                "/v1/supervisor-tools/schedule-wakeup",
-                json!({
-                    "schedule_kind": "once",
-                    "run_at": too_far,
-                    "prompt": "too far in future"
-                }),
-            )
-            .await;
-        assert_eq!(c2, 400);
-
-        // Ensure neither dead schedule was persisted
-        assert!(store.list_schedules(Some("conv-1")).unwrap().is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(st, 403);
     }
 }

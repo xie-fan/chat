@@ -83,6 +83,12 @@ import type {
   ForwardBatchResp,
   ForwardResp,
   FriendView,
+  HarnessAttachmentView,
+  HarnessMessageView,
+  HarnessSessionStatus,
+  HarnessSessionView,
+  HarnessSettingsView,
+  HarnessTokenView,
   InviteView,
   MessagesPage,
   MessageView,
@@ -1927,4 +1933,111 @@ export const hostControlApi = {
     get<PermissionRuleView[]>(`/acp/hosts/${hostId}/permission-rules`),
   deletePermissionRule: (hostId: string, ruleId: string) =>
     del<void>(`/acp/hosts/${hostId}/permission-rules/${encodeURIComponent(ruleId)}`),
+};
+
+// ---------- Ephemeral Harness Sessions (v0.15.0) ----------
+export function harnessMcpUrl(): string {
+  return `${getServer() || (typeof location !== "undefined" ? location.origin : "")}/v1/harness/mcp`;
+}
+
+export const harnessApi = {
+  listTokens: () => get<HarnessTokenView[]>("/harness/tokens"),
+  createToken: (name: string) => post<HarnessTokenView>("/harness/tokens", { name }),
+  deleteToken: (id: string) => del<void>(`/harness/tokens/${encodeURIComponent(id)}`),
+
+  getSettings: () => get<HarnessSettingsView>("/harness/settings"),
+  updateSettings: (auto_cleanup_days: number) =>
+    put<HarnessSettingsView>("/harness/settings", { auto_cleanup_days }),
+
+  listSessions: () => get<HarnessSessionView[]>("/harness/sessions"),
+  listMessages: (
+    sessionId: string,
+    opts?: { beforeSeq?: number; afterSeq?: number; limit?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.beforeSeq != null) qs.set("before_seq", String(opts.beforeSeq));
+    if (opts?.afterSeq != null) qs.set("after_seq", String(opts.afterSeq));
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return get<HarnessMessageView[]>(
+      `/harness/sessions/${encodeURIComponent(sessionId)}/messages${q ? `?${q}` : ""}`,
+    );
+  },
+  sendMessage: (
+    sessionId: string,
+    body: { content: string; attachment_id?: string | null },
+  ) =>
+    post<{ session: HarnessSessionView; message: HarnessMessageView }>(
+      `/harness/sessions/${encodeURIComponent(sessionId)}/messages`,
+      body,
+    ),
+  markRead: (sessionId: string) =>
+    post<HarnessSessionView>(`/harness/sessions/${encodeURIComponent(sessionId)}/read`, {}),
+  patchSession: (
+    sessionId: string,
+    body: { status?: HarnessSessionStatus; session_name?: string },
+  ) => patch<HarnessSessionView>(`/harness/sessions/${encodeURIComponent(sessionId)}`, body),
+  deleteSession: (sessionId: string) =>
+    del<void>(`/harness/sessions/${encodeURIComponent(sessionId)}`),
+  cleanupSessions: (opts?: { scope?: "done" | "ids"; ids?: string[] }) =>
+    post<{ deleted_count: number; deleted_ids: string[] }>("/harness/sessions/cleanup", {
+      scope: opts?.scope ?? "done",
+      ...(opts?.ids ? { ids: opts.ids } : {}),
+    }),
+  uploadFile: (sessionId: string, file: File): Promise<HarnessAttachmentView> => {
+    const fd = new FormData();
+    fd.append("session_id", sessionId);
+    fd.append("file", file, file.name);
+    return call<HarnessAttachmentView>("/harness/files", { method: "POST", body: fd }, { timeoutMs: 0 });
+  },
+  fetchFileBlob: async (id: string, opts?: { dl?: boolean }): Promise<Blob> => {
+    const gen = session();
+    const srv = getServer();
+    const path = `/harness/files/${encodeURIComponent(id)}${opts?.dl ? "?dl=1" : ""}`;
+    let res = await raw(srv, path, undefined, 0);
+    requireSession(gen);
+    if (res.status === 401) {
+      const refreshed = await tryRefresh(gen, srv);
+      requireSession(gen);
+      if (refreshed.r === "transient") {
+        throw new ApiError(503, "暂时连不上服务器，请稍后再试");
+      }
+      if (refreshed.r === "ok") {
+        res = await raw(srv, path, undefined, 0);
+        requireSession(gen);
+      }
+      const reason =
+        refreshed.r === "invalid"
+          ? refreshed.reason ?? LOGOUT_EXPIRED
+          : res.status === 401 && (await serverDenied(res))
+            ? LOGOUT_EXPIRED
+            : null;
+      if (reason) denySession(401, reason, srv);
+      if (res.status === 401) {
+        throw new ApiError(503, "暂时连不上服务器，请稍后再试");
+      }
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      let msg = text || `读取附件失败 (${res.status})`;
+      try {
+        const j = JSON.parse(text) as { error?: unknown };
+        if (typeof j?.error === "string") msg = j.error;
+      } catch {}
+      throw new ApiError(res.status, msg);
+    }
+    return res.blob();
+  },
+  downloadFile: async (id: string, fileName: string): Promise<void> => {
+    const blob = await harnessApi.fetchFileBlob(id, { dl: true });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName || "attachment";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
 };

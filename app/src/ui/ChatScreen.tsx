@@ -1,13 +1,13 @@
 import { bindStyles } from "../styles/cx";
 import styles from "./ChatScreen.module.css";
 import { Suspense, useEffect, useRef, useState } from "react";
-import { isDesktopShell } from "../api";
 import { revealDownloaded } from "../download";
 import {
   dismissToast,
+  harnessRailSummary,
   isMuted,
-  pendingAcpApprovalsCount,
   setState,
+  shallowEqual,
   useAppSelector,
 } from "../store";
 import {
@@ -15,7 +15,7 @@ import {
   resolveRenderedDark,
   toggleQuickTheme,
 } from "../theme";
-import { openConversation } from "../ws";
+import { openConversation, openHarnessSession, refreshHarnessSessions } from "../ws";
 import Avatar from "./Avatar";
 import { LazyFallback } from "./ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
@@ -27,11 +27,11 @@ import { useMobileLayout } from "./useMobileViewport";
 import {
   ChatBubbleIcon,
   ContactsIcon,
-  CpuIcon,
   GearIcon,
   MoonIcon,
   ShieldIcon,
   SunIcon,
+  TerminalIcon,
   WifiIcon,
   WifiOffIcon,
 } from "./icons";
@@ -39,17 +39,20 @@ import {
 const cx = bindStyles(styles);
 
 const ContactsPanel = retryableLazy(() => import("./ContactsPanel"));
+const HarnessWorkspace = retryableLazy(() => import("./harness/HarnessWorkspace"));
 const MePanel = retryableLazy(() => import("./me/MePanel"));
 const AdminPanel = retryableLazy(() => import("./admin/AdminPanel"));
-const AcpWorkspaceView = __IS_DESKTOP_TARGET__
-  ? retryableLazy(() => import("./acp/AcpWorkspaceView"))
-  : null;
 
 export default function ChatScreen() {
   const me = useAppSelector((s) => s.me);
   const tab = useAppSelector((s) => s.tab);
   const hasActiveConv = useAppSelector(
     (s) => Boolean(s.activeConv) && s.conversations.some((c) => c.id === s.activeConv),
+  );
+  const hasActiveTask = useAppSelector(
+    (s) =>
+      Boolean(s.activeHarnessSessionId) &&
+      s.harnessSessions.some((x) => x.id === s.activeHarnessSessionId),
   );
   const wsReady = useAppSelector((s) => s.wsReady);
   const toasts = useAppSelector((s) => s.toasts);
@@ -59,11 +62,11 @@ export default function ChatScreen() {
       0,
     ),
   );
-  const pendingReq = useAppSelector((s) => s.requests.incoming.length);
-  const desktop = __IS_DESKTOP_TARGET__ && isDesktopShell();
-  const pendingApprovals = useAppSelector((s) =>
-    desktop ? pendingAcpApprovalsCount(s.acpSessions) : 0,
+  const harnessBadge = useAppSelector(
+    (s) => harnessRailSummary(s.harnessSessions),
+    shallowEqual,
   );
+  const pendingReq = useAppSelector((s) => s.requests.incoming.length);
   const [isDark, setIsDark] = useState(() =>
     resolveRenderedDark(readThemeChoice(localStorage)),
   );
@@ -78,26 +81,30 @@ export default function ChatScreen() {
 
   const isMobile = useMobileLayout();
   const mobileChatCovered = isMobile && tab === "chats" && hasActiveConv;
+  const mobileTaskCovered = isMobile && tab === "tasks" && hasActiveTask;
   const railRef = useRef<HTMLElement>(null);
 
-  // 移动端全屏会话覆盖在底部栏与会话列表之上时，对被遮挡的底层区域置 inert 防止焦点穿透
+  // 移动端全屏会话/任务覆盖在底部栏与列表之上时，对被遮挡的底层区域置 inert 防止焦点穿透
   useEffect(() => {
     const rail = railRef.current;
     if (!rail) return;
-    rail.inert = mobileChatCovered;
+    rail.inert = mobileChatCovered || mobileTaskCovered;
     return () => {
       rail.inert = false;
     };
-  }, [mobileChatCovered]);
+  }, [mobileChatCovered, mobileTaskCovered]);
 
   // 移动端系统侧滑返回 / Android 返回键 / 浏览器后退历史同步
   useEffect(() => bindBackHistory(), []);
 
+  // 登录/重连后同步外部 Harness 任务列表以更新导航徽标
   useEffect(() => {
-    if (!desktop && tab === "agents") {
-      setState({ tab: "chats" });
-    }
-  }, [desktop, tab]);
+    if (!wsReady) return;
+    void refreshHarnessSessions().catch(() => {});
+  }, [wsReady]);
+
+  const taskBadgeCount = harnessBadge.unread > 0 ? harnessBadge.unread : harnessBadge.waiting;
+  const taskBadgeAmber = harnessBadge.unread === 0 && harnessBadge.waiting > 0;
 
   return (
     <div className={cx("shell")} data-critical="shell">
@@ -119,44 +126,52 @@ export default function ChatScreen() {
         </button>
 
         <button
+          type="button"
           className={cx(`rail-btn${tab === "chats" ? " on" : ""}`)}
+          aria-current={tab === "chats" ? "page" : undefined}
           onClick={() => setState({ tab: "chats" })}
           data-testid="rail-chats"
         >
           <ChatBubbleIcon />
-          <span>会话</span>
+          <span>消息</span>
           {totalUnread > 0 && (
             <em className={cx("badge")}>{totalUnread > 99 ? "99+" : totalUnread}</em>
           )}
         </button>
 
         <button
+          type="button"
+          className={cx(`rail-btn${tab === "tasks" ? " on" : ""}`)}
+          aria-current={tab === "tasks" ? "page" : undefined}
+          onClick={() => setState({ tab: "tasks" })}
+          data-testid="rail-tasks"
+          title="外部 Harness 任务会话"
+        >
+          <TerminalIcon size={20} />
+          <span>任务</span>
+          {taskBadgeCount > 0 && (
+            <em className={cx(`badge${taskBadgeAmber ? " amber" : ""}`)}>
+              {taskBadgeCount > 99 ? "99+" : taskBadgeCount}
+            </em>
+          )}
+        </button>
+
+        <button
+          type="button"
           className={cx(`rail-btn${tab === "contacts" ? " on" : ""}`)}
+          aria-current={tab === "contacts" ? "page" : undefined}
           onClick={() => setState({ tab: "contacts" })}
           data-testid="rail-contacts"
         >
           <ContactsIcon />
-          <span>联系人</span>
+          <span>通讯录</span>
           {pendingReq > 0 && <em className={cx("badge")}>{pendingReq}</em>}
         </button>
 
-        {desktop && (
-          <button
-            className={cx(`rail-btn${tab === "agents" ? " on" : ""}`)}
-            onClick={() => setState({ tab: "agents" })}
-            data-testid="rail-agents"
-            title="本机直连 Agent（仅桌面端）"
-          >
-            <CpuIcon size={20} />
-            <span>Agent</span>
-            {pendingApprovals > 0 && (
-              <em className={cx("badge amber")}>{pendingApprovals}</em>
-            )}
-          </button>
-        )}
-
         <button
+          type="button"
           className={cx(`rail-btn${tab === "me" ? " on" : ""}`)}
+          aria-current={tab === "me" ? "page" : undefined}
           onClick={() => setState({ tab: "me" })}
           data-testid="rail-me"
         >
@@ -166,7 +181,9 @@ export default function ChatScreen() {
 
         {me?.role === "admin" && (
           <button
+            type="button"
             className={cx(`rail-btn${tab === "admin" ? " on" : ""}`)}
+            aria-current={tab === "admin" ? "page" : undefined}
             onClick={() => setState({ tab: "admin" })}
             data-testid="rail-admin"
           >
@@ -200,17 +217,17 @@ export default function ChatScreen() {
           <ChatView />
         </>
       )}
+      {tab === "tasks" && (
+        <LazyErrorBoundary label="任务" resetKey={tab}>
+          <Suspense fallback={<LazyFallback label="正在加载任务工作区…" />}>
+            <HarnessWorkspace />
+          </Suspense>
+        </LazyErrorBoundary>
+      )}
       {tab === "contacts" && (
         <LazyErrorBoundary label="联系人" resetKey={tab}>
           <Suspense fallback={<LazyFallback label="正在加载联系人…" />}>
             <ContactsPanel />
-          </Suspense>
-        </LazyErrorBoundary>
-      )}
-      {__IS_DESKTOP_TARGET__ && tab === "agents" && desktop && AcpWorkspaceView && (
-        <LazyErrorBoundary label="Agent 工作区" resetKey={tab}>
-          <Suspense fallback={<LazyFallback label="正在加载 Agent 工作区…" />}>
-            <AcpWorkspaceView />
           </Suspense>
         </LazyErrorBoundary>
       )}
@@ -238,6 +255,7 @@ export default function ChatScreen() {
             onActivate={() => {
               dismissToast(t.id);
               if (t.filePath) void revealDownloaded(t.filePath);
+              else if (t.harnessSessionId) openHarnessSession(t.harnessSessionId);
               else if (t.convId) openConversation(t.convId);
             }}
             actions={
