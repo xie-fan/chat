@@ -373,6 +373,7 @@ export type WsOut =
   | { type: "pins_updated"; conversation_id: string }
   | { type: "force_logout"; reason: string }
   | { type: "acp_event"; event: string; data: unknown }
+  | { type: "harness_event"; event: string; data: Record<string, unknown> }
   | {
       type: "supervisor_activity";
       conversation_id: string;
@@ -977,6 +978,8 @@ export interface SubagentRefView {
 /** 聊天内紧凑权限审批条（在线由服务端先到先得仲裁，离线 DM 由宿主本地仲裁） */
 export interface SupervisorApprovalView {
   id: string;
+  /** 宿主 IPC 的本地审批 ID。配对后 host_id 也可能存在，尚未同步时 server_approval_id 为 null。 */
+  local_id?: string;
   server_approval_id?: string | null;
   host_id?: string;
   supervisor_bot_id?: string;
@@ -1061,6 +1064,8 @@ export interface SupervisorLocalConfig {
   has_api_key?: boolean;
   api_timeout_secs?: number;
   api_max_steps?: number;
+  /** 允许内置主管执行本机文件读写与命令工具（list_dir/read_file/write_file/run_command） */
+  allow_local_tools?: boolean;
   /** 宿主机单调配置版本（用于远端写入乐观并发校验） */
   config_version?: number;
 }
@@ -1084,6 +1089,11 @@ export type SupervisorLocalConfigPatch = Partial<
   api_max_steps?: number | null;
 };
 
+export interface DirectApiModelsResult {
+  models: string[];
+  default_model?: string | null;
+}
+
 export interface LocalAgent {
   id: string;
   preset: string;
@@ -1096,6 +1106,14 @@ export interface LocalAgent {
   has_env_secrets?: boolean;
   default_model?: string | null;
   model_options: string[];
+  /** CLI 探测到的默认思考档位 */
+  default_thinking?: string | null;
+  /** CLI 探测到的可用思考档位（Agent 级默认） */
+  thinking_options?: string[];
+  /** CLI 探测到的按模型区分的真实思考档位映射（空数组表示该模型不支持调节思考） */
+  model_thinking_options?: Record<string, string[]>;
+  /** 是否已完成过思考档位探测（避免未暴露思考选项的旧 CLI 重复自动探测） */
+  thinking_probed?: boolean;
   supports_mcp: boolean;
   supports_supervisor: boolean;
   created_at: string;
@@ -1366,4 +1384,57 @@ export interface BootstrapResult {
   supervisors?: SupervisorView[];
   acp?: AcpBootstrap;
   degraded?: BootstrapOptionalSection[];
+}
+
+// ---------- Ephemeral Harness Sessions (v0.15.0) ----------
+export type HarnessSessionStatus = "running" | "waiting" | "done";
+
+export interface HarnessTokenView {
+  id: string;
+  name: string;
+  token: string;
+  created_at: string;
+  last_used_at: string | null;
+  active_sessions: number;
+  waiting_sessions: number;
+}
+
+export interface HarnessSettingsView {
+  auto_cleanup_days: number;
+  done_sessions: number;
+}
+
+export interface HarnessAttachmentView {
+  id: string;
+  file_name: string;
+  mime: string;
+  size: number;
+}
+
+export interface HarnessSessionView {
+  id: string;
+  machine_name: string;
+  harness_name: string;
+  project_name: string;
+  session_name: string;
+  session_key: string | null;
+  status: HarnessSessionStatus;
+  last_seq: number;
+  user_read_seq: number;
+  unread_count: number;
+  last_message_preview: string;
+  last_message_at: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HarnessMessageView {
+  id: string;
+  session_id: string;
+  seq: number;
+  sender: "harness" | "user";
+  content: string;
+  attachment?: HarnessAttachmentView | null;
+  created_at: string;
 }

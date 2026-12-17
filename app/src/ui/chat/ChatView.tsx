@@ -61,6 +61,9 @@ import type {
 import { refreshAcpBootstrap, sendMeeting, isLocalAttachmentId, getPendingLocalFile } from "../../ws";
 import EmptyState from "../EmptyState";
 import { confirmDialog } from "../Modal";
+import { hasOpenModalDialog } from "../useLightDismissDialog";
+import { useMobileLayout } from "../useMobileViewport";
+import { useSwipeBack } from "../useSwipeBack";
 import { extractRemoteBrainHistoryRuns, mergeBrainRunsWithLiveEvents, mergeRefreshedBrainRuns } from "../supervisor/supervisorSteps";
 import { isSubagentActive, isSupervisorUser } from "../supervisor/supervisorMeta";
 import ChatComposer from "./ChatComposer";
@@ -68,7 +71,7 @@ import ChatHeader from "./ChatHeader";
 import ChatOverlays from "./ChatOverlays";
 import type { RecordViewState } from "./ChatRecordView";
 import MessageTimeline from "./MessageTimeline";
-import { resetBackLayers } from "./backStack";
+import { BACK_PRIORITY, pushBackLayer, resetBackLayers } from "./backStack";
 import {
   editRejected,
   ownsEditResult,
@@ -276,63 +279,30 @@ export default function ChatView() {
     const keep = (data: SupervisorSummaryView) => { if (!cancelled) setSummaryState({ key: summaryKey, data }); };
     if (isComposerSupervisorLocal) {
       void Promise.all([
-        hostBridge.listIdentities(),
-        hostBridge.listProjects(),
-        hostBridge.listModelProfiles().then(
-          (list) => ({ ok: true as const, list }),
-          () => ({ ok: false as const, list: null }),
-        ),
+        hostBridge.getSupervisorConfig().catch(() => null),
+        hostBridge.listSchedules().catch(() => []),
       ])
-        .then(([ids, projs, profRes]) => {
+        .then(([cfg, scheds]) => {
           if (cancelled) return;
-          const profMap = new Map((profRes.list ?? []).map((p) => [p.id, p]));
-          const agMap = new Map(localAgents.map((a) => [a.id, a]));
           keep({
             host_online: true,
-            identities: ids.map((it) => {
-              const bound = (it.profiles ?? []).map((b, idx) => {
-                const p = profMap.get(b.profile_id);
-                const ag = p ? agMap.get(p.agent_id) : undefined;
-                return {
-                  order: idx + 1,
-                  profile_id: b.profile_id,
-                  profile_name: p?.name ?? b.profile_id,
-                  agent_name: ag?.name ?? null,
-                  agent_preset: ag?.preset ?? null,
-                  supports_mcp: ag?.supports_mcp,
-                  model: p ? p.model || ag?.default_model || "" : "",
-                  thinking_level: p?.thinking_level || "",
-                  preference: b.preference,
-                };
-              });
-              const primary = bound[0];
-              const primaryResolved = Boolean(primary && profRes.ok && profMap.has(primary.profile_id));
-              const legacyAg = !primaryResolved && it.agent_id ? agMap.get(it.agent_id) : undefined;
-              return {
-                id: it.id,
-                name: it.name,
-                description: it.description,
-                agent_name: primaryResolved ? primary.agent_name : (legacyAg?.name ?? primary?.agent_name ?? null),
-                agent_preset: primaryResolved ? primary.agent_preset : (legacyAg?.preset ?? primary?.agent_preset ?? null),
-                model: (primaryResolved ? primary.model : "") || it.model || legacyAg?.default_model || "",
-                thinking_level: (primaryResolved ? primary.thinking_level : "") || it.thinking_level,
-                profiles: bound,
-                mode: it.mode,
-                permission_policy: it.permission_policy,
-                use_worktree: it.use_worktree,
-                mcp_count: it.custom_mcp_servers?.length ?? 0,
-              };
-            }),
-            projects: projs.map((p) => ({
-              id: p.id,
-              name: p.name,
-              description: p.description,
-              is_favorite: p.is_favorite,
-            })),
+            identities: [],
+            projects: [],
             scan_roots_count: 0,
-            schedules: [],
+            schedules: scheds.map((sc) => ({
+              id: sc.id,
+              name: sc.name,
+              schedule_kind: sc.schedule_kind,
+              cron_expr: sc.cron_expr,
+              interval_secs: sc.interval_secs,
+              enabled: sc.enabled,
+              next_run_at: sc.next_run_at,
+              run_count: sc.run_count,
+            })),
             permission_rules: [],
-            agent_count: localAgents.length,
+            agent_count: 1,
+            supervisor_model: cfg?.model ?? null,
+            supervisor_thinking_level: cfg?.thinking_level ?? null,
           });
         })
         .catch(() => {});
@@ -696,59 +666,26 @@ export default function ChatView() {
     let alive = true;
     const hostId = activeSupervisor?.host_id ?? activeSupervisorHost?.id ?? null;
     if (hostId && isLocalAcpHost(hostId)) {
-      void Promise.all([
-        hostBridge.listSubagents(conv.id, 60).catch(() => []),
-        hostBridge.listPendingReplies(conv.id).catch(() => []),
-        hostBridge.listPendingApprovals(conv.id).catch(() => []),
-      ]).then(([runs, replies, approvals]) => {
-        if (!alive) return;
-        setState((cur) => {
-          const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-          for (const r of runs) byId.set(r.id, r);
-          const serverMsgs = cur.messages[conv.id] ?? [];
-          const seenIds = new Set(serverMsgs.filter((m) => !m.id.startsWith("client:")).map((m) => m.id));
-          const seenCids = new Set(serverMsgs.map((m) => m.client_msg_id).filter(Boolean));
-          const unsynced = replies.filter(
-            (r) =>
-              r.status !== "synced" &&
-              !(r.server_msg_id && seenIds.has(r.server_msg_id)) &&
-              !seenCids.has(r.reply_client_msg_id),
-          );
-          const seenApprs = new Set(
-            serverMsgs.map((m) => m.supervisor_approval?.id).filter((x): x is string => Boolean(x)),
-          );
-          const localOnlyApprs = approvals.filter(
-            (a) => !seenApprs.has(a.id) && !(a.server_approval_id && seenApprs.has(a.server_approval_id)),
-          );
-          const subagentRunHosts = mergeSubagentRunHosts(cur.subagentRunHosts, runs, hostId);
-          return {
-            ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
-            subagentRuns: Array.from(byId.values()).sort(
-              (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
-            ),
-            localPendingReplies: { ...cur.localPendingReplies, [conv.id]: unsynced },
-            localApprovals: { ...cur.localApprovals, [conv.id]: localOnlyApprs },
-          };
-        });
-      });
-    } else if (activeSupervisor && activeSupervisor.host_online) {
-      void supervisors
-        .listSubagents(activeSupervisor.bot_user_id, { conversationId: conv.id, limit: 40 })
-        .then((res) => {
-          if (!alive || !res.runs?.length) return;
+      void hostBridge
+        .listPendingReplies(conv.id)
+        .catch(() => [])
+        .then((replies) => {
+          if (!alive) return;
           setState((cur) => {
-            const byId = new Map(cur.subagentRuns.map((r) => [r.id, r]));
-            for (const r of res.runs) byId.set(r.id, r);
-            const subagentRunHosts = mergeSubagentRunHosts(cur.subagentRunHosts, res.runs, activeSupervisor.host_id);
+            const serverMsgs = cur.messages[conv.id] ?? [];
+            const seenIds = new Set(serverMsgs.filter((m) => !m.id.startsWith("client:")).map((m) => m.id));
+            const seenCids = new Set(serverMsgs.map((m) => m.client_msg_id).filter(Boolean));
+            const unsynced = replies.filter(
+              (r) =>
+                r.status !== "synced" &&
+                !(r.server_msg_id && seenIds.has(r.server_msg_id)) &&
+                !seenCids.has(r.reply_client_msg_id),
+            );
             return {
-              ...(subagentRunHosts !== cur.subagentRunHosts ? { subagentRunHosts } : {}),
-              subagentRuns: Array.from(byId.values()).sort(
-                (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at),
-              ),
+              localPendingReplies: { ...cur.localPendingReplies, [conv.id]: unsynced },
             };
           });
-        })
-        .catch(() => {});
+        });
     }
     return () => {
       alive = false;
@@ -1085,15 +1022,49 @@ export default function ChatView() {
 
   const previewBlocksBack = Boolean((preview || stagedPreview) && !previewCollapsed);
   const fwdOpen = Boolean(fwdMsg || fwdBatch || fwdRecord);
+  const isMobileLayout = useMobileLayout();
+
+  const handleCloseInfo = useCallback(() => setShowInfo(false), []);
+  const handleCloseSheet = useCallback(() => setSheet(null), []);
+  const handleCloseConversation = useCallback(() => setState({ activeConv: null }), []);
+
+  // 移动端全屏会话页注册为 page 级返回层（低于所有浮层/弹窗）
+  useEffect(() => {
+    if (!isMobileLayout || !convId) return;
+    return pushBackLayer(handleCloseConversation, { priority: BACK_PRIORITY.page });
+  }, [isMobileLayout, convId, handleCloseConversation]);
+
+  const hasChatOverlayOpen = Boolean(
+    showInfo ||
+      showPoll ||
+      fwdOpen ||
+      recordView ||
+      previewBlocksBack ||
+      msgMenu ||
+      sheet ||
+      supDrawer.open ||
+      supConfigHost ||
+      msMode,
+  );
+
+  useSwipeBack({
+    ref: chatViewRef,
+    enabled: isMobileLayout && Boolean(convId) && !hasChatOverlayOpen,
+    canStart: () => !hasOpenModalDialog(),
+    onBack: handleCloseConversation,
+  });
 
   useChatKeyboard({
     msMode,
+    showInfo,
     recordView,
     previewBlocksBack,
     fwdOpen,
     msgMenuOpen: Boolean(msgMenu),
     sheetOpen: Boolean(sheet),
     onExitMultiSelect: exitMultiSelect,
+    onCloseInfo: handleCloseInfo,
+    onCloseSheet: handleCloseSheet,
     onPopRecordLevel: popRecordLevel,
     onCloseRecordView: closeRecordView,
     onCloseAllPreview: closeAllPreview,
@@ -1569,43 +1540,6 @@ export default function ChatView() {
     [openPreview, startReply, askSupervisorAbout, doCopy, onEnterMultiSelect, doRecall, startEdit, doPin, doFavorite],
   );
 
-  const handleResolveApproval = useCallback(
-    async (approval: SupervisorApprovalView, decision: ApprovalDecision) => {
-      const serverId = approval.server_approval_id ?? (approval.host_id ? approval.id : null);
-      const localHost = isLocalAcpHost(
-        approval.host_id ?? activeSupervisor?.host_id ?? activeSupervisorHost?.id,
-      );
-      if (getState().wsReady && serverId && !serverId.startsWith("local:")) {
-        try {
-          const updated = await supervisors.resolveApproval(serverId, decision);
-          setState((cur) =>
-            applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
-          );
-          return;
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 409) {
-            setHint("该审批已被其他端处理");
-            return;
-          }
-          if (!localHost) throw e;
-        }
-      }
-      if (localHost) {
-        const updated = await hostBridge.resolveApprovalLocal({
-          approvalId: approval.id,
-          decision,
-          decidedByName: getState().me?.display_name,
-        });
-        setState((cur) =>
-          applyApprovalUpdated(cur, approval.conversation_id, approval.message_id, updated),
-        );
-        return;
-      }
-      throw new Error("当前离线且非本机宿主，无法提交审批");
-    },
-    [activeSupervisor?.host_id, activeSupervisorHost?.id],
-  );
-
   const handleCancelBrainRun = useCallback(async (
     convId: string,
     runId?: string,
@@ -1633,7 +1567,6 @@ export default function ChatView() {
         await hostBridge.cancelBrainRun({
           runId: runId ?? null,
           conversationId: convId,
-          cancelSubagents: false,
           reason: "用户手动停止",
         });
       } else if (targetSup) {
@@ -1760,7 +1693,6 @@ export default function ChatView() {
   }, []);
 
   const handleToggleInfo = useCallback(() => setShowInfo((v) => !v), []);
-  const handleCloseInfo = useCallback(() => setShowInfo(false), []);
   const handleOpenSupConfig = useCallback(() => {
     if (activeSupervisorHost) setSupConfigHostId(activeSupervisorHost.id);
   }, [activeSupervisorHost]);
@@ -1775,7 +1707,6 @@ export default function ChatView() {
   const handleClosePoll = useCallback(() => setShowPoll(false), []);
   const handleClearEmojiPick = useCallback(() => setEmojiPick(null), []);
   const handleCloseMsgMenu = useCallback(() => setMsgMenu(null), []);
-  const handleCloseSheet = useCallback(() => setSheet(null), []);
   const handleCloseFwdMsg = useCallback(() => setFwdMsg(null), []);
   const handleCloseFwdBatch = useCallback(() => setFwdBatch(null), []);
   const handleCloseFwdRecord = useCallback(() => setFwdRecord(null), []);
@@ -1871,7 +1802,6 @@ export default function ChatView() {
         onReedit={(entry) => void reeditMsg(entry)}
         onOpenPreview={openPreview}
         onOpenRecord={openRecord}
-        onResolveApproval={handleResolveApproval}
         onCancelBrainRun={handleCancelBrainRun}
         onOpenSupDrawer={setSupDrawer}
         onApplyStarterPrompt={handleApplyStarterPrompt}

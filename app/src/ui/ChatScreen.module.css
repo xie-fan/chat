@@ -1,20 +1,20 @@
 
 .shell { display: flex; height: 100%; overflow: hidden; min-height: 0; }
 .rail {
-  width: 72px;
+  width: 64px;
   background: var(--bg-rail);
   border-right: 1px solid var(--border-color);
   display: flex; flex-direction: column; align-items: center;
   padding: 16px 0 14px; gap: 6px; flex-shrink: 0;
 }
 .rail-avatar {
-  width: 38px; height: 38px; border-radius: 50%; background: var(--accent-bg);
+  width: 36px; height: 36px; border-radius: 10px; background: var(--accent-bg);
   color: var(--on-accent); display: grid; place-items: center; font-weight: 600; margin-bottom: 12px;
 }
 .rail-btn {
-  width: 56px; padding: 8px 4px; border: none; background: transparent;
-  color: var(--text-muted); font-size: 11px; font-weight: 500;
-  border-radius: 14px; position: relative; cursor: pointer;
+  width: 48px; padding: 8px 4px; border: none; background: transparent;
+  color: var(--text-muted); font-size: 10.5px; font-weight: 500; letter-spacing: -0.01em;
+  border-radius: 10px; position: relative; cursor: pointer;
   display: flex; flex-direction: column; align-items: center; gap: 3px;
   transition: background .15s, color .15s;
 }
@@ -45,22 +45,27 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rail-avatar:global(.avatar) {
-  width: 42px; height: 42px; border-radius: 14px;
+  width: 38px; height: 38px; border-radius: 10px;
   background: var(--accent-bg); color: var(--on-accent); font-weight: 600; margin-bottom: 14px;
-  box-shadow: 0 4px 12px var(--accent-ring); cursor: pointer;
-  border: 2px solid var(--bg-panel); overflow: hidden; }
+  box-shadow: var(--shadow-sm); cursor: pointer;
+  border: 1px solid var(--border-color); overflow: hidden;
+  transition: transform .15s;
+}
+.rail-avatar:global(.avatar):hover { transform: scale(1.04); }
 .toast-act { color: var(--accent-fg); font-weight: 600; align-self: flex-end; padding: 2px 4px; }
 .rail-btn:hover { background: var(--bg-hover); color: var(--text-main); }
 .rail-btn .badge {
-  position: absolute; top: 3px; right: 6px;
-  background: var(--danger-bg); color: var(--on-danger); font-size: 10px; font-weight: 700;
+  position: absolute; top: 2px; right: 2px;
+  background: var(--accent-bg); color: var(--on-accent); font-size: 10px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
   border-radius: 999px; padding: 1px 5px; min-width: 16px; line-height: 14px;
 }
 .rail-btn .badge.amber { background: #B45309; color: var(--on-danger); }
 .rail-icon-btn {
-  width: 38px; height: 38px; border-radius: 12px; border: 1px solid var(--border-color);
-  background: var(--bg-elevated); color: var(--text-secondary);
+  width: 36px; height: 36px; border-radius: 10px; border: 1px solid transparent;
+  background: transparent; color: var(--text-secondary);
   display: grid; place-items: center; cursor: pointer;
+  transition: background .15s, color .15s;
 }
 .rail-icon-btn:hover { color: var(--text-main); background: var(--bg-hover); }
 @media (max-width: 720px) {

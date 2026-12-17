@@ -1,7 +1,11 @@
+import { useRef } from "react";
 import type { AttachmentView, MessageView, RecordItem } from "../../types";
 import RichText from "../../richText";
 import Avatar from "../Avatar";
 import InteractiveRow from "../InteractiveRow";
+import { hasOpenModalDialog } from "../useLightDismissDialog";
+import { useMobileLayout } from "../useMobileViewport";
+import { useSwipeBack } from "../useSwipeBack";
 import AttachmentImage from "./AttachmentImage";
 import AudioBubble from "./AudioBubble";
 import { imageBubbleSize } from "../mediaFormat";
@@ -230,11 +234,27 @@ export default function ChatRecordView({
   /** 打开记录内附件的查看器/预览（调用方给它挂 record 上下文工具栏） */
   onPreview: (att: AttachmentView) => void;
 }) {
+  const maskRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const isMobile = useMobileLayout();
+  const hasNestedLevel = view.levels.length > 1;
+  useSwipeBack({
+    ref: panelRef,
+    scrimRef: maskRef,
+    enabled: isMobile,
+    resetAfterCommit: hasNestedLevel,
+    canStart: () => !hasOpenModalDialog(),
+    onBack: () => {
+      if (hasNestedLevel) onPopLevel();
+      else onClose();
+    },
+  });
+
   const top = view.levels[view.levels.length - 1];
   return (
     // Z.recordView：查看页在一切弹窗之下（记录内预览/转发弹窗都要压过它）
-    <div className={cx("rv-mask")} style={{ zIndex: Z.recordView }} onClick={onClose}>
-      <div className={cx("record-view")} data-testid="record-view" onClick={(e) => e.stopPropagation()}>
+    <div ref={maskRef} className={cx("rv-mask")} style={{ zIndex: Z.recordView }} onClick={onClose}>
+      <div ref={panelRef} className={cx("record-view")} data-testid="record-view" onClick={(e) => e.stopPropagation()}>
         <div className={cx("rv-head")}>
           {view.levels.length > 1 && (
             <button type="button" className={cx("icon-btn rv-back")} data-testid="record-back" onClick={onPopLevel} aria-label="返回上一层">

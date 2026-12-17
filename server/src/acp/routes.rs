@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use super::authz::{self, HostRole};
 use super::{
     agent_from_row, apply_agent_probed_models, base64_encode, broadcast_acp, call_host_rpc,
@@ -15,10 +16,10 @@ use crate::error::{AppError, AppResult};
 use crate::model::UserPublic;
 use crate::state::{ConnMsg, SharedState};
 use axum::{
-    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::{ConnectInfo, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, patch, post, put},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -35,12 +36,9 @@ const MAX_PROMPT_ATTACHMENTS: usize = 10;
 const MAX_PROMPT_FILE_REFS: usize = 20;
 const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
 
-pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
-    let body_cap = cfg.upload_max_bytes.saturating_add(UPLOAD_BODY_MARGIN);
+pub fn router(_cfg: &crate::config::Config) -> Router<SharedState> {
     Router::new()
         .route("/bootstrap", get(get_bootstrap))
-        .route("/sessions/{id}/turns", get(get_session_turns))
-        .route("/settings", put(put_settings))
         .route("/hosts/pair-code", post(create_pair_code))
         .route("/hosts/pair", post(exchange_pair_code))
         .route("/hosts/pair-local", post(pair_local))
@@ -53,27 +51,6 @@ pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
             put(upsert_host_grant).delete(delete_host_grant),
         )
         .route("/hosts/{id}", patch(rename_host).delete(delete_host))
-        .route("/hosts/{id}/dirs", get(list_host_dirs))
-        .route("/hosts/{id}/file", get(read_host_file))
-        .route("/agents", post(create_agent))
-        .route("/agents/{id}", patch(update_agent).delete(delete_agent))
-        .route("/agents/{id}/probe-models", post(probe_agent_models))
-        .route("/workspaces", post(create_workspace))
-        .route("/workspaces/{id}", delete(delete_workspace))
-        .route("/workspaces/{id}/git-checkout", post(git_checkout))
-        .route("/sessions", post(create_session))
-        .route(
-            "/sessions/{id}",
-            patch(update_session).delete(delete_session),
-        )
-        .route("/sessions/{id}/prompts", post(send_prompt))
-        .route("/sessions/{id}/cancel", post(cancel_prompt))
-        .route("/permissions/{turn_id}", post(reply_permission))
-        .route(
-            "/files",
-            post(upload_acp_file).layer(DefaultBodyLimit::max(body_cap)),
-        )
-        .route("/files/{id}", get(download_acp_file))
 }
 
 async fn uid_of(headers: &HeaderMap, st: &SharedState) -> AppResult<Uuid> {
@@ -572,7 +549,7 @@ async fn delete_host(
     };
     cancel_sessions_on_hosts(&st, uid, &running_sessions);
     if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
-        let _ = conn.tx.try_send(ConnMsg::Shutdown(
+        conn.push_control(ConnMsg::Shutdown(
             json!({ "type": "force_logout", "reason": "host_removed" }).to_string(),
         ));
     }
@@ -1996,7 +1973,7 @@ async fn reply_permission(
     );
 
     if let Some(conn) = st.acp_hosts.get(&host_id) {
-        let _ = conn.tx.try_send(ConnMsg::Frame(
+        conn.push_control(ConnMsg::Frame(
             json!({
                 "type": "permission_reply",
                 "session_id": sess_id,

@@ -165,6 +165,7 @@ pub async fn handle_session(
     loop {
         // 出站队列满：广播方已丢帧，断开让客户端重连补齐
         if stalled.load(Ordering::Relaxed) {
+            tracing::warn!(%conn_id, "ws outbound queue stalled, closing");
             break;
         }
         tokio::select! {
@@ -172,6 +173,7 @@ pub async fn handle_session(
                 match out {
                     Some(ConnMsg::Frame(payload)) => {
                         if !send_timed(&mut sink, Message::Text(payload.into()), t).await {
+                            tracing::warn!(%conn_id, "ws outbound frame send failed or timed out");
                             break;
                         }
                     }
@@ -187,10 +189,16 @@ pub async fn handle_session(
             }
             _ = ping.tick() => {
                 if last_inbound.elapsed() > idle_timeout {
+                    tracing::warn!(
+                        %conn_id,
+                        idle_ms = last_inbound.elapsed().as_millis() as u64,
+                        "ws idle timeout, closing"
+                    );
                     send_timed(&mut sink, Message::Close(None), t).await;
                     break;
                 }
                 if !send_timed(&mut sink, Message::Ping(Vec::new().into()), t).await {
+                    tracing::warn!(%conn_id, "ws ping send failed or timed out");
                     break;
                 }
             }
@@ -234,7 +242,11 @@ pub async fn handle_session(
                             _ => {}
                         }
                     }
-                    Some(Err(_)) | None => break,
+                    Some(Err(e)) => {
+                        tracing::warn!(%conn_id, error = %e, "ws inbound error, closing");
+                        break;
+                    }
+                    None => break,
                 }
             }
         }
@@ -382,25 +394,26 @@ async fn broadcast_posted_inner(
     client_msg_id: Option<&str>,
 ) {
     if posted.inserted {
-        let message_frame = |key: Option<&str>| {
+        let message_frame = |uid, key: Option<&str>| {
             frame(&WsOut::Message {
-                message: posted.message.clone(),
+                message: posted.message_for(uid),
                 client_msg_id: key.map(str::to_owned),
             })
         };
-        let public = message_frame(None);
-        if let Some(key) = client_msg_id {
-            let sender = message_frame(Some(key));
-            for uid in &posted.member_ids {
-                let payload = if *uid == posted.message.sender_id {
-                    &sender
-                } else {
-                    &public
-                };
-                st.send_to_user(*uid, payload);
+        // 各组只序列化一次；client_msg_id 仍仅发送者本人的设备可见。
+        let mut visible = None;
+        let mut redacted = None;
+        for &uid in &posted.member_ids {
+            if uid == posted.message.sender_id && client_msg_id.is_some() {
+                st.send_to_user(uid, &message_frame(uid, client_msg_id));
+                continue;
             }
-        } else {
-            st.send_to_users(&posted.member_ids, &public);
+            let payload = if posted.reply_for(uid).is_some() {
+                &mut visible
+            } else {
+                &mut redacted
+            };
+            st.send_to_user(uid, payload.get_or_insert_with(|| message_frame(uid, None)));
         }
         // 发送者已读位置在事务内推进到这条：同步给他的其他设备清角标。
         st.send_to_user(
@@ -415,7 +428,7 @@ async fn broadcast_posted_inner(
             crate::push::schedule(st, conv, posted);
             crate::fcm::schedule(st, &posted.message);
         }
-        crate::api::dispatch_bots(st, conv, &posted.message);
+        crate::api::dispatch_bots(st, conv, posted);
     }
     // 新 @本人消息已在事务内解除其归档：偏好帧只发给本人全部连接（其他成员不可见）
     for target in &posted.unarchived {
@@ -583,10 +596,9 @@ async fn on_text(
         }
         // 旧客户端仍会上报前台状态；推送已不再看它，收下即可
         Ok(WsIn::ClientState { .. }) => (Ok(()), ErrorCtx::default()),
-        Ok(WsIn::Typing { conversation_id }) => (
-            typing(st, uid, conversation_id).await,
-            ErrorCtx::default(),
-        ),
+        Ok(WsIn::Typing { conversation_id }) => {
+            (typing(st, uid, conversation_id).await, ErrorCtx::default())
+        }
         Ok(WsIn::Read {
             conversation_id,
             seq,

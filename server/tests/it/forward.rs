@@ -682,3 +682,326 @@ async fn ui2_forward_keeps_reply_to() {
     assert_eq!(msg["content"], "这是回复");
     assert_eq!(msg["forwarded_from"], b.username);
 }
+
+pub(super) fn assert_quote(message: &Value, original: &str, excerpt: Option<&str>) {
+    assert_eq!(message["reply_to_id"], original, "{message}");
+    let preview = message.get("reply_to_preview").expect("保留引用字段");
+    if let Some(text) = excerpt {
+        assert_eq!(preview["message_id"], original);
+        assert_eq!(preview["excerpt"], text);
+        assert_eq!(preview["deleted"], text.is_empty());
+    } else {
+        assert!(
+            preview.is_null(),
+            "不应泄露原文、发送者或撤回信息: {preview}"
+        );
+    }
+}
+
+/// Bot 和主管的主人能读自己的文件传输助手，接收消息的账号没有这份权限。
+pub(super) async fn forward_private_reply(base: &str, owner: &TestUser, target: &str) -> String {
+    let source = self_conv(base, owner).await;
+    let conv = source["id"].as_str().unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(base, owner).await)
+        .await
+        .unwrap();
+    let orig = ws_send(
+        &mut ws,
+        conv,
+        json!({"client_msg_id":"private", "content":"owner only"}),
+    )
+    .await;
+    let original = orig["id"].as_str().unwrap();
+    let reply = ws_send(
+        &mut ws,
+        conv,
+        json!({"client_msg_id":"reply", "content":"shared", "reply_to_id":original}),
+    )
+    .await;
+    let body: Value = post_forward(
+        base,
+        owner,
+        reply["id"].as_str().unwrap(),
+        &[target.to_owned()],
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_quote(&body["results"][0]["message"], original, Some("owner only"));
+    original.to_owned()
+}
+
+async fn request_json(user: &TestUser, request: reqwest::RequestBuilder) -> Value {
+    request
+        .header("authorization", authz(&user.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn assert_forward_views(
+    base: &str,
+    user: &TestUser,
+    group: &str,
+    ids: &[String],
+    original: &str,
+    excerpt: Option<&str>,
+) {
+    let url = format!("{base}/v1/conversations/{group}/messages");
+    let refresh = request_json(
+        user,
+        http()
+            .post(format!("{url}/refresh"))
+            .json(&json!({"ids":ids})),
+    )
+    .await;
+    let local = request_json(user, http().get(format!("{url}/search?q=quotedreply"))).await;
+    let global = request_json(
+        user,
+        http().get(format!(
+            "{base}/v1/search?q=quotedreply&conversation_id={group}"
+        )),
+    )
+    .await;
+    let latest = history(base, &user.access, group).await;
+    let after = request_json(user, http().get(format!("{url}?after_seq=0"))).await;
+    let before = request_json(user, http().get(format!("{url}?before_seq=100"))).await;
+    for messages in [
+        &latest["messages"],
+        &after["messages"],
+        &before["messages"],
+        &refresh["messages"],
+        &local,
+        &global["messages"],
+    ] {
+        for id in ids {
+            let msg = messages
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == *id)
+                .unwrap();
+            assert_quote(msg, original, excerpt);
+        }
+    }
+    let list = conv_list(base, user).await;
+    let conv = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == group)
+        .unwrap();
+    assert_eq!(conv["last_message"]["id"], *ids.last().unwrap());
+    assert_quote(&conv["last_message"], original, excerpt);
+    let pins = request_json(
+        user,
+        http().get(format!("{base}/v1/conversations/{group}/pins")),
+    )
+    .await;
+    assert_eq!(pins[0]["message"]["id"], ids[0]);
+    assert_quote(&pins[0]["message"], original, excerpt);
+}
+
+/// A 能看到 B 的私聊，C 只在目标群。单条和逐条转发都按各自的查看者读取动态引用。
+#[tokio::test]
+async fn forward_quote_is_private_across_reads_and_broadcasts() {
+    let base = spawn().await;
+    let a = register(&base, &format!("fqa_{}", uniq())).await;
+    let b = register(&base, &format!("fqb_{}", uniq())).await;
+    let c = register(&base, &format!("fqc_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let dm = dm_conv(&base, &b).await;
+    befriend(&base, &a, &c).await;
+    let group = mk_group(&base, &a, std::slice::from_ref(&c.id)).await;
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    let orig = ws_send(
+        &mut sb,
+        &dm,
+        json!({"client_msg_id":"original","content":"private"}),
+    )
+    .await;
+    let original = orig["id"].as_str().unwrap();
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    let reply = ws_send(
+        &mut sa,
+        &dm,
+        json!({
+            "client_msg_id":"reply", "content":"quotedreply", "reply_to_id":original
+        }),
+    )
+    .await;
+    assert_quote(&reply, original, Some("private"));
+    let reply_id = reply["id"].as_str().unwrap().to_string();
+    let original_url = format!("{base}/v1/messages/{original}");
+    let edit = |version: i32, text: &str| {
+        http()
+            .patch(&original_url)
+            .json(&json!({"expected_version":version, "content":text}))
+    };
+    request_json(&b, edit(0, "private-before")).await;
+    next_of(&mut sa, "message_updated").await;
+    let (mut sc, _) = tokio_tungstenite::connect_async(ws_url(&base, &c).await)
+        .await
+        .unwrap();
+    next_of(&mut sc, "presence_init").await;
+    let targets = std::slice::from_ref(&group);
+    let op = || uuid::Uuid::new_v4().to_string();
+    let single: Value = post_forward(&base, &a, &reply_id, targets, &op())
+        .await
+        .json()
+        .await
+        .unwrap();
+    let first = &single["results"][0]["message"];
+    assert_quote(first, original, Some("private-before"));
+    let batch: Value =
+        forward_batch::post_batch(&base, &a, &dm, &[reply_id], targets, "separate", &op())
+            .await
+            .json()
+            .await
+            .unwrap();
+    let ids = [
+        first["id"].as_str().unwrap().to_string(),
+        batch["results"][0]["message_ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    for id in &ids {
+        let visible = next_of(&mut sa, "message").await;
+        let hidden = next_of(&mut sc, "message").await;
+        assert_eq!(visible["message"]["id"], *id);
+        assert_eq!(hidden["message"]["id"], *id);
+        assert_quote(&visible["message"], original, Some("private-before"));
+        assert_quote(&hidden["message"], original, None);
+    }
+    http()
+        .put(format!("{base}/v1/conversations/{group}/pins/{}", ids[0]))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_forward_views(&base, &c, &group, &ids, original, None).await;
+
+    request_json(&b, edit(1, "private-after")).await;
+    next_of(&mut sa, "message_updated").await;
+    assert_forward_views(&base, &c, &group, &ids, original, None).await;
+    assert_forward_views(&base, &a, &group, &ids, original, Some("private-after")).await;
+    let dm_history = history(&base, &a.access, &dm).await;
+    assert_quote(&dm_history["messages"][1], original, Some("private-after"));
+
+    let url = format!("{base}/v1/messages/{}", ids[0]);
+    let reaction = format!("{url}/reactions/{}", urlencoded("👍"));
+    let reacted = request_json(&a, http().put(&reaction)).await;
+    assert_quote(&reacted, original, Some("private-after"));
+    let visible = next_of(&mut sa, "reaction_update").await;
+    let hidden = next_of(&mut sc, "reaction_update").await;
+    assert_quote(&visible["message"], original, Some("private-after"));
+    assert_quote(&hidden["message"], original, None);
+    assert_eq!(hidden["message"]["reactions"][0]["reacted_by_me"], false);
+    assert_quote(
+        &request_json(&c, http().put(&reaction)).await,
+        original,
+        None,
+    );
+    let edited = request_json(
+        &a,
+        http().patch(&url).json(&json!({
+            "expected_version": 2, "content":"quotedreply edited"
+        })),
+    )
+    .await;
+    assert_quote(&edited, original, Some("private-after"));
+    assert_quote(
+        &next_of(&mut sc, "message_updated").await["message"],
+        original,
+        None,
+    );
+
+    request_json(&b, http().delete(&original_url)).await;
+    assert_forward_views(&base, &c, &group, &ids, original, None).await;
+    assert_forward_views(&base, &a, &group, &ids, original, Some("")).await;
+    let dm_history = history(&base, &a.access, &dm).await;
+    assert_quote(&dm_history["messages"][1], original, Some(""));
+    request_json(&a, http().delete(&url)).await;
+    assert_quote(
+        &next_of(&mut sc, "message_deleted").await["message"],
+        original,
+        None,
+    );
+}
+
+/// 离开原群后，历史和再次转发的 REST 响应都失去预览，仍在原群的接收者继续可见。
+#[tokio::test]
+async fn forward_quote_rechecks_membership_after_leaving_source() {
+    let base = spawn().await;
+    let a = register(&base, &format!("fla_{}", uniq())).await;
+    let b = register(&base, &format!("flb_{}", uniq())).await;
+    befriend(&base, &a, &b).await;
+    let dm = dm_conv(&base, &a).await;
+    let source = mk_group(&base, &b, std::slice::from_ref(&a.id)).await;
+    let (mut sa, _) = tokio_tungstenite::connect_async(ws_url(&base, &a).await)
+        .await
+        .unwrap();
+    let orig = ws_send(
+        &mut sa,
+        &source,
+        json!({"client_msg_id":"orig","content":"group only"}),
+    )
+    .await;
+    let original = orig["id"].as_str().unwrap();
+    let reply = ws_send(
+        &mut sa,
+        &source,
+        json!({
+            "client_msg_id":"reply","content":"reply","reply_to_id":original
+        }),
+    )
+    .await;
+    let targets = std::slice::from_ref(&dm);
+    let op = || uuid::Uuid::new_v4().to_string();
+    let body: Value = post_forward(&base, &a, reply["id"].as_str().unwrap(), targets, &op())
+        .await
+        .json()
+        .await
+        .unwrap();
+    let forwarded = &body["results"][0]["message"];
+    assert_quote(forwarded, original, Some("group only"));
+    http()
+        .delete(format!("{base}/v1/conversations/{source}/members/me"))
+        .header("authorization", authz(&a.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let page = history(&base, &a.access, &dm).await;
+    assert_quote(&page["messages"][0], original, None);
+    let (mut sb, _) = tokio_tungstenite::connect_async(ws_url(&base, &b).await)
+        .await
+        .unwrap();
+    next_of(&mut sb, "presence_init").await;
+    let body: Value = post_forward(&base, &a, forwarded["id"].as_str().unwrap(), targets, &op())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_quote(&body["results"][0]["message"], original, None);
+    assert_quote(
+        &next_of(&mut sb, "message").await["message"],
+        original,
+        Some("group only"),
+    );
+}

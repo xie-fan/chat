@@ -189,6 +189,8 @@ async fn host_session_inner(
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("run_survival")));
     let (tx, mut rx) = mpsc::channel::<ConnMsg>(crate::state::CONN_QUEUE);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(crate::state::HOST_CONTROL_QUEUE);
+    let ctrl_close = std::sync::Arc::new(tokio::sync::Notify::new());
     {
         let _lifecycle = st.lock_acp_host(host_id).await;
         if !host_connection_valid(&st, legacy_uid, scoped, session_version, sid).await {
@@ -205,6 +207,12 @@ async fn host_session_inner(
             let _ = socket.send(Message::Close(None)).await;
             return Ok(());
         }
+        // Queue ready before publishing the sender, so competing producers cannot fill it first.
+        ctrl_tx
+            .try_send(ConnMsg::Frame(
+                json!({ "type": "host_ready", "host_id": host_id }).to_string(),
+            ))
+            .expect("new host queue has capacity");
         // Hold the lifecycle lock until old runs are settled (unless host declares run_survival,
         // in which case host_runs_sync immediately reconciles still-alive worker runs).
         if st.register_acp_host_with_caps(
@@ -213,7 +221,9 @@ async fn host_session_inner(
             scoped.map(|(_, token_id)| token_id),
             conn_id,
             sid,
-            tx.clone(),
+            tx,
+            ctrl_tx,
+            ctrl_close.clone(),
             run_ids,
             run_survival,
             host_first_v1,
@@ -228,9 +238,6 @@ async fn host_session_inner(
             .bind(if host_first_v1 { 2i32 } else { 1i32 })
             .execute(&st.pool)
             .await;
-        let _ = tx.try_send(ConnMsg::Frame(
-            json!({ "type": "host_ready", "host_id": host_id }).to_string(),
-        ));
         if let Ok(h) = load_host(&st, uid, host_id).await {
             broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
         }
@@ -238,7 +245,6 @@ async fn host_session_inner(
         if host_first_v1 {
             crate::supervisor::relay::push_host_grants_sync(&st, host_id, false).await;
             crate::supervisor::relay::push_supervisor_config_sync(&st, host_id).await;
-            crate::supervisor::relay::catchup_supervisor_inbox(&st, host_id).await;
         }
     }
     drop(storage);
@@ -252,40 +258,39 @@ async fn host_session_inner(
     let mut last_ping_sent: Option<Instant> = None;
     let mut last_latency_reported: Option<i32> = None;
 
-    loop {
-        tokio::select! {
-            biased;
-            msg = rx.recv() => {
-                match msg {
-                    Some(ConnMsg::Frame(f)) => {
-                        if sink.send(Message::Text(f.into())).await.is_err() {
+    if host_first_v1 {
+        crate::supervisor::relay::spawn_inbox_catchup(&st, host_id, conn_id);
+    }
+    // Race the whole pump, including blocked socket writes, against overflow.
+    // Keep reads and heartbeat fair while prioritizing control over data writes.
+    let pump = async {
+        loop {
+            tokio::select! {
+                msg = async {
+                    tokio::select! {
+                        biased;
+                        msg = ctrl_rx.recv() => msg,
+                        msg = rx.recv() => msg,
+                    }
+                } => {
+                    match msg {
+                        Some(ConnMsg::Frame(f)) => {
+                            if sink.send(Message::Text(f.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(ConnMsg::Shutdown(f)) => {
+                            let _ = sink.send(Message::Text(f.into())).await;
+                            let _ = sink.send(Message::Close(None)).await;
                             break;
                         }
+                        None => break,
                     }
-                    Some(ConnMsg::Shutdown(f)) => {
-                        let _ = sink.send(Message::Text(f.into())).await;
-                        let _ = sink.send(Message::Close(None)).await;
-                        break;
-                    }
-                    None => break,
                 }
-            }
-            frame = stream.next() => {
-                match frame {
-                    Some(Ok(Message::Text(txt))) => {
-                        last_inbound = Instant::now();
-                        let Some(_storage) = crate::backup::storage_operation(&st) else {
-                            break;
-                        };
-                        let _lifecycle = st.lock_acp_host(host_id).await;
-                        if !is_current_host(&st, host_id, conn_id) {
-                            break;
-                        }
-                        handle_host_frame(&st, uid, host_id, run_ids, &txt).await;
-                    }
-                    Some(Ok(Message::Pong(_))) => {
-                        last_inbound = Instant::now();
-                        if let Some(sent) = last_ping_sent.take() {
+                frame = stream.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(txt))) => {
+                            last_inbound = Instant::now();
                             let Some(_storage) = crate::backup::storage_operation(&st) else {
                                 break;
                             };
@@ -293,51 +298,70 @@ async fn host_session_inner(
                             if !is_current_host(&st, host_id, conn_id) {
                                 break;
                             }
-                            let ms = sent.elapsed().as_millis().min(9999) as i32;
-                            let changed = last_latency_reported
-                                .map(|prev| (prev - ms).abs() >= 5)
-                                .unwrap_or(true);
-                            let _ = sqlx::query(
-                                "UPDATE acp_hosts SET latency_ms = $2, last_seen = now() WHERE id = $1",
-                            )
-                            .bind(host_id)
-                            .bind(ms)
-                            .execute(&st.pool)
-                            .await;
-                            if changed {
-                                last_latency_reported = Some(ms);
-                                if let Ok(h) = load_host(&st, uid, host_id).await {
-                                    broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
+                            handle_host_frame(&st, uid, host_id, conn_id, run_ids, &txt).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            last_inbound = Instant::now();
+                            if let Some(sent) = last_ping_sent.take() {
+                                let Some(_storage) = crate::backup::storage_operation(&st) else {
+                                    break;
+                                };
+                                let _lifecycle = st.lock_acp_host(host_id).await;
+                                if !is_current_host(&st, host_id, conn_id) {
+                                    break;
+                                }
+                                let ms = sent.elapsed().as_millis().min(9999) as i32;
+                                let changed = last_latency_reported
+                                    .map(|prev| (prev - ms).abs() >= 5)
+                                    .unwrap_or(true);
+                                let _ = sqlx::query(
+                                    "UPDATE acp_hosts SET latency_ms = $2, last_seen = now() WHERE id = $1",
+                                )
+                                .bind(host_id)
+                                .bind(ms)
+                                .execute(&st.pool)
+                                .await;
+                                if changed {
+                                    last_latency_reported = Some(ms);
+                                    if let Ok(h) = load_host(&st, uid, host_id).await {
+                                        broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
+                                    }
                                 }
                             }
                         }
-                    }
-                    Some(Ok(Message::Ping(d))) => {
-                        last_inbound = Instant::now();
-                        if sink.send(Message::Pong(d)).await.is_err() {
-                            break;
+                        Some(Ok(Message::Ping(d))) => {
+                            last_inbound = Instant::now();
+                            if sink.send(Message::Pong(d)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {
+                            last_inbound = Instant::now();
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    _ => {
-                        last_inbound = Instant::now();
+                }
+                _ = ping.tick() => {
+                    if last_inbound.elapsed() > idle_timeout {
+                        break;
                     }
-                }
-            }
-            _ = ping.tick() => {
-                if last_inbound.elapsed() > idle_timeout {
-                    break;
-                }
-                if !host_connection_valid(&st, legacy_uid, scoped, session_version, sid).await {
-                    break;
-                }
-                last_ping_sent = Some(Instant::now());
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
+                    if !host_connection_valid(&st, legacy_uid, scoped, session_version, sid).await {
+                        break;
+                    }
+                    last_ping_sent = Some(Instant::now());
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = ctrl_close.notified() => tracing::warn!(%host_id, "host control queue stalled"),
+        _ = pump => {}
     }
+    drop((sink, stream));
 
     let storage = crate::backup::storage_operation(&st);
     let _lifecycle = st.lock_acp_host(host_id).await;
@@ -583,7 +607,14 @@ pub(crate) async fn settle_specific_sessions(
     settled.len()
 }
 
-async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: bool, raw: &str) {
+async fn handle_host_frame(
+    st: &SharedState,
+    uid: Uuid,
+    host_id: Uuid,
+    conn_id: Uuid,
+    run_ids: bool,
+    raw: &str,
+) {
     if raw.len() > 8 * 1024 * 1024 {
         tracing::warn!(host_id = %host_id, bytes = raw.len(), "dropping oversized acp host frame");
         return;
@@ -728,7 +759,7 @@ async fn handle_host_frame(st: &SharedState, uid: Uuid, host_id: Uuid, run_ids: 
                     .and_then(|s| Uuid::parse_str(s).ok()),
                 v.get("seq").and_then(|x| x.as_i64()),
             ) {
-                crate::supervisor::relay::ack_inbox_seq(st, host_id, conv_id, seq).await;
+                crate::supervisor::relay::ack_inbox_seq(st, host_id, conn_id, conv_id, seq).await;
             }
         }
         "supervisor_activity" => {

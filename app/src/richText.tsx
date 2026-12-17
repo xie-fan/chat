@@ -29,12 +29,6 @@ function trimUrl(u: string): string {
   return u;
 }
 
-/** 显示文本过长时中间省略；title 属性仍放完整地址 */
-export function shortUrl(u: string): string {
-  if (u.length <= 60) return u;
-  return `${u.slice(0, 36)}…${u.slice(-20)}`;
-}
-
 /** 先切代码块：``` 起、同一行余下为语言名、下一对 ``` 收尾；未闭合当普通文本 */
 function splitBlocks(text: string): ({ t: "raw"; text: string } | Extract<Token, { t: "block" }>)[] {
   const out: ({ t: "raw"; text: string } | Extract<Token, { t: "block" }>)[] = [];
@@ -247,11 +241,11 @@ const RichText = memo(function RichText({
                   openExternal(tok.url);
                 }}
               >
-                {shortUrl(tok.url)}
+                {tok.url}
               </a>
             ) : (
               <span key={i} className="rt-link" title={tok.url}>
-                {shortUrl(tok.url)}
+                {tok.url}
               </span>
             );
           case "code":

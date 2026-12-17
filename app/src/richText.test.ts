@@ -1,5 +1,30 @@
-import { describe, expect, it } from "vitest";
-import { shortUrl, tokenize } from "./richText";
+// @vitest-environment happy-dom
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import RichText, { tokenize } from "./richText";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+function renderRich(text: string, interactive = true) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(createElement(RichText, { text, interactive }));
+  });
+  return {
+    host,
+    unmount: () => {
+      act(() => root.unmount());
+      host.remove();
+    },
+  };
+}
 
 // ===== V2 P1-4 =====
 describe("tokenize 链接", () => {
@@ -202,17 +227,33 @@ describe("tokenize 边界", () => {
   });
 });
 
-describe("shortUrl 显示缩短", () => {
-  it("短链接原样", () => {
-    expect(shortUrl("https://a.com")).toBe("https://a.com");
+describe("RichText 长链接完整渲染", () => {
+  const longUrl =
+    "https://x.com/Jamesmv49/status/2133381957954228270?a=3B9kTG67uFNwPxbcqT8&s=19";
+
+  it("交互模式下渲染完整 URL 文本而非中间省略，避免选中复制截断", () => {
+    const { host, unmount } = renderRich(longUrl, true);
+    try {
+      const link = host.querySelector("a.rt-link") as HTMLAnchorElement | null;
+      expect(link).not.toBeNull();
+      expect(link?.getAttribute("href")).toBe(longUrl);
+      expect(link?.textContent).toBe(longUrl);
+      expect(host.textContent).toBe(longUrl);
+      expect(host.textContent).not.toContain("…");
+    } finally {
+      unmount();
+    }
   });
 
-  it("超过 60 字符中间省略", () => {
-    const u = "https://example.com/" + "x".repeat(60);
-    const s = shortUrl(u);
-    expect(s.length).toBeLessThan(u.length);
-    expect(s).toContain("…");
-    expect(s.startsWith("https://example.com/")).toBe(true);
-    expect(s.endsWith("xxxx")).toBe(true);
+  it("非交互模式（多选预览）也保留完整 URL 文本", () => {
+    const { host, unmount } = renderRich(`请看 ${longUrl} 谢谢`, false);
+    try {
+      const link = host.querySelector("span.rt-link");
+      expect(link).not.toBeNull();
+      expect(link?.textContent).toBe(longUrl);
+      expect(host.textContent).toBe(`请看 ${longUrl} 谢谢`);
+    } finally {
+      unmount();
+    }
   });
 });

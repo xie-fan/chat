@@ -157,7 +157,7 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
 
   if (recording) {
     return (
-      <div className={cx("voice-bar")} role="status" aria-label="正在录音">
+      <div className={cx("voice-bar")} role="status" aria-label="正在录音" data-no-swipe-back="">
         <span className={cx("voice-dot")} aria-hidden />
         <span className={cx("voice-timer")}>{formatVoiceDuration(elapsed, "timer")}</span>
         <button type="button" className={cx("voice-cancel")} onClick={() => stop("cancel")}>

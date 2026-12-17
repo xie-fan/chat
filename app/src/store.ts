@@ -22,6 +22,7 @@ import type {
   AcpTurn,
   BrainEventView,
   BrainRunView,
+  ConversationView,
   HostGrantView,
   HostRole,
   MessageView,
@@ -89,6 +90,16 @@ import {
   isReadonlyDm,
   type ContactsState,
 } from "./stores/contactsSlice";
+import {
+  applyHarnessEvent,
+  createHarnessSlice,
+  harnessRailSummary,
+  initialHarnessState,
+  sortHarnessSessions,
+  upsertHarnessMessage,
+  upsertHarnessSession,
+  type HarnessState,
+} from "./stores/harnessSlice";
 import {
   createPresenceSlice,
   initialPresenceState,
@@ -173,6 +184,12 @@ export {
   MAX_MESSAGES_PER_CONV,
   // Contacts helpers
   isReadonlyDm,
+  // Harness helpers
+  applyHarnessEvent,
+  harnessRailSummary,
+  sortHarnessSessions,
+  upsertHarnessMessage,
+  upsertHarnessSession,
   // ACP helpers
   pendingAcpApprovalsCount,
   reconcileAcpSelection,
@@ -221,6 +238,7 @@ export type {
   ChatState,
   PresenceState,
   ContactsState,
+  HarnessState,
   AcpState,
   HostConfirmedRole,
   SupervisorState,
@@ -231,6 +249,7 @@ export type AppState = AuthShellState &
   ChatState &
   PresenceState &
   ContactsState &
+  HarnessState &
   AcpState &
   SupervisorState;
 
@@ -329,6 +348,7 @@ function initialAppState(): AppState {
     ...initialChatState(),
     ...initialPresenceState(),
     ...initialContactsState(),
+    ...initialHarnessState(),
     ...initialAcpState(),
     ...initialSupervisorState(),
   };
@@ -381,6 +401,7 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createChatSlice<AppState>()(...a),
   ...createPresenceSlice<AppState>()(...a),
   ...createContactsSlice<AppState>()(...a),
+  ...createHarnessSlice<AppState>()(...a),
   ...createAcpSlice<AppState>()(...a),
   ...createSupervisorSlice<AppState>()(...a),
 }));
@@ -1118,8 +1139,9 @@ export function applyRefreshed(
   }
   incoming.filter((m) => m.conversation_id === convId).forEach(merge);
   const withReply = (m: MessageView): MessageView => {
+    if (m.deleted_at || m.reply_to_preview === null) return m;
     const source = m.reply_to_id && byId.get(m.reply_to_id);
-    return source && !m.deleted_at && !(m.reply_to_preview?.deleted && !source.deleted_at)
+    return source && !(m.reply_to_preview?.deleted && !source.deleted_at)
       ? { ...m, reply_to_preview: replyPreview(source) }
       : m;
   };
@@ -1260,6 +1282,31 @@ export function applySyncMessages(
         return { ...c, last_message: last, last_seq: lastSeq };
       }),
     ),
+  };
+}
+
+/** 目录快照和 read_sync 共用同一条已读边界，只保留边界之后的未读与提及。 */
+export function applyReadWatermark(
+  s: Pick<AppState, "messages" | "me">,
+  c: ConversationView,
+  seq: number,
+): { conversation: ConversationView; incomplete: boolean } {
+  const unread = Math.min(c.unread_count, Math.max(0, c.last_seq - seq));
+  if (unread === 0) {
+    return {
+      conversation: c.unread_count || c.has_mention ? { ...c, unread_count: 0, has_mention: false } : c,
+      incomplete: false,
+    };
+  }
+  const remaining = (s.messages[c.id] ?? []).filter((m) =>
+    !m.id.startsWith("client:") && m.seq > c.last_seq - unread && m.seq <= c.last_seq);
+  const last = c.last_message;
+  if (last?.seq === c.last_seq && !remaining.some((m) => m.seq === last.seq)) remaining.push(last);
+  const incomplete = remaining.length !== unread;
+  const mentioned = remaining.some((m) => !m.deleted_at && m.mentions.includes(s.me?.id ?? ""));
+  return {
+    conversation: { ...c, unread_count: unread, has_mention: mentioned || (incomplete && c.has_mention) },
+    incomplete,
   };
 }
 

@@ -8,6 +8,7 @@ import {
   convs,
   files,
   friends as friendsApi,
+  harnessApi,
   isDesktopShell,
   msgs,
   serverScope,
@@ -27,8 +28,10 @@ import {
   applyAcpEvent,
   applyApprovalUpdated,
   applyGroupLeft,
+  applyHarnessEvent,
   applyLiveMessage,
   applyPrefUpdate,
+  applyReadWatermark,
   applyRefreshed,
   applySubagentStreamEvent,
   applySupervisorActivity,
@@ -48,12 +51,13 @@ import {
   resolveAck,
   setState,
   shouldNotify,
+  sortHarnessSessions,
   updateDrafts,
   upsertMessage,
 } from "./store";
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
 import { SyncCoordinator } from "./syncCoordinator";
-import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
+import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessSessionView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -96,7 +100,7 @@ let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
 const hostGrantsLatestReqGenById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
-let pendingNotificationRead: { id: string; session: number } | null = null;
+let pendingNotificationRead: { id: string; session: number; minCatalogGen: number } | null = null;
 let connectionAttempt = 0;
 let heartbeat: ReturnType<typeof setTimeout> | null = null;
 let pongDeadline: ReturnType<typeof setTimeout> | null = null;
@@ -143,6 +147,26 @@ function onOnline() {
 
 // ---- 同步水位与状态机（SyncCoordinator / OutboxCoordinator） ----
 const readSeq = new Map<string, number>(); // conv_id → 已应用的最大 read_sync seq（P2-4 单调）
+// session() 在登录、登出和切换服务器时换代。仅在本次登录内跨连接保留未确认的已读。
+let readSession = -1;
+let catalogStartedSession = -1;
+let catalogSession = -1;
+const pendingReads = new Map<string, { seq: number; sentAttempt?: number }>();
+
+function ensureReadSession() {
+  if (readSession === session()) return;
+  readSession = session();
+  readSeq.clear();
+  pendingReads.clear();
+  if (pendingNotificationRead?.session !== readSession) pendingNotificationRead = null;
+}
+
+function forgetConversation(convId: string) {
+  syncCoordinator.forget(convId);
+  readSeq.delete(convId);
+  pendingReads.delete(convId);
+  if (pendingNotificationRead?.id === convId) pendingNotificationRead = null;
+}
 
 const pendingLocalFiles = new Map<string, File>();
 const pendingLocalPreviewUrls = new Map<string, string>();
@@ -267,6 +291,16 @@ const syncCoordinator = new SyncCoordinator({
   onMessages: (convId, messages) => {
     if (messages.length > 0) {
       setState((cur) => applySyncMessages(cur, convId, messages));
+      const s = getState();
+      if (isReading(s, convId) && s.conversations.some((c) => c.id === convId)) {
+        let latest = 0;
+        for (const m of messages) {
+          if (m.conversation_id === convId && !isOwnMessage(m, s.me?.id)) {
+            latest = Math.max(latest, m.seq);
+          }
+        }
+        if (latest > 0) sendRead(convId, latest);
+      }
     }
   },
 });
@@ -377,6 +411,9 @@ export function stopWs() {
   attempts = 0;
   syncCoordinator.reset();
   readSeq.clear();
+  pendingReads.clear();
+  catalogStartedSession = -1;
+  catalogSession = -1;
   if (ws) {
     ws.onclose = null;
     ws.close();
@@ -388,15 +425,63 @@ export function stopWs() {
 export async function startWs() {
   stopped = false;
   wsGen = session(); // P1-10：绑定当前登录会话
+  ensureReadSession();
   window.addEventListener?.("offline", reconnectNow);
   window.addEventListener?.("online", onOnline);
   restoreOutbox();
   await connect();
 }
 
+/** 只在通过代次校验的完整会话目录到达后，才判定通知目标或已打开的会话是否失效。 */
+function applyConversationCatalog(s: AppState, remote: ConversationView[], gen: number): AppState {
+  ensureReadSession();
+  catalogSession = session();
+  const removed = new Set(s.conversations.map((c) => c.id));
+  if (s.activeConv) removed.add(s.activeConv);
+  if (s.pendingJump) removed.add(s.pendingJump.convId);
+  for (const id of pendingReads.keys()) removed.add(id);
+  for (const id of readSeq.keys()) removed.add(id);
+  // 点击前发出的快照无法判定新群是否已加入，等点击后的目录确认。
+  const notification = pendingNotificationRead;
+  if (notification && notification.id === s.activeConv && gen < notification.minCatalogGen) {
+    removed.delete(notification.id);
+  }
+  // 合并本地未读前，用服务端原始水位补确认断线时丢失的 read_sync。
+  for (const rc of remote) {
+    const pending = pendingReads.get(rc.id);
+    if (!pending) continue;
+    const serverReadSeq = Math.max(0, rc.last_seq - rc.unread_count);
+    if (serverReadSeq >= pending.seq) {
+      pendingReads.delete(rc.id);
+      readSeq.set(rc.id, Math.max(readSeq.get(rc.id) ?? 0, serverReadSeq));
+    }
+  }
+  const conversations = mergeConversationLists(s.conversations, remote).map((c) => {
+    removed.delete(c.id);
+    const seq = Math.max(readSeq.get(c.id) ?? 0, pendingReads.get(c.id)?.seq ?? 0);
+    return seq > 0 ? applyReadWatermark(s, c, seq).conversation : c;
+  });
+  let next = {
+    ...s,
+    conversations,
+    avatars: absorbAvatarUsers(s.avatars, [s.me, ...remote.map((c) => c.peer)]),
+  };
+  for (const id of removed) {
+    forgetConversation(id);
+    next = { ...next, ...applyGroupLeft(next, id) };
+  }
+  for (const c of remote) {
+    if (c.last_message && s.messages[c.id]) {
+      next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
+    }
+  }
+  return next;
+}
+
 export async function refreshCatalogs(): Promise<void> {
   const gen = ++domainGen;
   const sess = session();
+  catalogStartedSession = sess;
   const [conversations, friends, requests] = await Promise.all([
     convs.list(),
     friendsApi.list(),
@@ -412,21 +497,7 @@ export async function refreshCatalogs(): Promise<void> {
   if (applyRequests) appliedGen.requests = gen;
   setState((s) => {
     let next: AppState = { ...s };
-    if (applyConvs) {
-      next = {
-        ...next,
-        conversations: mergeConversationLists(s.conversations, conversations),
-        avatars: absorbAvatarUsers(next.avatars, [
-          s.me,
-          ...conversations.map((c) => c.peer),
-        ]),
-      };
-      for (const c of conversations) {
-        if (c.last_message && s.messages[c.id]) {
-          next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
-        }
-      }
-    }
+    if (applyConvs) next = applyConversationCatalog(next, conversations, gen);
     if (applyFriends) {
       next = {
         ...next,
@@ -920,19 +991,7 @@ function applyBootstrapResult(
       };
     }
     if (applyConvs && bs.conversations !== undefined) {
-      next = {
-        ...next,
-        conversations: mergeConversationLists(s.conversations, bs.conversations),
-        avatars: absorbAvatarUsers(
-          next.avatars,
-          bs.conversations.map((c) => c.peer),
-        ),
-      };
-      for (const c of bs.conversations) {
-        if (c.last_message && s.messages[c.id]) {
-          next = { ...next, ...applyRefreshed(next, c.id, [c.last_message]) };
-        }
-      }
+      next = applyConversationCatalog(next, bs.conversations, gen);
     }
     if (applyFriends && bs.friends !== undefined) {
       next = {
@@ -1386,6 +1445,7 @@ function retryDegradedOptionalSections(
 async function runBootstrapInternal(): Promise<void> {
   const sess = session();
   const gen = ++domainGen;
+  catalogStartedSession = sess;
   const supEvGen = supervisorEventGen;
   const hostEvGen = acpHostEventGen;
   const hostGrantEvGen = acpHostGrantEventGen;
@@ -1426,8 +1486,10 @@ async function afterOpen(sock: WebSocket, gen: number) {
   // 补齐启动期 HTTP 与 WS 注册之间的空档（由按域代次保证更新的响应胜出）
   await runBootstrapInternal();
   if (!alive()) return;
-  // 即使本次 bootstrap 失败或仅部分成功，只要会话已在 store 中，WS 打开后也要补发待发送的通知已读
+  // 先用最新目录推进前台会话，避免同一连接先补旧水位、再发新水位。
   flushNotificationRead();
+  readActiveOnReturn();
+  for (const [id, pending] of pendingReads) sendRead(id, pending.seq);
 }
 
 /**
@@ -1443,6 +1505,7 @@ async function refreshCachedMessages(convId: string, gen: number) {
     try {
       const p = await msgs.refresh(convId, ids.slice(i, i + 100));
       if (stopped || gen !== wsGen || gen !== session()) return;
+      if (!getState().messages[convId]) return;
       setState((cur) => applyRefreshed(cur, convId, p.messages));
     } catch (e) {
       if (stopped || gen !== wsGen || gen !== session()) return;
@@ -1456,8 +1519,7 @@ async function refreshCachedMessages(convId: string, gen: number) {
       }
       if (stopped || gen !== wsGen || gen !== session()) return;
       if (inaccessible) {
-        syncCoordinator.forget(convId);
-        readSeq.delete(convId);
+        forgetConversation(convId);
         setState((cur) => dropConversationCache(cur, convId));
       }
       else if (!(e instanceof ApiError && e.status === 404)) console.warn("message refresh failed", convId, e);
@@ -1566,6 +1628,8 @@ function dispatch(f: WsOut) {
       });
       break;
     case "read_sync": {
+      const pending = pendingReads.get(f.conversation_id);
+      if (pending && f.seq >= pending.seq) pendingReads.delete(f.conversation_id);
       // P2-4：单调推进——迟到的旧事件不得回退已读位置、清掉新未读
       if (f.seq <= (readSeq.get(f.conversation_id) ?? -1)) break;
       readSeq.set(f.conversation_id, f.seq);
@@ -1573,13 +1637,9 @@ function dispatch(f: WsOut) {
       setState((cur) => ({
         conversations: cur.conversations.map((c) => {
           if (c.id !== f.conversation_id) return c;
-          const unread = Math.min(c.unread_count, Math.max(0, c.last_seq - f.seq));
-          const remaining = (cur.messages[c.id] ?? []).filter((m) =>
-            !m.id.startsWith("client:") && m.seq > c.last_seq - unread && m.seq <= c.last_seq);
-          const complete = remaining.length === unread;
-          if (!complete) incomplete = true;
-          return { ...c, unread_count: unread, has_mention: unread > 0 &&
-            (remaining.some((m) => !m.deleted_at && m.mentions.includes(cur.me?.id ?? "")) || (!complete && c.has_mention)) };
+          const result = applyReadWatermark(cur, c, Math.max(f.seq, pending?.seq ?? 0));
+          incomplete = result.incomplete;
+          return result.conversation;
         }),
       }));
       if (incomplete) void refreshCatalogs().catch((e) => console.warn("read refresh failed", e));
@@ -1607,6 +1667,34 @@ function dispatch(f: WsOut) {
         new CustomEvent("chat:pins", { detail: f.conversation_id }),
       );
       break;
+    case "harness_event": {
+      setState((cur) => applyHarnessEvent(cur, f.event, f.data));
+      if (f.event === "message_created") {
+        const sess = f.data.session as HarnessSessionView | undefined;
+        const msg = f.data.message as HarnessMessageView | undefined;
+        if (sess?.id && msg?.sender === "harness") {
+          const cur = getState();
+          const viewingTask =
+            cur.tab === "tasks" &&
+            cur.activeHarnessSessionId === sess.id &&
+            (typeof document === "undefined" || !document.hidden);
+          if (viewingTask) {
+            void harnessApi.markRead(sess.id).catch(() => {});
+          } else {
+            const title = `${sess.machine_name} · ${sess.session_name}`;
+            const text =
+              msg.content?.trim() ||
+              (msg.attachment ? `[文件] ${msg.attachment.file_name}` : "有新动态");
+            pushToast({
+              harnessSessionId: sess.id,
+              title,
+              text,
+            });
+          }
+        }
+      }
+      break;
+    }
     case "acp_event":
       if (f.event === "bootstrap_changed") {
         const connGen = wsGen;
@@ -1905,10 +1993,17 @@ function inForeground(): boolean {
   return typeof document === "undefined" || (!document.hidden && document.hasFocus());
 }
 
+/** 通知跳转先选中目标，等目录确认后由 flushNotificationRead 负责首次已读。 */
+function isReading(s: AppState, id: string): boolean {
+  return isViewing(s, id) && pendingNotificationRead?.id !== id && inForeground();
+}
+
 // 回到前台：补报当前打开会话的已读（后台期间不自动已读，未读数与标题才准确）
 function readActiveOnReturn() {
   const s = getState();
-  if (s.activeConv && isViewing(s, s.activeConv) && inForeground()) openConversation(s.activeConv);
+  if (s.activeConv && isReading(s, s.activeConv)) {
+    markConversationRead(s.conversations.find((c) => c.id === s.activeConv));
+  }
 }
 if (typeof window !== "undefined") {
   window.addEventListener("focus", readActiveOnReturn);
@@ -1916,12 +2011,11 @@ if (typeof window !== "undefined") {
 }
 
 function onMessage(m: MessageView) {
-  const known = getState().conversations.some((c) => c.id === m.conversation_id);
   const s = getState();
-  const fg = inForeground();
-  const isActive = isViewing(s, m.conversation_id) && fg;
+  const known = s.conversations.some((c) => c.id === m.conversation_id);
+  const isActive = known && isReading(s, m.conversation_id);
   const mine = isOwnMessage(m, s.me?.id);
-  setState((cur) => applyLiveMessage(cur, m, fg));
+  setState((cur) => applyLiveMessage(cur, m, isActive));
   if (!known) void refreshCatalogs().catch((e) => console.warn("refresh failed", e));
   // 当前打开且在前台的会话收到别人消息 → 上报已读
   if (isActive && !mine) sendRead(m.conversation_id, m.seq);
@@ -2395,7 +2489,17 @@ export function sendTyping(convId: string) {
 }
 
 export function sendRead(convId: string, seq: number) {
-  wsSend({ type: "read", conversation_id: convId, seq });
+  ensureReadSession();
+  if (seq <= (readSeq.get(convId) ?? 0)) return;
+  let pending = pendingReads.get(convId);
+  if (!pending || seq > pending.seq) {
+    pending = { seq };
+    pendingReads.set(convId, pending);
+  }
+  if (pending.sentAttempt === connectionAttempt) return;
+  if (wsGen !== session() || ws?.readyState !== WebSocket.OPEN) return;
+  wsSend({ type: "read", conversation_id: convId, seq: pending.seq });
+  pending.sentAttempt = connectionAttempt;
 }
 
 /**
@@ -2411,25 +2515,29 @@ export async function leaveGroup(convId: string): Promise<"left" | "already_left
     already = true;
   }
   // 已退出的会话不再参与 seq 同步/回刷：水位与在途 sync 一并作废
-  syncCoordinator.forget(convId);
-  readSeq.delete(convId);
+  forgetConversation(convId);
   setState((s) => applyGroupLeft(s, convId));
   return already ? "already_left" : "left";
 }
 
-/**
- * 打开会话：切到聊天页、上报已读、本地清未读；
- * 归档会话被主动打开时即取消本人归档（§8.3，新普通消息不自动恢复）。
- */
+/** 打开会话：切到聊天页、上报已读、本地清未读。 */
 export function openConversation(id: string) {
+  pendingNotificationRead = null;
   const c = getState().conversations.find((x) => x.id === id);
   setState({ activeConv: id, tab: "chats" });
   markConversationRead(c);
 }
 
 export function openConversationFromNotification(id: string) {
+  const known = getState().conversations.some((c) => c.id === id);
+  const sess = session();
+  pendingNotificationRead = { id, session: sess, minCatalogGen: known ? appliedGen.conversations : domainGen + 1 };
   setState({ activeConv: id, tab: "chats" });
-  pendingNotificationRead = { id, session: session() };
+  if (!known && catalogStartedSession === sess) {
+    // 新群的通知可能先于 invalidate 到达，重新确认一次目录。
+    void refreshByWhat("conversations");
+    return;
+  }
   flushNotificationRead();
 }
 
@@ -2441,7 +2549,8 @@ function flushNotificationRead() {
     pendingNotificationRead = null;
     return;
   }
-  if (!s.friendsLoaded || !s.wsReady || wsGen !== pending.session || ws?.readyState !== WebSocket.OPEN) return;
+  if (catalogSession !== pending.session || appliedGen.conversations < pending.minCatalogGen) return;
+  if (!s.wsReady || wsGen !== pending.session || ws?.readyState !== WebSocket.OPEN) return;
   const c = s.conversations.find((x) => x.id === pending.id);
   if (!c) return;
   pendingNotificationRead = null;
@@ -2456,4 +2565,28 @@ function markConversationRead(c: ConversationView | undefined) {
       x.id === c.id ? { ...x, unread_count: 0, has_mention: false } : x,
     ),
   }));
+}
+
+/** 拉取当前用户的全部外部 Harness 任务会话（按最近消息时间倒序）。 */
+export async function refreshHarnessSessions(): Promise<HarnessSessionView[]> {
+  const sess = session();
+  const list = await harnessApi.listSessions();
+  if (sess !== session()) return list;
+  const sorted = sortHarnessSessions(list);
+  setState({ harnessSessions: sorted, harnessLoaded: true });
+  return sorted;
+}
+
+/** 跳转到「任务」页并打开指定外部 Harness 任务会话，同时清空未读。 */
+export function openHarnessSession(sessionId: string) {
+  setState({ tab: "tasks", activeHarnessSessionId: sessionId });
+  const existing = getState().harnessSessions.find((x) => x.id === sessionId);
+  if (existing && existing.unread_count > 0) {
+    setState((cur) => ({
+      harnessSessions: cur.harnessSessions.map((x) =>
+        x.id === sessionId ? { ...x, unread_count: 0, user_read_seq: x.last_seq } : x,
+      ),
+    }));
+    void harnessApi.markRead(sessionId).catch(() => {});
+  }
 }

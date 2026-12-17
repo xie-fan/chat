@@ -20,9 +20,7 @@ import type {
 import { discardSend, retrySend } from "../../ws";
 import Avatar from "../Avatar";
 import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
-import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import { CpuIcon } from "../icons";
-import ChatApprovalBar from "./ChatApprovalBar";
 import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AttachmentImage from "./AttachmentImage";
 import AudioBubble from "./AudioBubble";
@@ -58,7 +56,6 @@ const cx = bindStyles(styles);
 const AcpMarkdown = lazy(() =>
   import("../acp/AcpMarkdown").then((m) => ({ default: m.AcpMarkdown })),
 );
-const SubagentRefPills = retryableLazy(() => import("../supervisor/SubagentRefPills"));
 
 export interface MessageRowProps {
   m: MessageView;
@@ -79,8 +76,6 @@ export interface MessageRowProps {
   isVisitActive?: (id: number) => boolean;
   isSupervisorMsg: boolean;
   isSupervisorSender: boolean;
-  visibleSubagentRefs: SubagentRefView[];
-  liveSubagentRuns: SubagentRunView[];
   reeditEntry?: ReeditEntry;
   recalledUrl?: string;
   members: MemberView[];
@@ -109,7 +104,6 @@ export interface MessageRowProps {
   onJumpPreview: (p: ReplyPreview) => void;
   onOpenPreview: (att: AttachmentView, m?: MessageView) => void;
   onOpenRecord: (m: MessageView) => void;
-  onResolveApproval: (approval: SupervisorApprovalView, decision: ApprovalDecision) => Promise<void>;
   onOpenSupDrawer: (state: SupDrawerState) => void;
   onSetPollBusy: (msgId: string, busy: boolean) => void;
   onSetMutErr: (err: string | null) => void;
@@ -136,8 +130,6 @@ const MessageRow = memo(function MessageRow({
   isVisitActive,
   isSupervisorMsg,
   isSupervisorSender,
-  visibleSubagentRefs,
-  liveSubagentRuns,
   reeditEntry,
   recalledUrl,
   members,
@@ -166,7 +158,6 @@ const MessageRow = memo(function MessageRow({
   onJumpPreview,
   onOpenPreview,
   onOpenRecord,
-  onResolveApproval,
   onOpenSupDrawer,
   onSetPollBusy,
   onSetMutErr,
@@ -581,23 +572,8 @@ const MessageRow = memo(function MessageRow({
                         </button>
                       </div>}
                     </div>
-                  ) : m.kind === "supervisor_approval" && m.supervisor_approval ? (
-                    <ChatApprovalBar
-                      approval={m.supervisor_approval}
-                      interactive={!msMode}
-                      fallbackSupervisor={activeSupervisor}
-                      fallbackHostId={activeSupervisorHost?.id}
-                      onResolve={onResolveApproval}
-                      onOpenSubagent={(runId, approval) =>
-                        onOpenSupDrawer({
-                          open: true,
-                          tab: "subagents",
-                          runId,
-                          hostId: approval.host_id ?? null,
-                          fallbackApproval: approval,
-                        })
-                      }
-                    />
+                  ) : m.kind === "supervisor_approval" ? (
+                    <span className="muted" style={{ fontSize: 12 }}>[历史审批记录]</span>
                   ) : m.kind === "poll" && m.poll ? (
                     <PollCard
                       m={m}
@@ -649,34 +625,6 @@ const MessageRow = memo(function MessageRow({
                     </span>
                   )}
                 </div>
-              )}
-              {visibleSubagentRefs.length > 0 && (
-                <LazyErrorBoundary
-                  label="子代理引用" inline interactive={!msMode}
-                  inlineFallback={
-                    <div className="muted" style={{ fontSize: 12 }} data-testid="subagent-refs-fallback">
-                      子代理：
-                      {visibleSubagentRefs.map((r) => r.title || r.identity_name || r.agent_name || r.run_id).join(" · ")}
-                    </div>
-                  }
-                >
-                  <Suspense fallback={null}>
-                    <SubagentRefPills
-                      refs={visibleSubagentRefs}
-                      liveRuns={liveSubagentRuns}
-                      interactive={!msMode}
-                      onOpenSubagent={(ref) =>
-                        onOpenSupDrawer({
-                          open: true,
-                          tab: "subagents",
-                          runId: ref.run_id,
-                          hostId: ref.host_id,
-                          fallbackRef: ref,
-                        })
-                      }
-                    />
-                  </Suspense>
-                </LazyErrorBoundary>
               )}
               {(m.reactions?.length ?? 0) > 0 && (
                 <div className={cx("reactions")}>

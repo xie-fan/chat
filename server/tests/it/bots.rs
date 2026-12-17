@@ -353,6 +353,35 @@ async fn bot_lifecycle_and_inbound_hook() {
 }
 
 #[tokio::test]
+async fn forward_quote_uses_bot_membership_for_webhook_updates_and_history() {
+    let base = spawn().await;
+    let fake = fake_bot().await;
+    let owner = register(&base, &format!("bqo{}", uniq())).await;
+    let bot = create_bot(&base, &owner, &format!("bqt{}", uniq()), &fake.url).await;
+    let bot_id = bot["id"].as_str().unwrap();
+    let (_, token) = add_token(&base, &owner, bot_id, "quote").await;
+    let dm = dm_with(&conv_list(&base, &owner).await, bot_id);
+    let original = forward::forward_private_reply(&base, &owner, &dm).await;
+
+    wait_message(&base, &owner, &dm, |m| m["content"] == "pong: shared").await;
+    let event = fake.hits.lock().unwrap()[0].1.clone();
+    forward::assert_quote(&event["message"], &original, None);
+    let events = updates(&base, &token, "").await;
+    assert_eq!(events.len(), 1);
+    forward::assert_quote(&events[0]["message"], &original, None);
+    let (status, page) = bot_api(
+        &base,
+        &token,
+        reqwest::Method::GET,
+        &format!("/bot/conversations/{dm}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    forward::assert_quote(&page["messages"][0], &original, None);
+}
+
+#[tokio::test]
 async fn bot_webhook_replies_in_dm_and_when_mentioned_in_group() {
     let base = spawn().await;
     let fake = fake_bot().await;
@@ -657,20 +686,18 @@ async fn bot_update_materialization_failure_keeps_delivery_cursor() {
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&base, &owner).await)
         .await
         .unwrap();
-    ws_send(&mut ws, &dm, json!({"client_msg_id": "cursor-1", "content": "kept"})).await;
+    ws_send(
+        &mut ws,
+        &dm,
+        json!({"client_msg_id": "cursor-1", "content": "kept"}),
+    )
+    .await;
 
     sqlx::query("ALTER VIEW message_views RENAME TO message_views_temporarily_broken")
         .execute(&st.pool)
         .await
         .unwrap();
-    let (status, _) = bot_api(
-        &base,
-        &token,
-        reqwest::Method::GET,
-        "/bot/updates",
-        None,
-    )
-    .await;
+    let (status, _) = bot_api(&base, &token, reqwest::Method::GET, "/bot/updates", None).await;
     sqlx::query("ALTER VIEW message_views_temporarily_broken RENAME TO message_views")
         .execute(&st.pool)
         .await
@@ -718,7 +745,10 @@ async fn bot_api_sends_files_edits_and_recalls() {
     assert_eq!(m["sender_id"], bot_id.as_str());
 
     let file = http()
-        .get(format!("{base}/v1/bot/files/{}", att["id"].as_str().unwrap()))
+        .get(format!(
+            "{base}/v1/bot/files/{}",
+            att["id"].as_str().unwrap()
+        ))
         .bearer_auth(&token)
         .send()
         .await

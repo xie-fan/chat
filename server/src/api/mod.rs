@@ -24,6 +24,8 @@ mod account;
 mod admin;
 mod avatar;
 mod bots;
+pub mod harness;
+mod harness_mcp;
 mod conversations;
 mod files;
 mod friends;
@@ -148,6 +150,63 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
         .route("/bots/{id}/secret", post(reset_bot_secret))
         .route("/bots/{id}/tokens", post(create_bot_token))
         .route("/bots/{id}/tokens/{token_id}", delete(delete_bot_token))
+        // ---------- Harness 无 Bot 账号轻量接入与任务会话 ----------
+        .route(
+            "/harness/tokens",
+            get(harness::list_tokens).post(harness::create_token),
+        )
+        .route("/harness/tokens/{id}", delete(harness::delete_token))
+        .route(
+            "/harness/settings",
+            get(harness::get_settings).put(harness::put_settings),
+        )
+        .route("/harness/sessions", get(harness::list_sessions))
+        .route(
+            "/harness/sessions/cleanup",
+            post(harness::cleanup_sessions),
+        )
+        .route(
+            "/harness/sessions/{id}",
+            patch(harness::patch_session).delete(harness::delete_session),
+        )
+        .route(
+            "/harness/sessions/{id}/messages",
+            get(harness::list_session_messages).post(harness::post_user_message),
+        )
+        .route(
+            "/harness/sessions/{id}/read",
+            post(harness::mark_session_read),
+        )
+        .route(
+            "/harness/files",
+            post(harness::upload_user_harness_file).layer(DefaultBodyLimit::max(
+                cfg.upload_max_bytes + UPLOAD_BODY_MARGIN,
+            )),
+        )
+        .route("/harness/files/{id}", get(harness::download_harness_file))
+        .route(
+            "/harness/ext/sessions",
+            post(harness::ext_create_session),
+        )
+        .route(
+            "/harness/ext/sessions/{id}/messages",
+            post(harness::ext_send_message),
+        )
+        .route(
+            "/harness/ext/sessions/{id}/wait",
+            get(harness::ext_wait_replies),
+        )
+        .route(
+            "/harness/ext/files",
+            post(harness::upload_ext_harness_file).layer(DefaultBodyLimit::max(
+                cfg.upload_max_bytes + UPLOAD_BODY_MARGIN,
+            )),
+        )
+        .route(
+            "/harness/ext/files/{id}",
+            get(harness::download_harness_file),
+        )
+        .route("/harness/mcp", post(harness_mcp::handle_mcp))
         // Bot API（描述见 /bot/openapi.json）：bot 令牌能调的就是下面合进来的这几条。
         // bot_auth 把令牌换成 bot 自己的身份，处理函数与用户接口共用；用户凭据在这里不认。
         .route("/bot/openapi.json", get(bot_openapi))
@@ -578,9 +637,11 @@ pub(crate) fn rate_limit(st: &SharedState, key: String) -> AppResult<()> {
                 .is_some_and(|t| t.elapsed().as_secs() < WINDOW_SECS)
         });
     }
+    let scope = key.split(':').next().unwrap_or("unknown").to_owned();
     let mut entry = st.rate.entry(key).or_default();
     entry.retain(|t| t.elapsed().as_secs() < WINDOW_SECS);
     if entry.len() >= LIMIT {
+        tracing::warn!(scope = %scope, limit = LIMIT, window_secs = WINDOW_SECS, "rate limit exceeded");
         return Err(AppError::bad_request("too many attempts, try later"));
     }
     entry.push(Instant::now());

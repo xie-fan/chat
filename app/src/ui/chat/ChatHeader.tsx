@@ -26,6 +26,7 @@ import {
 import { isSubagentActive, isSupervisorUser } from "../supervisor/supervisorMeta";
 import AnnouncementBar from "./AnnouncementBar";
 import PinnedBar from "./PinnedBar";
+import { pushBackLayer } from "./backStack";
 import type { SupDrawerState } from "./chatTypes";
 import { bindStyles } from "../../styles/cx";
 import styles from "./ChatView.module.css";
@@ -93,6 +94,15 @@ const ChatHeader = memo(function ChatHeader({
     setSearchQ("");
     setSearchRes(null);
   }, [conv.id]);
+
+  useEffect(() => {
+    if (!showSearch) return;
+    return pushBackLayer(() => {
+      setShowSearch(false);
+      setSearchQ("");
+      setSearchRes(null);
+    });
+  }, [showSearch]);
 
   const doSearch = (q: string) => {
     setSearchQ(q);
@@ -176,12 +186,12 @@ const ChatHeader = memo(function ChatHeader({
           </div>
         </div>
 
-        {(activeConvHasSupervisor || runStats.total > 0) && (
+        {activeConvHasSupervisor && (
           <>
             <button
               type="button"
               className={cx("icon-btn chat-head-btn sup-head-btn")}
-              title="查看子代理"
+              title="查看推理记录"
               data-testid="chat-subagents-btn"
               onClick={() =>
                 onOpenSupDrawer({
@@ -192,15 +202,14 @@ const ChatHeader = memo(function ChatHeader({
               }
             >
               <CpuIcon size={15} />
-              <span>子代理</span>
-              {runStats.active > 0 && <span className={cx("sup-head-badge")}>{runStats.active}</span>}
+              <span>推理记录</span>
             </button>
             {activeSupervisorHost && conv.kind === "dm" && (
               <button
                 type="button"
                 className={cx("icon-btn chat-head-btn")}
-                title="主管与子代理身份配置"
-                aria-label="主管与子代理身份配置"
+                title="内置 Agent 配置"
+                aria-label="内置 Agent 配置"
                 data-testid="chat-supervisor-config-btn"
                 onClick={onOpenSupConfig}
               >

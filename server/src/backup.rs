@@ -56,14 +56,14 @@ const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[
     ("supervisor_schedules", 52),
     ("supervisor_delegations", 53),
     ("supervisor_approvals", 53),
+    ("harness_tokens", 59),
+    ("harness_settings", 59),
+    ("harness_sessions", 59),
+    ("harness_attachments", 59),
+    ("harness_messages", 59),
 ];
 
 /// 备份/恢复过程中 FILES_DIR 里需要排除的顶层前缀
-/// 快照里数据库引用的文件（相对 FILES_DIR）：附件原文件、缩略图、头像
-const REFERENCED_FILES_SQL: &str = "SELECT storage_path FROM attachments
-    UNION SELECT thumb_path FROM attachments WHERE thumb_path IS NOT NULL
-    UNION SELECT 'avatars/' || avatar_path FROM users WHERE avatar_path IS NOT NULL
-    UNION SELECT storage_path FROM acp_attachments";
 
 /// 备份旁的缺失清单：`<备份名>.missing`，每行一个相对路径；完整的备份没有这个文件
 fn missing_list_path(bdir: &Path, name: &str) -> PathBuf {
@@ -434,7 +434,18 @@ async fn export_db(
                 rows,
             });
         }
-        let referenced: Vec<String> = sqlx::query_scalar(REFERENCED_FILES_SQL)
+        let mut ref_sql = String::from(
+            "SELECT storage_path FROM attachments
+             UNION SELECT thumb_path FROM attachments WHERE thumb_path IS NOT NULL
+             UNION SELECT 'avatars/' || avatar_path FROM users WHERE avatar_path IS NOT NULL",
+        );
+        if tables.iter().any(|t| t == "acp_attachments") {
+            ref_sql.push_str(" UNION SELECT storage_path FROM acp_attachments");
+        }
+        if tables.iter().any(|t| t == "harness_attachments") {
+            ref_sql.push_str(" UNION SELECT storage_path FROM harness_attachments");
+        }
+        let referenced: Vec<String> = sqlx::query_scalar(&ref_sql)
             .fetch_all(&mut *conn)
             .await
             .map_err(AppError::internal)?;

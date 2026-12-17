@@ -1,33 +1,15 @@
-import {
-  acp,
-  hostControlApi,
-  isDesktopShell,
-  supervisors,
-  type HostOperationStatus,
-} from "./api";
+import { hostControlApi, isDesktopShell } from "./api";
 import type {
-  AcpDirListing,
-  AcpHostFileContent,
-  AcpPermissionPolicy,
   AcpTurn,
-  ApprovalDecision,
   BrainEventView,
   BrainRunDetailView,
   BrainRunView,
+  DirectApiModelsResult,
   DirectSessionView,
   HostPairStatus,
-  IdentityProfileBinding,
-  LocalAgent,
-  LocalProject,
   LocalScheduleView,
-  ModelProfile,
   PendingReplyView,
-  PermissionRuleView,
-  ProjectCandidate,
   ReplyPreview,
-  ScanRoot,
-  SubagentDetailView,
-  SubagentIdentity,
   SubagentRunView,
   SupervisorActivityState,
   SupervisorApprovalView,
@@ -53,26 +35,8 @@ export interface LocalPolicyView {
   approved_count: number;
 }
 
-export interface ExecConfirmPayload {
-  req_id: string;
-  session_id?: string | null;
-  cwd: string;
-  command: string;
-  env: Record<string, unknown>;
-}
-
-export interface ProbedAgentResult {
-  installed: boolean;
-  installable?: boolean;
-  default_model?: string | null;
-  models: string[];
-  thinking_options?: string[];
-  error?: string | null;
-}
-
 export type HostBridgeEvent =
   | { type: "host_status"; online: boolean; host_id: string | null }
-  | { type: "exec_confirm_request" } & ExecConfirmPayload
   | { type: "supervisor_step" } & SupervisorActivityState
   | { type: "supervisor_local_reply" } & PendingReplyView
   | {
@@ -166,72 +130,8 @@ const desktopHostBridge = {
     invoke<LocalPolicyView>("acp_host_set_local_allow_all", { enabled }),
   setCloudControl: (enabled: boolean) =>
     invoke<LocalPolicyView>("acp_host_set_cloud_control", { enabled }),
-  confirmExec: (reqId: string, allow: boolean) =>
-    invoke<void>("acp_host_confirm_exec", { reqId, allow }),
 
-  // ---- Filesystem & probe ----
-  listDir: (path = "") => invoke<AcpDirListing>("acp_host_list_dir", { path }),
-  readFile: (path: string, cwd?: string) =>
-    invoke<AcpHostFileContent>("acp_host_read_file", { path, cwd: cwd ?? null }),
-  probeWorkspace: (cwd: string) =>
-    invoke<{ name: string; cwd: string; branch: string; branches: string[]; is_git?: boolean }>(
-      "acp_host_probe_workspace",
-      { cwd },
-    ),
-  gitCheckout: (cwd: string, branch: string) =>
-    invoke<{ branch: string; branches: string[] }>("acp_host_git_checkout", { cwd, branch }),
-  probeAgent: (args: { preset: string; cmd: string; env?: Record<string, string> }) =>
-    invoke<ProbedAgentResult>("acp_host_probe_agent", {
-      preset: args.preset,
-      cmd: args.cmd,
-      env: args.env ?? {},
-    }),
-
-  // ---- Local SQLite config ----
-  listAgents: () => invoke<LocalAgent[]>("host_list_agents"),
-  upsertAgent: (agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string }) =>
-    invoke<LocalAgent>("host_upsert_agent", { agent }),
-  deleteAgent: (id: string) => invoke<void>("host_delete_agent", { id }),
-
-  listScanRoots: () => invoke<ScanRoot[]>("host_list_scan_roots"),
-  upsertScanRoot: (root: { id?: string; path: string; label?: string }) =>
-    invoke<ScanRoot>("host_upsert_scan_root", { root }),
-  deleteScanRoot: (id: string) => invoke<void>("host_delete_scan_root", { id }),
-
-  listProjects: () => invoke<LocalProject[]>("host_list_projects"),
-  upsertProject: (project: {
-    id?: string;
-    name: string;
-    path: string;
-    description?: string;
-    is_favorite?: boolean;
-  }) => invoke<LocalProject>("host_upsert_project", { project }),
-  deleteProject: (id: string) => invoke<void>("host_delete_project", { id }),
-  findProjects: (query: string, allowScanRoots = true) =>
-    invoke<ProjectCandidate[]>("host_find_projects", { query, allowScanRoots }),
-
-  listModelProfiles: () => invoke<ModelProfile[]>("host_list_model_profiles"),
-  upsertModelProfile: (profile: {
-    id?: string;
-    name: string;
-    description?: string;
-    agent_id: string;
-    model: string;
-    thinking_level: string;
-  }) => invoke<ModelProfile>("host_upsert_model_profile", { profile }),
-  deleteModelProfile: (id: string) => invoke<void>("host_delete_model_profile", { id }),
-
-  listIdentities: () => invoke<SubagentIdentity[]>("host_list_identities"),
-  upsertIdentity: (
-    identity: Partial<SubagentIdentity> & {
-      name: string;
-      profiles: IdentityProfileBinding[];
-      permission_policy: AcpPermissionPolicy;
-      mode: "read" | "write";
-    },
-  ) => invoke<SubagentIdentity>("host_upsert_identity", { identity }),
-  deleteIdentity: (id: string) => invoke<void>("host_delete_identity", { id }),
-
+  // ---- Built-in Supervisor SQLite config ----
   getSupervisorConfig: () => invoke<SupervisorLocalConfig>("host_get_supervisor_config"),
   setSupervisorConfig: (config: SupervisorLocalConfig) =>
     invoke<SupervisorLocalConfig>("host_set_supervisor_config", { config }),
@@ -242,6 +142,11 @@ const desktopHostBridge = {
     invoke<SupervisorConfigCasResult>("host_compare_and_swap_supervisor_config", {
       expectedVersion,
       config,
+    }),
+  listDirectApiModels: (args?: { apiBaseUrl?: string; apiKey?: string }) =>
+    invoke<DirectApiModelsResult>("host_list_direct_api_models", {
+      apiBaseUrl: args?.apiBaseUrl ?? null,
+      apiKey: args?.apiKey ?? null,
     }),
 
   listSchedules: (conversationId?: string) =>
@@ -258,10 +163,7 @@ const desktopHostBridge = {
   ) => invoke<LocalScheduleView>("host_upsert_schedule", { schedule }),
   deleteSchedule: (id: string) => invoke<void>("host_delete_schedule", { id }),
 
-  listPermissionRules: () => invoke<PermissionRuleView[]>("host_list_permission_rules"),
-  deletePermissionRule: (id: string) => invoke<void>("host_delete_permission_rule", { id }),
-
-  // ---- Local supervisor execution & subagents ----
+  // ---- Local supervisor execution & brain history ----
   sendLocalSupervisorMessage: (args: {
     conversationId: string;
     clientMsgId: string;
@@ -286,33 +188,16 @@ const desktopHostBridge = {
   discardLocalSupervisorMessage: (clientMsgId: string) =>
     invoke<void>("host_supervisor_discard_local", { clientMsgId }),
 
-  listSubagents: (conversationId?: string | null, limit = 80) =>
-    invoke<SubagentRunView[]>("host_list_subagents", {
-      conversationId: conversationId ?? null,
-      limit,
-    }),
-
-  getSubagentDetail: (runId: string) =>
-    invoke<SubagentDetailView>("host_get_subagent_detail", { runId }),
-
   cancelBrainRun: (opts: {
     runId?: string | null;
     conversationId?: string | null;
-    cancelSubagents?: boolean;
     reason?: string;
   }) =>
-    invoke<{ cancelled?: boolean; cancelled_subagents?: number }>("host_cancel_brain_run", {
+    invoke<{ cancelled?: boolean }>("host_cancel_brain_run", {
       runId: opts.runId ?? null,
       conversationId: opts.conversationId ?? null,
-      cancelSubagents: Boolean(opts.cancelSubagents),
       reason: opts.reason ?? null,
     }),
-
-  cancelSubagent: (runId: string, reason?: string) =>
-    invoke<void>("host_cancel_subagent", { runId, reason: reason ?? null }),
-
-  followupSubagent: (runId: string, prompt: string) =>
-    invoke<void>("host_followup_subagent", { runId, prompt }),
 
   listBrainRuns: (conversationId?: string | null, limit = 40) =>
     invoke<BrainRunDetailView[]>("host_list_brain_runs", {
@@ -324,49 +209,6 @@ const desktopHostBridge = {
     invoke<PendingReplyView[]>("host_list_pending_replies", {
       conversationId: conversationId ?? null,
     }),
-
-  listPendingApprovals: (conversationId?: string | null) =>
-    invoke<SupervisorApprovalView[]>("host_list_pending_approvals", {
-      conversationId: conversationId ?? null,
-    }),
-
-  resolveApprovalLocal: (args: {
-    approvalId: string;
-    decision: ApprovalDecision;
-    decidedByName?: string;
-  }) => invoke<SupervisorApprovalView>("host_resolve_approval_local", args),
-
-  mergeWorktree: (runId: string) =>
-    invoke<{ ok: boolean; message: string }>("host_merge_worktree", { runId }),
-
-  cleanupWorktree: (runId: string) =>
-    invoke<void>("host_cleanup_worktree", { runId }),
-
-  // ---- Desktop-only direct Agent tab ----
-  listDirectSessions: () => invoke<DirectSessionView[]>("host_list_direct_sessions"),
-  createDirectSession: (args: {
-    agentId: string;
-    cwd: string;
-    title?: string;
-    model?: string;
-    thinkingLevel?: string;
-    permissionPolicy?: AcpPermissionPolicy;
-  }) => invoke<DirectSessionView>("host_create_direct_session", args),
-  deleteDirectSession: (sessionId: string) =>
-    invoke<void>("host_delete_direct_session", { sessionId }),
-  getDirectTurns: (sessionId: string) =>
-    invoke<AcpTurn[]>("host_get_direct_turns", { sessionId }),
-  startDirectPrompt: (args: {
-    sessionId: string;
-    text: string;
-    model?: string;
-    thinkingLevel?: string;
-    permissionPolicy?: AcpPermissionPolicy;
-  }) => invoke<AcpTurn>("host_direct_prompt_start", args),
-  cancelDirectPrompt: (sessionId: string) =>
-    invoke<void>("host_direct_prompt_cancel", { sessionId }),
-  replyDirectPermission: (reqId: string, optionId: string) =>
-    invoke<void>("host_direct_permission_reply", { reqId, optionId }),
 };
 
 const WEB_HOST_BRIDGE_STUB = new Proxy({} as typeof desktopHostBridge, {
@@ -385,63 +227,18 @@ export interface HostControlTarget {
   supervisorBotId?: string;
 }
 
-export interface RemoteOpWaitOptions {
-  onPending?: (opId: string) => void;
-  pollIntervalMs?: number;
-  maxWaitMs?: number;
-}
-
-function isPendingHostOp<T>(value: unknown): value is HostOperationStatus<T> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as Record<string, unknown>).status === "pending_confirmation" &&
-    typeof (value as Record<string, unknown>).op_id === "string"
-  );
-}
-
-async function awaitRemoteOperation<T>(
-  hostId: string,
-  initial: T | HostOperationStatus<T>,
-  opts?: RemoteOpWaitOptions,
-): Promise<T> {
-  if (!isPendingHostOp<T>(initial)) {
-    return initial as T;
-  }
-  const opId = initial.op_id;
-  opts?.onPending?.(opId);
-  const pollIntervalMs = opts?.pollIntervalMs ?? 1000;
-  const maxWaitMs = opts?.maxWaitMs ?? 65_000;
-  const deadline = Date.now() + maxWaitMs;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, pollIntervalMs));
-    const status = await hostControlApi.getOperation<T>(hostId, opId);
-    if (status.status === "completed") {
-      if (status.result != null) return status.result;
-      throw new Error("宿主机操作已完成，但未返回结果");
-    }
-    if (status.status === "rejected" || status.status === "failed") {
-      throw new Error(status.error || "宿主机拒绝或未能完成配置变更");
-    }
-  }
-  throw new Error("等待宿主机桌面端确认超时，请稍后刷新查看最新状态");
-}
-
 /**
- * 统一的宿主控制面传输适配器：
- * - 当目标宿主就是当前桌面端本机宿主（`isLocal === true` 且处于桌面壳）时，直走 Tauri IPC (`hostBridge`)；
- * - 否则（Web / Android / 跨机控制其它在线宿主），走服务端 REST -> WebSocket Live RPC (`hostControlApi` / `acp` / `supervisors`)。
+ * 统一的宿主控制面传输适配器（精简内置 Agent 版）：
+ * - 当目标宿主就是当前桌面端本机宿主时，直走 Tauri IPC (`hostBridge`)；
+ * - 否则（Web / Android / 跨机控制其它在线宿主），走服务端 REST -> WebSocket Live RPC (`hostControlApi`)。
  */
 export function createHostControl(target: HostControlTarget) {
   const useLocal = target.isLocal && isDesktopShell();
-  const { hostId, supervisorBotId } = target;
+  const { hostId } = target;
 
   return {
     isLocal: useLocal,
     hostId,
-
-    listDir: (path = ""): Promise<AcpDirListing> =>
-      useLocal ? hostBridge.listDir(path) : acp.listDirs(hostId, path),
 
     getSupervisorConfig: (): Promise<SupervisorLocalConfig> =>
       useLocal
@@ -453,97 +250,13 @@ export function createHostControl(target: HostControlTarget) {
       useLocal
         ? hostBridge.setSupervisorConfig(config as SupervisorLocalConfig)
         : hostControlApi.setSupervisorConfig(hostId, config),
-
-    listAgents: (): Promise<LocalAgent[]> =>
-      useLocal ? hostBridge.listAgents() : hostControlApi.listAgents(hostId),
-    upsertAgent: async (
-      agent: Partial<LocalAgent> & { preset: string; name: string; cmd: string },
-      opts?: RemoteOpWaitOptions,
-    ): Promise<LocalAgent> => {
-      if (useLocal) return hostBridge.upsertAgent(agent);
-      const res = await hostControlApi.upsertAgent(hostId, agent);
-      return awaitRemoteOperation<LocalAgent>(hostId, res, opts);
-    },
-    deleteAgent: (id: string): Promise<void> =>
-      useLocal ? hostBridge.deleteAgent(id) : hostControlApi.deleteAgent(hostId, id),
-    probeAgent: (args: {
-      agentId?: string;
-      preset: string;
-      cmd: string;
-      env?: Record<string, string>;
-    }): Promise<ProbedAgentResult> => {
-      if (useLocal) {
-        return hostBridge.probeAgent({
-          preset: args.preset,
-          cmd: args.cmd,
-          env: args.env,
-        });
-      }
-      if (!args.agentId) {
-        return Promise.reject(new Error("远端探测需要先保存 Agent 后再点击探测模型"));
-      }
-      return hostControlApi.probeAgent(hostId, args.agentId);
-    },
-
-    listModelProfiles: (): Promise<ModelProfile[]> =>
-      useLocal ? hostBridge.listModelProfiles() : hostControlApi.listModelProfiles(hostId),
-    upsertModelProfile: (profile: {
-      id?: string;
-      name: string;
-      description?: string;
-      agent_id: string;
-      model: string;
-      thinking_level: string;
-    }): Promise<ModelProfile> =>
+    listDirectApiModels: (args?: {
+      apiBaseUrl?: string;
+      apiKey?: string;
+    }): Promise<DirectApiModelsResult> =>
       useLocal
-        ? hostBridge.upsertModelProfile(profile)
-        : hostControlApi.upsertModelProfile(hostId, profile),
-    deleteModelProfile: (id: string): Promise<void> =>
-      useLocal
-        ? hostBridge.deleteModelProfile(id)
-        : hostControlApi.deleteModelProfile(hostId, id),
-
-    listIdentities: (): Promise<SubagentIdentity[]> =>
-      useLocal ? hostBridge.listIdentities() : hostControlApi.listIdentities(hostId),
-    upsertIdentity: async (
-      identity: Partial<SubagentIdentity> & {
-        name: string;
-        profiles: IdentityProfileBinding[];
-        permission_policy: AcpPermissionPolicy;
-        mode: "read" | "write";
-      },
-      opts?: RemoteOpWaitOptions,
-    ): Promise<SubagentIdentity> => {
-      if (useLocal) return hostBridge.upsertIdentity(identity);
-      const res = await hostControlApi.upsertIdentity(hostId, identity);
-      return awaitRemoteOperation<SubagentIdentity>(hostId, res, opts);
-    },
-    deleteIdentity: (id: string): Promise<void> =>
-      useLocal ? hostBridge.deleteIdentity(id) : hostControlApi.deleteIdentity(hostId, id),
-
-    listScanRoots: (): Promise<ScanRoot[]> =>
-      useLocal ? hostBridge.listScanRoots() : hostControlApi.listScanRoots(hostId),
-    upsertScanRoot: (root: { id?: string; path: string; label?: string }): Promise<ScanRoot> =>
-      useLocal ? hostBridge.upsertScanRoot(root) : hostControlApi.upsertScanRoot(hostId, root),
-    deleteScanRoot: (id: string): Promise<void> =>
-      useLocal ? hostBridge.deleteScanRoot(id) : hostControlApi.deleteScanRoot(hostId, id),
-
-    listProjects: (): Promise<LocalProject[]> =>
-      useLocal ? hostBridge.listProjects() : hostControlApi.listProjects(hostId),
-    upsertProject: (project: {
-      id?: string;
-      name: string;
-      path: string;
-      description?: string;
-      is_favorite?: boolean;
-    }): Promise<LocalProject> =>
-      useLocal ? hostBridge.upsertProject(project) : hostControlApi.upsertProject(hostId, project),
-    deleteProject: (id: string): Promise<void> =>
-      useLocal ? hostBridge.deleteProject(id) : hostControlApi.deleteProject(hostId, id),
-    findProjects: (query: string, allowScanRoots = true): Promise<ProjectCandidate[]> =>
-      useLocal
-        ? hostBridge.findProjects(query, allowScanRoots)
-        : hostControlApi.findProjects(hostId, query),
+        ? hostBridge.listDirectApiModels(args)
+        : hostControlApi.listDirectApiModels(hostId),
 
     listSchedules: (conversationId?: string): Promise<LocalScheduleView[]> =>
       useLocal
@@ -562,32 +275,5 @@ export function createHostControl(target: HostControlTarget) {
         : hostControlApi.upsertSchedule(hostId, schedule),
     deleteSchedule: (id: string): Promise<void> =>
       useLocal ? hostBridge.deleteSchedule(id) : hostControlApi.deleteSchedule(hostId, id),
-
-    listPermissionRules: (): Promise<PermissionRuleView[]> =>
-      useLocal
-        ? hostBridge.listPermissionRules()
-        : hostControlApi.listPermissionRules(hostId),
-    deletePermissionRule: (id: string): Promise<void> =>
-      useLocal
-        ? hostBridge.deletePermissionRule(id)
-        : hostControlApi.deletePermissionRule(hostId, id),
-
-    mergeWorktree: (
-      runId: string,
-      opts?: { target_branch?: string; cleanup?: boolean },
-    ): Promise<{ ok: boolean; message?: string; merged?: boolean }> => {
-      if (useLocal) return hostBridge.mergeWorktree(runId);
-      if (!supervisorBotId) {
-        return Promise.reject(new Error("缺少主管标识，无法执行远端合并"));
-      }
-      return supervisors.mergeWorktree(supervisorBotId, runId, opts);
-    },
-    cleanupWorktree: (runId: string): Promise<void> => {
-      if (useLocal) return hostBridge.cleanupWorktree(runId);
-      if (!supervisorBotId) {
-        return Promise.reject(new Error("缺少主管标识，无法执行远端清理"));
-      }
-      return supervisors.cleanupWorktree(supervisorBotId, runId).then(() => undefined);
-    },
   };
 }

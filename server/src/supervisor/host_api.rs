@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -40,7 +41,7 @@ struct RecentQuery {
     limit: Option<i64>,
 }
 #[derive(Deserialize)]
-struct MessagesByIdsQuery {
+struct ByIdsQuery {
     ids: Option<String>,
 }
 #[derive(Deserialize)]
@@ -190,9 +191,8 @@ async fn post_host_message(
         }
         supervisor::broadcast_supervisor_message(
             &st,
-            &posted.member_ids,
+            &posted,
             host,
-            &posted.message,
             if refs.is_empty() { None } else { Some(&refs) },
             None,
             req.client_msg_id.as_deref(),
@@ -234,7 +234,7 @@ async fn messages_by_ids_for_host(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(q): Query<MessagesByIdsQuery>,
+    Query(q): Query<ByIdsQuery>,
 ) -> AppResult<Json<Vec<crate::model::MessageView>>> {
     let (_, sup) = require_active_host_supervisor(&st, &headers).await?;
     if domain::membership(&st.pool, id, sup.bot_user_id)
@@ -261,6 +261,33 @@ async fn messages_by_ids_for_host(
     Ok(Json(
         domain::messages_by_ids(&st.pool, id, sup.bot_user_id, &uuids).await?,
     ))
+}
+
+async fn approvals_by_ids(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<ByIdsQuery>,
+) -> AppResult<Json<Vec<Value>>> {
+    let (host, _) = require_active_host_supervisor(&st, &headers).await?;
+    let mut ids = Vec::new();
+    for id in q.ids.as_deref().unwrap_or_default().split(',') {
+        if ids.len() == 100 {
+            return Err(AppError::bad_request("at most 100 approval ids"));
+        }
+        ids.push(
+            Uuid::parse_str(id.trim()).map_err(|_| AppError::bad_request("invalid approval id"))?,
+        );
+    }
+    let approvals = sqlx::query_scalar::<_, Value>(
+        "SELECT json_build_object('id', id, 'status', status,
+                                  'decided_by_name', decided_by_name, 'decided_at', decided_at)
+         FROM supervisor_approvals WHERE host_id = $1 AND id = ANY($2)",
+    )
+    .bind(host)
+    .bind(&ids)
+    .fetch_all(&st.pool)
+    .await?;
+    Ok(Json(approvals))
 }
 
 async fn create_approval(
@@ -310,7 +337,9 @@ async fn create_approval(
     .fetch_optional(&st.pool)
     .await?;
     let Some(row) = inserted_row else {
-        let existing_id = req.id.ok_or_else(|| AppError::conflict("approval conflict"))?;
+        let existing_id = req
+            .id
+            .ok_or_else(|| AppError::conflict("approval conflict"))?;
         let existing = sqlx::query("SELECT * FROM supervisor_approvals WHERE id=$1 AND host_id=$2")
             .bind(existing_id)
             .bind(host)
@@ -356,9 +385,8 @@ async fn create_approval(
     appr.message_id = Some(posted.message.id);
     supervisor::broadcast_supervisor_message(
         &st,
-        &posted.member_ids,
+        &posted,
         host,
-        &posted.message,
         None,
         Some(&appr),
         req.client_msg_id.as_deref(),
@@ -574,7 +602,7 @@ async fn create_delegation(
         }
     };
     let view = supervisor::delegation_from_row(&r);
-    supervisor::relay::notify_host_frame(
+    supervisor::relay::notify_host_control_frame(
         &st,
         target.host_id,
         &json!({"type":"delegation_dispatch","delegation":view,"repo_url":req.repo_url,"branch_or_commit":req.branch_or_commit,"constraints_json":req.constraints_json,"acceptance":req.acceptance}),
@@ -616,7 +644,7 @@ async fn complete_delegation(
     };
     let v = supervisor::delegation_from_row(&r);
     if ["completed", "failed"].contains(&req.state.as_str()) {
-        supervisor::relay::notify_host_frame(
+        supervisor::relay::notify_host_control_frame(
             &st,
             v.source_host_id,
             &json!({"type":"delegation_result","delegation":v}),
@@ -666,7 +694,7 @@ async fn cancel_delegation(
     let mut out = Vec::new();
     for r in rows {
         let v = supervisor::delegation_from_row(&r);
-        supervisor::relay::notify_host_frame(
+        supervisor::relay::notify_host_control_frame(
             &st,
             v.target_host_id,
             &json!({"type":"delegation_cancel","delegation_id":v.id,"root_delegation_id":v.root_delegation_id,"reason":reason}),
@@ -684,7 +712,7 @@ pub async fn cancel_delegations_for_supervisor(
     let rows=sqlx::query("UPDATE supervisor_delegations SET state='cancelled',error_text=COALESCE(error_text,$1),updated_at=now() WHERE (source_supervisor_id=$2 OR target_supervisor_id=$2) AND state IN ('pending','running') RETURNING *").bind(reason).bind(bot_user_id).fetch_all(&st.pool).await.map_err(|e|AppError::coded(StatusCode::INTERNAL_SERVER_ERROR,"internal",e.to_string()))?;
     for r in &rows {
         let v = supervisor::delegation_from_row(r);
-        supervisor::relay::notify_host_frame(
+        supervisor::relay::notify_host_control_frame(
             st,
             v.target_host_id,
             &json!({"type":"delegation_cancel","delegation_id":v.id,"root_delegation_id":v.root_delegation_id,"reason":reason}),
@@ -728,9 +756,4 @@ pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
             "/conversations/{id}/messages",
             get(messages_by_ids_for_host),
         )
-        .route("/approvals", post(create_approval))
-        .route("/approvals/{id}/resolve", post(resolve_approval_from_host))
-        .route("/delegations", post(create_delegation))
-        .route("/delegations/{id}/complete", post(complete_delegation))
-        .route("/delegations/{id}/cancel", post(cancel_delegation))
 }

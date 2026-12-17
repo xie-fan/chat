@@ -1,4 +1,4 @@
-import { memo, Suspense, useEffect } from "react";
+import { memo, Suspense, useEffect, useRef } from "react";
 import { files } from "../../api";
 import { saveAttachment } from "../../download";
 import { getPendingLocalFile, isLocalAttachmentId, loadPendingLocalBlob } from "../../ws";
@@ -139,6 +139,8 @@ const ChatOverlays = memo(function ChatOverlays({
   onOpenSupConfigFromDrawer,
   onCloseSupConfig,
 }: ChatOverlaysProps) {
+  const infoMaskRef = useRef<HTMLButtonElement>(null);
+
   // Esc 关闭触屏动作面板（MM2 fix3）：捕获阶段拦截，composer 的 Esc 不再连发
   useEffect(() => {
     if (!sheet) return;
@@ -216,13 +218,19 @@ const ChatOverlays = memo(function ChatOverlays({
       {showInfo && (
         <>
           <button
+            ref={infoMaskRef}
             type="button"
             className={cx("slide-mask")}
             aria-label="关闭面板"
             data-testid="slide-mask"
             onClick={onCloseInfo}
           />
-          <GroupInfo conv={conv} onClose={onCloseInfo} onPreview={onOpenPreview} />
+          <GroupInfo
+            conv={conv}
+            maskRef={infoMaskRef}
+            onClose={onCloseInfo}
+            onPreview={onOpenPreview}
+          />
         </>
       )}
       {showPoll && conv.kind === "group" && (
@@ -412,8 +420,8 @@ const ChatOverlays = memo(function ChatOverlays({
       )}
 
       {supDrawer.open && (
-        <LazyErrorBoundary label="子代理面板" onDismiss={onCloseSupDrawer}>
-          <Suspense fallback={<LazyFallback label="正在加载子代理面板…" />}>
+        <LazyErrorBoundary label="推理记录" onDismiss={onCloseSupDrawer}>
+          <Suspense fallback={<LazyFallback label="正在加载推理记录…" />}>
             <SubagentDrawer
               supervisor={activeSupervisor}
               conversationId={conv.id}
@@ -423,11 +431,6 @@ const ChatOverlays = memo(function ChatOverlays({
                 activeSupervisorHost?.id ??
                 null
               }
-              initialTab={supDrawer.tab}
-              initialRunId={supDrawer.runId}
-              initialRunHostId={supDrawer.runId ? (supDrawer.hostId ?? null) : null}
-              initialFallbackRef={supDrawer.fallbackRef ?? null}
-              initialFallbackApproval={supDrawer.fallbackApproval ?? null}
               onOpenConfig={onOpenSupConfigFromDrawer}
               onClose={onCloseSupDrawer}
             />

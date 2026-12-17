@@ -4,7 +4,7 @@
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -131,6 +131,28 @@ pub struct LlmRequest {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Normalizes a supervisor `thinking_level` (Chinese/ACP aliases or standard OpenAI effort)
+/// into a standard OpenAI Chat Completions `reasoning_effort` value.
+/// Returns `None` when unset/empty so `reasoning_effort` is omitted from the request body.
+pub fn normalize_openai_reasoning_effort(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        "关" | "off" | "none" => "none",
+        "minimal" => "minimal",
+        "低" | "low" => "low",
+        "中" | "medium" => "medium",
+        "高" | "high" => "high",
+        "xhigh" | "max" | "ultra" => "xhigh",
+        _ => return Some(trimmed.to_string()),
+    };
+    Some(mapped.to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +220,13 @@ pub trait LlmProvider: Send + Sync {
     ) -> BoxFuture<'static, Result<LlmResponse, String>>;
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectApiModelsResult {
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
 /// Configuration for an OpenAI-compatible Chat Completions endpoint.
 #[derive(Debug, Clone)]
 pub struct OpenAiProviderConfig {
@@ -213,6 +242,17 @@ impl OpenAiProviderConfig {
             base.to_string()
         } else {
             format!("{base}/chat/completions")
+        }
+    }
+
+    pub fn models_endpoint(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if let Some(prefix) = base.strip_suffix("/chat/completions") {
+            format!("{prefix}/models")
+        } else if base.ends_with("/models") {
+            base.to_string()
+        } else {
+            format!("{base}/models")
         }
     }
 }
@@ -271,8 +311,142 @@ impl OpenAiCompatibleProvider {
         if let Some(max_tokens) = req.max_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
+        if let Some(effort) = req
+            .reasoning_effort
+            .as_deref()
+            .and_then(normalize_openai_reasoning_effort)
+        {
+            body["reasoning_effort"] = json!(effort);
+        }
         body
     }
+
+    /// Fetches available model IDs from the OpenAI-compatible `GET /models` endpoint.
+    pub async fn list_models(&self) -> Result<Vec<String>, String> {
+        const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+
+        let endpoint = self.config.models_endpoint();
+        let mut http_req = self
+            .client
+            .get(&endpoint)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15));
+        if !self.config.api_key.trim().is_empty() {
+            http_req = http_req.header(
+                "Authorization",
+                format!("Bearer {}", self.config.api_key.trim()),
+            );
+        }
+
+        let mut resp = http_req
+            .send()
+            .await
+            .map_err(|e| format!("获取模型列表失败：{e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let mut err_buf = Vec::new();
+            while let Some(chunk) = resp.chunk().await.unwrap_or(None) {
+                let take = chunk
+                    .len()
+                    .min(MAX_ERROR_RESPONSE_BYTES.saturating_sub(err_buf.len()));
+                err_buf.extend_from_slice(&chunk[..take]);
+                if err_buf.len() >= MAX_ERROR_RESPONSE_BYTES {
+                    break;
+                }
+            }
+            let err_body = String::from_utf8_lossy(&err_buf);
+            let detail = extract_error_message(&err_body)
+                .unwrap_or_else(|| err_body.trim().chars().take(400).collect::<String>());
+            return if detail.is_empty() {
+                Err(format!("获取模型列表失败（HTTP {}）", status.as_u16()))
+            } else {
+                Err(format!(
+                    "获取模型列表失败（HTTP {}）：{}",
+                    status.as_u16(),
+                    detail
+                ))
+            };
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取模型列表响应失败：{e}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_MODELS_RESPONSE_BYTES {
+                return Err("模型列表响应体积过大，已中止解析".into());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        parse_models_list_json(&raw)
+    }
+}
+
+/// Parses OpenAI-compatible `GET /models` responses (`{ data: [{ id }] }`, `{ models: [...] }`, or top-level array).
+pub fn parse_models_list_json(raw: &str) -> Result<Vec<String>, String> {
+    const MAX_MODELS_COUNT: usize = 2000;
+
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|_| "模型列表接口返回了非 JSON 响应（请检查 API Base URL 是否正确）".to_string())?;
+    let items = val
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("models").and_then(Value::as_array))
+        .or_else(|| val.as_array());
+    let Some(items) = items else {
+        if let Some(msg) = extract_error_message(raw) {
+            return Err(format!("模型 API 错误：{msg}"));
+        }
+        return Err("模型列表响应格式无法识别（缺少 data 数组）".into());
+    };
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for item in items {
+        let id = match item {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(obj) => obj
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("model").and_then(Value::as_str))
+                .or_else(|| obj.get("name").and_then(Value::as_str)),
+            _ => None,
+        };
+        if let Some(trimmed) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(trimmed.to_string()) {
+                models.push(trimmed.to_string());
+                if models.len() >= MAX_MODELS_COUNT {
+                    break;
+                }
+            }
+        }
+    }
+    models.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    Ok(models)
+}
+
+/// Resolves direct API settings (SQLite + host env fallback) and fetches models via `GET /models`.
+pub async fn list_direct_api_models(
+    cfg: &crate::store::SupervisorLocalConfig,
+) -> Result<DirectApiModelsResult, String> {
+    let resolved = cfg.resolve_builtin_api();
+    let provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+        base_url: resolved.base_url,
+        api_key: resolved.api_key,
+        timeout_secs: resolved.timeout_secs.clamp(10, 15),
+    })?;
+    let models = provider.list_models().await?;
+    Ok(DirectApiModelsResult {
+        models,
+        default_model: crate::store::env_builtin_api_model(),
+    })
 }
 
 fn message_to_openai_json(msg: &LlmMessage) -> Value {
@@ -945,6 +1119,7 @@ mod tests {
             tools: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
         };
         let body = OpenAiCompatibleProvider::build_request_body(&req);
         assert_eq!(body["messages"][1]["reasoning_content"], json!("先查看能力"));
@@ -1022,6 +1197,7 @@ mod tests {
             tools: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
         }
     }
 
@@ -1137,5 +1313,276 @@ mod tests {
             }
         }
         assert!(saw_done_b);
+    }
+
+    #[test]
+    fn models_endpoint_normalizes_various_base_urls() {
+        let mk = |url: &str| {
+            OpenAiProviderConfig {
+                base_url: url.into(),
+                api_key: String::new(),
+                timeout_secs: 15,
+            }
+            .models_endpoint()
+        };
+        assert_eq!(mk("https://api.openai.com/v1"), "https://api.openai.com/v1/models");
+        assert_eq!(mk("https://api.openai.com/v1/"), "https://api.openai.com/v1/models");
+        assert_eq!(
+            mk("https://proxy.example.com/v1/chat/completions"),
+            "https://proxy.example.com/v1/models"
+        );
+        assert_eq!(
+            mk("https://proxy.example.com/v1/chat/completions/"),
+            "https://proxy.example.com/v1/models"
+        );
+        assert_eq!(
+            mk("https://proxy.example.com/v1/models/"),
+            "https://proxy.example.com/v1/models"
+        );
+        assert_eq!(mk("https://api.deepseek.com"), "https://api.deepseek.com/models");
+    }
+
+    #[test]
+    fn parse_models_list_json_handles_variants_dedup_and_sort() {
+        let standard = r#"{
+            "object": "list",
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "deepseek-chat" },
+                { "id": "gpt-4o" },
+                { "id": "  Claude-Sonnet-4  " },
+                { "id": "" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_models_list_json(standard).unwrap(),
+            vec!["Claude-Sonnet-4", "deepseek-chat", "gpt-4o"]
+        );
+
+        let models_key = r#"{ "models": [{ "name": "llama3.2" }, { "model": "qwen2.5" }] }"#;
+        assert_eq!(
+            parse_models_list_json(models_key).unwrap(),
+            vec!["llama3.2", "qwen2.5"]
+        );
+
+        let raw_arr = r#"["z-model", "a-model"]"#;
+        assert_eq!(
+            parse_models_list_json(raw_arr).unwrap(),
+            vec!["a-model", "z-model"]
+        );
+
+        let err_obj = r#"{ "error": { "message": "invalid api key" } }"#;
+        let err = parse_models_list_json(err_obj).unwrap_err();
+        assert!(err.contains("invalid api key"), "got: {err}");
+
+        let bad_html = "<html>not json</html>";
+        let html_err = parse_models_list_json(bad_html).unwrap_err();
+        assert!(html_err.contains("非 JSON"), "got: {html_err}");
+    }
+
+    async fn spawn_mock_models_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), req_rx)
+    }
+
+    #[tokio::test]
+    async fn list_models_fetches_over_http_with_bearer_and_handles_errors() {
+        let (base_url, req_rx) = spawn_mock_models_server(
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"deepseek-chat"},{"id":"gpt-4o"}]}"#,
+        )
+        .await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url,
+            api_key: "sk-test-models".into(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let models = provider.list_models().await.unwrap();
+        assert_eq!(models, vec!["deepseek-chat", "gpt-4o"]);
+        let raw_req = req_rx.await.unwrap();
+        assert!(raw_req.starts_with("GET /v1/models "), "req: {raw_req}");
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-test-models"),
+            "req missing bearer header: {raw_req}"
+        );
+
+        let (err_url, err_req_rx) = spawn_mock_models_server(
+            "401 Unauthorized",
+            r#"{"error":{"message":"Incorrect API key provided"}}"#,
+        )
+        .await;
+        let err_provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url: err_url,
+            api_key: "sk-secret-do-not-leak".into(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let err = err_provider.list_models().await.unwrap_err();
+        assert!(err.contains("HTTP 401"), "got: {err}");
+        assert!(err.contains("Incorrect API key provided"), "got: {err}");
+        assert!(!err.contains("sk-secret-do-not-leak"), "err leaked key: {err}");
+        let _ = err_req_rx.await;
+    }
+
+    #[test]
+    fn normalize_and_build_request_body_reasoning_effort() {
+        assert_eq!(normalize_openai_reasoning_effort(""), None);
+        assert_eq!(normalize_openai_reasoning_effort("   "), None);
+        assert_eq!(normalize_openai_reasoning_effort("关"), Some("none".into()));
+        assert_eq!(normalize_openai_reasoning_effort("off"), Some("none".into()));
+        assert_eq!(normalize_openai_reasoning_effort("NONE"), Some("none".into()));
+        assert_eq!(normalize_openai_reasoning_effort("minimal"), Some("minimal".into()));
+        assert_eq!(normalize_openai_reasoning_effort("低"), Some("low".into()));
+        assert_eq!(normalize_openai_reasoning_effort("中"), Some("medium".into()));
+        assert_eq!(normalize_openai_reasoning_effort("高"), Some("high".into()));
+        assert_eq!(normalize_openai_reasoning_effort("xhigh"), Some("xhigh".into()));
+        assert_eq!(normalize_openai_reasoning_effort("max"), Some("xhigh".into()));
+        assert_eq!(normalize_openai_reasoning_effort("ultra"), Some("xhigh".into()));
+        assert_eq!(
+            normalize_openai_reasoning_effort(" custom-tier "),
+            Some("custom-tier".into())
+        );
+
+        let mut req = make_simple_request();
+        let body_default = OpenAiCompatibleProvider::build_request_body(&req);
+        assert!(body_default.get("reasoning_effort").is_none());
+
+        req.reasoning_effort = Some("   ".into());
+        let body_blank = OpenAiCompatibleProvider::build_request_body(&req);
+        assert!(body_blank.get("reasoning_effort").is_none());
+
+        req.reasoning_effort = Some("高".into());
+        let body_high = OpenAiCompatibleProvider::build_request_body(&req);
+        assert_eq!(body_high["reasoning_effort"], json!("high"));
+
+        req.reasoning_effort = Some("off".into());
+        let body_none = OpenAiCompatibleProvider::build_request_body(&req);
+        assert_eq!(body_none["reasoning_effort"], json!("none"));
+    }
+
+    async fn spawn_capturing_completions_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        resp_body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end {
+                        if raw.len().saturating_sub(hend) >= content_len {
+                            break;
+                        }
+                    }
+                }
+                if let Some(hend) = header_end {
+                    let slice = &raw[hend..raw.len().min(hend + content_len)];
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(slice) {
+                        let _ = body_tx.send(parsed);
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), body_rx)
+    }
+
+    #[tokio::test]
+    async fn stream_chat_sends_reasoning_effort_over_http_and_passes_through_400() {
+        let sse_ok = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, body_rx) =
+            spawn_capturing_completions_server("200 OK", "text/event-stream", sse_ok).await;
+        let provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url,
+            api_key: "sk-test".into(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let mut req = make_simple_request();
+        req.reasoning_effort = Some("high".into());
+        let (tx, _rx) = mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let resp = provider.stream_chat(req, tx, cancel_rx).await.unwrap();
+        assert_eq!(resp.text, "ok");
+        let sent_body = body_rx.await.unwrap();
+        assert_eq!(sent_body["reasoning_effort"], json!("high"));
+
+        // When upstream rejects `reasoning_effort` with HTTP 400, surface error directly without retry.
+        let err_json = r#"{"error":{"message":"Unsupported parameter: 'reasoning_effort'"}}"#;
+        let (err_url, err_body_rx) =
+            spawn_capturing_completions_server("400 Bad Request", "application/json", err_json)
+                .await;
+        let err_provider = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url: err_url,
+            api_key: "sk-test".into(),
+            timeout_secs: 15,
+        })
+        .unwrap();
+        let mut req_err = make_simple_request();
+        req_err.reasoning_effort = Some("high".into());
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let err = err_provider
+            .stream_chat(req_err, tx2, cancel_rx2)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 400"), "got: {err}");
+        assert!(err.contains("reasoning_effort"), "got: {err}");
+        assert_eq!(err_body_rx.await.unwrap()["reasoning_effort"], json!("high"));
     }
 }

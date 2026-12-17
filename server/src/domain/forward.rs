@@ -20,7 +20,10 @@ pub enum Forwarded {
 
 /// 批量转发的逐目标结果：Ok 携带本会话写入的全部消息（separate 可能多条）。
 pub enum BatchTarget {
-    Ok { conv: Uuid, posteds: Vec<Posted> },
+    Ok {
+        conv: Uuid,
+        posteds: Vec<Posted>,
+    },
     Fail {
         conv: Uuid,
         code: &'static str,
@@ -204,11 +207,7 @@ pub async fn forward_message(
 
 /// GET /v1/messages/{id}/record：完整快照只发给该消息所在会话的成员。
 /// 消息不存在/非成员 → 同一 403；已撤回/非记录消息 → 404「聊天记录不可用」。
-pub async fn get_record(
-    pool: &PgPool,
-    uid: Uuid,
-    message_id: Uuid,
-) -> Result<Value, PostError> {
+pub async fn get_record(pool: &PgPool, uid: Uuid, message_id: Uuid) -> Result<Value, PostError> {
     record_source_member(pool, uid, message_id).await?;
     let row = sqlx::query_as::<_, (String, bool, Option<Value>)>(
         "SELECT kind, deleted_at IS NOT NULL, record FROM messages WHERE id = $1",
@@ -405,11 +404,7 @@ pub async fn forward_batch_prepare(
     .map_err(PostError::Db)?;
 
     // 分类：逐请求 id 判一次；survivors 沿行序（seq 升序）收集，天然按 seq 排好
-    let by_id: HashMap<Uuid, usize> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.id, i))
-        .collect();
+    let by_id: HashMap<Uuid, usize> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     let mut skipped: SkipMap = BTreeMap::new();
     let mut skip_set: HashSet<Uuid> = HashSet::new();
     let requested: HashSet<Uuid> = ids.iter().copied().collect();
@@ -586,10 +581,8 @@ fn snapshot_from_source(s: &SourceRow) -> Value {
             }
             att => {
                 // 附件被撤回/行缺失：条目保留，附件置空；正文留 caption 或占位文本
-                let placeholder = attachment_placeholder(
-                    &s.kind,
-                    att.as_ref().map(|a| a.file_name.as_str()),
-                );
+                let placeholder =
+                    attachment_placeholder(&s.kind, att.as_ref().map(|a| a.file_name.as_str()));
                 if content == placeholder {
                     content = "[已撤回的附件]".to_string();
                 }
@@ -633,10 +626,7 @@ async fn separate_target(
     .fetch_all(&mut *tx)
     .await
     .map_err(PostError::Db)?;
-    let stored_seq: HashMap<String, i64> = stored
-        .iter()
-        .map(|(k, s, _)| (k.clone(), *s))
-        .collect();
+    let stored_seq: HashMap<String, i64> = stored.iter().map(|(k, s, _)| (k.clone(), *s)).collect();
 
     // hits 按已存 seq 排（首次写入顺序），fresh 恒排在后（seq 更大）。
     let mut hits: Vec<(i64, Posted)> = Vec::new();
@@ -683,11 +673,7 @@ async fn separate_target(
     }
     hits.sort_by_key(|(seq, _)| *seq);
     tx.commit().await.map_err(PostError::Db)?;
-    Ok(hits
-        .into_iter()
-        .map(|(_, p)| p)
-        .chain(fresh)
-        .collect())
+    Ok(hits.into_iter().map(|(_, p)| p).chain(fresh).collect())
 }
 
 /// separate 撞键回放：按前缀 `fwds:{op}:{conv}:` 捞回该 op 在本目标已提交的
@@ -717,9 +703,10 @@ async fn separate_replay(
     let mut posteds = Vec::with_capacity(stored.len() + sources.len());
     for (key, id) in stored {
         seen.insert(key);
-        let message = view_by_id(pool, uid, id).await.map_err(PostError::Db)?;
+        let message = view_by_id(&mut *pool.acquire().await?, uid, id).await?;
         posteds.push(Posted {
             message,
+            foreign_reply: None,
             inserted: false,
             member_ids: member_ids.clone(),
             unarchived: Vec::new(),

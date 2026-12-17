@@ -32,6 +32,7 @@ mod conv_prefs;
 mod forward;
 mod forward_batch;
 mod harness;
+mod harness_sessions;
 mod invites;
 mod messages;
 mod polls;

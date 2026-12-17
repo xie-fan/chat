@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hasOpenModalDialog } from "../useLightDismissDialog";
+import { pushBackLayer } from "./backStack";
 import { menuPos } from "./menuPos";
 import { escClose } from "./msgMenu";
 
@@ -90,11 +91,15 @@ export default function CtxMenu(props: {
 
   // Esc 关闭（MM2 fix3）：捕获阶段拦下 Escape——事件不再下沉到 textarea，
   // composer 的 Esc 处理（取消回复/编辑等）不会连发。菜单开着才挂。
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => escClose(e, props.onClose);
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
   }, [props.onClose]);
+
+  useEffect(() => pushBackLayer(() => onCloseRef.current()), []);
 
   useLayoutEffect(() => {
     const el = ref.current;

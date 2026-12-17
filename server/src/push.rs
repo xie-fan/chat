@@ -488,3 +488,82 @@ async fn clear_devices(st: &SharedState, uid: Uuid, conv: Uuid) -> AppResult<()>
     }
     Ok(())
 }
+
+/// 外部 Harness 任务新消息离线推送：复用用户已开启的 ntfy 设备，`sequence_id = session_id`，
+/// 同一任务原地更新，用户打开或回复该任务时调 `push::clear` 自动消通知。
+pub fn schedule_harness(
+    st: &SharedState,
+    uid: Uuid,
+    session_id: Uuid,
+    title: String,
+    body_preview: String,
+    urgent: bool,
+) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        let Ok(s) = settings::load(&st.pool).await else {
+            return;
+        };
+        if s.push_ntfy_base.is_empty() {
+            return;
+        }
+        let Some((enabled, preview)) = sqlx::query_as::<_, (bool, bool)>(
+            "SELECT enabled, preview FROM push_settings WHERE user_id = $1",
+        )
+        .bind(uid)
+        .fetch_optional(&st.pool)
+        .await
+        .ok()
+        .flatten() else {
+            return;
+        };
+        if !enabled {
+            return;
+        }
+        let topics = sqlx::query_scalar::<_, String>(
+            "SELECT topic FROM push_devices WHERE user_id = $1",
+        )
+        .bind(uid)
+        .fetch_all(&st.pool)
+        .await
+        .unwrap_or_default();
+        if topics.is_empty() {
+            return;
+        }
+        let coalesce = Duration::from_millis(st.push_coalesce_ms.load(Ordering::Relaxed));
+        let now = Instant::now();
+        match st.push_last.entry((uid, session_id)) {
+            Entry::Occupied(mut e) => {
+                if !urgent && now.duration_since(*e.get()) < coalesce {
+                    return;
+                }
+                e.insert(now);
+            }
+            Entry::Vacant(e) => {
+                e.insert(now);
+            }
+        }
+        let seq_id = session_id.to_string();
+        let body = if preview {
+            body_preview.chars().take(120).collect::<String>()
+        } else if urgent {
+            "远端任务正在等待你的回复".to_string()
+        } else {
+            "远端任务有新进展".to_string()
+        };
+        for topic in &topics {
+            let p = NtfyPayload {
+                topic,
+                title: &title,
+                message: &body,
+                priority: if urgent { 4 } else { 3 },
+                tags: &["robot"],
+                click: public_url(&s),
+                sequence_id: Some(&seq_id),
+            };
+            if let Err(e) = send(&s, &p).await {
+                tracing::warn!(user = %uid, error = %e, "harness ntfy push failed");
+            }
+        }
+    });
+}

@@ -14,8 +14,6 @@ import chatStyles from "./ui/chat/ChatView.module.css";
 import chatCss from "./ui/chat/ChatView.module.css?inline";
 import convStyles from "./ui/chat/ConvList.module.css";
 import convCss from "./ui/chat/ConvList.module.css?inline";
-import workspaceStyles from "./ui/acp/AcpWorkspaceView.module.css";
-import workspaceCss from "./ui/acp/AcpWorkspaceView.module.css?inline";
 import supervisorStyles from "./ui/supervisor/supervisor.module.css";
 import supervisorCss from "./ui/supervisor/supervisor.module.css?inline";
 import settingsStyles from "./ui/me/MePanel.module.css";
@@ -24,7 +22,7 @@ import settingsCss from "./ui/me/MePanel.module.css?inline";
 const STYLES_CSS = [
   readFileSync(resolve(process.cwd(), "src/styles/critical.css"), "utf8"),
   readFileSync(resolve(process.cwd(), "src/styles/global.css"), "utf8"),
-  chatCss, convCss, workspaceCss, supervisorCss, settingsCss,
+  chatCss, convCss, supervisorCss, settingsCss,
 ].join("\n");
 
 type StyleMap = Record<string, string>;
@@ -609,44 +607,6 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + Vite-compiled scoped C
       }
     });
 
-    it("meets >= 4.5:1 for .sup-inline-badge inside resting .acp-sess-item and selected .acp-sess-item.on", () => {
-      setTheme(theme, accent);
-
-      setFixtureHtml([workspaceStyles], `
-        <aside class="acp-side">
-          <div class="acp-session-list">
-            <div class="acp-sess-item" data-testid="acp-sess-resting">
-              <div class="muted acp-sess-cwd">
-                /workspace
-                <span class="sup-inline-badge" data-testid="acp-badge-resting">运行中</span>
-              </div>
-            </div>
-            <div class="acp-sess-item on" data-testid="acp-sess-selected">
-              <div class="muted acp-sess-cwd">
-                /workspace
-                <span class="sup-inline-badge" data-testid="acp-badge-selected">运行中</span>
-              </div>
-            </div>
-          </div>
-        </aside>
-      `);
-
-      const sideBg = parseColor(resolveCssValue("var(--bg-panel)"));
-      for (const [rowId, badgeId, label] of [
-        ["acp-sess-resting", "acp-badge-resting", "resting .acp-sess-item"],
-        ["acp-sess-selected", "acp-badge-selected", "selected .acp-sess-item.on"],
-      ] as const) {
-        const row = query(document, `[data-testid="${rowId}"]`)!;
-        const rowBg = compositeOver(computedColor(row, "backgroundColor"), sideBg);
-        const badge = query(document, `[data-testid="${badgeId}"]`)!;
-        const badgeBg = compositeOver(computedColor(badge, "backgroundColor"), rowBg);
-        expect(
-          contrastRatio(computedColor(badge, "color"), badgeBg),
-          `${theme}/${accent}: .sup-inline-badge inside ${label}`,
-        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
-      }
-    });
-
     it("keeps .bubble.pending visually distinguishable from sent bubbles (>= 3:1 dashed outline on real .msg-scroll canvas) while maintaining >= 4.5:1 text and button contrast", () => {
       setTheme(theme, accent);
 
@@ -817,51 +777,6 @@ describe("Rendered control WCAG 2.2 contrast (happy-dom + Vite-compiled scoped C
         expect(
           contrastRatio(pillFg, hoverPillBg),
           `${theme}/${accent}: .sup-state-pill.${tone} (hovered .sup-task-row:hover)`,
-        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
-      }
-    });
-
-    it("meets >= 4.5:1 for .acp-mini-badge.is-live and .acp-tool-kind-badge.kind-execute in resting and hovered .acp-acc-summary", () => {
-      setTheme(theme, accent);
-
-      setFixtureHtml([workspaceStyles], `
-        <details class="acp-accordion acp-tool-card is-running">
-          <summary class="acp-acc-summary">
-            <span class="acp-tool-kind-badge kind-execute">执行</span>
-            <span class="acp-mini-badge is-live">执行中</span>
-          </summary>
-        </details>
-      `);
-
-      const accordionBg = computedColor(
-        query(document, ".acp-accordion")!,
-        "backgroundColor",
-      );
-      const hoverDecls = extractRuleDeclarations(".acp-acc-summary:hover");
-      expect(
-        hoverDecls.background,
-        ".acp-acc-summary:hover background rule must exist",
-      ).toBeTruthy();
-      const hoverSummaryBg = compositeOver(
-        parseColor(resolveCssValue(hoverDecls.background)),
-        accordionBg,
-      );
-
-      for (const sel of [".acp-tool-kind-badge.kind-execute", ".acp-mini-badge.is-live"]) {
-        const badge = query(document, sel)!;
-        const fg = computedColor(badge, "color");
-        const rawBg = computedColor(badge, "backgroundColor");
-
-        const restingBg = compositeOver(rawBg, accordionBg);
-        expect(
-          contrastRatio(fg, restingBg),
-          `${theme}/${accent}: ${sel} (resting summary)`,
-        ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
-
-        const hoveredBg = compositeOver(rawBg, hoverSummaryBg);
-        expect(
-          contrastRatio(fg, hoveredBg),
-          `${theme}/${accent}: ${sel} (hovered summary)`,
         ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
       }
     });

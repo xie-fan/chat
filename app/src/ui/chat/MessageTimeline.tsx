@@ -25,7 +25,6 @@ import type {
 } from "../../types";
 import Skeleton from "../Skeleton";
 import { CpuIcon } from "../icons";
-import ChatApprovalBar from "./ChatApprovalBar";
 import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import {
   matchBrainRunsToMessages,
@@ -97,7 +96,6 @@ export interface MessageTimelineProps {
   onReedit: (entry: ReeditEntry) => void;
   onOpenPreview: (att: AttachmentView, m?: MessageView) => void;
   onOpenRecord: (m: MessageView) => void;
-  onResolveApproval: (approval: SupervisorApprovalView, decision: ApprovalDecision) => Promise<void>;
   onCancelBrainRun: (convId: string, runId?: string, targetBotId?: string | null) => void;
   onOpenSupDrawer: (state: SupDrawerState) => void;
   onApplyStarterPrompt: (prompt: string) => void;
@@ -148,7 +146,6 @@ const MessageTimeline = memo(
       onReedit,
       onOpenPreview,
       onOpenRecord,
-      onResolveApproval,
       onCancelBrainRun,
       onOpenSupDrawer,
       onApplyStarterPrompt,
@@ -503,12 +500,7 @@ const MessageTimeline = memo(
               if (!m) return null;
               const mine = isOwnMessage(m, meId);
               const isSupervisorSender = supervisorSenderIds.has(m.sender_id);
-              const isSupervisorMsg =
-                !mine && (isSupervisorSender || (m.subagent_refs?.length ?? 0) > 0);
-              const visibleSubagentRefs =
-                !isTombstone(m) && m.subagent_refs?.length
-                  ? m.subagent_refs.filter((r) => latestRefIndex.get(r.run_id) === i)
-                  : [];
+              const isSupervisorMsg = !mine && isSupervisorSender;
               const prev = displayMsgs[i - 1];
               const grouped = inBubbleGroup(m, prev);
               const showTime =
@@ -549,8 +541,6 @@ const MessageTimeline = memo(
                     isVisitActive={isVisitActive}
                     isSupervisorMsg={isSupervisorMsg}
                     isSupervisorSender={isSupervisorSender}
-                    visibleSubagentRefs={visibleSubagentRefs}
-                    liveSubagentRuns={subagentRuns}
                     reeditEntry={isTombstone(m) ? freshReeditMap.get(m.id) : undefined}
                     recalledUrl={m.attachment ? reuseUrls[m.attachment.id] : undefined}
                     members={members}
@@ -579,7 +569,6 @@ const MessageTimeline = memo(
                     onJumpPreview={handleJumpPreview}
                     onOpenPreview={onOpenPreview}
                     onOpenRecord={onOpenRecord}
-                    onResolveApproval={onResolveApproval}
                     onOpenSupDrawer={onOpenSupDrawer}
                     onSetPollBusy={handleSetPollBusy}
                     onSetMutErr={onSetMutErr}
@@ -589,26 +578,6 @@ const MessageTimeline = memo(
             })}
           </div>
         )}
-
-        {localApprovals.map((appr) => (
-          <div key={`local-appr-${appr.id}`} className={cx("sup-local-appr-wrap")}>
-            <ChatApprovalBar
-              approval={appr}
-              fallbackSupervisor={activeSupervisor}
-              fallbackHostId={activeSupervisorHost?.id}
-              onResolve={onResolveApproval}
-              onOpenSubagent={(runId, approval) =>
-                onOpenSupDrawer({
-                  open: true,
-                  tab: "subagents",
-                  runId,
-                  hostId: approval.host_id ?? null,
-                  fallbackApproval: approval,
-                })
-              }
-            />
-          </div>
-        ))}
 
         {renderSettled(matchedRuns.trailing, false)}
         {activeConvHasSupervisor && activeStep && (() => {

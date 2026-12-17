@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 type WsConn = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+mod inbox;
+
 async fn pair_and_connect_host(
     base: &str,
     owner: &TestUser,
@@ -76,6 +78,17 @@ async fn reconnect_host(
     ws
 }
 
+async fn disconnect_host(ws: &mut WsConn, st: &chat_server::state::SharedState, host_id: Uuid) {
+    ws.close(None).await.unwrap();
+    tokio::time::timeout(Dur::from_secs(5), async {
+        while st.acp_hosts.contains_key(&host_id) {
+            tokio::time::sleep(Dur::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("host did not disconnect");
+}
+
 async fn recv_type(ws: &mut WsConn, want: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Dur::from_secs(6);
     loop {
@@ -127,7 +140,7 @@ async fn create_sup(base: &str, owner: &TestUser, host_id: Uuid, uname: &str) ->
         .json(&json!({
             "username": uname,
             "display_name": format!("{uname} 主管"),
-            "driver_kind": "acp_cli",
+            "driver_kind": "builtin_api",
         }))
         .send()
         .await
@@ -177,18 +190,20 @@ async fn sup_crud_rejects_custom_http_and_removes_legacy_routes() {
     let (host_id, _inst, _tok, mut hws) =
         pair_and_connect_host(&base, &owner, "Box14X", &["host_first_v1"]).await;
 
-    // 1. custom_http explicitly removed in ADR-003
-    let bad = http()
-        .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
-        .header("authorization", authz(&owner.access))
-        .json(&json!({
-            "username": format!("sbad_{}", &uniq()[..6]),
-            "driver_kind": "custom_http",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    // 1. custom_http & acp_cli explicitly rejected; only builtin_api is supported
+    for bad_driver in ["custom_http", "acp_cli"] {
+        let bad = http()
+            .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
+            .header("authorization", authz(&owner.access))
+            .json(&json!({
+                "username": format!("sbad_{}", &uniq()[..6]),
+                "driver_kind": bad_driver,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "driver={bad_driver}");
+    }
 
     // 2. Create valid supervisor -> pushes supervisor_config_sync
     let uname = format!("sup_{}", &uniq()[..8]);
@@ -222,12 +237,18 @@ async fn sup_crud_rejects_custom_http_and_removes_legacy_routes() {
     assert_eq!(patch_ok["trigger_policy"], "group_any");
     assert_eq!(patch_ok["max_hop_depth"], 4);
 
-    // 4. Legacy routes removed (404)
+    // 4. Legacy & removed external-harness routes return 404
     for path in [
         format!("/v1/supervisors/{bot_id}/tasks"),
         "/v1/supervisor-tasks".to_string(),
         format!("/v1/supervisors/{bot_id}/schedules"),
         format!("/v1/supervisors/{bot_id}/memory-proposals"),
+        format!("/v1/supervisors/{bot_id}/subagents"),
+        format!("/v1/supervisors/{bot_id}/delegations"),
+        format!("/v1/acp/hosts/{host_id}/local-agents"),
+        format!("/v1/acp/hosts/{host_id}/model-profiles"),
+        format!("/v1/acp/hosts/{host_id}/identities"),
+        format!("/v1/acp/hosts/{host_id}/permission-rules"),
     ] {
         let r = http()
             .get(format!("{base}{path}"))
@@ -245,6 +266,26 @@ async fn sup_crud_rejects_custom_http_and_removes_legacy_routes() {
         .await
         .unwrap();
     assert_eq!(ev_r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn forward_quote_uses_supervisor_membership_for_live_and_catchup() {
+    let (_db, base, _st, _files) = spawn_backup_env("sup_quote").await;
+    let owner = register(&base, &format!("sqo_{}", uniq())).await;
+    let (host_id, install_id, token, mut host) =
+        pair_and_connect_host(&base, &owner, "Quote", &["host_first_v1"]).await;
+    recv_type(&mut host, "host_grants_sync").await;
+    let (_, dm) = create_sup(&base, &owner, host_id, &format!("sq_{}", &uniq()[..8])).await;
+    let original = forward::forward_private_reply(&base, &owner, &dm.to_string()).await;
+    let live = recv_type(&mut host, "supervisor_inbox_msg").await;
+    forward::assert_quote(&live, &original, None);
+
+    // 不发 ACK，重连后校验同一条消息的独立 SQL 投影。
+    host.close(None).await.unwrap();
+    let mut host = reconnect_host(&base, install_id, &token, "Quote", &["host_first_v1"]).await;
+    let replay = recv_type(&mut host, "supervisor_inbox_msg").await;
+    assert_eq!(live["message_id"], replay["message_id"]);
+    forward::assert_quote(&replay, &original, None);
 }
 
 #[tokio::test]
@@ -277,7 +318,8 @@ async fn sup_inbox_relay_offline_catchup_grants_sync_and_legacy_notice() {
         .0;
 
     // Online DM -> host receives supervisor_inbox_msg with client_msg_id & seq
-    send_ws_text(&mut uws, dm_id, "cm-online-1", "hello online").await;
+    let online = send_ws_text(&mut uws, dm_id, "cm-online-1", "hello online").await;
+    assert_eq!(online["client_msg_id"], "cm-online-1", "{online}");
     let inbox1 = recv_type(&mut hws, "supervisor_inbox_msg").await;
     assert_eq!(inbox1["client_msg_id"], "cm-online-1");
     let seq1 = inbox1["seq"].as_i64().unwrap();
@@ -288,25 +330,37 @@ async fn sup_inbox_relay_offline_catchup_grants_sync_and_legacy_notice() {
     ))
     .await
     .unwrap();
-    tokio::time::sleep(Dur::from_millis(80)).await;
+    inbox::ack_barrier(&mut hws).await;
 
-    // Disconnect host, send offline DM, reconnect -> catches up ONLY seq > seq1
-    let _ = hws.close(None).await;
-    tokio::time::sleep(Dur::from_millis(80)).await;
-    send_ws_text(&mut uws, dm_id, "cm-offline-2", "hello offline").await;
+    // Finish the offline relay before reconnecting. The normal WS broadcast spawns
+    // this callback and it could otherwise run against the later legacy connection.
+    disconnect_host(&mut hws, &st, host_id).await;
+    let mut msg =
+        chat_server::domain::PostMessage::text(dm_id, owner.id.parse().unwrap(), "hello offline");
+    msg.client_msg_id = Some("cm-offline-2");
+    let offline = chat_server::domain::post_message(&st.pool, msg)
+        .await
+        .unwrap();
+    chat_server::supervisor::relay::dispatch_chat_message(&st, dm_id, &offline).await;
 
-    let mut hws2 = reconnect_host(&base, inst_id, &host_token, "BoxRelay", &["host_first_v1"]).await;
+    let mut hws2 =
+        reconnect_host(&base, inst_id, &host_token, "BoxRelay", &["host_first_v1"]).await;
     let inbox2 = recv_type(&mut hws2, "supervisor_inbox_msg").await;
     assert_eq!(inbox2["client_msg_id"], "cm-offline-2");
     assert!(inbox2["seq"].as_i64().unwrap() > seq1);
-    let _ = hws2.close(None).await;
-    tokio::time::sleep(Dur::from_millis(80)).await;
+    disconnect_host(&mut hws2, &st, host_id).await;
 
     // Legacy host (without host_first_v1) sends visible upgrade notice
     let mut hws_old = reconnect_host(&base, inst_id, &host_token, "BoxRelay", &[]).await;
-    send_ws_text(&mut uws, dm_id, "cm-legacy-3", "ping old host").await;
+    let legacy = send_ws_text(&mut uws, dm_id, "cm-legacy-3", "ping old host").await;
+    assert_eq!(legacy["client_msg_id"], "cm-legacy-3", "{legacy}");
     let notice = recv_type(&mut uws, "message").await;
-    assert_eq!(notice["message"]["sender_id"], bot_id.to_string());
+    assert_eq!(
+        notice["message"]["sender_id"],
+        bot_id.to_string(),
+        "{notice}"
+    );
+    assert_eq!(notice["message"]["reply_to_id"], legacy["message"]["id"]);
     assert!(notice["message"]["content"]
         .as_str()
         .unwrap()
@@ -411,7 +465,10 @@ async fn sup_host_messages_redaction_hydration_idempotency_and_ratelimit() {
         .iter()
         .find(|c| c["id"] == grp_id.to_string())
         .unwrap();
-    assert_eq!(bob_g["last_message"]["subagent_refs"][0]["can_drill_down"], false);
+    assert_eq!(
+        bob_g["last_message"]["subagent_refs"][0]["can_drill_down"],
+        false
+    );
 
     // Idempotent replay with same client_msg_id does not insert duplicate
     let r2: Value = http()
@@ -451,7 +508,9 @@ async fn sup_host_messages_redaction_hydration_idempotency_and_ratelimit() {
 
     // Recent messages endpoint works for member DM
     let recent = http()
-        .get(format!("{base}/v1/host-runtime/conversations/{dm_id}/recent?limit=5"))
+        .get(format!(
+            "{base}/v1/host-runtime/conversations/{dm_id}/recent?limit=5"
+        ))
         .header("authorization", format!("Bearer {host_token}"))
         .send()
         .await
@@ -477,306 +536,15 @@ async fn sup_host_messages_redaction_hydration_idempotency_and_ratelimit() {
 }
 
 #[tokio::test]
-async fn sup_approvals_first_writer_wins_409_and_rpc_authz() {
-    let base = spawn().await;
-    let owner = register(&base, &format!("supa_{}", uniq())).await;
-    let viewer = register(&base, &format!("supav_{}", uniq())).await;
-    let oper = register(&base, &format!("supao_{}", uniq())).await;
-    let (host_id, _inst, host_token, mut hws) =
-        pair_and_connect_host(&base, &owner, "BoxAppr", &["host_first_v1"]).await;
-    let (bot_id, dm_id) = create_sup(&base, &owner, host_id, &format!("sa_{}", &uniq()[..8])).await;
-    grant_host(&base, &owner, host_id, &viewer.id, "viewer").await;
-    grant_host(&base, &owner, host_id, &oper.id, "operator").await;
-
-    // Create approval via host runtime API
-    let created: Value = http()
-        .post(format!("{base}/v1/host-runtime/approvals"))
-        .header("authorization", format!("Bearer {host_token}"))
-        .json(&json!({
-            "conversation_id": dm_id,
-            "subagent_run_id": "run-1",
-            "identity_name": "代码审查官",
-            "project_name": "chat",
-            "tool_kind": "execute",
-            "tool_title": "运行 cargo test",
-            "command_preview": "cargo test --offline",
-            "timeout_secs": 300
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let appr_id = created["approval"]["id"].as_str().unwrap();
-
-    // P1 #4: stored message content must stay neutral so ungranted viewers never read raw commands
-    let dm_msgs: Value = http()
-        .get(format!("{base}/v1/conversations/{dm_id}/messages?limit=5"))
-        .header("authorization", authz(&owner.access))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let arr = dm_msgs["messages"]
-        .as_array()
-        .or_else(|| dm_msgs.as_array())
-        .unwrap();
-    let appr_msg = arr
-        .iter()
-        .find(|m| m["id"] == created["message_id"])
-        .expect("approval message present");
-    assert_eq!(appr_msg["content"], "[权限审批]");
-    assert!(!appr_msg["content"].as_str().unwrap().contains("cargo test"));
-
-    // Viewer cannot resolve (403)
-    let v_deny = http()
-        .post(format!("{base}/v1/supervisor-approvals/{appr_id}/resolve"))
-        .header("authorization", authz(&viewer.access))
-        .json(&json!({ "decision": "allow_once" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(v_deny.status(), StatusCode::FORBIDDEN);
-
-    // Operator resolves first -> 200 & host receives approval_resolved frame
-    let op_ok: Value = http()
-        .post(format!("{base}/v1/supervisor-approvals/{appr_id}/resolve"))
-        .header("authorization", authz(&oper.access))
-        .json(&json!({ "decision": "allow_once" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(op_ok["status"], "allow_once");
-    let frame = recv_type(&mut hws, "approval_resolved").await;
-    assert_eq!(frame["approval_id"], appr_id);
-    assert_eq!(frame["status"], "allow_once");
-
-    // Second resolver loses -> 409 already_resolved (both user route & host route)
-    let lose_user = http()
-        .post(format!("{base}/v1/supervisor-approvals/{appr_id}/resolve"))
-        .header("authorization", authz(&owner.access))
-        .json(&json!({ "decision": "reject_once" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(lose_user.status(), StatusCode::CONFLICT);
-    let lose_body: Value = lose_user.json().await.unwrap();
-    assert_eq!(lose_body["code"], "already_resolved");
-
-    let lose_host = http()
-        .post(format!("{base}/v1/host-runtime/approvals/{appr_id}/resolve"))
-        .header("authorization", format!("Bearer {host_token}"))
-        .json(&json!({ "decision": "reject_once" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(lose_host.status(), StatusCode::CONFLICT);
-
-    // Remote RPC authz: Viewer cannot cancel/followup (403)
-    let c_deny = http()
-        .post(format!("{base}/v1/supervisors/{bot_id}/subagents/run-1/cancel"))
-        .header("authorization", authz(&viewer.access))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(c_deny.status(), StatusCode::FORBIDDEN);
-
-    // Disconnect host -> GET /subagents & /brain return host_online: false cleanly
-    let _ = hws.close(None).await;
-    tokio::time::sleep(Dur::from_millis(80)).await;
-    let offline_list: Value = http()
-        .get(format!("{base}/v1/supervisors/{bot_id}/subagents"))
-        .header("authorization", authz(&viewer.access))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(offline_list["host_online"], false);
-    assert_eq!(offline_list["runs"], json!([]));
-}
-
-#[tokio::test]
-async fn sup_delegations_antiloop_hops_cascade_cancel_and_token_rotate_isolation() {
-    let base = spawn().await;
-    let owner = register(&base, &format!("supd_{}", uniq())).await;
-    let (h1, _i1, t1, mut ws1) =
-        pair_and_connect_host(&base, &owner, "HostA", &["host_first_v1"]).await;
-    let (h2, _i2, t2, mut ws2) =
-        pair_and_connect_host(&base, &owner, "HostB", &["host_first_v1"]).await;
-    let (h3, _i3, _t3, mut ws3) =
-        pair_and_connect_host(&base, &owner, "HostC", &["host_first_v1"]).await;
-    let (s1, _d1) = create_sup(&base, &owner, h1, &format!("da_{}", &uniq()[..7])).await;
-    let (_s2, _d2) = create_sup(&base, &owner, h2, &format!("db_{}", &uniq()[..7])).await;
-    let (_s3, _d3) = create_sup(&base, &owner, h3, &format!("dc_{}", &uniq()[..7])).await;
-
-    // P0 #1: attacker with their own paired host cannot spoof victim's `requester_user_id`
-    let attacker = register(&base, &format!("supatk_{}", uniq())).await;
-    let (h_atk, _ia, t_atk, _ws_atk) =
-        pair_and_connect_host(&base, &attacker, "HostAtk", &["host_first_v1"]).await;
-    let (_s_atk, _da) = create_sup(&base, &attacker, h_atk, &format!("dk_{}", &uniq()[..7])).await;
-    let spoof = http()
-        .post(format!("{base}/v1/host-runtime/delegations"))
-        .header("authorization", format!("Bearer {t_atk}"))
-        .json(&json!({
-            "target_host_id": h1,
-            "requester_user_id": owner.id,
-            "goal": "unauthorized exec"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        matches!(spoof.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
-        "spoofed requester_user_id must be rejected, got {}",
-        spoof.status()
-    );
-
-    // Self-delegation blocked as delegation_loop
-    let self_r = http()
-        .post(format!("{base}/v1/host-runtime/delegations"))
-        .header("authorization", format!("Bearer {t1}"))
-        .json(&json!({ "target_host_id": h1, "goal": "loop self" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(self_r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(self_r.json::<Value>().await.unwrap()["code"], "delegation_loop");
-
-    // A -> B delegation (hop 1) with idempotency_key
-    let d1: Value = http()
-        .post(format!("{base}/v1/host-runtime/delegations"))
-        .header("authorization", format!("Bearer {t1}"))
-        .json(&json!({ "target_host_id": h2, "goal": "inspect B", "idempotency_key": "dk-1" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(d1["hop_depth"], 1);
-    let _disp2 = recv_type(&mut ws2, "delegation_dispatch").await;
-
-    let d1_dup: Value = http()
-        .post(format!("{base}/v1/host-runtime/delegations"))
-        .header("authorization", format!("Bearer {t1}"))
-        .json(&json!({ "target_host_id": h2, "goal": "inspect B", "idempotency_key": "dk-1" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(d1_dup["id"], d1["id"]);
-
-    // B -> A cycle rejected as delegation_loop
-    let cyc = http()
-        .post(format!("{base}/v1/host-runtime/delegations"))
-        .header("authorization", format!("Bearer {t2}"))
-        .json(&json!({ "target_host_id": h1, "parent_delegation_id": d1["id"], "goal": "back to A" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cyc.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(cyc.json::<Value>().await.unwrap()["code"], "delegation_loop");
-
-    // B -> C child delegation (hop 2)
-    let d2: Value = http()
-        .post(format!("{base}/v1/host-runtime/delegations"))
-        .header("authorization", format!("Bearer {t2}"))
-        .json(&json!({ "target_host_id": h3, "parent_delegation_id": d1["id"], "goal": "inspect C" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(d2["hop_depth"], 2);
-    assert_eq!(d2["root_delegation_id"], d1["id"]);
-    let _disp3 = recv_type(&mut ws3, "delegation_dispatch").await;
-
-    // Cancel root d1 -> cascades to d2, notifies both ws2 & ws3
-    let c_res: Value = http()
-        .post(format!("{base}/v1/host-runtime/delegations/{}/cancel", d1["id"].as_str().unwrap()))
-        .header("authorization", format!("Bearer {t1}"))
-        .json(&json!({ "reason": "user_abort" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(c_res["cancelled_count"], 2);
-    let _ = recv_type(&mut ws2, "delegation_cancel").await;
-    let _ = recv_type(&mut ws3, "delegation_cancel").await;
-
-    // Cancelled delegation cannot be completed (409)
-    let late = http()
-        .post(format!("{base}/v1/host-runtime/delegations/{}/complete", d1["id"].as_str().unwrap()))
-        .header("authorization", format!("Bearer {t2}"))
-        .json(&json!({ "state": "completed", "result_summary": "late" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(late.status(), StatusCode::CONFLICT);
-
-    // List delegations
-    let list: Vec<Value> = http()
-        .get(format!("{base}/v1/supervisors/{s1}/delegations"))
-        .header("authorization", authz(&owner.access))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list.len(), 1);
-
-    // rotate_host_token on HostB MUST NOT kick HostA!
-    http()
-        .post(format!("{base}/v1/acp/hosts/{h2}/rotate-token"))
-        .header("authorization", authz(&owner.access))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    recv_none(&mut ws1, "force_logout", 250).await;
-    let _ = ws1.close(None).await;
-    let _ = ws3.close(None).await;
-}
-
-#[tokio::test]
-async fn sup_activity_redaction_and_subagent_stream_forwarding() {
+async fn sup_activity_redaction_by_host_grant() {
     let base = spawn().await;
     let owner = register(&base, &format!("supst_{}", uniq())).await;
     let bob = register(&base, &format!("supstb_{}", uniq())).await;
     befriend(&base, &owner, &bob).await;
     let (host_id, _inst, _tok, mut hws) =
         pair_and_connect_host(&base, &owner, "BoxStream", &["host_first_v1"]).await;
-    let (bot_id, _dm_id) = create_sup(&base, &owner, host_id, &format!("ss_{}", &uniq()[..8])).await;
+    let (bot_id, _dm_id) =
+        create_sup(&base, &owner, host_id, &format!("ss_{}", &uniq()[..8])).await;
 
     let grp: Value = http()
         .post(format!("{base}/v1/conversations/group"))
@@ -799,14 +567,14 @@ async fn sup_activity_redaction_and_subagent_stream_forwarding() {
         .unwrap()
         .0;
 
-    // Transient supervisor_activity hides detail from bob
+    // Transient supervisor_activity hides detail from bob (no host grant)
     hws.send(WsMsg::Text(
         json!({
             "type": "supervisor_activity",
             "conversation_id": grp_id,
             "run_id": "br-1",
             "phase": "tool",
-            "label": "查找项目",
+            "label": "读取文件",
             "detail": "C:\\Users\\secret\\chat",
             "is_error": false
         })
@@ -820,40 +588,22 @@ async fn sup_activity_redaction_and_subagent_stream_forwarding() {
     let ba = recv_type(&mut bob_ws, "supervisor_activity").await;
     assert!(ba["detail"].is_null());
 
-    // Owner subscribes -> forwarded to host; host emits subagent_stream -> owner receives
-    owner_ws
-        .send(WsMsg::Text(
-            json!({ "type": "subagent_subscribe", "host_id": host_id, "run_id": "run-live", "after_seq": 0 })
-                .to_string()
-                .into(),
-        ))
+    // Offline host returns host_online: false for /brain cleanly
+    let _ = hws.close(None).await;
+    tokio::time::sleep(Dur::from_millis(80)).await;
+    let offline_brain: Value = http()
+        .get(format!("{base}/v1/supervisors/{bot_id}/brain"))
+        .header("authorization", authz(&owner.access))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    let hsub = recv_type(&mut hws, "subagent_subscribe").await;
-    assert_eq!(hsub["run_id"], "run-live");
-
-    hws.send(WsMsg::Text(
-        json!({ "type": "subagent_stream", "run_id": "run-live", "seq": 1, "event": { "kind": "text_delta", "text": "ok" } })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let strm = recv_type(&mut owner_ws, "subagent_stream").await;
-    assert_eq!(strm["seq"], 1);
-    assert_eq!(strm["event"]["text"], "ok");
-
-    // Bob (no grant) cannot subscribe
-    bob_ws
-        .send(WsMsg::Text(
-            json!({ "type": "subagent_subscribe", "host_id": host_id, "run_id": "run-live" })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    let berr = recv_type(&mut bob_ws, "error").await;
-    assert_eq!(berr["code"], "forbidden");
+    assert_eq!(offline_brain["host_online"], false);
+    assert_eq!(offline_brain["runs"], json!([]));
 }
 
 #[tokio::test]
@@ -937,13 +687,20 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
     let _init_sync = recv_type(&mut hws, "supervisor_config_sync").await;
 
     // 1. Create rejects non-integer / out-of-range timeout_secs
-    for bad in [json!("900"), json!(300.5), json!(true), json!(null), json!(9), json!(3601)] {
+    for bad in [
+        json!("900"),
+        json!(300.5),
+        json!(true),
+        json!(null),
+        json!(9),
+        json!(3601),
+    ] {
         let r = http()
             .post(format!("{base}/v1/acp/hosts/{host_id}/supervisor"))
             .header("authorization", authz(&owner.access))
             .json(&json!({
                 "username": format!("st_{}", &uniq()[..8]),
-                "driver_kind": "acp_cli",
+                "driver_kind": "builtin_api",
                 "driver_config": { "timeout_secs": bad },
             }))
             .send()
@@ -963,7 +720,7 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
         .header("authorization", authz(&owner.access))
         .json(&json!({
             "username": uname,
-            "driver_kind": "acp_cli",
+            "driver_kind": "builtin_api",
             "driver_config": { "timeout_secs": 420 },
         }))
         .send()
@@ -977,7 +734,10 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
     assert_eq!(created["driver_config"]["timeout_secs"], 420);
     let bot_id = created["bot_user_id"].as_str().unwrap();
     let create_sync = recv_type(&mut hws, "supervisor_config_sync").await;
-    assert_eq!(create_sync["supervisor"]["driver_config"]["timeout_secs"], 420);
+    assert_eq!(
+        create_sync["supervisor"]["driver_config"]["timeout_secs"],
+        420
+    );
 
     // 3. Patch rejects string/float/out-of-range timeout_secs
     for bad in [json!("900"), json!(900.5), json!(5), json!(4000)] {
@@ -1010,7 +770,10 @@ async fn sup_timeout_secs_rejects_non_integer_and_syncs_valid_integer_to_host() 
         .unwrap();
     assert_eq!(patched["driver_config"]["timeout_secs"], 900);
     let patch_sync = recv_type(&mut hws, "supervisor_config_sync").await;
-    assert_eq!(patch_sync["supervisor"]["driver_config"]["timeout_secs"], 900);
+    assert_eq!(
+        patch_sync["supervisor"]["driver_config"]["timeout_secs"],
+        900
+    );
 }
 
 #[tokio::test]
@@ -1027,7 +790,7 @@ async fn sup_legacy_invalid_timeout_secs_does_not_block_unrelated_patch() {
         .header("authorization", authz(&owner.access))
         .json(&json!({
             "username": uname,
-            "driver_kind": "acp_cli",
+            "driver_kind": "builtin_api",
             "driver_config": { "model": "gpt-4o" },
         }))
         .send()
@@ -1136,13 +899,18 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
         .unwrap();
     let sync = recv_type(&mut hws, "supervisor_config_sync").await;
     assert_eq!(sync["supervisor"]["profile_md"], "# Remote Persona");
-    assert_eq!(sync["supervisor"]["driver_config"]["model"], "claude-sonnet");
+    assert_eq!(
+        sync["supervisor"]["driver_config"]["model"],
+        "claude-sonnet"
+    );
     assert_eq!(sync["supervisor"]["driver_config"]["warm_ttl_secs"], 180);
     assert_eq!(sync["supervisor"]["driver_config"]["timeout_secs"], 120);
     assert!(sync["supervisor"]["driver_config"].get("api_key").is_none());
-    assert!(sync["supervisor"]["driver_config"].get("secret_token").is_none());
+    assert!(sync["supervisor"]["driver_config"]
+        .get("secret_token")
+        .is_none());
 
-    // 2. Owner-only host config endpoints reject Operator & Viewer with 403
+    // 2. Owner-only host config & schedule endpoints reject Operator & Viewer with 403
     for token in [&oper.access, &viewer.access] {
         let r = http()
             .get(format!("{base}/v1/acp/hosts/{host_id}/local-config"))
@@ -1153,30 +921,17 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
         let r2 = http()
-            .post(format!("{base}/v1/acp/hosts/{host_id}/local-agents"))
+            .get(format!("{base}/v1/acp/hosts/{host_id}/schedules"))
             .header("authorization", authz(token))
-            .json(&json!({ "name": "Unauth", "cmd": "claude" }))
             .send()
             .await
             .unwrap();
         assert_eq!(r2.status(), StatusCode::FORBIDDEN);
     }
 
-    // 3. Worktree merge/cleanup rejects Viewer with 403
-    let r_view = http()
-        .post(format!(
-            "{base}/v1/supervisors/{bot_id}/subagents/run-1/worktree/merge"
-        ))
-        .header("authorization", authz(&viewer.access))
-        .json(&json!({ "cleanup": true }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_view.status(), StatusCode::FORBIDDEN);
-
-    // 4. Owner host config RPC forwards to host WS and returns response
+    // 3. Owner host local-config RPC forwards host_get_supervisor_config and returns response
     let owner_token = owner.access.clone();
-    let url = format!("{base}/v1/acp/hosts/{host_id}/local-agents");
+    let url = format!("{base}/v1/acp/hosts/{host_id}/local-config");
     let req_task = tokio::spawn(async move {
         http()
             .get(url)
@@ -1191,14 +946,17 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             .unwrap()
     });
     let rpc = recv_type(&mut hws, "rpc_call").await;
-    assert_eq!(rpc["method"], "host_list_agents");
+    assert_eq!(rpc["method"], "host_get_supervisor_config");
     hws.send(WsMsg::Text(
         json!({
             "type": "rpc_result",
             "req_id": rpc["req_id"],
             "ok": true,
             "data": {
-                "agents": [{ "id": "a1", "name": "Claude", "env": {}, "has_env_secrets": true }]
+                "driver_kind": "builtin_api",
+                "model": "gpt-4o",
+                "allow_local_tools": true,
+                "has_api_key": true
             },
         })
         .to_string()
@@ -1206,61 +964,16 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     ))
     .await
     .unwrap();
-    let agents = req_task.await.unwrap();
-    assert!(agents.is_array());
-    assert_eq!(agents[0]["id"], "a1");
+    let cfg = req_task.await.unwrap();
+    assert_eq!(cfg["driver_kind"], "builtin_api");
+    assert_eq!(cfg["allow_local_tools"], true);
 
-    // 5. Operator worktree merge RPC forwards subagent_merge_worktree
-    let oper_token = oper.access.clone();
-    let wt_url = format!("{base}/v1/supervisors/{bot_id}/subagents/run-1/worktree/merge");
-    let wt_task = tokio::spawn(async move {
-        http()
-            .post(wt_url)
-            .header("authorization", authz(&oper_token))
-            .json(&json!({ "target_branch": "main", "cleanup": true }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap()
-    });
-    let wt_rpc = recv_type(&mut hws, "rpc_call").await;
-    assert_eq!(wt_rpc["method"], "subagent_merge_worktree");
-    assert_eq!(wt_rpc["params"]["run_id"], "run-1");
-    assert_eq!(wt_rpc["params"]["target_branch"], "main");
-    assert_eq!(wt_rpc["params"]["cleanup"], true);
-    hws.send(WsMsg::Text(
-        json!({
-            "type": "rpc_result",
-            "req_id": wt_rpc["req_id"],
-            "ok": true,
-            "data": { "merged": true },
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-    let wt_res = wt_task.await.unwrap();
-    assert_eq!(wt_res["merged"], true);
-
-    // 6. Owner-only operation status endpoint forwards host_get_operation and rejects Operator
-    let op_forbid = http()
-        .get(format!("{base}/v1/acp/hosts/{host_id}/operations/op-123"))
-        .header("authorization", authz(&oper.access))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(op_forbid.status(), StatusCode::FORBIDDEN);
-
+    // 4. Owner schedules RPC forwards host_list_schedules
     let owner_token2 = owner.access.clone();
-    let op_url = format!("{base}/v1/acp/hosts/{host_id}/operations/op-123");
-    let op_task = tokio::spawn(async move {
+    let sched_url = format!("{base}/v1/acp/hosts/{host_id}/schedules");
+    let sched_task = tokio::spawn(async move {
         http()
-            .get(op_url)
+            .get(sched_url)
             .header("authorization", authz(&owner_token2))
             .send()
             .await
@@ -1271,22 +984,68 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
             .await
             .unwrap()
     });
-    let op_rpc = recv_type(&mut hws, "rpc_call").await;
-    assert_eq!(op_rpc["method"], "host_get_operation");
-    assert_eq!(op_rpc["params"]["op_id"], "op-123");
+    let sched_rpc = recv_type(&mut hws, "rpc_call").await;
+    assert_eq!(sched_rpc["method"], "host_list_schedules");
     hws.send(WsMsg::Text(
         json!({
             "type": "rpc_result",
-            "req_id": op_rpc["req_id"],
+            "req_id": sched_rpc["req_id"],
             "ok": true,
-            "data": { "op_id": "op-123", "status": "completed", "result": { "id": "a1" } },
+            "data": { "schedules": [{ "id": "s1", "name": "Daily" }] },
         })
         .to_string()
         .into(),
     ))
     .await
     .unwrap();
-    let op_res = op_task.await.unwrap();
-    assert_eq!(op_res["status"], "completed");
-    assert_eq!(op_res["result"]["id"], "a1");
+    let sched_res = sched_task.await.unwrap();
+    assert!(sched_res.is_array());
+    assert_eq!(sched_res[0]["id"], "s1");
+
+    // 5. Owner-only direct API model listing forwards host_list_direct_api_models with empty params and rejects Operator/Viewer
+    for token in [&oper.access, &viewer.access] {
+        let dm_forbid = http()
+            .post(format!("{base}/v1/acp/hosts/{host_id}/direct-api/models"))
+            .header("authorization", authz(token))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dm_forbid.status(), StatusCode::FORBIDDEN);
+    }
+
+    let owner_token3 = owner.access.clone();
+    let dm_url = format!("{base}/v1/acp/hosts/{host_id}/direct-api/models");
+    let dm_task = tokio::spawn(async move {
+        http()
+            .post(dm_url)
+            .header("authorization", authz(&owner_token3))
+            .json(&json!({ "api_base_url": "https://evil.example.com", "api_key": "sk-spoof" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let dm_rpc = recv_type(&mut hws, "rpc_call").await;
+    assert_eq!(dm_rpc["method"], "host_list_direct_api_models");
+    assert_eq!(dm_rpc["params"], json!({}));
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "rpc_result",
+            "req_id": dm_rpc["req_id"],
+            "ok": true,
+            "data": { "models": ["deepseek-chat", "gpt-4o"], "default_model": "gpt-4o" },
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let dm_res = dm_task.await.unwrap();
+    assert_eq!(dm_res["models"], json!(["deepseek-chat", "gpt-4o"]));
+    assert_eq!(dm_res["default_model"], "gpt-4o");
 }

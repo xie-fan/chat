@@ -1,40 +1,25 @@
-pub mod acp_client;
-pub mod adapters;
-pub mod command;
-pub mod daemon;
-pub mod dirs;
-pub mod permission;
-pub mod pi_rpc_client;
-pub mod stream_buf;
-
 pub mod auth;
 pub mod context_store;
 pub mod cron;
+pub mod daemon;
 pub mod direct_api_driver;
+pub mod dirs;
 pub mod guardrails;
 pub mod job_object;
 pub mod llm_provider;
-pub mod loopback_proxy;
-pub mod mcp_bridge;
 pub mod media;
-pub mod run_survival;
-pub mod security;
 pub mod store;
 pub mod supervisor_engine;
 pub mod tools;
-pub mod turn_reducer;
-pub mod worktree;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-pub use acp_client::{AgentConfig, AttachmentPayload, PendingPerms, ProbedModels, PromptStartMsg};
 pub use auth::{HostAuthStore, HostCallbacks, HostId, PairResult};
 pub use chrono;
 pub use daemon::{HostRuntime, HostRuntimeOptions, PairStatus};
-pub use mcp_bridge::maybe_run_mcp_bridge;
-pub use mcp_bridge::SUPERVISOR_TOOL_NAMES;
+pub use tools::BUILTIN_TOOL_NAMES;
 
 pub(crate) fn ensure_rustls_provider() {
     static PROVIDER: OnceLock<()> = OnceLock::new();
@@ -119,18 +104,4 @@ pub fn maybe_run_acp_host_cli() -> bool {
 
 pub fn run_headless_cli() {
     daemon::run_cli();
-}
-
-pub struct AcpHostRuntime;
-
-impl AcpHostRuntime {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for AcpHostRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
 }

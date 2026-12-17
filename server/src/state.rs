@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::error::AppResult;
 use dashmap::DashMap;
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,6 +20,7 @@ pub enum ConnMsg {
 /// 单连接出站队列上限。对端读不动（弱网/死连接）时队列满 → 断开，客户端重连后按 seq 补齐。
 /// ponytail: 按帧数限，不按字节；大帧多的场景再改字节预算。
 pub const CONN_QUEUE: usize = 1024;
+pub const HOST_CONTROL_QUEUE: usize = 256;
 
 /// 单条在线连接：出站事件发送端 + 所属登录会话（老连接可为 None）
 pub struct Conn {
@@ -52,6 +53,35 @@ pub struct TicketGrant {
     pub issued: Instant,
 }
 
+/// All transitions use the acp_hosts entry's write lock. Never hold it across an await.
+pub(crate) struct SupervisorInbox {
+    pub catchup_in_progress: bool,
+    pub rescan_needed: bool,
+    pub pump: Option<tokio::task::JoinHandle<()>>,
+    /// Highest ordered enqueue or safely skipped prefix, scoped to this connection.
+    pub max_contiguous_dispatched: HashMap<Uuid, i64>,
+}
+
+impl SupervisorInbox {
+    fn new(host_first_v1: bool) -> Self {
+        Self {
+            catchup_in_progress: host_first_v1,
+            rescan_needed: false,
+            pump: None,
+            max_contiguous_dispatched: HashMap::new(),
+        }
+    }
+}
+
+impl Drop for SupervisorInbox {
+    fn drop(&mut self) {
+        // A superseded socket may still be blocked on a full outbound queue.
+        if let Some(pump) = &self.pump {
+            pump.abort();
+        }
+    }
+}
+
 /// 已接入的 ACP 宿主节点 WS 连接
 pub struct AcpHostConn {
     pub uid: Option<Uuid>,
@@ -59,9 +89,24 @@ pub struct AcpHostConn {
     pub conn_id: Uuid,
     pub sid: Option<Uuid>,
     pub tx: mpsc::Sender<ConnMsg>,
+    pub ctrl_tx: mpsc::Sender<ConnMsg>,
+    pub ctrl_close: Arc<tokio::sync::Notify>,
     pub run_ids: bool,
     pub run_survival: bool,
     pub host_first_v1: bool,
+    pub(crate) inbox: SupervisorInbox,
+}
+
+impl AcpHostConn {
+    /// A lost revocation would leave a stale grant until its lease expires. Wake
+    /// the socket even if it is blocked on a write or has not started polling.
+    pub(crate) fn push_control(&self, msg: ConnMsg) -> bool {
+        if self.ctrl_tx.try_send(msg).is_err() {
+            self.ctrl_close.notify_one();
+            return false;
+        }
+        true
+    }
 }
 
 pub struct AppState {
@@ -115,6 +160,8 @@ pub struct AppState {
     /// bot id → 在 GET /bot/updates 上长轮询的请求；有发给它的新消息时 notify_waiters 叫醒。
     /// 和 conns 一样是单实例内存状态。
     pub bot_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
+    /// harness session id → 在 GET /harness/ext/sessions/{id}/wait 上长轮询的请求；用户回复时叫醒。
+    pub harness_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
     /// 机器主管事件调度唤醒信号
     pub supervisor_wake: tokio::sync::Notify,
     /// `acp_cli` 驱动等待宿主回传 `wakeup_done` 的一次性通道：wakeup_id -> sender
@@ -167,6 +214,7 @@ impl AppState {
             storage_barrier: Default::default(),
             backup_busy: AtomicBool::new(false),
             bot_wake: DashMap::new(),
+            harness_wake: DashMap::new(),
             supervisor_wake: tokio::sync::Notify::new(),
             wakeup_waiters: DashMap::new(),
             wakeup_msg_counts: DashMap::new(),
@@ -210,8 +258,19 @@ impl AppState {
         tx: mpsc::Sender<ConnMsg>,
         run_ids: bool,
     ) -> bool {
+        // Legacy callers provide a single receiver for all frames.
         self.register_acp_host_with_caps(
-            host_id, uid, token_id, conn_id, sid, tx, run_ids, false, false,
+            host_id,
+            uid,
+            token_id,
+            conn_id,
+            sid,
+            tx.clone(),
+            tx,
+            Default::default(),
+            run_ids,
+            false,
+            false,
         )
     }
 
@@ -224,6 +283,8 @@ impl AppState {
         conn_id: Uuid,
         sid: Option<Uuid>,
         tx: mpsc::Sender<ConnMsg>,
+        ctrl_tx: mpsc::Sender<ConnMsg>,
+        ctrl_close: Arc<tokio::sync::Notify>,
         run_ids: bool,
         run_survival: bool,
         host_first_v1: bool,
@@ -236,13 +297,16 @@ impl AppState {
                 conn_id,
                 sid,
                 tx,
+                ctrl_tx,
+                ctrl_close,
                 run_ids,
                 run_survival,
                 host_first_v1,
+                inbox: SupervisorInbox::new(host_first_v1),
             },
         ) {
             let frame = serde_json::json!({ "type": "host_superseded" }).to_string();
-            let _ = prev.tx.try_send(ConnMsg::Shutdown(frame));
+            prev.push_control(ConnMsg::Shutdown(frame));
             true
         } else {
             false
@@ -280,7 +344,11 @@ impl AppState {
         }
         emptied
             .into_iter()
-            .filter(|k| self.subagent_subs.remove_if(k, |_, s| s.is_empty()).is_some())
+            .filter(|k| {
+                self.subagent_subs
+                    .remove_if(k, |_, s| s.is_empty())
+                    .is_some()
+            })
             .collect()
     }
 
@@ -336,7 +404,7 @@ impl AppState {
         if let Some(conn) = self.acp_hosts.get(&host_id) {
             if pred(conn.value()) {
                 let frame = serde_json::json!({"type":"force_logout","reason":reason}).to_string();
-                let _ = conn.tx.try_send(ConnMsg::Shutdown(frame));
+                conn.push_control(ConnMsg::Shutdown(frame));
                 self.fail_acp_host_rpcs(host_id);
             }
         }
@@ -359,7 +427,7 @@ impl AppState {
         .to_string();
         for hid in host_ids {
             if let Some(conn) = self.acp_hosts.get(&hid) {
-                let _ = conn.tx.try_send(ConnMsg::Shutdown(frame.clone()));
+                conn.push_control(ConnMsg::Shutdown(frame.clone()));
             }
             self.fail_acp_host_rpcs(hid);
         }

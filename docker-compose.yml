@@ -27,6 +27,7 @@ services:
       # 必填：在本目录 .env 里写 JWT_SECRET=<openssl rand -hex 32>，没设置服务端拒绝启动
       JWT_SECRET: ${JWT_SECRET:-}
       PORT: 8080
+      RUST_LOG: ${RUST_LOG:-info}
       APP_DIST: /app/dist
       FILES_DIR: /data/files
       UPLOAD_MAX_MB: ${UPLOAD_MAX_MB:-25}

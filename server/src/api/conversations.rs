@@ -146,20 +146,21 @@ pub(super) async fn load_conversations_raw(
     .await?;
 
     let last_msg_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.last_message_id).collect();
-    let mut last_messages: std::collections::HashMap<Uuid, MessageView> =
-        if last_msg_ids.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            sqlx::query_as::<_, domain::MsgViewRow>(domain::msg_view_select!(
-                "WHERE id = ANY($1)"
-            ))
-            .bind(&last_msg_ids)
-            .fetch_all(&mut *conn)
-            .await?
+    let mut last_messages: std::collections::HashMap<Uuid, MessageView> = if last_msg_ids.is_empty()
+    {
+        std::collections::HashMap::new()
+    } else {
+        let mut messages =
+            sqlx::query_as::<_, domain::MsgViewRow>(domain::msg_view_select!("WHERE id = ANY($1)"))
+                .bind(&last_msg_ids)
+                .fetch_all(&mut *conn)
+                .await?;
+        domain::hydrate_reply_visibility(&mut *conn, &mut messages, &[uid]).await?;
+        messages
             .into_iter()
             .map(|m| (m.id, m.into_view(uid)))
             .collect()
-        };
+    };
 
     let out: Vec<ConversationView> = rows
         .into_iter()
@@ -175,9 +176,7 @@ pub(super) async fn load_conversations_raw(
                 is_bot: r.peer_is_bot.unwrap_or(false),
                 account_kind: r.peer_account_kind.unwrap_or_else(|| "human".into()),
             });
-            let last_message = r
-                .last_message_id
-                .and_then(|id| last_messages.remove(&id));
+            let last_message = r.last_message_id.and_then(|id| last_messages.remove(&id));
             ConversationView {
                 id: r.id,
                 kind: r.kind,
@@ -343,17 +342,7 @@ pub(super) async fn create_group(
     let all = domain::member_ids(&mut *tx, conv_id).await?;
     tx.commit().await?;
 
-    ws::broadcast_posted(
-        &st,
-        conv_id,
-        &domain::Posted {
-            message: sys_msg,
-            inserted: true,
-            member_ids: all.clone(),
-            unarchived: Vec::new(),
-        },
-    )
-    .await;
+    ws::broadcast_posted(&st, conv_id, &domain::Posted::system(sys_msg, all.clone())).await;
     notify(&st, &all, "conversations");
     conversation_detail(&st, conv_id).await.map(Json)
 }
@@ -495,12 +484,7 @@ pub(super) async fn add_members(
             domain::params_invite(&actor_name, &invitee_names),
         );
         let msg = domain::insert_system_in_tx(&mut tx, conv, uid, &content).await?;
-        sys_posted = Some(domain::Posted {
-            message: msg,
-            inserted: true,
-            member_ids: all.clone(),
-            unarchived: Vec::new(),
-        });
+        sys_posted = Some(domain::Posted::system(msg, all.clone()));
     }
     tx.commit().await?;
 
@@ -559,12 +543,7 @@ pub(super) async fn leave_conversation(
             domain::system_content(domain::CODE_LEFT, &text, domain::params_actor(&actor_name));
         let msg = domain::insert_system_in_tx(&mut tx, conv, uid, &content).await?;
         // 广播给剩余成员（不含即将离开的自己）
-        sys_posted = Some(domain::Posted {
-            message: msg,
-            inserted: true,
-            member_ids: others.clone(),
-            unarchived: Vec::new(),
-        });
+        sys_posted = Some(domain::Posted::system(msg, others.clone()));
     }
 
     if me.role == "owner" {
@@ -663,12 +642,7 @@ pub(super) async fn kick_member(
         domain::params_remove(&actor_name, &target_name),
     );
     let msg = domain::insert_system_in_tx(&mut tx, conv, uid, &content).await?;
-    let posted = domain::Posted {
-        message: msg,
-        inserted: true,
-        member_ids: rest.clone(),
-        unarchived: Vec::new(),
-    };
+    let posted = domain::Posted::system(msg, rest.clone());
     tx.commit().await?;
 
     ws::broadcast_posted(&st, conv, &posted).await;
@@ -829,8 +803,7 @@ pub(super) async fn list_pins(
     .fetch_all(&st.pool)
     .await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
-    let mut views = domain::pinned_message_views(&st.pool, conv, uid, &ids).await?;
-    crate::supervisor::hydrate_supervisor_cards(&st.pool, uid, &mut views).await;
+    let views = domain::pinned_message_views(&st.pool, conv, uid, &ids).await?;
     let mut by_id: std::collections::HashMap<Uuid, MessageView> =
         views.into_iter().map(|m| (m.id, m)).collect();
     let out: Vec<PinEntry> = rows
@@ -924,17 +897,7 @@ pub(super) async fn dissolve_conversation(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    ws::broadcast_posted(
-        &st,
-        conv,
-        &domain::Posted {
-            message: sys_msg,
-            inserted: true,
-            member_ids: members.clone(),
-            unarchived: Vec::new(),
-        },
-    )
-    .await;
+    ws::broadcast_posted(&st, conv, &domain::Posted::system(sys_msg, members.clone())).await;
     notify(&st, &members, "conversations");
     Ok(StatusCode::NO_CONTENT)
 }

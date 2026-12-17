@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { convs } from "../../api";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -22,6 +22,9 @@ import type {
 import { leaveGroup, refreshCatalogs } from "../../ws";
 import Avatar from "../Avatar";
 import { alertDialog, confirmDialog } from "../Modal";
+import { hasOpenModalDialog } from "../useLightDismissDialog";
+import { useMobileLayout } from "../useMobileViewport";
+import { useSwipeBack } from "../useSwipeBack";
 import { BotIcon, FolderSyncIcon, XIcon } from "../icons";
 import AnnouncementEditor from "./AnnouncementEditor";
 import ConvMedia from "./ConvMedia";
@@ -32,10 +35,12 @@ const cx = bindStyles(styles);
 
 export default function GroupInfo({
   conv,
+  maskRef,
   onClose,
   onPreview,
 }: {
   conv: ConversationView;
+  maskRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   /** V2 P3-1：文件与图片页签里点缩略图或文件条目 → 外层预览弹窗 */
   onPreview?: (att: AttachmentView, m?: MessageView) => void;
@@ -43,6 +48,15 @@ export default function GroupInfo({
   const { me, friends, online } = useAppStore(
     useShallow((s) => ({ me: s.me, friends: s.friends, online: s.online })),
   );
+  const panelRef = useRef<HTMLElement>(null);
+  const isMobile = useMobileLayout();
+  useSwipeBack({
+    ref: panelRef,
+    scrimRef: maskRef,
+    enabled: isMobile,
+    canStart: () => !hasOpenModalDialog(),
+    onBack: onClose,
+  });
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [tab, setTab] = useState<"info" | "media">("info");
   const [renaming, setRenaming] = useState(false);
@@ -144,7 +158,7 @@ export default function GroupInfo({
   };
 
   return (
-    <aside className={cx("group-info")} data-testid="slide-over">
+    <aside ref={panelRef} className={cx("group-info")} data-testid="slide-over">
       <div className={cx("gi-head")}>
         <h3>
           {isGroup ? "群聊信息" : conv.kind === "self" ? "文件传输助手" : "会话详情"}
