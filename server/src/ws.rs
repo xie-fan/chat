@@ -165,6 +165,7 @@ pub async fn handle_session(
     loop {
         // 出站队列满：广播方已丢帧，断开让客户端重连补齐
         if stalled.load(Ordering::Relaxed) {
+            tracing::warn!(%conn_id, "ws outbound queue stalled, closing");
             break;
         }
         tokio::select! {
@@ -172,6 +173,7 @@ pub async fn handle_session(
                 match out {
                     Some(ConnMsg::Frame(payload)) => {
                         if !send_timed(&mut sink, Message::Text(payload.into()), t).await {
+                            tracing::warn!(%conn_id, "ws outbound frame send failed or timed out");
                             break;
                         }
                     }
@@ -187,10 +189,16 @@ pub async fn handle_session(
             }
             _ = ping.tick() => {
                 if last_inbound.elapsed() > idle_timeout {
+                    tracing::warn!(
+                        %conn_id,
+                        idle_ms = last_inbound.elapsed().as_millis() as u64,
+                        "ws idle timeout, closing"
+                    );
                     send_timed(&mut sink, Message::Close(None), t).await;
                     break;
                 }
                 if !send_timed(&mut sink, Message::Ping(Vec::new().into()), t).await {
+                    tracing::warn!(%conn_id, "ws ping send failed or timed out");
                     break;
                 }
             }
@@ -234,7 +242,11 @@ pub async fn handle_session(
                             _ => {}
                         }
                     }
-                    Some(Err(_)) | None => break,
+                    Some(Err(e)) => {
+                        tracing::warn!(%conn_id, error = %e, "ws inbound error, closing");
+                        break;
+                    }
+                    None => break,
                 }
             }
         }

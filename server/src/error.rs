@@ -74,12 +74,18 @@ impl IntoResponse for AppError {
             Self::Conflict(m) => (StatusCode::CONFLICT, m),
             Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m),
             // 503 是故意的，见上：避免 Cloudflare 用错误页吞掉 JSON body
-            Self::BadGateway(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+            Self::BadGateway(m) => {
+                tracing::warn!(error = %m, "upstream bad gateway");
+                (StatusCode::SERVICE_UNAVAILABLE, m)
+            }
             Self::Coded {
                 status,
                 code,
                 message,
             } => {
+                if status.is_server_error() {
+                    tracing::error!(code, error = %message, "coded server error");
+                }
                 return (status, Json(json!({ "error": message, "code": code })))
                     .into_response();
             }

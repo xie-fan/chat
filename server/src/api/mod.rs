@@ -578,9 +578,11 @@ pub(crate) fn rate_limit(st: &SharedState, key: String) -> AppResult<()> {
                 .is_some_and(|t| t.elapsed().as_secs() < WINDOW_SECS)
         });
     }
+    let scope = key.split(':').next().unwrap_or("unknown").to_owned();
     let mut entry = st.rate.entry(key).or_default();
     entry.retain(|t| t.elapsed().as_secs() < WINDOW_SECS);
     if entry.len() >= LIMIT {
+        tracing::warn!(scope = %scope, limit = LIMIT, window_secs = WINDOW_SECS, "rate limit exceeded");
         return Err(AppError::bad_request("too many attempts, try later"));
     }
     entry.push(Instant::now());

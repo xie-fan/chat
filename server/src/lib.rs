@@ -17,11 +17,15 @@ pub mod state;
 pub mod supervisor;
 pub mod ws;
 
+use axum::extract::Request;
 use axum::http::{header, HeaderValue};
-use axum::{response::IntoResponse, Router};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Router;
 use config::Config;
 use state::{AppState, SharedState};
 use std::net::SocketAddr;
+use std::time::Instant;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -54,6 +58,7 @@ pub fn build_router(state: SharedState, cfg: &Config) -> Router {
                 error::AppError::internal(format!("handler panic: {msg}")).into_response()
             },
         ))
+        .layer(axum::middleware::from_fn(log_http_anomalies))
         .layer(CorsLayer::permissive())
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
@@ -87,6 +92,33 @@ pub fn build_router(state: SharedState, cfg: &Config) -> Router {
 
 /// 和 app/src-tauri/tauri.conf.json 的 csp 保持一致，另加不许被别的站点嵌进 iframe（点击劫持）。
 const WEB_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob: http: https:; media-src 'self' http: https: blob:; frame-src 'self' http: https: blob:; object-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'self'; frame-ancestors 'self'";
+
+/// HTTP 慢请求阈值（毫秒）；长轮询与 WS 升级接口不计入慢请求告警。
+const HTTP_SLOW_THRESHOLD_MS: u64 = 1000;
+
+fn is_long_poll_path(path: &str) -> bool {
+    path.ends_with("/bot/updates") || path.ends_with("/wait")
+}
+
+/// 记录 HTTP 4xx/5xx 与慢请求的结构化日志（仅记录 method/path/status/latency_ms，绝不记录 query，避免 ticket/token 泄漏）。
+async fn log_http_anomalies(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let started = Instant::now();
+    let res = next.run(req).await;
+    let status = res.status().as_u16();
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    if status >= 500 {
+        tracing::error!(%method, %path, status, latency_ms, "http server error");
+    } else if status >= 400 {
+        tracing::warn!(%method, %path, status, latency_ms, "http client error");
+    } else if status != 101 && latency_ms >= HTTP_SLOW_THRESHOLD_MS && !is_long_poll_path(&path) {
+        tracing::warn!(%method, %path, status, latency_ms, "http slow request");
+    }
+
+    res
+}
 
 pub async fn run() {
     tracing_subscriber::fmt()
@@ -232,4 +264,17 @@ fn spawn_record_preview_backfill(state: SharedState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_long_poll_path;
+
+    #[test]
+    fn long_poll_paths_are_excluded_from_slow_request_warnings() {
+        assert!(is_long_poll_path("/v1/bot/updates"));
+        assert!(is_long_poll_path("/v1/harness/ext/sessions/abc/wait"));
+        assert!(!is_long_poll_path("/v1/messages"));
+        assert!(!is_long_poll_path("/v1/server-info"));
+    }
 }
