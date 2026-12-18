@@ -95,9 +95,9 @@ import {
   createHarnessSlice,
   harnessRailSummary,
   initialHarnessState,
-  sortHarnessSessions,
+  sortHarnessMachines,
   upsertHarnessMessage,
-  upsertHarnessSession,
+  upsertHarnessMachine,
   type HarnessState,
 } from "./stores/harnessSlice";
 import {
@@ -187,9 +187,9 @@ export {
   // Harness helpers
   applyHarnessEvent,
   harnessRailSummary,
-  sortHarnessSessions,
+  sortHarnessMachines,
   upsertHarnessMessage,
-  upsertHarnessSession,
+  upsertHarnessMachine,
   // ACP helpers
   pendingAcpApprovalsCount,
   reconcileAcpSelection,

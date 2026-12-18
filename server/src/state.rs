@@ -160,8 +160,14 @@ pub struct AppState {
     /// bot id → 在 GET /bot/updates 上长轮询的请求；有发给它的新消息时 notify_waiters 叫醒。
     /// 和 conns 一样是单实例内存状态。
     pub bot_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
-    /// harness session id → 在 GET /harness/ext/sessions/{id}/wait 上长轮询的请求；用户回复时叫醒。
-    pub harness_wake: DashMap<Uuid, Arc<tokio::sync::Notify>>,
+    /// 同一用户的在场切换、通知判定与 WS 绑定按顺序执行。锁内不等待上传或网络推送。
+    harness_locks: [tokio::sync::Mutex<()>; 64],
+    pub harness_machine_conns: DashMap<Uuid, HashSet<Uuid>>,
+    pub harness_conn_machine: DashMap<Uuid, (Uuid, Uuid)>,
+    pub harness_disconnect_grace_ms: AtomicU64,
+    /// 机器 → 最后一次下线的标记。重连后再次断开也要享有完整宽限期。
+    pub(crate) harness_disconnects: DashMap<Uuid, Uuid>,
+    pub(crate) harness_push_tasks: DashMap<Uuid, Option<tokio::task::JoinHandle<()>>>,
     /// 机器主管事件调度唤醒信号
     pub supervisor_wake: tokio::sync::Notify,
     /// `acp_cli` 驱动等待宿主回传 `wakeup_done` 的一次性通道：wakeup_id -> sender
@@ -214,7 +220,12 @@ impl AppState {
             storage_barrier: Default::default(),
             backup_busy: AtomicBool::new(false),
             bot_wake: DashMap::new(),
-            harness_wake: DashMap::new(),
+            harness_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            harness_machine_conns: DashMap::new(),
+            harness_conn_machine: DashMap::new(),
+            harness_disconnect_grace_ms: AtomicU64::new(60_000),
+            harness_disconnects: DashMap::new(),
+            harness_push_tasks: DashMap::new(),
             supervisor_wake: tokio::sync::Notify::new(),
             wakeup_waiters: DashMap::new(),
             wakeup_msg_counts: DashMap::new(),
@@ -225,6 +236,12 @@ impl AppState {
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ),
         })
+    }
+
+    pub(crate) async fn lock_harness(&self, uid: Uuid) -> tokio::sync::MutexGuard<'_, ()> {
+        self.harness_locks[usize::from(uid.as_bytes()[0]) % self.harness_locks.len()]
+            .lock()
+            .await
     }
 
     pub fn clear_host_seq_for_session(&self, session_id: Uuid) {

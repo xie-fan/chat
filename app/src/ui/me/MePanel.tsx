@@ -44,7 +44,7 @@ export default function MePanel() {
         },
         {
           id: "harness",
-          label: "Harness 接入",
+          label: "本机 MCP",
           icon: () => <TerminalIcon size={18} />,
           wide: true,
           render: () => <HarnessSettings />,

@@ -51,12 +51,10 @@ jobs:
             app/src-tauri
             crates/host-runtime
             crates/host-cli
-            crates/chat-bridge
-      - name: Host Runtime、Headless CLI 与 Chat Bridge 测试
+      - name: Host Runtime 与 Headless CLI 测试
         run: |
           cargo test --manifest-path crates/host-runtime/Cargo.toml
           cargo check --manifest-path crates/host-cli/Cargo.toml
-          cargo test --manifest-path crates/chat-bridge/Cargo.toml
       - name: 服务端集成与迁移测试
         working-directory: server
         run: cargo test --locked
@@ -70,10 +68,7 @@ jobs:
           workspaces: |
             crates/host-runtime
             crates/host-cli
-            crates/chat-bridge
       - name: Windows Host Runtime 单测（含 Job Object 进程树回收）
         run: cargo test --manifest-path crates/host-runtime/Cargo.toml
       - name: Windows Headless CLI 检查
         run: cargo check --manifest-path crates/host-cli/Cargo.toml
-      - name: Windows Chat Bridge 单测
-        run: cargo test --manifest-path crates/chat-bridge/Cargo.toml

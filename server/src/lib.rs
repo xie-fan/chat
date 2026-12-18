@@ -97,7 +97,7 @@ const WEB_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: w
 const HTTP_SLOW_THRESHOLD_MS: u64 = 1000;
 
 fn is_long_poll_path(path: &str) -> bool {
-    path.ends_with("/bot/updates") || path.ends_with("/wait")
+    path.ends_with("/bot/updates")
 }
 
 /// 记录 HTTP 4xx/5xx 与慢请求的结构化日志（仅记录 method/path/status/latency_ms，绝不记录 query，避免 ticket/token 泄漏）。
@@ -181,8 +181,8 @@ pub async fn run() {
                 }
                 match api::harness::sweep_expired_harness_sessions(&pool, &files_dir).await {
                     Ok(0) => {}
-                    Ok(n) => tracing::info!(swept = n, "expired harness sessions swept"),
-                    Err(e) => tracing::error!(error = %e, "expired harness session sweep failed"),
+                    Ok(n) => tracing::info!(swept = n, "expired harness notifications and tasks swept"),
+                    Err(e) => tracing::error!(error = %e, "harness cleanup failed"),
                 }
             }
         });
@@ -278,7 +278,6 @@ mod tests {
     #[test]
     fn long_poll_paths_are_excluded_from_slow_request_warnings() {
         assert!(is_long_poll_path("/v1/bot/updates"));
-        assert!(is_long_poll_path("/v1/harness/ext/sessions/abc/wait"));
         assert!(!is_long_poll_path("/v1/messages"));
         assert!(!is_long_poll_path("/v1/server-info"));
     }

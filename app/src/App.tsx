@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, serverScope } from "./api";
 import { startAcpHost, stopAcpHost } from "./acpHost";
+import { clearMcpAccount, useDesktopHarness } from "./localMcp";
 import { clearAndroidPush, watchAndroidPush } from "./androidPush";
 import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
@@ -37,6 +38,7 @@ export default function App() {
   const meId = useAppSelector((s) => s.me?.id ?? null);
   const conversations = useAppSelector((s) => s.conversations);
   const [bootSeq, setBootSeq] = useState(0);
+  useDesktopHarness(meId, bootSeq);
 
   useEffect(() => {
     clearSkipAutoLogin();
@@ -86,6 +88,7 @@ export default function App() {
   // 401/403 或手动登出：清敏感暂存与复用附件 chip；切账号仅切换视图态并保留多账号隔离数据
   useEffect(() => {
     const onBeforeSwitch = () => {
+      clearMcpAccount();
       clearAndroidPush();
       flushDrafts();
     };
@@ -102,6 +105,7 @@ export default function App() {
       setBootSeq((n) => n + 1);
     };
     const onLogout = () => {
+      clearMcpAccount();
       clearAndroidPush();
       commitDraft();
       const { me, drafts } = getState();

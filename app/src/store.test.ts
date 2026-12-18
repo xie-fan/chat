@@ -1,3 +1,4 @@
+import { initialHarnessState } from "./stores/harnessSlice";
 import { describe, expect, it } from "vitest";
 import {
   applyGroupLeft,
@@ -58,10 +59,7 @@ function msg(patch: Partial<MessageView> = {}): MessageView {
 function state(patch: Partial<AppState> = {}): AppState {
   return {
     me: null,
-    harnessSessions: [],
-    harnessLoaded: false,
-    activeHarnessSessionId: null,
-    harnessMessages: {},
+    ...initialHarnessState(),
     conversations: [
       {
         id: CONV,

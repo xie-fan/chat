@@ -16,6 +16,7 @@ use tauri::Manager; // manage/try_state
 use crate::download::sanitize_file_name;
 
 /// download_update_apk 的结果：path = 缓存内绝对路径，name = 缓存文件名（安装时回传它）
+#[cfg(mobile)]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ApkDownloaded {
     pub path: String,
@@ -23,6 +24,7 @@ pub struct ApkDownloaded {
 }
 
 /// apk_download_progress 的轮询快照（state: idle/downloading/done/error；total -1 = 未知）
+#[cfg(mobile)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApkDownloadProgress {
@@ -33,6 +35,7 @@ pub struct ApkDownloadProgress {
     pub error: String,
 }
 
+#[cfg(mobile)]
 #[derive(Debug, serde::Deserialize)]
 struct PermStatus {
     granted: bool,
@@ -43,6 +46,7 @@ struct PermStatus {
 struct ApkInstallerHandle<R: tauri::Runtime>(tauri::plugin::PluginHandle<R>);
 
 /// Tauri 插件壳：仅在 Android 上注册 Kotlin ApkInstallerPlugin（com.chat.app.ApkInstallerPlugin）
+#[cfg(mobile)]
 pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("apk_installer")
         .setup(|app, api| {
@@ -58,6 +62,7 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+#[cfg(mobile)]
 #[tauri::command]
 pub async fn download_update_apk(
     app: tauri::AppHandle,
@@ -73,17 +78,20 @@ pub async fn download_update_apk(
     .await
 }
 
+#[cfg(mobile)]
 #[tauri::command]
 pub async fn apk_download_progress(app: tauri::AppHandle) -> Result<ApkDownloadProgress, String> {
     platform_call(&app, "progress", serde_json::json!({})).await
 }
 
+#[cfg(mobile)]
 #[tauri::command]
 pub async fn check_install_permission(app: tauri::AppHandle) -> Result<bool, String> {
     let s: PermStatus = platform_call(&app, "checkInstallPermission", serde_json::json!({})).await?;
     Ok(s.granted)
 }
 
+#[cfg(mobile)]
 #[tauri::command]
 pub async fn open_install_permission_settings(app: tauri::AppHandle) -> Result<(), String> {
     platform_call::<serde_json::Value>(&app, "openInstallPermissionSettings", serde_json::json!({}))
@@ -91,6 +99,7 @@ pub async fn open_install_permission_settings(app: tauri::AppHandle) -> Result<(
         .map(|_| ())
 }
 
+#[cfg(mobile)]
 #[tauri::command]
 pub async fn install_update_apk(app: tauri::AppHandle, name: String) -> Result<(), String> {
     platform_call::<serde_json::Value>(
@@ -126,7 +135,7 @@ async fn platform_call<T: serde::de::DeserializeOwned>(
         })
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(mobile, not(target_os = "android")))]
 async fn platform_call<T: serde::de::DeserializeOwned>(
     _app: &tauri::AppHandle,
     _command: &str,

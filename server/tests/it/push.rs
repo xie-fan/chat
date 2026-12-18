@@ -5,14 +5,14 @@ use super::*;
 
 /// 假 ntfy 服务器：收到的请求记进 hits——JSON body 原样，另加 "_method"/"_path"，
 /// authorization 头并进 "_auth" 键。发布是 POST，清通知是 PUT /{topic}/{seq}/clear（无 body）。
-struct FakeNtfy {
-    base: String,
+pub(super) struct FakeNtfy {
+    pub(super) base: String,
     hits: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl FakeNtfy {
     /// 等到至少 n 条记录或超时，返回快照
-    async fn wait_hits(&self, n: usize, timeout_ms: u64) -> Vec<Value> {
+    pub(super) async fn wait_hits(&self, n: usize, timeout_ms: u64) -> Vec<Value> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         loop {
             let got = self.hits.lock().unwrap().clone();
@@ -28,7 +28,7 @@ impl FakeNtfy {
     }
 }
 
-async fn fake_ntfy() -> FakeNtfy {
+pub(super) async fn fake_ntfy() -> FakeNtfy {
     let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let h = hits.clone();
     let app = axum::Router::new().fallback(
@@ -131,7 +131,7 @@ fn topic_of(d: &Value) -> String {
 }
 
 /// 改推送设置 + 登记一台手机，返回其主题
-async fn push_on(base: &str, u: &TestUser, body: Value) -> String {
+pub(super) async fn push_on(base: &str, u: &TestUser, body: Value) -> String {
     assert_eq!(push_put(base, u, body).await.status(), 200);
     let r = add_device(base, u, "手机").await;
     assert_eq!(r.status(), 200);
@@ -139,11 +139,11 @@ async fn push_on(base: &str, u: &TestUser, body: Value) -> String {
     topic_of(v["devices"].as_array().unwrap().last().unwrap())
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<
+pub(super) type Ws = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 >;
 
-async fn ws_of(base: &str, u: &TestUser) -> Ws {
+pub(super) async fn ws_of(base: &str, u: &TestUser) -> Ws {
     let (mut s, _) = tokio_tungstenite::connect_async(ws_url(base, u).await)
         .await
         .unwrap();

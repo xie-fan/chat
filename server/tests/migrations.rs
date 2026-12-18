@@ -100,6 +100,8 @@ async fn upgrade_preserves_shared_attachment_references_and_cleanup() {
         include_str!("../migrations/0055_record_preview.sql"),
         include_str!("../migrations/0057_message_ai_context.sql"),
         include_str!("../migrations/0058_friendships_user_b_index.sql"),
+        include_str!("../migrations/0059_harness_sessions.sql"),
+        include_str!("../migrations/0060_harness_machine_notify.sql"),
     ] {
         sqlx::raw_sql(script).execute(&pool).await.unwrap();
     }
@@ -2706,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59]
+        vec![54, 55, 57, 58, 59, 60]
     );
 
     // 1) 空库直接使用候选版本迁移。

@@ -1,33 +1,15 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { getServer, harnessApi, harnessMcpUrl } from "../../api";
-import { setState } from "../../store";
+import { useEffect, useRef, useState } from "react";
+import { harnessApi, isDesktopShell, session } from "../../api";
+import { localMcpApi } from "../../localMcp";
+import { applyHarnessEvent, setState, useAppSelector } from "../../store";
 import { bindStyles } from "../../styles/cx";
-import type { HarnessSettingsView, HarnessTokenView } from "../../types";
-import { CheckIcon, CopyIcon, PlusIcon, TrashIcon } from "../icons";
+import type { HarnessMachineView, HarnessPolicy, LocalMcpState } from "../../types";
+import { refreshHarnessMachines, updateHarnessMachine } from "../../ws";
+import { CheckIcon, CopyIcon, TrashIcon } from "../icons";
 import { confirmDialog } from "../Modal";
 import styles from "./HarnessSettings.module.css";
 
 const cx = bindStyles(styles);
-
-const CLEANUP_OPTIONS: Array<{ days: number; label: string }> = [
-  { days: 3, label: "3 天" },
-  { days: 7, label: "7 天" },
-  { days: 30, label: "30 天" },
-  { days: 0, label: "仅手动" },
-];
-
-type GuideTab = "remote_mcp" | "local_mcp" | "cli";
-
-const GUIDE_TABS: Array<{ id: GuideTab; label: string }> = [
-  { id: "remote_mcp", label: "远程 MCP（零安装）" },
-  { id: "local_mcp", label: "本地 MCP（chat-bridge）" },
-  { id: "cli", label: "CLI 命令" },
-];
-
-function maskToken(token: string): string {
-  if (token.length <= 16) return token;
-  return `${token.slice(0, 12)}…${token.slice(-4)}`;
-}
 
 let lastCopyAnnounced = "";
 
@@ -121,439 +103,188 @@ function CopyTextButton({
   );
 }
 
-export default function HarnessSettings() {
-  const idPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const [tokens, setTokens] = useState<HarnessTokenView[]>([]);
-  const [settings, setSettings] = useState<HarnessSettingsView>({
-    auto_cleanup_days: 7,
-    done_sessions: 0,
-  });
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const [machineName, setMachineName] = useState("");
-  const [freshTokenId, setFreshTokenId] = useState<string | null>(null);
-  const [selectedTokenId, setSelectedTokenId] = useState<string>("");
-  const [guideTab, setGuideTab] = useState<GuideTab>("remote_mcp");
-  const [cleanupNotice, setCleanupNotice] = useState("");
+const rules = [
+  "任务完成、需要确认或需要审批时，调用一次 chat_notify，kind 分别用 done、question、approval。",
+  "通知为单向，发送后正常结束。收到 skipped: true 时停止重试，无需等待 Chat 回复。",
+  "仅当用户明确要求本次任务始终通知 Chat 时，才传 force: true。",
+].join("\n");
 
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+function Snippet({ title, text }: { title: string; text: string }) {
+  return (
+    <div className={styles.snippet}>
+      <details>
+        <summary>{title}</summary>
+        <pre>{text}</pre>
+      </details>
+      <CopyTextButton label="复制" ariaLabel={`复制${title}`} text={text} />
+    </div>
+  );
+}
 
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    void Promise.all([harnessApi.listTokens(), harnessApi.getSettings()])
-      .then(([toks, cfg]) => {
-        if (!alive) return;
-        setTokens(toks);
-        setSettings(cfg);
-        if (toks.length > 0) setSelectedTokenId((prev) => prev || toks[0].id);
-      })
-      .catch((e) => {
-        if (!alive) return;
-        setErr(e instanceof Error ? e.message : "加载 Harness 配置失败");
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
+function Snippets({ local }: { local: LocalMcpState }) {
+  const [event, setEvent] = useState("PermissionRequest");
+  const base = `http://127.0.0.1:${local.port}`;
+  const auth = `Bearer ${local.local_secret}`;
+  const mcp = { mcpServers: { chat: { type: "http", url: base + "/mcp", headers: { Authorization: auth } } } };
+  const command = `node -e "fetch('${base}/hook/notify',{method:'POST',headers:{Authorization:'${auth}','Content-Type':'application/json'},body:JSON.stringify({content:'Claude Code 正在等待审批',harness:'Claude Code'})})"`;
+  const hook = { hooks: { [event]: [{
+    ...(event === "Notification" && { matcher: "permission_prompt" }),
+    hooks: [{ type: "command", command, timeout: 8 }],
+  }] } };
+  return (
+    <section>
+      <h3>接入配置</h3>
+      <Snippet title="本机 MCP 配置 JSON" text={JSON.stringify(mcp, null, 2)} />
+      <label className={styles.row}>Claude Code 触发事件
+        <select aria-label="Claude Code 触发事件" value={event} onChange={(e) => setEvent(e.target.value)}>
+          <option>PermissionRequest</option><option>Notification</option>
+        </select>
+      </label>
+      <Snippet title="Hook 审批提醒示例（Node.js 18+）" text={JSON.stringify(hook, null, 2)} />
+      <Snippet title="通用 Rules 模板（Claude Code / Codex / Antigravity / Pi）" text={rules} />
+    </section>
+  );
+}
 
-  const activeToken = useMemo(() => {
-    return (
-      tokens.find((t) => t.id === selectedTokenId)?.token ??
-      tokens[0]?.token ??
-      "<YOUR_HARNESS_TOKEN>"
-    );
-  }, [tokens, selectedTokenId]);
+type Run = (action: () => Promise<void>) => void;
 
-  const activeMachine = useMemo(() => {
-    return (
-      tokens.find((t) => t.id === selectedTokenId)?.name ??
-      tokens[0]?.name ??
-      "gpu-box"
-    );
-  }, [tokens, selectedTokenId]);
+function LocalServer({ local, run }: { local: LocalMcpState; run: Run }) {
+  const binding = local.binding;
+  const [name, setName] = useState(binding?.machine_name ?? local.hostname);
+  const [port, setPort] = useState(String(local.port));
+  const online = binding?.enabled && local.running;
+  useEffect(() => setName(binding?.machine_name ?? local.hostname), [binding?.machine_name, local.hostname]);
+  useEffect(() => setPort(String(local.port)), [local.port]);
 
-  const serverUrl = getServer() || (typeof location !== "undefined" ? location.origin : "https://chat.example.com");
-  const mcpUrl = harnessMcpUrl();
-
-  const snippets = useMemo<Record<GuideTab, string>>(() => {
-    return {
-      remote_mcp: JSON.stringify(
-        {
-          mcpServers: {
-            chat: {
-              url: mcpUrl,
-              headers: {
-                Authorization: `Bearer ${activeToken}`,
-              },
-            },
-          },
-        },
-        null,
-        2,
-      ),
-      local_mcp: JSON.stringify(
-        {
-          mcpServers: {
-            chat: {
-              command: "chat-bridge",
-              args: ["mcp"],
-              env: {
-                CHAT_URL: serverUrl,
-                CHAT_HARNESS_TOKEN: activeToken,
-              },
-            },
-          },
-        },
-        null,
-        2,
-      ),
-      cli: [
-        `# 1. 初始化一次即可（机器标签自动取令牌名：${activeMachine}）`,
-        `chat-bridge init --url "${serverUrl}" --token "${activeToken}"`,
-        ``,
-        `# 2. 创建任务会话（返回 session_id）`,
-        `SID=$(chat-bridge open --project "my-repo" --name "夜间回归排查" --harness "Codex")`,
-        ``,
-        `# 3. 发送进度 / 附件，并阻塞等待你的回复`,
-        `chat-bridge send --session "$SID" "发现 2 个边界分支，选方案 A 还是方案 B？" --wait`,
-        ``,
-        `# 4. 或单独等待回复（支持无限等待，服务端按每会话游标严格隔离）`,
-        `chat-bridge wait --session "$SID" --timeout 0`,
-      ].join("\n"),
-    };
-  }, [mcpUrl, serverUrl, activeToken, activeMachine]);
-
-  const onCreateToken = async () => {
-    const name = machineName.trim();
-    if (!name || busy) return;
-    setBusy(true);
-    setErr("");
-    try {
-      const created = await harnessApi.createToken(name);
-      setTokens((prev) => [created, ...prev]);
-      setMachineName("");
-      setFreshTokenId(created.id);
-      setSelectedTokenId(created.id);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "生成令牌失败");
-    } finally {
-      setBusy(false);
-    }
+  const rename = async () => {
+    if (!binding || !name.trim() || name.trim() === binding.machine_name) return;
+    await updateHarnessMachine(binding.machine_id, { name: name.trim() });
   };
-
-  const onRevokeToken = async (tok: HarnessTokenView) => {
-    const ok = await confirmDialog(
-      `撤销机器「${tok.name}」的访问令牌？该机器上所有正在运行的 Harness 将立即失去连接权限（已有任务记录会保留直至清理）。`,
-      { title: "撤销访问令牌", okText: "确认撤销", danger: true },
-    );
-    if (!ok) return;
-    setBusy(true);
-    setErr("");
-    try {
-      await harnessApi.deleteToken(tok.id);
-      setTokens((prev) => prev.filter((x) => x.id !== tok.id));
-      if (selectedTokenId === tok.id) setSelectedTokenId("");
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "撤销失败");
-    } finally {
-      setBusy(false);
-    }
+  const toggle = async () => {
+    if (!binding) return localMcpApi.register(name.trim());
+    const gen = session();
+    if (!binding.enabled) await rename();
+    if (gen !== session()) return;
+    await localMcpApi.options({ enabled: !binding.enabled }, binding.machine_id);
+    if (binding.enabled && gen === session()) await harnessApi.away(binding.machine_id);
   };
-
-  const onSelectCleanupDays = async (days: number) => {
-    if (busy || settings.auto_cleanup_days === days) return;
-    setBusy(true);
-    setErr("");
-    try {
-      const next = await harnessApi.updateSettings(days);
-      setSettings(next);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "更新自动清理策略失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const onCleanupNow = async () => {
-    if (busy || settings.done_sessions === 0) return;
-    setBusy(true);
-    setErr("");
-    setCleanupNotice("");
-    try {
-      const res = await harnessApi.cleanupSessions({ scope: "done" });
-      setSettings((prev) => ({
-        ...prev,
-        done_sessions: Math.max(0, prev.done_sessions - res.deleted_count),
-      }));
-      if (res.deleted_ids.length > 0) {
-        const rm = new Set(res.deleted_ids);
-        setState((cur) => ({
-          harnessSessions: cur.harnessSessions.filter((x) => !rm.has(x.id)),
-          activeHarnessSessionId:
-            cur.activeHarnessSessionId && rm.has(cur.activeHarnessSessionId)
-              ? null
-              : cur.activeHarnessSessionId,
-        }));
-      }
-      setCleanupNotice(`已清理 ${res.deleted_count} 个已完成会话`);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "清理失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const onTabKeyDown = (idx: number, e: React.KeyboardEvent<HTMLButtonElement>) => {
-    let nextIdx: number | null = null;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % GUIDE_TABS.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + GUIDE_TABS.length) % GUIDE_TABS.length;
-    else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = GUIDE_TABS.length - 1;
-    if (nextIdx !== null) {
-      e.preventDefault();
-      setGuideTab(GUIDE_TABS[nextIdx].id);
-      tabRefs.current[nextIdx]?.focus();
-    }
+  const savePort = async () => {
+    if (!Number.isInteger(+port) || +port < 1 || +port > 65535) throw new Error("端口范围为 1 至 65535");
+    await localMcpApi.port(+port);
   };
 
   return (
-    <div className={cx("stack")} data-testid="harness-settings">
-      {err && (
-        <div className={cx("err-banner")} role="alert">
-          {err}
-        </div>
-      )}
-
-      {/* 1. Machine Access Tokens */}
-      <section className={cx("card")}>
-        <div className={cx("card-head")}>
-          <div>
-            <h3 className={cx("card-title")}>机器访问令牌</h3>
-            <p className={cx("card-desc")}>
-              无需创建持久机器人账号：给每台无人值守电脑发一把独立令牌，令牌名称自动作为任务列表里的「机器」标签。同一台电脑的多个并行 Harness 会话共用同一把令牌且互不串线。
-            </p>
+    <>
+      <section>
+        <div className={styles.row}>
+          <div><h3>本机 MCP 服务</h3>
+            <span role="status" className={online ? styles.online : styles.muted}>
+              {local.error ? "监听失败" : online ? `运行中 · 127.0.0.1:${local.port}` : "未启用"}
+            </span>
           </div>
+          <input type="checkbox" role="switch" aria-label="启用本机 MCP" checked={!!binding?.enabled}
+            disabled={!binding?.enabled && !name.trim()} onChange={() => run(toggle)} />
         </div>
-
-        <div className={cx("create-row")}>
-          <input
-            type="text"
-            className={cx("text-input")}
-            data-testid="harness-token-name-input"
-            value={machineName}
-            maxLength={64}
-            onChange={(e) => setMachineName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void onCreateToken();
-            }}
-            placeholder="机器名称（如 gpu-box、mac-mini、home-pc）"
-          />
-          <button
-            type="button"
-            className={cx("primary-btn")}
-            data-testid="harness-token-create-btn"
-            disabled={busy || !machineName.trim()}
-            onClick={() => void onCreateToken()}
-          >
-            <PlusIcon size={15} />
-            <span>生成令牌</span>
+        {local.error && <p role="alert">{local.error}</p>}
+        <div className={styles.row}>
+          <label>机器名称<input value={name} maxLength={60} onChange={(e) => setName(e.target.value)} /></label>
+          {binding && <button disabled={!name.trim() || name.trim() === binding.machine_name}
+            onClick={() => run(rename)}>保存名称</button>}
+        </div>
+        <div className={styles.row}>
+          <label>端口<input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(e.target.value)} /></label>
+          <button disabled={local.running && +port === local.port} onClick={() => run(savePort)}>
+            {local.error && +port === local.port ? "重试监听" : "应用端口"}
           </button>
         </div>
-
-        {loading ? (
-          <div className={cx("token-meta")}>正在加载令牌…</div>
-        ) : tokens.length === 0 ? (
-          <div className={cx("token-meta")}>
-            尚未生成任何机器令牌。先在上方输入电脑名称生成一把，即可复制下方 MCP / CLI 配置直接使用。
-          </div>
-        ) : (
-          <div className={cx("token-list")}>
-            {tokens.map((t) => (
-              <div
-                key={t.id}
-                className={cx(`token-row${freshTokenId === t.id ? " token-row-fresh" : ""}`)}
-                data-testid={`harness-token-row-${t.name}`}
-              >
-                <div className={cx("token-info")}>
-                  <div className={cx("token-name-line")}>
-                    <span className={cx("token-name")}>{t.name}</span>
-                    <code className={cx("token-code")} title={t.token}>
-                      {maskToken(t.token)}
-                    </code>
-                  </div>
-                  <div className={cx("token-meta")}>
-                    活跃任务 {t.active_sessions} · 等待回复 {t.waiting_sessions}
-                    {t.last_used_at
-                      ? ` · 最近使用 ${new Date(t.last_used_at).toLocaleString()}`
-                      : " · 尚未使用"}
-                  </div>
-                </div>
-                <div className={cx("token-actions")}>
-                  <CopyTextButton
-                    text={t.token}
-                    label="复制令牌"
-                    ariaLabel={`复制机器 ${t.name} 的访问令牌`}
-                  />
-                  <button
-                    type="button"
-                    className={cx("ghost-btn danger-btn")}
-                    disabled={busy}
-                    onClick={() => void onRevokeToken(t)}
-                  >
-                    <TrashIcon size={14} />
-                    <span>撤销</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+        <label className={styles.row}>锁屏、睡眠或退出时自动离开
+          <input type="checkbox" role="switch" checked={binding?.auto_away_on_lock ?? true} disabled={!binding}
+            onChange={(e) => run(() => localMcpApi.options({ auto_away_on_lock: e.target.checked }))} />
+        </label>
+        <label className={styles.row}>从托盘打开或切回 Chat 并操作时自动在场
+          <input type="checkbox" role="switch" checked={binding?.auto_present_on_focus ?? true} disabled={!binding}
+            onChange={(e) => run(() => localMcpApi.options({ auto_present_on_focus: e.target.checked }))} />
+        </label>
       </section>
+      {online && <Snippets local={local} />}
+    </>
+  );
+}
 
-      {/* 2. Auto-cleanup Policy */}
-      <section className={cx("card")}>
-        <div className={cx("card-head")}>
-          <div>
-            <h3 className={cx("card-title")}>已完成任务自动清理</h3>
-            <p className={cx("card-desc")}>
-              外部 Harness 会话默认按轻量临时任务管理；标记完成超过保留天数后自动连同附件一起清理，避免列表堆积。
-            </p>
-          </div>
-        </div>
-        <div className={cx("policy-row")}>
-          <div className={cx("seg-group")} role="group" aria-label="已完成任务保留天数">
-            {CLEANUP_OPTIONS.map((opt) => (
-              <button
-                key={opt.days}
-                type="button"
-                aria-pressed={settings.auto_cleanup_days === opt.days}
-                className={cx(
-                  `seg-btn${settings.auto_cleanup_days === opt.days ? " seg-btn-active" : ""}`,
-                )}
-                disabled={busy}
-                onClick={() => void onSelectCleanupDays(opt.days)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            {cleanupNotice && <span className={cx("token-meta")}>{cleanupNotice}</span>}
-            <button
-              type="button"
-              className={cx("ghost-btn")}
-              disabled={busy || settings.done_sessions === 0}
-              onClick={() => void onCleanupNow()}
-            >
-              <TrashIcon size={14} />
-              <span>立即清理已完成 ({settings.done_sessions})</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      {/* 3. Quick-Connect Snippets */}
-      <section className={cx("card")}>
-        <div className={cx("card-head")}>
-          <div>
-            <h3 className={cx("card-title")}>快速接入（MCP / CLI）</h3>
-            <p className={cx("card-desc")}>
-              推荐先用零安装的远程 MCP；若需要上传本地文件或单次无限阻塞等待，可使用本地 <code>chat-bridge</code>。
-            </p>
-          </div>
-          {tokens.length > 0 && (
-            <select
-              aria-label="选择填入示例配置的机器令牌"
-              className={cx("snippet-select")}
-              value={selectedTokenId || tokens[0].id}
-              onChange={(e) => setSelectedTokenId(e.target.value)}
-            >
-              {tokens.map((t) => (
-                <option key={t.id} value={t.id}>
-                  填入令牌：{t.name}
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
-
-        <div className={cx("tablist")} role="tablist" aria-label="Harness 接入方式">
-          {GUIDE_TABS.map((t, idx) => {
-            const selected = guideTab === t.id;
-            return (
-              <button
-                key={t.id}
-                ref={(el) => {
-                  tabRefs.current[idx] = el;
-                }}
-                id={`${idPrefix}-tab-${t.id}`}
-                type="button"
-                role="tab"
-                tabIndex={selected ? 0 : -1}
-                aria-selected={selected}
-                className={cx("tab-btn")}
-                onClick={() => setGuideTab(t.id)}
-                onKeyDown={(e) => onTabKeyDown(idx, e)}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {GUIDE_TABS.map((t) => {
-          const active = guideTab === t.id;
-          return (
-            <div
-              key={t.id}
-              role="tabpanel"
-              aria-labelledby={`${idPrefix}-tab-${t.id}`}
-              hidden={!active}
-            >
-              <div className={cx("tab-panel-inner")}>
-                <div className={cx("snippet-bar")}>
-                  <span className={cx("token-meta")}>
-                    {t.id === "remote_mcp"
-                      ? "直接粘贴到支持 Streamable HTTP MCP 的 Harness 配置中（零安装）"
-                      : t.id === "local_mcp"
-                        ? "通过本机 chat-bridge stdio MCP 接入，支持本地 file_path 附件上传与无限等待"
-                        : "在任意 Shell 脚本或无 MCP 工具的 Harness 中直接调用"}
-                  </span>
-                  <CopyTextButton
-                    text={snippets[t.id]}
-                    label="复制配置"
-                    ariaLabel={`复制${t.label}配置`}
-                    testId={`harness-copy-${t.id}`}
-                  />
-                </div>
-                <pre className={cx("code-block")}>
-                  <code>{snippets[t.id]}</code>
-                </pre>
-              </div>
-            </div>
-          );
-        })}
-
-        <div className={cx("tools-grid")}>
-          <div className={cx("tool-card")}>
-            <code>chat_create_session</code>
-            <span>传入项目名称（project）与对话名称（name），可选 harness 名称与幂等 session_key，返回 session_id。</span>
-          </div>
-          <div className={cx("tool-card")}>
-            <code>chat_send</code>
-            <span>按 session_id 发送进度、提问或附件，可选一步附加等待超时或直接标记完成（status=&quot;done&quot;）。</span>
-          </div>
-          <div className={cx("tool-card")}>
-            <code>chat_wait</code>
-            <span>按每会话独立游标等待你的回复；支持同一机器多任务并发互不干扰，不漏接提前发出的回复。</span>
-          </div>
-        </div>
-      </section>
+function MachineRow({ machine, run }: { machine: HarnessMachineView; run: Run }) {
+  const [name, setName] = useState(machine.name);
+  const local = useAppSelector((s) => s.localMcp?.binding?.machine_id === machine.id);
+  useEffect(() => setName(machine.name), [machine.name]);
+  const update = (patch: { name?: string; send_policy?: HarnessPolicy }) => updateHarnessMachine(machine.id, patch);
+  const remove = async () => {
+    const gen = session();
+    if (!await confirmDialog(`将删除「${machine.name}」的绑定、通知和附件。`, {
+      title: "删除机器？", danger: true, okText: "删除",
+    }) || gen !== session()) return;
+    await harnessApi.deleteMachine(machine.id);
+    if (gen !== session()) return;
+    setState((s) => applyHarnessEvent(s, "machine_deleted", { machine_id: machine.id }));
+    await refreshHarnessMachines();
+  };
+  return (
+    <div className={styles.machine}>
+      <div>
+        <input aria-label={`机器名称 ${machine.name}`} value={name} maxLength={60} onChange={(e) => setName(e.target.value)} />
+        <small>{local && "本机 · "}{machine.online ? "在线" : "离线"} · {machine.message_count} 条通知</small>
+      </div>
+      {name.trim() !== machine.name && <button disabled={!name.trim()} onClick={() => run(() => update({ name: name.trim() }))}>保存</button>}
+      <select aria-label={`${machine.name} 发送策略`} value={machine.send_policy}
+        onChange={(e) => run(() => update({ send_policy: e.target.value as HarnessPolicy }))}>
+        <option value="auto">跟随位置</option><option value="always">永远接收</option><option value="muted">永久静音</option>
+      </select>
+      <button aria-label={`删除 ${machine.name}`} className={styles.remove} onClick={() => run(remove)}><TrashIcon /></button>
     </div>
+  );
+}
+
+export default function HarnessSettings() {
+  const desktop = isDesktopShell();
+  const machines = useAppSelector((s) => s.harnessMachines);
+  const local = useAppSelector((s) => s.localMcp);
+  const localError = useAppSelector((s) => s.localMcpError);
+  const days = useAppSelector((s) => s.harnessCleanupDays);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void refreshHarnessMachines().catch((e) => setError(String(e)));
+  }, []);
+  const run: Run = (action) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    void action().catch((e) => setError(String(e))).finally(() => setBusy(false));
+  };
+  const retention = async (value: number) => {
+    const gen = session();
+    const result = await harnessApi.updateSettings(value);
+    if (gen === session()) setState({ harnessCleanupDays: result.auto_cleanup_days });
+  };
+
+  return (
+    <fieldset className={styles.settings} disabled={busy}>
+      {(error || localError) && <p role="alert">{error || localError}</p>}
+      {desktop ? local ? <LocalServer local={local} run={run} /> :
+        !localError && <p>正在读取本机配置…</p> :
+        <p className={styles.note}>MCP 服务在 Chat 桌面端运行。请在需要发送通知的电脑上打开「设置 → 本机 MCP」并启用服务。</p>}
+      <section>
+        <h3>已注册的机器</h3>
+        {machines.length ? machines.map((machine) => <MachineRow key={machine.id} machine={machine} run={run} />) :
+          <p className={styles.muted}>暂无已注册的机器</p>}
+      </section>
+      <section>
+        <label className={styles.row}>
+          <span>通知与附件保留时间</span>
+          <select value={days} onChange={(e) => run(() => retention(Number(e.target.value)))}>
+            {[3, 7, 30, 0].map((n) => <option value={n} key={n}>{n ? `${n} 天` : "仅手动"}</option>)}
+          </select>
+        </label>
+      </section>
+    </fieldset>
   );
 }

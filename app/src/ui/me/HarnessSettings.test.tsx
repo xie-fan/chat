@@ -3,7 +3,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { harnessApi } from "../../api";
-import type { HarnessTokenView } from "../../types";
+import * as api from "../../api";
+import { localMcpApi } from "../../localMcp";
+import { applyHarnessEvent, getState, resetSessionState, setState } from "../../store";
+import type { HarnessMachineView } from "../../types";
+import * as Modal from "../Modal";
 import HarnessSettings from "./HarnessSettings";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -26,9 +30,23 @@ function setNativeValue(el: HTMLInputElement, value: string) {
   el.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+const machine: HarnessMachineView = {
+  id: "one", name: "PC", online: false, is_present: false, send_policy: "auto",
+  last_message_at: null, last_message_kind: null, last_message_preview: "", message_count: 0,
+  unread_count: 0, created_at: "2026-12-18T12:00:00Z", last_used_at: null,
+};
+const local = {
+  account: { server_url: "https://chat.example", user_id: "owner" },
+  hostname: "office", port: 17420, local_secret: "install-secret", error: null, running: true,
+  binding: { enabled: true, machine_id: "one", machine_name: "PC", auto_present_on_focus: true, auto_away_on_lock: true },
+};
+
 describe("HarnessSettings", () => {
   beforeEach(() => {
-    vi.restoreAllMocks();
+    resetSessionState();
+    vi.spyOn(harnessApi, "listMachines").mockResolvedValue({
+      machines: [machine], auto_cleanup_days: 7, present_token_id: null, present_updated_at: null,
+    });
   });
 
   afterEach(async () => {
@@ -40,71 +58,93 @@ describe("HarnessSettings", () => {
     vi.restoreAllMocks();
   });
 
-  it("creates machine tokens, updates cleanup policy, and switches quick-connect tabs", async () => {
-    const tok1: HarnessTokenView = {
-      id: "tok-1",
-      name: "gpu-box",
-      token: "ch_harn_111122223333444455556666",
-      created_at: "2026-12-16T09:00:00Z",
-      last_used_at: null,
-      active_sessions: 2,
-      waiting_sessions: 1,
+  it("manages machines and retention on web without exposing credentials", async () => {
+    vi.spyOn(api, "isDesktopShell").mockReturnValue(false);
+    const patch = vi.spyOn(harnessApi, "patchMachine").mockResolvedValue({ ...machine, name: "Home" });
+    const remove = vi.spyOn(harnessApi, "deleteMachine").mockResolvedValue(undefined);
+    const save = vi.spyOn(harnessApi, "updateSettings").mockResolvedValue({
+      auto_cleanup_days: 0, present_token_id: null, present_updated_at: null,
+    });
+    vi.spyOn(Modal, "confirmDialog").mockResolvedValue(true);
+    const host = await mount(<HarnessSettings />);
+    expect(host.textContent).toContain("Chat 桌面端");
+    expect(host.textContent).not.toContain("Bearer");
+    expect(host.querySelector("[role=switch]")).toBeNull();
+    const input = host.querySelector<HTMLInputElement>("input")!;
+    await act(async () => setNativeValue(input, "Home"));
+    await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
+    expect(patch).toHaveBeenCalledWith("one", { name: "Home" });
+    const change = (el: HTMLSelectElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
     };
-    const tok2: HarnessTokenView = {
-      id: "tok-2",
-      name: "mac-mini",
-      token: "ch_harn_aaaabbbbccccddddeeeeffff",
-      created_at: "2026-12-16T10:00:00Z",
-      last_used_at: null,
-      active_sessions: 0,
-      waiting_sessions: 0,
+    const [policy, days] = host.querySelectorAll("select");
+    await act(async () => change(policy, "muted"));
+    expect(patch).toHaveBeenCalledWith("one", { send_policy: "muted" });
+    await act(async () => change(days, "0"));
+    expect(save).toHaveBeenCalledWith(0);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label^="删除"]')!.click());
+    expect(remove).toHaveBeenCalledWith("one");
+  });
+
+  it("merges a rename into newer notifications and never restores a deleted machine", async () => {
+    vi.spyOn(api, "isDesktopShell").mockReturnValue(false);
+    vi.spyOn(harnessApi, "patchMachine").mockImplementationOnce(async () => {
+      setState((s) => applyHarnessEvent(s, "machine_upserted", { machine: {
+        ...machine, unread_count: 1, message_count: 1, online: true, last_message_preview: "new",
+      } }));
+      return { ...machine, name: "Home" };
+    }).mockImplementationOnce(async () => {
+      setState((s) => applyHarnessEvent(s, "machine_deleted", { machine_id: machine.id }));
+      return { ...machine, name: "Office" };
+    });
+    const host = await mount(<HarnessSettings />);
+    const rename = async (name: string) => {
+      await act(async () => setNativeValue(host.querySelector("input")!, name));
+      await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
     };
-
-    vi.spyOn(harnessApi, "listTokens").mockResolvedValue([tok1]);
-    vi.spyOn(harnessApi, "getSettings").mockResolvedValue({
-      auto_cleanup_days: 7,
-      done_sessions: 3,
+    await rename("Home");
+    expect(getState().harnessMachines[0]).toMatchObject({
+      name: "Home", unread_count: 1, message_count: 1, online: true, last_message_preview: "new",
     });
-    const createSpy = vi.spyOn(harnessApi, "createToken").mockResolvedValue(tok2);
-    const updateSpy = vi.spyOn(harnessApi, "updateSettings").mockResolvedValue({
-      auto_cleanup_days: 30,
-      done_sessions: 3,
-    });
+    await rename("Office");
+    expect(getState().harnessMachines).toEqual([]);
+  });
 
-    const el = await mount(<HarnessSettings />);
-
-    await vi.waitFor(() => {
-      expect(el.querySelector('[data-testid="harness-token-row-gpu-box"]')).not.toBeNull();
-    });
-
-    const nameInput = el.querySelector<HTMLInputElement>('[data-testid="harness-token-name-input"]')!;
+  it("configures only the loopback endpoint, both hook variants, and optional presence", async () => {
+    vi.spyOn(api, "isDesktopShell").mockReturnValue(true);
+    const options = vi.spyOn(localMcpApi, "options").mockResolvedValue();
+    setState({ localMcp: local });
+    const host = await mount(<HarnessSettings />);
+    const snippets = host.querySelectorAll("pre");
+    expect(snippets).toHaveLength(3);
+    const config = JSON.parse(snippets[0].textContent!);
+    expect(config.mcpServers.chat.url).toBe("http://127.0.0.1:17420/mcp");
+    expect(config.mcpServers.chat.headers.Authorization).toBe("Bearer install-secret");
+    expect(snippets[1].textContent).toContain("PermissionRequest");
+    expect(snippets[1].textContent).toContain("17420/hook/notify");
+    const event = host.querySelector("select")!;
     await act(async () => {
-      setNativeValue(nameInput, "mac-mini");
+      event.value = "Notification";
+      event.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    await act(async () => {
-      el.querySelector<HTMLButtonElement>('[data-testid="harness-token-create-btn"]')!.click();
-    });
+    expect(snippets[1].textContent).toContain("permission_prompt");
+    expect(snippets[2].textContent!.split("\n")).toHaveLength(3);
+    const [, away, focus] = host.querySelectorAll<HTMLInputElement>('[role="switch"]');
+    await act(async () => away.click());
+    expect(options).toHaveBeenCalledWith({ auto_away_on_lock: false });
+    await act(async () => focus.click());
+    expect(options).toHaveBeenCalledWith({ auto_present_on_focus: false });
+  });
 
-    await vi.waitFor(() => {
-      expect(createSpy).toHaveBeenCalledWith("mac-mini");
-      expect(el.querySelector('[data-testid="harness-token-row-mac-mini"]')).not.toBeNull();
-    });
-
-    const days30 = [...el.querySelectorAll<HTMLButtonElement>("button")].find(
-      (b) => b.textContent?.trim() === "30 天",
-    )!;
-    await act(async () => {
-      days30.click();
-    });
-    await vi.waitFor(() => {
-      expect(updateSpy).toHaveBeenCalledWith(30);
-    });
-
-    const tabs = [...el.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
-    await act(async () => {
-      tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    });
-    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  it("uses the hostname for registration and shows port conflicts", async () => {
+    vi.spyOn(api, "isDesktopShell").mockReturnValue(true);
+    const register = vi.spyOn(localMcpApi, "register").mockResolvedValue();
+    setState({ localMcp: { ...local, binding: null, running: false, error: "17420 已被占用" } });
+    const host = await mount(<HarnessSettings />);
+    expect(host.querySelector("[role=alert]")?.textContent).toContain("17420 已被占用");
+    expect(host.textContent).not.toContain("install-secret");
+    await act(async () => host.querySelector<HTMLInputElement>('[role="switch"]')!.click());
+    expect(register).toHaveBeenCalledWith("office");
   });
 });

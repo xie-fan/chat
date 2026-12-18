@@ -30,8 +30,8 @@
 - **Multi-Account Switcher（多账号切换）**：客户端本地持久化多套服务端地址与登录凭证（同站多号或跨服务器），单活 WebSocket 连接一键切换身份，无需重复输密。
 - **HostGrant（主机团队授权）**：用户在某台宿主机器上的角色（`owner` / `operator` / `viewer`）。支持无单人归属的团队/组织机器，并带**末位 Owner 保护**，防止零所有者死锁；变更时推送 `host_grants_sync` 更新宿主本地 24h 短租约缓存。
 - **Built-in Machine Agent（内置 Agent / 机器主管，Host-First / ADR-003 & ADR-004）**：绑定到单台宿主机器的受管身份账号（`account_kind = supervisor`），每台主机至多一个，固定采用直连模型 API（`builtin_api`）驱动。不可登录、不出现在普通好友搜索中，硬防环仅响应人类消息（`account_kind = human`）。配备 6 项原生宿主工具：常开的对话/定时工具（`post_message`、`schedule_wakeup`）以及受 `allow_local_tools` 开关与 `owner`/`operator` 角色双重保护的本机工具（`list_dir`、`read_file`、`write_file`、`run_command`）。桌面端内嵌宿主与无头 `chat-host` CLI 均支持；本机桌面私聊支持零服务端往返与离线纯文本对话，联网后经**回声驱动同步**零重复补传。
-- **HarnessToken（机器访问令牌，ADR-004）**：用户在「设置 → Harness 接入」为无人值守电脑签发的访问凭证（前缀 `ch_harn_`），不创建持久化 Bot 用户账号。令牌名称自动作为任务会话的「机器（`machine_name`）」标签；同一台机器上的多个并行 Harness 可共用同一把令牌，撤销立即失效。
-- **HarnessSession（外部 Harness 临时任务会话，ADR-004）**：由外部 Harness 通过远程 Streamable HTTP MCP（`POST /v1/harness/mcp`）或本地 `chat-bridge` CLI / stdio MCP 发起的一等临时会话实体，与社交 `users`/`conversations`/`bots` 完全隔离。每条会话携带「机器（`machine_name`）· Harness 名称（`harness_name`）· 项目（`project_name`）· 对话名称（`session_name`）」四项元信息，在全端（桌面/Web/移动）「任务」顶层导航按最近消息时间倒序平铺展示；服务端按每会话维护独立 `delivered_seq` 游标与内存唤醒器，保证同机多任务并发互不串线、不漏接提前发出的回复，并支持一键标记完成、一键清理已完成与基于 `auto_cleanup_days`（3/7/30 天或仅手动）的后台自动清理（含物理附件回收）。
+- **Harness 机器与通知（ADR-004）**。桌面端在「设置 → 本机 MCP」按服务器和用户绑定一台机器，内部保存机器令牌。外部工具通过 `127.0.0.1:17420`（端口可改）的 `/mcp` 调用唯一工具 `chat_notify`，或向 `/hook/notify` 提交审批提醒。「任务」按机器展示单向通知，每条记录包含工具、项目、任务标题、正文和可选附件。记录与附件可手动清空，也可按 3、7、30 天回收，机器登记独立保留。
+- **Harness 在场与发送策略**。用户从各端选择当前机器或外出。`auto` 跳过当前机器，`always` 和 `muted` 分别表示固定接收和静音。审批提醒和用户指定的强制通知优先。服务器在发送时重新判定，跳过的请求只回收本次闲置附件。桌面端用托盘与 Chat 窗口内交互判断在场，锁屏、睡眠、退出或最后一条绑定连接断开满 60 秒后，服务器仅在机器仍匹配时清空在场状态。
 
 > 注：旧版「会话归档（Archive）」功能已下线并移除；迁移 `0042` 自动清理历史归档状态。
 - **ChatRecord（聊天记录）**：把多条消息合并成一条 `kind=chat_record` 的特殊消息（类似微信「合并转发」）。消息体带一份冻结快照 JSON（标题、来源类型、条目列表），列表与 WS 只下发摘要 `record_preview`，完整快照经 `GET /v1/messages/{id}/record` 取回；嵌套最深 3 层。撤回整条记录会把记录里的附件克隆一并标撤回。批量转发 `POST /v1/messages/forward-batch` 一次可合并（merged）或逐条（separate）转发到多个目标。

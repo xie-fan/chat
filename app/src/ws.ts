@@ -8,6 +8,7 @@ import {
   convs,
   files,
   friends as friendsApi,
+  getServer,
   harnessApi,
   isDesktopShell,
   msgs,
@@ -17,6 +18,7 @@ import {
   wsBase,
 } from "./api";
 import { isLocalSupervisorDm } from "./acpHost";
+import { accountBinding, latestPresence } from "./stores/harnessSlice";
 import { hostBridge, type StagedAttachmentPayload } from "./hostBridge";
 import { messageLine, notifyIncoming } from "./notify";
 import { clearReuseOnAck, failReuseSend } from "./drafts";
@@ -51,13 +53,13 @@ import {
   resolveAck,
   setState,
   shouldNotify,
-  sortHarnessSessions,
+  sortHarnessMachines,
   updateDrafts,
   upsertMessage,
 } from "./store";
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
 import { SyncCoordinator } from "./syncCoordinator";
-import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessSessionView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
+import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -548,6 +550,7 @@ async function connect() {
     if (gen !== wsGen || gen !== session() || ws !== sock) return;
     attempts = 0;
     setState({ wsReady: true });
+    syncHarnessBinding(true);
     scheduleHeartbeat(sock);
     flushAcpSubscriptions(sock);
     void afterOpen(sock, gen);
@@ -1670,27 +1673,16 @@ function dispatch(f: WsOut) {
     case "harness_event": {
       setState((cur) => applyHarnessEvent(cur, f.event, f.data));
       if (f.event === "message_created") {
-        const sess = f.data.session as HarnessSessionView | undefined;
+        const machine = f.data.machine as HarnessMachineView | undefined;
         const msg = f.data.message as HarnessMessageView | undefined;
-        if (sess?.id && msg?.sender === "harness") {
-          const cur = getState();
-          const viewingTask =
-            cur.tab === "tasks" &&
-            cur.activeHarnessSessionId === sess.id &&
-            (typeof document === "undefined" || !document.hidden);
-          if (viewingTask) {
-            void harnessApi.markRead(sess.id).catch(() => {});
-          } else {
-            const title = `${sess.machine_name} · ${sess.session_name}`;
-            const text =
-              msg.content?.trim() ||
-              (msg.attachment ? `[文件] ${msg.attachment.file_name}` : "有新动态");
-            pushToast({
-              harnessSessionId: sess.id,
-              title,
-              text,
-            });
-          }
+        const cur = getState();
+        const reading = cur.tab === "tasks" && cur.activeHarnessMachineId === machine?.id && inForeground();
+        if (machine?.id && msg?.machine_id === machine.id && !reading) {
+          pushToast({
+            harnessMachineId: machine.id,
+            title: `${machine.name} · ${msg.task_title}`,
+            text: msg.content || msg.attachment?.file_name || "收到新通知",
+          });
         }
       }
       break;
@@ -2567,26 +2559,73 @@ function markConversationRead(c: ConversationView | undefined) {
   }));
 }
 
-/** 拉取当前用户的全部外部 Harness 任务会话（按最近消息时间倒序）。 */
-export async function refreshHarnessSessions(): Promise<HarnessSessionView[]> {
-  const sess = session();
-  const list = await harnessApi.listSessions();
-  if (sess !== session()) return list;
-  const sorted = sortHarnessSessions(list);
-  setState({ harnessSessions: sorted, harnessLoaded: true });
-  return sorted;
+let boundMachine: string | null = null;
+
+export function syncHarnessBinding(opened = false) {
+  if (opened) boundMachine = null;
+  const { localMcp, me } = getState();
+  const binding = localMcp && accountBinding(localMcp, getServer(), me?.id);
+  const id = binding?.enabled ? binding.machine_id : null;
+  if (id === boundMachine || !getState().wsReady) return;
+  wsSend(id ? { type: "harness_bind", token_id: id } : { type: "harness_unbind" });
+  boundMachine = id;
 }
 
-/** 跳转到「任务」页并打开指定外部 Harness 任务会话，同时清空未读。 */
-export function openHarnessSession(sessionId: string) {
-  setState({ tab: "tasks", activeHarnessSessionId: sessionId });
-  const existing = getState().harnessSessions.find((x) => x.id === sessionId);
-  if (existing && existing.unread_count > 0) {
-    setState((cur) => ({
-      harnessSessions: cur.harnessSessions.map((x) =>
-        x.id === sessionId ? { ...x, unread_count: 0, user_read_seq: x.last_seq } : x,
-      ),
-    }));
-    void harnessApi.markRead(sessionId).catch(() => {});
+let harnessFetch = 0;
+
+export async function refreshHarnessMachines(): Promise<void> {
+  const gen = session();
+  const request = ++harnessFetch;
+  // 遇到 WS 并发更新只重取一次。第二次请求期间的增删和机器更新覆盖旧快照。
+  let previous = getState().harnessMachines;
+  let list = await harnessApi.listMachines();
+  if (gen !== session() || request !== harnessFetch) return;
+  if (previous !== getState().harnessMachines) {
+    previous = getState().harnessMachines;
+    list = await harnessApi.listMachines();
+    if (gen !== session() || request !== harnessFetch) return;
   }
+  const current = getState();
+  const { machines, auto_cleanup_days, ...snapshot } = list;
+  const presence = latestPresence(current.harnessPresence, snapshot);
+  const merged = new Map(machines.map((m) => [m.id, m]));
+  if (previous !== current.harnessMachines) {
+    const before = new Map(previous.map((m) => [m.id, m]));
+    for (const m of current.harnessMachines) {
+      if (before.get(m.id) !== m) merged.set(m.id, m);
+      before.delete(m.id);
+    }
+    for (const id of before.keys()) merged.delete(id);
+  }
+  const selected = current.activeHarnessMachineId;
+  setState({
+    harnessMachines: sortHarnessMachines(Array.from(merged.values(), (m) => ({
+      ...m, is_present: presence.present_token_id === m.id,
+    }))),
+    harnessPresence: presence,
+    harnessCleanupDays: auto_cleanup_days,
+    harnessLoaded: true,
+    activeHarnessMachineId: selected && merged.has(selected) ? selected : null,
+  });
+}
+
+export function openHarnessMachine(id: string) {
+  setState({ tab: "tasks", activeHarnessMachineId: id });
+}
+
+export async function updateHarnessMachine(
+  id: string,
+  patch: Partial<Pick<HarnessMachineView, "name" | "send_policy">>,
+) {
+  const gen = session();
+  const updated = await harnessApi.patchMachine(id, patch);
+  if (gen !== session()) return;
+  // 只合并这次修改的字段，保留请求期间收到的在线状态、位置和新通知。
+  setState((s) => ({
+    harnessMachines: s.harnessMachines.map((m) => m.id !== id ? m : {
+      ...m,
+      name: patch.name === undefined ? m.name : updated.name,
+      send_policy: patch.send_policy === undefined ? m.send_policy : updated.send_policy,
+    }),
+  }));
 }

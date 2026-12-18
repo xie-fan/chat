@@ -2,6 +2,8 @@
 #[cfg(desktop)]
 mod acp_host;
 #[cfg(desktop)]
+mod local_mcp;
+#[cfg(desktop)]
 mod tray;
 #[cfg(desktop)]
 mod updater;
@@ -10,6 +12,7 @@ mod startup;
 // MM4：附件直存下载目录（桌面走 reqwest，Android 走 Kotlin MediaStore 插件）
 mod download;
 // AS2：Android 应用内 APK 安装（缓存 + FileProvider + 系统安装器，与附件下载分离）
+#[cfg(any(mobile, test))]
 mod apk_installer;
 mod notifications;
 #[cfg(target_os = "linux")]
@@ -33,8 +36,9 @@ pub fn run() {
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(download::init())
-        .plugin(apk_installer::init());
+        .plugin(download::init());
+    #[cfg(mobile)]
+    let builder = builder.plugin(apk_installer::init());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(notifications::init());
     #[cfg(target_os = "windows")]
@@ -77,6 +81,15 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             restore_drop::restore_dropped_backup,
             startup::show_startup_window,
+            local_mcp::local_mcp_get_state,
+            local_mcp::local_mcp_set_account,
+            local_mcp::local_mcp_clear_account,
+            local_mcp::local_mcp_save_binding,
+            local_mcp::local_mcp_set_options,
+            local_mcp::local_mcp_set_port,
+            local_mcp::local_mcp_remove_binding,
+            local_mcp::local_mcp_trigger_away,
+            local_mcp::local_mcp_set_tray_presence,
             acp_host::acp_host_pair_status,
             acp_host::acp_host_pair_local,
             acp_host::acp_host_unpair_local,
@@ -101,6 +114,7 @@ pub fn run() {
             acp_host::host_list_pending_replies
         ])
         .setup(|app| {
+            local_mcp::install(app.handle());
             tray::install(app.handle())?;
             #[cfg(target_os = "windows")]
             notifications::handle_windows_args(app.handle(), std::env::args().collect());

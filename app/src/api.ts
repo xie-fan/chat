@@ -83,12 +83,10 @@ import type {
   ForwardBatchResp,
   ForwardResp,
   FriendView,
-  HarnessAttachmentView,
+  HarnessMachineView,
   HarnessMessageView,
-  HarnessSessionStatus,
-  HarnessSessionView,
+  HarnessPresence,
   HarnessSettingsView,
-  HarnessTokenView,
   InviteView,
   MessagesPage,
   MessageView,
@@ -1935,61 +1933,30 @@ export const hostControlApi = {
     del<void>(`/acp/hosts/${hostId}/permission-rules/${encodeURIComponent(ruleId)}`),
 };
 
-// ---------- Ephemeral Harness Sessions (v0.15.0) ----------
-export function harnessMcpUrl(): string {
-  return `${getServer() || (typeof location !== "undefined" ? location.origin : "")}/v1/harness/mcp`;
-}
-
+// Harness 机器通知
 export const harnessApi = {
-  listTokens: () => get<HarnessTokenView[]>("/harness/tokens"),
-  createToken: (name: string) => post<HarnessTokenView>("/harness/tokens", { name }),
-  deleteToken: (id: string) => del<void>(`/harness/tokens/${encodeURIComponent(id)}`),
-
+  listMachines: () => get<HarnessSettingsView & { machines: HarnessMachineView[] }>("/harness/machines"),
+  createMachine: (name: string) =>
+    post<{ machine: HarnessMachineView; token: string }>("/harness/machines", { name }),
+  patchMachine: (id: string, body: Partial<Pick<HarnessMachineView, "name" | "send_policy">>) =>
+    patch<HarnessMachineView>(`/harness/machines/${encodeURIComponent(id)}`, body),
+  deleteMachine: (id: string) => del<void>(`/harness/machines/${encodeURIComponent(id)}`),
   getSettings: () => get<HarnessSettingsView>("/harness/settings"),
   updateSettings: (auto_cleanup_days: number) =>
     put<HarnessSettingsView>("/harness/settings", { auto_cleanup_days }),
-
-  listSessions: () => get<HarnessSessionView[]>("/harness/sessions"),
-  listMessages: (
-    sessionId: string,
-    opts?: { beforeSeq?: number; afterSeq?: number; limit?: number },
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts?.beforeSeq != null) qs.set("before_seq", String(opts.beforeSeq));
-    if (opts?.afterSeq != null) qs.set("after_seq", String(opts.afterSeq));
-    if (opts?.limit != null) qs.set("limit", String(opts.limit));
-    const q = qs.toString();
-    return get<HarnessMessageView[]>(
-      `/harness/sessions/${encodeURIComponent(sessionId)}/messages${q ? `?${q}` : ""}`,
-    );
+  setPresence: (token_id: string | null) => put<HarnessPresence>("/harness/presence", { token_id }),
+  away: (token_id: string) =>
+    post<HarnessPresence & { cleared: boolean }>("/harness/presence/away", { token_id }),
+  listMessages: (id: string, options: { before_seq?: number; after_seq?: number; limit?: number } = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) {
+      if (value != null) query.set(key, String(value));
+    }
+    const q = query.toString();
+    return get<HarnessMessageView[]>(`/harness/machines/${encodeURIComponent(id)}/messages${q ? "?" + q : ""}`);
   },
-  sendMessage: (
-    sessionId: string,
-    body: { content: string; attachment_id?: string | null },
-  ) =>
-    post<{ session: HarnessSessionView; message: HarnessMessageView }>(
-      `/harness/sessions/${encodeURIComponent(sessionId)}/messages`,
-      body,
-    ),
-  markRead: (sessionId: string) =>
-    post<HarnessSessionView>(`/harness/sessions/${encodeURIComponent(sessionId)}/read`, {}),
-  patchSession: (
-    sessionId: string,
-    body: { status?: HarnessSessionStatus; session_name?: string },
-  ) => patch<HarnessSessionView>(`/harness/sessions/${encodeURIComponent(sessionId)}`, body),
-  deleteSession: (sessionId: string) =>
-    del<void>(`/harness/sessions/${encodeURIComponent(sessionId)}`),
-  cleanupSessions: (opts?: { scope?: "done" | "ids"; ids?: string[] }) =>
-    post<{ deleted_count: number; deleted_ids: string[] }>("/harness/sessions/cleanup", {
-      scope: opts?.scope ?? "done",
-      ...(opts?.ids ? { ids: opts.ids } : {}),
-    }),
-  uploadFile: (sessionId: string, file: File): Promise<HarnessAttachmentView> => {
-    const fd = new FormData();
-    fd.append("session_id", sessionId);
-    fd.append("file", file, file.name);
-    return call<HarnessAttachmentView>("/harness/files", { method: "POST", body: fd }, { timeoutMs: 0 });
-  },
+  markRead: (id: string) => post<HarnessMachineView>(`/harness/machines/${encodeURIComponent(id)}/read`, {}),
+  clearMessages: (id: string) => del<HarnessMachineView>(`/harness/machines/${encodeURIComponent(id)}/messages`),
   fetchFileBlob: async (id: string, opts?: { dl?: boolean }): Promise<Blob> => {
     const gen = session();
     const srv = getServer();

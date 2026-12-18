@@ -507,6 +507,10 @@ pub struct WsTicketQuery {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsIn {
     Ping,
+    HarnessBind {
+        token_id: Uuid,
+    },
+    HarnessUnbind,
     AcpSubscribe {
         session_id: Uuid,
     },

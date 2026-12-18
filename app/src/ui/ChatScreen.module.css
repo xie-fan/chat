@@ -60,7 +60,7 @@
   font-variant-numeric: tabular-nums;
   border-radius: 999px; padding: 1px 5px; min-width: 16px; line-height: 14px;
 }
-.rail-btn .badge.amber { background: #B45309; color: var(--on-danger); }
+
 .rail-icon-btn {
   width: 36px; height: 36px; border-radius: 10px; border: 1px solid transparent;
   background: transparent; color: var(--text-secondary);

@@ -1,3 +1,4 @@
+import { initialHarnessState } from "./stores/harnessSlice";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getServer, session } from "./api";
 import { accountIdOf } from "./servers";
@@ -84,10 +85,7 @@ function conv(patch: Partial<ConversationView> = {}): ConversationView {
 function state(patch: Partial<AppState> = {}): AppState {
   return {
     me,
-    harnessSessions: [],
-    harnessLoaded: false,
-    activeHarnessSessionId: null,
-    harnessMessages: {},
+    ...initialHarnessState(),
     drafts: {},
     conversations: [conv()],
     messages: {},

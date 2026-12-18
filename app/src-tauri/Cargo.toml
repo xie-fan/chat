@@ -27,7 +27,9 @@ tauri-plugin-autostart = "2"
 # 在线更新（Windows 安装包；Android 走下载 APK）
 tauri-plugin-updater = "2"
 # MM4 桌面下载：reqwest 流式 GET（rustls-no-provider 与 updater 共栈）；Android 走 Kotlin MediaStore 插件
-reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider", "json", "multipart"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tempfile = "3"
 # rustls-no-provider 不带默认加密提供者，构建 Client 前手动装 ring（与 updater 相同做法）
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
@@ -44,7 +46,6 @@ ksni = "0.3.7"
 libc = "0.2"
 notify-rust = "4.18"
 percent-encoding = "2"
-reqwest = { version = "0.13", default-features = false, features = ["multipart"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mac-usernotifications = "0.3.1"
@@ -57,6 +58,7 @@ objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotif
 tauri-plugin-single-instance = "2"
 tauri-winrt-notification = "0.7.3"
 windows = { version = "0.61", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop", "Win32_System_Power", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

@@ -1,0 +1,316 @@
+use super::{LocalMcp, Target, NOT_ENABLED};
+use axum::{
+    extract::{Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+const SESSION: &str = "mcp-session-id";
+const INSTRUCTIONS: &str = "Call chat_notify once when a task finishes (done), is blocked on user confirmation (question), or needs attention for an approval prompt (approval). Notifications are one-way. Never wait for a reply in Chat. A successful skipped:true means the user is present on this machine or its policy mutes notifications. Finish normally and do not retry. Use force:true only when the user explicitly asks to always notify Chat for this task.";
+
+pub(super) fn router(state: LocalMcp) -> Router {
+    Router::new()
+        .route("/mcp", post(mcp).delete(terminate))
+        .route("/hook/notify", post(hook))
+        .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state)
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error":message}))).into_response()
+}
+
+fn loopback_origin(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+async fn authorize(State(state): State<LocalMcp>, mut req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let target = {
+        let rt = state.inner.lock().unwrap();
+        let port = rt.config.port;
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if headers.get_all(header::HOST).iter().count() != 1
+            || (host != format!("127.0.0.1:{port}")
+                && !host.eq_ignore_ascii_case(&format!("localhost:{port}")))
+            || headers
+                .get_all(header::ORIGIN)
+                .iter()
+                .any(|v| !v.to_str().is_ok_and(loopback_origin))
+        {
+            return error(StatusCode::FORBIDDEN, "仅允许本机请求");
+        }
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+            || headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                != Some(rt.config.local_secret.as_str())
+        {
+            return error(StatusCode::UNAUTHORIZED, "本机 MCP 密钥无效");
+        }
+        rt.target()
+    };
+    let Some(target) = target else {
+        return error(StatusCode::CONFLICT, NOT_ENABLED);
+    };
+    req.extensions_mut().insert(target);
+    next.run(req).await
+}
+
+fn tool() -> Value {
+    json!({
+        "name":"chat_notify", "description": INSTRUCTIONS,
+        "inputSchema": {
+            "type":"object", "required":["project","title","content"], "additionalProperties":false,
+            "properties":{
+                "project":{"type":"string"}, "title":{"type":"string"}, "content":{"type":"string"},
+                "kind":{"type":"string","enum":["done","question","approval"],"default":"done"},
+                "harness":{"type":"string"}, "file_path":{"type":"string","description":"Local file path on this computer"},
+                "force":{"type":"boolean","default":false}
+            }
+        }
+    })
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Response {
+    Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
+}
+
+async fn terminate(
+    State(state): State<LocalMcp>,
+    Extension(target): Extension<Target>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(id) = headers.get(SESSION).and_then(|h| h.to_str().ok()) else {
+        return error(StatusCode::BAD_REQUEST, "缺少 Mcp-Session-Id");
+    };
+    let mut rt = state.inner.lock().unwrap();
+    if rt.generation != target.generation {
+        return error(StatusCode::CONFLICT, NOT_ENABLED);
+    }
+    let Some(index) = rt.sessions.iter().position(|(key, _)| key == id) else {
+        return error(StatusCode::NOT_FOUND, "MCP 会话已过期");
+    };
+    rt.sessions.remove(index);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mcp(
+    State(state): State<LocalMcp>,
+    Extension(target): Extension<Target>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    let id = &req["id"];
+    let Some(method) = req["method"].as_str().filter(|_| req["jsonrpc"] == "2.0") else {
+        return rpc_error(id, -32600, "Invalid Request");
+    };
+    let params = &req["params"];
+    let mut response_headers = HeaderMap::new();
+    let session = headers.get(SESSION).and_then(|v| v.to_str().ok());
+    let fallback = if method == "initialize" {
+        None
+    } else {
+        let rt = state.inner.lock().unwrap();
+        if rt.generation != target.generation {
+            return error(StatusCode::CONFLICT, NOT_ENABLED);
+        }
+        match session {
+            Some(s) => match rt.sessions.iter().find(|(key, _)| key == s) {
+                Some((_, name)) => Some(name.clone()),
+                None => return error(StatusCode::NOT_FOUND, "MCP 会话已过期，请重新初始化"),
+            },
+            None if rt.sessions.len() == 1 => rt.sessions.front().map(|(_, name)| name.clone()),
+            None => None,
+        }
+    };
+    let result = match method {
+        "initialize" => {
+            let name = params["clientInfo"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect();
+            let key = Uuid::new_v4().simple().to_string();
+            let mut rt = state.inner.lock().unwrap();
+            if rt.generation != target.generation {
+                return error(StatusCode::CONFLICT, NOT_ENABLED);
+            }
+            if rt.sessions.len() >= 128 {
+                rt.sessions.pop_front();
+            }
+            rt.sessions.push_back((key.clone(), name));
+            response_headers.insert(SESSION, key.parse().unwrap());
+            json!({
+                "protocolVersion":"2025-03-26", "capabilities":{"tools":{"listChanged":false}},
+                "serverInfo":{"name":"chat-desktop","version":env!("CARGO_PKG_VERSION")},
+                "instructions":INSTRUCTIONS
+            })
+        }
+        name if name.starts_with("notifications/") => return StatusCode::ACCEPTED.into_response(),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":[tool()]}),
+        "tools/call" => {
+            if params["name"] != "chat_notify" {
+                return rpc_error(id, -32602, "Unknown tool");
+            }
+            let args = match serde_json::from_value::<Notification>(params["arguments"].clone()) {
+                Ok(args) => args,
+                Err(e) => return rpc_error(id, -32602, &e.to_string()),
+            };
+            match notify(&state, target, args, fallback).await {
+                Ok(value) => json!({"isError":false,"structuredContent":value,
+                    "content":[{"type":"text","text":value.to_string()}]}),
+                Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
+            }
+        }
+        _ => return rpc_error(id, -32601, "Method not found"),
+    };
+    (
+        response_headers,
+        Json(json!({"jsonrpc":"2.0","id":id,"result":result})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Notification {
+    project: String,
+    title: String,
+    content: String,
+    harness: Option<String>,
+    #[serde(default)]
+    kind: Kind,
+    #[serde(default)]
+    force: bool,
+    #[serde(skip_serializing)]
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Done,
+    Question,
+    Approval,
+}
+
+async fn hook(
+    State(state): State<LocalMcp>,
+    Extension(target): Extension<Target>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    let Some(map) = body.as_object_mut() else {
+        return error(StatusCode::BAD_REQUEST, "需要 JSON 对象");
+    };
+    map.entry("project").or_insert(json!("Hook"));
+    map.entry("title").or_insert(json!("需要审批"));
+    map.entry("kind").or_insert(json!("approval"));
+    let args = match serde_json::from_value(body) {
+        Ok(args) => args,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    match notify(&state, target, args, None).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => error(StatusCode::BAD_GATEWAY, &message),
+    }
+}
+
+async fn send(req: reqwest::RequestBuilder) -> Result<Value, String> {
+    let response = req
+        .send()
+        .await
+        .map_err(|e| format!("连接 Chat 失败，{e}"))?;
+    let status = response.status();
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|_| format!("Chat 响应异常 ({status})"))?;
+    if !status.is_success() {
+        return Err(body["error"].as_str().unwrap_or("通知发送失败").to_owned());
+    }
+    Ok(body)
+}
+
+async fn notify(
+    state: &LocalMcp,
+    target: Target,
+    mut args: Notification,
+    fallback: Option<String>,
+) -> Result<Value, String> {
+    let check = || {
+        if state.inner.lock().unwrap().generation == target.generation {
+            Ok(())
+        } else {
+            Err("账号或绑定已切换，请重新初始化".to_owned())
+        }
+    };
+    let post = |path: &str| target.request(&state.client, reqwest::Method::POST, path);
+    if args.harness.as_deref().unwrap_or("").trim().is_empty() {
+        args.harness = fallback;
+    }
+    if args.project.trim().is_empty()
+        || args.title.trim().is_empty()
+        || args.project.trim().chars().count() > 80
+        || args.title.trim().chars().count() > 120
+        || args.content.trim().chars().count() > 16_000
+        || args.harness.as_deref().unwrap_or("").trim().chars().count() > 60
+        || (args.content.trim().is_empty() && args.file_path.is_none())
+    {
+        return Err("请检查项目、标题、正文和工具名的长度及必填项".into());
+    }
+    let mut body = json!(args);
+    if let Some(path) = args.file_path {
+        check()?;
+        let gate =
+            send(post("preflight").json(&json!({"kind":args.kind,"force":args.force}))).await?;
+        if gate["allowed"] == false {
+            return Ok(
+                json!({"skipped":true,"reason":gate["reason"],"machine":gate["machine"],
+                "hint":"当前在场或机器已静音，无需重试。"}),
+            );
+        }
+        if gate["allowed"] != true {
+            return Err("无法确认通知策略".into());
+        }
+        check()?;
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("无法访问附件，{e}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("附件必须是非空文件".into());
+        }
+        let part = reqwest::multipart::Part::file(&path)
+            .await
+            .map_err(|e| format!("读取附件失败，{e}"))?;
+        check()?;
+        let file =
+            send(post("files").multipart(reqwest::multipart::Form::new().part("file", part)))
+                .await?;
+        body["attachment_id"] = json!(file["id"].as_str().ok_or("上传未返回附件 ID")?);
+    }
+    check()?;
+    send(post("notify").json(&body)).await
+}

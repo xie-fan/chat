@@ -1,6 +1,6 @@
-# ADR-004: 精简内置 Agent 与轻量外部 Harness 反向接入（MCP / CLI）
+# ADR-004 精简内置 Agent 与桌面端 Harness 通知
 
-- **状态**: 已采纳（v0.15.0）
+- **状态** 已采纳。迁移 `0060` 将外部接入调整为单向机器通知。
 - **关联**: ADR-003（Host-First Supervisor）
 
 ## 背景
@@ -9,7 +9,7 @@
 
 实际使用中存在以下问题：
 1. **耦合过重、维护成本高**：每家外部 CLI 的协议、模型探测、权限回调与进程生命周期差异巨大，由 Chat 主动拉起并托管其子进程极其脆弱。
-2. **定位倒置**：用户真正的需求是——多台电脑上已有外部 Harness 自主跑任务，长期不看桌面时不知道状态，希望 Harness 能主动连回 Chat 汇报进度、在卡点发问并等待用户从手机/电脑回复。
+2. **跨机提醒**。用户在不同电脑上运行编程工具，离开时需要收到完成、疑问和审批提醒，回到原工具处理。
 3. **会话噪音**：如果把外部 Harness 会话塞进普通联系人或持久化 Bot 账号，不仅每台机器要建 Bot 账号，而且短期任务堆积在社交聊天列表里难以清理。
 
 ## 决策
@@ -21,16 +21,25 @@
   - 本机原生工具（受 `allow_local_tools` 开关 + `owner`/`operator` 角色双重保护）：`list_dir`、`read_file`、`write_file`、`run_command`（Windows 下通过 Job Object 回收进程树）。
 - 遵循备份前向兼容不变量：Postgres 历史表不 `DROP TABLE/COLUMN`，仅停止挂载旧外部编排路由。
 
-### 2. 新增零 Bot 账号的轻量外部 Harness 反向接入点
-- **身份与隔离**：新增独立表 `harness_tokens` / `harness_settings` / `harness_sessions` / `harness_attachments` / `harness_messages`（迁移 `0059`），完全不创建持久化 `users`/`bots` 记录。用户在「设置 → Harness 接入」按机器签发命名令牌（`ch_harn_`），令牌名称自动作为 `machine_name`。
-- **3 工具极简契约**（远程 Streamable HTTP MCP `POST /v1/harness/mcp` 与独立本地 `crates/chat-bridge` CLI / stdio MCP 保持一致）：
-  1. `chat_create_session(project, name, harness?, session_key?, initial_message?) -> session_id`
-  2. `chat_send(session_id, content, file_path?, status?, name?, wait_timeout_secs?)`
-  3. `chat_wait(session_id, timeout_secs?, mark_waiting?) -> replies[]`
-- **同机多任务零串线**：服务端按每个 `harness_sessions` 行维护独立的单调 `last_seq` 与 `delivered_seq` 游标以及内存 `DashMap<Uuid, Arc<Notify>>` 唤醒器；同一把机器令牌下并发创建数十个会话互不干扰，且在 `chat_wait` 前提前发出的用户回复也不会丢失。
-- **全端「任务」导航与平铺清理**：桌面/Web/移动端左侧导航提供独立「任务」页，不设嵌套过滤栏、不按项目折叠，严格按最近消息时间倒序平铺展示每条会话的 **机器 · Harness 名称 · 项目 · 对话名称** 与状态，并提供一键标记完成、一键「清理已完成」与按 `auto_cleanup_days`（3/7/30 天或仅手动）后台定时清理（同步删除磁盘附件）。
+### 2. 桌面本地接入与账号隔离
+
+桌面 Tauri 客户端只监听 `127.0.0.1`，默认端口为 `17420`。用户从「设置 → 本机 MCP」复制带本地 Bearer 密钥的配置。所有请求校验 Host、Origin 和密钥。每个服务器地址和用户 ID 的组合各自持有一份机器绑定，切换账号时清空本地协议会话。机器令牌仅供桌面端访问服务器的 `/v1/harness/client/*` 接口。
+
+- `POST /mcp` 提供唯一工具 `chat_notify(project, title, content, kind?, harness?, file_path?, force?)`。工具在任务结束、有疑问或需要审批时通知一次，用户回到原工具处理。
+- `POST /hook/notify` 接受脚本通知，默认类型为审批。涉及文件时先预检，允许后才读取并上传。服务器收到通知时重新判定，若期间发生位置变化则回收尚未引用的上传。
+
+### 3. 机器频道与在场状态
+
+桌面、Web 和移动端的「任务」按机器展示单向时间线。迁移 `0060` 在 `0059` 的表上增加字段，通过部分唯一索引约束每台机器只有一个新频道。旧任务行可共用机器令牌，历史备份可按原列恢复。通知与附件可按 3、7、30 天自动清理，也可选仅手动清理。清空频道后序号继续递增。
+
+服务器按以下顺序判定是否发送。
+
+1. 用户明确要求的 `force` 和 `approval` 始终发送。
+2. `always` 始终发送，`muted` 跳过。
+3. `auto` 在用户正使用发送方机器时跳过。外出时接收所有采用自动策略的机器的通知。
+
+桌面托盘唤起或窗口获焦后的首次真实交互可切回本机。手动切换会锁定选择，直到窗口失焦再获焦。RustDesk 能注入系统输入并解锁远端电脑，所以全局键鼠活动和解锁事件都不参与在场判断。开启自动离开后，锁屏、睡眠、退出触发离开上报。最后一条绑定 WS 断开后服务器另设 60 秒宽限期，重连取消本轮计时。离开操作按当前机器 ID 比较并清空，避免远端机器误清本地位置。
 
 ## 后果
-- 代码库大幅瘦身，消除了外部 CLI 协议碎片化风险。
-- 任意电脑上的 Codex、Claude Code、OpenCode 或 Shell 脚本均可零安装配置远程 MCP，或使用 `chat-bridge` 上传本地文件与无限等待用户回复。
-- 既有 `Webhook Bot` 与社交聊天体验保持完全独立与向后兼容。
+
+桌面客户端负责本机工具接入，服务器负责鉴权、位置判定、持久化与推送。普通提醒和紧急提醒使用两个独立通知位，已读、清空和删除机器会清除两者。现有 Webhook Bot 和社交聊天继续走各自的接口。

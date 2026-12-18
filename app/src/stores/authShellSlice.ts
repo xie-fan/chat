@@ -6,8 +6,8 @@ export interface Toast {
   id: string;
   /** 点击后打开的会话；下载结果等非会话 toast 为空 */
   convId?: string;
-  /** 点击后打开的外部 Harness 任务会话 */
-  harnessSessionId?: string;
+  /** 点击后打开对应机器的通知记录 */
+  harnessMachineId?: string;
   title: string;
   text: string;
   ts: number;

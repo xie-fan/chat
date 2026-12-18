@@ -7,7 +7,6 @@ import {
   harnessRailSummary,
   isMuted,
   setState,
-  shallowEqual,
   useAppSelector,
 } from "../store";
 import {
@@ -15,7 +14,7 @@ import {
   resolveRenderedDark,
   toggleQuickTheme,
 } from "../theme";
-import { openConversation, openHarnessSession, refreshHarnessSessions } from "../ws";
+import { openConversation, openHarnessMachine, refreshHarnessMachines } from "../ws";
 import Avatar from "./Avatar";
 import { LazyFallback } from "./ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
@@ -51,8 +50,8 @@ export default function ChatScreen() {
   );
   const hasActiveTask = useAppSelector(
     (s) =>
-      Boolean(s.activeHarnessSessionId) &&
-      s.harnessSessions.some((x) => x.id === s.activeHarnessSessionId),
+      Boolean(s.activeHarnessMachineId) &&
+      s.harnessMachines.some((x) => x.id === s.activeHarnessMachineId),
   );
   const wsReady = useAppSelector((s) => s.wsReady);
   const toasts = useAppSelector((s) => s.toasts);
@@ -62,10 +61,7 @@ export default function ChatScreen() {
       0,
     ),
   );
-  const harnessBadge = useAppSelector(
-    (s) => harnessRailSummary(s.harnessSessions),
-    shallowEqual,
-  );
+  const taskBadgeCount = useAppSelector((s) => harnessRailSummary(s.harnessMachines));
   const pendingReq = useAppSelector((s) => s.requests.incoming.length);
   const [isDark, setIsDark] = useState(() =>
     resolveRenderedDark(readThemeChoice(localStorage)),
@@ -97,14 +93,11 @@ export default function ChatScreen() {
   // 移动端系统侧滑返回 / Android 返回键 / 浏览器后退历史同步
   useEffect(() => bindBackHistory(), []);
 
-  // 登录/重连后同步外部 Harness 任务列表以更新导航徽标
+  // 登录或重连后同步机器列表、在场状态和未读数。
   useEffect(() => {
     if (!wsReady) return;
-    void refreshHarnessSessions().catch(() => {});
+    void refreshHarnessMachines().catch(() => {});
   }, [wsReady]);
-
-  const taskBadgeCount = harnessBadge.unread > 0 ? harnessBadge.unread : harnessBadge.waiting;
-  const taskBadgeAmber = harnessBadge.unread === 0 && harnessBadge.waiting > 0;
 
   return (
     <div className={cx("shell")} data-critical="shell">
@@ -145,12 +138,12 @@ export default function ChatScreen() {
           aria-current={tab === "tasks" ? "page" : undefined}
           onClick={() => setState({ tab: "tasks" })}
           data-testid="rail-tasks"
-          title="外部 Harness 任务会话"
+          title="机器通知"
         >
           <TerminalIcon size={20} />
           <span>任务</span>
           {taskBadgeCount > 0 && (
-            <em className={cx(`badge${taskBadgeAmber ? " amber" : ""}`)}>
+            <em className={cx("badge")}>
               {taskBadgeCount > 99 ? "99+" : taskBadgeCount}
             </em>
           )}
@@ -255,7 +248,7 @@ export default function ChatScreen() {
             onActivate={() => {
               dismissToast(t.id);
               if (t.filePath) void revealDownloaded(t.filePath);
-              else if (t.harnessSessionId) openHarnessSession(t.harnessSessionId);
+              else if (t.harnessMachineId) openHarnessMachine(t.harnessMachineId);
               else if (t.convId) openConversation(t.convId);
             }}
             actions={

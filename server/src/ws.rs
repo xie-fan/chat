@@ -252,6 +252,7 @@ pub async fn handle_session(
         }
     }
 
+    crate::api::harness::unbind(&st, uid, conn_id).await;
     for (host_id, run_id) in st.clear_subagent_subscriptions(conn_id) {
         crate::supervisor::relay::notify_host_frame(
             &st,
@@ -483,6 +484,14 @@ async fn on_text(
             try_send_direct(tx, stalled, &WsOut::Pong);
             (Ok(()), ErrorCtx::default())
         }
+        Ok(WsIn::HarnessBind { token_id }) => {
+            crate::api::harness::bind(st, uid, conn_id, token_id).await;
+            (Ok(()), ErrorCtx::default())
+        }
+        Ok(WsIn::HarnessUnbind) => {
+            crate::api::harness::unbind(st, uid, conn_id).await;
+            (Ok(()), ErrorCtx::default())
+        }
         Ok(WsIn::AcpSubscribe { session_id }) => {
             let allowed = crate::acp::authz::require_session_role(
                 &st.pool,
@@ -629,6 +638,12 @@ async fn on_text(
                     conversation_id: Some(conversation_id),
                 },
             )
+        }
+        // 绑定是可选的客户端提示。缺失或格式错误的机器 ID 也应保留原绑定。
+        Err(_) if serde_json::from_str::<serde_json::Value>(text)
+            .is_ok_and(|frame| frame["type"] == "harness_bind") =>
+        {
+            return true;
         }
         Err(_) => (
             Err(ws_err("bad_frame", "unrecognized frame")),

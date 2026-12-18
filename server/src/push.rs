@@ -464,13 +464,13 @@ pub fn clear(st: &SharedState, uid: Uuid, conv: Uuid) {
     }
     let st = st.clone();
     tokio::spawn(async move {
-        if let Err(e) = clear_devices(&st, uid, conv).await {
+        if let Err(e) = clear_devices(&st, uid, &[conv.to_string()]).await {
             tracing::warn!(user = %uid, conv = %conv, error = ?e, "push clear failed");
         }
     });
 }
 
-async fn clear_devices(st: &SharedState, uid: Uuid, conv: Uuid) -> AppResult<()> {
+async fn clear_devices(st: &SharedState, uid: Uuid, sequences: &[String]) -> AppResult<()> {
     let s = settings::load(&st.pool).await?;
     if s.push_ntfy_base.is_empty() {
         return Ok(());
@@ -481,26 +481,59 @@ async fn clear_devices(st: &SharedState, uid: Uuid, conv: Uuid) -> AppResult<()>
             .fetch_all(&st.pool)
             .await?;
     for topic in topics {
-        let url = format!("{}/{}/{}/clear", s.push_ntfy_base, topic, conv);
-        if let Err(e) = deliver(&s, client().put(url)).await {
-            tracing::warn!(user = %uid, error = %e, "ntfy clear failed");
+        for sequence in sequences {
+            let url = format!("{}/{}/{}/clear", s.push_ntfy_base, topic, sequence);
+            if let Err(e) = deliver(&s, client().put(url)).await {
+                tracing::warn!(user = %uid, error = %e, "ntfy clear failed");
+            }
         }
     }
     Ok(())
 }
 
-/// 外部 Harness 任务新消息离线推送：复用用户已开启的 ntfy 设备，`sequence_id = session_id`，
-/// 同一任务原地更新，用户打开或回复该任务时调 `push::clear` 自动消通知。
+// 按机器串行投递。已读可能紧跟在通知后面，清除请求必须等在途的发布完成。
+fn enqueue_harness(
+    st: &SharedState,
+    machine: Uuid,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let mut slot = st.harness_push_tasks.entry(machine).or_default();
+    let previous = slot.take();
+    let st = st.clone();
+    *slot = Some(tokio::spawn(async move {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        work.await;
+        st.harness_push_tasks.remove_if(&machine, |_, last| {
+            last.as_ref().is_some_and(|task| task.id() == tokio::task::id())
+        });
+    }));
+}
+
+pub fn clear_harness(st: &SharedState, uid: Uuid, machine: Uuid) {
+    let state = st.clone();
+    enqueue_harness(st, machine, async move {
+        state.push_last.remove(&(uid, machine));
+        let sequences = [machine.to_string(), format!("{machine}-urgent")];
+        if let Err(e) = clear_devices(&state, uid, &sequences).await {
+            tracing::warn!(user = %uid, %machine, error = ?e, "harness push clear failed");
+        }
+    });
+}
+
+/// 普通通知按机器合并；提问和审批单独占用紧急通知位，且不消耗普通合并窗口。
 pub fn schedule_harness(
     st: &SharedState,
     uid: Uuid,
-    session_id: Uuid,
+    machine: Uuid,
     title: String,
     body_preview: String,
     urgent: bool,
 ) {
-    let st = st.clone();
-    tokio::spawn(async move {
+    let state = st.clone();
+    enqueue_harness(st, machine, async move {
+        let st = state;
         let Ok(s) = settings::load(&st.pool).await else {
             return;
         };
@@ -530,24 +563,21 @@ pub fn schedule_harness(
         if topics.is_empty() {
             return;
         }
-        let coalesce = Duration::from_millis(st.push_coalesce_ms.load(Ordering::Relaxed));
-        let now = Instant::now();
-        match st.push_last.entry((uid, session_id)) {
-            Entry::Occupied(mut e) => {
-                if !urgent && now.duration_since(*e.get()) < coalesce {
-                    return;
-                }
-                e.insert(now);
+        let seq_id = if urgent {
+            format!("{machine}-urgent")
+        } else {
+            let window = Duration::from_millis(st.push_coalesce_ms.load(Ordering::Relaxed));
+            let now = Instant::now();
+            if st.push_last.get(&(uid, machine)).is_some_and(|last| now.duration_since(*last) < window) {
+                return;
             }
-            Entry::Vacant(e) => {
-                e.insert(now);
-            }
-        }
-        let seq_id = session_id.to_string();
+            st.push_last.insert((uid, machine), now);
+            machine.to_string()
+        };
         let body = if preview {
             body_preview.chars().take(120).collect::<String>()
         } else if urgent {
-            "远端任务正在等待你的回复".to_string()
+            "远端任务需要你处理".to_string()
         } else {
             "远端任务有新进展".to_string()
         };

@@ -524,20 +524,18 @@ describe("WCAG 2.2 Level AA contrast tokens (the real Critical CSS and module so
     expect(expiredChip?.declarations["opacity"]).toBeUndefined();
   });
 
-  it("meets >= 4.5:1 for .rail-btn .badge.amber", () => {
-    const amberRule = RULES.find(
-      (r) => r.media === null && normalizeSelector(r.selector) === ".rail-btn .badge.amber",
+  it("checks the unread rail badge in each theme and accent", () => {
+    const badge = RULES.find(
+      (r) => r.media === null && normalizeSelector(r.selector) === ".rail-btn .badge",
     );
-    expect(amberRule, "Expected .rail-btn .badge.amber rule in ChatScreen.module.css").toBeDefined();
-    const bg = parseColor(amberRule!.declarations["background"]);
-    const rawFg = amberRule!.declarations["color"];
-    const tokens = computeThemeTokens("light", "indigo");
-    const fg = parseColor(
-      rawFg.startsWith("var(")
-        ? resolveToken(tokens, rawFg.slice(4, -1).trim())
-        : rawFg,
-    );
-    expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    expect(badge?.declarations.background).toBe("var(--accent-bg)");
+    expect(badge?.declarations.color).toBe("var(--on-accent)");
+    for (const [theme, accent] of combinations) {
+      const tokens = computeThemeTokens(theme, accent);
+      const fg = parseColor(resolveToken(tokens, "--on-accent"));
+      const bg = parseColor(resolveToken(tokens, "--accent-bg"));
+      expect(contrastRatio(fg, bg), `${theme}/${accent} unread badge`).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+    }
   });
 
   it("keeps ThemeSetting.tsx accent preview swatches aligned with accessible --accent-bg tokens", () => {

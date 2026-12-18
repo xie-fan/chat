@@ -1500,6 +1500,76 @@ async fn restore_accepts_v52_backup_after_0053_upgrade() {
     assert_eq!(appr_cnt, 0);
 }
 
+#[tokio::test]
+async fn restore_v59_with_multiple_tasks_for_one_harness_machine() {
+    let mut old = sqlx::migrate!("./migrations");
+    old.migrations.to_mut().retain(|m| m.version <= 59);
+    let (_db, base, st, _files_dir) = spawn_backup_env_with_migrations("v59", old).await;
+    let admin = register(&base, &format!("v59adm_{}", uniq())).await;
+    let uid = uuid::Uuid::parse_str(&admin.id).unwrap();
+    let token: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO harness_tokens (user_id, name, token) VALUES ($1, 'pc', 'ch_harn_old')
+         RETURNING id",
+    )
+    .bind(uid)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH tasks AS (
+             INSERT INTO harness_sessions (user_id, token_id, machine_name, project_name, session_name)
+             SELECT $1, $2, 'pc', 'old', title FROM (VALUES ('one'), ('two')) t(title)
+             RETURNING id
+         )
+         INSERT INTO harness_messages (session_id, seq, sender, content)
+         SELECT id, 1, 'harness', 'legacy' FROM tasks",
+    )
+    .bind(uid)
+    .bind(token)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO harness_settings (user_id, auto_cleanup_days) VALUES ($1, 3)")
+        .bind(uid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let name = create_and_wait_backup(&base, &admin.access).await;
+    let backup = download_backup(&base, &admin.access, &name).await;
+    sqlx::migrate!("./migrations").run(&st.pool).await.unwrap();
+
+    // 两条旧任务都保留，部分唯一索引只允许一个新频道。
+    let insert = "INSERT INTO harness_sessions
+                      (user_id, token_id, machine_name, project_name, session_name, is_machine_channel)
+                  VALUES ($1, $2, 'pc', '', '', true) ON CONFLICT DO NOTHING";
+    for expected in [1, 0] {
+        let result = sqlx::query(insert)
+            .bind(uid)
+            .bind(token)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(result.rows_affected(), expected);
+    }
+    let restored = restore_upload(&base, &admin.access, backup, Some("RESTORE")).await;
+    assert_eq!(restored.status(), 200, "{}", restored.text().await.unwrap());
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE NOT s.is_machine_channel
+                AND t.send_policy = 'auto' AND cfg.auto_cleanup_days = 3
+                AND cfg.present_token_id IS NULL AND cfg.present_updated_at IS NULL
+                AND m.content = 'legacy' AND m.kind = 'done' AND m.harness_name = ''
+                AND m.project_name = '' AND m.task_title = '')
+           FROM harness_sessions s JOIN harness_tokens t ON t.id = s.token_id
+           JOIN harness_settings cfg ON cfg.user_id = s.user_id
+           LEFT JOIN harness_messages m ON m.session_id = s.id WHERE s.token_id = $1",
+    )
+    .bind(token)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 2));
+}
+
 /// 从 0053 或更早的备份（messages.csv 缺 record_preview 列）恢复后，
 /// 历史 chat_record 消息的 record_preview 应在恢复事务内从 record 回填，
 /// 消息列表、会话列表最后一条预览与 /record 均保持完整一致。

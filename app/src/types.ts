@@ -1386,22 +1386,17 @@ export interface BootstrapResult {
   degraded?: BootstrapOptionalSection[];
 }
 
-// ---------- Ephemeral Harness Sessions (v0.15.0) ----------
-export type HarnessSessionStatus = "running" | "waiting" | "done";
+// Harness 机器通知
+export type HarnessPolicy = "auto" | "always" | "muted";
+export type HarnessKind = "done" | "question" | "approval";
 
-export interface HarnessTokenView {
-  id: string;
-  name: string;
-  token: string;
-  created_at: string;
-  last_used_at: string | null;
-  active_sessions: number;
-  waiting_sessions: number;
+export interface HarnessPresence {
+  present_token_id: string | null;
+  present_updated_at: string | null;
 }
 
-export interface HarnessSettingsView {
+export interface HarnessSettingsView extends HarnessPresence {
   auto_cleanup_days: number;
-  done_sessions: number;
 }
 
 export interface HarnessAttachmentView {
@@ -1411,30 +1406,48 @@ export interface HarnessAttachmentView {
   size: number;
 }
 
-export interface HarnessSessionView {
+export interface HarnessMachineView {
   id: string;
-  machine_name: string;
-  harness_name: string;
-  project_name: string;
-  session_name: string;
-  session_key: string | null;
-  status: HarnessSessionStatus;
-  last_seq: number;
-  user_read_seq: number;
-  unread_count: number;
+  name: string;
+  send_policy: HarnessPolicy;
+  online: boolean;
+  is_present: boolean;
+  last_used_at: string | null;
+  last_message_at: string | null;
   last_message_preview: string;
-  last_message_at: string;
-  completed_at: string | null;
+  last_message_kind: HarnessKind | null;
+  unread_count: number;
+  message_count: number;
   created_at: string;
-  updated_at: string;
 }
 
 export interface HarnessMessageView {
   id: string;
-  session_id: string;
+  machine_id: string;
   seq: number;
-  sender: "harness" | "user";
+  kind: HarnessKind;
+  harness_name: string;
+  project_name: string;
+  task_title: string;
   content: string;
-  attachment?: HarnessAttachmentView | null;
+  attachment?: HarnessAttachmentView;
   created_at: string;
+}
+
+export interface LocalBinding {
+  enabled: boolean;
+  machine_id: string;
+  machine_name: string;
+  auto_present_on_focus: boolean;
+  auto_away_on_lock: boolean;
+}
+
+export interface LocalMcpState {
+  account: { server_url: string; user_id: string } | null;
+  hostname: string;
+  port: number;
+  local_secret: string;
+  running: boolean;
+  error: string | null;
+  binding: LocalBinding | null;
 }

@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Window, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static TRAY_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
+static BOUND: AtomicBool = AtomicBool::new(false);
+static PRESENT: AtomicBool = AtomicBool::new(false);
+static AWAY: AtomicBool = AtomicBool::new(true);
 #[cfg(target_os = "linux")]
 static RAISE_ON_NOTIFICATION_FOCUS: AtomicBool = AtomicBool::new(false);
 
@@ -43,22 +46,79 @@ pub fn install(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     install_standard(app)
 }
 
+struct PresenceItems(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>);
+
+fn here_label() -> &'static str {
+    if PRESENT.load(Ordering::Relaxed) {
+        "当前在场：本机"
+    } else {
+        "切换到本机"
+    }
+}
+
+fn away_label() -> &'static str {
+    if AWAY.load(Ordering::Relaxed) {
+        "当前外出（全部接收）"
+    } else {
+        "切换为外出（全部接收）"
+    }
+}
+
+pub fn set_presence(app: &AppHandle, enabled: bool, present: bool, away: bool) {
+    BOUND.store(enabled, Ordering::Relaxed);
+    PRESENT.store(present, Ordering::Relaxed);
+    AWAY.store(away, Ordering::Relaxed);
+    if let Some(items) = app.try_state::<PresenceItems>() {
+        let _ = items.0.set_text(here_label());
+        let _ = items.0.set_enabled(enabled && !present);
+        let _ = items.1.set_text(away_label());
+        let _ = items.1.set_enabled(enabled && !away);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(tray) = app.try_state::<ksni::Handle<LinuxTray>>() {
+                let _ = tray.update(|_| ()).await;
+            }
+        });
+    }
+}
+
+fn here(app: &AppHandle) {
+    let _ = app.emit("harness:presence", "here");
+}
+
+fn away(app: &AppHandle) {
+    let _ = app.emit("harness:presence", "away");
+}
+
+fn tray_reveal(app: &AppHandle) {
+    reveal(app);
+    let _ = app.emit("harness:window", "tray");
+}
+
 fn install_standard(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>).map_err(box_err)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>).map_err(box_err)?;
-    let menu = Menu::with_items(app, &[&show, &quit]).map_err(box_err)?;
+    let local = MenuItem::with_id(app, "here", here_label(), false, None::<&str>).map_err(box_err)?;
+    let outside = MenuItem::with_id(app, "away", away_label(), false, None::<&str>).map_err(box_err)?;
+    let menu = Menu::with_items(app, &[&show, &local, &outside, &quit]).map_err(box_err)?;
+    app.manage(PresenceItems(local, outside));
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Chat")
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "linux"))
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => reveal(app),
+            "show" => tray_reveal(app),
+            "here" => here(app),
+            "away" => away(app),
             "quit" => request_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if click_shows_window(&event) {
-                reveal(tray.app_handle());
+                tray_reveal(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon() {
@@ -175,7 +235,7 @@ impl ksni::Tray for LinuxTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.on_main(reveal);
+        self.on_main(tray_reveal);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -183,7 +243,21 @@ impl ksni::Tray for LinuxTray {
         vec![
             StandardItem {
                 label: "显示窗口".into(),
-                activate: Box::new(|tray: &mut Self| tray.on_main(reveal)),
+                activate: Box::new(|tray: &mut Self| tray.on_main(tray_reveal)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: here_label().into(),
+                enabled: BOUND.load(Ordering::Relaxed) && !PRESENT.load(Ordering::Relaxed),
+                activate: Box::new(|tray: &mut Self| tray.on_main(here)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: away_label().into(),
+                enabled: BOUND.load(Ordering::Relaxed) && !AWAY.load(Ordering::Relaxed),
+                activate: Box::new(|tray: &mut Self| tray.on_main(away)),
                 ..Default::default()
             }
             .into(),
@@ -200,6 +274,7 @@ impl ksni::Tray for LinuxTray {
 /// QUITTING 让随后的 CloseRequested 真正关掉窗口，并先关闭宿主常驻热进程与子代理。
 fn request_quit(app: &AppHandle) {
     if !QUITTING.swap(true, Ordering::SeqCst) {
+        tauri::async_runtime::block_on(crate::local_mcp::shutdown(app));
         if let Some(st) = app.try_state::<crate::acp_host::AcpHostState>() {
             st.shutdown_sync();
         }
@@ -208,6 +283,11 @@ fn request_quit(app: &AppHandle) {
 }
 
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
+    if window.label() == "main" {
+        if let WindowEvent::Focused(focused) = event {
+            let _ = window.emit("harness:window", if *focused { "focus" } else { "blur" });
+        }
+    }
     #[cfg(target_os = "linux")]
     if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
         let _ = window.request_user_attention(None);
@@ -224,6 +304,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         return;
     }
     api.prevent_close();
+    let _ = window.emit("harness:window", "blur");
     #[cfg(target_os = "linux")]
     RAISE_ON_NOTIFICATION_FOCUS.store(false, Ordering::Relaxed);
     let _ = window.hide();

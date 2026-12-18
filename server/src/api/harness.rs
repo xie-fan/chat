@@ -1,120 +1,67 @@
-//! First-class ephemeral Harness sessions (zero persistent Bot accounts).
-//!
-//! - Users issue named machine access tokens (`harness_tokens`, prefix `ch_harn_`).
-//! - External harnesses call `/v1/harness/ext/*` or `/v1/harness/mcp` to create isolated sessions
-//!   tagged with `(machine_name, harness_name, project_name, session_name)`, send progress/files,
-//!   and wait on per-session `delivered_seq` cursors with zero cross-talk.
-//! - Users reply directly from Desktop / Web / Mobile in the flat reverse-chronological「任务」tab,
-//!   immediately waking waiting remote harnesses via `st.harness_wake`, and clean up finished tasks
-//!   in one click or automatically via `auto_cleanup_days`.
+//! 每台机器共享一个只读通知频道。预检和正式发送使用同一套在场规则，
+//! 正式发送在用户锁内重新读取策略和在场机器，跳过时不创建频道。
 
 use super::*;
 use rand_core::{OsRng, RngCore};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const MAX_TOKENS_PER_USER: i64 = 50;
-const MAX_SESSIONS_PER_USER: i64 = 200;
-const WAIT_MAX_SECS: u64 = 50;
 const MAX_CONTENT_CHARS: usize = 16_000;
 
-#[derive(Debug, Clone)]
-pub(crate) struct HarnessTokenAuth {
-    pub token_id: Uuid,
-    pub user_id: Uuid,
-    pub machine_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-pub struct HarnessTokenView {
-    pub id: Uuid,
-    pub name: String,
-    pub token: String,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub active_sessions: i64,
-    pub waiting_sessions: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HarnessSettingsView {
-    pub auto_cleanup_days: i32,
-    pub done_sessions: i64,
-}
-
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-pub struct HarnessSessionView {
-    pub id: Uuid,
-    pub machine_name: String,
-    pub harness_name: String,
-    pub project_name: String,
-    pub session_name: String,
-    pub session_key: Option<String>,
-    pub status: String,
-    pub last_seq: i64,
-    pub user_read_seq: i64,
-    pub unread_count: i64,
-    pub last_message_preview: String,
-    pub last_message_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HarnessAttachmentView {
-    pub id: Uuid,
-    pub file_name: String,
-    pub mime: String,
-    pub size: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HarnessMessageView {
-    pub id: Uuid,
-    pub session_id: Uuid,
-    pub seq: i64,
-    pub sender: String, // "harness" | "user"
-    pub content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment: Option<HarnessAttachmentView>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(sqlx::FromRow)]
-struct HarnessMessageRow {
+#[derive(Serialize, sqlx::FromRow)]
+pub(super) struct HarnessMachineView {
     id: Uuid,
-    session_id: Uuid,
-    seq: i64,
-    sender: String,
-    content: String,
+    name: String,
+    send_policy: String,
+    #[sqlx(skip)]
+    online: bool,
+    is_present: bool,
+    last_used_at: Option<DateTime<Utc>>,
+    last_message_at: Option<DateTime<Utc>>,
+    last_message_preview: String,
+    last_message_kind: Option<String>,
+    unread_count: i64,
+    message_count: i64,
     created_at: DateTime<Utc>,
-    att_id: Option<Uuid>,
-    att_name: Option<String>,
-    att_mime: Option<String>,
-    att_size: Option<i64>,
 }
 
-impl HarnessMessageRow {
-    fn into_view(self) -> HarnessMessageView {
-        let attachment = self.att_id.map(|id| HarnessAttachmentView {
-            id,
-            file_name: self.att_name.unwrap_or_else(|| "file".into()),
-            mime: self
-                .att_mime
-                .unwrap_or_else(|| "application/octet-stream".into()),
-            size: self.att_size.unwrap_or(0),
-        });
-        HarnessMessageView {
-            id: self.id,
-            session_id: self.session_id,
-            seq: self.seq,
-            sender: self.sender,
-            content: self.content,
-            attachment,
-            created_at: self.created_at,
-        }
-    }
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub(super) struct HarnessAttachmentView {
+    id: Uuid,
+    file_name: String,
+    mime: String,
+    size: i64,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub(super) struct HarnessMessageView {
+    id: Uuid,
+    machine_id: Uuid,
+    seq: i64,
+    kind: String,
+    harness_name: String,
+    project_name: String,
+    task_title: String,
+    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment: Option<sqlx::types::Json<HarnessAttachmentView>>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub(super) struct Presence {
+    present_token_id: Option<Uuid>,
+    present_updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub(super) struct HarnessSettingsView {
+    auto_cleanup_days: i32,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    presence: Presence,
 }
 
 fn new_harness_token() -> String {
@@ -160,657 +107,196 @@ fn broadcast_harness_event(st: &SharedState, uid: Uuid, event: &str, data: Value
     st.send_to_users(&[uid], &payload);
 }
 
-pub(crate) async fn require_harness_token(
-    st: &SharedState,
-    headers: &HeaderMap,
-) -> AppResult<HarnessTokenAuth> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::unauthorized("缺少 Harness 访问令牌"))?;
-
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, Option<DateTime<Utc>>)>(
-        "SELECT t.id, t.user_id, t.name, u.disabled_at
-           FROM harness_tokens t
-           JOIN users u ON u.id = t.user_id
-          WHERE t.token = $1",
-    )
-    .bind(token)
-    .fetch_optional(&st.pool)
-    .await?
-    .ok_or_else(|| AppError::unauthorized("无效的 Harness 访问令牌"))?;
-
-    if row.3.is_some() {
-        return Err(AppError::forbidden("账号已禁用"));
-    }
-
-    let _ = sqlx::query("UPDATE harness_tokens SET last_used_at = now() WHERE id = $1")
-        .bind(row.0)
-        .execute(&st.pool)
-        .await;
-
-    Ok(HarnessTokenAuth {
-        token_id: row.0,
-        user_id: row.1,
-        machine_name: row.2,
-    })
+fn broadcast_machine(st: &SharedState, uid: Uuid, machine: &HarnessMachineView) {
+    broadcast_harness_event(st, uid, "machine_upserted", json!({ "machine": machine }));
 }
 
-async fn load_session_view(
-    pool: &PgPool,
-    session_id: Uuid,
-    user_id: Uuid,
-) -> AppResult<HarnessSessionView> {
-    sqlx::query_as::<_, HarnessSessionView>(
-        "SELECT id, machine_name, harness_name, project_name, session_name, session_key,
-                status, last_seq, user_read_seq,
-                GREATEST(0, last_seq - user_read_seq) AS unread_count,
-                last_message_preview, last_message_at, completed_at, created_at, updated_at
-           FROM harness_sessions
-          WHERE id = $1 AND user_id = $2",
-    )
-    .bind(session_id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::not_found("任务会话不存在"))
+fn broadcast_presence(st: &SharedState, uid: Uuid, presence: &Presence) {
+    broadcast_harness_event(st, uid, "presence_updated", json!(presence));
 }
 
-// =========================================================================
-// Shared Core Operations (used by both REST /ext/* and MCP /v1/harness/mcp)
-// =========================================================================
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct CreateSessionReq {
-    pub project: String,
-    pub name: String,
-    #[serde(default)]
-    pub harness: Option<String>,
-    #[serde(default)]
-    pub session_key: Option<String>,
-    #[serde(default)]
-    pub initial_message: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct CreateSessionRes {
-    pub session_id: Uuid,
-    pub machine: String,
-    pub harness: String,
-    pub project: String,
-    pub name: String,
-    pub status: String,
-    pub reused: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub initial_message: Option<HarnessMessageView>,
-}
-
-pub(crate) async fn create_or_reuse_session(
-    st: &SharedState,
-    auth: &HarnessTokenAuth,
-    req: CreateSessionReq,
-) -> AppResult<CreateSessionRes> {
-    let project = sanitize_label(&req.project, "project", 80, true)?;
-    let name = sanitize_label(&req.name, "name", 120, true)?;
-    let harness = sanitize_label(req.harness.as_deref().unwrap_or(""), "harness", 60, false)?;
-    let session_key = match req.session_key.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => Some(sanitize_label(s, "session_key", 120, true)?),
-        _ => None,
-    };
-
-    let mut reused = false;
-    let session_id: Uuid = if let Some(ref sk) = session_key {
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM harness_sessions
-              WHERE user_id = $1 AND project_name = $2 AND session_key = $3",
-        )
-        .bind(auth.user_id)
-        .bind(&project)
-        .bind(sk)
-        .fetch_optional(&st.pool)
-        .await?;
-
-        if let Some(id) = existing {
-            reused = true;
-            sqlx::query(
-                "UPDATE harness_sessions
-                    SET session_name = $2,
-                        machine_name = $3,
-                        harness_name = CASE WHEN $4 <> '' THEN $4 ELSE harness_name END,
-                        token_id = $5,
-                        status = CASE WHEN status = 'done' THEN 'running' ELSE status END,
-                        completed_at = CASE WHEN status = 'done' THEN NULL ELSE completed_at END,
-                        updated_at = now()
-                  WHERE id = $1",
-            )
-            .bind(id)
-            .bind(&name)
-            .bind(&auth.machine_name)
-            .bind(&harness)
-            .bind(auth.token_id)
-            .execute(&st.pool)
-            .await?;
-            id
-        } else {
-            insert_new_session(st, auth, &project, &name, &harness, Some(sk.as_str())).await?
-        }
-    } else {
-        insert_new_session(st, auth, &project, &name, &harness, None).await?
-    };
-
-    let mut initial_msg_view = None;
-    if let Some(init_text) = req
-        .initial_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let (msg, _) = insert_harness_message_tx(
-            st,
-            auth.user_id,
-            session_id,
-            "harness",
-            init_text,
-            None,
-            None,
-            None,
-        )
-        .await?;
-        initial_msg_view = Some(msg);
-    }
-
-    let view = load_session_view(&st.pool, session_id, auth.user_id).await?;
-    broadcast_harness_event(st, auth.user_id, "session_upserted", json!({ "session": view }));
-    if let Some(ref m) = initial_msg_view {
-        broadcast_harness_event(
-            st,
-            auth.user_id,
-            "message_created",
-            json!({ "session": view, "message": m }),
-        );
-        let title = format!("{} · {}", view.machine_name, view.session_name);
-        crate::push::schedule_harness(
-            st,
-            auth.user_id,
-            session_id,
-            title,
-            m.content.clone(),
-            false,
-        );
-    }
-
-    Ok(CreateSessionRes {
-        session_id: view.id,
-        machine: view.machine_name,
-        harness: view.harness_name,
-        project: view.project_name,
-        name: view.session_name,
-        status: view.status,
-        reused,
-        initial_message: initial_msg_view,
-    })
-}
-
-async fn insert_new_session(
-    st: &SharedState,
-    auth: &HarnessTokenAuth,
-    project: &str,
-    name: &str,
-    harness: &str,
-    session_key: Option<&str>,
-) -> AppResult<Uuid> {
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM harness_sessions WHERE user_id = $1")
-            .bind(auth.user_id)
-            .fetch_one(&st.pool)
-            .await?;
-    if count >= MAX_SESSIONS_PER_USER {
-        return Err(AppError::bad_request(format!(
-            "当前任务会话数已达上限（{MAX_SESSIONS_PER_USER}），请先在任务页清理已完成会话"
-        )));
-    }
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO harness_sessions
-            (user_id, token_id, machine_name, harness_name, project_name, session_name, session_key, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running')
-         RETURNING id",
-    )
-    .bind(auth.user_id)
-    .bind(auth.token_id)
-    .bind(&auth.machine_name)
-    .bind(harness)
-    .bind(project)
-    .bind(name)
-    .bind(session_key)
-    .fetch_one(&st.pool)
-    .await?;
-    Ok(id)
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ExtSendMessageReq {
-    #[serde(default)]
-    pub content: String,
-    #[serde(default)]
-    pub attachment_id: Option<Uuid>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub wait_timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct ExtSendMessageRes {
-    pub session_id: Uuid,
-    pub status: String,
-    pub message: HarnessMessageView,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wait: Option<WaitRepliesRes>,
-}
-
-pub(crate) async fn send_harness_message(
-    st: &SharedState,
-    auth: &HarnessTokenAuth,
-    session_id: Uuid,
-    req: ExtSendMessageReq,
-) -> AppResult<ExtSendMessageRes> {
-    let content = req.content.trim();
-    if content.is_empty() && req.attachment_id.is_none() {
-        return Err(AppError::bad_request("content 和 attachment_id 不能同时为空"));
-    }
-    if content.chars().count() > MAX_CONTENT_CHARS {
-        return Err(AppError::bad_request(format!(
-            "消息内容不能超过 {MAX_CONTENT_CHARS} 字符"
-        )));
-    }
-    let status_update = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s @ ("running" | "waiting" | "done")) => Some(s),
-        Some(_) => return Err(AppError::bad_request("status 仅支持 running / waiting / done")),
-        None => None,
-    };
-    let name_update = match req.name.as_deref() {
-        Some(n) if !n.trim().is_empty() => Some(sanitize_label(n, "name", 120, true)?),
-        _ => None,
-    };
-
-    let (msg, session) = insert_harness_message_tx(
-        st,
-        auth.user_id,
-        session_id,
-        "harness",
-        content,
-        req.attachment_id,
-        status_update,
-        name_update.as_deref(),
-    )
-    .await?;
-
-    broadcast_harness_event(
-        st,
-        auth.user_id,
-        "message_created",
-        json!({ "session": session, "message": msg }),
-    );
-    let urgent = session.status == "waiting" || req.wait_timeout_secs.unwrap_or(0) > 0;
-    let title = format!("{} · {}", session.machine_name, session.session_name);
-    let preview = if !msg.content.is_empty() {
-        msg.content.clone()
-    } else if let Some(ref a) = msg.attachment {
-        format!("[文件] {}", a.file_name)
-    } else {
-        "新任务消息".into()
-    };
-    crate::push::schedule_harness(st, auth.user_id, session_id, title, preview, urgent);
-
-    let wait = if let Some(secs) = req.wait_timeout_secs {
-        if secs > 0 {
-            Some(wait_user_replies(st, auth, session_id, secs, true).await?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let final_session = load_session_view(&st.pool, session_id, auth.user_id).await?;
-    Ok(ExtSendMessageRes {
-        session_id,
-        status: final_session.status,
-        message: msg,
-        wait,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_harness_message_tx(
-    st: &SharedState,
-    user_id: Uuid,
-    session_id: Uuid,
-    sender: &str,
-    content: &str,
-    attachment_id: Option<Uuid>,
-    status_override: Option<&str>,
-    name_override: Option<&str>,
-) -> AppResult<(HarnessMessageView, HarnessSessionView)> {
-    let mut tx = st.pool.begin().await?;
-    let cur = sqlx::query_as::<_, (i64, String, i64)>(
-        "SELECT last_seq, status, user_read_seq
-           FROM harness_sessions
-          WHERE id = $1 AND user_id = $2
-          FOR UPDATE",
-    )
-    .bind(session_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("任务会话不存在"))?;
-
-    let mut att_view: Option<HarnessAttachmentView> = None;
-    if let Some(aid) = attachment_id {
-        let arow = sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT file_name, mime, size
-               FROM harness_attachments
-              WHERE id = $1 AND session_id = $2 AND user_id = $3",
-        )
-        .bind(aid)
-        .bind(session_id)
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::bad_request("附件不存在或不属于该会话"))?;
-        att_view = Some(HarnessAttachmentView {
-            id: aid,
-            file_name: arow.0,
-            mime: arow.1,
-            size: arow.2,
-        });
-    }
-
-    let next_seq = cur.0 + 1;
-    let (msg_id, created_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO harness_messages (session_id, seq, sender, content, attachment_id)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, created_at",
-    )
-    .bind(session_id)
-    .bind(next_seq)
-    .bind(sender)
-    .bind(content)
-    .bind(attachment_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    let next_status = match status_override {
-        Some(s) => s.to_string(),
-        None if sender == "user" && cur.1 == "waiting" => "running".to_string(),
-        None if sender == "harness" && cur.1 == "done" => "running".to_string(),
-        None => cur.1.clone(),
-    };
-    let next_read_seq = if sender == "user" { next_seq } else { cur.2 };
-    let preview = make_preview(content, att_view.as_ref().map(|a| a.file_name.as_str()));
-
-    sqlx::query(
-        "UPDATE harness_sessions
-            SET last_seq = $2,
-                user_read_seq = $3,
-                status = $4,
-                session_name = COALESCE($5, session_name),
-                last_message_preview = $6,
-                last_message_at = $7,
-                completed_at = CASE WHEN $4 = 'done' THEN COALESCE(completed_at, now()) ELSE NULL END,
-                updated_at = now()
-          WHERE id = $1",
-    )
-    .bind(session_id)
-    .bind(next_seq)
-    .bind(next_read_seq)
-    .bind(&next_status)
-    .bind(name_override)
-    .bind(&preview)
-    .bind(created_at)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    let session = load_session_view(&st.pool, session_id, user_id).await?;
-    let msg = HarnessMessageView {
-        id: msg_id,
-        session_id,
-        seq: next_seq,
-        sender: sender.to_string(),
-        content: content.to_string(),
-        attachment: att_view,
-        created_at,
-    };
-    Ok((msg, session))
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WaitRepliesRes {
-    pub status: String, // "messages" | "timeout"
-    pub session_id: Uuid,
-    pub messages: Vec<HarnessMessageView>,
-}
-
-async fn take_pending_user_messages(
-    st: &SharedState,
-    user_id: Uuid,
-    session_id: Uuid,
-) -> AppResult<Vec<HarnessMessageView>> {
-    let mut tx = st.pool.begin().await?;
-    let cur = sqlx::query_as::<_, (i64, String)>(
-        "SELECT delivered_seq, status
-           FROM harness_sessions
-          WHERE id = $1 AND user_id = $2
-          FOR UPDATE",
-    )
-    .bind(session_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("任务会话不存在"))?;
-
-    let rows = sqlx::query_as::<_, HarnessMessageRow>(
-        "SELECT m.id, m.session_id, m.seq, m.sender, m.content, m.created_at,
-                a.id AS att_id, a.file_name AS att_name, a.mime AS att_mime, a.size AS att_size
-           FROM harness_messages m
-           LEFT JOIN harness_attachments a ON a.id = m.attachment_id
-          WHERE m.session_id = $1 AND m.sender = 'user' AND m.seq > $2
-          ORDER BY m.seq ASC
-          LIMIT 50",
-    )
-    .bind(session_id)
-    .bind(cur.0)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    if rows.is_empty() {
-        tx.rollback().await?;
-        return Ok(Vec::new());
-    }
-    let max_seq = rows.last().map(|r| r.seq).unwrap_or(cur.0);
-    let was_waiting = cur.1 == "waiting";
-    sqlx::query(
-        "UPDATE harness_sessions
-            SET delivered_seq = GREATEST(delivered_seq, $2),
-                status = CASE WHEN status = 'waiting' THEN 'running' ELSE status END,
-                updated_at = now()
-          WHERE id = $1",
-    )
-    .bind(session_id)
-    .bind(max_seq)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    if was_waiting {
-        if let Ok(view) = load_session_view(&st.pool, session_id, user_id).await {
-            broadcast_harness_event(st, user_id, "session_upserted", json!({ "session": view }));
-        }
-    }
-
-    Ok(rows.into_iter().map(HarnessMessageRow::into_view).collect())
-}
-
-pub(crate) async fn wait_user_replies(
-    st: &SharedState,
-    auth: &HarnessTokenAuth,
-    session_id: Uuid,
-    timeout_secs: u64,
-    mark_waiting: bool,
-) -> AppResult<WaitRepliesRes> {
-    let wait_secs = timeout_secs.min(WAIT_MAX_SECS);
-    // Verify ownership + check immediate messages first.
-    let immediate = take_pending_user_messages(st, auth.user_id, session_id).await?;
-    if !immediate.is_empty() || wait_secs == 0 {
-        return Ok(WaitRepliesRes {
-            status: if immediate.is_empty() {
-                "timeout".into()
-            } else {
-                "messages".into()
-            },
-            session_id,
-            messages: immediate,
-        });
-    }
-
-    if mark_waiting {
-        let updated = sqlx::query(
-            "UPDATE harness_sessions
-                SET status = 'waiting', completed_at = NULL, updated_at = now()
-              WHERE id = $1 AND user_id = $2 AND status <> 'waiting'",
-        )
-        .bind(session_id)
-        .bind(auth.user_id)
-        .execute(&st.pool)
-        .await?
-        .rows_affected();
-        if updated > 0 {
-            if let Ok(view) = load_session_view(&st.pool, session_id, auth.user_id).await {
-                broadcast_harness_event(
-                    st,
-                    auth.user_id,
-                    "session_upserted",
-                    json!({ "session": view }),
-                );
-            }
-        }
-    }
-
-    let wake = st.harness_wake.entry(session_id).or_default().clone();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
-    let mut restoring = std::pin::pin!(st.maintenance_started.notified());
-    loop {
-        let notified = wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let msgs = take_pending_user_messages(st, auth.user_id, session_id).await?;
-        if !msgs.is_empty() {
-            return Ok(WaitRepliesRes {
-                status: "messages".into(),
-                session_id,
-                messages: msgs,
-            });
-        }
-        tokio::select! {
-            biased;
-            _ = &mut restoring => return Err(AppError::bad_gateway("系统维护中")),
-            res = tokio::time::timeout_at(deadline, notified) => {
-                if res.is_err() {
-                    return Ok(WaitRepliesRes {
-                        status: "timeout".into(),
-                        session_id,
-                        messages: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-}
-
-// =========================================================================
-// User-side JWT Routes (/v1/harness/*)
-// =========================================================================
-
-pub(super) async fn list_tokens(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Vec<HarnessTokenView>>> {
-    let uid = uid_of(&headers, &st).await?;
-    let rows = sqlx::query_as::<_, HarnessTokenView>(
-        "SELECT t.id, t.name, t.token, t.created_at, t.last_used_at,
-                (SELECT COUNT(*) FROM harness_sessions s
-                  WHERE s.token_id = t.id AND s.status <> 'done') AS active_sessions,
-                (SELECT COUNT(*) FROM harness_sessions s
-                  WHERE s.token_id = t.id AND s.status = 'waiting') AS waiting_sessions
-           FROM harness_tokens t
-          WHERE t.user_id = $1
-          ORDER BY t.created_at DESC",
+async fn settings_for(db: &mut PgConnection, uid: Uuid) -> AppResult<HarnessSettingsView> {
+    Ok(sqlx::query_as(
+        "SELECT COALESCE(s.auto_cleanup_days, 7) AS auto_cleanup_days,
+                s.present_token_id, s.present_updated_at
+           FROM users u LEFT JOIN harness_settings s ON s.user_id = u.id
+          WHERE u.id = $1",
     )
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_one(db)
+    .await?)
+}
+
+// 清空或过期后仍保留序号高水位，未读数和最后一条消息只看尚存的行。
+async fn machines(
+    st: &SharedState,
+    db: &mut PgConnection,
+    uid: Uuid,
+    id: Option<Uuid>,
+) -> AppResult<Vec<HarnessMachineView>> {
+    let mut rows = sqlx::query_as::<_, HarnessMachineView>(
+        "SELECT t.id, t.name, t.send_policy, t.created_at, t.last_used_at,
+                COALESCE(cfg.present_token_id = t.id, false) AS is_present,
+                latest.created_at AS last_message_at, latest.kind AS last_message_kind,
+                COALESCE(s.last_message_preview, '') AS last_message_preview,
+                counts.message_count, counts.unread_count
+           FROM harness_tokens t
+           LEFT JOIN harness_settings cfg ON cfg.user_id = t.user_id
+           LEFT JOIN harness_sessions s ON s.user_id = t.user_id
+                AND s.token_id = t.id AND s.is_machine_channel
+           LEFT JOIN LATERAL (
+               SELECT m.created_at, m.kind FROM harness_messages m
+                WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1
+           ) latest ON true
+           CROSS JOIN LATERAL (
+               SELECT count(*) AS message_count,
+                      count(*) FILTER (WHERE m.seq > s.user_read_seq) AS unread_count
+                 FROM harness_messages m WHERE m.session_id = s.id
+           ) counts
+          WHERE t.user_id = $1 AND ($2::uuid IS NULL OR t.id = $2)
+          ORDER BY last_message_at DESC NULLS LAST, t.created_at DESC",
+    )
+    .bind(uid)
+    .bind(id)
+    .fetch_all(db)
     .await?;
-    Ok(Json(rows))
+    for row in &mut rows {
+        row.online = st.harness_machine_conns.contains_key(&row.id);
+    }
+    Ok(rows)
+}
+
+async fn machine(
+    st: &SharedState,
+    db: &mut PgConnection,
+    uid: Uuid,
+    id: Uuid,
+) -> AppResult<HarnessMachineView> {
+    machines(st, db, uid, Some(id))
+        .await?
+        .pop()
+        .ok_or_else(|| AppError::not_found("机器不存在"))
+}
+
+async fn owns_machine(db: &mut PgConnection, uid: Uuid, id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM harness_tokens WHERE user_id = $1 AND id = $2)",
+    )
+    .bind(uid)
+    .bind(id)
+    .fetch_one(db)
+    .await?)
+}
+
+#[derive(Serialize)]
+pub(super) struct MachineList {
+    #[serde(flatten)]
+    settings: HarnessSettingsView,
+    machines: Vec<HarnessMachineView>,
+}
+
+pub(super) async fn list_machines(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<MachineList>> {
+    let uid = uid_of(&headers, &st).await?;
+    let _guard = st.lock_harness(uid).await;
+    let mut db = st.pool.acquire().await?;
+    Ok(Json(MachineList {
+        settings: settings_for(&mut db, uid).await?,
+        machines: machines(&st, &mut db, uid, None).await?,
+    }))
 }
 
 #[derive(Deserialize)]
-pub(super) struct CreateTokenReq {
+pub(super) struct CreateMachineReq {
     name: String,
 }
 
-pub(super) async fn create_token(
+pub(super) async fn create_machine(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Json(req): Json<CreateTokenReq>,
-) -> AppResult<(StatusCode, Json<HarnessTokenView>)> {
+    Json(req): Json<CreateMachineReq>,
+) -> AppResult<(StatusCode, Json<Value>)> {
     let uid = uid_of(&headers, &st).await?;
     let name = sanitize_label(&req.name, "机器名称", 60, true)?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM harness_tokens WHERE user_id = $1")
-        .bind(uid)
-        .fetch_one(&st.pool)
-        .await?;
-    if count >= MAX_TOKENS_PER_USER {
-        return Err(AppError::bad_request(format!(
-            "最多创建 {MAX_TOKENS_PER_USER} 个接入令牌"
-        )));
-    }
+    let _guard = st.lock_harness(uid).await;
+    let mut tx = st.pool.begin().await?;
     let token = new_harness_token();
-    let row = sqlx::query_as::<_, HarnessTokenView>(
+    let id = sqlx::query_scalar(
         "INSERT INTO harness_tokens (user_id, name, token)
-         VALUES ($1, $2, $3)
-         RETURNING id, name, token, created_at, last_used_at,
-                   0::bigint AS active_sessions, 0::bigint AS waiting_sessions",
+         SELECT $1, $2, $3 WHERE (SELECT count(*) FROM harness_tokens WHERE user_id = $1) < $4
+         RETURNING id",
     )
     .bind(uid)
-    .bind(&name)
+    .bind(name)
     .bind(&token)
-    .fetch_one(&st.pool)
-    .await?;
-    Ok((StatusCode::CREATED, Json(row)))
+    .bind(MAX_TOKENS_PER_USER)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::bad_request(format!("最多注册 {MAX_TOKENS_PER_USER} 台机器")))?;
+    let view = machine(&st, &mut tx, uid, id).await?;
+    tx.commit().await?;
+    broadcast_machine(&st, uid, &view);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "machine": view, "token": token })),
+    ))
 }
 
-pub(super) async fn delete_token(
+#[derive(Deserialize)]
+pub(super) struct PatchMachineReq {
+    name: Option<String>,
+    send_policy: Option<String>,
+}
+
+pub(super) async fn patch_machine(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> AppResult<StatusCode> {
+    Json(req): Json<PatchMachineReq>,
+) -> AppResult<Json<HarnessMachineView>> {
     let uid = uid_of(&headers, &st).await?;
-    let affected = sqlx::query("DELETE FROM harness_tokens WHERE id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(uid)
-        .execute(&st.pool)
-        .await?
-        .rows_affected();
-    if affected == 0 {
-        return Err(AppError::not_found("令牌不存在"));
+    let name = req
+        .name
+        .as_deref()
+        .map(|n| sanitize_label(n, "机器名称", 60, true))
+        .transpose()?;
+    if !matches!(
+        req.send_policy.as_deref(),
+        None | Some("auto" | "always" | "muted")
+    ) {
+        return Err(AppError::bad_request(
+            "send_policy 仅支持 auto / always / muted",
+        ));
     }
-    Ok(StatusCode::NO_CONTENT)
+    let _guard = st.lock_harness(uid).await;
+    let mut tx = st.pool.begin().await?;
+    sqlx::query(
+        "UPDATE harness_tokens SET name = COALESCE($3, name), send_policy = COALESCE($4, send_policy)
+          WHERE user_id = $1 AND id = $2 RETURNING id",
+    )
+    .bind(uid)
+    .bind(id)
+    .bind(&name)
+    .bind(req.send_policy)
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(name) = name {
+        sqlx::query(
+            "UPDATE harness_sessions SET machine_name = $3, updated_at = now()
+              WHERE user_id = $1 AND token_id = $2 AND is_machine_channel",
+        )
+        .bind(uid)
+        .bind(id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let view = machine(&st, &mut tx, uid, id).await?;
+    tx.commit().await?;
+    broadcast_machine(&st, uid, &view);
+    Ok(Json(view))
 }
 
 pub(super) async fn get_settings(
@@ -818,23 +304,8 @@ pub(super) async fn get_settings(
     headers: HeaderMap,
 ) -> AppResult<Json<HarnessSettingsView>> {
     let uid = uid_of(&headers, &st).await?;
-    let days: i32 = sqlx::query_scalar(
-        "SELECT auto_cleanup_days FROM harness_settings WHERE user_id = $1",
-    )
-    .bind(uid)
-    .fetch_optional(&st.pool)
-    .await?
-    .unwrap_or(7);
-    let done_sessions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM harness_sessions WHERE user_id = $1 AND status = 'done'",
-    )
-    .bind(uid)
-    .fetch_one(&st.pool)
-    .await?;
-    Ok(Json(HarnessSettingsView {
-        auto_cleanup_days: days,
-        done_sessions,
-    }))
+    let mut db = st.pool.acquire().await?;
+    Ok(Json(settings_for(&mut db, uid).await?))
 }
 
 #[derive(Deserialize)]
@@ -853,47 +324,102 @@ pub(super) async fn put_settings(
             "auto_cleanup_days 仅支持 0（手动）/ 3 / 7 / 30",
         ));
     }
-    sqlx::query(
-        "INSERT INTO harness_settings (user_id, auto_cleanup_days, updated_at)
-         VALUES ($1, $2, now())
-         ON CONFLICT (user_id) DO UPDATE SET auto_cleanup_days = $2, updated_at = now()",
+    let row = sqlx::query_as(
+        "INSERT INTO harness_settings (user_id, auto_cleanup_days) VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE SET auto_cleanup_days = $2, updated_at = now()
+         RETURNING auto_cleanup_days, present_token_id, present_updated_at",
     )
     .bind(uid)
     .bind(req.auto_cleanup_days)
-    .execute(&st.pool)
-    .await?;
-    let done_sessions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM harness_sessions WHERE user_id = $1 AND status = 'done'",
-    )
-    .bind(uid)
     .fetch_one(&st.pool)
     .await?;
-    Ok(Json(HarnessSettingsView {
-        auto_cleanup_days: req.auto_cleanup_days,
-        done_sessions,
-    }))
+    Ok(Json(row))
 }
 
-pub(super) async fn list_sessions(
+#[derive(Deserialize)]
+pub(super) struct PresenceReq {
+    token_id: Option<Uuid>,
+}
+
+pub(super) async fn put_presence(
     State(st): State<SharedState>,
     headers: HeaderMap,
-) -> AppResult<Json<Vec<HarnessSessionView>>> {
+    Json(req): Json<PresenceReq>,
+) -> AppResult<Json<Presence>> {
     let uid = uid_of(&headers, &st).await?;
-    let rows = sqlx::query_as::<_, HarnessSessionView>(
-        "SELECT id, machine_name, harness_name, project_name, session_name, session_key,
-                status, last_seq, user_read_seq,
-                GREATEST(0, last_seq - user_read_seq) AS unread_count,
-                last_message_preview, last_message_at, completed_at, created_at, updated_at
-           FROM harness_sessions
-          WHERE user_id = $1
-          ORDER BY last_message_at DESC, created_at DESC
-          LIMIT 200",
+    let _guard = st.lock_harness(uid).await;
+    let mut tx = st.pool.begin().await?;
+    if let Some(id) = req.token_id {
+        if !owns_machine(&mut tx, uid, id).await? {
+            return Err(AppError::not_found("机器不存在"));
+        }
+    }
+    let presence = sqlx::query_as(
+        "INSERT INTO harness_settings (user_id, present_token_id, present_updated_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (user_id) DO UPDATE
+            SET present_token_id = $2, present_updated_at = now(), updated_at = now()
+         RETURNING present_token_id, present_updated_at",
     )
     .bind(uid)
-    .fetch_all(&st.pool)
+    .bind(req.token_id)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(Json(rows))
+    tx.commit().await?;
+    broadcast_presence(&st, uid, &presence);
+    Ok(Json(presence))
 }
+
+async fn cas_away(db: &mut PgConnection, uid: Uuid, id: Uuid) -> AppResult<Option<Presence>> {
+    Ok(sqlx::query_as(
+        "UPDATE harness_settings
+            SET present_token_id = NULL, present_updated_at = now(), updated_at = now()
+          WHERE user_id = $1 AND present_token_id = $2
+          RETURNING present_token_id, present_updated_at",
+    )
+    .bind(uid)
+    .bind(id)
+    .fetch_optional(db)
+    .await?)
+}
+
+#[derive(Deserialize)]
+pub(super) struct AwayReq {
+    token_id: Uuid,
+}
+
+#[derive(Serialize)]
+pub(super) struct AwayResult {
+    cleared: bool,
+    #[serde(flatten)]
+    presence: Presence,
+}
+
+async fn away(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<Json<AwayResult>> {
+    let _guard = st.lock_harness(uid).await;
+    let mut db = st.pool.acquire().await?;
+    let changed = cas_away(&mut db, uid, id).await?;
+    let cleared = changed.is_some();
+    let presence = match changed {
+        Some(presence) => {
+            broadcast_presence(st, uid, &presence);
+            presence
+        }
+        None => settings_for(&mut db, uid).await?.presence,
+    };
+    Ok(Json(AwayResult { cleared, presence }))
+}
+
+pub(super) async fn presence_away(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<AwayReq>,
+) -> AppResult<Json<AwayResult>> {
+    let uid = uid_of(&headers, &st).await?;
+    away(&st, uid, req.token_id).await
+}
+
+// 用户读取通知及清理频道
 
 #[derive(Deserialize)]
 pub(super) struct ListMessagesQuery {
@@ -902,355 +428,497 @@ pub(super) struct ListMessagesQuery {
     limit: Option<i64>,
 }
 
-pub(super) async fn list_session_messages(
+pub(super) async fn list_messages(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(q): Query<ListMessagesQuery>,
 ) -> AppResult<Json<Vec<HarnessMessageView>>> {
     let uid = uid_of(&headers, &st).await?;
-    let _ = load_session_view(&st.pool, id, uid).await?;
-    let limit = q.limit.unwrap_or(100).clamp(1, 200);
-    let rows = if let Some(after) = q.after_seq {
-        sqlx::query_as::<_, HarnessMessageRow>(
-            "SELECT m.id, m.session_id, m.seq, m.sender, m.content, m.created_at,
-                    a.id AS att_id, a.file_name AS att_name, a.mime AS att_mime, a.size AS att_size
-               FROM harness_messages m
-               LEFT JOIN harness_attachments a ON a.id = m.attachment_id
-              WHERE m.session_id = $1 AND m.seq > $2
-              ORDER BY m.seq ASC
-              LIMIT $3",
-        )
-        .bind(id)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&st.pool)
-        .await?
-    } else if let Some(before) = q.before_seq {
-        let mut r = sqlx::query_as::<_, HarnessMessageRow>(
-            "SELECT m.id, m.session_id, m.seq, m.sender, m.content, m.created_at,
-                    a.id AS att_id, a.file_name AS att_name, a.mime AS att_mime, a.size AS att_size
-               FROM harness_messages m
-               LEFT JOIN harness_attachments a ON a.id = m.attachment_id
-              WHERE m.session_id = $1 AND m.seq < $2
-              ORDER BY m.seq DESC
-              LIMIT $3",
-        )
-        .bind(id)
-        .bind(before)
-        .bind(limit)
-        .fetch_all(&st.pool)
-        .await?;
-        r.reverse();
-        r
-    } else {
-        let mut r = sqlx::query_as::<_, HarnessMessageRow>(
-            "SELECT m.id, m.session_id, m.seq, m.sender, m.content, m.created_at,
-                    a.id AS att_id, a.file_name AS att_name, a.mime AS att_mime, a.size AS att_size
-               FROM harness_messages m
-               LEFT JOIN harness_attachments a ON a.id = m.attachment_id
-              WHERE m.session_id = $1
-              ORDER BY m.seq DESC
-              LIMIT $2",
-        )
-        .bind(id)
-        .bind(limit)
-        .fetch_all(&st.pool)
-        .await?;
-        r.reverse();
-        r
-    };
-    Ok(Json(
-        rows.into_iter().map(HarnessMessageRow::into_view).collect(),
+    let mut db = st.pool.acquire().await?;
+    if !owns_machine(&mut db, uid, id).await? {
+        return Err(AppError::not_found("机器不存在"));
+    }
+    let order = if q.after_seq.is_some() { "ASC" } else { "DESC" };
+    let mut rows = sqlx::query_as::<_, HarnessMessageView>(&format!(
+        "SELECT m.id, s.token_id AS machine_id, m.seq, m.kind, m.harness_name,
+                m.project_name, m.task_title, m.content, m.created_at,
+                CASE WHEN a.id IS NOT NULL THEN jsonb_build_object(
+                    'id', a.id, 'file_name', a.file_name, 'mime', a.mime, 'size', a.size)
+                END AS attachment
+           FROM harness_sessions s JOIN harness_messages m ON m.session_id = s.id
+           LEFT JOIN harness_attachments a ON a.id = m.attachment_id AND a.session_id = s.id
+          WHERE s.user_id = $1 AND s.token_id = $2 AND s.is_machine_channel
+            AND ($3::bigint IS NULL OR m.seq < $3)
+            AND ($4::bigint IS NULL OR m.seq > $4)
+          ORDER BY m.seq {order} LIMIT $5"
     ))
-}
-
-#[derive(Deserialize)]
-pub(super) struct UserSendMessageReq {
-    #[serde(default)]
-    content: String,
-    #[serde(default)]
-    attachment_id: Option<Uuid>,
-}
-
-pub(super) async fn post_user_message(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UserSendMessageReq>,
-) -> AppResult<Json<Value>> {
-    let uid = uid_of(&headers, &st).await?;
-    let content = req.content.trim();
-    if content.is_empty() && req.attachment_id.is_none() {
-        return Err(AppError::bad_request("消息内容和附件不能同时为空"));
-    }
-    if content.chars().count() > MAX_CONTENT_CHARS {
-        return Err(AppError::bad_request(format!(
-            "消息内容不能超过 {MAX_CONTENT_CHARS} 字符"
-        )));
-    }
-    let (msg, session) =
-        insert_harness_message_tx(&st, uid, id, "user", content, req.attachment_id, None, None)
-            .await?;
-
-    // Clear phone push notification and wake any waiting remote harness immediately.
-    crate::push::clear(&st, uid, id);
-    if let Some(w) = st.harness_wake.get(&id) {
-        w.notify_waiters();
-    }
-    broadcast_harness_event(
-        &st,
-        uid,
-        "message_created",
-        json!({ "session": session, "message": msg }),
-    );
-    Ok(Json(json!({ "session": session, "message": msg })))
-}
-
-pub(super) async fn mark_session_read(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> AppResult<Json<HarnessSessionView>> {
-    let uid = uid_of(&headers, &st).await?;
-    let updated = sqlx::query(
-        "UPDATE harness_sessions
-            SET user_read_seq = last_seq, updated_at = now()
-          WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
     .bind(uid)
-    .execute(&st.pool)
-    .await?
-    .rows_affected();
-    if updated == 0 {
-        return Err(AppError::not_found("任务会话不存在"));
+    .bind(id)
+    .bind(q.before_seq)
+    .bind(q.after_seq)
+    .bind(q.limit.unwrap_or(100).clamp(1, 200))
+    .fetch_all(&mut *db)
+    .await?;
+    if q.after_seq.is_none() {
+        rows.reverse();
     }
-    crate::push::clear(&st, uid, id);
-    let view = load_session_view(&st.pool, id, uid).await?;
-    broadcast_harness_event(&st, uid, "session_upserted", json!({ "session": view }));
-    Ok(Json(view))
+    Ok(Json(rows))
 }
 
-#[derive(Deserialize)]
-pub(super) struct PatchSessionReq {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    session_name: Option<String>,
-}
-
-pub(super) async fn patch_session(
+pub(super) async fn mark_read(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(req): Json<PatchSessionReq>,
-) -> AppResult<Json<HarnessSessionView>> {
+) -> AppResult<Json<HarnessMachineView>> {
     let uid = uid_of(&headers, &st).await?;
-    let status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s @ ("running" | "waiting" | "done")) => Some(s),
-        Some(_) => return Err(AppError::bad_request("无效的状态值")),
-        None => None,
-    };
-    let name = match req.session_name.as_deref() {
-        Some(n) if !n.trim().is_empty() => Some(sanitize_label(n, "session_name", 120, true)?),
-        _ => None,
-    };
-    let affected = sqlx::query(
-        "UPDATE harness_sessions
-            SET status = COALESCE($3, status),
-                session_name = COALESCE($4, session_name),
-                completed_at = CASE
-                    WHEN $3 = 'done' THEN COALESCE(completed_at, now())
-                    WHEN $3 IS NOT NULL THEN NULL
-                    ELSE completed_at
-                END,
-                user_read_seq = CASE WHEN $3 = 'done' THEN last_seq ELSE user_read_seq END,
-                updated_at = now()
-          WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(uid)
-    .bind(status)
-    .bind(name.as_deref())
-    .execute(&st.pool)
-    .await?
-    .rows_affected();
-    if affected == 0 {
-        return Err(AppError::not_found("任务会话不存在"));
-    }
-    if status == Some("done") {
-        crate::push::clear(&st, uid, id);
-    }
-    let view = load_session_view(&st.pool, id, uid).await?;
-    broadcast_harness_event(&st, uid, "session_upserted", json!({ "session": view }));
-    Ok(Json(view))
-}
-
-async fn delete_sessions_and_files(
-    st: &SharedState,
-    user_id: Uuid,
-    ids: &[Uuid],
-) -> AppResult<Vec<Uuid>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
+    let _guard = st.lock_harness(uid).await;
     let mut tx = st.pool.begin().await?;
-    let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT storage_path FROM harness_attachments WHERE user_id = $1 AND session_id = ANY($2)",
+    sqlx::query(
+        "UPDATE harness_sessions SET user_read_seq = last_seq, updated_at = now()
+          WHERE user_id = $1 AND token_id = $2 AND is_machine_channel",
     )
-    .bind(user_id)
-    .bind(ids)
-    .fetch_all(&mut *tx)
+    .bind(uid)
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
-
-    let deleted: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM harness_sessions WHERE user_id = $1 AND id = ANY($2) RETURNING id",
-    )
-    .bind(user_id)
-    .bind(ids)
-    .fetch_all(&mut *tx)
-    .await?;
+    let view = machine(&st, &mut tx, uid, id).await?;
     tx.commit().await?;
-
-    for p in paths {
-        let full = stored_file_path(&st.cfg.files_dir, &p);
-        let _ = std::fs::remove_file(full);
-    }
-    for id in &deleted {
-        st.harness_wake.remove(id);
-        crate::push::clear(st, user_id, *id);
-    }
-    Ok(deleted)
+    crate::push::clear_harness(&st, uid, id);
+    broadcast_machine(&st, uid, &view);
+    Ok(Json(view))
 }
 
-pub(super) async fn delete_session(
+async fn remove_files(files_dir: &str, paths: Vec<String>) {
+    for path in paths {
+        if let Err(e) = tokio::fs::remove_file(stored_file_path(files_dir, &path)).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, "failed to delete harness file");
+            }
+        }
+    }
+}
+
+async fn clear_channel(db: &mut PgConnection, uid: Uuid, id: Uuid) -> AppResult<Vec<String>> {
+    let channel: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE harness_sessions
+            SET user_read_seq = last_seq, last_message_preview = '', updated_at = now()
+          WHERE user_id = $1 AND token_id = $2 AND is_machine_channel
+          RETURNING id",
+    )
+    .bind(uid)
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(channel) = channel else {
+        return Ok(Vec::new());
+    };
+    sqlx::query("DELETE FROM harness_messages WHERE session_id = $1")
+        .bind(channel)
+        .execute(&mut *db)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "DELETE FROM harness_attachments WHERE session_id = $1 RETURNING storage_path",
+    )
+    .bind(channel)
+    .fetch_all(db)
+    .await?)
+}
+
+pub(super) async fn clear_messages(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<HarnessMachineView>> {
+    let uid = uid_of(&headers, &st).await?;
+    let _guard = st.lock_harness(uid).await;
+    let mut tx = st.pool.begin().await?;
+    let paths = clear_channel(&mut tx, uid, id).await?;
+    let view = machine(&st, &mut tx, uid, id).await?;
+    tx.commit().await?;
+    crate::push::clear_harness(&st, uid, id);
+    broadcast_harness_event(&st, uid, "machine_cleared", json!({ "machine_id": id }));
+    broadcast_machine(&st, uid, &view);
+    drop(_guard);
+    remove_files(&st.cfg.files_dir, paths).await;
+    Ok(Json(view))
+}
+
+pub(super) async fn delete_machine(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
-    let deleted = delete_sessions_and_files(&st, uid, &[id]).await?;
-    if deleted.is_empty() {
-        return Err(AppError::not_found("任务会话不存在"));
+    let _guard = st.lock_harness(uid).await;
+    let mut tx = st.pool.begin().await?;
+    let paths = clear_channel(&mut tx, uid, id).await?;
+    sqlx::query(
+        "DELETE FROM harness_sessions WHERE user_id = $1 AND token_id = $2 AND is_machine_channel",
+    )
+    .bind(uid)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    // 必须先做 CAS；外键的 ON DELETE SET NULL 无法更新在场时间。
+    let presence = cas_away(&mut tx, uid, id).await?;
+    sqlx::query("DELETE FROM harness_tokens WHERE user_id = $1 AND id = $2 RETURNING id")
+        .bind(uid)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    st.harness_disconnects.remove(&id);
+    if let Some((_, conns)) = st.harness_machine_conns.remove(&id) {
+        for conn in conns {
+            st.harness_conn_machine.remove(&conn);
+        }
     }
-    broadcast_harness_event(&st, uid, "session_deleted", json!({ "id": id }));
+    crate::push::clear_harness(&st, uid, id);
+    broadcast_harness_event(&st, uid, "machine_deleted", json!({ "machine_id": id }));
+    if let Some(presence) = presence {
+        broadcast_presence(&st, uid, &presence);
+    }
+    drop(_guard);
+    remove_files(&st.cfg.files_dir, paths).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-pub(super) struct CleanupReq {
-    #[serde(default)]
-    scope: Option<String>, // "done" | "ids"
-    #[serde(default)]
-    ids: Vec<Uuid>,
+// 桌面端内部接口。鉴权和预检只读，成功发送才刷新 last_used_at。
+
+#[derive(sqlx::FromRow)]
+struct Client {
+    user_id: Uuid,
+    token_id: Uuid,
 }
 
-pub(super) async fn cleanup_sessions(
+async fn require_client(st: &SharedState, headers: &HeaderMap) -> AppResult<Client> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| s.starts_with("ch_harn_"))
+        .ok_or_else(|| AppError::unauthorized("缺少 Harness 机器令牌"))?;
+    let (user_id, token_id, disabled): (Uuid, Uuid, bool) = sqlx::query_as(
+        "SELECT t.user_id, t.id, u.disabled_at IS NOT NULL
+           FROM harness_tokens t JOIN users u ON u.id = t.user_id WHERE t.token = $1",
+    )
+    .bind(token)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::unauthorized("无效的 Harness 机器令牌"))?;
+    if disabled {
+        return Err(AppError::forbidden("账号已禁用"));
+    }
+    Ok(Client { user_id, token_id })
+}
+
+#[derive(sqlx::FromRow, Serialize)]
+struct ClientState {
+    machine_id: Uuid,
+    name: String,
+    send_policy: String,
+    present_token_id: Option<Uuid>,
+    #[serde(skip)]
+    present_machine: Option<String>,
+}
+
+impl Client {
+    async fn state(&self, db: &mut PgConnection) -> AppResult<ClientState> {
+        sqlx::query_as(
+            "SELECT t.id AS machine_id, t.name, t.send_policy, cfg.present_token_id,
+                    p.name AS present_machine
+               FROM harness_tokens t
+               LEFT JOIN harness_settings cfg ON cfg.user_id = t.user_id
+               LEFT JOIN harness_tokens p ON p.id = cfg.present_token_id AND p.user_id = t.user_id
+              WHERE t.user_id = $1 AND t.id = $2",
+        )
+        .bind(self.user_id)
+        .bind(self.token_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("机器已删除"))
+    }
+
+    async fn channel(&self, db: &mut PgConnection, name: &str) -> AppResult<(Uuid, i64)> {
+        sqlx::query(
+            "INSERT INTO harness_sessions
+                 (user_id, token_id, machine_name, project_name, session_name, is_machine_channel)
+             VALUES ($1, $2, $3, '', '', true)
+             ON CONFLICT (user_id, token_id) WHERE is_machine_channel AND token_id IS NOT NULL
+             DO NOTHING",
+        )
+        .bind(self.user_id)
+        .bind(self.token_id)
+        .bind(name)
+        .execute(&mut *db)
+        .await?;
+        Ok(sqlx::query_as(
+            "SELECT id, last_seq FROM harness_sessions
+              WHERE user_id = $1 AND token_id = $2 AND is_machine_channel FOR UPDATE",
+        )
+        .bind(self.user_id)
+        .bind(self.token_id)
+        .fetch_one(db)
+        .await?)
+    }
+}
+
+pub(super) async fn whoami(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Json(req): Json<CleanupReq>,
 ) -> AppResult<Json<Value>> {
-    let uid = uid_of(&headers, &st).await?;
-    let target_ids: Vec<Uuid> = match req.scope.as_deref().unwrap_or("done") {
-        "ids" => req.ids,
-        _ => {
-            sqlx::query_scalar(
-                "SELECT id FROM harness_sessions WHERE user_id = $1 AND status = 'done'",
-            )
-            .bind(uid)
-            .fetch_all(&st.pool)
-            .await?
-        }
-    };
-    let deleted = delete_sessions_and_files(&st, uid, &target_ids).await?;
-    if !deleted.is_empty() {
-        broadcast_harness_event(
-            &st,
-            uid,
-            "sessions_cleaned",
-            json!({ "deleted_ids": deleted }),
-        );
+    let client = require_client(&st, &headers).await?;
+    let mut db = st.pool.acquire().await?;
+    Ok(Json(json!(client.state(&mut db).await?)))
+}
+
+pub(super) async fn client_away(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+) -> AppResult<Json<AwayResult>> {
+    let client = require_client(&st, &headers).await?;
+    away(&st, client.user_id, client.token_id).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct NotificationOptions {
+    kind: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+struct Decision {
+    allowed: bool,
+    reason: &'static str,
+}
+
+impl NotificationOptions {
+    fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or("done")
     }
+
+    fn decide(&self, state: &ClientState) -> AppResult<Decision> {
+        if !matches!(self.kind(), "done" | "question" | "approval") {
+            return Err(AppError::bad_request(
+                "kind 仅支持 done / question / approval",
+            ));
+        }
+        let (allowed, reason) = match state.send_policy.as_str() {
+            _ if self.force => (true, "force"),
+            _ if self.kind() == "approval" => (true, "approval"),
+            "always" => (true, "policy_always"),
+            "muted" => (false, "machine_muted"),
+            _ if state.present_token_id == Some(state.machine_id) => {
+                (false, "user_present_on_machine")
+            }
+            _ => (true, "user_away_from_machine"),
+        };
+        Ok(Decision { allowed, reason })
+    }
+}
+
+pub(super) async fn preflight(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<NotificationOptions>,
+) -> AppResult<Json<Value>> {
+    let client = require_client(&st, &headers).await?;
+    let mut db = st.pool.acquire().await?;
+    let state = client.state(&mut db).await?;
+    let decision = req.decide(&state)?;
     Ok(Json(json!({
-        "deleted_count": deleted.len(),
-        "deleted_ids": deleted,
+        "allowed": decision.allowed, "reason": decision.reason,
+        "machine": state.name, "present_machine": state.present_machine,
     })))
 }
 
-// =========================================================================
-// External Harness REST Routes (/v1/harness/ext/*)
-// =========================================================================
-
-pub(super) async fn ext_create_session(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Json(req): Json<CreateSessionReq>,
-) -> AppResult<(StatusCode, Json<CreateSessionRes>)> {
-    let auth = require_harness_token(&st, &headers).await?;
-    let res = create_or_reuse_session(&st, &auth, req).await?;
-    let code = if res.reused {
-        StatusCode::OK
-    } else {
-        StatusCode::CREATED
+// 预检和发送之间可能切换机器。只回收本机未引用的上传，重试不能删掉已发送的文件。
+async fn discard_upload(
+    db: &mut PgConnection,
+    client: &Client,
+    attachment: Uuid,
+) -> AppResult<Option<String>> {
+    let deleted: Option<(Uuid, String)> = sqlx::query_as(
+        "DELETE FROM harness_attachments a USING harness_sessions s
+          WHERE a.id = $3 AND a.user_id = $1 AND s.id = a.session_id
+            AND s.user_id = $1 AND s.token_id = $2 AND s.is_machine_channel
+            AND NOT EXISTS (SELECT 1 FROM harness_messages m WHERE m.attachment_id = a.id)
+          RETURNING a.session_id, a.storage_path",
+    )
+    .bind(client.user_id)
+    .bind(client.token_id)
+    .bind(attachment)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((channel, path)) = deleted else {
+        return Ok(None);
     };
-    Ok((code, Json(res)))
-}
-
-pub(super) async fn ext_send_message(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(req): Json<ExtSendMessageReq>,
-) -> AppResult<Json<ExtSendMessageRes>> {
-    let auth = require_harness_token(&st, &headers).await?;
-    let res = send_harness_message(&st, &auth, id, req).await?;
-    Ok(Json(res))
+    sqlx::query(
+        "DELETE FROM harness_sessions s WHERE s.id = $1 AND s.last_seq = 0
+            AND NOT EXISTS (SELECT 1 FROM harness_attachments WHERE session_id = s.id)",
+    )
+    .bind(channel)
+    .execute(db)
+    .await?;
+    Ok(Some(path))
 }
 
 #[derive(Deserialize)]
-pub(super) struct ExtWaitQuery {
-    #[serde(default)]
-    timeout: u64,
-    #[serde(default = "default_true")]
-    mark_waiting: bool,
+pub(super) struct NotifyReq {
+    project: String,
+    title: String,
+    content: String,
+    harness: Option<String>,
+    attachment_id: Option<Uuid>,
+    #[serde(flatten)]
+    options: NotificationOptions,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-pub(super) async fn ext_wait_replies(
+pub(super) async fn notify(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Query(q): Query<ExtWaitQuery>,
-) -> AppResult<Json<WaitRepliesRes>> {
-    let auth = require_harness_token(&st, &headers).await?;
-    let res = wait_user_replies(&st, &auth, id, q.timeout, q.mark_waiting).await?;
-    Ok(Json(res))
+    Json(req): Json<NotifyReq>,
+) -> AppResult<Json<Value>> {
+    let client = require_client(&st, &headers).await?;
+    let uid = client.user_id;
+    let id = client.token_id;
+    let _guard = st.lock_harness(uid).await;
+    let mut tx = st.pool.begin().await?;
+    let state = client.state(&mut tx).await?;
+    let decision = req.options.decide(&state)?;
+    if !decision.allowed {
+        let path = match req.attachment_id {
+            Some(attachment) => discard_upload(&mut tx, &client, attachment).await?,
+            None => None,
+        };
+        tx.commit().await?;
+        drop(_guard);
+        if let Some(path) = path {
+            remove_files(&st.cfg.files_dir, vec![path]).await;
+        }
+        let hint = if decision.reason == "machine_muted" {
+            "这台机器已静音。"
+        } else {
+            "用户正在使用这台机器。"
+        };
+        return Ok(Json(json!({
+            "skipped": true, "reason": decision.reason, "machine": state.name, "hint": hint,
+        })));
+    }
+
+    let project_name = sanitize_label(&req.project, "project", 80, true)?;
+    let task_title = sanitize_label(&req.title, "title", 120, true)?;
+    let harness_name = sanitize_label(req.harness.as_deref().unwrap_or(""), "harness", 60, false)?;
+    let content = sanitize_label(
+        &req.content,
+        "content",
+        MAX_CONTENT_CHARS,
+        req.attachment_id.is_none(),
+    )?;
+    let (channel, last_seq) = client.channel(&mut tx, &state.name).await?;
+    let attachment = if let Some(aid) = req.attachment_id {
+        let file = sqlx::query_as::<_, HarnessAttachmentView>(
+            "SELECT id, file_name, mime, size FROM harness_attachments
+              WHERE id = $1 AND user_id = $2 AND session_id = $3",
+        )
+        .bind(aid)
+        .bind(uid)
+        .bind(channel)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::bad_request("附件不存在或不属于本机"))?;
+        Some(sqlx::types::Json(file))
+    } else {
+        None
+    };
+    let kind = req.options.kind();
+    let seq = last_seq + 1;
+    let (message_id, created_at) = sqlx::query_as(
+        "INSERT INTO harness_messages
+            (session_id, seq, sender, kind, harness_name, project_name, task_title, content, attachment_id)
+         VALUES ($1, $2, 'harness', $3, $4, $5, $6, $7, $8)
+         RETURNING id, created_at",
+    )
+    .bind(channel)
+    .bind(seq)
+    .bind(kind)
+    .bind(&harness_name)
+    .bind(&project_name)
+    .bind(&task_title)
+    .bind(&content)
+    .bind(req.attachment_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let preview = make_preview(&content, attachment.as_ref().map(|a| a.file_name.as_str()));
+    sqlx::query(
+        "UPDATE harness_sessions
+            SET last_seq = $2, last_message_preview = $3, last_message_at = $4, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(channel)
+    .bind(seq)
+    .bind(&preview)
+    .bind(created_at)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE harness_tokens SET last_used_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let view = machine(&st, &mut tx, uid, id).await?;
+    tx.commit().await?;
+
+    let message = HarnessMessageView {
+        id: message_id,
+        machine_id: id,
+        seq,
+        kind: kind.to_owned(),
+        harness_name,
+        project_name,
+        task_title,
+        content,
+        attachment,
+        created_at,
+    };
+    broadcast_harness_event(
+        &st,
+        uid,
+        "message_created",
+        json!({ "machine": view, "message": message }),
+    );
+    crate::push::schedule_harness(
+        &st,
+        uid,
+        id,
+        format!(
+            "{} · {} · {}",
+            state.name, message.project_name, message.task_title
+        ),
+        preview,
+        kind != "done",
+    );
+    Ok(Json(json!({
+        "skipped": false, "machine_id": id, "machine": state.name, "message": message,
+    })))
 }
 
-// =========================================================================
-// Attachments (Shared by User JWT and Harness Token)
-// =========================================================================
-
-async fn store_harness_upload(
-    st: &SharedState,
-    user_id: Uuid,
+pub(super) async fn upload_file(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
     mut mp: Multipart,
 ) -> AppResult<Json<HarnessAttachmentView>> {
-    let Some(_storage) = crate::backup::storage_operation(st) else {
-        return Err(AppError::bad_gateway("系统维护中"));
-    };
-    let (quota_mb, quota_bytes, used_bytes) = upload_quota(st, user_id).await?;
-    let mut rd = read_upload(
+    let client = require_client(&st, &headers).await?;
+    let (quota_mb, quota_bytes, used_bytes) = upload_quota(&st, client.user_id).await?;
+    let rd = read_upload(
         &st.cfg.files_dir,
         &mut mp,
         st.cfg.upload_max_bytes,
         quota_bytes,
         used_bytes,
-        &["session_id"],
+        &[],
     )
     .await?;
     if rd.over_quota {
@@ -1258,66 +926,36 @@ async fn store_harness_upload(
             used_bytes, quota_mb,
         )));
     }
-    let session_id: Uuid = rd
-        .fields
-        .get("session_id")
-        .and_then(|s| Uuid::parse_str(s.trim()).ok())
-        .ok_or_else(|| AppError::bad_request("缺少有效的 session_id"))?;
-    let _ = load_session_view(&st.pool, session_id, user_id).await?;
-
     let tmp = rd
         .file
-        .take()
         .filter(|f| f.size > 0)
         .ok_or_else(|| AppError::bad_request("文件不能为空"))?;
-    let storage_name = format!("harn-{}", Uuid::new_v4().simple());
-    let dest = std::path::Path::new(&st.cfg.files_dir).join(&storage_name);
+    let _guard = st.lock_harness(client.user_id).await;
+    let mut tx = st.pool.begin().await?;
+    let state = client.state(&mut tx).await?;
+    let (channel, _) = client.channel(&mut tx, &state.name).await?;
+    let storage = format!("harn-{}", Uuid::new_v4().simple());
+    let view = sqlx::query_as(
+        "INSERT INTO harness_attachments (user_id, session_id, file_name, mime, size, storage_path)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, file_name, mime, size",
+    )
+    .bind(client.user_id)
+    .bind(channel)
+    .bind(rd.file_name.chars().take(200).collect::<String>())
+    .bind(rd.mime.chars().take(120).collect::<String>())
+    .bind(tmp.size as i64)
+    .bind(&storage)
+    .fetch_one(&mut *tx)
+    .await?;
+    let dest = stored_file_path(&st.cfg.files_dir, &storage);
     tokio::fs::rename(&tmp.path, &dest)
         .await
-        .map_err(|e| AppError::internal(format!("save harness file: {e}")))?;
-    let size = tmp.size as i64;
-    std::mem::forget(tmp);
-
-    let file_name = rd.file_name.chars().take(200).collect::<String>();
-    let mime = rd.mime.chars().take(120).collect::<String>();
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO harness_attachments (user_id, session_id, file_name, mime, size, storage_path)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .bind(&file_name)
-    .bind(&mime)
-    .bind(size)
-    .bind(&storage_name)
-    .fetch_one(&st.pool)
-    .await?;
-
-    Ok(Json(HarnessAttachmentView {
-        id,
-        file_name,
-        mime,
-        size,
-    }))
-}
-
-pub(super) async fn upload_user_harness_file(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    mp: Multipart,
-) -> AppResult<Json<HarnessAttachmentView>> {
-    let uid = uid_of(&headers, &st).await?;
-    store_harness_upload(&st, uid, mp).await
-}
-
-pub(super) async fn upload_ext_harness_file(
-    State(st): State<SharedState>,
-    headers: HeaderMap,
-    mp: Multipart,
-) -> AppResult<Json<HarnessAttachmentView>> {
-    let auth = require_harness_token(&st, &headers).await?;
-    store_harness_upload(&st, auth.user_id, mp).await
+        .map_err(AppError::internal)?;
+    if let Err(e) = tx.commit().await {
+        remove_files(&st.cfg.files_dir, vec![storage]).await;
+        return Err(e.into());
+    }
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -1333,13 +971,7 @@ pub(super) async fn download_harness_file(
     Query(q): Query<HarnessFileQuery>,
     req: axum::extract::Request,
 ) -> AppResult<axum::response::Response> {
-    let uid = if headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("Bearer ch_harn_"))
-    {
-        require_harness_token(&st, &headers).await?.user_id
-    } else if let Some(ref jwt) = q.token {
+    let uid = if let Some(ref jwt) = q.token {
         let mut fake = HeaderMap::new();
         if let Ok(val) = header::HeaderValue::from_str(&format!("Bearer {jwt}")) {
             fake.insert(header::AUTHORIZATION, val);
@@ -1370,52 +1002,212 @@ pub(super) async fn download_harness_file(
     serve_stored(path, req, &row.1, &dispo, FILE_CACHE_CONTROL).await
 }
 
-// =========================================================================
-// Background TTL Sweeper
-// =========================================================================
+// 每条用户 WS 至多绑定一台机器；机器最后一条连接离开才启动宽限期。
 
-/// Clean up completed (`status = 'done'`) Harness sessions older than each user's
-/// `harness_settings.auto_cleanup_days` (default 7 days; 0 = manual only).
+async fn publish_machine(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<()> {
+    let mut db = st.pool.acquire().await?;
+    let view = machine(st, &mut db, uid, id).await?;
+    broadcast_machine(st, uid, &view);
+    Ok(())
+}
+
+fn start_grace(st: &SharedState, uid: Uuid, id: Uuid) {
+    let generation = Uuid::new_v4();
+    st.harness_disconnects.insert(id, generation);
+    let delay = st.harness_disconnect_grace_ms.load(Ordering::Relaxed);
+    let weak = std::sync::Arc::downgrade(st);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        // 维护期间保留这一代定时器。恢复后先核对重连标记再做 CAS。
+        while let Some(st) = weak.upgrade() {
+            if !st
+                .harness_disconnects
+                .get(&id)
+                .is_some_and(|g| *g == generation)
+            {
+                return;
+            }
+            let Some(_storage) = crate::backup::storage_operation(&st) else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            };
+            let _guard = st.lock_harness(uid).await;
+            if st
+                .harness_disconnects
+                .remove_if(&id, |_, current| *current == generation)
+                .is_some()
+                && !st.harness_machine_conns.contains_key(&id)
+            {
+                if let Err(e) = expire_presence(&st, uid, id).await {
+                    tracing::warn!(error = ?e, %id, "harness presence timeout failed");
+                }
+            }
+            return;
+        }
+    });
+}
+
+async fn expire_presence(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<()> {
+    let mut db = st.pool.acquire().await?;
+    if let Some(presence) = cas_away(&mut db, uid, id).await? {
+        broadcast_presence(st, uid, &presence);
+        let view = machine(st, &mut db, uid, id).await?;
+        broadcast_machine(st, uid, &view);
+    }
+    Ok(())
+}
+
+async fn detach(st: &SharedState, uid: Uuid, conn: Uuid) {
+    let Some((_, (_, id))) = st.harness_conn_machine.remove(&conn) else {
+        return;
+    };
+    let last = st.harness_machine_conns.remove_if_mut(&id, |_, conns| {
+        conns.remove(&conn);
+        conns.is_empty()
+    });
+    if last.is_some() {
+        start_grace(st, uid, id);
+        let Some(_storage) = crate::backup::storage_operation(st) else {
+            return;
+        };
+        if let Err(e) = publish_machine(st, uid, id).await {
+            tracing::warn!(error = ?e, %id, "harness offline event failed");
+        }
+    }
+}
+
+pub(crate) async fn bind(st: &SharedState, uid: Uuid, conn: Uuid, id: Uuid) {
+    let _guard = st.lock_harness(uid).await;
+    if st
+        .harness_conn_machine
+        .get(&conn)
+        .is_some_and(|entry| entry.1 == id)
+    {
+        return;
+    }
+    let view = async {
+        let mut db = st.pool.acquire().await?;
+        machine(st, &mut db, uid, id).await
+    }
+    .await;
+    let mut view = match view {
+        Ok(view) => view,
+        Err(AppError::NotFound(_)) => return,
+        Err(e) => {
+            tracing::warn!(error = ?e, %id, "harness bind failed");
+            return;
+        }
+    };
+    detach(st, uid, conn).await;
+    st.harness_disconnects.remove(&id);
+    st.harness_conn_machine.insert(conn, (uid, id));
+    st.harness_machine_conns.entry(id).or_default().insert(conn);
+    if !view.online {
+        view.online = true;
+        broadcast_machine(st, uid, &view);
+    }
+}
+
+pub(crate) async fn unbind(st: &SharedState, uid: Uuid, conn: Uuid) {
+    if st.harness_conn_machine.contains_key(&conn) {
+        let _guard = st.lock_harness(uid).await;
+        detach(st, uid, conn).await;
+    }
+}
+
+/// 按消息时间清理机器频道，旧任务按完成或最后活动时间整条回收。0 天表示手动清理。
 pub async fn sweep_expired_harness_sessions(
     pool: &PgPool,
     files_dir: &str,
 ) -> Result<usize, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let expired_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT s.id
+    let channels: Vec<(Uuid, DateTime<Utc>, bool)> = sqlx::query_as(
+        "SELECT s.id, c.cutoff,
+                NOT s.is_machine_channel AND COALESCE(s.completed_at, s.last_message_at) < c.cutoff
            FROM harness_sessions s
            LEFT JOIN harness_settings cfg ON cfg.user_id = s.user_id
-          WHERE s.status = 'done'
-            AND s.completed_at IS NOT NULL
-            AND COALESCE(cfg.auto_cleanup_days, 7) > 0
-            AND s.completed_at < now() - make_interval(days => COALESCE(cfg.auto_cleanup_days, 7))
-          LIMIT 500",
+           CROSS JOIN LATERAL (
+               SELECT now() - make_interval(days => COALESCE(cfg.auto_cleanup_days, 7)) AS cutoff
+           ) c
+          WHERE COALESCE(cfg.auto_cleanup_days, 7) > 0 AND (
+                (NOT s.is_machine_channel AND COALESCE(s.completed_at, s.last_message_at) < c.cutoff)
+             OR EXISTS (SELECT 1 FROM harness_messages m WHERE m.session_id = s.id AND m.created_at < c.cutoff)
+             OR EXISTS (SELECT 1 FROM harness_attachments a
+                         WHERE a.session_id = s.id AND a.created_at < c.cutoff
+                           AND NOT EXISTS (SELECT 1 FROM harness_messages m WHERE m.attachment_id = a.id)))
+          LIMIT 500 FOR UPDATE OF s SKIP LOCKED",
     )
     .fetch_all(&mut *tx)
     .await?;
+    let mut paths = Vec::new();
+    let mut swept = 0;
+    for (id, cutoff, legacy_expired) in channels {
+        if legacy_expired {
+            let files: Vec<String> = sqlx::query_scalar(
+                "SELECT storage_path FROM harness_attachments WHERE session_id = $1",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+            paths.extend(files);
+            sqlx::query("DELETE FROM harness_sessions WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            swept += 1;
+            continue;
+        }
 
-    if expired_ids.is_empty() {
-        tx.rollback().await?;
-        return Ok(0);
-    }
-
-    let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT storage_path FROM harness_attachments WHERE session_id = ANY($1)",
-    )
-    .bind(&expired_ids)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    let deleted = sqlx::query("DELETE FROM harness_sessions WHERE id = ANY($1)")
-        .bind(&expired_ids)
+        let removed: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "DELETE FROM harness_messages WHERE session_id = $1 AND created_at < $2
+             RETURNING attachment_id",
+        )
+        .bind(id)
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+        let files: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM harness_attachments a WHERE session_id = $1
+                AND (created_at < $2 OR id = ANY($3))
+                AND NOT EXISTS (SELECT 1 FROM harness_messages m WHERE m.attachment_id = a.id)
+              RETURNING storage_path",
+        )
+        .bind(id)
+        .bind(cutoff)
+        .bind(&removed)
+        .fetch_all(&mut *tx)
+        .await?;
+        paths.extend(files);
+        if removed.is_empty() {
+            continue;
+        }
+        swept += removed.len();
+        let latest: Option<(String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT m.content, a.file_name, m.created_at FROM harness_messages m
+               LEFT JOIN harness_attachments a ON a.id = m.attachment_id
+              WHERE m.session_id = $1 ORDER BY m.seq DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (preview, at) = match latest {
+            Some((text, file, at)) => (make_preview(&text, file.as_deref()), Some(at)),
+            None => (String::new(), None),
+        };
+        sqlx::query(
+            "UPDATE harness_sessions SET last_message_preview = $2,
+                    last_message_at = COALESCE($3, last_message_at),
+                    user_read_seq = CASE WHEN $3 IS NULL THEN last_seq ELSE user_read_seq END,
+                    updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(preview)
+        .bind(at)
         .execute(&mut *tx)
-        .await?
-        .rows_affected() as usize;
-    tx.commit().await?;
-
-    for p in paths {
-        let full = stored_file_path(files_dir, &p);
-        let _ = std::fs::remove_file(full);
+        .await?;
     }
-    Ok(deleted)
+    tx.commit().await?;
+    remove_files(files_dir, paths).await;
+    Ok(swept)
 }
