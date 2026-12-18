@@ -418,9 +418,10 @@ impl HostRuntime {
                         "conversation_id": conv_id,
                         "client_msg_id": client_msg_id,
                         "server_msg_id": msg_id,
-                        "seq": seq,
+                        "server_seq": seq,
                     }));
                     for reply in ready {
+                        self.emit_reply_status(&reply, &reply.status, None, reply.error_text.as_deref());
                         let rt = self.clone();
                         tokio::spawn(async move {
                             rt.sync_pending_reply(reply).await;
@@ -492,6 +493,24 @@ impl HostRuntime {
         }
     }
 
+    fn emit_reply_status(
+        &self,
+        reply: &PendingReply,
+        status: &str,
+        server_msg_id: Option<&str>,
+        error_text: Option<&str>,
+    ) {
+        self.engine.emit_local(json!({
+            "type": "reply_status_updated",
+            "id": reply.id,
+            "conversation_id": reply.conversation_id,
+            "reply_client_msg_id": reply.reply_client_msg_id,
+            "status": status,
+            "server_msg_id": server_msg_id,
+            "error_text": error_text,
+        }));
+    }
+
     pub async fn sync_pending_reply(&self, reply: PendingReply) {
         let Some(auth) = self.auth.lock().unwrap().clone() else {
             return;
@@ -555,14 +574,15 @@ impl HostRuntime {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
+                let server_msg_id = resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["id"].as_str().map(str::to_owned));
                 let _ = self
                     .store
                     .update_pending_reply_status(&reply.id, "synced", None, false);
-                self.engine.emit_local(json!({
-                    "type": "supervisor_reply_synced",
-                    "reply_id": reply.id,
-                    "reply_client_msg_id": reply.reply_client_msg_id,
-                }));
+                self.emit_reply_status(&reply, "synced", server_msg_id.as_deref(), None);
             }
             Ok(resp) if resp.status().as_u16() == 403 || resp.status().as_u16() == 404 => {
                 let err = format!("服务端拒绝发信 ({})", resp.status());
@@ -572,18 +592,21 @@ impl HostRuntime {
                     Some(&err),
                     true,
                 );
+                self.emit_reply_status(&reply, "local_only", None, Some(&err));
             }
             Ok(resp) => {
                 let err = format!("补传失败 ({})", resp.status());
                 let _ = self
                     .store
                     .update_pending_reply_status(&reply.id, "ready", Some(&err), true);
+                self.emit_reply_status(&reply, "ready", None, Some(&err));
             }
             Err(e) => {
                 let err = format!("网络异常：{e}");
                 let _ = self
                     .store
                     .update_pending_reply_status(&reply.id, "ready", Some(&err), true);
+                self.emit_reply_status(&reply, "ready", None, Some(&err));
             }
         }
     }
@@ -1268,5 +1291,92 @@ mod tests {
         let ack = rx.recv().await.unwrap();
         assert_eq!(ack["type"], "supervisor_inbox_ack");
         assert_eq!(ack["seq"], 10);
+    }
+
+    #[tokio::test]
+    async fn local_events_match_desktop_host_bridge_contract() {
+        struct RecordingCallbacks(Arc<Mutex<Vec<Value>>>);
+        impl HostCallbacks for RecordingCallbacks {
+            fn on_status(&self, _online: bool, _host_id: Option<String>) {}
+            fn on_local_event(&self, event: Value) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        let local_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let remote_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        rt.set_callbacks(Arc::new(RecordingCallbacks(local_events.clone())));
+        let remote_clone = remote_events.clone();
+        rt.engine.set_bridge(EngineBridge {
+            on_remote_activity: Some(Arc::new(move |ev| {
+                remote_clone.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        rt.engine
+            .set_custom_driver(Arc::new(CountingDriver(count.clone())));
+
+        let run_id = rt
+            .send_local_supervisor_message("c1", "cid-ev-1", "u1", "Alice", "hello", None, None, vec![])
+            .unwrap();
+        assert!(!run_id.is_empty());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let (tx, _rx) = mpsc::channel(16);
+        rt.handle_inbox_message(
+            &json!({
+                "conversation_id": "c1",
+                "message_id": "smsg-ev-1",
+                "seq": 42,
+                "client_msg_id": "cid-ev-1",
+                "sender_id": "u1",
+                "sender_name": "Alice",
+                "content": "hello",
+            }),
+            &tx,
+        )
+        .await;
+
+        let local = local_events.lock().unwrap().clone();
+        let remote = remote_events.lock().unwrap().clone();
+
+        assert!(
+            local.iter().any(|e| e["type"] == "supervisor_step" && e["conversation_id"] == "c1"),
+            "desktop local event must emit type=supervisor_step; got: {local:?}"
+        );
+        assert!(
+            remote.iter().any(|e| e["type"] == "supervisor_activity" && e["conversation_id"] == "c1"),
+            "remote bridge event must keep type=supervisor_activity; got: {remote:?}"
+        );
+        assert!(
+            local.iter().any(|e| {
+                e["type"] == "supervisor_local_reply"
+                    && e["conversation_id"] == "c1"
+                    && e["content"] == "local-done"
+                    && e.get("reply_client_msg_id").and_then(Value::as_str).is_some()
+            }),
+            "supervisor_local_reply must flatten PendingReply fields at top level; got: {local:?}"
+        );
+        assert!(
+            local.iter().any(|e| {
+                e["type"] == "message_id_bound"
+                    && e["conversation_id"] == "c1"
+                    && e["client_msg_id"] == "cid-ev-1"
+                    && e["server_msg_id"] == "smsg-ev-1"
+                    && e["server_seq"] == 42
+            }),
+            "message_id_bound must include server_seq; got: {local:?}"
+        );
+        assert!(
+            local.iter().any(|e| {
+                e["type"] == "reply_status_updated"
+                    && e["conversation_id"] == "c1"
+                    && e["status"] == "ready"
+            }),
+            "echo binding must emit reply_status_updated; got: {local:?}"
+        );
     }
 }

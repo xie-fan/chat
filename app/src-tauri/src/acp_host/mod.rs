@@ -82,7 +82,16 @@ impl AcpHostState {
             rt.set_callbacks(Arc::new(TauriHostCallbacks { app: app.clone() }));
             *installed = true;
         }
-        rt.ensure_background_loop();
+        // 防御性兜底：即便未来有人从非 Tokio 线程误调 bind_app，也切入 Tauri 的 Tokio runtime，
+        // 避免 `ensure_background_loop` 内部 `tokio::spawn` panic 跨 FFI 边界导致进程 abort。
+        if tokio::runtime::Handle::try_current().is_ok() {
+            rt.ensure_background_loop();
+        } else {
+            let tauri::async_runtime::RuntimeHandle::Tokio(handle) =
+                tauri::async_runtime::handle();
+            let _guard = handle.enter();
+            rt.ensure_background_loop();
+        }
         rt
     }
 
@@ -105,34 +114,41 @@ impl AcpHostState {
 }
 
 #[tauri::command]
-pub fn acp_host_pair_status(app: AppHandle, state: State<'_, AcpHostState>) -> PairStatus {
-    state.bind_app(&app).pair_status()
+pub async fn acp_host_pair_status(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+) -> Result<PairStatus, String> {
+    Ok(state.bind_app(&app).pair_status())
 }
 
 #[tauri::command]
-pub fn acp_host_pair_local(
+pub async fn acp_host_pair_local(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     server_url: String,
     host_id: String,
     host_token: String,
+    access_token: Option<String>,
     host_name: Option<String>,
 ) -> Result<PairStatus, String> {
+    let _ = access_token;
     state
         .bind_app(&app)
         .pair_local(&server_url, &host_id, &host_token, host_name.as_deref())
 }
 
 #[tauri::command]
-pub fn acp_host_unpair_local(
+pub async fn acp_host_unpair_local(
     app: AppHandle,
     state: State<'_, AcpHostState>,
-) -> Result<(), String> {
-    state.bind_app(&app).unpair()
+) -> Result<PairStatus, String> {
+    let rt = state.bind_app(&app);
+    rt.unpair()?;
+    Ok(rt.pair_status())
 }
 
 #[tauri::command]
-pub fn acp_host_start_embedded(
+pub async fn acp_host_start_embedded(
     app: AppHandle,
     state: State<'_, AcpHostState>,
 ) -> Result<PairStatus, String> {
@@ -142,27 +158,46 @@ pub fn acp_host_start_embedded(
 }
 
 #[tauri::command]
-pub fn acp_host_stop(app: AppHandle, state: State<'_, AcpHostState>, keep_paired: Option<bool>) {
-    state.bind_app(&app).stop(keep_paired.unwrap_or(true));
+pub async fn acp_host_stop(
+    state: State<'_, AcpHostState>,
+    keep_paired: Option<bool>,
+) -> Result<(), String> {
+    if let Some(rt) = state.runtime.get() {
+        rt.stop(keep_paired.unwrap_or(true));
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn acp_host_info() -> Value {
-    json!({
+pub async fn acp_host_info(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+) -> Result<Value, String> {
+    let st = state.bind_app(&app).status();
+    let default_name = host_runtime::default_host_name();
+    Ok(json!({
+        "host_id": st.host_id,
         "install_id": host_runtime::install_id().to_string(),
-        "default_name": host_runtime::default_host_name(),
+        "name": st.host_name.unwrap_or_else(|| default_name.clone()),
+        "default_name": default_name,
         "os": host_runtime::host_os_label(),
+        "roots": host_runtime::dirs::roots(),
         "data_dir": host_runtime::host_data_dir().to_string_lossy(),
-    })
+    }))
 }
 
 #[tauri::command]
-pub fn acp_host_local_policy(app: AppHandle, state: State<'_, AcpHostState>) -> LocalPolicyView {
-    LocalPolicyView::from_policy(state.bind_app(&app).local_policy())
+pub async fn acp_host_local_policy(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+) -> Result<LocalPolicyView, String> {
+    Ok(LocalPolicyView::from_policy(
+        state.bind_app(&app).local_policy(),
+    ))
 }
 
 #[tauri::command]
-pub fn acp_host_set_cloud_control(
+pub async fn acp_host_set_cloud_control(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     enabled: bool,
@@ -172,7 +207,7 @@ pub fn acp_host_set_cloud_control(
 }
 
 #[tauri::command]
-pub fn host_get_supervisor_config(
+pub async fn host_get_supervisor_config(
     app: AppHandle,
     state: State<'_, AcpHostState>,
 ) -> Result<SupervisorLocalConfig, String> {
@@ -180,7 +215,7 @@ pub fn host_get_supervisor_config(
 }
 
 #[tauri::command]
-pub fn host_set_supervisor_config(
+pub async fn host_set_supervisor_config(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     config: SupervisorLocalConfig,
@@ -189,7 +224,7 @@ pub fn host_set_supervisor_config(
 }
 
 #[tauri::command]
-pub fn host_compare_and_swap_supervisor_config(
+pub async fn host_compare_and_swap_supervisor_config(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     expected_version: Option<u64>,
@@ -219,7 +254,7 @@ pub async fn host_list_direct_api_models(
 }
 
 #[tauri::command]
-pub fn host_list_schedules(
+pub async fn host_list_schedules(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     conversation_id: Option<String>,
@@ -246,44 +281,49 @@ pub struct UpsertSchedulePayload {
 }
 
 #[tauri::command]
-pub fn host_upsert_schedule(
+pub async fn host_upsert_schedule(
     app: AppHandle,
     state: State<'_, AcpHostState>,
-    payload: UpsertSchedulePayload,
+    schedule: UpsertSchedulePayload,
 ) -> Result<Schedule, String> {
     let rt = state.bind_app(&app);
     let now = Utc::now();
-    let next_run = payload.next_run_at.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-        if payload.schedule_kind == "cron" {
-            payload
-                .cron_expr
-                .as_deref()
-                .and_then(|e| host_runtime::cron::CronExpr::parse(e).ok())
-                .and_then(|c| c.next_after(now))
-                .map(|dt| dt.to_rfc3339())
-                .unwrap_or_else(|| (now + host_runtime::chrono::Duration::minutes(5)).to_rfc3339())
-        } else {
-            let secs = payload.interval_secs.unwrap_or(3600).max(60);
-            (now + host_runtime::chrono::Duration::seconds(secs)).to_rfc3339()
-        }
-    });
+    let next_run = schedule
+        .next_run_at
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if schedule.schedule_kind == "cron" {
+                schedule
+                    .cron_expr
+                    .as_deref()
+                    .and_then(|e| host_runtime::cron::CronExpr::parse(e).ok())
+                    .and_then(|c| c.next_after(now))
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(|| {
+                        (now + host_runtime::chrono::Duration::minutes(5)).to_rfc3339()
+                    })
+            } else {
+                let secs = schedule.interval_secs.unwrap_or(3600).max(60);
+                (now + host_runtime::chrono::Duration::seconds(secs)).to_rfc3339()
+            }
+        });
     let mut sched = Schedule {
-        id: payload
+        id: schedule
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        conversation_id: payload.conversation_id,
-        name: payload.name,
-        schedule_kind: payload.schedule_kind,
-        interval_secs: payload.interval_secs,
-        cron_expr: payload.cron_expr,
-        prompt: payload.prompt,
-        enabled: payload.enabled.unwrap_or(true),
-        max_runs: payload.max_runs,
+        conversation_id: schedule.conversation_id,
+        name: schedule.name.trim().to_string(),
+        schedule_kind: schedule.schedule_kind,
+        interval_secs: schedule.interval_secs,
+        cron_expr: schedule.cron_expr,
+        prompt: schedule.prompt.trim().to_string(),
+        enabled: schedule.enabled.unwrap_or(true),
+        max_runs: schedule.max_runs,
         run_count: 0,
         next_run_at: next_run,
         last_run_at: None,
-        expires_at: payload.expires_at,
+        expires_at: schedule.expires_at,
         created_at: now.to_rfc3339(),
         updated_at: now.to_rfc3339(),
     };
@@ -293,7 +333,7 @@ pub fn host_upsert_schedule(
 }
 
 #[tauri::command]
-pub fn host_delete_schedule(
+pub async fn host_delete_schedule(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     id: String,
@@ -302,32 +342,40 @@ pub fn host_delete_schedule(
 }
 
 #[tauri::command]
-pub fn host_supervisor_send_local(
+pub async fn host_supervisor_send_local(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     conversation_id: String,
     client_msg_id: String,
-    sender_id: String,
+    sender_user_id: String,
     sender_name: String,
     content: String,
     reply_to_id: Option<String>,
     reply_to_preview: Option<QuotedMessagePreview>,
+    attachment: Option<StagedAttachment>,
     attachments: Option<Vec<StagedAttachment>>,
-) -> Result<String, String> {
-    state.bind_app(&app).send_local_supervisor_message(
+    ai_context: Option<Value>,
+) -> Result<Value, String> {
+    let _ = ai_context;
+    let mut merged_attachments = attachments.unwrap_or_default();
+    if let Some(att) = attachment {
+        merged_attachments.push(att);
+    }
+    let brain_run_id = state.bind_app(&app).send_local_supervisor_message(
         &conversation_id,
         &client_msg_id,
-        &sender_id,
+        &sender_user_id,
         &sender_name,
         &content,
         reply_to_id,
         reply_to_preview,
-        attachments.unwrap_or_default(),
-    )
+        merged_attachments,
+    )?;
+    Ok(json!({ "brain_run_id": brain_run_id }))
 }
 
 #[tauri::command]
-pub fn host_supervisor_discard_local(
+pub async fn host_supervisor_discard_local(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     client_msg_id: String,
@@ -338,15 +386,15 @@ pub fn host_supervisor_discard_local(
 }
 
 #[tauri::command]
-pub fn host_stage_local_attachment(
+pub async fn host_stage_local_attachment(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     file_name: String,
     mime: Option<String>,
-    bytes_base64: String,
+    data_base64: String,
 ) -> Result<StagedAttachment, String> {
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(bytes_base64.trim())
+        .decode(data_base64.trim())
         .map_err(|e| format!("base64 解码失败：{e}"))?;
     state
         .bind_app(&app)
@@ -354,7 +402,7 @@ pub fn host_stage_local_attachment(
 }
 
 #[tauri::command]
-pub fn host_read_staged_attachment(
+pub async fn host_read_staged_attachment(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     local_path: String,
@@ -366,7 +414,7 @@ pub fn host_read_staged_attachment(
 }
 
 #[tauri::command]
-pub fn host_cancel_brain_run(
+pub async fn host_cancel_brain_run(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     run_id: Option<String>,
@@ -381,7 +429,7 @@ pub fn host_cancel_brain_run(
 }
 
 #[tauri::command]
-pub fn host_list_brain_runs(
+pub async fn host_list_brain_runs(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     conversation_id: Option<String>,
@@ -404,13 +452,147 @@ pub fn host_list_brain_runs(
 }
 
 #[tauri::command]
-pub fn host_list_pending_replies(
+pub async fn host_list_pending_replies(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     conversation_id: Option<String>,
 ) -> Result<Vec<PendingReply>, String> {
-    state
+    let mut rows = state
         .bind_app(&app)
         .store
-        .list_pending_replies_for_conversation(conversation_id.as_deref())
+        .list_pending_replies_for_conversation(conversation_id.as_deref())?;
+    rows.retain(|r| r.status != "synced");
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    fn assert_is_future<F: Future>(_: F) {}
+
+    /// 回归测试（v0.15.0 启动秒崩 0xc0000409）：
+    /// 所有宿主 Tauri command 必须是 `async fn`，确保运行在 Tauri 的 Tokio runtime 内；
+    /// 同步 `fn` 会直接在 WebView2 主线程 COM 回调执行，导致 `ensure_background_loop()` 内的
+    /// `tokio::spawn` panic 并因跨 FFI 无法 unwind 而 abort。
+    #[test]
+    fn all_host_tauri_commands_are_async() {
+        #[allow(unreachable_code)]
+        fn _check(app: AppHandle, state: State<'_, AcpHostState>) {
+            assert_is_future(acp_host_pair_status(app.clone(), state.clone()));
+            assert_is_future(acp_host_pair_local(
+                app.clone(),
+                state.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+            ));
+            assert_is_future(acp_host_unpair_local(app.clone(), state.clone()));
+            assert_is_future(acp_host_start_embedded(app.clone(), state.clone()));
+            assert_is_future(acp_host_stop(state.clone(), None));
+            assert_is_future(acp_host_info(app.clone(), state.clone()));
+            assert_is_future(acp_host_local_policy(app.clone(), state.clone()));
+            assert_is_future(acp_host_set_cloud_control(app.clone(), state.clone(), true));
+            assert_is_future(host_get_supervisor_config(app.clone(), state.clone()));
+            assert_is_future(host_set_supervisor_config(
+                app.clone(),
+                state.clone(),
+                SupervisorLocalConfig::default(),
+            ));
+            assert_is_future(host_compare_and_swap_supervisor_config(
+                app.clone(),
+                state.clone(),
+                None,
+                SupervisorLocalConfig::default(),
+            ));
+            assert_is_future(host_list_direct_api_models(
+                app.clone(),
+                state.clone(),
+                None,
+                None,
+            ));
+            assert_is_future(host_list_schedules(app.clone(), state.clone(), None));
+            assert_is_future(host_upsert_schedule(
+                app.clone(),
+                state.clone(),
+                UpsertSchedulePayload {
+                    id: None,
+                    conversation_id: String::new(),
+                    name: String::new(),
+                    schedule_kind: "interval".into(),
+                    interval_secs: Some(60),
+                    cron_expr: None,
+                    prompt: String::new(),
+                    enabled: Some(true),
+                    max_runs: None,
+                    next_run_at: None,
+                    expires_at: None,
+                },
+            ));
+            assert_is_future(host_delete_schedule(app.clone(), state.clone(), String::new()));
+            assert_is_future(host_supervisor_send_local(
+                app.clone(),
+                state.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+            assert_is_future(host_supervisor_discard_local(
+                app.clone(),
+                state.clone(),
+                String::new(),
+            ));
+            assert_is_future(host_stage_local_attachment(
+                app.clone(),
+                state.clone(),
+                String::new(),
+                None,
+                String::new(),
+            ));
+            assert_is_future(host_read_staged_attachment(
+                app.clone(),
+                state.clone(),
+                String::new(),
+            ));
+            assert_is_future(host_cancel_brain_run(
+                app.clone(),
+                state.clone(),
+                None,
+                None,
+                None,
+            ));
+            assert_is_future(host_list_brain_runs(app.clone(), state.clone(), None, None));
+            assert_is_future(host_list_pending_replies(app, state, None));
+        }
+        let _ = _check;
+    }
+
+    #[test]
+    fn stop_does_not_initialize_unstarted_runtime() {
+        let state = AcpHostState::new();
+        assert!(state.runtime.get().is_none());
+        if let Some(rt) = state.runtime.get() {
+            rt.stop(true);
+        }
+        assert!(state.runtime.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn ensure_background_loop_succeeds_inside_tokio_runtime() {
+        let dir = std::env::temp_dir().join(format!("chat-acp-host-test-{}", Uuid::new_v4()));
+        let rt = HostRuntime::with_data_dir(dir.clone(), HostRuntimeOptions::default()).unwrap();
+        rt.ensure_background_loop();
+        rt.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

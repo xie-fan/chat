@@ -118,10 +118,7 @@ impl ToolRuntimeHooks for EngineHooks {
         let weak = self.engine.clone();
         Box::pin(async move {
             if let Some(eng) = weak.upgrade() {
-                eng.emit_local(json!({
-                    "type": "supervisor_local_reply",
-                    "reply": reply,
-                }));
+                eng.emit_pending_reply_local(&reply);
                 let sync_fn = eng.bridge.lock().unwrap().on_sync_reply.clone();
                 if let Some(f) = sync_fn {
                     if reply.status == "ready" {
@@ -258,8 +255,8 @@ impl SupervisorEngine {
             .store
             .append_brain_event(brain_run_id, conversation_id, "step", &payload);
 
-        let activity = json!({
-            "type": "supervisor_activity",
+        let local_step = json!({
+            "type": "supervisor_step",
             "conversation_id": conversation_id,
             "supervisor_bot_id": self.supervisor_bot_id(),
             "run_id": brain_run_id,
@@ -269,10 +266,28 @@ impl SupervisorEngine {
             "is_error": is_error,
             "ts": ts,
         });
-        self.emit_local(activity.clone());
+        self.emit_local(local_step);
         if let Some(f) = self.bridge.lock().unwrap().on_remote_activity.clone() {
-            f(activity);
+            f(json!({
+                "type": "supervisor_activity",
+                "conversation_id": conversation_id,
+                "supervisor_bot_id": self.supervisor_bot_id(),
+                "run_id": brain_run_id,
+                "phase": phase,
+                "label": label,
+                "detail": detail,
+                "is_error": is_error,
+                "ts": ts,
+            }));
         }
+    }
+
+    fn emit_pending_reply_local(&self, reply: &PendingReply) {
+        let mut ev = serde_json::to_value(reply).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("type".into(), json!("supervisor_local_reply"));
+        }
+        self.emit_local(ev);
     }
 
     fn conv_lock(&self, conv_id: &str) -> Arc<TokioMutex<()>> {
@@ -559,10 +574,7 @@ impl SupervisorEngine {
                 updated_at: ts.clone(),
             };
             if self.store.insert_pending_reply(&reply).is_ok() {
-                self.emit_local(json!({
-                    "type": "supervisor_local_reply",
-                    "reply": reply,
-                }));
+                self.emit_pending_reply_local(&reply);
                 if let Some(ref f) = sync_fn {
                     if reply.status == "ready" {
                         tokio::spawn(f(reply));
