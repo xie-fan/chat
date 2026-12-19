@@ -17,7 +17,7 @@
 }
 .settings h3 { margin: 12px 0; font-weight: 650; font-size: 16px; }
 .row h3 { margin: 0 0 4px; }
-.row, .machine, .snippet {
+.row, .machine, .snippet, .hook {
   display: flex;
   gap: 12px;
   align-items: center;
@@ -66,9 +66,17 @@
 .settings input:disabled { cursor: default; opacity: .5; }
 .settings :focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2px; }
 .online { font-size: 13px; color: var(--ok-fg); }
-.muted, .machine small, .note { font-size: 13px; color: var(--text-muted); }
+.muted, .machine small, .hook small, .note { font-size: 13px; color: var(--text-muted); }
 .note { margin: 0; padding: 14px 18px; line-height: 1.75; background: var(--accent-soft); color: var(--text-secondary); }
-.machine > div { flex: 1; min-width: 0; }
+.machine > div, .hook > div { flex: 1; min-width: 0; }
+.hookHeader { flex-wrap: wrap; gap: 8px; }
+.hookHeader h3 { flex: 1; white-space: nowrap; margin: 0; }
+.hook { padding: 10px 0; gap: 8px; }
+.hook span { margin-inline-start: 8px; padding: 2px 6px; border-radius: 6px; background: var(--bg-subtle); white-space: nowrap; }
+.hook .hookError { color: var(--danger-fg); background: var(--danger-soft-bg); font-size: 13px; }
+.hook small { display: block; margin-top: 3px; overflow-wrap: anywhere; }
+.hook small[title] { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; user-select: text; }
+.settings [role="alert"] { overflow-wrap: anywhere; }
 .machine input { width: 100%; }
 .machine small { display: block; padding-top: 5px; }
 .machine .remove, .settings [role="alert"], .copy-tip-failed { color: var(--danger-fg); }
@@ -92,7 +100,7 @@
   .settings section { padding: 4px 12px; }
   .row, .machine { gap: 8px; }
   .row > label { gap: 8px; }
-  .machine { flex-wrap: wrap; }
-  .machine > div { flex-basis: 100%; }
+  .machine, .hook { flex-wrap: wrap; }
+  .machine > div, .hook > div { flex-basis: 100%; }
   .machine select { flex: 1; }
 }

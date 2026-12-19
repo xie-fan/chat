@@ -103,6 +103,7 @@ async fn config_is_stable_private_and_keeps_tokens_out_of_views() {
     drop(socket);
     let view = state.set_port(port).await.unwrap();
     assert_eq!(view["running"], true);
+    assert_eq!(view["config_path"], json!(path));
     assert!(view["error"].is_null());
     assert_eq!(state.set_port(port).await.unwrap(), view);
     state.inner.lock().unwrap().error = Some("retry".into());
@@ -132,6 +133,7 @@ async fn config_is_stable_private_and_keeps_tokens_out_of_views() {
     // 原配置文件不能用作目录。模拟新端口可用，但原子替换配置失败。
     state.inner.lock().unwrap().path = path.join("invalid");
     assert!(state.set_port(other).await.is_err());
+    state.inner.lock().unwrap().path = path.clone();
     assert_eq!(state.inner.lock().unwrap().view(), view);
     assert_eq!(Config::load(&path).unwrap().port, port);
     assert!(std::net::TcpListener::bind(("127.0.0.1", other)).is_ok());
@@ -140,7 +142,6 @@ async fn config_is_stable_private_and_keeps_tokens_out_of_views() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    state.inner.lock().unwrap().path = path;
     state.set_port(other).await.unwrap();
     state.set_port(port).await.unwrap();
     assert!(std::net::TcpListener::bind(("127.0.0.1", other)).is_ok());
@@ -415,4 +416,807 @@ async fn stale_initialize_issues_new_session_and_fifo_termination_is_scoped() {
         404
     );
     assert_eq!(ping("session-1").send().await.unwrap().status(), 200);
+}
+
+async fn post_hook(state: &LocalMcp, base: &str, query: &str, payload: Value) -> Value {
+    let response = request(state, &format!("{base}/hook/notify{query}"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn native_hook_fields_and_legacy_overrides() {
+    let (dir, state, base, calls) = setup().await;
+    for (query, body, expected) in [
+        (
+            "?harness=Codex",
+            json!({
+                "hook_event_name":"Stop", "cwd":"C:\\work\\项目\\", "session_id":"extra",
+                "last_assistant_message":"第一行\n第二行", "message":"ignored", "prompt":"  发布\n  版本 "
+            }),
+            json!({"project":"项目", "harness":"Codex", "title":"发布 版本", "content":"第一行\n第二行", "kind":"done"}),
+        ),
+        (
+            "?harness=Claude%20Code",
+            json!({
+                "hook_event_name":"PermissionRequest", "cwd":"/tmp/chat///", "tool_name":"Bash",
+                "tool_input":{"command":"pwd"}, "message":"审批命令"
+            }),
+            json!({"title":"需要审批 · Bash", "harness":"Claude Code","project":"chat","content":"审批命令","kind":"approval"}),
+        ),
+        (
+            "?harness=Antigravity",
+            json!({
+                "cwd":"C:\\", "workspacePaths":["/code/agent/", "/ignored"], "hookEventName":"Stop",
+                "terminationReason":"ERROR", "error":"失败"
+            }),
+            json!({"project":"agent","title":"执行出错","kind":"done","content":"失败"}),
+        ),
+        (
+            "?event=Stop",
+            json!({
+                "cwd":"C:\\", "lastUserInput":"\n   问题 1 \r\n  和问题 2 ", "terminationReason":"SUCCESS"
+            }),
+            json!({"title":"问题 1 和问题 2","content":"任务已完成：问题 1 和问题 2","project":"Hook"}),
+        ),
+        (
+            "?harness=Pi",
+            json!({"hook_event_name":"agent_end", "last_assistant_message":"执行结果", "cwd":"/"}),
+            json!({"kind":"done","title":"执行完成","content":"执行结果","project":"Hook"}),
+        ),
+        (
+            "?harness=DeepSeek+Harness",
+            json!({"hook_event_name":"turn/end", "reason":{"kind":"error","error":{"message":"失败详情"}}}),
+            json!({"kind":"done","title":"执行出错","content":"失败详情","harness":"DeepSeek Harness"}),
+        ),
+        (
+            "?kind=question&harness=Pi",
+            json!({"hook_event_name":"Stop", "harness":" ", "project":"  ", "title":"", "cwd":"D:/a/b"}),
+            json!({"project":"b","title":"等待确认","content":"需要确认","kind":"question","harness":"Pi"}),
+        ),
+        (
+            "?harness=Pi",
+            json!({"hookEventName":"tool_approval_requested","toolName":"Edit","reason":"确认写入"}),
+            json!({"title":"需要审批 · Edit","content":"确认写入","kind":"approval"}),
+        ),
+        (
+            "",
+            json!({"hook_event_name":"Notification"}),
+            json!({"kind":"approval","content":"Hook 正在等待审批"}),
+        ),
+        (
+            "",
+            json!({"hook_event_name":"approval/request"}),
+            json!({"kind":"approval","title":"需要审批"}),
+        ),
+        (
+            "?kind=done",
+            json!({}),
+            json!({"content":"任务 已完成本轮执行"}),
+        ),
+    ] {
+        let result = post_hook(&state, &base, query, body).await;
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(&result["received"][field], value, "{query} {field}");
+        }
+    }
+    let file = dir.path().join("legacy.txt");
+    std::fs::write(&file, "proof-of-upload").unwrap();
+    let direct = post_hook(
+        &state,
+        &base,
+        "?kind=approval&harness=Pi",
+        json!({
+            "project":"legacy", "title":"标题", "content":"正文", "harness":"Codex",
+            "file_path":file, "kind":"done", "force":true, "last_assistant_message":"other"
+        }),
+    )
+    .await;
+    assert_eq!(
+        direct["received"],
+        json!({
+            "project":"legacy", "title":"标题", "content":"正文", "harness":"Codex",
+            "attachment_id":"attached", "kind":"done", "force":true
+        })
+    );
+    let count = calls.lock().unwrap().len();
+    for (query, body) in [
+        ("", json!([])),
+        ("", Value::Null),
+        ("", json!({"kind":"invalid"})),
+        ("", json!({"kind":null})),
+        ("", json!({"kind":{"done":null},"canceled":true})),
+        ("?kind=unexpected", json!({})),
+    ] {
+        let res = request(&state, &format!("{base}/hook/notify{query}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+    }
+    assert_eq!(calls.lock().unwrap().len(), count);
+}
+
+fn call_notify(state: &LocalMcp, base: &str, arguments: Value) -> reqwest::RequestBuilder {
+    request(state, &format!("{base}/mcp")).json(&json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"chat_notify","arguments":arguments}
+    }))
+}
+
+#[tokio::test]
+async fn hook_truncation_preserves_unicode_and_mcp_remains_strict() {
+    let (_dir, state, base, calls) = setup().await;
+    let long = "🚀".repeat(16_005);
+    let response = post_hook(
+        &state,
+        &base,
+        "?kind=done",
+        json!({
+            "project":long, "title":long, "last_assistant_message":long, "harness":long
+        }),
+    )
+    .await;
+    for (field, limit) in [
+        ("project", 80),
+        ("title", 120),
+        ("harness", 60),
+        ("content", 16_000),
+    ] {
+        assert_eq!(response["received"][field], "🚀".repeat(limit));
+    }
+    let prompt = post_hook(
+        &state,
+        &base,
+        "?kind=done",
+        json!({"prompt":long,
+        "last_assistant_message":format!("{}结尾", " ".repeat(16_001))}),
+    )
+    .await;
+    assert_eq!(prompt["received"]["title"], "🚀".repeat(80));
+    assert_eq!(prompt["received"]["content"], "结尾");
+    let tool = post_hook(&state, &base, "", json!({"toolName":long})).await;
+    assert_eq!(
+        tool["received"]["title"].as_str().unwrap().chars().count(),
+        120
+    );
+    let response = call_notify(
+        &state,
+        &base,
+        json!({"project":"X","title":"T","content":"C","cwd":"/extra"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn hook_guardrails_skip_locally_even_with_an_attachment() {
+    let (dir, state, base, calls) = setup().await;
+    for (mut body, reason) in [
+        (json!({"stop_hook_active":true}), "stop_hook_active"),
+        (json!({"continuationActive":true}), "continuation_active"),
+        (
+            json!({"terminationReason":"USER_CANCELED"}),
+            "user_canceled",
+        ),
+        (json!({"reason":"aborted"}), "user_canceled"),
+        (json!({"reason":{"kind":"aborted"}}), "user_canceled"),
+        (json!({"canceled":true}), "user_canceled"),
+        (json!({"cancelled":true}), "user_canceled"),
+        (json!({"is_subagent":true}), "subagent"),
+        (json!({"isSubagent":true}), "subagent"),
+        (json!({"origin":"subagent"}), "subagent"),
+        (json!({"agentKind":"sub"}), "subagent"),
+        (json!({"parent_session":"one"}), "subagent"),
+        (json!({"parentSession":"one"}), "subagent"),
+        (json!({"reason":{"kind":"interrupted"}}), "non_terminal"),
+        (json!({"reason":{"kind":"forked"}}), "non_terminal"),
+    ] {
+        body["file_path"] = json!(dir.path().join("missing"));
+        let result = post_hook(&state, &base, "?kind=done", body).await;
+        assert_eq!(result, json!({"skipped":true,"reason":reason}));
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    let error = post_hook(
+        &state,
+        &base,
+        "?kind=done",
+        json!({
+            "parentSession":" ", "stop_hook_active":false, "error":"something broke"
+        }),
+    )
+    .await;
+    assert_eq!(error["received"]["title"], "执行出错");
+    assert_eq!(error["received"]["content"], "something broke");
+}
+
+#[tokio::test]
+async fn failed_hooks_use_error_details_or_a_failure_summary() {
+    let (_dir, state, base, _calls) = setup().await;
+    for (body, expected) in [
+        (
+            json!({"terminationReason":"ERROR","error":"","lastUserInput":" 部署\n 版本 "}),
+            "任务执行出错：部署 版本",
+        ),
+        (
+            json!({"terminationReason":"ERROR","error":" "}),
+            "Antigravity 执行出错",
+        ),
+        (
+            json!({"reason":{"kind":"error","error":{"message":"","code":"AUTH"}}}),
+            "AUTH",
+        ),
+        (
+            json!({"reason":{"kind":"error","error":{"message":"登录失败","code":"AUTH"}}}),
+            "登录失败",
+        ),
+        (
+            json!({"reason":{"kind":"error","error":{"code":"AUTH"}},"error":"凭据无效"}),
+            "凭据无效",
+        ),
+    ] {
+        let result = post_hook(&state, &base, "?kind=done&harness=Antigravity", body).await;
+        assert_eq!(result["received"]["title"], "执行出错");
+        assert_eq!(result["received"]["content"], expected);
+    }
+}
+
+#[tokio::test]
+async fn dedup_recognizes_mcp_client_families_without_changing_display_names() {
+    let (_dir, state, base, calls) = setup().await;
+    for (index, (client, hook, duplicate)) in [
+        ("codex-mcp-client", "Codex", true),
+        ("codex_cli", "Codex", true),
+        ("Codex Desktop", "Codex", true),
+        ("claude-code", "Claude Code", true),
+        ("ClaudeCode", "Claude Code", true),
+        ("antigravity-cli", "Antigravity", true),
+        ("antigravity-client", "Antigravity", true),
+        ("dsh", "DeepSeek Harness", true),
+        ("dsh-desktop", "DeepSeek Harness", true),
+        ("deepseek-mcp", "DeepSeek Harness", true),
+        ("pi_agent", "Pi", true),
+        ("acme-pi-client", "Pi", true),
+        ("copilot", "Pi", false),
+        ("pilot", "Pi", false),
+        ("codexplain", "Codex", false),
+        ("codex-mcp-client", "Claude Code", false),
+        ("Other_Client", "other_client", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let init = request(&state, &format!("{base}/mcp"))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":client}}}))
+            .send().await.unwrap();
+        let project = format!("repo-{index}");
+        let result = call_notify(
+            &state,
+            &base,
+            json!({"project":project,"title":"T","content":"ok"}),
+        )
+        .header("mcp-session-id", &init.headers()["mcp-session-id"])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(
+            result["result"]["structuredContent"]["received"]["harness"],
+            client
+        );
+        let before = calls.lock().unwrap().len();
+        let query = format!("?kind=done&harness={}", hook.replace(' ', "%20"));
+        let response = post_hook(&state, &base, &query, json!({"project":project})).await;
+        assert_eq!(response["skipped"], duplicate, "{client} vs {hook}");
+        if duplicate {
+            assert_eq!(response["reason"], "recent_mcp_notify");
+            assert_eq!(calls.lock().unwrap().len(), before);
+        } else {
+            assert_eq!(response["received"]["harness"], hook);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dedup_only_matches_successful_recent_mcp_completions() {
+    let (_dir, state, base, calls) = setup().await;
+    for (kind, content) in [("done", "skip"), ("question", "ask"), ("approval", "wait")] {
+        call_notify(
+            &state,
+            &base,
+            json!({"project":"Chat","title":"T","kind":kind,"content":content}),
+        )
+        .send()
+        .await
+        .unwrap();
+    }
+    assert!(state.inner.lock().unwrap().recent_mcp_done.is_empty());
+    call_notify(
+        &state,
+        &base,
+        json!({"project":" Chat ","title":"T","content":"ok","harness":" Codex "}),
+    )
+    .send()
+    .await
+    .unwrap();
+    for query in ["?kind=done&harness=CODEX", "?event=Stop"] {
+        let result = post_hook(&state, &base, query, json!({"cwd":"/work/chat"})).await;
+        assert_eq!(result, json!({"skipped":true,"reason":"recent_mcp_notify"}));
+    }
+    assert_eq!(calls.lock().unwrap().len(), 4);
+    for body in [
+        json!({"project":"Chat","kind":"approval"}),
+        json!({"project":"Chat","kind":"question"}),
+        json!({"project":"Chat","force":true}),
+        json!({"project":"other"}),
+        json!({"project":"Chat","harness":"Pi"}),
+    ] {
+        assert_eq!(
+            post_hook(&state, &base, "?kind=done", body).await["skipped"],
+            false
+        );
+    }
+    assert_eq!(calls.lock().unwrap().len(), 9);
+    state.inner.lock().unwrap().recent_mcp_done[0].2 -= Duration::from_secs(6);
+    let body = json!({"project":"Chat","harness":"Pi","kind":"done"});
+    assert_eq!(
+        post_hook(
+            &state,
+            &base,
+            "?harness=Codex&kind=done",
+            json!({"project":"Chat"})
+        )
+        .await["skipped"],
+        false
+    );
+    assert!(state.inner.lock().unwrap().recent_mcp_done.is_empty());
+    call_notify(
+        &state,
+        &base,
+        json!({"project":"Chat","title":"T","content":"ok"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        post_hook(&state, &base, "", body.clone()).await["reason"],
+        "recent_mcp_notify"
+    );
+    {
+        let mut rt = state.inner.lock().unwrap();
+        for index in 0..65 {
+            rt.record_mcp_done("pi".into(), index.to_string());
+        }
+        assert_eq!(rt.recent_mcp_done.len(), 64);
+        assert_eq!(rt.recent_mcp_done.front().unwrap().1, "1");
+        rt.reset_sessions();
+        assert!(rt.recent_mcp_done.is_empty());
+    }
+    assert_eq!(post_hook(&state, &base, "", body).await["skipped"], false);
+}
+
+async fn run_node(dir: &Path, args: &[&str], stdin: &str) -> String {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("node")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn managed_helper_fails_open_and_reloads_the_loopback_credentials() {
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("fake home");
+    let config = dir.path().join("Chat 配置");
+    hooks::change(&config, &home, "antigravity", true).unwrap();
+    let args = [
+        "Chat 配置/chat-hook-notify.mjs",
+        "--harness",
+        "Antigravity",
+        "--kind",
+        "done",
+        "--event",
+        "Stop",
+        "--antigravity",
+    ];
+    run_node(dir.path(), &["--check", args[0]], "").await;
+    assert_eq!(run_node(dir.path(), &args, "not-json").await, "{}\n");
+    let file = config.join("local-mcp.json");
+    let mut settings = state.inner.lock().unwrap().config.clone();
+    let secret = settings.local_secret.clone();
+    settings.local_secret = "wrong".into();
+    settings.save(&file).unwrap();
+    assert_eq!(run_node(dir.path(), &args, "").await, "{}\n");
+    assert!(calls.lock().unwrap().is_empty());
+    settings.local_secret = secret.clone();
+    settings.save(&file).unwrap();
+    let input = json!({"workspacePaths":["C:\\repo\\app"], "lastUserInput":"检查", "last_assistant_message":"完成"});
+    assert_eq!(
+        run_node(dir.path(), &args, &input.to_string()).await,
+        "{}\n"
+    );
+    let config_json = std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
+    assert!(!config_json.contains(&secret));
+    assert!(!config_json.contains(&format!(":{}", settings.port)));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        json!({"kind":"done","harness":"Antigravity","project":"app","title":"检查","content":"完成","force":false})
+    );
+}
+
+#[tokio::test]
+async fn helper_omits_absent_and_valueless_cli_options() {
+    let (dir, state, _, calls) = setup().await;
+    let config = dir.path().join("config");
+    hooks::change(&config, &dir.path().join("home"), "codex", true).unwrap();
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .config
+        .save(&config.join("local-mcp.json"))
+        .unwrap();
+    let script = "config/chat-hook-notify.mjs";
+    run_node(dir.path(), &[script], r#"{"hook_event_name":"Stop"}"#).await;
+    run_node(
+        dir.path(),
+        &[script, "--harness", "--kind", "--event", "Stop"],
+        "{}",
+    )
+    .await;
+    run_node(
+        dir.path(),
+        &[script, "--event", "--harness", "Claude Code", "--kind"],
+        "{}",
+    )
+    .await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    for (_, body) in &calls[..2] {
+        assert!(body["harness"].is_null());
+        assert_eq!(body["kind"], "done");
+    }
+    assert_eq!(calls[2].1["harness"], "Claude Code");
+    assert_eq!(calls[2].1["kind"], "approval");
+}
+
+#[tokio::test]
+async fn command_hooks_quote_paths_and_harness_names_in_the_native_shell() {
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("Chat config with spaces");
+    hooks::change(&config, &home, "claude", true).unwrap();
+    let settings = state.inner.lock().unwrap().config.clone();
+    settings.save(&config.join("local-mcp.json")).unwrap();
+    let exercise = r#"
+        import { execSync, execFileSync } from "node:child_process";
+        import { readFileSync } from "node:fs";
+        const { hooks } = JSON.parse(readFileSync(".claude/settings.json", "utf8"));
+        const command = hooks.PermissionRequest[0].hooks[0].command;
+        const options = { input: '{"tool_name":"Bash"}', timeout: 4500 };
+        execSync(command, options);
+        if (process.platform === "win32") {
+          execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], options);
+        }
+    "#;
+    run_node(&home, &["--input-type=module", "-e", exercise], "").await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), if cfg!(windows) { 2 } else { 1 });
+    for (_, body) in calls.iter() {
+        assert_eq!(body["harness"], "Claude Code");
+        assert_eq!(body["kind"], "approval");
+        assert_eq!(body["title"], "需要审批 · Bash");
+    }
+}
+
+#[tokio::test]
+async fn deepseek_observes_approvals_before_the_desktop_answerer_and_uses_current_cwd() {
+    let (dir, state, _, _) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    hooks::change(&config, &home, "deepseek", true).unwrap();
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .config
+        .save(&config.join("local-mcp.json"))
+        .unwrap();
+    let exercise = r#"
+        import assert from "node:assert/strict";
+        import { apply } from "./.dsh/chat-notify.mjs";
+        import { promises as fs } from "node:fs";
+        const sent = [];
+        globalThis.fetch = async (_, { body }) => {
+          sent.push(JSON.parse(body));
+          return {};
+        };
+        const read = fs.readFile;
+        let reads = 0;
+        fs.readFile = (...args) => { reads++; return read(...args); };
+        let cwd = "/repo/before";
+        const session = { id: "main", header: { cwd: "/repo/original" } };
+        const result = Promise.resolve("allowed-once");
+        let answered = 0;
+        // The existing desktop answerer owns the result and never calls next().
+        const listeners = [() => { answered++; return result; }];
+        let emit;
+        apply({
+          on(event, listener, options) {
+            if (event === "session/event") emit = (type, data) => listener(session, { type, data });
+            if (event === "approval/request") {
+              if (options?.prepend) listeners.unshift(listener);
+              else listeners.push(listener);
+            }
+          },
+          get: name => name === "workingDirectory" ? { get: current => current.id === session.id ? cwd : null } : null,
+        });
+        function approve(toolName) {
+          const expected = answered + 1;
+          const request = { toolName, get agent() {
+            assert.equal(answered, expected);
+            return { session: { ...session } };
+          }};
+          const dispatch = index => listeners[index](request, () => dispatch(index + 1));
+          assert.equal(dispatch(0), result);
+          assert.equal(answered, expected);
+        }
+        emit("turn/start");
+        emit("user/message", { source: { kind: "ds-bot" } });
+        approve("internal");
+        emit("user/message", { source: { kind: "user" } });
+        cwd = "/repo/approval";
+        approve("Edit");
+        cwd = "/repo/end";
+        emit("turn/end", { reason: { kind: "error", error: { code: "AUTH" } } });
+        process.once("beforeExit", () => {
+          const approval = sent.find(item => item.hook_event_name === "approval/request");
+          assert.equal(approval?.tool_name, "Edit");
+          assert.equal(approval.cwd, "/repo/approval");
+          const end = sent.find(item => item.hook_event_name === "turn/end");
+          assert.equal(end.cwd, "/repo/end");
+          assert.equal(end.error, "AUTH");
+          assert.equal(sent.length, 2);
+          assert.equal(reads, 2);
+        });
+    "#;
+    run_node(&home, &["--input-type=module", "-e", exercise], "").await;
+}
+
+#[tokio::test]
+async fn pi_preserves_assistant_text_and_flushes_only_on_shutdown() {
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    hooks::change(&config, &home, "pi", true).unwrap();
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .config
+        .save(&config.join("local-mcp.json"))
+        .unwrap();
+    std::fs::copy(
+        home.join(".pi/agent/extensions/chat-notify.ts"),
+        home.join("pi.mjs"),
+    )
+    .unwrap();
+    let exercise = r#"
+        import assert from "node:assert/strict";
+        import extension from "./pi.mjs";
+        const post = globalThis.fetch;
+        let delivered = 0;
+        globalThis.fetch = async (...args) => {
+          const response = await post(...args);
+          if (response.ok) delivered++;
+          return response;
+        };
+        const pi = {};
+        extension({ on: (name, callback) => pi[name] = callback });
+        const ctx = { cwd: "/repo/pi", sessionManager: { getSessionId: () => "main" } };
+        const assistant = content => ({ role: "assistant", content });
+        const toolCall = assistant([{ type: "toolCall", name: "Read" }]);
+        const send = message => pi.message_end({ message }, ctx);
+        const end = event => assert.equal(pi.agent_end(event, ctx), undefined);
+        pi.agent_start({}, ctx);
+        send(assistant("continued"));
+        end({ willContinue: true });
+        end({});
+        pi.agent_start({}, ctx);
+        send(assistant("before tool"));
+        send({ ...toolCall, stopReason: "error", errorMessage: "tool failed" });
+        end({});
+        pi.agent_start({}, ctx);
+        send(toolCall);
+        end({ messages: [
+          assistant("older"), assistant([{ type: "text", text: "from " }, { type: "text", text: "history" }]),
+          toolCall, { role: "user", content: "ignored" },
+        ] });
+        send(assistant("aborted"));
+        send({ ...toolCall, stopReason: "aborted" });
+        end({});
+        assert.equal(pi.tool_approval_requested({ toolName: "Read" }, ctx), undefined);
+        assert.equal(delivered, 0);
+        await pi.session_shutdown({ reason: "quit" }, ctx);
+        // Check before Node drains any remaining work on its own.
+        assert.equal(delivered, 4);
+        assert.deepEqual(await pi.session_shutdown({ reason: "quit" }, ctx), []);
+    "#;
+    run_node(&home, &["--input-type=module", "-e", exercise], "").await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    for (title, content) in [
+        ("执行完成", "continued"),
+        ("执行出错", "before tool"),
+        ("执行完成", "from history"),
+        ("需要审批 · Read", "需要审批 · Read"),
+    ] {
+        assert!(
+            calls
+                .iter()
+                .any(|(_, body)| body["title"] == title && body["content"] == content),
+            "{calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pi_one_shot_can_exit_immediately_after_shutdown() {
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    hooks::change(&config, &home, "pi", true).unwrap();
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .config
+        .save(&config.join("local-mcp.json"))
+        .unwrap();
+    std::fs::copy(
+        home.join(".pi/agent/extensions/chat-notify.ts"),
+        home.join("pi.mjs"),
+    )
+    .unwrap();
+    let exercise = r#"
+        import extension from "./pi.mjs";
+        const pi = {};
+        extension({ on: (name, callback) => pi[name] = callback });
+        const ctx = { cwd: "/repo/one-shot" };
+        pi.agent_end({ messages: [{ role: "assistant", content: "one-shot reply" }] }, ctx);
+        await pi.session_shutdown({ reason: "quit" }, ctx);
+        process.exit(0);
+    "#;
+    run_node(&home, &["--input-type=module", "-e", exercise], "").await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["content"], "one-shot reply");
+}
+
+#[tokio::test]
+async fn generated_extensions_filter_background_turns_and_delegate_approval() {
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("Chat 配置");
+    for id in ["pi", "deepseek"] {
+        hooks::change(&config, &home, id, true).unwrap();
+    }
+    let settings = state.inner.lock().unwrap().config.clone();
+    settings.save(&config.join("local-mcp.json")).unwrap();
+    // Pi 模板使用 TypeScript 的 JS 子集，复制后可直接交给 Node 18 运行。
+    std::fs::copy(
+        home.join(".pi/agent/extensions/chat-notify.ts"),
+        home.join("pi.mjs"),
+    )
+    .unwrap();
+    for file in ["pi.mjs", ".dsh/chat-notify.mjs"] {
+        run_node(&home, &["--check", file], "").await;
+        assert!(!std::fs::read_to_string(home.join(file))
+            .unwrap()
+            .contains(&settings.local_secret));
+    }
+    let exercise = r#"
+        import assert from "node:assert/strict";
+        import piExtension from "./pi.mjs";
+        import { apply, name, inject } from "./.dsh/chat-notify.mjs";
+        const pi = {};
+        piExtension({ on: (event, cb) => pi[event] = cb });
+        const ctx = { cwd: "/repo/pi", sessionManager: { getSessionId: () => "pi" } };
+        const parts = [{ type: "text", text: "A" }, { type: "thinking", text: "private" }, { type: "text", text: "B" }];
+        pi.before_agent_start({}, ctx);
+        pi.message_end({ message: { role: "assistant", content: "old" } }, ctx);
+        pi.agent_end({ willContinue: true }, ctx);
+        pi.agent_start({}, ctx);
+        pi.message_end({ message: { role: "assistant", content: parts } }, ctx);
+        pi.message_end({ message: { role: "user", content: "ignored" } }, ctx);
+        assert.equal(pi.agent_end({}, ctx), undefined);
+        pi.agent_end({ aborted: true }, ctx);
+        pi.agent_end({}, { ...ctx, agentKind: "sub" });
+        pi.tool_approval_requested({}, { sessionManager: { getHeader: () => ({ parentSession: "parent" }) } });
+        pi.tool_approval_requested({ toolName: "Edit" }, ctx);
+
+        assert.equal(name, "chat-notify");
+        assert.deepEqual(inject, []);
+        const ds = {};
+        apply({ on: (event, cb) => ds[event] = cb });
+        const session = { id: "main", header: { cwd: "/repo/dsh" } };
+        const emit = (type, data, target = session) => ds["session/event"](target, { type, data });
+        emit("turn/start");
+        emit("user/message", { source: { kind: "ds-bot" } });
+        emit("turn/end");
+        for (const kind of ["aborted", "interrupted", "forked"]) emit("turn/end", { reason: { kind } });
+        for (const meta of [{ origin: "subagent" }, { parentSession: "p" }, { delegationDepth: 1 }])
+          emit("turn/end", {}, { meta });
+        emit("turn/start");
+        emit("user/message", { source: { kind: "system" } });
+        emit("user/message", { source: { kind: "user" } });
+        emit("assistant/message", { message: { content: "old" } });
+        emit("assistant/message", { message: { content: parts } });
+        emit("turn/end", { reason: { kind: "completed" } });
+        emit("turn/start");
+        emit("turn/end", { reason: { kind: "error", error: { message: "broken" } } });
+        const result = Promise.resolve("prompt");
+        for (const target of [session, { header: { origin: "subagent" } }]) {
+          let delegated = 0;
+          const req = { get agent() { assert.equal(delegated, 1); return { session: target }; }, toolName: "Read" };
+          assert.equal(ds["approval/request"](req, () => { delegated++; return result; }), result);
+          assert.equal(delegated, 1);
+        }
+    "#;
+    run_node(&home, &["--input-type=module", "-e", exercise], "").await;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    for (project, kind, title, content) in [
+        ("pi", "done", "执行完成", "AB"),
+        ("pi", "approval", "需要审批 · Edit", "需要审批 · Edit"),
+        ("dsh", "done", "执行完成", "AB"),
+        ("dsh", "done", "执行出错", "broken"),
+        ("dsh", "approval", "需要审批 · Read", "需要审批 · Read"),
+    ] {
+        assert!(
+            calls.iter().any(|(_, body)| body["project"] == project
+                && body["kind"] == kind
+                && body["title"] == title
+                && body["content"] == content),
+            "{calls:?}"
+        );
+    }
 }

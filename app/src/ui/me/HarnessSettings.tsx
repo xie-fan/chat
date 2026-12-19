@@ -3,7 +3,7 @@ import { harnessApi, isDesktopShell, session } from "../../api";
 import { localMcpApi } from "../../localMcp";
 import { applyHarnessEvent, setState, useAppSelector } from "../../store";
 import { bindStyles } from "../../styles/cx";
-import type { HarnessMachineView, HarnessPolicy, LocalMcpState } from "../../types";
+import type { HarnessHookStatus, HarnessMachineView, HarnessPolicy, LocalMcpState } from "../../types";
 import { refreshHarnessMachines, updateHarnessMachine } from "../../ws";
 import { CheckIcon, CopyIcon, TrashIcon } from "../icons";
 import { confirmDialog } from "../Modal";
@@ -104,9 +104,9 @@ function CopyTextButton({
 }
 
 const rules = [
-  "任务完成、需要确认或需要审批时，调用一次 chat_notify，kind 分别用 done、question、approval。",
+  "已配置自动通知 Hook 时，普通任务完成由 Hook 通知，避免重复发送 done。没有对应 Hook 的 Harness 可调用一次 chat_notify 发送 done 或 approval。",
+  "发送本机附件（file_path）或任务中途需要确认（kind: question）时调用 chat_notify。仅当用户明确要求始终通知时传 force: true。",
   "通知为单向，发送后正常结束。收到 skipped: true 时停止重试，无需等待 Chat 回复。",
-  "仅当用户明确要求本次任务始终通知 Chat 时，才传 force: true。",
 ].join("\n");
 
 function Snippet({ title, text }: { title: string; text: string }) {
@@ -126,7 +126,14 @@ function Snippets({ local }: { local: LocalMcpState }) {
   const base = `http://127.0.0.1:${local.port}`;
   const auth = `Bearer ${local.local_secret}`;
   const mcp = { mcpServers: { chat: { type: "http", url: base + "/mcp", headers: { Authorization: auth } } } };
-  const command = `node -e "fetch('${base}/hook/notify',{method:'POST',headers:{Authorization:'${auth}','Content-Type':'application/json'},body:JSON.stringify({content:'Claude Code 正在等待审批',harness:'Claude Code'})})"`;
+  // 路径在 shell 的双引号和 Node 的单引号内各解析一次，用 JS 转义保留特殊字符。
+  const path = local.config_path.replace(/[\\'"%$!\x60\r\n]/g, (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+  const command = [
+    `node -e "try{const config=require('${path}');`,
+    "fetch('http://127.0.0.1:'+config.port+'/hook/notify',{method:'POST',redirect:'error',signal:AbortSignal.timeout(3000),",
+    "headers:{Authorization:'Bearer '+config.local_secret,'Content-Type':'application/json'},",
+    `body:JSON.stringify({harness:'Claude Code',kind:'approval'})}).catch(()=>{})}catch{}"`,
+  ].join("");
   const hook = { hooks: { [event]: [{
     ...(event === "Notification" && { matcher: "permission_prompt" }),
     hooks: [{ type: "command", command, timeout: 8 }],
@@ -141,12 +148,84 @@ function Snippets({ local }: { local: LocalMcpState }) {
         </select>
       </label>
       <Snippet title="Hook 审批提醒示例（Node.js 18+）" text={JSON.stringify(hook, null, 2)} />
-      <Snippet title="通用 Rules 模板（Claude Code / Codex / Antigravity / Pi）" text={rules} />
+      <Snippet title="通用 Rules 模板（Claude Code / Codex / Antigravity / Pi / DeepSeek Harness）" text={rules} />
     </section>
   );
 }
 
 type Run = (action: () => Promise<void>) => void;
+
+function useMountedRef() {
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  return mounted;
+}
+
+const hookLabels = { installed: "已配置", outdated: "需更新", not_installed: "未配置", error: "配置异常" };
+
+function HookSettings({ run }: { run: Run }) {
+  const mounted = useMountedRef();
+  const [hooks, setHooks] = useState<HarnessHookStatus[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void localMcpApi.listHooks().then(
+      (items) => { if (active) setHooks(items); },
+      (e) => { if (active) setError(String(e)); },
+    );
+    return () => { active = false; };
+  }, []);
+
+  const update = (action: () => Promise<HarnessHookStatus[]>) => run(async () => {
+    setError("");
+    try {
+      const items = await action();
+      if (mounted.current) setHooks(items);
+    } catch (e) {
+      if (mounted.current) setError(String(e));
+    }
+  });
+  const install = (id: HarnessHookStatus["id"] | "all") => update(() => localMcpApi.installHook(id));
+  const loading = hooks === null && !error;
+  const canInstall = hooks?.some(({ detected, status }) => detected && (status === "not_installed" || status === "outdated"));
+  return (
+    <section>
+      <div className={cx("row hookHeader")}>
+        <h3>自动通知 Hook</h3>
+        <button disabled={loading} onClick={() => update(localMcpApi.listHooks)}>重新检测</button>
+        <button disabled={!canInstall} onClick={() => install("all")}>一键配置全部</button>
+      </div>
+      {loading && <p className={styles.muted} role="status">正在检测本机工具…</p>}
+      {error && <p role="alert">{error}</p>}
+      {hooks?.map(({ id, name, status, detected, events, config_path, note }) => {
+        const installed = status === "installed";
+        const outdated = status === "outdated";
+        const failed = status === "error";
+        const action = failed ? "重试" : outdated ? "更新" : "配置";
+        return (
+          <div key={id} className={styles.hook}>
+            <div>
+              <strong>{name}</strong>
+              <span className={failed ? styles.hookError : installed ? styles.online : styles.muted}>
+                {!detected && status === "not_installed" ? "未检测到" : hookLabels[status]}
+              </span>
+              <small>{events.join(" · ")}</small>
+              <small title={config_path}>{config_path}</small>
+              {note && <small role={failed ? "alert" : undefined}>{note}</small>}
+            </div>
+            {(failed || outdated || (detected && !installed)) &&
+              <button aria-label={action + " " + name} onClick={() => install(id)}>{action}</button>}
+            {(installed || outdated) &&
+              <button aria-label={"卸载 " + name} onClick={() => update(() => localMcpApi.uninstallHook(id))}>卸载</button>}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
 
 function LocalServer({ local, run }: { local: LocalMcpState; run: Run }) {
   const binding = local.binding;
@@ -206,6 +285,7 @@ function LocalServer({ local, run }: { local: LocalMcpState; run: Run }) {
             onChange={(e) => run(() => localMcpApi.options({ auto_present_on_focus: e.target.checked }))} />
         </label>
       </section>
+      <HookSettings run={run} />
       {online && <Snippets local={local} />}
     </>
   );
@@ -243,7 +323,8 @@ function MachineRow({ machine, run }: { machine: HarnessMachineView; run: Run })
 }
 
 export default function HarnessSettings() {
-  const desktop = isDesktopShell();
+  const mounted = useMountedRef();
+  const desktop = __IS_DESKTOP_TARGET__ && isDesktopShell();
   const machines = useAppSelector((s) => s.harnessMachines);
   const local = useAppSelector((s) => s.localMcp);
   const localError = useAppSelector((s) => s.localMcpError);
@@ -252,13 +333,15 @@ export default function HarnessSettings() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    void refreshHarnessMachines().catch((e) => setError(String(e)));
-  }, []);
+    void refreshHarnessMachines().catch((e) => { if (mounted.current) setError(String(e)); });
+  }, [mounted]);
   const run: Run = (action) => {
     if (busy) return;
     setBusy(true);
     setError("");
-    void action().catch((e) => setError(String(e))).finally(() => setBusy(false));
+    void action()
+      .catch((e) => { if (mounted.current) setError(String(e)); })
+      .finally(() => { if (mounted.current) setBusy(false); });
   };
   const retention = async (value: number) => {
     const gen = session();

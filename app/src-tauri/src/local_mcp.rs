@@ -1,15 +1,17 @@
 //! 桌面回环服务。机器凭据留在本机配置里，只有当前登录账号能接收请求。
+mod hooks;
 mod http;
 mod presence;
 #[cfg(test)]
 mod tests;
 
+use hooks::HarnessHookStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
@@ -117,12 +119,35 @@ struct Runtime {
     listener: Option<Listener>,
     error: Option<String>,
     sessions: VecDeque<(String, String)>,
+    recent_mcp_done: VecDeque<(String, String, Instant)>,
 }
 
 impl Runtime {
     fn reset_sessions(&mut self) {
         self.generation += 1;
         self.sessions.clear();
+        self.recent_mcp_done.clear();
+    }
+
+    fn prune_mcp_done(&mut self) {
+        self.recent_mcp_done
+            .retain(|(_, _, at)| at.elapsed() < Duration::from_secs(5));
+    }
+
+    fn record_mcp_done(&mut self, harness: String, project: String) {
+        self.prune_mcp_done();
+        if self.recent_mcp_done.len() >= 64 {
+            self.recent_mcp_done.pop_front();
+        }
+        self.recent_mcp_done
+            .push_back((harness, project, Instant::now()));
+    }
+
+    fn matches_mcp_done(&mut self, harness: &str, project: &str) -> bool {
+        self.prune_mcp_done();
+        self.recent_mcp_done.iter().any(|(name, repo, _)| {
+            repo == project && (name.is_empty() || harness.is_empty() || name == harness)
+        })
     }
 
     fn binding(&self) -> Option<&AccountMachineBinding> {
@@ -159,7 +184,7 @@ impl Runtime {
         }));
         json!({
             "account": self.active, "binding": binding, "port": self.config.port, "local_secret": self.config.local_secret,
-            "hostname": hostname(), "running": self.listener.is_some(), "error": self.error,
+            "config_path": self.path, "hostname": hostname(), "running": self.listener.is_some(), "error": self.error,
         })
     }
 
@@ -222,6 +247,7 @@ impl Target {
 pub struct LocalMcp {
     inner: Arc<Mutex<Runtime>>,
     port_lock: Arc<tokio::sync::Mutex<()>>,
+    hooks_lock: Arc<tokio::sync::Mutex<()>>,
     client: reqwest::Client,
 }
 
@@ -244,10 +270,28 @@ impl LocalMcp {
                 listener: None,
                 error: None,
                 sessions: VecDeque::new(),
+                recent_mcp_done: VecDeque::new(),
             })),
             port_lock: Default::default(),
+            hooks_lock: Default::default(),
             client,
         })
+    }
+
+    async fn hooks(
+        &self,
+        action: impl FnOnce(&Path, &Path) -> Result<Vec<HarnessHookStatus>, String> + Send + 'static,
+    ) -> Result<Vec<HarnessHookStatus>, String> {
+        let path = self.inner.lock().unwrap().path.clone();
+        let guard = self.hooks_lock.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let config_dir = path.parent().ok_or("缺少本机 MCP 配置目录")?;
+            let home_dir = dirs::home_dir().ok_or("无法获取用户目录")?;
+            action(config_dir, &home_dir)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn set_port(&self, port: u16) -> Result<Value, String> {
@@ -375,6 +419,38 @@ pub async fn shutdown(app: &AppHandle) {
 #[tauri::command]
 pub fn local_mcp_get_state(service: State<'_, McpService>) -> Result<Value, String> {
     Ok(service.get()?.inner.lock().unwrap().view())
+}
+
+#[tauri::command]
+pub async fn local_mcp_list_hooks(
+    service: State<'_, McpService>,
+) -> Result<Vec<HarnessHookStatus>, String> {
+    service
+        .get()?
+        .hooks(|config, home| Ok(hooks::list(config, home)))
+        .await
+}
+
+#[tauri::command]
+pub async fn local_mcp_install_hook(
+    service: State<'_, McpService>,
+    harness: String,
+) -> Result<Vec<HarnessHookStatus>, String> {
+    service
+        .get()?
+        .hooks(move |config, home| hooks::change(config, home, &harness, true))
+        .await
+}
+
+#[tauri::command]
+pub async fn local_mcp_uninstall_hook(
+    service: State<'_, McpService>,
+    harness: String,
+) -> Result<Vec<HarnessHookStatus>, String> {
+    service
+        .get()?
+        .hooks(move |config, home| hooks::change(config, home, &harness, false))
+        .await
 }
 
 #[tauri::command]

@@ -1,7 +1,7 @@
 use super::{LocalMcp, Target, NOT_ENABLED};
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
@@ -9,10 +9,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 const SESSION: &str = "mcp-session-id";
-const INSTRUCTIONS: &str = "Call chat_notify once when a task finishes (done), is blocked on user confirmation (question), or needs attention for an approval prompt (approval). Notifications are one-way. Never wait for a reply in Chat. A successful skipped:true means the user is present on this machine or its policy mutes notifications. Finish normally and do not retry. Use force:true only when the user explicitly asks to always notify Chat for this task.";
+const INSTRUCTIONS: &str = "Automatic completion hooks send ordinary done notifications. When installed, do not duplicate them with chat_notify. Call chat_notify once for local file attachments (file_path), mid-task questions (kind: question), or completion in a harness without a completion hook (kind: done). Use kind: approval for approval prompts without a hook. Use force: true only when the user explicitly requests a notification regardless of policy. Notifications are one-way. Never wait for a reply in Chat. On skipped: true, finish normally and do not retry.";
 
 pub(super) fn router(state: LocalMcp) -> Router {
     Router::new()
@@ -174,13 +175,26 @@ async fn mcp(
             if params["name"] != "chat_notify" {
                 return rpc_error(id, -32602, "Unknown tool");
             }
-            let args = match serde_json::from_value::<Notification>(params["arguments"].clone()) {
+            let mut args = match serde_json::from_value::<Notification>(params["arguments"].clone())
+            {
                 Ok(args) => args,
                 Err(e) => return rpc_error(id, -32602, &e.to_string()),
             };
-            match notify(&state, target, args, fallback).await {
-                Ok(value) => json!({"isError":false,"structuredContent":value,
-                    "content":[{"type":"text","text":value.to_string()}]}),
+            if args.harness.as_deref().unwrap_or("").trim().is_empty() {
+                args.harness = fallback;
+            }
+            match notify(&state, &target, &args).await {
+                Ok(value) => {
+                    if args.kind == Kind::Done && value["skipped"] != true {
+                        let mut rt = state.inner.lock().unwrap();
+                        if rt.generation == target.generation {
+                            let (harness, project) = args.dedup_key();
+                            rt.record_mcp_done(harness, project);
+                        }
+                    }
+                    json!({"isError":false,"structuredContent":value,
+                        "content":[{"type":"text","text":value.to_string()}]})
+                }
                 Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
             }
         }
@@ -208,7 +222,25 @@ struct Notification {
     file_path: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, Default)]
+impl Notification {
+    fn dedup_key(&self) -> (String, String) {
+        // MCP 的 clientInfo.name 和 Hook 的显示名可能不同，原名仍随通知发送。
+        let name = self.harness.as_deref().unwrap_or("").trim().to_lowercase();
+        let family = match name.split(['-', '_', ' ']).next() {
+            Some("codex") => "codex",
+            Some("dsh") => "deepseek",
+            Some("pi") => "pi",
+            _ if name.starts_with("claude") => "claude",
+            _ if name.starts_with("antigravity") => "antigravity",
+            _ if name.starts_with("deepseek") => "deepseek",
+            _ if name.contains("-pi-") => "pi",
+            _ => &name,
+        };
+        (family.to_owned(), self.project.trim().to_lowercase())
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
     #[default]
@@ -217,22 +249,199 @@ enum Kind {
     Approval,
 }
 
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn hook_skip_reason(body: &Value) -> Option<&'static str> {
+    let reason = &body["reason"];
+    if body["stop_hook_active"] == true {
+        Some("stop_hook_active")
+    } else if body["continuationActive"] == true {
+        Some("continuation_active")
+    } else if body["terminationReason"] == "USER_CANCELED"
+        || reason == "aborted"
+        || reason["kind"] == "aborted"
+        || body["canceled"] == true
+        || body["cancelled"] == true
+    {
+        Some("user_canceled")
+    } else if body["is_subagent"] == true
+        || body["isSubagent"] == true
+        || body["origin"] == "subagent"
+        || body["agentKind"] == "sub"
+        || nonempty(&body["parent_session"]).is_some()
+        || nonempty(&body["parentSession"]).is_some()
+    {
+        Some("subagent")
+    } else if matches!(reason["kind"].as_str(), Some("interrupted" | "forked")) {
+        Some("non_terminal")
+    } else {
+        None
+    }
+}
+
+// Hook 也可能来自 WSL，不能按桌面端当前系统的路径分隔符解析。
+fn basename(path: &str) -> Option<&str> {
+    let path = path.trim().trim_end_matches(['/', '\\']);
+    if path.is_empty()
+        || (path.len() == 2 && path.ends_with(':') && path.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.trim().is_empty())
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(limit) else {
+        return text.to_owned();
+    };
+    let prefix = &text[..end];
+    if prefix.trim().is_empty() {
+        return text.trim_start().chars().take(limit).collect();
+    }
+    prefix.to_owned()
+}
+
+fn excerpt(text: &str) -> String {
+    text.split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(80)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn hook_metadata(body: &Value, uri: &Uri) -> Result<(Kind, Option<String>), &'static str> {
+    let query: HashMap<_, _> =
+        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).collect();
+    let param = |name: &str| query.get(name).map(|value| value.as_ref());
+    let explicit = match body.get("kind") {
+        Some(value) => Some(value.as_str().ok_or("kind 必须是字符串")?),
+        None => param("kind"),
+    };
+    let kind = match explicit {
+        Some("done") => Kind::Done,
+        Some("approval") => Kind::Approval,
+        Some("question") => Kind::Question,
+        Some(_) => return Err("kind 必须是 done、approval 或 question"),
+        None => {
+            let event = nonempty(&body["hook_event_name"])
+                .or_else(|| nonempty(&body["hookEventName"]))
+                .or_else(|| param("event"));
+            match event {
+                Some("Stop" | "agent_end" | "turn/end") => Kind::Done,
+                _ => Kind::Approval,
+            }
+        }
+    };
+    let harness = nonempty(&body["harness"])
+        .or_else(|| param("harness").filter(|name| !name.trim().is_empty()))
+        .map(|s| truncate(s, 60));
+    Ok((kind, harness))
+}
+
+fn hook_notification(
+    body: &Value,
+    kind: Kind,
+    harness: Option<String>,
+) -> Result<Notification, String> {
+    let project = nonempty(&body["project"])
+        .or_else(|| nonempty(&body["cwd"]).and_then(basename))
+        .or_else(|| nonempty(&body["workspacePaths"][0]).and_then(basename))
+        .unwrap_or("Hook");
+    let tool = nonempty(&body["tool_name"]).or_else(|| nonempty(&body["toolName"]));
+    let input = nonempty(&body["lastUserInput"]);
+    let error = nonempty(&body["error"])
+        .or_else(|| nonempty(&body["reason"]["error"]["message"]))
+        .or_else(|| nonempty(&body["error"]["message"]))
+        .or_else(|| nonempty(&body["reason"]["error"]["code"]));
+    let failed = body["terminationReason"] == "ERROR"
+        || body["reason"]["kind"] == "error"
+        || error.is_some()
+        || body["error"] == true
+        || body["error"].as_object().is_some_and(|e| !e.is_empty())
+        || body["error"].as_array().is_some_and(|e| !e.is_empty());
+    let title = match nonempty(&body["title"]) {
+        Some(title) => title.to_owned(),
+        None => match kind {
+            Kind::Approval => tool
+                .map(|name| format!("需要审批 · {name}"))
+                .unwrap_or_else(|| "需要审批".into()),
+            Kind::Done if failed => "执行出错".into(),
+            Kind::Done => input
+                .or_else(|| nonempty(&body["prompt"]))
+                .map(excerpt)
+                .unwrap_or_else(|| "执行完成".into()),
+            Kind::Question => "等待确认".into(),
+        },
+    };
+    let content = ["content", "last_assistant_message", "message", "reason"]
+        .iter()
+        .find_map(|key| nonempty(&body[*key]))
+        .or(error)
+        .map(|s| truncate(s, 16_000))
+        .unwrap_or_else(|| match kind {
+            Kind::Approval => match tool {
+                Some(name) => truncate(&format!("需要审批 · {name}"), 16_000),
+                None => format!("{} 正在等待审批", harness.as_deref().unwrap_or("Hook")),
+            },
+            Kind::Done if failed => match input {
+                Some(text) => format!("任务执行出错：{}", excerpt(text)),
+                None => format!("{} 执行出错", harness.as_deref().unwrap_or("任务")),
+            },
+            Kind::Done => match input {
+                Some(text) => format!("任务已完成：{}", excerpt(text)),
+                None => format!("{} 已完成本轮执行", harness.as_deref().unwrap_or("任务")),
+            },
+            Kind::Question => "需要确认".into(),
+        });
+    Ok(Notification {
+        project: truncate(project, 80),
+        title: truncate(&title, 120),
+        content,
+        harness,
+        kind,
+        force: body
+            .get("force")
+            .map(bool::deserialize)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false),
+        file_path: Option::<String>::deserialize(&body["file_path"]).map_err(|e| e.to_string())?,
+    })
+}
+
 async fn hook(
     State(state): State<LocalMcp>,
     Extension(target): Extension<Target>,
-    Json(mut body): Json<Value>,
+    uri: Uri,
+    Json(body): Json<Value>,
 ) -> Response {
-    let Some(map) = body.as_object_mut() else {
+    if !body.is_object() {
         return error(StatusCode::BAD_REQUEST, "需要 JSON 对象");
+    }
+    let (kind, harness) = match hook_metadata(&body, &uri) {
+        Ok(metadata) => metadata,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    map.entry("project").or_insert(json!("Hook"));
-    map.entry("title").or_insert(json!("需要审批"));
-    map.entry("kind").or_insert(json!("approval"));
-    let args = match serde_json::from_value(body) {
+    if let Some(reason) = hook_skip_reason(&body) {
+        return Json(json!({"skipped":true,"reason":reason})).into_response();
+    }
+    let args = match hook_notification(&body, kind, harness) {
         Ok(args) => args,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
-    match notify(&state, target, args, None).await {
+    if args.kind == Kind::Done && !args.force {
+        let (harness, project) = args.dedup_key();
+        let mut rt = state.inner.lock().unwrap();
+        if rt.generation == target.generation && rt.matches_mcp_done(&harness, &project) {
+            return Json(json!({"skipped":true,"reason":"recent_mcp_notify"})).into_response();
+        }
+    }
+    match notify(&state, &target, &args).await {
         Ok(value) => Json(value).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, &message),
     }
@@ -254,12 +463,7 @@ async fn send(req: reqwest::RequestBuilder) -> Result<Value, String> {
     Ok(body)
 }
 
-async fn notify(
-    state: &LocalMcp,
-    target: Target,
-    mut args: Notification,
-    fallback: Option<String>,
-) -> Result<Value, String> {
+async fn notify(state: &LocalMcp, target: &Target, args: &Notification) -> Result<Value, String> {
     let check = || {
         if state.inner.lock().unwrap().generation == target.generation {
             Ok(())
@@ -268,9 +472,6 @@ async fn notify(
         }
     };
     let post = |path: &str| target.request(&state.client, reqwest::Method::POST, path);
-    if args.harness.as_deref().unwrap_or("").trim().is_empty() {
-        args.harness = fallback;
-    }
     if args.project.trim().is_empty()
         || args.title.trim().is_empty()
         || args.project.trim().chars().count() > 80
@@ -282,7 +483,7 @@ async fn notify(
         return Err("请检查项目、标题、正文和工具名的长度及必填项".into());
     }
     let mut body = json!(args);
-    if let Some(path) = args.file_path {
+    if let Some(path) = &args.file_path {
         check()?;
         let gate =
             send(post("preflight").json(&json!({"kind":args.kind,"force":args.force}))).await?;
@@ -296,13 +497,13 @@ async fn notify(
             return Err("无法确认通知策略".into());
         }
         check()?;
-        let meta = tokio::fs::metadata(&path)
+        let meta = tokio::fs::metadata(path)
             .await
             .map_err(|e| format!("无法访问附件，{e}"))?;
         if !meta.is_file() || meta.len() == 0 {
             return Err("附件必须是非空文件".into());
         }
-        let part = reqwest::multipart::Part::file(&path)
+        let part = reqwest::multipart::Part::file(path)
             .await
             .map_err(|e| format!("读取附件失败，{e}"))?;
         check()?;

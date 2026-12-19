@@ -20,6 +20,7 @@ const machine: HarnessMachineView = {
 };
 const local: LocalMcpState = {
   account: { server_url: server, user_id: "B" },
+  config_path: "/config/local-mcp.json",
   hostname: "PC", port: 17420, local_secret: "test", error: null, running: true,
   binding: { enabled: true, machine_id: machine.id, machine_name: "PC", auto_present_on_focus: true, auto_away_on_lock: true },
 };
@@ -58,6 +59,23 @@ describe("desktop Harness lifecycle", () => {
     host.remove();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("passes hook selections to the desktop and returns the refreshed list", async () => {
+    const hooks = [{ id: "pi", status: "installed" }];
+    invoke.mockResolvedValue(hooks);
+    expect(await localMcpApi.listHooks()).toEqual(hooks);
+    expect(await localMcpApi.installHook("all")).toEqual(hooks);
+    expect(await localMcpApi.installHook("pi")).toEqual(hooks);
+    expect(await localMcpApi.uninstallHook("deepseek")).toEqual(hooks);
+    expect(invoke.mock.calls.map(([cmd, args]) => [cmd, args])).toEqual([
+      ["local_mcp_list_hooks", {}],
+      ["local_mcp_install_hook", { harness: "all" }],
+      ["local_mcp_install_hook", { harness: "pi" }],
+      ["local_mcp_uninstall_hook", { harness: "deepseek" }],
+    ]);
+    invoke.mockRejectedValueOnce("配置文件损坏");
+    await expect(localMcpApi.uninstallHook("all")).rejects.toBe("配置文件损坏");
   });
 
   it("surfaces the original configuration error at login and clears stale state", async () => {

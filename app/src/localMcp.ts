@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect } from "react";
 import { getServer, harnessApi, isDesktopShell, session } from "./api";
 import { applyHarnessEvent, getState, pushToast, setState, useAppSelector } from "./store";
 import { accountBinding } from "./stores/harnessSlice";
-import type { LocalBinding, LocalMcpState } from "./types";
+import type { HarnessHookStatus, LocalBinding, LocalMcpState } from "./types";
 import { syncHarnessBinding } from "./ws";
 
 async function invoke<T>(command: string, args?: Record<string, unknown>) {
@@ -34,6 +34,9 @@ async function change(command: string, args: Record<string, unknown> = {}) {
 
 export const localMcpApi = {
   refresh: () => change("get_state"),
+  listHooks: () => invoke<HarnessHookStatus[]>("list_hooks"),
+  installHook: (harness: HarnessHookStatus["id"] | "all") => invoke<HarnessHookStatus[]>("install_hook", { harness }),
+  uninstallHook: (harness: HarnessHookStatus["id"] | "all") => invoke<HarnessHookStatus[]>("uninstall_hook", { harness }),
   port: (port: number) => change("set_port", { port }),
   options: (options: Partial<Omit<LocalBinding, "machine_id">>, machineId = currentBinding()?.machine_id) =>
     change("set_options", { machineId, options }),

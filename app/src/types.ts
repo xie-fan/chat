@@ -1390,6 +1390,16 @@ export interface BootstrapResult {
 export type HarnessPolicy = "auto" | "always" | "muted";
 export type HarnessKind = "done" | "question" | "approval";
 
+export interface HarnessHookStatus {
+  id: "codex" | "claude" | "antigravity" | "pi" | "deepseek";
+  name: string;
+  detected: boolean;
+  status: "installed" | "outdated" | "not_installed" | "error";
+  config_path: string;
+  events: string[];
+  note: string | null;
+}
+
 export interface HarnessPresence {
   present_token_id: string | null;
   present_updated_at: string | null;
@@ -1445,6 +1455,7 @@ export interface LocalBinding {
 export interface LocalMcpState {
   account: { server_url: string; user_id: string } | null;
   hostname: string;
+  config_path: string;
   port: number;
   local_secret: string;
   running: boolean;
