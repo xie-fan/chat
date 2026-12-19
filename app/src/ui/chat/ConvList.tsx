@@ -164,8 +164,9 @@ const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) 
           {list.length === 0 && !wsReady && <Skeleton rows={5} />}
           {list.length === 0 && wsReady && (
             <EmptyState
+              variant="chats"
               title="还没有会话"
-              detail="去「联系人」加好友或点击右上角发起群聊"
+              detail="去「通讯录」加好友或点击右上角发起群聊"
             />
           )}
           {list.map((c) => {

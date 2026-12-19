@@ -195,6 +195,43 @@ button.ctx-item:hover { background: var(--bg); }
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 8px; padding: 40px 16px; color: var(--muted); text-align: center;
 }
+.empty-state-home {
+  gap: 10px;
+  padding: 32px 24px;
+}
+.empty-art {
+  display: block;
+  width: min(268px, 68vw);
+  margin-bottom: 4px;
+}
+.empty-art-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 4 / 3;
+  user-select: none;
+  pointer-events: none;
+}
+.empty-art-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .empty-art-light { display: none; }
+  :root:not([data-theme="light"]) .empty-art-dark { display: block; }
+}
+:root[data-theme="dark"] .empty-art-light,
+:root.dark .empty-art-light { display: none; }
+:root[data-theme="dark"] .empty-art-dark,
+:root.dark .empty-art-dark { display: block; }
+.empty-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
 .sk-list { padding: 8px 0; }
 .sk-row { display: flex; gap: 10px; align-items: center; padding: 10px 4px; }
 .sk-avatar {
@@ -209,9 +246,10 @@ button.ctx-item:hover { background: var(--bg); }
   background-size: 200% 100%; animation: sk-shine 1.2s linear infinite;
 }
 .sk-line.short { width: 40%; }
-.empty-svg { color: var(--muted); }
-.empty-title { font-size: 14px; color: var(--text); }
-.empty-hint-sm { font-size: 12px; line-height: 1.5; }
+.empty-title { font-size: 14px; font-weight: 500; color: var(--text); }
+.empty-state-home .empty-title { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; color: var(--text-main); }
+.empty-hint-sm { font-size: 12px; line-height: 1.5; max-width: 280px; }
+.empty-state-home .empty-hint-sm { font-size: 13px; color: var(--text-secondary); }
 .btn-ghost {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   padding: 7px 12px; border-radius: 10px; border: 1px solid var(--border-color);

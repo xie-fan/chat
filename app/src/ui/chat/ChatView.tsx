@@ -1715,8 +1715,9 @@ export default function ChatView() {
     return (
       <main className={cx("chat-view empty")}>
         <EmptyState
+          variant="home"
           title="选择一个会话开始聊天"
-          detail="从左侧列表打开会话，或去联系人发起聊天"
+          detail="从左侧列表打开会话，或去通讯录发起聊天"
           testId="chat-empty"
         />
       </main>

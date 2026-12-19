@@ -196,6 +196,7 @@ export default function ContactsPanel() {
               {searching && <SkeletonLines rows={2} />}
               {!searching && results?.length === 0 && (
                 <EmptyState
+                  variant="search"
                   title="没有匹配的用户"
                   hint="换个关键词试试"
                   testId="empty-search"
@@ -226,6 +227,7 @@ export default function ContactsPanel() {
               </h3>
               {requests.incoming.length === 0 && requests.outgoing.length === 0 && (
                 <EmptyState
+                  variant="requests"
                   title="暂无好友请求"
                   hint="去添加好友开始聊天"
                   testId="empty-requests"
@@ -273,6 +275,7 @@ export default function ContactsPanel() {
             <h3>我的好友（{friendList.length}）</h3>
             {friendList.length === 0 ? (
               <EmptyState
+                variant="contacts"
                 title="还没有好友"
                 hint="搜索用户名添加一位朋友"
                 testId="empty-friends"

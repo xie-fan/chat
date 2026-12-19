@@ -99,7 +99,7 @@ node scripts/e2e.mjs phase2   # phase2：验证数据持久化（含头像、文
 - Node.js 20 以上、pnpm、Rust stable（用 [rustup](https://rustup.rs) 安装）。
 - 仓库根目录执行一次 `pnpm install`。
 - 版本号改 `app/src-tauri/tauri.conf.json` 的 `version`，安装包文件名和 Android 的 versionName 都跟着它变。
-- 图标已生成在 `app/src-tauri/icons/`。换图标后在 `app/` 下执行 `node gen-icon.cjs`。
+- 图标已统一生成在 `app/src-tauri/icons/`（桌面端）、`app/src-tauri/gen/android/app/src/main/res/`（Android）与 `app/public/`（Web favicon）；换新主图后可用 `pnpm --dir app tauri icon <1024x1024.png>` 重新生成。
 
 下面的打包命令都在 `app/` 目录执行。装好后在客户端登录页填服务器地址（如 `https://chat.287152.xyz`）。
 

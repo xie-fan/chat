@@ -38,7 +38,6 @@ import type { RegistrationMode } from "../types";
 import { runBootstrap, startWs } from "../ws";
 import {
   ChevronDownIcon,
-  CpuIcon,
   EyeIcon,
   EyeOffIcon,
   KeyIcon,
@@ -50,6 +49,8 @@ import {
   TrashIcon,
   UserIcon,
 } from "./icons";
+import appIconUrl from "../assets/app-icon.webp";
+import authHeroUrl from "../assets/auth-hero.webp";
 import { confirmDialog } from "./Modal";
 import { bindStyles } from "../styles/cx";
 import styles from "./AuthScreen.module.css";
@@ -255,64 +256,34 @@ export default function AuthScreen() {
           <div className={cx("auth-hero")}>
             <div className={cx("auth-brand")}>
               <div className={cx("auth-brand-icon")}>
-                <CpuIcon size={20} />
+                <img
+                  src={appIconUrl}
+                  alt=""
+                  width={36}
+                  height={36}
+                  decoding="async"
+                  className={cx("auth-brand-img")}
+                />
               </div>
-              <span>Chat Workspace</span>
+              <span>Chat</span>
             </div>
 
             <div className={cx("auth-hero-art")} aria-hidden="true">
-              <svg width="240" height="168" viewBox="0 0 240 168" fill="none">
-                <rect
-                  x="16"
-                  y="16"
-                  width="208"
-                  height="136"
-                  rx="18"
-                  fill="rgba(255,255,255,0.10)"
-                  stroke="rgba(255,255,255,0.22)"
-                />
-                <rect
-                  x="30"
-                  y="34"
-                  width="98"
-                  height="32"
-                  rx="10"
-                  fill="rgba(255,255,255,0.22)"
-                />
-                <circle cx="46" cy="50" r="8" fill="#A5B4FC" />
-                <rect x="60" y="45" width="52" height="5" rx="2.5" fill="rgba(255,255,255,0.8)" />
-                <rect x="60" y="54" width="34" height="4" rx="2" fill="rgba(255,255,255,0.5)" />
-
-                <rect
-                  x="96"
-                  y="78"
-                  width="114"
-                  height="34"
-                  rx="10"
-                  fill="rgba(255,255,255,0.16)"
-                  stroke="rgba(255,255,255,0.25)"
-                />
-                <circle cx="192" cy="95" r="8" fill="#34D399" />
-                <rect x="110" y="89" width="66" height="5" rx="2.5" fill="#fff" />
-                <rect x="128" y="98" width="48" height="4" rx="2" fill="rgba(255,255,255,0.55)" />
-
-                <rect
-                  x="30"
-                  y="120"
-                  width="180"
-                  height="18"
-                  rx="9"
-                  fill="rgba(15,23,42,0.28)"
-                />
-                <circle cx="42" cy="129" r="3" fill="#34D399" />
-                <rect x="52" y="127" width="84" height="4" rx="2" fill="rgba(255,255,255,0.72)" />
-              </svg>
+              <img
+                src={authHeroUrl}
+                alt=""
+                width={720}
+                height={504}
+                decoding="async"
+                {...({ fetchpriority: "high" } as Record<string, string>)}
+                className={cx("auth-hero-img")}
+              />
             </div>
 
             <div>
-              <h2>连接团队与本地 AI 工作流</h2>
+              <h2>私密聊天，与本机任务实时同步</h2>
               <p>
-                实时协同聊天、群公告置顶与文件流转，集成多账号一键切换与本机智能体协作。
+                实时私聊群聊、文件流转与多账号切换，随时接收各台电脑的 AI 任务完成与审批通知。
               </p>
             </div>
           </div>
