@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { osOfUa } from "../../api";
 import {
   notifyEnabled,
   notifyPermission,
@@ -22,6 +23,7 @@ const PERMISSION_LABEL: Record<NotifyPermission, string> = {
 /** ===== V2 P1-1 ===== 「我」页通知设置卡片（桌面通知开关 / 预览开关 / 测试通知） */
 export default function NotifySettings() {
   const support = notifySupport();
+  const isAndroid = osOfUa(navigator.userAgent) === "Android";
   const [enabled, setEnabled] = useState(notifyEnabled);
   const [preview, setPreview] = useState(notifyPreview);
   const [perm, setPerm] = useState<NotifyPermission>("default");
@@ -86,13 +88,20 @@ export default function NotifySettings() {
     }
   };
 
-  if (support === "none") return <SetRow label="桌面通知" desc="当前环境不支持系统通知" />;
+  if (support === "none") {
+    return (
+      <SetRow
+        label={isAndroid ? "消息通知" : "桌面通知"}
+        desc="当前环境不支持系统通知"
+      />
+    );
+  }
 
   return (
     <>
       <SetRow
-        label="桌面通知"
-        desc="窗口不在前台时弹出系统通知"
+        label={isAndroid ? "消息通知" : "桌面通知"}
+        desc={isAndroid ? "应用在后台时接收系统通知与推送提醒" : "窗口不在前台时弹出系统通知"}
         toggle={{
           checked: enabled,
           disabled: busy,

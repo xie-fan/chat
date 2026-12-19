@@ -11,6 +11,32 @@ const cx = bindStyles(styles);
 
 const fmtTime = (s: string) => new Date(s).toLocaleString();
 
+function summarizeUa(ua: string | undefined): string {
+  if (!ua) return "未知客户端";
+  const os = /Android/i.test(ua)
+    ? "Android"
+    : /iPhone|iPad|iOS/i.test(ua)
+      ? "iOS"
+      : /Windows/i.test(ua)
+        ? "Windows"
+        : /Macintosh|Mac OS/i.test(ua)
+          ? "macOS"
+          : /Linux/i.test(ua)
+            ? "Linux"
+            : "";
+  const app = /Edg\/([\d.]+)/.exec(ua)
+    ? `Edge / WebView2 ${/Edg\/(\d+)/.exec(ua)?.[1] ?? ""}`.trim()
+    : /Chrome\/(\d+)/.exec(ua)
+      ? `Chrome ${/Chrome\/(\d+)/.exec(ua)?.[1] ?? ""}`.trim()
+      : /Firefox\/(\d+)/.exec(ua)
+        ? `Firefox ${/Firefox\/(\d+)/.exec(ua)?.[1] ?? ""}`.trim()
+        : /Safari\/[\d.]+/.test(ua)
+          ? "Safari"
+          : "";
+  const parts = [os, app].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : ua;
+}
+
 /** 安全设置（V2 P1-5）：自助改密码 + 登录设备管理 */
 export default function SecuritySettings() {
   const [oldPw, setOldPw] = useState("");
@@ -176,7 +202,7 @@ export default function SecuritySettings() {
               {sv.current && <span className={cx("sess-current")}>本设备</span>}
             </div>
             <div className={cx("muted sess-ua")} title={sv.user_agent}>
-              {sv.user_agent || "未知 UA"}
+              {summarizeUa(sv.user_agent)}
             </div>
             <div className={cx("muted")}>最近活动 {fmtTime(sv.last_used_at)}</div>
           </div>

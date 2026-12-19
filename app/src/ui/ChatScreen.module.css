@@ -18,6 +18,14 @@
   display: flex; flex-direction: column; align-items: center; gap: 3px;
   transition: background .15s, color .15s;
 }
+.rail-ico {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+}
 .rail-btn svg { width: 20px; height: 20px; }
 .rail-btn:global(.on) { color: var(--accent-fg); background: var(--accent-soft); font-weight: 600; }
 .rail-foot {
@@ -55,10 +63,11 @@
 .toast-act { color: var(--accent-fg); font-weight: 600; align-self: flex-end; padding: 2px 4px; }
 .rail-btn:hover { background: var(--bg-hover); color: var(--text-main); }
 .rail-btn .badge {
-  position: absolute; top: 2px; right: 2px;
+  position: absolute; top: -5px; right: -10px;
   background: var(--accent-bg); color: var(--on-accent); font-size: 10px; font-weight: 600;
   font-variant-numeric: tabular-nums;
   border-radius: 999px; padding: 1px 5px; min-width: 16px; line-height: 14px;
+  box-shadow: 0 0 0 2px var(--bg-rail);
 }
 
 .rail-icon-btn {
@@ -71,13 +80,20 @@
 @media (max-width: 720px) {
   .shell { flex-direction: column; }
   .rail {
-    order: 99; flex-direction: row; width: 100%; height: 58px; padding: 0 4px; gap: 0;
+    order: 99; flex-direction: row; width: 100%;
+    height: calc(58px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 6px env(safe-area-inset-bottom, 0px); gap: 2px;
     border-right: none; border-top: 1px solid var(--border-color); }
   .rail-avatar { display: none; }
   .rail-avatar-btn { display: none; }
   .rail-foot { display: none; }
-  .rail-btn { flex: 1; height: 100%; width: auto; border-radius: 0; font-size: 11px; justify-content: center; }
-  .rail-btn:global(.on) { background: transparent; color: var(--accent-fg); font-weight: 600; } }
+  .rail-btn { flex: 1; height: 100%; width: auto; border-radius: 10px; padding: 4px 2px; font-size: 11px; justify-content: center; gap: 2px; }
+  .rail-btn:global(.on) { background: transparent; color: var(--accent-fg); font-weight: 600; }
+  .rail-btn:global(.on) .rail-ico {
+    width: 44px; height: 26px; border-radius: 999px; background: var(--accent-soft);
+  }
+  .rail-btn:global(.on) .badge { top: -3px; right: 2px; }
+  .toasts { right: 12px; left: 12px; max-width: none; bottom: calc(70px + env(safe-area-inset-bottom, 0px)); } }
 /* Styles for controls retained from the integrated branches */
 .toast:global(.interactive-row) {
   cursor: default;

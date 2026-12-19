@@ -25,7 +25,13 @@ function fmtTime(s: string) {
   return Number.isNaN(t) ? s : new Date(t).toLocaleString();
 }
 
-export default function BackupPanel() {
+export default function BackupPanel({
+  mode = "all",
+  embedded = false,
+}: {
+  mode?: "all" | "restore";
+  embedded?: boolean;
+} = {}) {
   const [items, setItems] = useState<BackupItem[]>([]);
   const [inProgress, setInProgress] = useState(false);
   const [busy, setBusy] = useState<string | null>(null); // backup | restore | <name>
@@ -48,8 +54,9 @@ export default function BackupPanel() {
   }, []);
 
   useEffect(() => {
+    if (mode !== "all") return;
     void load();
-  }, [load]);
+  }, [load, mode]);
 
   useEffect(() => {
     if (!__IS_DESKTOP_TARGET__ || !isLinuxDesktop() || busy) return;
@@ -158,72 +165,81 @@ export default function BackupPanel() {
   };
 
   return (
-    <div className={cx("card bk-panel")}>
+    <div className={cx(embedded ? "bk-panel" : "card bk-panel")}>
       {err && <div className={cx("auth-err")}>{err}</div>}
 
-      <div className={cx("row bk-toolbar")}>
-        <button
-          className={cx("primary")}
-          disabled={busy !== null || inProgress}
-          onClick={() => void doBackup()}
-        >
-          立即备份
-        </button>
-        {(inProgress || busy === "backup") && (
-          <span className={cx("muted")}>正在生成备份…</span>
-        )}
-      </div>
-
-      <div className={cx("bk-list")}>
-        {items.map((b) => (
-          <div key={b.name} className={cx("bk-row")}>
-            <span className={cx("bk-name")} title={b.name}>
-              {b.name}
-            </span>
-            <span className={cx("muted")}>{fmtBytes(b.size)}</span>
-            <span className={cx("muted")}>{fmtTime(b.created_at)}</span>
-            {!!b.missing_files && (
-              <span className={cx("mut-err")} title="备份期间这些文件被删除，清单见包内 manifest.json">
-                缺 {b.missing_files} 个文件
-              </span>
+      {mode === "all" && (
+        <>
+          <div className={cx("row bk-toolbar")}>
+            <button
+              className={cx("primary")}
+              disabled={busy !== null || inProgress}
+              onClick={() => void doBackup()}
+            >
+              立即备份
+            </button>
+            {(inProgress || busy === "backup") && (
+              <span className={cx("muted")}>正在生成备份…</span>
             )}
-            <span className={cx("bk-actions")}>
-              <button
-                disabled={busy !== null}
-                onClick={() => void doDownload(b.name)}
-              >
-                下载
-              </button>
-              <button
-                className={cx("danger")}
-                disabled={busy !== null}
-                onClick={() => void doDelete(b.name)}
-              >
-                删除
-              </button>
-            </span>
           </div>
-        ))}
-        {items.length === 0 && <div className={cx("muted")}>还没有备份</div>}
-      </div>
 
-      <div className={cx("bk-restore")}>
-        <h4>从备份恢复</h4>
+          <div className={cx("bk-list")}>
+            {items.map((b) => (
+              <div key={b.name} className={cx("bk-row")}>
+                <span className={cx("bk-name")} title={b.name}>
+                  {b.name}
+                </span>
+                <span className={cx("muted")}>{fmtBytes(b.size)}</span>
+                <span className={cx("muted")}>{fmtTime(b.created_at)}</span>
+                {!!b.missing_files && (
+                  <span className={cx("mut-err")} title="备份期间这些文件被删除，清单见包内 manifest.json">
+                    缺 {b.missing_files} 个文件
+                  </span>
+                )}
+                <span className={cx("bk-actions")}>
+                  <button
+                    disabled={busy !== null}
+                    onClick={() => void doDownload(b.name)}
+                  >
+                    下载
+                  </button>
+                  <button
+                    className={cx("danger")}
+                    disabled={busy !== null}
+                    onClick={() => void doDelete(b.name)}
+                  >
+                    删除
+                  </button>
+                </span>
+              </div>
+            ))}
+            {items.length === 0 && <div className={cx("muted")}>还没有备份</div>}
+          </div>
+        </>
+      )}
+
+      <div className={cx(mode === "all" ? "bk-restore" : "bk-restore bk-restore-solo")}>
+        {mode === "all" && <h4>从备份恢复</h4>}
         <p className={cx("bk-warn")}>
           恢复会用备份覆盖全部数据和文件，所有用户（包括你）都会被登出
         </p>
-        <div className={cx("row")}>
+        <div className={cx("bk-file-picker")}>
           <input
             ref={fileRef}
+            className={cx("bk-file-input")}
             type="file"
             accept=".tar.gz,application/gzip"
+            aria-label="选择备份文件"
             disabled={busy !== null}
             onChange={(e) => {
               fileRevision.current++;
               setFile(e.target.files?.[0] ?? null);
             }}
           />
-          {file && "id" in file && <span className={cx("muted")}>{file.name}</span>}
+          <span className={cx("bk-file-btn")}>选择备份文件</span>
+          <span className={cx("bk-file-name muted")}>
+            {file ? file.name : "未选择文件（支持 .tar.gz）"}
+          </span>
         </div>
         <div className={cx("row bk-confirm")}>
           <input

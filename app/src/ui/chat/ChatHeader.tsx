@@ -17,6 +17,7 @@ import type {
 import Avatar from "../Avatar";
 import {
   BotIcon,
+  ChevronLeftIcon,
   CpuIcon,
   FolderSyncIcon,
   GearIcon,
@@ -122,11 +123,12 @@ const ChatHeader = memo(function ChatHeader({
     <>
       <header className={cx("chat-head")} data-testid="chat-head">
         <button
+          type="button"
           className="chat-back"
           aria-label="返回"
           onClick={() => setState({ activeConv: null })}
         >
-          ‹
+          <ChevronLeftIcon size={20} />
         </button>
         {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
           <Avatar

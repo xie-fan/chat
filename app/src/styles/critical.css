@@ -764,8 +764,8 @@ body {
     order: 99;
     flex-direction: row;
     width: 100%;
-    height: 58px;
-    padding: 0 4px;
-    gap: 0;
+    height: calc(58px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 6px env(safe-area-inset-bottom, 0px);
+    gap: 2px;
   }
 }

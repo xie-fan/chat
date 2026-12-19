@@ -125,11 +125,13 @@ export default function ChatScreen() {
           onClick={() => setState({ tab: "chats" })}
           data-testid="rail-chats"
         >
-          <ChatBubbleIcon />
+          <span className={cx("rail-ico")}>
+            <ChatBubbleIcon />
+            {totalUnread > 0 && (
+              <em className={cx("badge")}>{totalUnread > 99 ? "99+" : totalUnread}</em>
+            )}
+          </span>
           <span>消息</span>
-          {totalUnread > 0 && (
-            <em className={cx("badge")}>{totalUnread > 99 ? "99+" : totalUnread}</em>
-          )}
         </button>
 
         <button
@@ -140,13 +142,15 @@ export default function ChatScreen() {
           data-testid="rail-tasks"
           title="机器通知"
         >
-          <TerminalIcon size={20} />
+          <span className={cx("rail-ico")}>
+            <TerminalIcon size={20} />
+            {taskBadgeCount > 0 && (
+              <em className={cx("badge")}>
+                {taskBadgeCount > 99 ? "99+" : taskBadgeCount}
+              </em>
+            )}
+          </span>
           <span>任务</span>
-          {taskBadgeCount > 0 && (
-            <em className={cx("badge")}>
-              {taskBadgeCount > 99 ? "99+" : taskBadgeCount}
-            </em>
-          )}
         </button>
 
         <button
@@ -156,9 +160,11 @@ export default function ChatScreen() {
           onClick={() => setState({ tab: "contacts" })}
           data-testid="rail-contacts"
         >
-          <ContactsIcon />
+          <span className={cx("rail-ico")}>
+            <ContactsIcon />
+            {pendingReq > 0 && <em className={cx("badge")}>{pendingReq}</em>}
+          </span>
           <span>通讯录</span>
-          {pendingReq > 0 && <em className={cx("badge")}>{pendingReq}</em>}
         </button>
 
         <button
@@ -168,7 +174,9 @@ export default function ChatScreen() {
           onClick={() => setState({ tab: "me" })}
           data-testid="rail-me"
         >
-          <GearIcon />
+          <span className={cx("rail-ico")}>
+            <GearIcon />
+          </span>
           <span>设置</span>
         </button>
 
@@ -180,7 +188,9 @@ export default function ChatScreen() {
             onClick={() => setState({ tab: "admin" })}
             data-testid="rail-admin"
           >
-            <ShieldIcon />
+            <span className={cx("rail-ico")}>
+              <ShieldIcon />
+            </span>
             <span>管理</span>
           </button>
         )}

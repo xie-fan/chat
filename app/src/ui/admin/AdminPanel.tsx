@@ -118,7 +118,7 @@ export default function AdminPanel() {
             <div key={u.id} className={cx("ad-row")}>
               <span className={cx("ad-user")}>
                 <Avatar className={cx("ad-avatar")} userId={u.id} name={u.display_name} avatarVersion={u.avatar_version} hasAvatar={u.has_avatar} size="sm" />
-                <span>
+                <span className={cx("ad-user-meta")}>
                   <b>{u.display_name}</b>
                   <small>@{u.username}</small>
                 </span>
@@ -131,10 +131,16 @@ export default function AdminPanel() {
                   <em className={cx("ad-badge")}>普通用户</em>
                 )}
               </span>
-              <span className={cx("muted")}>{fmtTime(u.created_at)}</span>
-              <span className={cx("muted")}>{u.online ? "现在" : fmtTime(u.last_seen_at)}</span>
+              <span className={cx("muted ad-cell")} data-label="注册">
+                {fmtTime(u.created_at)}
+              </span>
+              <span className={cx("muted ad-cell")} data-label="最后在线">
+                {u.online ? "现在" : fmtTime(u.last_seen_at)}
+              </span>
               {/* V2 P2-1：该用户附件已用存储（按 storage_path 去重） */}
-              <span className={cx("muted")}>{fmtBytes(u.storage_bytes ?? 0)}</span>
+              <span className={cx("muted ad-cell")} data-label="存储">
+                {fmtBytes(u.storage_bytes ?? 0)}
+              </span>
               <span className={cx("ad-actions")}>
                 {u.id !== me?.id && (
                   <>
@@ -213,27 +219,51 @@ export default function AdminPanel() {
         <p>以下操作可能立即踢下线用户或覆盖全部数据，请确认后再执行。</p>
       </div>
       <div className={cx("card ad-danger-card")}>
-        <h3>禁用用户</h3>
-        <p className={cx("muted")}>在「人员与准入 → 用户列表」中对目标用户点击「禁用」；确认框为中文应用内弹窗。</p>
+        <h3>禁用用户与权限撤销</h3>
+        <p className={cx("muted")} style={{ margin: 0 }}>
+          在「人员与准入 → 用户列表」中可对目标用户执行禁用或撤销管理员操作，禁用后对方将立即下线且无法登录。
+        </p>
       </div>
       <div className={cx("card ad-danger-card")}>
-        <h3>恢复备份</h3>
-        <p className={cx("muted")}>恢复会覆盖当前数据并强制全员重新登录。请在「数据」中选择备份文件并输入确认词后执行。</p>
-        <BackupPanel />
+        <h3>恢复数据备份</h3>
+        <BackupPanel mode="restore" embedded />
       </div>
     </div>
   );
 
   return (
     <SettingsShell
+      title="管理后台"
+      header={
+        ov ? (
+          <div className={cx("ad-hub-grid")}>
+            {stat("用户总数", ov.user_count)}
+            {stat("在线用户", ov.online_users)}
+            {stat("消息总数", ov.message_count)}
+            {stat("附件占用", fmtBytes(ov.attachment_bytes))}
+          </div>
+        ) : undefined
+      }
       sections={[
-        { id: "overview", label: "概览", icon: PollIcon, render: () => overview },
+        {
+          id: "overview",
+          label: "概览",
+          summary: ov ? `在线 ${ov.online_users}` : undefined,
+          icon: PollIcon,
+          render: () => overview,
+        },
         {
           id: "people",
           label: "人员与准入",
           icon: UsersIcon,
           children: [
-            { id: "users", label: "用户列表", wide: true, render: () => userList },
+            {
+              id: "users",
+              label: "用户列表",
+              summary: ov ? `${ov.user_count} 人` : undefined,
+              wide: true,
+              render: () => userList,
+            },
             { id: "register", label: "注册模式", render: () => <AdminSettings part="register" /> },
             {
               id: "invites",
@@ -254,7 +284,7 @@ export default function AdminPanel() {
             { id: "quota", label: "存储配额", render: () => <AdminSettings part="quota" /> },
           ],
         },
-        { id: "data", label: "数据", icon: DatabaseIcon, render: () => <BackupPanel /> },
+        { id: "data", label: "数据备份", icon: DatabaseIcon, render: () => <BackupPanel /> },
         {
           id: "danger",
           label: "危险操作区",

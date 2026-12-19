@@ -9,7 +9,7 @@ import EmptyState from "./EmptyState";
 import { confirmDialog } from "./Modal";
 import { SkeletonLines } from "./Skeleton";
 import { AZ_INDEX, groupFriendsByLetter } from "./contactsAz";
-import { SearchIcon } from "./icons";
+import { SearchIcon, TrashIcon } from "./icons";
 import { isSupervisorUser } from "./supervisor/supervisorMeta";
 import { bindStyles } from "../styles/cx";
 import styles from "./ContactsPanel.module.css";
@@ -226,12 +226,9 @@ export default function ContactsPanel() {
                 </span>
               </h3>
               {requests.incoming.length === 0 && requests.outgoing.length === 0 && (
-                <EmptyState
-                  variant="requests"
-                  title="暂无好友请求"
-                  hint="去添加好友开始聊天"
-                  testId="empty-requests"
-                />
+                <div className={cx("empty-inline")} data-testid="empty-requests">
+                  暂无好友请求
+                </div>
               )}
               {requests.incoming.map((r) => (
                 <div className={cx("row contact-row-card")} key={r.id}>
@@ -298,9 +295,9 @@ export default function ContactsPanel() {
                         >
                           {online[u.id] && <i className={cx("online-dot")} />}
                         </Avatar>
-                        <div className={cx("grow")}>
-                          <div>{u.display_name}</div>
-                          <div className={cx("muted")}>
+                        <div className={cx("contact-meta")}>
+                          <div className={cx("contact-name")}>{u.display_name}</div>
+                          <div className={cx("contact-sub muted")}>
                             @{u.username} ·{" "}
                             {isSupervisorUser(u)
                               ? online[u.id]
@@ -313,12 +310,21 @@ export default function ContactsPanel() {
                                   : "离线"}
                           </div>
                         </div>
-                        <button className={cx("primary")} onClick={() => openDm(u)}>
-                          发消息
-                        </button>
-                        <button className={cx("danger")} onClick={() => removeFriend(u)}>
-                          删除
-                        </button>
+                        <div className={cx("contact-row-ops")}>
+                          <button className={cx("primary contact-dm-btn")} onClick={() => openDm(u)}>
+                            发消息
+                          </button>
+                          <button
+                            type="button"
+                            className={cx("danger contact-del-btn")}
+                            title="删除好友"
+                            aria-label={`删除好友 ${u.display_name}`}
+                            onClick={() => removeFriend(u)}
+                          >
+                            <TrashIcon size={14} />
+                            <span className={cx("contact-del-txt")}>删除</span>
+                          </button>
+                        </div>
                       </div>
                     );
                   })}

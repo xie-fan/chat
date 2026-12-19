@@ -225,11 +225,17 @@ function ShellUpdate() {
   return (
     <SetRow
       label="应用更新"
+      stack={hasNew}
       desc={
         <>
           当前版本 {current}
           {latest && ` · 最新版本 ${latest.version}`}
-          {hasNew && notes && <div style={{ whiteSpace: "pre-wrap" }}>{notes}</div>}
+          {hasNew && notes && (
+            <details className={cx("set-more")}>
+              <summary>查看更新说明</summary>
+              <div className={cx("update-notes")}>{notes}</div>
+            </details>
+          )}
           {checked && !hasNew && (
             <div>{!latest ? "暂时无法获取更新信息" : newer ? "这个平台暂时没有可用的安装包" : isNewer(current, latest.version) ? "当前版本高于最新发布版本" : "已是最新版本"}</div>
           )}
@@ -285,45 +291,47 @@ function ShellUpdate() {
         </>
       }
     >
-      {!android && (
-        <button disabled={checking || busy} onClick={() => void checkUpdate()}>
-          {checking ? "正在检查…" : "检查更新"}
-        </button>
-      )}
-      {hasNew && macPackage && (
-        <button className={cx("primary")} onClick={() => {
-          void import("@tauri-apps/plugin-opener")
-            .then(({ openUrl }) => openUrl(downloadUrl(macPackage)))
-            .catch((e) => setHint(errText(e)));
-        }}>
-          下载 macOS 版
-        </button>
-      )}
-      {hasNew &&
-        !macPackage &&
-        (android ? (
-          flow.phase === "downloading" ? (
-            <button className={cx("primary")} disabled>
-              下载中{pct === null ? "…" : ` ${pct}%`}
-            </button>
-          ) : flow.phase === "ready" ? (
-            <button
-              className={cx("primary")}
-              disabled={busy}
-              onClick={() => void launchInstall(flow.name)}
-            >
-              安装
-            </button>
-          ) : (
-            <button className={cx("primary")} disabled={busy} onClick={() => void startApkUpdate()}>
-              下载安装
-            </button>
-          )
-        ) : (
-          <button className={cx("primary")} disabled={busy} onClick={() => void installDesktop()}>
-            更新并重启
+      <div className={cx("update-cta")}>
+        {!android && (
+          <button disabled={checking || busy} onClick={() => void checkUpdate()}>
+            {checking ? "正在检查…" : "检查更新"}
           </button>
-        ))}
+        )}
+        {hasNew && macPackage && (
+          <button className={cx("primary")} onClick={() => {
+            void import("@tauri-apps/plugin-opener")
+              .then(({ openUrl }) => openUrl(downloadUrl(macPackage)))
+              .catch((e) => setHint(errText(e)));
+          }}>
+            下载 macOS 版
+          </button>
+        )}
+        {hasNew &&
+          !macPackage &&
+          (android ? (
+            flow.phase === "downloading" ? (
+              <button className={cx("primary")} disabled>
+                下载中{pct === null ? "…" : ` ${pct}%`}
+              </button>
+            ) : flow.phase === "ready" ? (
+              <button
+                className={cx("primary")}
+                disabled={busy}
+                onClick={() => void launchInstall(flow.name)}
+              >
+                安装
+              </button>
+            ) : (
+              <button className={cx("primary")} disabled={busy} onClick={() => void startApkUpdate()}>
+                下载安装
+              </button>
+            )
+          ) : (
+            <button className={cx("primary")} disabled={busy} onClick={() => void installDesktop()}>
+              更新并重启
+            </button>
+          ))}
+      </div>
     </SetRow>
   );
 }

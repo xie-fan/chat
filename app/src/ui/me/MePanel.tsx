@@ -3,8 +3,11 @@ import styles from "./MePanel.module.css";
 import { useState } from "react";
 import { auth } from "../../api";
 import { clearRecent } from "../../localCache";
-import { pushToast, setState, useAppStore } from "../../store";
+import { notifyEnabled } from "../../notify";
+import { pushToast, setState, useAppSelector, useAppStore } from "../../store";
+import { readThemeChoice } from "../../theme";
 import { stopWs } from "../../ws";
+import Avatar from "../Avatar";
 import SettingsShell from "../SettingsShell";
 import { BellIcon, BotIcon, CpuIcon, SlidersIcon, TerminalIcon, UserIcon } from "../icons";
 import AccountSwitcherCard from "./AccountSwitcherCard";
@@ -26,14 +29,52 @@ const cx = bindStyles(styles);
 
 /** 设置中心：通用设置、账号与安全（含多账号切换）、消息通知、机器人接入、Agent 配置 */
 export default function MePanel() {
+  const me = useAppSelector((s) => s.me);
+  const hostCount = useAppSelector((s) => s.acpHosts.length);
+  const themeChoice = readThemeChoice(localStorage);
+  const themeSummary = themeChoice === "dark" ? "深色" : themeChoice === "light" ? "浅色" : "跟随系统";
+
   return (
     <SettingsShell
+      title="设置"
+      header={
+        me ? (
+          <div className={cx("me-hub-card")}>
+            <Avatar
+              userId={me.id}
+              name={me.display_name}
+              avatarVersion={me.avatar_version}
+              hasAvatar={me.has_avatar}
+            />
+            <div className={cx("me-hub-meta")}>
+              <div className={cx("me-hub-name")}>
+                <span>{me.display_name}</span>
+                {me.role === "admin" && <span className={cx("account-tag")}>管理员</span>}
+              </div>
+              <div className={cx("muted")}>@{me.username}</div>
+            </div>
+          </div>
+        ) : undefined
+      }
       sections={[
-        { id: "general", label: "通用设置", icon: SlidersIcon, render: () => <GeneralSection /> },
-        { id: "account", label: "账号与安全", icon: UserIcon, render: () => <AccountSection /> },
+        {
+          id: "general",
+          label: "通用设置",
+          summary: themeSummary,
+          icon: SlidersIcon,
+          render: () => <GeneralSection />,
+        },
+        {
+          id: "account",
+          label: "账号与安全",
+          summary: me ? `@${me.username}` : undefined,
+          icon: UserIcon,
+          render: () => <AccountSection />,
+        },
         {
           id: "notify",
           label: "消息通知",
+          summary: notifyEnabled() ? "已开启" : "已关闭",
           icon: BellIcon,
           render: () => (
             <SetGroup>
@@ -62,6 +103,7 @@ export default function MePanel() {
         {
           id: "agents",
           label: "内置 Agent",
+          summary: hostCount > 0 ? `${hostCount} 台宿主机` : undefined,
           icon: () => <CpuIcon size={18} />,
           wide: true,
           render: () => <AgentSettingsSection />,

@@ -40,11 +40,14 @@ import {
 import type { AiContext, AttachmentView, ConversationView, MemberView, MessageView, SupervisorSummaryView } from "../../types";
 import { sendChat, sendTyping } from "../../ws";
 import { confirmDialog } from "../Modal";
+import { useMobileLayout } from "../useMobileViewport";
 import {
+  ChevronDownIcon,
   CodeIcon,
   ImageIcon,
   PaperclipIcon,
   PollIcon,
+  SlidersIcon,
   SmileIcon,
 } from "../icons";
 import VoiceRecorder from "./VoiceRecorder";
@@ -204,6 +207,8 @@ const ChatComposer = memo(
     const [pendingFiles, setPendingFiles] = useState<File[]>([]);
     const [sending, setSending] = useState(false);
     const [sendErr, setSendErr] = useState<string | null>(null);
+    const [aiStripOpen, setAiStripOpen] = useState(false);
+    const isMobile = useMobileLayout();
 
     const fileInput = useRef<HTMLInputElement>(null);
     const imgInput = useRef<HTMLInputElement>(null);
@@ -345,6 +350,7 @@ const ChatComposer = memo(
         setSendErr(null);
         setShowEmoji(false);
         setShowCode(false);
+        setAiStripOpen(false);
         mutation.current = null;
         draftRevision.current++;
         setState({ replyingTo: restoreDraftReplyForConv(conv.id), editingMessage: null });
@@ -1006,6 +1012,7 @@ const ChatComposer = memo(
         setText(cleaned);
         if (!editingMessage) setDraft(conv.id, cleaned);
         setSlash(null);
+        setAiStripOpen(true);
         window.requestAnimationFrame(() => aiProjectRef.current?.focus());
         return;
       }
@@ -1014,6 +1021,7 @@ const ChatComposer = memo(
         setText(cleaned);
         if (!editingMessage) setDraft(conv.id, cleaned);
         setSlash(null);
+        setAiStripOpen(true);
         window.requestAnimationFrame(() => aiModelRef.current?.focus());
         return;
       }
@@ -1840,113 +1848,151 @@ const ChatComposer = memo(
             )}
             {sendErr && <div className={cx("pf-err")}>{sendErr}</div>}
             <div className={cx("composer-box")}>
-              {activeConvHasSupervisor && (
-                <div className={cx("ai-context-strip")} data-testid="ai-context-strip">
-                  <label className={cx("ai-ctx-pill")}>
-                    <span className={cx("ai-ctx-label")}>项目:</span>
-                    <select
-                      ref={aiProjectRef}
-                      aria-label="项目"
-                      data-testid="ai-ctx-project"
-                      value={aiProjectId}
-                      onChange={(e) => {
-                        setAiProjectId(e.target.value);
-                        syncAiDraft({ projectId: e.target.value });
-                      }}
+              {activeConvHasSupervisor && (() => {
+                const summaryParts: string[] = [];
+                if (selectedAiProject?.name) summaryParts.push(selectedAiProject.name);
+                if (selectedAiIdentity?.name) summaryParts.push(selectedAiIdentity.name);
+                if (aiModelOverride.trim()) summaryParts.push(aiModelOverride.trim());
+                const thinkingOpt = THINKING_OPTIONS.find((o) => o.value === aiThinkingLevel);
+                if (aiThinkingLevel && thinkingOpt) summaryParts.push(`思考:${thinkingOpt.label}`);
+                const permOpt = PERMISSION_OPTIONS.find((o) => o.value === aiPermissionPolicy);
+                if (aiPermissionPolicy && permOpt) summaryParts.push(permOpt.label);
+                const summaryText =
+                  summaryParts.length > 0 ? summaryParts.join(" · ") : "自动项目 · 默认模型";
+                const overrideCount = summaryParts.length;
+                return (
+                  <div className={cx("ai-context-strip")} data-testid="ai-context-strip">
+                    <button
+                      type="button"
+                      className={cx("ai-ctx-toggle")}
+                      aria-expanded={aiStripOpen}
+                      data-testid="ai-ctx-toggle"
+                      onClick={() => setAiStripOpen((v) => !v)}
                     >
-                      <option value="">自动</option>
-                      {aiProjects.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className={cx("ai-ctx-pill")}>
-                    <span className={cx("ai-ctx-label")}>身份:</span>
-                    <select
-                      aria-label="身份"
-                      data-testid="ai-ctx-identity"
-                      value={aiIdentityId}
-                      onChange={(e) => {
-                        setAiIdentityId(e.target.value);
-                        syncAiDraft({ identityId: e.target.value });
-                      }}
+                      <SlidersIcon />
+                      <span className={cx("ai-ctx-summary")}>{summaryText}</span>
+                      {overrideCount > 0 && (
+                        <span className={cx("ai-ctx-badge")}>{overrideCount}</span>
+                      )}
+                      <span className={cx(`ai-ctx-caret ${aiStripOpen ? "open" : ""}`)}>
+                        <ChevronDownIcon size={14} />
+                      </span>
+                    </button>
+                    <div
+                      className={cx("ai-ctx-pills")}
+                      data-expanded={aiStripOpen ? "true" : "false"}
                     >
-                      <option value="">主管自动派发</option>
-                      {aiIdentities.map((it) => (
-                        <option key={it.id} value={it.id}>
-                          {it.name} ({it.mode === "write" ? "读写" : "只读"})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className={cx("ai-ctx-pill")}>
-                    <span className={cx("ai-ctx-label")}>模型:</span>
-                    <input
-                      ref={aiModelRef}
-                      aria-label="模型覆写"
-                      data-testid="ai-ctx-model"
-                      list={`ai-models-${conv.id}`}
-                      value={aiModelOverride}
-                      onChange={(e) => {
-                        setAiModelOverride(e.target.value);
-                        syncAiDraft({ modelOverride: e.target.value });
-                      }}
-                      placeholder="默认"
-                    />
-                    <datalist id={`ai-models-${conv.id}`}>
-                      {aiModelOptions.map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
-                  </label>
-                  <label className={cx("ai-ctx-pill")}>
-                    <span className={cx("ai-ctx-label")}>思考:</span>
-                    <select
-                      aria-label="思考档位"
-                      data-testid="ai-ctx-thinking"
-                      value={aiThinkingLevel}
-                      onChange={(e) => {
-                        setAiThinkingLevel(e.target.value);
-                        syncAiDraft({ thinkingLevel: e.target.value });
-                      }}
-                    >
-                      {THINKING_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className={cx("ai-ctx-pill")}>
-                    <span className={cx("ai-ctx-label")}>权限:</span>
-                    <select
-                      aria-label="权限策略"
-                      data-testid="ai-ctx-permission"
-                      value={aiPermissionPolicy}
-                      onChange={(e) => {
-                        const v = e.target.value as "" | "ask" | "auto_read" | "allow_all";
-                        setAiPermissionPolicy(v);
-                        syncAiDraft({ permissionPolicy: v });
-                      }}
-                    >
-                      {PERMISSION_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-              )}
+                      <label className={cx("ai-ctx-pill")}>
+                        <span className={cx("ai-ctx-label")}>项目:</span>
+                        <select
+                          ref={aiProjectRef}
+                          aria-label="项目"
+                          data-testid="ai-ctx-project"
+                          value={aiProjectId}
+                          onChange={(e) => {
+                            setAiProjectId(e.target.value);
+                            syncAiDraft({ projectId: e.target.value });
+                          }}
+                        >
+                          <option value="">自动</option>
+                          {aiProjects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={cx("ai-ctx-pill")}>
+                        <span className={cx("ai-ctx-label")}>身份:</span>
+                        <select
+                          aria-label="身份"
+                          data-testid="ai-ctx-identity"
+                          value={aiIdentityId}
+                          onChange={(e) => {
+                            setAiIdentityId(e.target.value);
+                            syncAiDraft({ identityId: e.target.value });
+                          }}
+                        >
+                          <option value="">主管自动派发</option>
+                          {aiIdentities.map((it) => (
+                            <option key={it.id} value={it.id}>
+                              {it.name} ({it.mode === "write" ? "读写" : "只读"})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={cx("ai-ctx-pill")}>
+                        <span className={cx("ai-ctx-label")}>模型:</span>
+                        <input
+                          ref={aiModelRef}
+                          aria-label="模型覆写"
+                          data-testid="ai-ctx-model"
+                          list={`ai-models-${conv.id}`}
+                          value={aiModelOverride}
+                          onChange={(e) => {
+                            setAiModelOverride(e.target.value);
+                            syncAiDraft({ modelOverride: e.target.value });
+                          }}
+                          placeholder="默认"
+                        />
+                        <datalist id={`ai-models-${conv.id}`}>
+                          {aiModelOptions.map((m) => (
+                            <option key={m} value={m} />
+                          ))}
+                        </datalist>
+                      </label>
+                      <label className={cx("ai-ctx-pill")}>
+                        <span className={cx("ai-ctx-label")}>思考:</span>
+                        <select
+                          aria-label="思考档位"
+                          data-testid="ai-ctx-thinking"
+                          value={aiThinkingLevel}
+                          onChange={(e) => {
+                            setAiThinkingLevel(e.target.value);
+                            syncAiDraft({ thinkingLevel: e.target.value });
+                          }}
+                        >
+                          {THINKING_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={cx("ai-ctx-pill")}>
+                        <span className={cx("ai-ctx-label")}>权限:</span>
+                        <select
+                          aria-label="权限策略"
+                          data-testid="ai-ctx-permission"
+                          value={aiPermissionPolicy}
+                          onChange={(e) => {
+                            const v = e.target.value as "" | "ask" | "auto_read" | "allow_all";
+                            setAiPermissionPolicy(v);
+                            syncAiDraft({ permissionPolicy: v });
+                          }}
+                        >
+                          {PERMISSION_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                );
+              })()}
               <textarea
                 ref={taRef}
                 value={text}
                 placeholder={
-                  activeConvHasSupervisor
-                    ? "输入消息或 / 唤起快捷指令，Enter 发送，Shift+Enter 换行"
-                    : "输入消息，Enter 发送，Shift+Enter 换行"
+                  isMobile
+                    ? activeConvHasSupervisor
+                      ? "发消息，或输入 / 快捷指令"
+                      : "发消息…"
+                    : activeConvHasSupervisor
+                      ? "输入消息或 / 唤起快捷指令，Enter 发送，Shift+Enter 换行"
+                      : "输入消息，Enter 发送，Shift+Enter 换行"
                 }
                 onBeforeInput={(e) => syncTextareaSelection(e.currentTarget)}
                 onFocus={(e) => syncTextareaSelection(e.currentTarget)}
@@ -2023,7 +2069,7 @@ const ChatComposer = memo(
                     else if (replyingTo) clearReplyTarget();
                   }
                 }}
-                rows={3}
+                rows={isMobile ? 2 : 3}
               />
               <div className={cx("composer-tools")}>
                 <button

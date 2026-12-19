@@ -7,7 +7,7 @@ import type { HarnessAttachmentView, HarnessMachineView, HarnessMessageView, Har
 import { openHarnessMachine, refreshHarnessMachines, updateHarnessMachine } from "../../ws";
 import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
 import { pushBackLayer } from "../chat/backStack";
-import { DownloadIcon, FileTextIcon, SearchIcon, TerminalIcon, TrashIcon } from "../icons";
+import { ChevronLeftIcon, DownloadIcon, FileTextIcon, SearchIcon, TerminalIcon, TrashIcon } from "../icons";
 import { confirmDialog } from "../Modal";
 import { useMobileLayout } from "../useMobileViewport";
 import styles from "./HarnessWorkspace.module.css";
@@ -278,7 +278,16 @@ function MachineTimeline({ machine, mobile }: { machine: HarnessMachineView; mob
   return (
     <section className={styles.detail} aria-label="通知记录">
       <header className={styles.head}>
-        {mobile && <button type="button" onClick={() => setState({ activeHarnessMachineId: null })}>返回</button>}
+        {mobile && (
+          <button
+            type="button"
+            className={styles.backBtn}
+            aria-label="返回"
+            onClick={() => setState({ activeHarnessMachineId: null })}
+          >
+            <ChevronLeftIcon size={20} />
+          </button>
+        )}
         <div className={styles.identity}>
           <h2>{machine.name}</h2>
           <span>{machine.online ? "在线" : "离线"} · {status(machine)}</span>

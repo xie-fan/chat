@@ -313,14 +313,14 @@ export default function AgentSettingsSection() {
 
       {/* 已配对宿主机列表 */}
       <section className={cx("card")} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", margin: 0 }}>
-          <div>
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px 12px", margin: 0 }}>
+          <div style={{ flex: "1 1 220px", minWidth: 0 }}>
             <strong style={{ fontSize: 15 }}>内置 Agent 宿主机</strong>
             <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
               每台宿主机可绑定一个直连模型 API 的内置 Agent（支持 <code>post_message</code>、<code>schedule_wakeup</code> 与可选的本机读写/命令工具）。
             </div>
           </div>
-          <div className="row" style={{ gap: 8, margin: 0 }}>
+          <div className="row" style={{ gap: 8, margin: 0, flexWrap: "wrap", flexShrink: 0 }}>
             <button
               type="button"
               className={cx("sup-inline-btn")}
@@ -469,6 +469,7 @@ export default function AgentSettingsSection() {
                             <>
                               <button
                                 type="button"
+                                className={cx("sup-inline-btn")}
                                 aria-label="重命名宿主机"
                                 title="重命名宿主机"
                                 onClick={() => {
@@ -481,7 +482,7 @@ export default function AgentSettingsSection() {
                               </button>
                               <button
                                 type="button"
-                                className="danger"
+                                className={cx("danger sup-inline-btn")}
                                 aria-label="移除宿主机"
                                 title="移除宿主机"
                                 onClick={() => void handleDeleteHost(h)}

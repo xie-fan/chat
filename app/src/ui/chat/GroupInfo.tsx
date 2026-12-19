@@ -25,7 +25,8 @@ import { alertDialog, confirmDialog } from "../Modal";
 import { hasOpenModalDialog } from "../useLightDismissDialog";
 import { useMobileLayout } from "../useMobileViewport";
 import { useSwipeBack } from "../useSwipeBack";
-import { BotIcon, FolderSyncIcon, XIcon } from "../icons";
+import { BotIcon, CpuIcon, FolderSyncIcon, XIcon } from "../icons";
+import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AnnouncementEditor from "./AnnouncementEditor";
 import ConvMedia from "./ConvMedia";
 import { bindStyles } from "../../styles/cx";
@@ -191,7 +192,7 @@ export default function GroupInfo({
 
       {tab === "info" && (
         <>
-          <div className={cx("row")} style={{ gap: 12, paddingBottom: 10 }}>
+          <div className={cx("gi-profile")}>
             {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
               <Avatar
                 userId={conv.peer.id}
@@ -203,6 +204,10 @@ export default function GroupInfo({
               <div className={cx("avatar self-avatar")}>
                 <FolderSyncIcon size={20} />
               </div>
+            ) : conv.kind === "dm" && isSupervisorUser(conv.peer) ? (
+              <div className={cx("avatar sup-avatar")}>
+                <CpuIcon size={20} />
+              </div>
             ) : conv.kind === "dm" && conv.peer?.is_bot ? (
               <div className={cx("avatar bot-avatar")}>
                 <BotIcon />
@@ -211,18 +216,63 @@ export default function GroupInfo({
               <div className={cx("avatar")}>{convAvatarText(conv)}</div>
             )}
             <div className={cx("grow")}>
-              <div style={{ fontWeight: 600 }}>{title}</div>
+              <div className={cx("gi-profile-title")}>
+                <span>{title}</span>
+                {conv.kind === "dm" && isSupervisorUser(conv.peer) && (
+                  <span className="sup-inline-badge">主管</span>
+                )}
+              </div>
               <div className={cx("muted")} style={{ fontSize: 12 }}>
                 {conv.kind === "self"
                   ? "个人设备间同步文件与便签"
                   : isGroup
                     ? `${conv.member_count} 名成员`
-                    : conv.peer?.is_bot
-                      ? "机器人会话"
-                      : `@${conv.peer?.username ?? ""}`}
+                    : isSupervisorUser(conv.peer)
+                      ? "机器主管"
+                      : conv.peer?.is_bot
+                        ? "机器人会话"
+                        : `@${conv.peer?.username ?? ""}`}
               </div>
             </div>
+            {isGroup && detail && isOwner && !renaming && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setNewName(detail.name ?? "");
+                  setRenaming(true);
+                }}
+              >
+                改名
+              </button>
+            )}
           </div>
+          {isGroup && detail && renaming && (
+            <div className={cx("gi-name")}>
+              <div className={cx("row")}>
+                <input
+                  className={cx("grow")}
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="输入新的群聊名称"
+                />
+                <button
+                  type="button"
+                  className={cx("primary")}
+                  onClick={() =>
+                    act(convs.rename(conv.id, newName.trim())).then(() =>
+                      setRenaming(false),
+                    )
+                  }
+                >
+                  保存
+                </button>
+                <button type="button" onClick={() => setRenaming(false)}>
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className={cx("gi-switch-row")}>
             <div>
@@ -264,38 +314,6 @@ export default function GroupInfo({
 
           {isGroup && detail && (
             <>
-              <div className={cx("gi-name")} style={{ marginTop: 10 }}>
-                {renaming ? (
-                  <div className={cx("row")}>
-                    <input value={newName} onChange={(e) => setNewName(e.target.value)} />
-                    <button
-                      className={cx("primary")}
-                      onClick={() =>
-                        act(convs.rename(conv.id, newName.trim())).then(() =>
-                          setRenaming(false),
-                        )
-                      }
-                    >
-                      保存
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <b>{detail.name ?? "群聊"}</b>
-                    {isOwner && (
-                      <button
-                        onClick={() => {
-                          setNewName(detail.name ?? "");
-                          setRenaming(true);
-                        }}
-                      >
-                        改名
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-
               <div className={cx("gi-ann")}>
                 <h4>群公告</h4>
                 {editingAnn && conv.owner_id === me?.id ? (
@@ -367,7 +385,7 @@ export default function GroupInfo({
                   </div>
                 )}
                 {detail.members.map((m) => (
-                  <div className={cx("row")} key={m.user.id}>
+                  <div className={cx("gi-member-row")} key={m.user.id}>
                     <Avatar
                       userId={m.user.id}
                       name={m.user.display_name}
@@ -377,8 +395,8 @@ export default function GroupInfo({
                     >
                       {online[m.user.id] && <i className={cx("online-dot")} />}
                     </Avatar>
-                    <div className={cx("grow")}>
-                      {m.user.display_name}
+                    <div className={cx("gi-member-name")}>
+                      <span className={cx("gi-member-label")}>{m.user.display_name}</span>
                       {m.role === "owner" && <span className={cx("tag")}>群主</span>}
                       {m.user.account_kind === "supervisor" ? (
                         <span className={cx("tag")}>主管</span>
@@ -387,7 +405,7 @@ export default function GroupInfo({
                       )}
                     </div>
                     {isOwner && m.user.id !== me?.id && (
-                      <>
+                      <div className={cx("gi-member-ops")}>
                         {!m.user.is_bot &&
                           (!m.user.account_kind || m.user.account_kind === "human") && (
                             <button onClick={() => act(convs.transfer(conv.id, m.user.id))}>
@@ -400,7 +418,7 @@ export default function GroupInfo({
                         >
                           移出
                         </button>
-                      </>
+                      </div>
                     )}
                   </div>
                 ))}

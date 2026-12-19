@@ -83,11 +83,12 @@
 }
 .conv-new-btn {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 5px 10px; border-radius: 8px; border: 1px solid transparent;
-  background: var(--text-main); color: var(--bg-panel); font-size: 12px; font-weight: 600;
-  cursor: pointer; box-shadow: var(--shadow-sm); transition: opacity .15s;
+  padding: 5px 11px; border-radius: 9px; border: 1px solid transparent;
+  background: var(--accent-bg); color: var(--on-accent); font-size: 12px; font-weight: 600;
+  cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  box-shadow: 0 2px 6px var(--accent-ring); transition: background .15s, transform .12s;
 }
-.conv-new-btn:hover { opacity: 0.88; background: var(--text-main); color: var(--bg-panel); }
+.conv-new-btn:hover { background: var(--accent-bg-hover); color: var(--on-accent); }
 .conv-item:global(.on) .conv-title { color: var(--accent-fg); font-weight: 600; }
 .mention-tag { color: var(--danger-fg); font-weight: 500; margin-right: 2px; }
 @keyframes offline-in { from { opacity: 0; } to { opacity: 1; } }

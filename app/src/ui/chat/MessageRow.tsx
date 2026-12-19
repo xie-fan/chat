@@ -251,7 +251,7 @@ const MessageRow = memo(function MessageRow({
           </span>
         )}
         <div
-          className={cx(`msg-row ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${msSelected ? "ms-sel" : ""}`)}
+          className={cx(`msg-row ${mine ? "mine" : ""} ${grouped ? "grouped" : ""} ${msSelected ? "ms-sel" : ""} ${pending ? "is-entering" : ""}`)}
           data-mid={m.id}
           data-grouped={grouped ? "1" : "0"}
         >
@@ -458,6 +458,18 @@ const MessageRow = memo(function MessageRow({
               ) : (
                 <div
                   className={cx(`bubble ${pending ? "pending" : ""} ${
+                    m.attachment &&
+                    m.kind === "image" &&
+                    !showText(m) &&
+                    !m.forwarded_from &&
+                    !m.reply_to_preview &&
+                    !m.reply_to_id &&
+                    !m.edited_at &&
+                    !(m.local_sync_status && m.local_sync_status !== "synced") &&
+                    aiContextChips(m.ai_context).length === 0
+                      ? "is-media"
+                      : ""
+                  } ${
                     m.kind === "supervisor_approval" && m.supervisor_approval
                       ? "is-approval"
                       : ""
@@ -646,6 +658,12 @@ const MessageRow = memo(function MessageRow({
                       <span className={cx("rx-count")}>{r.count}</span>
                     </button>
                   ))}
+                </div>
+              )}
+              {pending && !m.send_error && (
+                <div className={cx("msg-sending")} aria-live="polite">
+                  <span className={cx("msg-sending-spinner")} aria-hidden="true" />
+                  <span>发送中</span>
                 </div>
               )}
               {pending && m.send_error && (

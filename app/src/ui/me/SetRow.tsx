@@ -20,9 +20,10 @@ export default function SetRow(props: {
   label: ReactNode;
   desc?: ReactNode;
   toggle?: Toggle;
+  stack?: boolean;
   children?: ReactNode;
 }) {
-  const { toggle } = props;
+  const { toggle, stack } = props;
   const body = (
     <>
       <div className={cx("set-main")}>
@@ -45,6 +46,6 @@ export default function SetRow(props: {
   return toggle ? (
     <label className={cx("set-row pick")}>{body}</label>
   ) : (
-    <div className={cx("set-row")}>{body}</div>
+    <div className={cx(`set-row${stack ? " set-row-stack" : ""}`)}>{body}</div>
   );
 }

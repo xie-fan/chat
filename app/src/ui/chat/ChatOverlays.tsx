@@ -383,41 +383,74 @@ const ChatOverlays = memo(function ChatOverlays({
         </CtxMenu>
       )}
 
-      {sheet && (
-        <div
-          className={cx("sheet-mask")}
-          data-testid="action-sheet"
-          onClick={() => {
-            if (!isGhostClick(sheetAtRef.current)) onCloseSheet();
-          }}
-        >
-          <div className={cx("action-sheet")} onClick={(e) => e.stopPropagation()}>
-            {itemsFor(sheet.m).map((it) => (
+      {sheet && (() => {
+        const allItems = itemsFor(sheet.m);
+        const normalItems = allItems.filter((it) => !it.danger);
+        const dangerItems = allItems.filter((it) => it.danger);
+        const previewText =
+          sheet.m.content?.trim() ||
+          sheet.m.attachment?.file_name ||
+          (sheet.m.kind === "poll" ? sheet.m.poll?.question : "") ||
+          "消息";
+        return (
+          <div
+            className={cx("sheet-mask")}
+            data-testid="action-sheet"
+            onClick={() => {
+              if (!isGhostClick(sheetAtRef.current)) onCloseSheet();
+            }}
+          >
+            <div className={cx("action-sheet")} onClick={(e) => e.stopPropagation()}>
+              <div className={cx("sheet-handle")} aria-hidden="true" />
+              <div className={cx("sheet-preview")}>
+                <span className={cx("sheet-preview-sender")}>{sheet.m.sender_name}</span>
+                <span className={cx("sheet-preview-text")}>{previewText}</span>
+              </div>
+              {normalItems.length > 0 && (
+                <div className={cx("sheet-grid")}>
+                  {normalItems.map((it) => (
+                    <button
+                      key={it.action}
+                      type="button"
+                      className={cx("sheet-tile")}
+                      data-testid={`msg-menu-${it.action}`}
+                      onClick={() => {
+                        if (!isGhostClick(sheetAtRef.current)) onRunMenuAction(sheet.m, it.action);
+                      }}
+                    >
+                      <span className={cx("sheet-tile-ico")}>{menuIcon(it.action)}</span>
+                      <span className={cx("sheet-tile-lbl")}>{it.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {dangerItems.map((it) => (
+                <button
+                  key={it.action}
+                  type="button"
+                  className={cx("sheet-item danger")}
+                  data-testid={`msg-menu-${it.action}`}
+                  onClick={() => {
+                    if (!isGhostClick(sheetAtRef.current)) onRunMenuAction(sheet.m, it.action);
+                  }}
+                >
+                  {menuIcon(it.action)}
+                  <span>{it.label}</span>
+                </button>
+              ))}
               <button
-                key={it.action}
                 type="button"
-                className={cx(`sheet-item ${it.danger ? "danger" : ""}`)}
-                data-testid={`msg-menu-${it.action}`}
+                className={cx("sheet-item sheet-cancel")}
                 onClick={() => {
-                  if (!isGhostClick(sheetAtRef.current)) onRunMenuAction(sheet.m, it.action);
+                  if (!isGhostClick(sheetAtRef.current)) onCloseSheet();
                 }}
               >
-                {menuIcon(it.action)}
-                <span>{it.label}</span>
+                取消
               </button>
-            ))}
-            <button
-              type="button"
-              className={cx("sheet-item sheet-cancel")}
-              onClick={() => {
-                if (!isGhostClick(sheetAtRef.current)) onCloseSheet();
-              }}
-            >
-              取消
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {supDrawer.open && (
         <LazyErrorBoundary label="推理记录" onDismiss={onCloseSupDrawer}>

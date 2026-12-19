@@ -445,7 +445,7 @@ export default function SupervisorConfigModal({
             </h3>
           </div>
           <div className="row" style={{ gap: 6 }}>
-            {existing && (
+            {existing && !(existing.dm_conversation_id && existing.dm_conversation_id === s.activeConv) && (
               <button
                 type="button"
                 onClick={async () => {
@@ -588,11 +588,12 @@ export default function SupervisorConfigModal({
               </section>
 
               <section className={cx("sup-section")} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="row" style={{ justifyContent: "space-between", alignItems: "center", margin: 0 }}>
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px 12px", margin: 0 }}>
                   <span className={cx("sup-label-txt")}>直连模型 API（OpenAI 兼容）</span>
                   {canManageHost && (
                     <button
                       type="button"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap", flexShrink: 0 }}
                       disabled={apiModelsLoading}
                       onClick={() => void fetchApiModels()}
                     >
@@ -725,14 +726,14 @@ export default function SupervisorConfigModal({
 
               {/* 本机原生工具权限卡片 */}
               <section className={cx("sup-section")} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="row" style={{ justifyContent: "space-between", alignItems: "center", margin: 0 }}>
-                  <div>
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px 12px", margin: 0 }}>
+                  <div style={{ flex: "1 1 220px", minWidth: 0 }}>
                     <div className={cx("sup-label-txt")}>内置原生工具（6 项）</div>
                     <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
                       仅对具备宿主机 Owner / Operator 权限的发送者生效；关闭开关时仅允许对话与定时工具。
                     </div>
                   </div>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5, fontWeight: 600 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap", flexShrink: 0, cursor: "pointer" }}>
                     <input
                       type="checkbox"
                       data-testid="supervisor-allow-local-tools"
