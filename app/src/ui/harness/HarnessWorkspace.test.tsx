@@ -90,6 +90,7 @@ describe("HarnessWorkspace", () => {
     for (const label of ["已完成", "有疑问", "需审批", "Codex", "Chat", "构建2", "build.txt"]) {
       expect(host.textContent).toContain(label);
     }
+    expect(host.textContent).not.toContain("任务标题");
     const homeBtn = host.querySelectorAll<HTMLButtonElement>("[data-presence-switcher] button")[1];
     await act(async () => homeBtn.click());
     expect(presence).toHaveBeenCalledWith("home");
@@ -217,5 +218,23 @@ describe("HarnessWorkspace", () => {
     expect(gate.take()).toBe(true);
     gate.blur();
     expect(gate.take(true)).toBe(true);
+  });
+
+  it("normalizes raw harness names, omits generic titles and toggles long replies", async () => {
+    const longText = "第一行说明\n第二行说明\n第三行说明\n第四行说明\n第五行说明";
+    vi.mocked(harnessApi.listMessages).mockResolvedValueOnce([
+      {
+        id: "m1", machine_id: "office", seq: 1, kind: "done", harness_name: "codex-mcp-client",
+        project_name: "chat", task_title: "执行完成", content: longText, created_at: office.last_message_at!,
+      },
+    ]);
+    const host = await mount(<HarnessWorkspace />);
+    const card = host.querySelector("article")!;
+    expect(card.textContent).toContain("Codex · chat");
+    expect(card.textContent).not.toContain("codex-mcp-client");
+    expect(card.querySelector("h4")).toBeNull();
+    const toggle = Array.from(card.querySelectorAll("button")).find((b) => b.textContent === "展开全文")!;
+    await act(async () => toggle.click());
+    expect(toggle.textContent).toBe("收起");
   });
 });

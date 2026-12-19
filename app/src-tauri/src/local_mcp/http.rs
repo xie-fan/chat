@@ -10,6 +10,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::Path;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
 
 const SESSION: &str = "mcp-session-id";
@@ -343,10 +346,100 @@ fn hook_metadata(body: &Value, uri: &Uri) -> Result<(Kind, Option<String>), &'st
     Ok((kind, harness))
 }
 
+fn extract_text_blocks(value: &Value) -> Option<String> {
+    if let Some(text) = nonempty(value) {
+        return Some(text.to_owned());
+    }
+    let parts = value.as_array()?;
+    let mut joined = String::new();
+    for part in parts {
+        if matches!(part["type"].as_str(), Some("text" | "output_text")) {
+            if let Some(text) = part["text"].as_str() {
+                joined.push_str(text);
+            }
+        }
+    }
+    (!joined.trim().is_empty()).then_some(joined)
+}
+
+fn is_transcript_user_boundary(entry: &Value) -> bool {
+    matches!(entry["type"].as_str(), Some("USER_INPUT" | "user"))
+        || entry["source"] == "USER_EXPLICIT"
+        || entry["role"] == "user"
+        || (entry["type"] == "event_msg" && entry["payload"]["type"] == "user_message")
+        || (entry["type"] == "response_item" && entry["payload"]["role"] == "user")
+}
+
+fn extract_transcript_assistant(entry: &Value) -> Option<String> {
+    if entry["type"] == "PLANNER_RESPONSE" {
+        return nonempty(&entry["content"]).map(str::to_owned);
+    }
+    if entry["type"] == "assistant" {
+        return extract_text_blocks(&entry["message"]["content"])
+            .or_else(|| extract_text_blocks(&entry["content"]));
+    }
+    if entry["type"] == "response_item" && entry["payload"]["role"] == "assistant" {
+        return extract_text_blocks(&entry["payload"]["content"]);
+    }
+    if entry["type"] == "event_msg" && entry["payload"]["type"] == "agent_message" {
+        return nonempty(&entry["payload"]["message"]).map(str::to_owned);
+    }
+    if entry["role"] == "assistant" {
+        return extract_text_blocks(&entry["content"]);
+    }
+    None
+}
+
+// 仅在 Hook payload 缺少回复正文时读取本机 .jsonl 对话记录末尾，限制 128 KB 且遇到上一条用户输入即停止。
+async fn read_transcript_reply(path: &str) -> Option<String> {
+    let file_path = Path::new(path);
+    if !file_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    {
+        return None;
+    }
+    let meta = tokio::fs::metadata(file_path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = tokio::fs::File::open(file_path).await.ok()?;
+    let start = meta.len().saturating_sub(131_072);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).await.ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(131_072).read_to_end(&mut bytes).await.ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let tail = if start > 0 {
+        raw.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+    } else {
+        raw.as_ref()
+    };
+    for line in tail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(text) = extract_transcript_assistant(&entry) {
+            return Some(text);
+        }
+        if is_transcript_user_boundary(&entry) {
+            break;
+        }
+    }
+    None
+}
+
 fn hook_notification(
     body: &Value,
     kind: Kind,
     harness: Option<String>,
+    transcript_reply: Option<&str>,
 ) -> Result<Notification, String> {
     let project = nonempty(&body["project"])
         .or_else(|| nonempty(&body["cwd"]).and_then(basename))
@@ -382,6 +475,7 @@ fn hook_notification(
         .iter()
         .find_map(|key| nonempty(&body[*key]))
         .or(error)
+        .or(transcript_reply)
         .map(|s| truncate(s, 16_000))
         .unwrap_or_else(|| match kind {
             Kind::Approval => match tool {
@@ -430,7 +524,29 @@ async fn hook(
     if let Some(reason) = hook_skip_reason(&body) {
         return Json(json!({"skipped":true,"reason":reason})).into_response();
     }
-    let args = match hook_notification(&body, kind, harness) {
+    let failed = body["terminationReason"] == "ERROR"
+        || body["reason"]["kind"] == "error"
+        || nonempty(&body["error"]).is_some()
+        || nonempty(&body["reason"]["error"]["message"]).is_some()
+        || nonempty(&body["error"]["message"]).is_some()
+        || nonempty(&body["reason"]["error"]["code"]).is_some()
+        || body["error"] == true
+        || body["error"].as_object().is_some_and(|e| !e.is_empty())
+        || body["error"].as_array().is_some_and(|e| !e.is_empty());
+    let needs_transcript = kind == Kind::Done
+        && !failed
+        && ["content", "last_assistant_message", "message", "reason"]
+            .iter()
+            .all(|key| nonempty(&body[*key]).is_none());
+    let transcript_reply = if needs_transcript {
+        match nonempty(&body["transcriptPath"]).or_else(|| nonempty(&body["transcript_path"])) {
+            Some(path) => read_transcript_reply(path).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let args = match hook_notification(&body, kind, harness, transcript_reply.as_deref()) {
         Ok(args) => args,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };

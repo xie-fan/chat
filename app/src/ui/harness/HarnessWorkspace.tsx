@@ -109,24 +109,51 @@ function status(machine: HarnessMachineView) {
   return machine.is_present ? "当前在场·已静音" : "监听中";
 }
 
+function displayHarness(name: string) {
+  const lower = name.trim().toLowerCase();
+  const head = lower.split(/[-_\s]/)[0];
+  if (head === "codex") return "Codex";
+  if (lower.startsWith("claude")) return "Claude Code";
+  if (lower.startsWith("antigravity")) return "Antigravity";
+  if (head === "dsh" || lower.startsWith("deepseek")) return "DeepSeek Harness";
+  if (head === "pi" || lower.includes("-pi-")) return "Pi";
+  return name;
+}
+
 function NotificationCard({ message }: { message: HarnessMessageView }) {
+  const [expanded, setExpanded] = useState(false);
+  const source = [message.harness_name && displayHarness(message.harness_name), message.project_name]
+    .filter(Boolean)
+    .join(" · ");
+  const genericTitle =
+    (message.kind === "done" && message.task_title === "执行完成") ||
+    (message.kind === "approval" && message.task_title === "需要审批") ||
+    (message.kind === "question" && message.task_title === "等待确认");
+  const showTitle = Boolean(message.task_title && !(genericTitle && message.content));
+  const long = Boolean(message.content && (message.content.length > 220 || message.content.split("\n").length > 4));
   return (
     <article className={styles.card} data-kind={message.kind}>
       <header>
-        <strong>{kinds[message.kind]}</strong>
+        <div className={styles.headLeft}>
+          <strong>{kinds[message.kind]}</strong>
+          {source && <span className={styles.source}>{source}</span>}
+        </div>
         <time dateTime={message.created_at}>{fmtRelativeTime(message.created_at)}</time>
       </header>
-      <div className={styles.meta}>
-        {message.harness_name && <span>Harness <b>{message.harness_name}</b></span>}
-        <span>项目 <b>{message.project_name}</b></span>
-        <span>任务标题 <b>{message.task_title}</b></span>
-      </div>
+      {showTitle && <h4 className={styles.title}>{message.task_title}</h4>}
       {message.content && (
-        <ChunkErrorBoundary fallback={<span>{message.content}</span>}>
-          <Suspense fallback={<span>{message.content}</span>}>
-            <AcpMarkdown text={message.content} variant="supervisor" interactive />
-          </Suspense>
-        </ChunkErrorBoundary>
+        <div className={long && !expanded ? styles.clamped : styles.body}>
+          <ChunkErrorBoundary fallback={<span>{message.content}</span>}>
+            <Suspense fallback={<span>{message.content}</span>}>
+              <AcpMarkdown text={message.content} variant="supervisor" interactive />
+            </Suspense>
+          </ChunkErrorBoundary>
+        </div>
+      )}
+      {long && (
+        <button type="button" className={styles.more} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "收起" : "展开全文"}
+        </button>
       )}
       {message.attachment && <HarnessAttachmentCard att={message.attachment} />}
     </article>

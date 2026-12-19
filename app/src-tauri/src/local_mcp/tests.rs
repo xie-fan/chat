@@ -1220,3 +1220,105 @@ async fn generated_extensions_filter_background_turns_and_delegate_approval() {
         );
     }
 }
+
+#[tokio::test]
+async fn hook_extracts_latest_reply_from_jsonl_transcript_and_stops_at_user_turn() {
+    let (dir, state, base, _calls) = setup().await;
+    let antigravity = dir.path().join("antigravity.jsonl");
+    std::fs::write(
+        &antigravity,
+        [
+            json!({"type":"PLANNER_RESPONSE","content":"上一轮回复"}).to_string(),
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"本轮提问"}).to_string(),
+            json!({"type":"PLANNER_RESPONSE","content":"中间进度"}).to_string(),
+            json!({"type":"GENERIC","content":"工具输出"}).to_string(),
+            json!({"type":"PLANNER_RESPONSE","content":"最终简短结论"}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({
+            "workspacePaths": ["C:\\repo\\chat"],
+            "lastUserInput": "本轮提问",
+            "transcriptPath": antigravity,
+            "terminationReason": "NO_TOOL_CALL"
+        }),
+    )
+    .await;
+    assert_eq!(res["received"]["project"], "chat");
+    assert_eq!(res["received"]["title"], "本轮提问");
+    assert_eq!(res["received"]["content"], "最终简短结论");
+
+    // 遇到本轮 USER_INPUT 即停止，不能把上一轮回复带进来。
+    let empty_turn = dir.path().join("empty_turn.jsonl");
+    std::fs::write(
+        &empty_turn,
+        [
+            json!({"type":"PLANNER_RESPONSE","content":"上一轮旧回复"}).to_string(),
+            json!({"type":"USER_INPUT","content":"新提问"}).to_string(),
+            json!({"type":"PLANNER_RESPONSE","content":"  "}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({
+            "lastUserInput": "新提问",
+            "transcriptPath": empty_turn
+        }),
+    )
+    .await;
+    assert_eq!(res["received"]["content"], "任务已完成：新提问");
+
+    // 兼容 Claude / Codex transcript_path，且拒绝非 .jsonl 文件与错误结束回退。
+    let claude = dir.path().join("claude.jsonl");
+    std::fs::write(
+        &claude,
+        [
+            json!({"type":"user","message":{"role":"user","content":"检查"}}).to_string(),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","text":"隐藏"},{"type":"text","text":"Claude 回复"}]}}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Claude%20Code&kind=done",
+        json!({"transcript_path": claude}),
+    )
+    .await;
+    assert_eq!(res["received"]["content"], "Claude 回复");
+
+    let secret = dir.path().join("secret.json");
+    std::fs::write(
+        &secret,
+        json!({"type":"PLANNER_RESPONSE","content":"不应读取"}).to_string(),
+    )
+    .unwrap();
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"transcriptPath": secret}),
+    )
+    .await;
+    assert_eq!(res["received"]["content"], "Antigravity 已完成本轮执行");
+
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"transcriptPath": antigravity, "terminationReason": "ERROR", "lastUserInput": "失败任务"}),
+    )
+    .await;
+    assert_eq!(res["received"]["title"], "执行出错");
+    assert_eq!(res["received"]["content"], "任务执行出错：失败任务");
+}
