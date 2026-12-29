@@ -1,6 +1,7 @@
 import { newClientId } from "./clientId";
 import {
   acp,
+  activeCredentials,
   ApiError,
   auth,
   bootstrap,
@@ -58,10 +59,16 @@ import {
   upsertMessage,
 } from "./store";
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
-import { SyncCoordinator } from "./syncCoordinator";
+import { contiguousSeq, SyncCoordinator } from "./syncCoordinator";
+import { attachNative, nativeCall, nativeDesktop, nativeHidden, stopNative, updateNativeAccess, type CoreEvent } from "./nativeCore";
 import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
+let nativeOnline = false;
+
+function connected() {
+  return wsGen === session() && (nativeDesktop ? nativeOnline : ws?.readyState === WebSocket.OPEN);
+}
 let reconnectTimer: number | null = null;
 let attempts = 0;
 let stopped = false;
@@ -164,6 +171,7 @@ function ensureReadSession() {
 }
 
 function forgetConversation(convId: string) {
+  if (nativeDesktop) void nativeCall("forget_conversation", { conversation: convId }).catch(console.error);
   syncCoordinator.forget(convId);
   readSeq.delete(convId);
   pendingReads.delete(convId);
@@ -287,28 +295,30 @@ function base64ToFile(base64: string, fileName: string, mime: string): File {
 }
 
 const syncCoordinator = new SyncCoordinator({
-  isOpen: () => wsGen === session() && ws?.readyState === WebSocket.OPEN,
+  isOpen: connected,
   send: (frame) => wsSend(frame),
   fetchMessages: (convId, opts) => convs.messages(convId, opts),
-  onMessages: (convId, messages) => {
-    if (messages.length > 0) {
-      setState((cur) => applySyncMessages(cur, convId, messages));
-      const s = getState();
-      if (isReading(s, convId) && s.conversations.some((c) => c.id === convId)) {
-        let latest = 0;
-        for (const m of messages) {
-          if (m.conversation_id === convId && !isOwnMessage(m, s.me?.id)) {
-            latest = Math.max(latest, m.seq);
-          }
-        }
-        if (latest > 0) sendRead(convId, latest);
-      }
-    }
-  },
+  onMessages: applyHistory,
 });
 
+function applyHistory(convId: string, messages: MessageView[]) {
+  if (messages.length > 0) {
+    setState((cur) => applySyncMessages(cur, convId, messages));
+    const s = getState();
+    if (isReading(s, convId) && s.conversations.some((c) => c.id === convId)) {
+      let latest = 0;
+      for (const m of messages) {
+        if (m.conversation_id === convId && !isOwnMessage(m, s.me?.id)) {
+          latest = Math.max(latest, m.seq);
+        }
+      }
+      if (latest > 0) sendRead(convId, latest);
+    }
+  }
+}
+
 const outboxCoordinator = new OutboxCoordinator({
-  isOpen: () => wsGen === session() && ws?.readyState === WebSocket.OPEN,
+  isOpen: connected,
   currentSocket: () => ws,
   sendFrame: (frame) => wsSend(frame),
   prepareAttachment: (item) => {
@@ -353,16 +363,19 @@ const outboxCoordinator = new OutboxCoordinator({
 });
 
 /** 登录后取回本账号未发出的消息，放回各会话列表；连上后 outboxCoordinator.flush 按原 client_msg_id 重发 */
-function restoreOutbox() {
+function restoreOutbox(items?: Outgoing[]) {
   const me = getState().me;
   const scope = serverScope();
   const outboxKey = me ? `chat_outbox:${scope}:${me.id}` : "";
   const orderKey = me ? `chat_outbox_order:${scope}:${me.id}` : "";
-  outboxCoordinator.restore(outboxKey, orderKey);
+  outboxCoordinator.restore(outboxKey, orderKey, items);
 }
 
 export function stopWs() {
   connectionAttempt++;
+  nativeOnline = false;
+  stopNative();
+  window.removeEventListener?.("online", nativeNetworkAvailable);
   clearHeartbeat();
   window.removeEventListener?.("offline", reconnectNow);
   window.removeEventListener?.("online", onOnline);
@@ -428,6 +441,18 @@ export async function startWs() {
   stopped = false;
   wsGen = session(); // P1-10：绑定当前登录会话
   ensureReadSession();
+  if (nativeDesktop) {
+    window.addEventListener("online", nativeNetworkAvailable);
+    const gen = wsGen;
+    await connectNative();
+    // 已经连上的原生会话由 open 事件统一拉目录。握手慢或离线时先显示 HTTP 结果。
+    if (!nativeOnline && gen === wsGen && !stopped) {
+      window.setTimeout(() => {
+        if (!nativeOnline && gen === wsGen && !stopped) void runBootstrapInternal();
+      }, 600);
+    }
+    return;
+  }
   window.addEventListener?.("offline", reconnectNow);
   window.addEventListener?.("online", onOnline);
   restoreOutbox();
@@ -526,8 +551,70 @@ export async function refreshCatalogs(): Promise<void> {
   if (applyConvs) flushNotificationRead();
 }
 
+export function hasPendingWebviewWork() {
+  return uploadingOutboxIds.size > 0 || outboxCoordinator.getItems().some((item) =>
+    item.status !== "failed" && (item.stagedLocalPath || item.reuse));
+}
+
+function nativeNetworkAvailable() {
+  if (!stopped && !nativeOnline) void nativeCall("online").catch(console.error);
+}
+
+async function connectNative() {
+  const auth = activeCredentials();
+  if (stopped || !auth) return;
+  const gen = wsGen;
+  const account = { server: getServer(), userId: auth.user.id };
+  try {
+    await attachNative(account, auth.refresh, gen, (event) => {
+      if (gen === wsGen && gen === session() && !stopped) handleNative(event, gen);
+    });
+  } catch (e) {
+    if (gen !== wsGen || gen !== session() || stopped) return;
+    nativeOnline = false;
+    setState({ wsReady: false });
+    pushToast({ title: "本机连接初始化失败", text: String(e) });
+    scheduleReconnect(gen);
+  }
+}
+
+function handleNative(event: CoreEvent, gen: number) {
+  switch (event.event) {
+    case "access":
+      updateNativeAccess(event.access);
+      break;
+    case "outbox": {
+      const waiting = outboxCoordinator.getItems().filter((item) => !event.items.some((row) => row.clientMsgId === item.clientMsgId));
+      restoreOutbox([...event.items, ...waiting]);
+      break;
+    }
+    case "open":
+      connectionAttempt++;
+      attempts = 0;
+      nativeOnline = true;
+      setState({ wsReady: true });
+      syncHarnessBinding(true);
+      flushAcpSubscriptions();
+      void afterOpen(null, gen);
+      break;
+    case "close":
+      nativeOnline = false;
+      setState({ wsReady: false });
+      break;
+    case "history":
+      applyHistory(event.conversation, event.messages);
+      break;
+    case "failed":
+      outboxCoordinator.nativeFailure(event.id, event.message, event.reuse);
+      break;
+    case "frame":
+      dispatch(event.frame);
+  }
+}
+
 async function connect() {
   if (stopped) return;
+  if (nativeDesktop) return connectNative();
   const attempt = ++connectionAttempt;
   const gen = wsGen;
   let ticket: string;
@@ -552,7 +639,7 @@ async function connect() {
     setState({ wsReady: true });
     syncHarnessBinding(true);
     scheduleHeartbeat(sock);
-    flushAcpSubscriptions(sock);
+    flushAcpSubscriptions();
     void afterOpen(sock, gen);
   };
   sock.onmessage = (ev) => {
@@ -1469,13 +1556,24 @@ export function runBootstrap(): Promise<void> {
   return runBootstrapInternal();
 }
 
-async function afterOpen(sock: WebSocket, gen: number) {
+function syncNativeHistory(s: AppState) {
+  const cursors: Record<string, number> = {};
+  for (const [id, messages] of Object.entries(s.messages)) {
+    const last = contiguousSeq(messages);
+    if (last > 0) cursors[id] = last;
+  }
+  void nativeCall("sync", { cursors }).catch(console.error);
+  return Object.keys(cursors);
+}
+
+async function afterOpen(sock: WebSocket | null, gen: number) {
+  const attempt = connectionAttempt;
   const alive = () =>
-    !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
+    !stopped && gen === wsGen && attempt === connectionAttempt && ws === sock && connected();
   if (!alive()) return;
   // 1. 先立即恢复 WS 队列：重发待发消息并同步已缓存会话的 seq，避免慢目录/慢 bootstrap 延迟待发消息
   const s = getState();
-  const syncedConvs = syncCoordinator.syncOnOpen(
+  const syncedConvs = nativeDesktop ? syncNativeHistory(s) : syncCoordinator.syncOnOpen(
     Object.keys(s.messages),
     (conv) => s.messages[conv] ?? [],
   );
@@ -1595,7 +1693,7 @@ function dispatch(f: WsOut) {
         outboxCoordinator.hasPending(f.client_msg_id, msgWithCid.conversation_id)
       ) {
         resolveSend(f.client_msg_id, msgWithCid);
-      } else {
+      } else if (!nativeDesktop) {
         syncCoordinator.trackIncomingSeq(
           msgWithCid.conversation_id,
           msgWithCid.seq,
@@ -1982,7 +2080,7 @@ function dispatch(f: WsOut) {
 
 /** 窗口在前台（可见且有焦点）：只有这时「打开着的会话」才算正在看 */
 function inForeground(): boolean {
-  return typeof document === "undefined" || (!document.hidden && document.hasFocus());
+  return !nativeHidden && (typeof document === "undefined" || (!document.hidden && document.hasFocus()));
 }
 
 /** 通知跳转先选中目标，等目录确认后由 flushNotificationRead 负责首次已读。 */
@@ -2073,7 +2171,7 @@ function resolveSend(
       },
     };
   });
-  syncCoordinator.trackIncomingSeq(
+  if (!nativeDesktop) syncCoordinator.trackIncomingSeq(
     confirmed.conversation_id,
     confirmed.seq,
     getState().messages[confirmed.conversation_id] ?? [],
@@ -2237,36 +2335,36 @@ async function uploadStagedOutboxItem(item: Outgoing) {
       uploadingOutboxIds.delete(item.clientMsgId);
     }
   }
-  if (shouldFlush && !stopped && gen === wsGen && gen === session() && ws?.readyState === WebSocket.OPEN) {
+  if (shouldFlush && !stopped && gen === wsGen && connected()) {
     outboxCoordinator.flush();
   }
 }
 
 // ---------- 发送 ----------
 export function wsSend(obj: unknown) {
-  if (wsGen === session() && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  if (!connected()) return;
+  if (nativeDesktop) void nativeCall("send", { frame: obj }).catch(console.error);
+  else ws?.send(JSON.stringify(obj));
 }
 
 // ---------- ACP / 子代理按需订阅（引用计数 + 断线重连自动续订） ----------
 const acpSubCounts = new Map<string, number>();
 const subagentSubs = new Map<string, { hostId: string; runId: string; afterSeq?: number; count: number }>();
 
-function flushAcpSubscriptions(sock: WebSocket) {
+function flushAcpSubscriptions() {
   for (const sessionId of acpSubCounts.keys()) {
     try {
-      sock.send(JSON.stringify({ type: "acp_subscribe", session_id: sessionId }));
+      wsSend({ type: "acp_subscribe", session_id: sessionId });
     } catch {}
   }
   for (const sub of subagentSubs.values()) {
     try {
-      sock.send(
-        JSON.stringify({
-          type: "subagent_subscribe",
-          host_id: sub.hostId,
-          run_id: sub.runId,
-          ...(sub.afterSeq != null ? { after_seq: sub.afterSeq } : {}),
-        }),
-      );
+      wsSend({
+        type: "subagent_subscribe",
+        host_id: sub.hostId,
+        run_id: sub.runId,
+        ...(sub.afterSeq != null ? { after_seq: sub.afterSeq } : {}),
+      });
     } catch {}
   }
 }
@@ -2489,7 +2587,7 @@ export function sendRead(convId: string, seq: number) {
     pendingReads.set(convId, pending);
   }
   if (pending.sentAttempt === connectionAttempt) return;
-  if (wsGen !== session() || ws?.readyState !== WebSocket.OPEN) return;
+  if (!connected()) return;
   wsSend({ type: "read", conversation_id: convId, seq: pending.seq });
   pending.sentAttempt = connectionAttempt;
 }
@@ -2542,7 +2640,7 @@ function flushNotificationRead() {
     return;
   }
   if (catalogSession !== pending.session || appliedGen.conversations < pending.minCatalogGen) return;
-  if (!s.wsReady || wsGen !== pending.session || ws?.readyState !== WebSocket.OPEN) return;
+  if (!s.wsReady || wsGen !== pending.session || !connected()) return;
   const c = s.conversations.find((x) => x.id === pending.id);
   if (!c) return;
   pendingNotificationRead = null;

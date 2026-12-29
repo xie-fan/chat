@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { convs } from "../../api";
+import { nativeCall, nativeDesktop } from "../../nativeCore";
+import { contiguousSeq } from "../../syncCoordinator";
 import { fetchForward, getState, prependMessages, setState, upsertMessage } from "../../store";
 
 /** 正在拉取初始历史页的会话（避免 StrictMode 双挂载/快速切换重复请求） */
@@ -16,7 +18,7 @@ export function useChatPagination(convId: string, lastSeq: number) {
     historyInflight.add(convId);
     convs
       .messages(convId, { limit: 50 })
-      .then((p) =>
+      .then((p) => {
         setState((st) => {
           const merged = p.messages.reduce(
             (l, m) => upsertMessage(l, m),
@@ -27,8 +29,12 @@ export function useChatPagination(convId: string, lastSeq: number) {
             hasMore: { ...st.hasMore, [convId]: (merged[0]?.seq ?? 1) > 1 },
             historyLoaded: { ...st.historyLoaded, [convId]: true },
           };
-        }),
-      )
+        });
+        if (nativeDesktop) {
+          const seq = contiguousSeq(getState().messages[convId] ?? []);
+          if (seq > 0) void nativeCall("sync", { cursors: { [convId]: seq }, seedOnly: true }).catch(console.warn);
+        }
+      })
       .catch(console.warn)
       .finally(() => historyInflight.delete(convId));
   }, [convId]);

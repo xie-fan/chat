@@ -1,4 +1,5 @@
 import { newClientId } from "./clientId";
+import { nativeDesktop, nativeQueue } from "./nativeCore";
 import type { AiContext, AttachmentView, MessageView } from "./types";
 
 export type OutboxStatus = "queued" | "sending" | "backoff" | "failed";
@@ -171,7 +172,7 @@ export class OutboxCoordinator {
    * Restore persisted outbox entries for the current account, migrating legacy
    * entries that predate `localOrder`, `attemptCount`, or `status`.
    */
-  restore(storageKey: string, orderKey: string) {
+  restore(storageKey: string, orderKey: string, nativeItems?: Outgoing[]) {
     this.clearTimers();
     this.stopped = false;
     this.storageKey = storageKey;
@@ -188,7 +189,7 @@ export class OutboxCoordinator {
 
     let migrated = false;
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem(storageKey) || "[]");
+      const saved: unknown = nativeItems ?? JSON.parse(localStorage.getItem(storageKey) || "[]");
       if (Array.isArray(saved)) {
         for (const raw of saved) {
           if (!raw || typeof raw !== "object") continue;
@@ -217,7 +218,7 @@ export class OutboxCoordinator {
           if (error || x.status === "failed") {
             status = "failed";
             error = error ?? "发送失败，请重试";
-          } else if (attemptCount >= this.maxRetryAttempts && !wasInFlight) {
+          } else if (!nativeItems && attemptCount >= this.maxRetryAttempts && !wasInFlight) {
             status = "failed";
             error = "发送失败，请重试";
             migrated = true;
@@ -267,7 +268,25 @@ export class OutboxCoordinator {
     if (this.items.length > 0) {
       this.deps.onRestoreMessages(this.items);
     }
-    this.scheduleWatchdog();
+    if (!nativeDesktop) this.scheduleWatchdog();
+  }
+
+  /** Windows 由 Rust 持久化和投递。此列表仅供乐观气泡、文件预览与手动重试。 */
+  private persistNative(item: Outgoing) {
+    void nativeQueue(item.clientMsgId, item).catch(() => {
+      if (this.items.includes(item)) this.failItem(item, "无法保存待发消息，请重试");
+    });
+  }
+
+  nativeFailure(id: string, message: string, reuse: boolean) {
+    const item = this.find(id);
+    if (!item) return;
+    if (reuse) {
+      this.take(id);
+      this.deps.onReuseFailed(item);
+      return;
+    }
+    this.failItem(item, message);
   }
 
   enqueue(input: OutboxEnqueueInput): Outgoing {
@@ -298,11 +317,22 @@ export class OutboxCoordinator {
       status: "queued",
     };
     this.items.push(item);
+    if (nativeDesktop) this.persistNative(item);
     this.save();
     return item;
   }
 
   flush() {
+    if (nativeDesktop) {
+      if (!this.deps.isOpen()) return;
+      const busy = new Set<string>();
+      for (const item of this.items) {
+        if (item.status === "failed" || !item.stagedLocalPath || busy.has(item.convId)) continue;
+        busy.add(item.convId);
+        this.deps.prepareAttachment?.(item);
+      }
+      return;
+    }
     const sock = this.deps.currentSocket();
     if (!this.deps.isOpen() || !sock) return;
     const now = Date.now();
@@ -462,11 +492,15 @@ export class OutboxCoordinator {
   }
 
   persistAttachmentUpdate(item: Outgoing) {
-    if (this.items.includes(item)) this.save();
+    if (!this.items.includes(item)) return;
+    if (nativeDesktop) this.persistNative(item);
+    this.save();
   }
 
   failAttachment(item: Outgoing, error: string) {
-    if (this.items.includes(item)) this.failItem(item, error);
+    if (!this.items.includes(item)) return;
+    this.failItem(item, error);
+    if (nativeDesktop) this.persistNative(item);
   }
 
   /** Manual user retry on a failed bubble: resets attemptCount and re-queues with same client_msg_id. */
@@ -485,6 +519,7 @@ export class OutboxCoordinator {
     item.requestId = undefined;
     item.nextRetryAt = undefined;
     item.optimistic = { ...item.optimistic, send_error: undefined };
+    if (nativeDesktop) this.persistNative(item);
     this.save();
     this.deps.onItemError(item, undefined);
     this.flush();
@@ -492,6 +527,7 @@ export class OutboxCoordinator {
 
   /** Manual user discard on a failed bubble. */
   discardSend(clientMsgId: string): Outgoing | undefined {
+    if (nativeDesktop) void nativeQueue(clientMsgId).catch(console.error);
     return this.take(clientMsgId);
   }
 
@@ -607,7 +643,7 @@ export class OutboxCoordinator {
   }
 
   private save() {
-    if (!this.storageKey) return;
+    if (nativeDesktop || !this.storageKey) return;
     try {
       if (this.items.length === 0) {
         localStorage.removeItem(this.storageKey);

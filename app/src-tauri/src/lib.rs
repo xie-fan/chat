@@ -3,6 +3,8 @@
 mod acp_host;
 #[cfg(desktop)]
 mod local_mcp;
+#[cfg(target_os = "windows")]
+mod native_core;
 #[cfg(desktop)]
 mod tray;
 #[cfg(desktop)]
@@ -28,7 +30,7 @@ pub fn maybe_run_cli() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
-    if std::env::args().any(|arg| arg.to_ascii_lowercase().starts_with("chat://")) {
+    if std::env::args().any(|arg| arg.to_ascii_lowercase().starts_with("chat-native://")) {
         use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -43,6 +45,11 @@ pub fn run() {
     let builder = builder.plugin(notifications::init());
     #[cfg(target_os = "windows")]
     let builder = builder
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("native-core")
+                .js_init_script("Object.defineProperty(window,'__CHAT_NATIVE__',{value:true});")
+                .build(),
+        )
         .manage(notifications::WindowsActivation::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !notifications::handle_windows_args(app, args) {
@@ -80,6 +87,36 @@ pub fn run() {
             restore_drop::select_dropped_backup,
             #[cfg(target_os = "linux")]
             restore_drop::restore_dropped_backup,
+            #[cfg(target_os = "windows")]
+            native_core::native_boot,
+            #[cfg(target_os = "windows")]
+            native_core::native_save_login,
+            #[cfg(target_os = "windows")]
+            native_core::native_restore,
+            #[cfg(target_os = "windows")]
+            native_core::native_forget,
+            #[cfg(target_os = "windows")]
+            native_core::native_attach,
+            #[cfg(target_os = "windows")]
+            native_core::native_stop,
+            #[cfg(target_os = "windows")]
+            native_core::native_send,
+            #[cfg(target_os = "windows")]
+            native_core::native_queue,
+            #[cfg(target_os = "windows")]
+            native_core::native_snapshot,
+            #[cfg(target_os = "windows")]
+            native_core::native_online,
+            #[cfg(target_os = "windows")]
+            native_core::http::native_request,
+            #[cfg(target_os = "windows")]
+            native_core::http::native_refresh,
+            #[cfg(target_os = "windows")]
+            native_core::socket::native_sync,
+            #[cfg(target_os = "windows")]
+            native_core::socket::native_forget_conversation,
+            #[cfg(target_os = "windows")]
+            native_core::window::native_park,
             startup::show_startup_window,
             local_mcp::local_mcp_get_state,
             local_mcp::local_mcp_list_hooks,
@@ -117,6 +154,8 @@ pub fn run() {
             acp_host::host_list_pending_replies
         ])
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            native_core::Core::install(app.handle())?;
             local_mcp::install(app.handle());
             tray::install(app.handle())?;
             #[cfg(target_os = "windows")]
@@ -142,6 +181,18 @@ pub fn run() {
         apk_installer::open_install_permission_settings,
         apk_installer::install_update_apk
     ]);
+    #[cfg(target_os = "windows")]
+    builder
+        .build(tauri::generate_context!())
+        .expect("error building Chat Native")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                if native_core::window::keep_alive(app) {
+                    api.prevent_exit();
+                }
+            }
+        });
+    #[cfg(not(target_os = "windows"))]
     builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

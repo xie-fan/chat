@@ -3,6 +3,7 @@ import { getServer, harnessApi, isDesktopShell, session } from "./api";
 import { applyHarnessEvent, getState, pushToast, setState, useAppSelector } from "./store";
 import { accountBinding } from "./stores/harnessSlice";
 import type { HarnessHookStatus, LocalBinding, LocalMcpState } from "./types";
+import { takeTrayActivation } from "./nativeCore";
 import { syncHarnessBinding } from "./ws";
 
 async function invoke<T>(command: string, args?: Record<string, unknown>) {
@@ -195,6 +196,7 @@ export function useDesktopHarness(meId: string | null, bootSeq: number) {
   }, [binding, present]);
   useEffect(() => {
     if (!__IS_DESKTOP_TARGET__ || !binding || !loaded || currentBinding()?.machine_id !== binding.machine_id) return;
+    if (machine && takeTrayActivation(session())) autoPresent(true);
     if (!machine) void localMcpApi.remove(binding.machine_id).catch(console.error);
     else if (binding.machine_name !== machine.name) {
       void localMcpApi.options({ machine_name: machine.name }, binding.machine_id).catch(console.error);

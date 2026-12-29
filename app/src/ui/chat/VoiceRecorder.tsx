@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { files } from "../../api";
+import { holdWebview } from "../../nativeCore";
 import type { AttachmentView } from "../../types";
 import { sendChat } from "../../ws";
 import { MicIcon } from "../icons";
@@ -32,6 +33,7 @@ interface Props {
 export default function VoiceRecorder({ convId, disabled, onError }: Props) {
   const supported = canRecord();
   const [recording, setRecording] = useState(false);
+  useEffect(() => { if (recording) return holdWebview(); }, [recording]);
   const [elapsed, setElapsed] = useState(0);
   const recRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);

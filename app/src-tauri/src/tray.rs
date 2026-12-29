@@ -86,14 +86,25 @@ pub fn set_presence(app: &AppHandle, enabled: bool, present: bool, away: bool) {
 }
 
 fn here(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    if app.state::<crate::native_core::Core>().set_background_presence(true) {
+        return;
+    }
     let _ = app.emit("harness:presence", "here");
 }
 
 fn away(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    if app.state::<crate::native_core::Core>().set_background_presence(false) {
+        return;
+    }
     let _ = app.emit("harness:presence", "away");
 }
 
 fn tray_reveal(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    crate::native_core::window::reveal_from_tray(app);
+    #[cfg(not(target_os = "windows"))]
     reveal(app);
     let _ = app.emit("harness:window", "tray");
 }
@@ -106,7 +117,7 @@ fn install_standard(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let menu = Menu::with_items(app, &[&show, &local, &outside, &quit]).map_err(box_err)?;
     app.manage(PresenceItems(local, outside));
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("Chat")
+        .tooltip(&app.package_info().name)
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "linux"))
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -143,6 +154,10 @@ fn click_shows_window(event: &TrayIconEvent) -> bool {
     )
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) use crate::native_core::reveal;
+
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn reveal(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -274,6 +289,8 @@ impl ksni::Tray for LinuxTray {
 /// QUITTING 让随后的 CloseRequested 真正关掉窗口，并先关闭宿主常驻热进程与子代理。
 fn request_quit(app: &AppHandle) {
     if !QUITTING.swap(true, Ordering::SeqCst) {
+        #[cfg(target_os = "windows")]
+        app.state::<crate::native_core::Core>().shutdown();
         tauri::async_runtime::block_on(crate::local_mcp::shutdown(app));
         if let Some(st) = app.try_state::<crate::acp_host::AcpHostState>() {
             st.shutdown_sync();
@@ -297,6 +314,10 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
+        crate::native_core::window_destroyed(window.app_handle());
+    }
     let WindowEvent::CloseRequested { api, .. } = event else {
         return;
     };
@@ -308,12 +329,14 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     #[cfg(target_os = "linux")]
     RAISE_ON_NOTIFICATION_FOCUS.store(false, Ordering::Relaxed);
     let _ = window.hide();
+    #[cfg(target_os = "windows")]
+    crate::native_core::hide(window);
     if TRAY_HINT_SHOWN.swap(true, Ordering::SeqCst) {
         return;
     }
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn(async move {
-        let _ =
-            crate::notifications::show_desktop(app, "Chat".into(), TRAY_HINT.into(), None).await;
+        let title = app.package_info().name.clone();
+        let _ = crate::notifications::show_desktop(app, title, TRAY_HINT.into(), None).await;
     });
 }

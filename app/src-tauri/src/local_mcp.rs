@@ -58,7 +58,7 @@ impl Config {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let config = Self {
-                    port: 17420,
+                    port: if cfg!(windows) { 17421 } else { 17420 },
                     local_secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
                     bindings: HashMap::new(),
                 };

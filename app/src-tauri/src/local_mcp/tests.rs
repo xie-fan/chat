@@ -89,7 +89,7 @@ async fn config_is_stable_private_and_keeps_tokens_out_of_views() {
     let port = socket.local_addr().unwrap().port();
     let secret = {
         let mut rt = state.inner.lock().unwrap();
-        assert_eq!(rt.config.port, 17420);
+        assert_eq!(rt.config.port, if cfg!(windows) { 17421 } else { 17420 });
         assert!(rt.config.local_secret.len() >= 32);
         rt.update(|cfg| cfg.port = port).unwrap();
         rt.config.local_secret.clone()

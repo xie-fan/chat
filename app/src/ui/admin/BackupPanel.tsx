@@ -3,6 +3,7 @@
 // 恢复 = 上传 tar.gz + 键入 RESTORE 确认 → 服务端整库回灌（所有人被登出）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { admin, clearSession, getServer, serverScope } from "../../api";
+import { holdWebview } from "../../nativeCore";
 import { isLinuxDesktop, listenForNativeDrops } from "../../fileDrop";
 import { kickReasonKey } from "../../servers";
 import { getState } from "../../store";
@@ -41,6 +42,7 @@ export default function BackupPanel({
   const [pct, setPct] = useState<number | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const fileRevision = useRef(0);
+  useEffect(() => { if (file || busy) return holdWebview(); }, [file, busy]);
 
   const load = useCallback(async () => {
     try {

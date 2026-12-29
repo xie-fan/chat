@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { useRef } from "react";
 import { loadSession, serverScope } from "./api";
+import { nativeDesktop, nativeSaveSnapshot } from "./nativeCore";
 import { newClientId } from "./clientId";
 import {
   clearSentAiRefs,
@@ -16,7 +17,7 @@ import {
   type SentAiReplyRef,
 } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
-import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
+import { cacheKey, getRecent, serializeSnapshot, touchRecent, writeLocalCache } from "./localCache";
 import type {
   AcpHost,
   AcpTurn,
@@ -884,21 +885,25 @@ export function cancelCachePersist(): void {
 export function scheduleCachePersist(): void {
   if (suppressCachePersist) return;
   if (cacheTimer != null) clearTimeout(cacheTimer);
-  cacheTimer = setTimeout(() => {
-    cacheTimer = null;
-    const { me, conversations, messages, friends } = useAppStore.getState();
-    // 凭据已清（登出/被踢/换号）就不得再写：防抖窗口里清过的快照不能被救活
-    if (!me || typeof localStorage === "undefined" || loadSession()?.user.id !== me.id) return;
-    // 已打开过的会话排前（touchRecent 顺序），仅被别的路径加载过消息的排后——丢消息时也先丢后者
-    const recent = getRecent().filter((id) => messages[id]?.length);
-    const ids = [...recent, ...Object.keys(messages).filter((id) => !recent.includes(id))];
-    writeLocalCache(localStorage, cacheKey(serverScope(), me.id), {
-      conversations,
-      friends,
-      recent: ids,
-      messages: Object.fromEntries(ids.map((id) => [id, messages[id]])),
-    });
-  }, 500);
+  cacheTimer = setTimeout(persistSnapshot, 500);
+}
+
+export function persistSnapshot() {
+  cancelCachePersist();
+  const { me, conversations, messages, friends } = useAppStore.getState();
+  // 凭据已清（登出/被踢/换号）就不得再写：防抖窗口里清过的快照不能被救活
+  if (!me || typeof localStorage === "undefined" || loadSession()?.user.id !== me.id) return;
+  // 已打开过的会话排前（touchRecent 顺序），仅被别的路径加载过消息的排后——丢消息时也先丢后者
+  const recent = getRecent().filter((id) => messages[id]?.length);
+  const ids = [...recent, ...Object.keys(messages).filter((id) => !recent.includes(id))];
+  // Windows 待发消息由 SQLite 队列单独恢复，快照只包含已确认的消息。
+  const data = { conversations, friends, recent: ids, messages };
+  if (nativeDesktop) {
+    const snapshot = serializeSnapshot(data, true);
+    if (snapshot) nativeSaveSnapshot(snapshot);
+    return Boolean(snapshot);
+  }
+  writeLocalCache(localStorage, cacheKey(serverScope(), me.id), data);
 }
 
 useAppStore.subscribe((next, prev) => {

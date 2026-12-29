@@ -6,8 +6,8 @@ use tauri::{Emitter, Manager};
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Target {
-    conv_id: String,
-    session: u64,
+    pub(crate) conv_id: String,
+    pub(crate) session: u64,
 }
 
 #[cfg(target_os = "android")]
@@ -292,11 +292,27 @@ fn windows_app_id(app: &AppHandle) -> &str {
 
 #[cfg(target_os = "windows")]
 #[derive(Default)]
-pub struct WindowsActivation(std::sync::Mutex<(bool, Option<Option<Target>>)>);
+pub struct WindowsActivation(std::sync::Mutex<ActivationState>);
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct ActivationState {
+    ready: bool,
+    parked: bool,
+    pending: Option<Option<Target>>,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn window_parked(app: &AppHandle) {
+    let activation = app.state::<WindowsActivation>();
+    let mut state = activation.0.lock().unwrap();
+    state.ready = false;
+    state.parked = true;
+}
 
 #[cfg(target_os = "windows")]
 fn activation_url(target: Option<&Target>) -> String {
-    let mut url = url::Url::parse("chat://open").unwrap();
+    let mut url = url::Url::parse("chat-native://open").unwrap();
     if let Some(target) = target {
         url.query_pairs_mut()
             .append_pair("conv", &target.conv_id)
@@ -308,7 +324,7 @@ fn activation_url(target: Option<&Target>) -> String {
 #[cfg(target_os = "windows")]
 fn parse_activation_url(raw: &str) -> Option<Option<Target>> {
     let url = url::Url::parse(raw).ok()?;
-    if url.scheme() != "chat" || url.host_str() != Some("open")
+    if url.scheme() != "chat-native" || url.host_str() != Some("open")
         || !matches!(url.path(), "" | "/") || url.port().is_some()
         || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
     {
@@ -336,11 +352,12 @@ pub fn handle_windows_args(app: &AppHandle, args: Vec<String>) -> bool {
         if let Some(target) = parse_activation_url(&arg) {
             let state = app.state::<WindowsActivation>();
             let mut state = state.0.lock().unwrap();
-            if state.0 {
+            if state.ready {
                 drop(state);
                 activate(app, target);
             } else {
-                state.1 = Some(target);
+                state.pending = Some(target);
+                drop(state);
                 crate::tray::reveal(app);
             }
             return true;
@@ -356,11 +373,18 @@ pub fn notification_ready(app: AppHandle, session: u64) {
     {
         let state = app.state::<WindowsActivation>();
         let mut state = state.0.lock().unwrap();
-        state.0 = true;
-        let pending = state.1.take();
+        state.ready = true;
+        let parked = std::mem::take(&mut state.parked);
+        let pending = state.pending.take();
         drop(state);
-        if let Some(target) = pending {
-            activate(&app, target.map(|mut target| { target.session = session; target }));
+        if let Some(mut target) = pending {
+            // 仅进程冷启动需要重建代次。托盘唤醒时沿用旧代次，防止过期通知打开另一个账号。
+            if !parked {
+                if let Some(target) = target.as_mut() {
+                    target.session = session;
+                }
+            }
+            activate(&app, target);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -406,7 +430,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_activation_urls() {
-        for raw in ["", "https://open", "chat://other", "chat://open/path", "chat://open?conv=bad&session=1", "chat://open?session=1", "chat://open?session=x", "chat://open?session=1&session=2", "chat://open?extra=1", "chat://open#fragment", "chat://user@open"] {
+        for raw in ["", "https://open", "chat-native://other", "chat-native://open/path", "chat-native://open?conv=bad&session=1", "chat-native://open?session=1", "chat-native://open?session=x", "chat-native://open?session=1&session=2", "chat-native://open?extra=1", "chat-native://open#fragment", "chat-native://user@open"] {
             assert!(parse_activation_url(raw).is_none(), "{raw}");
         }
     }

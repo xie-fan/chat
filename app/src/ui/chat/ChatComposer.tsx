@@ -51,6 +51,7 @@ import {
   SmileIcon,
 } from "../icons";
 import VoiceRecorder from "./VoiceRecorder";
+import { holdWebview } from "../../nativeCore";
 import { recordLabel } from "./chatRecord";
 import {
   editRejected,
@@ -206,6 +207,9 @@ const ChatComposer = memo(
     const [codeBody, setCodeBody] = useState("");
     const [pendingFiles, setPendingFiles] = useState<File[]>([]);
     const [sending, setSending] = useState(false);
+    useEffect(() => {
+      if (sending || mutBusy || pendingFiles.length || showCode) return holdWebview();
+    }, [sending, mutBusy, pendingFiles.length, showCode]);
     const [sendErr, setSendErr] = useState<string | null>(null);
     const [aiStripOpen, setAiStripOpen] = useState(false);
     const isMobile = useMobileLayout();

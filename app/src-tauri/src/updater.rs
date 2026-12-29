@@ -8,6 +8,9 @@ const DOWNLOAD_PATH: &str = "/v1/client/download/";
 /// 检查并安装；没有更新返回 false。Windows 下安装器启动后本进程会退出。
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle, server: String) -> Result<bool, String> {
+    if app.config().identifier == "com.chat.native" {
+        return Err("Chat Native 实验版请通过独立安装包更新".into());
+    }
     let server = Url::parse(server.trim()).map_err(|e| format!("服务器地址无效：{e}"))?;
     if !matches!(server.scheme(), "https" | "http")
         || server.host_str().is_none()

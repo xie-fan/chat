@@ -1,4 +1,7 @@
 {
+  "productName": "Chat Native",
+  "mainBinaryName": "chat-native",
+  "identifier": "com.chat.native",
   "bundle": {
     "windows": {
       "nsis": {
@@ -9,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Chat",
+        "title": "Chat Native",
         "dragDropEnabled": false,
         "visible": false,
         "backgroundColor": "#f8fafc",

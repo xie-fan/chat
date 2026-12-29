@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, serverScope } from "./api";
+import { clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, prepareNativeSession, serverScope, session } from "./api";
 import { startAcpHost, stopAcpHost } from "./acpHost";
 import { clearMcpAccount, useDesktopHarness } from "./localMcp";
 import { clearAndroidPush, watchAndroidPush } from "./androidPush";
 import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
-import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
+import { cacheKey, clearRecent, parseSnapshot, readLocalCache, seedRecent } from "./localCache";
+import { nativeDesktop, takeNativeResume, takeNativeSnapshot } from "./nativeCore";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
 import { commitDraft, flushDrafts, getState, resetSessionState, setState, useAppSelector } from "./store";
 import { openConversationFromNotification, runBootstrap, startWs, stopWs } from "./ws";
@@ -20,7 +21,10 @@ function hydrateSavedSession(): boolean {
   if (!cached) return false;
   const scope = serverScope();
   purgeReedits(localStorage, scope, cached.id);
-  const snap = readLocalCache(localStorage, cacheKey(scope, cached.id));
+  const snap = nativeDesktop
+    ? parseSnapshot(takeNativeSnapshot(getServer(), cached.id))
+    : readLocalCache(localStorage, cacheKey(scope, cached.id));
+  const resume = takeNativeResume(cached.id);
   if (snap) seedRecent(snap.recent);
   setState({
     me: cached,
@@ -29,6 +33,11 @@ function hydrateSavedSession(): boolean {
     messages: snap?.messages ?? {},
     friends: snap?.friends ?? [],
     friendsLoaded: false,
+    ...(resume ? {
+      tab: resume.tab,
+      activeConv: resume.activeConv,
+      activeHarnessMachineId: resume.activeHarnessMachineId,
+    } : {}),
   });
   return true;
 }
@@ -43,7 +52,7 @@ export default function App() {
   useEffect(() => {
     clearSkipAutoLogin();
     if (bootFromSession) {
-      void runBootstrap();
+      if (!nativeDesktop) void runBootstrap();
       void startWs();
     }
   }, [bootFromSession]);
@@ -98,11 +107,17 @@ export default function App() {
       stopWs();
       void stopAcpHost({ keepPaired: true });
       resetSessionState();
-      if (hydrateSavedSession()) {
-        void runBootstrap();
-        void startWs();
-      }
-      setBootSeq((n) => n + 1);
+      const gen = session();
+      const restore = () => {
+        if (gen !== session()) return;
+        if (hydrateSavedSession()) {
+          if (!nativeDesktop) void runBootstrap();
+          void startWs();
+        }
+        setBootSeq((n) => n + 1);
+      };
+      if (nativeDesktop) void prepareNativeSession().catch(console.error).finally(restore);
+      else restore();
     };
     const onLogout = () => {
       clearMcpAccount();
