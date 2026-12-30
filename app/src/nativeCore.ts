@@ -60,6 +60,10 @@ export function nativeAccess() {
   return current?.access;
 }
 
+export async function waitNativeReady(): Promise<void> {
+  await current?.ready;
+}
+
 export function updateNativeAccess(access: string) {
   if (current) current.access = access;
 }

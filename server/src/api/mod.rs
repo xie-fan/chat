@@ -279,7 +279,12 @@ pub fn router(cfg: &crate::config::Config, st: &SharedState) -> Router<SharedSta
             // 备份包远大于默认 2MB 上限：走路由级放大；内容流式落盘不整包进内存
             post(crate::backup::restore).layer(DefaultBodyLimit::disable()),
         )
+        .nest(
+            "/admin/personal-agent",
+            crate::personal_agent::admin_router(),
+        )
         .nest("/acp", crate::acp::routes::router(cfg))
+        .nest("/personal-agent", crate::personal_agent::router())
         .merge(crate::supervisor::routes::router())
         .nest("/host-runtime", crate::supervisor::host_api::router(cfg))
     // （维护模式闸在 build_router 里 .layer 到 /v1 子路由上：from_fn_with_state 需要 state）

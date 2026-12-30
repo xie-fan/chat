@@ -185,6 +185,9 @@ async fn host_session_inner(
     let host_first_v1 = hello["capabilities"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("host_first_v1")));
+    let personal_agent_v1 = hello["capabilities"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("personal_agent_v1")));
     let run_survival = hello["capabilities"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("run_survival")));
@@ -215,7 +218,8 @@ async fn host_session_inner(
             .expect("new host queue has capacity");
         // Hold the lifecycle lock until old runs are settled (unless host declares run_survival,
         // in which case host_runs_sync immediately reconciles still-alive worker runs).
-        if st.register_acp_host_with_caps(
+        // register_acp_host_with_caps fails pending RPCs only for the superseded conn_id.
+        let _ = st.register_acp_host_with_caps(
             host_id,
             legacy_uid,
             scoped.map(|(_, token_id)| token_id),
@@ -227,23 +231,30 @@ async fn host_session_inner(
             run_ids,
             run_survival,
             host_first_v1,
-        ) {
-            st.fail_acp_host_rpcs(host_id);
-        }
+            personal_agent_v1,
+        );
         if !run_survival {
             settle_host_running_sessions(&st, uid, host_id).await;
         }
         let _ = sqlx::query("UPDATE acp_hosts SET protocol_version = $2 WHERE id = $1")
             .bind(host_id)
-            .bind(if host_first_v1 { 2i32 } else { 1i32 })
+            .bind(if personal_agent_v1 {
+                3i32
+            } else if host_first_v1 {
+                2i32
+            } else {
+                1i32
+            })
             .execute(&st.pool)
             .await;
         if let Ok(h) = load_host(&st, uid, host_id).await {
             broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
         }
         crate::supervisor::broadcast_supervisor_presence(&st, host_id, true).await;
-        if host_first_v1 {
+        if host_first_v1 || personal_agent_v1 {
             crate::supervisor::relay::push_host_grants_sync(&st, host_id, false).await;
+        }
+        if host_first_v1 {
             crate::supervisor::relay::push_supervisor_config_sync(&st, host_id).await;
         }
     }
@@ -365,8 +376,9 @@ async fn host_session_inner(
 
     let storage = crate::backup::storage_operation(&st);
     let _lifecycle = st.lock_acp_host(host_id).await;
-    if st.unregister_acp_host(host_id, conn_id) {
-        st.fail_acp_host_rpcs(host_id);
+    let unregistered = st.unregister_acp_host(host_id, conn_id);
+    st.fail_acp_host_rpcs_for_conn(host_id, conn_id);
+    if unregistered {
         let Some(_storage) = storage else {
             // A new connection settles leftover runs after maintenance.
             return Ok(());
@@ -638,20 +650,22 @@ async fn handle_host_frame(
             let Some(req_id) = v["req_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
                 return;
             };
-            if let Some((_, (_, tx))) = st
+            if let Some((_, pending)) = st
                 .acp_rpc_wait
-                .remove_if(&req_id, |_, (expected_host, _)| *expected_host == host_id)
+                .remove_if(&req_id, |_, p| p.host_id == host_id && p.conn_id == conn_id)
             {
                 if v["ok"].as_bool() == Some(true) {
-                    let _ = tx.send(Ok(v["data"].clone()));
+                    let _ = pending.tx.send(Ok(v["data"].clone()));
                 } else {
                     let msg = v["error"]
                         .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .unwrap_or("rpc execution failed")
                         .chars()
                         .take(500)
                         .collect();
-                    let _ = tx.send(Err(msg));
+                    let _ = pending.tx.send(Err(msg));
                 }
             }
         }
@@ -770,6 +784,15 @@ async fn handle_host_frame(
                 let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(0);
                 let event = v.get("event").cloned().unwrap_or(serde_json::Value::Null);
                 crate::supervisor::relay::forward_subagent_stream(st, host_id, run_id, seq, event);
+            }
+        }
+        "pa_capabilities_sync" => {
+            let allows_pa = st
+                .acp_hosts
+                .get(&host_id)
+                .is_some_and(|c| c.conn_id == conn_id && c.personal_agent_v1);
+            if allows_pa {
+                crate::personal_agent::apply_host_capabilities_sync(st, host_id, &v).await;
             }
         }
         "session_update" => {
@@ -1757,5 +1780,64 @@ mod tests {
         let huge = "x".repeat(70_000);
         let capped = merge_tool_call_payload(None, &json!({ "output": huge }), "call-2");
         assert_eq!(capped["output"].as_str().unwrap().chars().count(), 65_536);
+    }
+
+    #[tokio::test]
+    async fn handle_host_frame_rpc_result_enforces_host_conn_binding_and_error_fallback() {
+        use crate::config::Config;
+        use crate::state::{AppState, PendingHostRpc};
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://chat:chat@localhost:5432/postgres")
+            .unwrap();
+        let st = AppState::new(
+            pool,
+            Config {
+                database_url: String::new(),
+                jwt_secret: "x".repeat(32),
+                bind: "127.0.0.1".into(),
+                port: 0,
+                app_dist: None,
+                files_dir: String::new(),
+                upload_max_bytes: 0,
+                trust_proxy: false,
+                recall_attachment_ttl_secs: 86400,
+                recall_sweep_interval_secs: 3600,
+            },
+        );
+        let (host_id, other_host, uid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (conn1, conn2) = (Uuid::new_v4(), Uuid::new_v4());
+        let (req_ok, req_err) = (Uuid::new_v4(), Uuid::new_v4());
+        let (tx_ok, rx_ok) = oneshot::channel();
+        let (tx_err, rx_err) = oneshot::channel();
+        st.acp_rpc_wait.insert(req_ok, PendingHostRpc { host_id, conn_id: conn1, tx: tx_ok });
+        st.acp_rpc_wait.insert(req_err, PendingHostRpc { host_id, conn_id: conn1, tx: tx_err });
+
+        // Cross-host, stale conn_id, wrong dialect (rpc_res), and non-UUID req_id must be ignored.
+        for (h, c, frame) in [
+            (other_host, conn1, json!({ "type": "rpc_result", "req_id": req_ok, "ok": true, "data": { "spoof": true } })),
+            (host_id, conn2, json!({ "type": "rpc_result", "req_id": req_ok, "ok": true, "data": { "stale": true } })),
+            (host_id, conn1, json!({ "type": "rpc_res", "req_id": req_ok, "ok": true, "data": { "legacy": true } })),
+            (host_id, conn1, json!({ "type": "rpc_result", "req_id": "not-uuid", "ok": true, "data": {} })),
+        ] {
+            super::handle_host_frame(&st, uid, h, c, true, &frame.to_string()).await;
+        }
+        assert_eq!(st.acp_rpc_wait.len(), 2);
+
+        super::handle_host_frame(
+            &st, uid, host_id, conn1, true,
+            &json!({ "type": "rpc_result", "req_id": req_err, "ok": false, "error": "   " }).to_string(),
+        ).await;
+        super::handle_host_frame(
+            &st, uid, host_id, conn1, true,
+            &json!({ "type": "rpc_result", "req_id": req_ok, "ok": true, "data": { "protocol_version": 3 } }).to_string(),
+        ).await;
+
+        assert_eq!(rx_ok.await.unwrap().unwrap(), json!({ "protocol_version": 3 }));
+        assert_eq!(rx_err.await.unwrap().unwrap_err(), "rpc execution failed");
+        assert!(st.acp_rpc_wait.is_empty());
     }
 }

@@ -105,12 +105,19 @@ const desktopHostBridge = {
           online: false,
         }),
 
+  setActiveAccount: (args: {
+    serverUrl: string | null;
+    accountUserId: string | null;
+    accessToken?: string | null;
+  }) => invoke<HostPairStatus>("host_set_active_account", args),
+
   pairLocal: (args: {
     serverUrl: string;
     hostId: string;
     hostToken: string;
     accessToken: string;
     hostName: string;
+    accountUserId?: string | null;
   }) => invoke<HostPairStatus>("acp_host_pair_local", args),
 
   unpairLocal: () => invoke<HostPairStatus>("acp_host_unpair_local"),

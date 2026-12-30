@@ -50,6 +50,7 @@ async fn setup() -> (tempfile::TempDir, LocalMcp, String, Calls) {
                 enabled: true,
                 auto_away_on_lock: true,
                 auto_present_on_focus: true,
+                host_id: None,
             },
         );
         rt.active = Some(account);
@@ -878,7 +879,10 @@ async fn managed_helper_fails_open_and_reloads_the_loopback_credentials() {
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].1,
-        json!({"kind":"done","harness":"Antigravity","project":"app","title":"检查","content":"完成","force":false})
+        json!({
+            "kind":"done","harness":"Antigravity","project":"app","title":"检查","content":"完成","force":false,
+            "native":{"workspace_paths":["C:\\repo\\app"]}
+        })
     );
 }
 
@@ -1321,4 +1325,158 @@ async fn hook_extracts_latest_reply_from_jsonl_transcript_and_stops_at_user_turn
     .await;
     assert_eq!(res["received"]["title"], "执行出错");
     assert_eq!(res["received"]["content"], "任务执行出错：失败任务");
+}
+
+#[tokio::test]
+async fn antigravity_native_routing_isolation_and_secret_scrubbing() {
+    let (_dir, state, base, calls) = setup().await;
+    // 未授权 MCP 与伪造 native 字段均拒绝，且正常 MCP 上报绝不携带 native。
+    let unauth = Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{base}/mcp"))
+        .bearer_auth("wrong")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chat_notify","arguments":{"project":"chat","title":"B","content":"x"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    for forged in [
+        json!({"project":"chat","title":"B","content":"x","rootConversationId":"conv-a"}),
+        json!({"project":"chat","title":"B","content":"x","native":{"root_conversation_id":"conv-a"}}),
+    ] {
+        let res = call_notify(&state, &base, forged).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(res["error"]["code"], -32602);
+    }
+    let mcp_b = call_notify(
+        &state,
+        &base,
+        json!({"project":"chat","title":"B","content":"via mcp","harness":"Antigravity"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert!(mcp_b["result"]["structuredContent"]["received"].get("native").is_none());
+
+    // 同项目不同会话：B 的 MCP 通知不得吞掉 A 的 Hook，且 A/B、同目录双项目、根子会话、无项目均独立保留。
+    let cases = [
+        (
+            "?harness=Antigravity&kind=done",
+            json!({"projectId":"ag-proj-chat","rootConversationId":"conv-a","conversationId":"conv-a","workspacePaths":["C:\\repo\\chat"],"cwd":"C:\\repo\\chat","turnId":"t-a","eventId":"e-a","last_assistant_message":"A"}),
+            json!({"project_id":"ag-proj-chat","root_conversation_id":"conv-a","conversation_id":"conv-a","workspace_paths":["C:\\repo\\chat"],"cwd":"C:\\repo\\chat","turn_id":"t-a","event_id":"e-a"}),
+        ),
+        (
+            "?harness=Antigravity&kind=done",
+            json!({"projectId":"ag-proj-chat","rootConversationId":"conv-b","conversationId":"conv-b","workspacePaths":["C:\\repo\\chat"],"last_assistant_message":"B"}),
+            json!({"project_id":"ag-proj-chat","root_conversation_id":"conv-b","conversation_id":"conv-b","workspace_paths":["C:\\repo\\chat"]}),
+        ),
+        (
+            "?harness=Antigravity&kind=done",
+            json!({"projectId":"ag-alpha","rootConversationId":"c-alpha","conversationId":"c-alpha","workspacePaths":["C:\\repo\\chat","C:\\repo\\chat"],"last_assistant_message":"alpha"}),
+            json!({"project_id":"ag-alpha","root_conversation_id":"c-alpha","conversation_id":"c-alpha","workspace_paths":["C:\\repo\\chat"]}),
+        ),
+        (
+            "?harness=Antigravity&kind=done",
+            json!({"project_id":"ag-beta","root_conversation_id":"c-beta","conversation_id":"c-beta","workspace_paths":["C:\\repo\\chat"],"lastAssistantMessage":"beta"}),
+            json!({"project_id":"ag-beta","root_conversation_id":"c-beta","conversation_id":"c-beta","workspace_paths":["C:\\repo\\chat"]}),
+        ),
+        (
+            "?harness=Antigravity",
+            json!({
+                "hookEventName":"PermissionRequest","projectId":"ag-proj-1","rootConversationId":"conv-root","conversationId":"conv-child",
+                "turnId":7,"eventId":"evt-9","approvalRequestId":"apr-1","toolName":"Bash","message":"允许？",
+                "authorization":"Bearer top-secret","apiKey":"sk-leak","tool_input":{"cmd":"echo SECRET"},"env":{"TOKEN":"x"},"transcriptPath":"C:\\private.jsonl"
+            }),
+            json!({"project_id":"ag-proj-1","root_conversation_id":"conv-root","conversation_id":"conv-child","turn_id":"7","event_id":"evt-9","approval_id":"apr-1"}),
+        ),
+        (
+            "?harness=Antigravity&kind=done",
+            json!({"project":"chat","title":"标题","session_id":"channel-id","conversation_id":"conv-solo","root_conversation_id":"x".repeat(300),"project_id":"bad\nid","cwd":"C:\\repo\\chat\\app","last_assistant_message":"solo"}),
+            json!({"conversation_id":"conv-solo","cwd":"C:\\repo\\chat\\app"}),
+        ),
+    ];
+    for (query, body, expected_native) in cases {
+        let res = post_hook(&state, &base, query, body).await;
+        assert_eq!(res["skipped"], false);
+        assert_eq!(res["received"]["native"], expected_native);
+        let raw = res["received"].to_string();
+        for forbidden in ["top-secret", "sk-leak", "SECRET", "private.jsonl", "tool_input"] {
+            assert!(!raw.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+    assert_eq!(calls.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn antigravity_long_text_summary_only_and_legacy_compat() {
+    let (dir, state, base, calls) = setup().await;
+    let long = format!("{}END", "测".repeat(19_997));
+    let direct = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"rootConversationId":"c1","conversationId":"c1","last_assistant_message":long}),
+    )
+    .await;
+    assert_eq!(direct["received"]["content"].as_str().unwrap().chars().count(), 16_000);
+    assert_eq!(direct["received"]["native"]["full_text"], long);
+    assert!(direct["received"]["native"].get("text_status").is_none());
+
+    let transcript = dir.path().join("long.jsonl");
+    std::fs::write(&transcript, json!({"type":"PLANNER_RESPONSE","content":long}).to_string()).unwrap();
+    let from_file = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"rootConversationId":"c2","conversationId":"c2","transcriptPath":transcript}),
+    )
+    .await;
+    assert_eq!(from_file["received"]["native"]["full_text"], long);
+    assert!(!from_file["received"].to_string().contains("long.jsonl"));
+
+    let huge = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"rootConversationId":"c3","conversationId":"c3","last_assistant_message":"🚀".repeat(65_000)}),
+    )
+    .await;
+    assert_eq!(huge["received"]["content"], "🚀".repeat(16_000));
+    assert_eq!(huge["received"]["native"]["full_text"], "🚀".repeat(64_000));
+    assert_eq!(huge["received"]["native"]["text_status"], "truncated");
+
+    let summary_only = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"rootConversationId":"c4","conversationId":"c4","lastUserInput":"检查构建"}),
+    )
+    .await;
+    assert_eq!(summary_only["received"]["content"], "任务已完成：检查构建");
+    assert_eq!(summary_only["received"]["native"]["text_status"], "summary_only");
+    assert!(summary_only["received"]["native"].get("full_text").is_none());
+
+    // 旧通知不附带 native 且沿用项目级 MCP 去重。
+    let legacy = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({"project":"legacy-app","title":"旧任务","content":"旧正文"}),
+    )
+    .await;
+    assert!(legacy["received"].get("native").is_none());
+    call_notify(&state, &base, json!({"project":"legacy-app","title":"T","content":"ok","harness":"Antigravity"}))
+        .send()
+        .await
+        .unwrap();
+    let count = calls.lock().unwrap().len();
+    assert_eq!(
+        post_hook(&state, &base, "?harness=Antigravity&kind=done", json!({"project":"legacy-app"})).await,
+        json!({"skipped":true,"reason":"recent_mcp_notify"})
+    );
+    assert_eq!(calls.lock().unwrap().len(), count);
 }

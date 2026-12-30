@@ -612,6 +612,9 @@ pub async fn ensure_self_conversation(
 
 /// 好友成立时确保 DM 会话存在（dm_key 幂等），双方为 member。返回会话 id。
 pub async fn ensure_dm(tx: &mut Transaction<'_, Postgres>, a: Uuid, b: Uuid) -> AppResult<Uuid> {
+    if crate::personal_agent::is_foreign_personal_agent_dm(&mut **tx, a, b).await? {
+        return Err(AppError::forbidden("只有主人可以与个人 Agent 建立私聊"));
+    }
     let (lo, hi) = canonical_pair(a, b);
     let key = format!("{lo}:{hi}");
 
@@ -652,7 +655,7 @@ pub enum PostError {
 }
 
 impl PostError {
-    fn deny(code: &'static str, message: &'static str) -> Self {
+    pub(crate) fn deny(code: &'static str, message: &'static str) -> Self {
         Self::Deny { code, message }
     }
 

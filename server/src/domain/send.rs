@@ -385,6 +385,21 @@ pub(crate) async fn write_message(
         None => normalize_body(msg.content, attachment.as_ref())?,
     };
 
+    let batch = msg.ai_context.as_ref().and_then(|c| c.batch.as_ref());
+    if let Some(batch) = batch {
+        let is_special_kind = msg.poll.is_some()
+            || msg.record.is_some()
+            || msg.meeting
+            || msg.system
+            || msg.supervisor_card
+            || msg.supervisor_approval;
+        crate::personal_agent::validate_batch_for_message(
+            batch,
+            attachment.is_some(),
+            is_special_kind,
+        )?;
+    }
+
     let mentions = if kind_name == "group" && !msg.no_mentions {
         let members = sqlx::query_as::<_, (Uuid, String)>(
             "SELECT m.user_id, u.username::text FROM memberships m
@@ -518,6 +533,17 @@ pub(crate) async fn write_message(
             .await?;
         }
     }
+
+    crate::personal_agent::register_message_in_tx(
+        tx,
+        msg.conversation_id,
+        &kind_name,
+        msg.sender_id,
+        message_id,
+        kind,
+        batch,
+    )
+    .await?;
 
     Ok(load_posted(
         tx,

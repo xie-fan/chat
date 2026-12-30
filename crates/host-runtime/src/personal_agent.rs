@@ -1,0 +1,877 @@
+//! Independent local settings, grant-cache verification, and project deduplication
+//! for Personal Agent (`personal_agent_v1`).
+//!
+//! Settings are strictly isolated per `(server_url, host_id, account_user_id)`,
+//! default to disabled (`local_tools_enabled = false`, all 5 harnesses disabled),
+//! and are only writable via local IPC / local CLI on this host (never remote RPC).
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use url::Url;
+use uuid::Uuid;
+
+pub const PERSONAL_AGENT_PROTOCOL: &str = "personal_agent_v1";
+pub const PERSONAL_AGENT_HARNESS_IDS: &[&str] = &[
+    "antigravity",
+    "codex",
+    "pi",
+    "deepseek",
+    "claude",
+];
+pub const PERSONAL_AGENT_LOCAL_TOOLS: &[&str] = &[
+    "list_dir",
+    "read_file",
+    "write_file",
+    "run_command",
+];
+pub const APPROVAL_MODES: &[&str] = &["ask", "auto_read", "allow_all"];
+
+pub fn is_valid_harness_id(id: &str) -> bool {
+    PERSONAL_AGENT_HARNESS_IDS.contains(&id)
+}
+
+pub fn is_valid_default_harness(val: &str) -> bool {
+    val == "auto" || is_valid_harness_id(val)
+}
+
+pub fn is_valid_approval_mode(val: &str) -> bool {
+    APPROVAL_MODES.contains(&val)
+}
+
+pub fn normalize_server_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut url) = Url::parse(trimmed) {
+        url.set_query(None);
+        url.set_fragment(None);
+        let path = url.path().trim_end_matches('/').to_string();
+        url.set_path(&path);
+        return url.to_string().trim_end_matches('/').to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+pub fn normalize_dir_display(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = crate::dirs::expand_tilde(trimmed);
+    let cleaned = crate::dirs::clean_path_str(&expanded);
+    let mut s = cleaned.trim().to_string();
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        // Keep Windows drive root like `C:\` or `C:/` intact.
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn normalized_dir_key(raw: &str) -> String {
+    let display = normalize_dir_display(raw).unwrap_or_else(|| raw.trim().to_string());
+    let mut s = display.replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    let is_windows_drive = s.len() >= 2
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':';
+    if cfg!(windows) || is_windows_drive {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAccountScope {
+    pub server_url: String,
+    pub user_id: String,
+}
+
+impl LocalAccountScope {
+    pub fn new(server_url: &str, user_id: &str) -> Result<Self, String> {
+        let server_url = normalize_server_url(server_url);
+        let user_id = user_id.trim().to_string();
+        if server_url.is_empty() {
+            return Err("服务器地址不能为空".into());
+        }
+        if user_id.is_empty() {
+            return Err("账号标识不能为空".into());
+        }
+        Ok(Self {
+            server_url,
+            user_id,
+        })
+    }
+
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.server_url, self.user_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalAgentScope {
+    pub server_url: String,
+    pub host_id: String,
+    pub account_user_id: String,
+}
+
+impl PersonalAgentScope {
+    pub fn new(server_url: &str, host_id: &str, account_user_id: &str) -> Result<Self, String> {
+        let server_url = normalize_server_url(server_url);
+        let host_id = host_id.trim().to_string();
+        let account_user_id = account_user_id.trim().to_string();
+        if server_url.is_empty() {
+            return Err("服务器地址不能为空".into());
+        }
+        if host_id.is_empty() {
+            return Err("宿主 ID 不能为空".into());
+        }
+        if account_user_id.is_empty() {
+            return Err("本地账号 ID 不能为空".into());
+        }
+        Ok(Self {
+            server_url,
+            host_id,
+            account_user_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantCacheMeta {
+    pub host_id: String,
+    pub grants_version: i64,
+    pub refreshed_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantCheckResult {
+    Authorized { role: String, grants_version: i64 },
+    StaleCache { reason: String },
+    StaleRequest { cached_version: i64, request_version: i64 },
+    Unauthorized { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessAccessConfig {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+}
+
+fn default_harnesses() -> Vec<HarnessAccessConfig> {
+    PERSONAL_AGENT_HARNESS_IDS
+        .iter()
+        .map(|&id| HarnessAccessConfig {
+            id: id.to_string(),
+            enabled: false,
+            version: None,
+            capabilities: Vec::new(),
+            verified_at: None,
+        })
+        .collect()
+}
+
+fn default_approval_mode() -> String {
+    "auto_read".to_string()
+}
+
+fn default_harness_auto() -> String {
+    "auto".to_string()
+}
+
+fn default_project_source() -> String {
+    "manual".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalAgentProject {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub directories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_harness: Option<String>,
+    #[serde(default = "default_project_source")]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalAgentLocalSettings {
+    #[serde(default)]
+    pub local_tools_enabled: bool,
+    #[serde(default)]
+    pub local_tools_explicitly_set: bool,
+    #[serde(default = "default_approval_mode")]
+    pub approval_mode: String,
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
+    #[serde(default = "default_harness_auto")]
+    pub default_harness: String,
+    #[serde(default = "default_harnesses")]
+    pub harnesses: Vec<HarnessAccessConfig>,
+    #[serde(default)]
+    pub projects: Vec<PersonalAgentProject>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl Default for PersonalAgentLocalSettings {
+    fn default() -> Self {
+        Self {
+            local_tools_enabled: false,
+            local_tools_explicitly_set: false,
+            approval_mode: default_approval_mode(),
+            allowed_roots: Vec::new(),
+            default_harness: default_harness_auto(),
+            harnesses: default_harnesses(),
+            projects: Vec::new(),
+            revision: 0,
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HarnessTogglePatch {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub verified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersonalAgentLocalSettingsPatch {
+    #[serde(default)]
+    pub local_tools_enabled: Option<bool>,
+    /// Explicit local IPC parameter for the first-time harness onboarding checkbox.
+    /// Applies ONLY when `!local_tools_explicitly_set`, no harness was previously enabled,
+    /// at least one harness becomes enabled, and `local_tools_enabled` is not explicitly provided.
+    #[serde(default)]
+    pub enable_local_tools_on_first_harness: Option<bool>,
+    #[serde(default)]
+    pub approval_mode: Option<String>,
+    #[serde(default)]
+    pub allowed_roots: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_harness: Option<String>,
+    #[serde(default)]
+    pub harnesses: Option<Vec<HarnessTogglePatch>>,
+    #[serde(default)]
+    pub projects: Option<Vec<PersonalAgentProject>>,
+}
+
+impl PersonalAgentLocalSettings {
+    pub fn ensure_canonical(&mut self) {
+        if !is_valid_approval_mode(&self.approval_mode) {
+            self.approval_mode = default_approval_mode();
+        }
+        if !is_valid_default_harness(&self.default_harness) {
+            self.default_harness = default_harness_auto();
+        }
+        let mut by_id: HashMap<String, HarnessAccessConfig> = self
+            .harnesses
+            .drain(..)
+            .filter(|h| is_valid_harness_id(h.id.trim()))
+            .map(|mut h| {
+                h.id = h.id.trim().to_string();
+                (h.id.clone(), h)
+            })
+            .collect();
+        self.harnesses = PERSONAL_AGENT_HARNESS_IDS
+            .iter()
+            .map(|&id| {
+                by_id.remove(id).unwrap_or_else(|| HarnessAccessConfig {
+                    id: id.to_string(),
+                    enabled: false,
+                    version: None,
+                    capabilities: Vec::new(),
+                    verified_at: None,
+                })
+            })
+            .collect();
+        self.allowed_roots = dedupe_directories(&self.allowed_roots);
+        self.projects = dedupe_and_normalize_projects(std::mem::take(&mut self.projects));
+    }
+
+    pub fn apply_patch(&mut self, patch: PersonalAgentLocalSettingsPatch) -> Result<(), String> {
+        self.ensure_canonical();
+        let had_any_harness_enabled = self.harnesses.iter().any(|h| h.enabled);
+
+        if let Some(mode) = patch.approval_mode {
+            let m = mode.trim();
+            if !is_valid_approval_mode(m) {
+                return Err(format!("无效的审批模式：{m}（仅支持 ask / auto_read / allow_all）"));
+            }
+            self.approval_mode = m.to_string();
+        }
+
+        if let Some(def) = patch.default_harness {
+            let d = def.trim();
+            if !is_valid_default_harness(d) {
+                return Err(format!("无效的默认 Harness：{d}"));
+            }
+            self.default_harness = d.to_string();
+        }
+
+        if let Some(roots) = patch.allowed_roots {
+            self.allowed_roots = dedupe_directories(&roots);
+        }
+
+        if let Some(harness_patches) = patch.harnesses {
+            for hp in harness_patches {
+                let id = hp.id.trim();
+                if !is_valid_harness_id(id) {
+                    return Err(format!("未知的 Harness：{id}"));
+                }
+                if let Some(entry) = self.harnesses.iter_mut().find(|h| h.id == id) {
+                    if let Some(enabled) = hp.enabled {
+                        entry.enabled = enabled;
+                    }
+                    if let Some(ver) = hp.version {
+                        let t = ver.trim();
+                        entry.version = (!t.is_empty()).then(|| t.chars().take(64).collect());
+                    }
+                    if let Some(caps) = hp.capabilities {
+                        let mut clean = Vec::new();
+                        for c in caps {
+                            let s: String = c.trim().chars().take(64).collect();
+                            if !s.is_empty() && !clean.contains(&s) && clean.len() < 32 {
+                                clean.push(s);
+                            }
+                        }
+                        entry.capabilities = clean;
+                    }
+                    if let Some(verified) = hp.verified_at {
+                        let t = verified.trim();
+                        entry.verified_at = (!t.is_empty()).then(|| t.chars().take(64).collect());
+                    }
+                }
+            }
+        }
+
+        if let Some(projects) = patch.projects {
+            for p in &projects {
+                if let Some(ref pref) = p.preferred_harness {
+                    let t = pref.trim();
+                    if !t.is_empty() && !is_valid_default_harness(t) {
+                        return Err(format!("项目偏好 Harness 无效：{t}"));
+                    }
+                }
+                if let Some(ref nh) = p.native_harness {
+                    let t = nh.trim();
+                    if !t.is_empty() && !is_valid_harness_id(t) {
+                        return Err(format!("项目原生 Harness 无效：{t}"));
+                    }
+                }
+            }
+            self.projects = dedupe_and_normalize_projects(projects);
+        }
+
+        let now_has_harness_enabled = self.harnesses.iter().any(|h| h.enabled);
+        if let Some(explicit) = patch.local_tools_enabled {
+            self.local_tools_enabled = explicit;
+            self.local_tools_explicitly_set = true;
+        } else if let Some(first_choice) = patch.enable_local_tools_on_first_harness {
+            if !self.local_tools_explicitly_set
+                && !had_any_harness_enabled
+                && now_has_harness_enabled
+            {
+                self.local_tools_enabled = first_choice;
+                self.local_tools_explicitly_set = true;
+            }
+        }
+
+        self.revision = self.revision.saturating_add(1);
+        self.updated_at = Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    pub fn authorized_roots(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let candidates = self
+            .allowed_roots
+            .iter()
+            .chain(self.projects.iter().flat_map(|p| p.directories.iter()));
+        for raw in candidates {
+            let expanded = crate::dirs::expand_tilde(raw);
+            let Ok(canon) = expanded.canonicalize() else {
+                continue;
+            };
+            if !canon.is_dir() || crate::dirs::is_sensitive_path(&canon) {
+                continue;
+            }
+            let key = normalized_dir_key(&crate::dirs::clean_path_str(&canon));
+            if seen.insert(key) {
+                out.push(canon);
+            }
+        }
+        out
+    }
+
+    pub fn check_tool_approval(&self, tool: &str) -> Result<(), (String, String)> {
+        match self.approval_mode.as_str() {
+            "allow_all" => Ok(()),
+            "auto_read" => match tool {
+                "list_dir" | "read_file" => Ok(()),
+                _ => Err((
+                    "approval_required".into(),
+                    format!("{tool} 需要主人审批（当前本地审批模式为 auto_read）"),
+                )),
+            },
+            _ => Err((
+                "approval_required".into(),
+                format!("{tool} 需要主人审批（当前本地审批模式为 ask）"),
+            )),
+        }
+    }
+
+    pub fn capabilities_payload(&self, host_id: &str, account_user_id: &str) -> Value {
+        json!({
+            "protocol": PERSONAL_AGENT_PROTOCOL,
+            "host_id": host_id,
+            "account_user_id": account_user_id,
+            "local_tools_enabled": self.local_tools_enabled,
+            "local_tools_explicitly_set": self.local_tools_explicitly_set,
+            "approval_mode": self.approval_mode,
+            "allowed_roots": self.allowed_roots,
+            "default_harness": self.default_harness,
+            "harnesses": self.harnesses,
+            "projects": self.projects,
+            "capabilities": {
+                "protocol": PERSONAL_AGENT_PROTOCOL,
+                "direct_tools": PERSONAL_AGENT_LOCAL_TOOLS,
+                "authorized_root_count": self.authorized_roots().len(),
+            },
+            "revision": self.revision,
+            "updated_at": self.updated_at,
+        })
+    }
+
+    pub fn sync_frame(&self, host_id: &str, account_user_id: &str) -> Value {
+        json!({
+            "type": "pa_capabilities_sync",
+            "host_id": host_id,
+            "account_user_id": account_user_id,
+            "local_tools_enabled": self.local_tools_enabled,
+            "approval_mode": self.approval_mode,
+            "default_harness": self.default_harness,
+            "harnesses": self.harnesses,
+            "projects": self.projects,
+            "capabilities": {
+                "protocol": PERSONAL_AGENT_PROTOCOL,
+                "direct_tools": PERSONAL_AGENT_LOCAL_TOOLS,
+                "authorized_root_count": self.authorized_roots().len(),
+            },
+        })
+    }
+}
+
+pub fn dedupe_directories(raw_dirs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_dirs {
+        let Some(display) = normalize_dir_display(raw) else {
+            continue;
+        };
+        let key = normalized_dir_key(&display);
+        if seen.insert(key) {
+            out.push(display);
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn dedupe_aliases(raw_aliases: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_aliases {
+        let trimmed: String = raw.trim().chars().take(80).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn basename_of(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect())
+}
+
+/// Deduplicates projects while preserving many-to-many directory ↔ native_project_id relationships:
+/// - Distinct `(native_harness, native_project_id)` entries sharing the same directory STAY separate.
+/// - Duplicate `(native_harness, native_project_id)` entries merge their directories and aliases.
+/// - Duplicate directory-only entries (`native_project_id = None`) with the same normalized directory
+///   set (or same explicit `id`) merge their aliases and metadata.
+pub fn dedupe_and_normalize_projects(raw: Vec<PersonalAgentProject>) -> Vec<PersonalAgentProject> {
+    let mut out: Vec<PersonalAgentProject> = Vec::new();
+    let mut by_native: HashMap<(String, String), usize> = HashMap::new();
+    let mut by_dir_set: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+
+    for item in raw {
+        let directories = dedupe_directories(&item.directories);
+        let native_project_id = item
+            .native_project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(256).collect::<String>());
+        let native_harness = if native_project_id.is_some() {
+            item.native_harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_harness_id(s))
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if directories.is_empty() && native_project_id.is_none() {
+            continue;
+        }
+        let aliases = dedupe_aliases(&item.aliases);
+        let raw_name: String = item.name.trim().chars().take(120).collect();
+        let name = if !raw_name.is_empty() {
+            raw_name
+        } else {
+            directories
+                .first()
+                .and_then(|d| basename_of(d))
+                .or_else(|| native_project_id.clone())
+                .unwrap_or_else(|| "Project".to_string())
+        };
+        let preferred_harness = item
+            .preferred_harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_valid_default_harness(s))
+            .map(str::to_string);
+        let source = match item.source.trim() {
+            "discovered" => "discovered".to_string(),
+            "hook" => "hook".to_string(),
+            _ => "manual".to_string(),
+        };
+        let id_clean: String = item.id.trim().chars().take(128).collect();
+        let mut dir_keys: Vec<String> = directories.iter().map(|d| normalized_dir_key(d)).collect();
+        dir_keys.sort();
+
+        let existing_idx = if let Some(ref npid) = native_project_id {
+            let nkey = (native_harness.clone().unwrap_or_default(), npid.clone());
+            by_native.get(&nkey).copied().or_else(|| {
+                if !id_clean.is_empty() {
+                    by_id.get(&id_clean).copied().filter(|&i| {
+                        out[i].native_project_id.as_deref() == Some(npid.as_str())
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            by_dir_set.get(&dir_keys).copied().or_else(|| {
+                if !id_clean.is_empty() {
+                    by_id
+                        .get(&id_clean)
+                        .copied()
+                        .filter(|&i| out[i].native_project_id.is_none())
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(idx) = existing_idx {
+            let target = &mut out[idx];
+            if !item.name.trim().is_empty() {
+                target.name = name;
+            }
+            let mut merged_dirs = target.directories.clone();
+            merged_dirs.extend(directories);
+            target.directories = dedupe_directories(&merged_dirs);
+            let mut merged_aliases = target.aliases.clone();
+            merged_aliases.extend(aliases);
+            target.aliases = dedupe_aliases(&merged_aliases);
+            if preferred_harness.is_some() {
+                target.preferred_harness = preferred_harness;
+            }
+            if target.native_project_id.is_none() {
+                let mut next_keys: Vec<String> = target
+                    .directories
+                    .iter()
+                    .map(|d| normalized_dir_key(d))
+                    .collect();
+                next_keys.sort();
+                by_dir_set.insert(next_keys, idx);
+            }
+        } else {
+            if out.len() >= 200 {
+                break;
+            }
+            let assigned_id = if !id_clean.is_empty() && !by_id.contains_key(&id_clean) {
+                id_clean
+            } else {
+                Uuid::new_v4().to_string()
+            };
+            let idx = out.len();
+            by_id.insert(assigned_id.clone(), idx);
+            if let Some(ref npid) = native_project_id {
+                by_native.insert((native_harness.clone().unwrap_or_default(), npid.clone()), idx);
+            } else {
+                by_dir_set.insert(dir_keys, idx);
+            }
+            out.push(PersonalAgentProject {
+                id: assigned_id,
+                name,
+                aliases,
+                directories,
+                native_harness,
+                native_project_id,
+                preferred_harness,
+                source,
+            });
+        }
+    }
+    out
+}
+
+/// Checks whether canonical path `target` is inside any canonical root in `roots`.
+pub fn is_within_roots(target: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| target.starts_with(root))
+}
+
+/// Validates a path that may not exist yet (for `write_file`) BEFORE creating parent dirs:
+/// canonicalizes the nearest existing ancestor and resolves remaining relative components
+/// lexically (rejecting `..` escapes) to ensure the destination stays within `roots`.
+pub fn resolve_nonexistent_path_within_roots(
+    target: &Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if roots.is_empty() {
+        return Err("尚未配置已授权目录".into());
+    }
+    let abs = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(target)
+    };
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err("目标路径的父目录不存在".into());
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err("目标路径无效".into());
+        };
+        existing = parent;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .map_err(|e| format!("无法解析父目录：{e}"))?;
+    for seg in tail.into_iter().rev() {
+        let s = seg.to_string_lossy();
+        if s == ".." {
+            if !resolved.pop() {
+                return Err("路径越界".into());
+            }
+        } else if s != "." {
+            resolved.push(seg);
+        }
+    }
+    if !is_within_roots(&resolved, roots) {
+        return Err("路径脱离已授权目录范围".into());
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_disabled_and_first_harness_local_tools_remembers_manual_choice() {
+        let mut s = PersonalAgentLocalSettings::default();
+        assert!(!s.local_tools_enabled);
+        assert!(!s.local_tools_explicitly_set);
+        assert_eq!(s.default_harness, "auto");
+        assert_eq!(s.harnesses.len(), 5);
+        assert!(s.harnesses.iter().all(|h| !h.enabled));
+
+        // Enabling a harness without explicit IPC param does NOT auto-enable local tools.
+        let mut s_no_param = PersonalAgentLocalSettings::default();
+        s_no_param
+            .apply_patch(PersonalAgentLocalSettingsPatch {
+                harnesses: Some(vec![HarnessTogglePatch {
+                    id: "antigravity".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!s_no_param.local_tools_enabled);
+        assert!(s_no_param.harnesses[0].enabled);
+
+        // First-time harness enable with explicit IPC opt-in turns on local_tools once.
+        s.apply_patch(PersonalAgentLocalSettingsPatch {
+            enable_local_tools_on_first_harness: Some(true),
+            harnesses: Some(vec![HarnessTogglePatch {
+                id: "antigravity".into(),
+                enabled: Some(true),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(s.local_tools_enabled);
+        assert!(s.local_tools_explicitly_set);
+
+        // User manually turns off local_tools; harness remains enabled.
+        s.apply_patch(PersonalAgentLocalSettingsPatch {
+            local_tools_enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s.local_tools_enabled);
+        assert!(s.harnesses[0].enabled);
+
+        // Enabling another harness even with enable_local_tools_on_first_harness=true must NOT override manual choice!
+        s.apply_patch(PersonalAgentLocalSettingsPatch {
+            enable_local_tools_on_first_harness: Some(true),
+            harnesses: Some(vec![HarnessTogglePatch {
+                id: "codex".into(),
+                enabled: Some(true),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s.local_tools_enabled);
+        assert!(s.harnesses.iter().find(|h| h.id == "codex").unwrap().enabled);
+    }
+
+    #[test]
+    fn project_dedupe_supports_many_to_many_directories_and_merges_duplicates() {
+        let projects = dedupe_and_normalize_projects(vec![
+            // Two distinct Antigravity native projects sharing the exact same directory!
+            PersonalAgentProject {
+                id: "p1".into(),
+                name: "Chat A".into(),
+                aliases: vec!["chat".into(), "Chat".into()],
+                directories: vec!["C:\\Repo\\Chat\\".into(), "c:/repo/chat".into()],
+                native_harness: Some("antigravity".into()),
+                native_project_id: Some("ag-proj-1".into()),
+                preferred_harness: Some("antigravity".into()),
+                source: "discovered".into(),
+            },
+            PersonalAgentProject {
+                id: "p2".into(),
+                name: "Chat B".into(),
+                aliases: vec!["alt".into()],
+                directories: vec!["C:\\Repo\\Chat".into()],
+                native_harness: Some("antigravity".into()),
+                native_project_id: Some("ag-proj-2".into()),
+                preferred_harness: None,
+                source: "discovered".into(),
+            },
+            // Duplicate of ag-proj-1 with an additional directory (multi-root native project)
+            PersonalAgentProject {
+                id: "p1-dup".into(),
+                name: "Chat A Updated".into(),
+                aliases: vec!["main".into()],
+                directories: vec!["C:\\Repo\\Agent".into()],
+                native_harness: Some("antigravity".into()),
+                native_project_id: Some("ag-proj-1".into()),
+                preferred_harness: None,
+                source: "manual".into(),
+            },
+            // Two duplicate directory-only projects -> must collapse into one
+            PersonalAgentProject {
+                id: "d1".into(),
+                name: "Tools".into(),
+                aliases: vec!["t1".into()],
+                directories: vec!["/srv/tools/".into()],
+                native_harness: None,
+                native_project_id: None,
+                preferred_harness: None,
+                source: "manual".into(),
+            },
+            PersonalAgentProject {
+                id: "d2".into(),
+                name: "Tools".into(),
+                aliases: vec!["t2".into()],
+                directories: vec!["/srv/tools".into()],
+                native_harness: None,
+                native_project_id: None,
+                preferred_harness: Some("codex".into()),
+                source: "manual".into(),
+            },
+        ]);
+
+        assert_eq!(projects.len(), 3, "{projects:?}");
+        assert_eq!(projects[0].native_project_id.as_deref(), Some("ag-proj-1"));
+        assert_eq!(projects[0].directories.len(), 2);
+        assert_eq!(projects[0].aliases, vec!["chat", "main"]);
+        assert_eq!(projects[1].native_project_id.as_deref(), Some("ag-proj-2"));
+        assert_eq!(projects[1].directories.len(), 1);
+        assert_eq!(projects[2].native_project_id, None);
+        assert_eq!(projects[2].aliases, vec!["t1", "t2"]);
+        assert_eq!(projects[2].preferred_harness.as_deref(), Some("codex"));
+    }
+}

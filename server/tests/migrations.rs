@@ -2708,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59, 60]
+        vec![54, 55, 57, 58, 59, 60, 61, 62, 63]
     );
 
     // 1) 空库直接使用候选版本迁移。
@@ -2917,6 +2917,38 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     );
     assert!(views[1].record_preview.is_none());
     assert!(views[1].ai_context.is_none());
+
+    // 0063：旧 harness_tokens 允许多个未绑定行（host_id IS NULL），同一 (user_id, host_id) 仅允许唯一有效归属。
+    let tok1 = Uuid::new_v4();
+    let tok2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO harness_tokens (id, user_id, name, token)
+         VALUES ($1, $3, 'legacy-1', 'ch_harn_mig63_1'), ($2, $3, 'legacy-2', 'ch_harn_mig63_2')",
+    )
+    .bind(tok1)
+    .bind(tok2)
+    .bind(u)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE harness_tokens SET host_id = $2, host_bound_at = now() WHERE id = $1")
+        .bind(tok1)
+        .bind(host)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dup = sqlx::query("UPDATE harness_tokens SET host_id = $2, host_bound_at = now() WHERE id = $1")
+        .bind(tok2)
+        .bind(host)
+        .execute(&pool)
+        .await;
+    assert!(dup.is_err(), "uq_harness_tokens_user_host must reject duplicate (user_id, host_id)");
+    sqlx::query("INSERT INTO agent_host_snapshots (host_id, user_id) VALUES ($1, $2)")
+        .bind(host)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     pool.close().await;
 }

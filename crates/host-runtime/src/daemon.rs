@@ -5,18 +5,27 @@
 
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::dirs;
+use crate::personal_agent::{
+    normalize_server_url, GrantCheckResult, HarnessTogglePatch, LocalAccountScope,
+    PersonalAgentLocalSettings, PersonalAgentLocalSettingsPatch, PersonalAgentScope,
+    PERSONAL_AGENT_LOCAL_TOOLS, PERSONAL_AGENT_PROTOCOL,
+};
 use crate::store::{
     CachedMessage, GrantEntry, HostStore, LocalPolicy, PendingReply, ProcessedMessage,
     QuotedMessagePreview, Schedule, StagedAttachment, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{EngineBridge, SupervisorEngine, WakeupRequest};
-use crate::{host_data_dir, http_client};
+use crate::tools::{self, LocalToolPolicy};
+use crate::{host_data_dir, http_client_for_url};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -62,6 +71,9 @@ pub struct HostRuntimeOptions {
     pub server_url: Option<String>,
     pub host_name: Option<String>,
     pub grace: Duration,
+    /// When true (desktop app mode), do not auto-load global `host-auth.json` on boot;
+    /// credentials activate only for the logged-in desktop account.
+    pub desktop_account_scoped: bool,
 }
 
 impl Default for HostRuntimeOptions {
@@ -70,6 +82,7 @@ impl Default for HostRuntimeOptions {
             server_url: None,
             host_name: None,
             grace: Duration::from_secs(5),
+            desktop_account_scoped: false,
         }
     }
 }
@@ -80,11 +93,16 @@ pub struct HostRuntime {
     pub store: Arc<HostStore>,
     pub engine: Arc<SupervisorEngine>,
     _options: Arc<HostRuntimeOptions>,
+    desktop_account_scoped: bool,
     auth: Arc<Mutex<Option<HostAuthStore>>>,
+    active_account: Arc<Mutex<Option<LocalAccountScope>>>,
+    account_epoch: Arc<AtomicU64>,
+    account_sync_lock: Arc<tokio::sync::Mutex<()>>,
     status: Arc<Mutex<PairStatus>>,
     callbacks: Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>,
     conn_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     conn_done: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+    live_out_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
     bg_started: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
 
@@ -100,8 +118,13 @@ impl HostRuntime {
     pub fn with_data_dir(data_dir: PathBuf, options: HostRuntimeOptions) -> Result<Self, String> {
         let store = Arc::new(HostStore::open(&data_dir)?);
         let engine = SupervisorEngine::new(store.clone());
+        let desktop_account_scoped = options.desktop_account_scoped;
         let auth_path = data_dir.join("host-auth.json");
-        let auth_loaded = HostAuthStore::load_from(&auth_path);
+        let auth_loaded = if desktop_account_scoped {
+            None
+        } else {
+            HostAuthStore::load_from(&auth_path)
+        };
         let mut st = PairStatus::default();
         if let Some(ref a) = auth_loaded {
             st.paired = a.paired();
@@ -117,13 +140,58 @@ impl HostRuntime {
             store,
             engine,
             _options: Arc::new(options),
+            desktop_account_scoped,
             auth: Arc::new(Mutex::new(auth_loaded)),
+            active_account: Arc::new(Mutex::new(None)),
+            account_epoch: Arc::new(AtomicU64::new(0)),
+            account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             status: Arc::new(Mutex::new(st)),
             callbacks: Arc::new(Mutex::new(None)),
             conn_stop: Arc::new(Mutex::new(None)),
             conn_done: Arc::new(Mutex::new(None)),
+            live_out_tx: Arc::new(Mutex::new(None)),
             bg_started: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn install_id(&self) -> uuid::Uuid {
+        crate::install_id_in(&self.data_dir)
+    }
+
+    pub fn desktop_account_scoped(&self) -> bool {
+        self.desktop_account_scoped
+    }
+
+    /// Guards desktop-only local IPC commands so switching accounts, logging out, or having
+    /// the current desktop user disabled/revoked immediately restricts local host operations.
+    pub fn verify_desktop_session_access(&self) -> Result<(), String> {
+        if !self.desktop_account_scoped {
+            return Ok(());
+        }
+        let Some(active) = self.active_account() else {
+            return Err("当前未登录账号，本机宿主命令已受限".into());
+        };
+        let Some(auth) = self.current_auth().filter(|a| a.paired()) else {
+            return Err("当前账号尚未配对本机宿主".into());
+        };
+        if normalize_server_url(&auth.server_url) != active.server_url {
+            return Err("当前已配对宿主的服务器与登录账号不一致".into());
+        }
+        if let Some(ref auth_uid) = auth.account_user_id {
+            if auth_uid != &active.user_id {
+                return Err("当前已配对宿主的归属账号与登录账号不一致".into());
+            }
+        }
+        if let Some(meta) = self.store.grant_cache_meta()? {
+            let cur_hid = auth.host_id.as_deref().unwrap_or("");
+            if !cur_hid.is_empty() && meta.host_id == cur_hid {
+                match self.store.grant_role(&active.user_id)?.as_deref() {
+                    Some("owner") | Some("operator") => {}
+                    _ => return Err("当前账号已失去该宿主的本机操作权限".into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn auth_file_path(&self) -> PathBuf {
@@ -173,9 +241,217 @@ impl HostRuntime {
         Ok(p)
     }
 
+    pub fn active_account(&self) -> Option<LocalAccountScope> {
+        self.active_account.lock().unwrap().clone()
+    }
+
+    pub fn current_auth(&self) -> Option<HostAuthStore> {
+        self.auth.lock().unwrap().clone()
+    }
+
+    fn clear_active_auth_state(&self, server_url: Option<String>) {
+        *self.auth.lock().unwrap() = None;
+        *self.status.lock().unwrap() = PairStatus {
+            server_url,
+            ..PairStatus::default()
+        };
+        self.engine.set_host_id("");
+    }
+
+    fn try_load_verified_local_auth(
+        &self,
+        acc: &LocalAccountScope,
+    ) -> Result<Option<HostAuthStore>, String> {
+        if let Some(stored) = self.store.get_account_host_auth(acc)? {
+            return Ok(Some(stored));
+        }
+        if let Some(legacy) = HostAuthStore::load_from(self.auth_file_path()) {
+            if normalize_server_url(&legacy.server_url) == acc.server_url
+                && legacy.paired()
+                && legacy.account_user_id.as_deref() == Some(acc.user_id.as_str())
+            {
+                let _ = self.store.set_account_host_auth(acc, &legacy);
+                return Ok(Some(legacy));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Switches or clears the active desktop account synchronously without claiming
+    /// unowned legacy `host-auth.json` files (never blindly claims legacy credentials).
+    pub fn set_active_account(
+        &self,
+        account: Option<LocalAccountScope>,
+    ) -> Result<PairStatus, String> {
+        let same = *self.active_account.lock().unwrap() == account;
+        if same && (account.is_some() || self.current_auth().is_none()) {
+            return Ok(self.status());
+        }
+        self.account_epoch.fetch_add(1, Ordering::SeqCst);
+        self.stop_ws_only();
+        let _ = self.store.clear_grant_cache();
+        *self.active_account.lock().unwrap() = account.clone();
+
+        let Some(acc) = account else {
+            self.clear_active_auth_state(None);
+            return Ok(self.status());
+        };
+
+        if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
+            self.set_auth(auth);
+            if self.local_policy().cloud_control_enabled {
+                let _ = self.start_embedded();
+            }
+        } else {
+            self.clear_active_auth_state(Some(acc.server_url));
+        }
+        Ok(self.status())
+    }
+
+    /// Async desktop account switch with server-verified legacy `host-auth.json` migration.
+    /// Legacy files without `account_user_id` are migrated ONLY when the server verifies
+    /// active owner grant + `acp_host_tokens.created_by_user_id` (or sole legacy owner) +
+    /// valid `host_token` + matching `install_id`. Otherwise the legacy file stays untouched.
+    pub async fn set_active_account_verified(
+        &self,
+        account: Option<LocalAccountScope>,
+        access_token: Option<&str>,
+    ) -> Result<PairStatus, String> {
+        let token = access_token.map(str::trim).filter(|s| !s.is_empty());
+        let same = *self.active_account.lock().unwrap() == account;
+        if same {
+            if account.is_none() {
+                if self.current_auth().is_none() {
+                    return Ok(self.status());
+                }
+            } else if self.current_auth().is_some() {
+                return Ok(self.status());
+            } else if token.is_none() {
+                // If another call is currently verifying legacy migration for this same account,
+                // wait for it to finish so callers observe the converged PairStatus.
+                let _sync = self.account_sync_lock.lock().await;
+                return Ok(self.status());
+            }
+        }
+
+        let epoch = self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        if !same {
+            self.stop_ws_only();
+            let _ = self.store.clear_grant_cache();
+            *self.active_account.lock().unwrap() = account.clone();
+        }
+
+        let Some(acc) = account else {
+            self.clear_active_auth_state(None);
+            return Ok(self.status());
+        };
+
+        if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
+            self.set_auth(auth);
+            if self.local_policy().cloud_control_enabled {
+                let _ = self.start_embedded();
+            }
+            return Ok(self.status());
+        }
+
+        self.clear_active_auth_state(Some(acc.server_url.clone()));
+
+        let Some(token) = token else {
+            return Ok(self.status());
+        };
+
+        // Check whether an unowned legacy `host-auth.json` exists for this exact server.
+        let has_legacy_candidate = HostAuthStore::load_from(self.auth_file_path()).is_some_and(
+            |legacy| {
+                legacy.paired()
+                    && legacy.account_user_id.is_none()
+                    && normalize_server_url(&legacy.server_url) == acc.server_url
+            },
+        );
+        if !has_legacy_candidate {
+            return Ok(self.status());
+        }
+
+        let _sync = self.account_sync_lock.lock().await;
+        if self.account_epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(self.status());
+        }
+        if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
+            self.set_auth(auth);
+            if self.local_policy().cloud_control_enabled {
+                let _ = self.start_embedded();
+            }
+            return Ok(self.status());
+        }
+
+        let Some(mut legacy) = HostAuthStore::load_from(self.auth_file_path()).filter(|l| {
+            l.paired()
+                && l.account_user_id.is_none()
+                && normalize_server_url(&l.server_url) == acc.server_url
+        }) else {
+            return Ok(self.status());
+        };
+        let Some(host_id) = legacy
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok(self.status());
+        };
+        let Some(host_token) = legacy
+            .host_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("chost_"))
+            .map(str::to_owned)
+        else {
+            return Ok(self.status());
+        };
+
+        let verified = verify_legacy_host_claim_remote(
+            &acc.server_url,
+            &host_id,
+            &host_token,
+            self.install_id(),
+            token,
+        )
+        .await
+        .unwrap_or(false);
+
+        if self.account_epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(self.status());
+        }
+        if !verified {
+            // Insufficient proof or verification unavailable: keep legacy `host-auth.json` untouched.
+            return Ok(self.status());
+        }
+
+        legacy.server_url = acc.server_url.clone();
+        legacy.account_user_id = Some(acc.user_id.clone());
+        self.store.set_account_host_auth(&acc, &legacy)?;
+        let _ = legacy.save_to(self.auth_file_path());
+        self.set_auth(legacy);
+        if self.local_policy().cloud_control_enabled {
+            let _ = self.start_embedded();
+        }
+        Ok(self.status())
+    }
+
     pub fn set_auth(&self, auth: HostAuthStore) {
+        let changed = {
+            let cur = self.auth.lock().unwrap();
+            cur.as_ref().map(|a| (&a.server_url, &a.host_id))
+                != Some((&auth.server_url, &auth.host_id))
+        };
+        if changed {
+            let _ = self.store.clear_grant_cache();
+        }
         if let Some(ref hid) = auth.host_id {
             self.engine.set_host_id(hid.clone());
+        } else {
+            self.engine.set_host_id("");
         }
         {
             let mut st = self.status.lock().unwrap();
@@ -194,7 +470,9 @@ impl HostRuntime {
         code: &str,
         host_name: Option<&str>,
     ) -> Result<PairStatus, String> {
-        let auth = HostAuthStore::pair_with_code(&http_client(), server_url, code, host_name).await?;
+        let auth =
+            HostAuthStore::pair_with_code(&http_client_for_url(server_url), server_url, code, host_name)
+                .await?;
         let _ = auth.save_to(self.auth_file_path());
         self.set_auth(auth);
         Ok(self.status())
@@ -207,9 +485,34 @@ impl HostRuntime {
         host_token: &str,
         host_name: Option<&str>,
     ) -> Result<PairStatus, String> {
+        self.pair_local_for_account(server_url, host_id, host_token, host_name, None)
+    }
+
+    pub fn pair_local_for_account(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        host_token: &str,
+        host_name: Option<&str>,
+        account_user_id: Option<&str>,
+    ) -> Result<PairStatus, String> {
         let _ = HostAuthStore::validate_server_url(server_url)?;
+        let norm_server = normalize_server_url(server_url);
+        let resolved_account = account_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.active_account()
+                    .filter(|a| a.server_url == norm_server)
+                    .map(|a| a.user_id)
+            });
+        if self.desktop_account_scoped && resolved_account.is_none() {
+            return Err("当前未登录账号，无法配对本机宿主".into());
+        }
+        self.account_epoch.fetch_add(1, Ordering::SeqCst);
         let auth = HostAuthStore {
-            server_url: server_url.trim_end_matches('/').into(),
+            server_url: norm_server.clone(),
             host_id: Some(host_id.trim().into()),
             host_token: Some(host_token.trim().into()),
             access_token: String::new(),
@@ -218,20 +521,156 @@ impl HostRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            account_user_id: resolved_account.clone(),
         };
-        auth.save_to(self.auth_file_path())?;
+        if let Some(ref uid) = resolved_account {
+            let scope = LocalAccountScope::new(&norm_server, uid)?;
+            self.store.set_account_host_auth(&scope, &auth)?;
+            *self.active_account.lock().unwrap() = Some(scope);
+        }
+        let should_write_legacy_file = if let Some(ref uid) = resolved_account {
+            match HostAuthStore::load_from(self.auth_file_path()) {
+                None => true,
+                Some(disk) => {
+                    normalize_server_url(&disk.server_url) == norm_server
+                        && disk.account_user_id.as_deref() == Some(uid.as_str())
+                }
+            }
+        } else {
+            true
+        };
+        if should_write_legacy_file {
+            auth.save_to(self.auth_file_path())?;
+        }
         self.set_auth(auth);
         let _ = self.start_embedded();
         Ok(self.status())
     }
 
     pub fn unpair(&self) -> Result<(), String> {
+        self.account_epoch.fetch_add(1, Ordering::SeqCst);
         self.stop_ws_only();
-        HostAuthStore::clear_at(self.auth_file_path())?;
-        *self.auth.lock().unwrap() = None;
-        *self.status.lock().unwrap() = PairStatus::default();
-        self.engine.set_host_id("");
+        let _ = self.store.clear_grant_cache();
+        let active = self.active_account();
+        if let Some(ref acc) = active {
+            self.store.delete_account_host_auth(acc)?;
+            if let Some(disk) = HostAuthStore::load_from(self.auth_file_path()) {
+                if normalize_server_url(&disk.server_url) == acc.server_url
+                    && disk.account_user_id.as_deref() == Some(acc.user_id.as_str())
+                {
+                    HostAuthStore::clear_at(self.auth_file_path())?;
+                }
+            }
+        } else if !self.desktop_account_scoped {
+            HostAuthStore::clear_at(self.auth_file_path())?;
+        }
+        self.clear_active_auth_state(active.map(|a| a.server_url));
         Ok(())
+    }
+
+    pub fn resolve_personal_agent_scope(
+        &self,
+        server_url: Option<&str>,
+        account_user_id: Option<&str>,
+    ) -> Result<PersonalAgentScope, String> {
+        let auth = self
+            .current_auth()
+            .filter(|a| a.paired())
+            .ok_or_else(|| "宿主机尚未配对，无法配置个人 Agent 本机权限".to_string())?;
+        let host_id = auth
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "当前宿主机缺少 host_id".to_string())?;
+        let auth_server = normalize_server_url(&auth.server_url);
+        let target_server = server_url
+            .map(normalize_server_url)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| auth_server.clone());
+        if target_server != auth_server {
+            return Err("目标服务器与当前已配对宿主的服务器不一致".into());
+        }
+        let active = self.active_account();
+        let target_account = account_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                active
+                    .as_ref()
+                    .filter(|a| a.server_url == target_server)
+                    .map(|a| a.user_id.clone())
+            })
+            .or_else(|| auth.account_user_id.clone())
+            .ok_or_else(|| "缺少当前登录账号标识".to_string())?;
+        if let Some(ref acc) = active {
+            if acc.server_url != target_server || acc.user_id != target_account {
+                return Err("目标账号或服务器与当前登录会话不一致".into());
+            }
+        }
+        PersonalAgentScope::new(&target_server, host_id, &target_account)
+    }
+
+    pub fn get_personal_agent_settings(
+        &self,
+        scope: &PersonalAgentScope,
+    ) -> Result<PersonalAgentLocalSettings, String> {
+        self.store.personal_agent_settings(scope)
+    }
+
+    pub fn update_personal_agent_settings(
+        &self,
+        scope: &PersonalAgentScope,
+        patch: PersonalAgentLocalSettingsPatch,
+    ) -> Result<PersonalAgentLocalSettings, String> {
+        let saved = self.store.update_personal_agent_settings(scope, patch)?;
+        self.push_personal_agent_sync(scope, &saved);
+        Ok(saved)
+    }
+
+    fn push_personal_agent_sync(
+        &self,
+        scope: &PersonalAgentScope,
+        settings: &PersonalAgentLocalSettings,
+    ) {
+        let matches_live = self.current_auth().is_some_and(|a| {
+            normalize_server_url(&a.server_url) == scope.server_url
+                && a.host_id.as_deref() == Some(scope.host_id.as_str())
+        });
+        if !matches_live {
+            return;
+        }
+        if let Some(tx) = self.live_out_tx.lock().unwrap().clone() {
+            let _ = tx.try_send(settings.sync_frame(&scope.host_id, &scope.account_user_id));
+        }
+    }
+
+    fn push_all_personal_agent_syncs(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        out_tx: &mpsc::Sender<Value>,
+    ) {
+        let active = self.active_account();
+        if let Some(ref acc) = active {
+            if acc.server_url == normalize_server_url(server_url) {
+                if let Ok(scope) = PersonalAgentScope::new(server_url, host_id, &acc.user_id) {
+                    if let Ok(settings) = self.store.personal_agent_settings(&scope) {
+                        let _ = out_tx.try_send(settings.sync_frame(host_id, &acc.user_id));
+                    }
+                }
+            }
+            return;
+        }
+        if let Ok(entries) = self
+            .store
+            .list_personal_agent_accounts_for_host(server_url, host_id)
+        {
+            for (uid, settings) in entries {
+                let _ = out_tx.try_send(settings.sync_frame(host_id, &uid));
+            }
+        }
     }
 
     pub fn start_embedded(&self) -> Result<(), String> {
@@ -261,6 +700,7 @@ impl HostRuntime {
         if let Some(tx) = self.conn_stop.lock().unwrap().take() {
             let _ = tx.send(true);
         }
+        *self.live_out_tx.lock().unwrap() = None;
         self.status.lock().unwrap().online = false;
     }
 
@@ -317,7 +757,21 @@ impl HostRuntime {
         if self.engine.remote_supervisor_disabled() {
             return Err("该机器内置主管已停用".into());
         }
-        if let Some(role) = self.store.grant_role(sender_id)? {
+        self.verify_desktop_session_access()?;
+        if let Some(active) = self.active_account() {
+            if sender_id.trim() != active.user_id {
+                return Err("发送者与当前桌面端登录账号不一致".into());
+            }
+        }
+        let cached_role = self.store.grant_role(sender_id)?;
+        if let Some(meta) = self.store.grant_cache_meta()? {
+            let cur_hid = self.engine.host_id();
+            if cur_hid.is_empty() || meta.host_id == cur_hid {
+                if !matches!(cached_role.as_deref(), Some("owner" | "operator")) {
+                    return Err("当前账号无本机操作权限".into());
+                }
+            }
+        } else if let Some(ref role) = cached_role {
             if !matches!(role.as_str(), "owner" | "operator") {
                 return Err("当前账号无本机操作权限".into());
             }
@@ -335,10 +789,7 @@ impl HostRuntime {
             return Ok(String::new());
         }
 
-        let role = self
-            .store
-            .grant_role(sender_id)?
-            .unwrap_or_else(|| "owner".into());
+        let role = cached_role.unwrap_or_else(|| "owner".into());
         let run_id = self.engine.trigger_wakeup(WakeupRequest {
             conversation_id: conversation_id.to_string(),
             conv_type: "dm".into(),
@@ -538,7 +989,7 @@ impl HostRuntime {
                 let form = reqwest::multipart::Form::new()
                     .text("conversation_id", reply.conversation_id.clone())
                     .part("file", part);
-                if let Ok(resp) = http_client()
+                if let Ok(resp) = http_client_for_url(base)
                     .post(format!("{base}/v1/host-runtime/files"))
                     .bearer_auth(&token)
                     .multipart(form)
@@ -566,7 +1017,7 @@ impl HostRuntime {
             body["attachment_id"] = json!(att);
         }
 
-        match http_client()
+        match http_client_for_url(base)
             .post(format!("{base}/v1/host-runtime/messages"))
             .bearer_auth(&token)
             .json(&body)
@@ -638,6 +1089,7 @@ impl HostRuntime {
             };
             *self.auth.lock().unwrap() = Some(auth.clone());
             let outcome = self.run_connection(&auth, &ws_url, &mut stop_rx).await;
+            *self.live_out_tx.lock().unwrap() = None;
             self.status.lock().unwrap().online = false;
             self.engine.set_bridge(EngineBridge::default());
             if let Some(cb) = self.callbacks() {
@@ -678,7 +1130,7 @@ impl HostRuntime {
             }
         };
         let (mut sink, mut stream) = socket.split();
-        let hello = auth.host_hello(dirs::roots(), None);
+        let hello = auth.host_hello_with_install_id(self.install_id(), dirs::roots(), None);
         if let Err(err) = sink.send(WsMessage::Text(hello.to_string().into())).await {
             self.status.lock().unwrap().last_error = Some(format!("发送 host_hello 失败：{err}"));
             return ConnOutcome::Reconnect { was_ready: false };
@@ -753,7 +1205,7 @@ impl HostRuntime {
                 let tok = host_token.clone();
                 Box::pin(async move {
                     let tok = tok?;
-                    let resp = http_client()
+                    let resp = http_client_for_url(&base)
                         .get(format!(
                             "{base}/v1/host-runtime/conversations/{conv_id}/recent?limit={limit}"
                         ))
@@ -789,6 +1241,12 @@ impl HostRuntime {
                     .or_else(|| auth.host_id.clone());
                 if let Some(ref h) = hid {
                     self.engine.set_host_id(h.clone());
+                    let mut guard = self.auth.lock().unwrap();
+                    if let Some(ref mut a) = *guard {
+                        if a.host_id.is_none() {
+                            a.host_id = Some(h.clone());
+                        }
+                    }
                 }
                 {
                     let mut st = self.status.lock().unwrap();
@@ -796,7 +1254,11 @@ impl HostRuntime {
                     st.host_id = hid.clone();
                     st.last_error = None;
                 }
+                *self.live_out_tx.lock().unwrap() = Some(out_tx.clone());
                 self.install_online_bridge(auth, out_tx);
+                if let Some(ref h) = hid {
+                    self.push_all_personal_agent_syncs(&auth.server_url, h, out_tx);
+                }
                 if let Some(cb) = self.callbacks() {
                     cb.on_status(true, hid);
                 }
@@ -807,6 +1269,17 @@ impl HostRuntime {
             }
             "host_grants_sync" => {
                 let ver = v["grants_version"].as_i64().unwrap_or(1);
+                let ttl_secs = v["ttl_secs"].as_i64().unwrap_or(24 * 3600);
+                let current_hid = self.engine.host_id();
+                let sync_hid = v["host_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| auth.host_id.as_deref())
+                    .unwrap_or(&current_hid);
+                if !current_hid.is_empty() && !sync_hid.is_empty() && sync_hid != current_hid {
+                    return false;
+                }
                 let entries: Vec<GrantEntry> = v["grants"]
                     .as_array()
                     .map(|arr| {
@@ -820,7 +1293,22 @@ impl HostRuntime {
                             .collect()
                     })
                     .unwrap_or_default();
-                let _ = self.store.sync_grants(ver, &entries);
+                let _ = self
+                    .store
+                    .sync_grants_for_host(sync_hid, ver, ttl_secs, &entries);
+                // 桌面登录模式下，当前账号一旦被停用或失去 owner/operator 授权，立即断开旧会话。
+                if let Some(active) = self.active_account() {
+                    let still_allowed = active.server_url == normalize_server_url(&auth.server_url)
+                        && entries.iter().any(|e| {
+                            e.user_id == active.user_id
+                                && matches!(e.role.as_str(), "owner" | "operator")
+                        });
+                    if !still_allowed {
+                        self.status.lock().unwrap().last_error =
+                            Some("当前账号的宿主授权已撤销或账号已停用".into());
+                        return true;
+                    }
+                }
             }
             "supervisor_config_sync" => {
                 if let Some(sup) = v.get("supervisor") {
@@ -832,22 +1320,42 @@ impl HostRuntime {
             "supervisor_inbox_msg" => {
                 self.handle_inbox_message(&v, out_tx).await;
             }
-            "rpc_req" => {
-                let req_id = v["req_id"].as_str().unwrap_or("").to_string();
-                let method = v["method"].as_str().unwrap_or("").to_string();
-                let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
+            "rpc_call" | "rpc_req" => {
+                let allow_personal_agent = kind == "rpc_call";
+                let reply_type = if allow_personal_agent {
+                    "rpc_result"
+                } else {
+                    "rpc_res"
+                };
+                let Some(req_id) = v
+                    .get("req_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                else {
+                    return false;
+                };
+                let method = v
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let params = v.get("params").cloned().unwrap_or(Value::Null);
                 let rt = self.clone();
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let resp = match rt.handle_rpc(&method, params).await {
+                    let resp = match rt
+                        .handle_rpc_with_dialect(&method, params, allow_personal_agent)
+                        .await
+                    {
                         Ok(data) => json!({
-                            "type": "rpc_res",
+                            "type": reply_type,
                             "req_id": req_id,
                             "ok": true,
                             "data": data,
                         }),
                         Err(err) => json!({
-                            "type": "rpc_res",
+                            "type": reply_type,
                             "req_id": req_id,
                             "ok": false,
                             "error": err,
@@ -856,8 +1364,14 @@ impl HostRuntime {
                     let _ = tx.send(resp).await;
                 });
             }
-            "host_revoked" | "kicked" => {
-                self.status.lock().unwrap().last_error = Some("宿主授权已被撤销".into());
+            "host_revoked" | "kicked" | "force_logout" => {
+                let reason = v["reason"].as_str().unwrap_or("revoked");
+                self.status.lock().unwrap().last_error = Some(format!("宿主连接已终止：{reason}"));
+                let _ = self.store.clear_grant_cache();
+                return true;
+            }
+            "host_superseded" => {
+                self.status.lock().unwrap().last_error = Some("宿主连接已被新连接接管".into());
                 return true;
             }
             _ => {}
@@ -866,6 +1380,186 @@ impl HostRuntime {
     }
 
     pub async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.handle_rpc_with_dialect(method, params, true).await
+    }
+
+    async fn handle_personal_agent_rpc(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        if !self.local_policy().cloud_control_enabled {
+            return Err("cloud_control_disabled: 宿主机已关闭云端控制".into());
+        }
+        if params.get("protocol").and_then(Value::as_str) != Some(PERSONAL_AGENT_PROTOCOL) {
+            return Err("invalid_protocol: 缺少或无效的 personal_agent_v1 协议声明".into());
+        }
+        let auth = self
+            .current_auth()
+            .ok_or_else(|| "host_id_mismatch: 宿主机未配对".to_string())?;
+        let current_host_id = auth
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.engine.host_id());
+        if current_host_id.is_empty() {
+            return Err("host_id_mismatch: 宿主机缺少有效 host_id".into());
+        }
+        let req_host_id = params
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if req_host_id != current_host_id {
+            return Err("host_id_mismatch: 请求 host_id 与当前宿主连接不匹配".into());
+        }
+        let requester_user_id = params
+            .get("requester_user_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing_requester_user_id: 缺少服务端注入的请求者身份".to_string())?;
+        let grants_version = params
+            .get("grants_version")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| "missing_grants_version: 缺少服务端注入的 grants_version".to_string())?;
+        if self.desktop_account_scoped && self.active_account().is_none() {
+            return Err("unauthorized_host_role: 桌面端未登录".into());
+        }
+        if let Some(active) = self.active_account() {
+            if active.server_url != normalize_server_url(&auth.server_url) {
+                return Err("host_id_mismatch: 桌面端已切换服务器".into());
+            }
+            if active.user_id != requester_user_id {
+                return Err("unauthorized_host_role: 请求者与当前桌面端登录账号不一致".into());
+            }
+        }
+
+        // Verify authorization strictly against local grant_cache; NEVER trust caller-supplied role or trigger_kind.
+        let (verified_role, verified_version) = match self.store.verify_personal_agent_grant(
+            &current_host_id,
+            requester_user_id,
+            grants_version,
+        )? {
+            GrantCheckResult::Authorized {
+                role,
+                grants_version,
+            } => (role, grants_version),
+            GrantCheckResult::StaleCache { reason } => {
+                return Err(format!("stale_grants_cache: {reason}"));
+            }
+            GrantCheckResult::StaleRequest {
+                cached_version,
+                request_version,
+            } => {
+                return Err(format!(
+                    "stale_request_grants_version: 请求版本 {request_version} 落后于宿主最新授权版本 {cached_version}"
+                ));
+            }
+            GrantCheckResult::Unauthorized { reason } => {
+                return Err(format!("unauthorized_host_role: {reason}"));
+            }
+        };
+
+        let scope = PersonalAgentScope::new(&auth.server_url, &current_host_id, requester_user_id)?;
+        let settings = self.store.personal_agent_settings(&scope)?;
+
+        match method {
+            "pa_get_capabilities" => {
+                let mut payload = settings.capabilities_payload(&current_host_id, requester_user_id);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("verified_role".into(), json!(verified_role));
+                    obj.insert("grants_version".into(), json!(verified_version));
+                }
+                Ok(payload)
+            }
+            "pa_exec_local_tool" => {
+                if !settings.local_tools_enabled {
+                    return Err("local_tools_disabled: 本机未开启「允许个人 Agent 控制本机」".into());
+                }
+                let tool = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !PERSONAL_AGENT_LOCAL_TOOLS.contains(&tool) {
+                    return Err(format!("unsupported_local_tool: 不支持的个人 Agent 本机工具 {tool}"));
+                }
+                let raw_args = match params.get("args") {
+                    Some(Value::Object(_)) => params["args"].clone(),
+                    Some(Value::Null) | None => json!({}),
+                    _ => return Err("invalid_tool_args: args 必须为 JSON 对象".into()),
+                };
+                if let Err((code, msg)) = settings.check_tool_approval(tool) {
+                    return Err(format!("{code}: {msg}"));
+                }
+                let roots = settings.authorized_roots();
+                if roots.is_empty() {
+                    return Err("no_authorized_directories: 尚未配置已授权目录".into());
+                }
+                let blocked_dir = self
+                    .data_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.data_dir.clone());
+                let policy = LocalToolPolicy {
+                    authorized_roots: Some(roots),
+                    scrub_host_env: true,
+                    blocked_dirs: vec![blocked_dir],
+                };
+                let outcome = match tool {
+                    "list_dir" => tools::exec_list_dir(&raw_args, &policy),
+                    "read_file" => tools::exec_read_file(&raw_args, &policy),
+                    "write_file" => tools::exec_write_file(&raw_args, &policy),
+                    "run_command" => tools::exec_run_command(&raw_args, &policy).await,
+                    _ => unreachable!(),
+                };
+                match outcome {
+                    Ok(result) => Ok(json!({
+                        "tool": tool,
+                        "host_id": current_host_id,
+                        "requester_user_id": requester_user_id,
+                        "verified_role": verified_role,
+                        "grants_version": verified_version,
+                        "result": result,
+                    })),
+                    Err((_, val)) => {
+                        let msg = val["error"].as_str().unwrap_or("本机工具执行失败");
+                        if let Some(code) = val.get("code").and_then(Value::as_str) {
+                            Err(format!("{code}: {msg}"))
+                        } else {
+                            Err(msg.to_string())
+                        }
+                    }
+                }
+            }
+            other => Err(format!("不支持的个人 Agent RPC 方法：{other}")),
+        }
+    }
+
+    async fn handle_rpc_with_dialect(
+        &self,
+        method: &str,
+        params: Value,
+        allow_personal_agent: bool,
+    ) -> Result<Value, String> {
+        let method = method.trim();
+        if method.is_empty() {
+            return Err("缺少或无效的宿主 RPC 方法".into());
+        }
+        let params = match params {
+            Value::Null => json!({}),
+            Value::Object(_) => params,
+            _ => return Err("宿主 RPC 参数必须为 JSON 对象".into()),
+        };
+        if matches!(method, "pa_get_capabilities" | "pa_exec_local_tool") {
+            if !allow_personal_agent {
+                return Err("旧版 rpc_req 通道不支持 personal_agent_v1 方法".into());
+            }
+            return self.handle_personal_agent_rpc(method, params).await;
+        }
         match method {
             "host_status" => Ok(json!({
                 "status": self.status(),
@@ -1038,11 +1732,52 @@ impl HostRuntime {
     }
 }
 
+async fn verify_legacy_host_claim_remote(
+    server_url: &str,
+    host_id: &str,
+    host_token: &str,
+    install_id: uuid::Uuid,
+    access_token: &str,
+) -> Result<bool, String> {
+    let host_uuid = uuid::Uuid::parse_str(host_id.trim())
+        .map_err(|_| "旧宿主 host_id 无效".to_string())?;
+    let raw_host_token = host_token.trim();
+    let raw_access_token = access_token.trim();
+    if !raw_host_token.starts_with("chost_") || raw_access_token.is_empty() {
+        return Ok(false);
+    }
+    let _ = HostAuthStore::validate_server_url(server_url)?;
+    let base = normalize_server_url(server_url);
+    let client = http_client_for_url(&base);
+    let resp = client
+        .post(format!(
+            "{base}/v1/personal-agent/hosts/{host_uuid}/verify-legacy"
+        ))
+        .bearer_auth(raw_access_token)
+        .timeout(Duration::from_secs(8))
+        .json(&json!({
+            "host_token": raw_host_token,
+            "install_id": install_id,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("旧宿主归属校验请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Ok(false);
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("旧宿主归属校验响应无效：{e}"))?;
+    Ok(body.get("verified").and_then(Value::as_bool) == Some(true)
+        && body.get("host_id").and_then(Value::as_str) == Some(&host_uuid.to_string()))
+}
+
 async fn acquire_ws_url(
     auth: &mut HostAuthStore,
     callbacks: Option<&dyn HostCallbacks>,
 ) -> Result<String, String> {
-    let client = http_client();
+    let client = http_client_for_url(&auth.server_url);
     let (ticket, _hid) = auth.acquire_ticket(&client, callbacks).await?;
     let mut url = HostAuthStore::validate_server_url(&auth.server_url)?;
     let ws_scheme = match url.scheme() {
@@ -1086,6 +1821,23 @@ pub fn run_cli() {
     let mut token: Option<String> = None;
     let mut name: Option<String> = None;
     let mut no_run = false;
+    let mut pa_account: Option<String> = None;
+    let mut pa_local_tools: Option<bool> = None;
+    let mut pa_first_harness_local_tools: Option<bool> = None;
+    let mut pa_approval_mode: Option<String> = None;
+    let mut pa_allow_roots: Vec<String> = Vec::new();
+    let mut pa_harnesses: Vec<HarnessTogglePatch> = Vec::new();
+
+    let parse_on_off = |raw: &str, flag: &str| -> bool {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => true,
+            "0" | "false" | "off" | "no" => false,
+            _ => {
+                eprintln!("{flag} 需要 on/off 或 true/false，收到：{raw}");
+                std::process::exit(1);
+            }
+        }
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -1112,6 +1864,39 @@ pub fn run_cli() {
                 i += 1;
                 name = Some(args[i].clone());
             }
+            "--pa-account" if i + 1 < args.len() => {
+                i += 1;
+                pa_account = Some(args[i].clone());
+            }
+            "--pa-local-tools" if i + 1 < args.len() => {
+                i += 1;
+                pa_local_tools = Some(parse_on_off(&args[i], "--pa-local-tools"));
+            }
+            "--pa-first-harness-local-tools" if i + 1 < args.len() => {
+                i += 1;
+                pa_first_harness_local_tools =
+                    Some(parse_on_off(&args[i], "--pa-first-harness-local-tools"));
+            }
+            "--pa-approval-mode" if i + 1 < args.len() => {
+                i += 1;
+                pa_approval_mode = Some(args[i].clone());
+            }
+            "--pa-allow-root" if i + 1 < args.len() => {
+                i += 1;
+                pa_allow_roots.push(args[i].clone());
+            }
+            "--pa-harness" if i + 1 < args.len() => {
+                i += 1;
+                let Some((hid, state)) = args[i].split_once('=') else {
+                    eprintln!("--pa-harness 格式应为 <id>=on|off");
+                    std::process::exit(1);
+                };
+                pa_harnesses.push(HarnessTogglePatch {
+                    id: hid.trim().to_string(),
+                    enabled: Some(parse_on_off(state, "--pa-harness")),
+                    ..Default::default()
+                });
+            }
             other => {
                 eprintln!("未知参数：{other}\n\n{CLI_USAGE}");
                 std::process::exit(1);
@@ -1124,6 +1909,7 @@ pub fn run_cli() {
         server_url: server.clone(),
         host_name: name.clone(),
         grace: Duration::from_secs(5),
+        desktop_account_scoped: false,
     });
     runtime.set_callbacks(Arc::new(CliLogCallbacks));
 
@@ -1147,9 +1933,6 @@ pub fn run_cli() {
                     return 1;
                 }
             }
-            if no_run {
-                return 0;
-            }
         } else if let (Some(server_url), Some(tok)) = (server.as_deref(), token.as_deref()) {
             let store = HostAuthStore {
                 server_url: server_url.trim_end_matches('/').into(),
@@ -1158,15 +1941,49 @@ pub fn run_cli() {
                 access_token: String::new(),
                 refresh_token: None,
                 host_name: name.clone(),
+                account_user_id: None,
             };
             if let Err(e) = store.save() {
                 eprintln!("保存宿主凭据失败：{e}");
                 return 1;
             }
             runtime.set_auth(store);
-            if no_run {
-                return 0;
+        }
+
+        let has_pa_patch = pa_local_tools.is_some()
+            || pa_first_harness_local_tools.is_some()
+            || pa_approval_mode.is_some()
+            || !pa_allow_roots.is_empty()
+            || !pa_harnesses.is_empty();
+        if has_pa_patch {
+            let Some(acc_id) = pa_account.as_deref() else {
+                eprintln!("修改个人 Agent 本机配置时必须提供 --pa-account <USER_ID>");
+                return 1;
+            };
+            let scope = match runtime.resolve_personal_agent_scope(server.as_deref(), Some(acc_id))
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("解析个人 Agent 本机作用域失败：{e}");
+                    return 1;
+                }
+            };
+            let patch = PersonalAgentLocalSettingsPatch {
+                local_tools_enabled: pa_local_tools,
+                enable_local_tools_on_first_harness: pa_first_harness_local_tools,
+                approval_mode: pa_approval_mode,
+                allowed_roots: (!pa_allow_roots.is_empty()).then_some(pa_allow_roots),
+                default_harness: None,
+                harnesses: (!pa_harnesses.is_empty()).then_some(pa_harnesses),
+                projects: None,
+            };
+            if let Err(e) = runtime.update_personal_agent_settings(&scope, patch) {
+                eprintln!("保存个人 Agent 本机配置失败：{e}");
+                return 1;
             }
+        }
+        if no_run {
+            return 0;
         }
         if let Err(e) = runtime.start_embedded() {
             eprintln!("启动宿主失败：{e}");
@@ -1378,5 +2195,802 @@ mod tests {
             }),
             "echo binding must emit reply_status_updated; got: {local:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn handle_frame_rpc_dialects_errors_and_parallel_req_ids() {
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:3000".into(),
+            host_id: Some("host-rpc-1".into()),
+            host_token: Some("tok-test".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("TestHost".into()),
+            account_user_id: None,
+        };
+        rt.set_auth(auth.clone());
+        let mut cfg = rt.store.config().unwrap();
+        cfg.model = "test-model-v1".into();
+        cfg.api_key = "sk-local-secret".into();
+        rt.store.set_config(cfg).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(32);
+        assert!(
+            !rt.handle_frame(
+                &json!({ "type": "host_ready", "host_id": "host-rpc-1" }).to_string(),
+                &auth,
+                &tx,
+            )
+            .await
+        );
+
+        let frames = [
+            json!({ "type": "rpc_call", "req_id": "c-status", "method": "host_status" }),
+            json!({ "type": "rpc_call", "req_id": "c-cfg", "method": "host_get_supervisor_config", "params": null }),
+            json!({ "type": "rpc_call", "req_id": "c-summary", "method": "supervisor_summary", "params": {} }),
+            json!({ "type": "rpc_req", "req_id": "l-status", "method": "host_status", "params": {} }),
+            json!({ "type": "rpc_call", "req_id": "c-unknown", "method": "run_command", "params": {} }),
+            json!({ "type": "rpc_req", "req_id": "l-unknown", "method": "no_such_method", "params": {} }),
+            json!({ "type": "rpc_call", "req_id": "c-empty-method", "method": "   ", "params": {} }),
+            json!({ "type": "rpc_call", "req_id": "c-bad-params", "method": "host_status", "params": ["bad"] }),
+        ];
+        for f in &frames {
+            rt.handle_frame(&f.to_string(), &auth, &tx).await;
+        }
+        // Missing or blank req_id must be ignored without emitting a reply
+        for malformed in [
+            json!({ "type": "rpc_call", "method": "host_status", "params": {} }),
+            json!({ "type": "rpc_req", "req_id": "   ", "method": "host_status", "params": {} }),
+        ] {
+            rt.handle_frame(&malformed.to_string(), &auth, &tx).await;
+        }
+
+        let mut got = std::collections::HashMap::new();
+        for _ in 0..frames.len() {
+            let reply = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            got.insert(reply["req_id"].as_str().unwrap().to_string(), reply);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(60), rx.recv())
+            .await
+            .is_err());
+
+        assert_eq!(got["c-status"]["type"], "rpc_result");
+        assert_eq!(got["c-status"]["ok"], true);
+        assert_eq!(got["c-status"]["data"]["host_id"], "host-rpc-1");
+        assert_eq!(got["c-status"]["data"]["status"]["online"], true);
+
+        assert_eq!(got["c-cfg"]["type"], "rpc_result");
+        assert_eq!(got["c-cfg"]["ok"], true);
+        assert_eq!(got["c-cfg"]["data"]["model"], "test-model-v1");
+        assert_eq!(got["c-cfg"]["data"]["has_api_key"], true);
+        assert!(got["c-cfg"]["data"].get("api_key").is_none());
+
+        assert_eq!(got["c-summary"]["type"], "rpc_result");
+        assert_eq!(got["c-summary"]["ok"], true);
+        assert!(got["c-summary"]["data"]["schedules"].is_array());
+
+        assert_eq!(got["l-status"]["type"], "rpc_res");
+        assert_eq!(got["l-status"]["ok"], true);
+        assert_eq!(got["l-status"]["data"]["host_id"], "host-rpc-1");
+
+        for (id, want_type, want_err) in [
+            ("c-unknown", "rpc_result", "不支持"),
+            ("l-unknown", "rpc_res", "不支持"),
+            ("c-empty-method", "rpc_result", "缺少或无效"),
+            ("c-bad-params", "rpc_result", "JSON 对象"),
+        ] {
+            assert_eq!(got[id]["type"], want_type, "id={id}");
+            assert_eq!(got[id]["ok"], false, "id={id}");
+            assert!(
+                got[id]["error"].as_str().is_some_and(|e| e.contains(want_err)),
+                "id={id} reply={}",
+                got[id]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_agent_grant_cache_isolation_tools_approval_timeout_and_replay() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let sandbox = dir.path().join("sandbox");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(sandbox.join("note.txt"), "alpha\nbeta\ngamma").unwrap();
+        std::fs::write(sandbox.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(outside.join("secret.txt"), "nope").unwrap();
+
+        let rt = HostRuntime::with_data_dir(data_dir.clone(), Default::default()).unwrap();
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:3000".into(),
+            host_id: Some("host-pa-1".into()),
+            host_token: Some("chost_test_token".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("PAHost".into()),
+            account_user_id: Some("owner-a".into()),
+        };
+        assert!(auth
+            .host_hello(vec![], None)["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "personal_agent_v1"));
+        rt.set_auth(auth.clone());
+
+        let (tx, mut rx) = mpsc::channel(32);
+        rt.handle_frame(
+            &json!({ "type": "host_ready", "host_id": "host-pa-1" }).to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+
+        // Legacy rpc_req MUST reject pa_* methods while rpc_call handles them
+        rt.handle_frame(
+            &json!({
+                "type": "rpc_req",
+                "req_id": "legacy-pa",
+                "method": "pa_get_capabilities",
+                "params": {
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1
+                }
+            })
+            .to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+        let legacy_reply = rx.recv().await.unwrap();
+        assert_eq!(legacy_reply["type"], "rpc_res");
+        assert_eq!(legacy_reply["ok"], false);
+
+        // Before grant_cache sync -> stale_grants_cache
+        let err = rt
+            .handle_rpc(
+                "pa_get_capabilities",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("stale_grants_cache:"), "{err}");
+
+        // Sync grants v1: owner-a=owner, op-b=operator, viewer-c=viewer
+        rt.handle_frame(
+            &json!({
+                "type": "host_grants_sync",
+                "host_id": "host-pa-1",
+                "grants_version": 1,
+                "ttl_secs": 3600,
+                "grants": [
+                    { "user_id": "owner-a", "role": "owner" },
+                    { "user_id": "op-b", "role": "operator" },
+                    { "user_id": "viewer-c", "role": "viewer" }
+                ]
+            })
+            .to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+
+        // Remote supervisor config MUST NOT enable Personal Agent local_tools_enabled
+        rt.handle_rpc(
+            "host_set_supervisor_config",
+            json!({ "patch": { "allow_local_tools": true } }),
+        )
+        .await
+        .unwrap();
+        let err = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "list_dir",
+                    "args": { "path": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("local_tools_disabled:"), "{err}");
+
+        // Viewer is rejected even if spoofing role/trigger_kind/approved/local_tools_enabled
+        let err = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "viewer-c",
+                    "grants_version": 1,
+                    "role": "owner",
+                    "trigger_kind": "cron",
+                    "local_tools_enabled": true,
+                    "approved": true,
+                    "tool": "list_dir",
+                    "args": { "path": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("unauthorized_host_role:"), "{err}");
+
+        // Locally enable personal agent for owner-a ONLY (op-b remains default OFF!)
+        let scope_a = PersonalAgentScope::new("http://127.0.0.1:3000", "host-pa-1", "owner-a").unwrap();
+        rt.update_personal_agent_settings(
+            &scope_a,
+            PersonalAgentLocalSettingsPatch {
+                local_tools_enabled: Some(true),
+                allowed_roots: Some(vec![sandbox.to_string_lossy().into_owned()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Live update emits pa_capabilities_sync frame over out_tx
+        let sync_frame = rx.recv().await.unwrap();
+        assert_eq!(sync_frame["type"], "pa_capabilities_sync");
+        assert_eq!(sync_frame["account_user_id"], "owner-a");
+        assert_eq!(sync_frame["local_tools_enabled"], true);
+
+        // Account isolation: op-b is still disabled locally until explicitly configured for op-b
+        let err = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "op-b",
+                    "grants_version": 1,
+                    "tool": "list_dir",
+                    "args": { "path": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("local_tools_disabled:"), "{err}");
+
+        // Default approval_mode=auto_read: list_dir & read_file work, write_file & run_command require approval
+        let listed = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "list_dir",
+                    "args": { "path": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap();
+        // .env is hidden by sensitive filter, leaving note.txt
+        assert_eq!(listed["result"]["count"], 1);
+        assert_eq!(listed["result"]["entries"][0]["name"], "note.txt");
+
+        let read = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "read_file",
+                    "args": { "path": sandbox.join("note.txt").to_string_lossy(), "start_line": 2, "end_line": 2 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["result"]["content"], "beta");
+
+        let need_approval = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "write_file",
+                    "args": { "path": sandbox.join("out.txt").to_string_lossy(), "content": "ok" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(need_approval.starts_with("approval_required:"), "{need_approval}");
+
+        // Switch approval_mode=allow_all locally and verify write_file, run_command, boundary, sensitive & timeout
+        rt.update_personal_agent_settings(
+            &scope_a,
+            PersonalAgentLocalSettingsPatch {
+                approval_mode: Some("allow_all".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = rx.recv().await;
+
+        // Sensitive .env & host data_dir & outside directory MUST be blocked
+        let env_err = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "read_file",
+                    "args": { "path": sandbox.join(".env").to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(env_err.starts_with("sensitive_path:"), "{env_err}");
+
+        let outside_err = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "read_file",
+                    "args": { "path": outside.join("secret.txt").to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(outside_err.starts_with("path_outside_authorized_dirs:"), "{outside_err}");
+
+        let escape_dir = dir.path().join("escaped_new_dir");
+        let write_escape = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "write_file",
+                    "args": {
+                        "path": sandbox.join("..").join("escaped_new_dir").join("pwn.txt").to_string_lossy(),
+                        "content": "nope",
+                        "create_dirs": true
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(write_escape.starts_with("path_outside_authorized_dirs:"), "{write_escape}");
+        assert!(!escape_dir.exists(), "must reject escape BEFORE creating parent dir");
+
+        let wrote = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "write_file",
+                    "args": { "path": sandbox.join("sub").join("out.txt").to_string_lossy(), "content": "hello-pa" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrote["result"]["ok"], true);
+        assert_eq!(std::fs::read_to_string(sandbox.join("sub/out.txt")).unwrap(), "hello-pa");
+
+        let cmd_ok = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "run_command",
+                    "args": { "command": "echo pa_cmd_ok", "cwd": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_ok["result"]["exit_code"], 0);
+        assert!(cmd_ok["result"]["stdout"].as_str().unwrap().contains("pa_cmd_ok"));
+
+        let slow_cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 15"
+        } else {
+            "sleep 15"
+        };
+        let cmd_timeout = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "run_command",
+                    "args": { "command": slow_cmd, "cwd": sandbox.to_string_lossy(), "timeout_secs": 1 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_timeout["result"]["timed_out"], true);
+        assert!(cmd_timeout["result"]["exit_code"].is_null());
+
+        // Revoke op-b at grants_version=2 -> old grants_version=1 replay MUST be rejected!
+        rt.handle_frame(
+            &json!({
+                "type": "host_grants_sync",
+                "host_id": "host-pa-1",
+                "grants_version": 2,
+                "ttl_secs": 3600,
+                "grants": [{ "user_id": "owner-a", "role": "owner" }]
+            })
+            .to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+        let replay_err = rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-pa-1",
+                    "requester_user_id": "owner-a",
+                    "grants_version": 1,
+                    "tool": "list_dir",
+                    "args": { "path": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(replay_err.starts_with("stale_request_grants_version:"), "{replay_err}");
+
+        // Switching desktop account clears grant_cache and isolates pairing status
+        let acc_b = LocalAccountScope::new("http://127.0.0.1:3000", "other-user").unwrap();
+        let st_b = rt.set_active_account(Some(acc_b)).unwrap();
+        assert!(!st_b.paired);
+        assert!(rt.store.grant_cache_meta().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_host_auth_requires_server_proof_and_desktop_vs_cli_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let expected_install = crate::install_id_in(dir.path());
+        let expected_host_id = host_id.clone();
+
+        // Lightweight local HTTP mock for POST /v1/personal-agent/hosts/{host_id}/verify-legacy
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let expected_host_id = expected_host_id.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_owner_jwt = req
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case("authorization: bearer jwt-owner-a"));
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let body: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let token_ok = body["host_token"].as_str() == Some("chost_legacy_secret");
+                    let inst_ok =
+                        body["install_id"].as_str() == Some(&expected_install.to_string());
+                    let path_ok = req.starts_with(&format!(
+                        "POST /v1/personal-agent/hosts/{expected_host_id}/verify-legacy "
+                    ));
+                    let (status, payload) = if path_ok && has_owner_jwt && token_ok && inst_ok {
+                        (
+                            "200 OK",
+                            json!({
+                                "verified": true,
+                                "host_id": expected_host_id,
+                                "my_role": "owner"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "403 Forbidden",
+                            json!({ "error": "legacy_claim_unverified" }).to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Pre-upgrade legacy host-auth.json without account_user_id
+        let legacy_path = dir.path().join("host-auth.json");
+        let legacy = HostAuthStore {
+            server_url: base.clone(),
+            host_id: Some(host_id.clone()),
+            host_token: Some("chost_legacy_secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("LegacyDesktop".into()),
+            account_user_id: None,
+        };
+        legacy.save_to(&legacy_path).unwrap();
+
+        // Desktop-scoped runtime MUST NOT auto-load host-auth.json before login
+        let rt = HostRuntime::with_data_dir(
+            dir.path().to_path_buf(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+        assert!(!rt.pair_status().paired);
+        assert!(rt.pair_status().host_id.is_none());
+        assert!(rt.verify_desktop_session_access().is_err());
+
+        // User B cannot claim User A's legacy host-auth.json; file remains untouched on disk
+        let acc_b = LocalAccountScope::new(&base, "user-b").unwrap();
+        let st_b = rt
+            .set_active_account_verified(Some(acc_b.clone()), Some("jwt-user-b"))
+            .await
+            .unwrap();
+        assert!(!st_b.paired);
+        assert!(rt.verify_desktop_session_access().is_err());
+        let still_legacy = HostAuthStore::load_from(&legacy_path).unwrap();
+        assert!(still_legacy.account_user_id.is_none());
+
+        // User B calling unpair() MUST NOT delete unclaimed legacy host-auth.json
+        rt.unpair().unwrap();
+        assert!(HostAuthStore::load_from(&legacy_path)
+            .unwrap()
+            .account_user_id
+            .is_none());
+
+        // User A without token cannot blindly claim legacy file either
+        let acc_a = LocalAccountScope::new(&base, "user-a").unwrap();
+        let st_a_notok = rt
+            .set_active_account_verified(Some(acc_a.clone()), None)
+            .await
+            .unwrap();
+        assert!(!st_a_notok.paired);
+
+        // User A with valid JWT proves ownership -> migrates & stamps account_user_id
+        let st_a = rt
+            .set_active_account_verified(Some(acc_a.clone()), Some("jwt-owner-a"))
+            .await
+            .unwrap();
+        assert!(st_a.paired);
+        assert_eq!(st_a.host_id.as_deref(), Some(host_id.as_str()));
+        assert!(rt.verify_desktop_session_access().is_ok());
+        let stamped = HostAuthStore::load_from(&legacy_path).unwrap();
+        assert_eq!(stamped.account_user_id.as_deref(), Some("user-a"));
+
+        // Desktop logged-in mode rejects other requesters AND stops session when active user is disabled/revoked
+        rt.store
+            .set_local_policy(&LocalPolicy {
+                cloud_control_enabled: true,
+                ..LocalPolicy::default()
+            })
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let active_auth = rt.current_auth().unwrap();
+        let stop_v1 = rt
+            .handle_frame(
+                &json!({
+                    "type": "host_grants_sync",
+                    "host_id": host_id,
+                    "grants_version": 1,
+                    "ttl_secs": 3600,
+                    "grants": [
+                        { "user_id": "user-a", "role": "owner" },
+                        { "user_id": "user-b", "role": "operator" }
+                    ]
+                })
+                .to_string(),
+                &active_auth,
+                &tx,
+            )
+            .await;
+        assert!(!stop_v1);
+        let other_req_err = rt
+            .handle_rpc(
+                "pa_get_capabilities",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": host_id,
+                    "requester_user_id": "user-b",
+                    "grants_version": 1
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(other_req_err.starts_with("unauthorized_host_role:"), "{other_req_err}");
+
+        // Server disables user-a -> grants_sync omits user-a -> desktop closes WS and blocks local commands!
+        let stop_v2 = rt
+            .handle_frame(
+                &json!({
+                    "type": "host_grants_sync",
+                    "host_id": host_id,
+                    "grants_version": 2,
+                    "ttl_secs": 3600,
+                    "grants": [{ "user_id": "user-b", "role": "owner" }]
+                })
+                .to_string(),
+                &active_auth,
+                &tx,
+            )
+            .await;
+        assert!(stop_v2, "desktop WS must close when active account is disabled/revoked");
+        assert!(rt.verify_desktop_session_access().is_err());
+        let local_send_err = rt
+            .send_local_supervisor_message(
+                "conv-1",
+                "cm-1",
+                "user-a",
+                "User A",
+                "still allowed?",
+                None,
+                None,
+                vec![],
+            )
+            .unwrap_err();
+        assert!(
+            local_send_err.contains("权限"),
+            "disabled user must not fall back to owner: {local_send_err}"
+        );
+
+        // Headless CLI mode (desktop_account_scoped = false, active_account = None) maintains distinct per-requester permissions
+        let cli_dir = tempfile::tempdir().unwrap();
+        let cli_rt = HostRuntime::with_data_dir(
+            cli_dir.path().join("host_data"),
+            HostRuntimeOptions::default(),
+        )
+        .unwrap();
+        cli_rt.set_cloud_control(false).unwrap();
+        let cli_auth = HostAuthStore {
+            server_url: base.clone(),
+            host_id: Some("cli-host-1".into()),
+            host_token: Some("chost_cli_secret".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("HeadlessCLI".into()),
+            account_user_id: None,
+        };
+        cli_rt.set_auth(cli_auth.clone());
+        let stop_cli = cli_rt
+            .handle_frame(
+                &json!({
+                    "type": "host_grants_sync",
+                    "host_id": "cli-host-1",
+                    "grants_version": 1,
+                    "ttl_secs": 3600,
+                    "grants": [
+                        { "user_id": "owner-1", "role": "owner" },
+                        { "user_id": "op-2", "role": "operator" }
+                    ]
+                })
+                .to_string(),
+                &cli_auth,
+                &tx,
+            )
+            .await;
+        assert!(!stop_cli);
+        let dir_owner = cli_dir.path().join("owner_ws");
+        let dir_op = cli_dir.path().join("op_ws");
+        std::fs::create_dir_all(&dir_owner).unwrap();
+        std::fs::create_dir_all(&dir_op).unwrap();
+        let scope_owner = PersonalAgentScope::new(&base, "cli-host-1", "owner-1").unwrap();
+        let scope_op = PersonalAgentScope::new(&base, "cli-host-1", "op-2").unwrap();
+        cli_rt
+            .update_personal_agent_settings(
+                &scope_owner,
+                PersonalAgentLocalSettingsPatch {
+                    local_tools_enabled: Some(true),
+                    approval_mode: Some("allow_all".into()),
+                    allowed_roots: Some(vec![dir_owner.to_string_lossy().into_owned()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        cli_rt
+            .update_personal_agent_settings(
+                &scope_op,
+                PersonalAgentLocalSettingsPatch {
+                    local_tools_enabled: Some(true),
+                    approval_mode: Some("ask".into()),
+                    allowed_roots: Some(vec![dir_op.to_string_lossy().into_owned()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        cli_rt
+            .store
+            .set_local_policy(&LocalPolicy {
+                cloud_control_enabled: true,
+                ..LocalPolicy::default()
+            })
+            .unwrap();
+        // Owner can list dir_owner; operator has independent scope (can't read owner's dir, and gets ask approval error)
+        let ok_owner = cli_rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "cli-host-1",
+                    "requester_user_id": "owner-1",
+                    "grants_version": 1,
+                    "tool": "list_dir",
+                    "args": { "path": dir_owner.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_owner["verified_role"], "owner");
+        let op_caps = cli_rt
+            .handle_rpc(
+                "pa_get_capabilities",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "cli-host-1",
+                    "requester_user_id": "op-2",
+                    "grants_version": 1
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(op_caps["verified_role"], "operator");
+        assert_eq!(op_caps["approval_mode"], "ask");
+        let op_ask_err = cli_rt
+            .handle_rpc(
+                "pa_exec_local_tool",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "cli-host-1",
+                    "requester_user_id": "op-2",
+                    "grants_version": 1,
+                    "tool": "list_dir",
+                    "args": { "path": dir_op.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(op_ask_err.starts_with("approval_required:"), "{op_ask_err}");
+
+        srv_task.abort();
     }
 }

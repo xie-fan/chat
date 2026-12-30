@@ -175,6 +175,17 @@ pub(super) async fn admin_disable(
     }
     revoke_all_refresh(&mut tx, target).await?;
     revoke_all_sessions(&mut tx, target).await?;
+    sqlx::query(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL
+          WHERE user_id = $1 AND host_id IS NOT NULL",
+    )
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM agent_host_snapshots WHERE user_id = $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     notify(&st, &[target], "me");
     if let Some(epoch) = st.kick_user(target, "disabled") {

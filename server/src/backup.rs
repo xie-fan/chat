@@ -61,6 +61,17 @@ const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[
     ("harness_sessions", 59),
     ("harness_attachments", 59),
     ("harness_messages", 59),
+    ("personal_agents", 61),
+    ("agent_input_batches", 61),
+    ("agent_input_batch_items", 61),
+    ("agent_inputs", 61),
+    ("agent_providers", 62),
+    ("agent_models", 62),
+    ("agent_user_model_grants", 62),
+    ("agent_history", 62),
+    ("agent_usage_records", 62),
+    ("agent_message_transcripts", 62),
+    ("agent_host_snapshots", 63),
 ];
 
 /// 备份/恢复过程中 FILES_DIR 里需要排除的顶层前缀

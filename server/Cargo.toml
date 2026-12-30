@@ -16,6 +16,8 @@ jsonwebtoken = "9"
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 hex = "0.4"
+base64 = "0.22"
+ring = "0.17"
 tower-http = { version = "0.6", features = ["fs", "cors", "trace", "set-header", "catch-panic"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

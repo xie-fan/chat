@@ -81,14 +81,15 @@ export default function App() {
     };
   }, [meId]);
 
-  // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
+  const server = getServer();
+  // 桌面壳登录/切换账号后自动同步并接入本地 ACP 宿主；注销/切换时先停旧连接并清空活动归属
   useEffect(() => {
     if (meId) {
-      void startAcpHost(getServer());
+      void startAcpHost(server, meId);
     } else {
       void stopAcpHost({ keepPaired: true });
     }
-  }, [meId, bootSeq]);
+  }, [meId, bootSeq, server]);
 
   useEffect(() => {
     if (meId) return watchAndroidPush();
@@ -98,6 +99,7 @@ export default function App() {
   useEffect(() => {
     const onBeforeSwitch = () => {
       clearMcpAccount();
+      void stopAcpHost({ keepPaired: true });
       clearAndroidPush();
       flushDrafts();
     };
@@ -143,7 +145,7 @@ export default function App() {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost();
+      void stopAcpHost({ keepPaired: true });
       resetSessionState();
     };
     window.addEventListener("chat:before-switch-account", onBeforeSwitch);

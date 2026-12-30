@@ -119,7 +119,10 @@ impl Session {
         view.emit(json!({"event":"frame","frame":{"type":"force_logout","reason":reason}}));
         drop(view);
         if let Some(service) = self.app.try_state::<crate::local_mcp::McpService>() {
-            let _ = crate::local_mcp::local_mcp_clear_account(service);
+            let _ = crate::local_mcp::clear_account(&service);
+        }
+        if let Some(acp) = self.app.try_state::<crate::acp_host::AcpHostState>() {
+            acp.clear_active_account();
         }
         crate::tray::set_presence(&self.app, false, false, true);
     }
@@ -202,6 +205,24 @@ impl Core {
         if let Some(session) = self.active.lock().unwrap().take() {
             session.close()
         }
+    }
+
+    pub(crate) async fn access_token_for(&self, server_url: &str, user_id: &str) -> Option<String> {
+        let norm = host_runtime::personal_agent::normalize_server_url(server_url);
+        let session = {
+            let active = self.active.lock().unwrap();
+            active
+                .as_ref()
+                .filter(|s| {
+                    !s.stopped()
+                        && host_runtime::personal_agent::normalize_server_url(&s.account.server)
+                            == norm
+                        && s.account.user_id == user_id
+                })
+                .cloned()
+        }?;
+        let access = session.auth.lock().await.access.clone();
+        (!access.trim().is_empty()).then_some(access)
     }
 }
 

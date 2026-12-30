@@ -359,6 +359,12 @@ async fn rotate_host_token(
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL WHERE host_id = $1",
+    )
+    .bind(host_id)
+    .execute(&mut *tx)
+    .await?;
     let bundle =
         auth::issue_host_credential(&mut tx, &st.cfg, host_id, Some(uid), "rotated").await?;
     tx.commit().await?;
@@ -450,6 +456,21 @@ async fn upsert_host_grant(
         HostRole::from_str(req.role.trim()).ok_or_else(|| AppError::bad_request("invalid role"))?;
     let mut tx = st.pool.begin().await?;
     let version = authz::set_grant_tx(&mut tx, host_id, user_id, role).await?;
+    if role < HostRole::Operator {
+        sqlx::query(
+            "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL
+              WHERE user_id = $1 AND host_id = $2",
+        )
+        .bind(user_id)
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM agent_host_snapshots WHERE host_id = $1 AND user_id = $2")
+            .bind(host_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
     tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
@@ -476,6 +497,19 @@ async fn delete_host_grant(
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let mut tx = st.pool.begin().await?;
     let version = authz::remove_grant_tx(&mut tx, host_id, user_id).await?;
+    sqlx::query(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL
+          WHERE user_id = $1 AND host_id = $2",
+    )
+    .bind(user_id)
+    .bind(host_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM agent_host_snapshots WHERE host_id = $1 AND user_id = $2")
+        .bind(host_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
     tx.commit().await?;
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
@@ -515,6 +549,7 @@ async fn delete_host(
     Path(host_id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
+    authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let _lifecycle = st.lock_acp_host(host_id).await;
     let running_sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT s.id, w.acp_host_id
@@ -537,6 +572,13 @@ async fn delete_host(
     .bind(host_id)
     .bind(uid)
     .fetch_all(&st.pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL WHERE host_id = $1",
+    )
+    .bind(host_id)
+    .execute(&st.pool)
     .await?;
 
     let deleted_grant_version: Option<i64> =

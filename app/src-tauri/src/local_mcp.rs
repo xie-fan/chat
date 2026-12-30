@@ -31,6 +31,8 @@ pub struct AccountMachineBinding {
     auto_present_on_focus: bool,
     #[serde(default = "enabled")]
     auto_away_on_lock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,8 +85,8 @@ impl Config {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Account {
-    server_url: String,
-    user_id: Uuid,
+    pub(crate) server_url: String,
+    pub(crate) user_id: Uuid,
 }
 
 impl Account {
@@ -181,6 +183,7 @@ impl Runtime {
         let binding = self.binding().map(|b| json!({
             "enabled": b.enabled, "machine_id": b.machine_id, "machine_name": b.machine_name,
             "auto_present_on_focus": b.auto_present_on_focus, "auto_away_on_lock": b.auto_away_on_lock,
+            "host_id": b.host_id,
         }));
         json!({
             "account": self.active, "binding": binding, "port": self.config.port, "local_secret": self.config.local_secret,
@@ -381,6 +384,61 @@ impl McpService {
     fn get(&self) -> Result<&LocalMcp, String> {
         self.0.as_ref().map_err(Clone::clone)
     }
+
+    pub(crate) fn active_binding_snapshot(&self) -> Result<(Account, Uuid, Option<Uuid>), String> {
+        let rt = self.get()?.inner.lock().unwrap();
+        let account = rt.active.clone().ok_or("当前未登录账号")?;
+        let binding = rt.binding().ok_or("当前账号尚未绑定机器通知身份")?;
+        Ok((account, binding.machine_id, binding.host_id))
+    }
+
+    pub(crate) fn set_binding_host_id(
+        &self,
+        account: &Account,
+        machine_id: Uuid,
+        host_id: Option<Uuid>,
+    ) -> Result<Value, String> {
+        let mut rt = self.get()?.inner.lock().unwrap();
+        rt.check_binding(account, machine_id)?;
+        let mut binding = rt.binding().cloned().ok_or(NOT_ENABLED)?;
+        binding.host_id = host_id;
+        rt.update(|cfg| {
+            cfg.bindings.insert(account.key(), binding);
+        })?;
+        Ok(rt.view())
+    }
+
+    pub(crate) fn clear_host_id_for_active(&self, host_id: Option<Uuid>) -> Result<(), String> {
+        let Ok(state) = self.get() else {
+            return Ok(());
+        };
+        let mut rt = state.inner.lock().unwrap();
+        let Some(key) = rt.active.as_ref().map(Account::key) else {
+            return Ok(());
+        };
+        let Some(mut binding) = rt.config.bindings.get(&key).cloned() else {
+            return Ok(());
+        };
+        let should_clear = match (binding.host_id, host_id) {
+            (Some(cur), Some(target)) => cur == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_clear {
+            binding.host_id = None;
+            rt.update(|cfg| {
+                cfg.bindings.insert(key, binding);
+            })?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn clear_account(service: &McpService) -> Result<(), String> {
+    let mut rt = service.get()?.inner.lock().unwrap();
+    rt.active = None;
+    rt.reset_sessions();
+    Ok(())
 }
 
 pub fn install(app: &AppHandle) {
@@ -453,26 +511,49 @@ pub async fn local_mcp_uninstall_hook(
         .await
 }
 
+fn validate_account_server_url(raw: &str) -> Result<(), String> {
+    let url = url::Url::parse(raw).map_err(|_| "服务器地址无效")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("服务器地址无效".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn local_mcp_set_account(
+    app: AppHandle,
     service: State<'_, McpService>,
     account: Account,
 ) -> Result<Value, String> {
+    let url_check = validate_account_server_url(&account.server_url);
+    let account_uid = account.user_id.to_string();
+    // 即使本机 MCP 配置损坏，也必须先将已登录身份同步到宿主运行时（或清除旧账号）。
+    let paired_host_state = if let Some(acp) = app.try_state::<crate::acp_host::AcpHostState>() {
+        if url_check.is_ok() {
+            let _ = acp
+                .set_active_account_verified(&app, Some((&account.server_url, &account_uid)), None)
+                .await;
+            Some(acp.current_paired_host_id(&account.server_url, &account_uid))
+        } else {
+            acp.clear_active_account();
+            Some(None)
+        }
+    } else {
+        None
+    };
+
     let state = service.get()?;
     let target = {
         let mut rt = state.inner.lock().unwrap();
         rt.active = None;
         rt.reset_sessions();
-        let url = url::Url::parse(&account.server_url).map_err(|_| "服务器地址无效")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err("服务器地址无效".into());
-        }
+        url_check?;
         rt.active = Some(account.clone());
         rt.target()
     };
@@ -482,14 +563,27 @@ pub async fn local_mcp_set_account(
             .timeout(Duration::from_secs(4))
             .send()
             .await;
-        // 网络故障保留本地绑定。只有明确失效或机器不匹配时才移除。
-        let invalid = match response {
-            Ok(r) if r.status().as_u16() == 401 => true,
-            Ok(r) if r.status().is_success() => r
-                .json::<Value>()
-                .await
-                .is_ok_and(|v| v["machine_id"] != json!(target.binding.machine_id)),
-            _ => false,
+        // 网络故障保留本地绑定。只有明确失效、机器不匹配或宿主归属变化时才移除/重验。
+        let (invalid, verified_host_id) = match response {
+            Ok(r) if r.status().as_u16() == 401 => (true, None),
+            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                Ok(v) if v["machine_id"] != json!(target.binding.machine_id) => (true, None),
+                Ok(v) => {
+                    let server_hid = v
+                        .get("host_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
+                    let reconciled = match (server_hid, paired_host_state) {
+                        (Some(sh), Some(Some(ph))) if sh == ph => Some(sh),
+                        (Some(_), Some(_)) => None,
+                        (Some(sh), None) => Some(sh),
+                        (None, _) => None,
+                    };
+                    (false, Some(reconciled))
+                }
+                Err(_) => (false, None),
+            },
+            _ => (false, None),
         };
         let mut rt = state.inner.lock().unwrap();
         if target.generation != rt.generation {
@@ -500,30 +594,49 @@ pub async fn local_mcp_set_account(
                 cfg.bindings.remove(&account.key());
             })?;
             rt.reset_sessions();
+        } else if let Some(next_host_id) = verified_host_id {
+            if let Some(mut cur) = rt.config.bindings.get(&account.key()).cloned() {
+                if cur.host_id != next_host_id {
+                    cur.host_id = next_host_id;
+                    rt.update(|cfg| {
+                        cfg.bindings.insert(account.key(), cur);
+                    })?;
+                }
+            }
         }
     }
     Ok(state.inner.lock().unwrap().view())
 }
 
 #[tauri::command]
-pub fn local_mcp_clear_account(service: State<'_, McpService>) -> Result<(), String> {
-    let mut rt = service.get()?.inner.lock().unwrap();
-    rt.active = None;
-    rt.reset_sessions();
-    Ok(())
+pub fn local_mcp_clear_account(
+    app: AppHandle,
+    service: State<'_, McpService>,
+) -> Result<(), String> {
+    let cleared = clear_account(&service);
+    if let Some(acp) = app.try_state::<crate::acp_host::AcpHostState>() {
+        acp.clear_active_account();
+    }
+    cleared
 }
 
 #[tauri::command]
 pub fn local_mcp_save_binding(
     service: State<'_, McpService>,
     account: Account,
-    binding: AccountMachineBinding,
+    mut binding: AccountMachineBinding,
 ) -> Result<Value, String> {
     let mut rt = service.get()?.inner.lock().unwrap();
     rt.check_account(&account)?;
     if !binding.machine_token.starts_with("ch_harn_") {
         return Err("机器凭据无效".into());
     }
+    // host_id 归属只能通过服务端配对验证接口写入或由 whoami 同步，防止本地伪造。
+    let preserved_host_id = rt
+        .binding()
+        .filter(|cur| cur.machine_id == binding.machine_id)
+        .and_then(|cur| cur.host_id);
+    binding.host_id = preserved_host_id;
     rt.update(|cfg| {
         cfg.bindings.insert(account.key(), binding);
     })?;

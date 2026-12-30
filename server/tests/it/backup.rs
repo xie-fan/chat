@@ -17,7 +17,7 @@ pub(crate) async fn spawn_backup_env(
     spawn_backup_env_with_migrations(tag, sqlx::migrate!("./migrations")).await
 }
 
-async fn spawn_backup_env_with_migrations(
+pub(crate) async fn spawn_backup_env_with_migrations(
     tag: &str,
     migrations: sqlx::migrate::Migrator,
 ) -> (
@@ -87,7 +87,7 @@ pub(crate) async fn download_backup(base: &str, token: &str, name: &str) -> Vec<
     dl.bytes().await.unwrap().to_vec()
 }
 
-/// POST /admin/backups 并轮询到成品出现在列表里，返回备份名
+/// POST /admin/backups 并轮询到指定名称的成品落盘且备份任务空闲，返回备份名
 pub(crate) async fn create_and_wait_backup(base: &str, token: &str) -> String {
     let c = http();
     let r = c
@@ -102,8 +102,31 @@ pub(crate) async fn create_and_wait_backup(base: &str, token: &str) -> String {
         .unwrap()
         .to_string();
     assert!(name.starts_with("chat-backup-") && name.ends_with(".tar.gz"));
-    wait_n_backups(base, token, &name, 1).await;
+    wait_backup_ready(base, token, &name).await;
     name
+}
+
+/// 轮询备份列表，直到指定 name 出现且无进行中的备份任务（避免旧备份导致提前返回或同秒重名竞态）。
+async fn wait_backup_ready(base: &str, token: &str, name: &str) -> Value {
+    let c = http();
+    for _ in 0..120 {
+        let list: Value = c
+            .get(format!("{base}/v1/admin/backups"))
+            .header("authorization", authz(token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let in_progress = list["in_progress"].as_bool().unwrap_or(true);
+        let items = list["items"].as_array().unwrap();
+        if !in_progress && items.iter().any(|i| i["name"] == name) {
+            return list;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("backup {name} did not finish in time");
 }
 
 /// 轮询备份列表，直到含 name 的成品数量 >= want 或该 name 出现在列表里
@@ -241,7 +264,7 @@ fn files_listing(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// 从 COPY 格式 CSV 删掉一列（按表头列名定位；引号感知，支持引号内嵌换行，字段保留原始文本）。
-fn csv_drop_column(csv: &str, col: &str) -> String {
+pub(crate) fn csv_drop_column(csv: &str, col: &str) -> String {
     fn split_records(csv: &str) -> Vec<Vec<String>> {
         let mut records = Vec::new();
         let mut row = Vec::new();
@@ -322,7 +345,7 @@ fn csv_add_column(csv: &str, col: &str, value: &str) -> String {
 }
 
 /// 原密码重新登录，返回新凭据
-async fn login_again(base: &str, username: &str) -> TestUser {
+pub(crate) async fn login_again(base: &str, username: &str) -> TestUser {
     let r: Value = http()
         .post(format!("{base}/v1/auth/login"))
         .json(&json!({"username": username, "password": "secret123"}))

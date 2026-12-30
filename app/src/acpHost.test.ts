@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acp, setServer, supervisors } from "./api";
+import { acp, saveSession, setServer, supervisors } from "./api";
 import {
+  getLocalAcpHostId,
   hydrateLocalHostState,
   isLocalAcpHost,
   isLocalSupervisorDm,
@@ -9,6 +10,7 @@ import {
   setCloudControlEnabled,
   setLocalAcpHostId,
   startAcpHost,
+  stopAcpHost,
   unpairLocalHost,
 } from "./acpHost";
 import { getState, resetSessionState, setState } from "./store";
@@ -220,5 +222,179 @@ describe("Host-First acpHost bridge", () => {
 
     await startAcpHost("http://127.0.0.1:18080");
     expect(supSpy).not.toHaveBeenCalled();
+  });
+
+  it("isolates local host identity across account switches, syncs active account first, and drops stale completions", async () => {
+    const userA = { id: "user-a", username: "alice", display_name: "Alice", role: "user" as const, last_seen_at: null };
+    const userB = { id: "user-b", username: "bob", display_name: "Bob", role: "user" as const, last_seen_at: null };
+    const srv = "http://127.0.0.1:18080";
+
+    await saveSession({ user: userA, access_token: "jwt-a", refresh_token: "ref-a", access_expires_in: 900 });
+    setState({ me: userA });
+
+    const callOrder: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      callOrder.push(cmd);
+      if (cmd === "host_set_active_account") {
+        if (args?.accountUserId === "user-a") {
+          return { paired: true, host_id: "host-a", server_url: srv, host_name: "A-PC", online: false };
+        }
+        return { paired: false, host_id: null, server_url: args?.serverUrl ?? null, host_name: "", online: false };
+      }
+      if (cmd === "host_list_pending_replies") {
+        return [{
+          id: "r-a", conversation_id: "c-a", source_client_msg_id: "cm-a", reply_client_msg_id: "rc-a",
+          content: "pending for A", subagent_refs: [], status: "ready", attempts: 0,
+          created_at: "2026-12-30T00:00:00Z", updated_at: "2026-12-30T00:00:00Z",
+        }];
+      }
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_start_embedded") {
+        return { paired: true, host_id: "host-a", server_url: srv, host_name: "A-PC", online: true };
+      }
+      return undefined;
+    });
+
+    await startAcpHost(srv, userA.id);
+    expect(callOrder[0]).toBe("host_set_active_account");
+    expect(invokeMock).toHaveBeenCalledWith("host_set_active_account", {
+      serverUrl: srv,
+      accountUserId: "user-a",
+      accessToken: "jwt-a",
+    });
+    expect(isLocalAcpHost("host-a")).toBe(true);
+    expect(getState().localPendingReplies["c-a"]?.map((x) => x.id)).toEqual(["r-a"]);
+
+    // Switching to User B immediately hides User A's local host and clears pending replies
+    await stopAcpHost({ keepPaired: true });
+    expect(isLocalAcpHost("host-a")).toBe(false);
+    expect(getState().localPendingReplies).toEqual({});
+    expect(invokeMock).toHaveBeenCalledWith("host_set_active_account", {
+      serverUrl: null,
+      accountUserId: null,
+      accessToken: null,
+    });
+
+    await saveSession({ user: userB, access_token: "jwt-b", refresh_token: "ref-b", access_expires_in: 900 });
+    setState({ me: userB });
+    expect(getLocalAcpHostId()).toBeNull();
+    expect(isLocalAcpHost("host-a")).toBe(false);
+
+    // Late startAcpHost response from an earlier session must not hijack User B's local host
+    let resolveSlowA!: (v: unknown) => void;
+    const slowA = new Promise((resolve) => { resolveSlowA = resolve; });
+    invokeMock.mockReset().mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "host_set_active_account") {
+        if (args?.accountUserId === "user-a") return slowA;
+        return { paired: false, host_id: null, server_url: srv, host_name: "", online: false };
+      }
+      return undefined;
+    });
+    const staleStart = startAcpHost(srv, userA.id);
+    const activeStart = startAcpHost(srv, userB.id);
+    resolveSlowA({ paired: true, host_id: "host-a", server_url: srv, host_name: "A-PC", online: true });
+    await Promise.all([staleStart, activeStart]);
+    expect(getLocalAcpHostId()).toBeNull();
+    expect(isLocalAcpHost("host-a")).toBe(false);
+  });
+
+  it("refuses pairStatus fallback when setActiveAccount fails on login and never starts previous user's host", async () => {
+    const userB = { id: "user-b", username: "bob", display_name: "Bob", role: "user" as const, last_seen_at: null };
+    const srv = "http://127.0.0.1:18080";
+    await saveSession({ user: userB, access_token: "jwt-b", refresh_token: "ref-b", access_expires_in: 900 });
+    setState({ me: userB });
+    setLocalAcpHostId("host-stale-b", userB.id);
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "host_set_active_account") {
+        throw new Error("active account sync rejected");
+      }
+      if (cmd === "acp_host_pair_status") {
+        // Simulates old User A's paired host still present on the same server
+        return { paired: true, host_id: "host-old-user-a", server_url: srv, host_name: "A-PC", online: false };
+      }
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_set_cloud_control") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      return undefined;
+    });
+
+    await startAcpHost(srv, userB.id);
+    expect(invokeMock).toHaveBeenCalledWith("host_set_active_account", {
+      serverUrl: srv,
+      accountUserId: "user-b",
+      accessToken: "jwt-b",
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("acp_host_pair_status", undefined);
+    expect(invokeMock).not.toHaveBeenCalledWith("acp_host_start_embedded", undefined);
+    expect(invokeMock).not.toHaveBeenCalledWith("host_list_pending_replies", { conversationId: null });
+    expect(getLocalAcpHostId()).toBeNull();
+    expect(isLocalAcpHost("host-old-user-a")).toBe(false);
+    expect(isLocalAcpHost("host-stale-b")).toBe(false);
+
+    // Toggling cloud control while active account is unconfirmed must not start old host either
+    await setCloudControlEnabled(true);
+    expect(invokeMock).not.toHaveBeenCalledWith("acp_host_start_embedded", undefined);
+  });
+
+  it("discards stale hydrateLocalHostState responses after stopAcpHost or newer hydrate within the same session", async () => {
+    const userA = { id: "user-a", username: "alice", display_name: "Alice", role: "user" as const, last_seen_at: null };
+    const srv = "http://127.0.0.1:18080";
+    await saveSession({ user: userA, access_token: "jwt-a", refresh_token: "ref-a", access_expires_in: 900 });
+    setState({ me: userA });
+    setLocalAcpHostId("host-a", userA.id);
+
+    let resolveFirstHydrate!: (rows: unknown[]) => void;
+    let hydrateCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "host_list_pending_replies") {
+        hydrateCalls++;
+        if (hydrateCalls === 1) {
+          return new Promise((resolve) => { resolveFirstHydrate = resolve; });
+        }
+        return [];
+      }
+      return undefined;
+    });
+
+    // Stale first hydrate resolves AFTER a newer hydrate finished -> newer result wins
+    const slowHydrate = hydrateLocalHostState();
+    const freshHydrate = hydrateLocalHostState();
+    await freshHydrate;
+    resolveFirstHydrate([{
+      id: "stale-r1", conversation_id: "c1", source_client_msg_id: "cm1", reply_client_msg_id: "rc1",
+      content: "stale", subagent_refs: [], status: "ready", attempts: 0,
+      created_at: "2026-12-30T00:00:00Z", updated_at: "2026-12-30T00:00:00Z",
+    }]);
+    await slowHydrate;
+    expect(getState().localPendingReplies).toEqual({});
+
+    // In-flight hydrate resolves AFTER stopAcpHost() (even before session() bumps) -> must be ignored
+    let resolveBeforeLogout!: (rows: unknown[]) => void;
+    let markInvoked!: () => void;
+    const invoked = new Promise<void>((resolve) => { markInvoked = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "host_list_pending_replies") {
+        markInvoked();
+        return new Promise((resolve) => { resolveBeforeLogout = resolve; });
+      }
+      return undefined;
+    });
+    const pendingBeforeStop = hydrateLocalHostState();
+    await invoked;
+    const stopDone = stopAcpHost({ keepPaired: true });
+    resolveBeforeLogout([{
+      id: "leaked-r2", conversation_id: "c2", source_client_msg_id: "cm2", reply_client_msg_id: "rc2",
+      content: "must not leak", subagent_refs: [], status: "ready", attempts: 0,
+      created_at: "2026-12-30T00:00:00Z", updated_at: "2026-12-30T00:00:00Z",
+    }]);
+    await Promise.all([pendingBeforeStop, stopDone]);
+    expect(getState().localPendingReplies).toEqual({});
+    expect(getLocalAcpHostId()).toBeNull();
   });
 });

@@ -5,6 +5,9 @@ use host_runtime::auth::HostCallbacks;
 use host_runtime::chrono::Utc;
 use host_runtime::daemon::{HostRuntime, HostRuntimeOptions, PairStatus};
 use host_runtime::llm_provider::DirectApiModelsResult;
+use host_runtime::personal_agent::{
+    normalize_server_url, LocalAccountScope, PersonalAgentLocalSettingsPatch,
+};
 use host_runtime::store::{
     LocalPolicy, PendingReply, QuotedMessagePreview, Schedule, StagedAttachment,
     SupervisorConfigCasResult, SupervisorLocalConfig,
@@ -12,7 +15,7 @@ use host_runtime::store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 pub fn maybe_run_cli() -> bool {
@@ -71,8 +74,12 @@ impl AcpHostState {
     }
 
     fn rt(&self) -> &HostRuntime {
-        self.runtime
-            .get_or_init(|| HostRuntime::with_options(HostRuntimeOptions::default()))
+        self.runtime.get_or_init(|| {
+            HostRuntime::with_options(HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            })
+        })
     }
 
     pub fn bind_app(&self, app: &AppHandle) -> &HostRuntime {
@@ -111,6 +118,181 @@ impl AcpHostState {
             });
         }
     }
+
+    pub async fn set_active_account_verified(
+        &self,
+        app: &AppHandle,
+        account: Option<(&str, &str)>,
+        access_token: Option<&str>,
+    ) -> Result<PairStatus, String> {
+        let scope = match account {
+            Some((server_url, user_id)) => Some(LocalAccountScope::new(server_url, user_id)?),
+            None => None,
+        };
+        if scope.is_none() && self.runtime.get().is_none() {
+            return Ok(PairStatus::default());
+        }
+        let provided = access_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        #[cfg(target_os = "windows")]
+        let resolved_token = match (&scope, provided) {
+            (_, Some(tok)) => Some(tok),
+            (Some(acc), None) => match app.try_state::<crate::native_core::Core>() {
+                Some(core) => core.access_token_for(&acc.server_url, &acc.user_id).await,
+                None => None,
+            },
+            (None, None) => None,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let resolved_token = provided;
+        self.bind_app(app)
+            .set_active_account_verified(scope, resolved_token.as_deref())
+            .await
+    }
+
+    pub fn clear_active_account(&self) {
+        if let Some(rt) = self.runtime.get() {
+            let _ = rt.set_active_account(None);
+        }
+    }
+
+    pub fn current_paired_host_id(&self, server_url: &str, user_id: &str) -> Option<Uuid> {
+        let rt = self.runtime.get()?;
+        let active = rt.active_account()?;
+        let norm_server = normalize_server_url(server_url);
+        if active.server_url != norm_server || active.user_id != user_id.trim() {
+            return None;
+        }
+        let auth = rt.current_auth()?;
+        if !auth.paired() || normalize_server_url(&auth.server_url) != norm_server {
+            return None;
+        }
+        if let Some(ref auth_uid) = auth.account_user_id {
+            if auth_uid != &active.user_id {
+                return None;
+            }
+        }
+        auth.host_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+    }
+}
+
+fn binding_http_client(server_url: &str) -> Result<reqwest::Client, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10));
+    if url::Url::parse(server_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false)
+    {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败：{e}"))
+}
+
+async fn bind_machine_on_server(
+    rt: &HostRuntime,
+    install_id: Uuid,
+    account: &crate::local_mcp::Account,
+    machine_id: Uuid,
+    access_token: &str,
+) -> Result<(Uuid, Value), String> {
+    let access_token = access_token.trim();
+    if access_token.is_empty() {
+        return Err("缺少当前登录用户凭据".into());
+    }
+    rt.verify_desktop_session_access()?;
+    let auth = rt
+        .current_auth()
+        .filter(|a| a.paired())
+        .ok_or_else(|| "宿主机尚未配对，无法绑定机器通知身份".to_string())?;
+    let host_id_str = auth
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "宿主机缺少 host_id".to_string())?;
+    let host_id = Uuid::parse_str(host_id_str).map_err(|_| "宿主机 host_id 格式无效".to_string())?;
+    let host_token = auth
+        .host_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("chost_"))
+        .ok_or_else(|| "宿主机缺少有效配对凭据".to_string())?;
+    let server_url = normalize_server_url(&account.server_url);
+    if normalize_server_url(&auth.server_url) != server_url {
+        return Err("当前已配对宿主的服务器与登录账号不一致".into());
+    }
+    let expected_uid = account.user_id.to_string();
+    if let Some(active) = rt.active_account() {
+        if active.user_id != expected_uid || active.server_url != server_url {
+            return Err("当前宿主机登录账号与机器通知账号不一致".into());
+        }
+    }
+    if let Some(ref auth_uid) = auth.account_user_id {
+        if auth_uid != &expected_uid {
+            return Err("当前已配对宿主的归属账号与登录账号不一致".into());
+        }
+    }
+
+    let client = binding_http_client(&server_url)?;
+    let resp = client
+        .put(format!("{server_url}/v1/personal-agent/hosts/{host_id}/binding"))
+        .bearer_auth(access_token)
+        .json(&json!({
+            "machine_id": machine_id,
+            "host_token": host_token,
+            "install_id": install_id,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("绑定宿主请求失败：{e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": format!("服务端返回状态 {status}") }));
+    if !status.is_success() {
+        let msg = body["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("宿主归属绑定被服务端拒绝");
+        return Err(format!("{msg} ({status})"));
+    }
+    Ok((host_id, body))
+}
+
+async fn unbind_machine_on_server(
+    server_url: &str,
+    host_id: Uuid,
+    access_token: &str,
+) -> Result<(), String> {
+    let access_token = access_token.trim();
+    if access_token.is_empty() {
+        return Ok(());
+    }
+    let server_url = normalize_server_url(server_url);
+    let client = binding_http_client(&server_url)?;
+    let resp = client
+        .delete(format!("{server_url}/v1/personal-agent/hosts/{host_id}/binding"))
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("解绑宿主请求失败：{e}"))?;
+    if !resp.status().is_success() && resp.status().as_u16() != 404 {
+        return Err(format!("解绑宿主失败 ({})", resp.status()));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -130,11 +312,16 @@ pub async fn acp_host_pair_local(
     host_token: String,
     access_token: Option<String>,
     host_name: Option<String>,
+    account_user_id: Option<String>,
 ) -> Result<PairStatus, String> {
     let _ = access_token;
-    state
-        .bind_app(&app)
-        .pair_local(&server_url, &host_id, &host_token, host_name.as_deref())
+    state.bind_app(&app).pair_local_for_account(
+        &server_url,
+        &host_id,
+        &host_token,
+        host_name.as_deref(),
+        account_user_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -143,8 +330,133 @@ pub async fn acp_host_unpair_local(
     state: State<'_, AcpHostState>,
 ) -> Result<PairStatus, String> {
     let rt = state.bind_app(&app);
+    let old_host_id = rt
+        .status()
+        .host_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
     rt.unpair()?;
+    if let Some(mcp) = app.try_state::<crate::local_mcp::McpService>() {
+        let _ = mcp.clear_host_id_for_active(old_host_id);
+    }
     Ok(rt.pair_status())
+}
+
+#[tauri::command]
+pub async fn host_set_active_account(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    server_url: Option<String>,
+    account_user_id: Option<String>,
+    access_token: Option<String>,
+) -> Result<PairStatus, String> {
+    match (
+        server_url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        account_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(url), Some(uid)) => {
+            state
+                .set_active_account_verified(&app, Some((url, uid)), access_token.as_deref())
+                .await
+        }
+        (None, None) => {
+            state
+                .set_active_account_verified(&app, None, None)
+                .await
+        }
+        _ => Err("server_url 和 account_user_id 必须同时提供或同时为空".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn host_get_personal_agent_settings(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    server_url: Option<String>,
+    account_user_id: Option<String>,
+) -> Result<Value, String> {
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    let scope =
+        rt.resolve_personal_agent_scope(server_url.as_deref(), account_user_id.as_deref())?;
+    let settings = rt.get_personal_agent_settings(&scope)?;
+    Ok(settings.capabilities_payload(&scope.host_id, &scope.account_user_id))
+}
+
+#[tauri::command]
+pub async fn host_update_personal_agent_settings(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    patch: PersonalAgentLocalSettingsPatch,
+    server_url: Option<String>,
+    account_user_id: Option<String>,
+) -> Result<Value, String> {
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    let scope =
+        rt.resolve_personal_agent_scope(server_url.as_deref(), account_user_id.as_deref())?;
+    let saved = rt.update_personal_agent_settings(&scope, patch)?;
+    Ok(saved.capabilities_payload(&scope.host_id, &scope.account_user_id))
+}
+
+#[tauri::command]
+pub async fn host_bind_personal_agent_machine(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    mcp: State<'_, crate::local_mcp::McpService>,
+    access_token: String,
+    machine_id: Option<Uuid>,
+) -> Result<Value, String> {
+    let (account, active_machine_id, _) = mcp.active_binding_snapshot()?;
+    if let Some(req_id) = machine_id {
+        if req_id != active_machine_id {
+            return Err("目标 machine_id 与当前登录账号绑定的机器不一致".into());
+        }
+    }
+    let rt = state.bind_app(&app);
+    let res = bind_machine_on_server(
+        rt,
+        rt.install_id(),
+        &account,
+        active_machine_id,
+        &access_token,
+    )
+    .await;
+    match res {
+        Ok((host_id, binding_view)) => {
+            let _ = mcp.set_binding_host_id(&account, active_machine_id, Some(host_id))?;
+            Ok(binding_view)
+        }
+        Err(err) => {
+            let _ = mcp.set_binding_host_id(&account, active_machine_id, None);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn host_unbind_personal_agent_machine(
+    app: AppHandle,
+    state: State<'_, AcpHostState>,
+    mcp: State<'_, crate::local_mcp::McpService>,
+    access_token: Option<String>,
+) -> Result<Value, String> {
+    let (account, machine_id, bound_host_id) = mcp.active_binding_snapshot()?;
+    let target_host_id = bound_host_id.or_else(|| {
+        state.current_paired_host_id(&account.server_url, &account.user_id.to_string())
+    });
+    if let (Some(hid), Some(tok)) = (target_host_id, access_token.as_deref()) {
+        unbind_machine_on_server(&account.server_url, hid, tok).await?;
+    }
+    let view = mcp.set_binding_host_id(&account, machine_id, None)?;
+    let _ = app;
+    Ok(json!({
+        "unbound_host_id": target_host_id,
+        "binding": view["binding"],
+    }))
 }
 
 #[tauri::command]
@@ -153,6 +465,7 @@ pub async fn acp_host_start_embedded(
     state: State<'_, AcpHostState>,
 ) -> Result<PairStatus, String> {
     let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
     rt.start_embedded()?;
     Ok(rt.pair_status())
 }
@@ -173,16 +486,17 @@ pub async fn acp_host_info(
     app: AppHandle,
     state: State<'_, AcpHostState>,
 ) -> Result<Value, String> {
-    let st = state.bind_app(&app).status();
+    let rt = state.bind_app(&app);
+    let st = rt.status();
     let default_name = host_runtime::default_host_name();
     Ok(json!({
         "host_id": st.host_id,
-        "install_id": host_runtime::install_id().to_string(),
+        "install_id": rt.install_id().to_string(),
         "name": st.host_name.unwrap_or_else(|| default_name.clone()),
         "default_name": default_name,
         "os": host_runtime::host_os_label(),
         "roots": host_runtime::dirs::roots(),
-        "data_dir": host_runtime::host_data_dir().to_string_lossy(),
+        "data_dir": rt.data_dir.to_string_lossy(),
     }))
 }
 
@@ -202,7 +516,11 @@ pub async fn acp_host_set_cloud_control(
     state: State<'_, AcpHostState>,
     enabled: bool,
 ) -> Result<LocalPolicyView, String> {
-    let p = state.bind_app(&app).set_cloud_control(enabled)?;
+    let rt = state.bind_app(&app);
+    if rt.desktop_account_scoped() && rt.active_account().is_none() {
+        return Err("当前未登录账号，本机宿主命令已受限".into());
+    }
+    let p = rt.set_cloud_control(enabled)?;
     Ok(LocalPolicyView::from_policy(p))
 }
 
@@ -211,7 +529,9 @@ pub async fn host_get_supervisor_config(
     app: AppHandle,
     state: State<'_, AcpHostState>,
 ) -> Result<SupervisorLocalConfig, String> {
-    state.bind_app(&app).store.config()
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.store.config()
 }
 
 #[tauri::command]
@@ -220,7 +540,9 @@ pub async fn host_set_supervisor_config(
     state: State<'_, AcpHostState>,
     config: SupervisorLocalConfig,
 ) -> Result<SupervisorLocalConfig, String> {
-    state.bind_app(&app).store.set_config(config)
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.store.set_config(config)
 }
 
 #[tauri::command]
@@ -230,10 +552,9 @@ pub async fn host_compare_and_swap_supervisor_config(
     expected_version: Option<u64>,
     config: SupervisorLocalConfig,
 ) -> Result<SupervisorConfigCasResult, String> {
-    state
-        .bind_app(&app)
-        .store
-        .compare_and_swap_config(expected_version, config)
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.store.compare_and_swap_config(expected_version, config)
 }
 
 #[tauri::command]
@@ -243,7 +564,9 @@ pub async fn host_list_direct_api_models(
     api_base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<DirectApiModelsResult, String> {
-    let mut cfg = state.bind_app(&app).store.config()?;
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    let mut cfg = rt.store.config()?;
     if let Some(url) = api_base_url {
         cfg.api_base_url = url;
     }
@@ -259,10 +582,9 @@ pub async fn host_list_schedules(
     state: State<'_, AcpHostState>,
     conversation_id: Option<String>,
 ) -> Result<Vec<Schedule>, String> {
-    state
-        .bind_app(&app)
-        .store
-        .list_schedules(conversation_id.as_deref())
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.store.list_schedules(conversation_id.as_deref())
 }
 
 #[derive(Deserialize)]
@@ -287,6 +609,7 @@ pub async fn host_upsert_schedule(
     schedule: UpsertSchedulePayload,
 ) -> Result<Schedule, String> {
     let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
     let now = Utc::now();
     let next_run = schedule
         .next_run_at
@@ -338,7 +661,9 @@ pub async fn host_delete_schedule(
     state: State<'_, AcpHostState>,
     id: String,
 ) -> Result<bool, String> {
-    state.bind_app(&app).store.delete_schedule(&id)
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.store.delete_schedule(&id)
 }
 
 #[tauri::command]
@@ -380,9 +705,9 @@ pub async fn host_supervisor_discard_local(
     state: State<'_, AcpHostState>,
     client_msg_id: String,
 ) -> Result<(), String> {
-    state
-        .bind_app(&app)
-        .discard_local_supervisor_message(&client_msg_id)
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.discard_local_supervisor_message(&client_msg_id)
 }
 
 #[tauri::command]
@@ -393,12 +718,12 @@ pub async fn host_stage_local_attachment(
     mime: Option<String>,
     data_base64: String,
 ) -> Result<StagedAttachment, String> {
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.trim())
         .map_err(|e| format!("base64 解码失败：{e}"))?;
-    state
-        .bind_app(&app)
-        .stage_local_attachment(&file_name, mime.as_deref(), &bytes)
+    rt.stage_local_attachment(&file_name, mime.as_deref(), &bytes)
 }
 
 #[tauri::command]
@@ -407,9 +732,9 @@ pub async fn host_read_staged_attachment(
     state: State<'_, AcpHostState>,
     local_path: String,
 ) -> Result<String, String> {
-    let bytes = state
-        .bind_app(&app)
-        .read_staged_attachment(&local_path)?;
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    let bytes = rt.read_staged_attachment(&local_path)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
@@ -421,7 +746,9 @@ pub async fn host_cancel_brain_run(
     conversation_id: Option<String>,
     reason: Option<String>,
 ) -> Result<Value, String> {
-    state.bind_app(&app).engine.cancel_brain_run(
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    rt.engine.cancel_brain_run(
         run_id.as_deref(),
         conversation_id.as_deref(),
         reason.as_deref(),
@@ -436,6 +763,7 @@ pub async fn host_list_brain_runs(
     limit: Option<usize>,
 ) -> Result<Vec<Value>, String> {
     let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
     let runs = rt
         .store
         .list_brain_runs(conversation_id.as_deref(), limit.unwrap_or(20).clamp(1, 100))?;
@@ -457,8 +785,9 @@ pub async fn host_list_pending_replies(
     state: State<'_, AcpHostState>,
     conversation_id: Option<String>,
 ) -> Result<Vec<PendingReply>, String> {
-    let mut rows = state
-        .bind_app(&app)
+    let rt = state.bind_app(&app);
+    rt.verify_desktop_session_access()?;
+    let mut rows = rt
         .store
         .list_pending_replies_for_conversation(conversation_id.as_deref())?;
     rows.retain(|r| r.status != "synced");
@@ -479,7 +808,11 @@ mod tests {
     #[test]
     fn all_host_tauri_commands_are_async() {
         #[allow(unreachable_code)]
-        fn _check(app: AppHandle, state: State<'_, AcpHostState>) {
+        fn _check(
+            app: AppHandle,
+            state: State<'_, AcpHostState>,
+            mcp: State<'_, crate::local_mcp::McpService>,
+        ) {
             assert_is_future(acp_host_pair_status(app.clone(), state.clone()));
             assert_is_future(acp_host_pair_local(
                 app.clone(),
@@ -489,8 +822,42 @@ mod tests {
                 String::new(),
                 None,
                 None,
+                None,
             ));
             assert_is_future(acp_host_unpair_local(app.clone(), state.clone()));
+            assert_is_future(host_set_active_account(
+                app.clone(),
+                state.clone(),
+                None,
+                None,
+                None,
+            ));
+            assert_is_future(host_get_personal_agent_settings(
+                app.clone(),
+                state.clone(),
+                None,
+                None,
+            ));
+            assert_is_future(host_update_personal_agent_settings(
+                app.clone(),
+                state.clone(),
+                PersonalAgentLocalSettingsPatch::default(),
+                None,
+                None,
+            ));
+            assert_is_future(host_bind_personal_agent_machine(
+                app.clone(),
+                state.clone(),
+                mcp.clone(),
+                String::new(),
+                None,
+            ));
+            assert_is_future(host_unbind_personal_agent_machine(
+                app.clone(),
+                state.clone(),
+                mcp,
+                None,
+            ));
             assert_is_future(acp_host_start_embedded(app.clone(), state.clone()));
             assert_is_future(acp_host_stop(state.clone(), None));
             assert_is_future(acp_host_info(app.clone(), state.clone()));
@@ -594,5 +961,236 @@ mod tests {
         rt.ensure_background_loop();
         rt.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn desktop_account_switch_isolation_project_dedupe_and_binding_roundtrip() {
+        use axum::{extract::Path, http::HeaderMap, routing::put, Json, Router};
+        use host_runtime::personal_agent::{
+            HarnessTogglePatch, PersonalAgentProject,
+        };
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let calls_srv = calls.clone();
+        let expected_host_id = Uuid::new_v4();
+        let expected_install_id = Uuid::new_v4();
+        let machine_id = Uuid::new_v4();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/personal-agent/hosts/{host_id}/binding",
+            put({
+                let calls = calls_srv.clone();
+                move |Path(hid): Path<Uuid>, headers: HeaderMap, Json(body): Json<Value>| {
+                    let calls = calls.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer user-jwt-a");
+                        assert_eq!(hid, expected_host_id);
+                        assert_eq!(body["host_token"], "chost_desktop_pair_secret");
+                        assert_eq!(body["install_id"], json!(expected_install_id));
+                        assert_eq!(body["machine_id"], json!(machine_id));
+                        calls.lock().unwrap().push(("bind".into(), body));
+                        Json(json!({
+                            "host_id": hid,
+                            "machine_id": machine_id,
+                            "machine_name": "Office",
+                            "my_role": "owner",
+                            "bound_at": "2026-12-30T08:00:00Z"
+                        }))
+                    }
+                }
+            })
+            .delete({
+                let calls = calls_srv.clone();
+                move |Path(hid): Path<Uuid>, headers: HeaderMap| {
+                    let calls = calls.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer user-jwt-a");
+                        calls.lock().unwrap().push(("unbind".into(), json!({ "host_id": hid })));
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().join("host"), HostRuntimeOptions::default())
+            .unwrap();
+        rt.set_cloud_control(false).unwrap(); // prevent background WS reconnect attempts in unit test
+
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let acc_a = crate::local_mcp::Account {
+            server_url: base.clone(),
+            user_id: user_a,
+        };
+
+        // 1. Account A pairs host and binds machine on server via actual helper
+        let st_a = rt
+            .pair_local_for_account(
+                &base,
+                &expected_host_id.to_string(),
+                "chost_desktop_pair_secret",
+                Some("Office"),
+                Some(&user_a.to_string()),
+            )
+            .unwrap();
+        assert!(st_a.paired);
+        let (bound_hid, view) =
+            bind_machine_on_server(&rt, expected_install_id, &acc_a, machine_id, "user-jwt-a")
+                .await
+                .unwrap();
+        assert_eq!(bound_hid, expected_host_id);
+        assert_eq!(view["machine_id"], json!(machine_id));
+        assert!(!view.to_string().contains("chost_"));
+
+        // 2. Local settings save handles first-harness local_tools opt-in & many-to-many project dedupe
+        let scope_a = rt.resolve_personal_agent_scope(None, None).unwrap();
+        let saved = rt
+            .update_personal_agent_settings(
+                &scope_a,
+                PersonalAgentLocalSettingsPatch {
+                    enable_local_tools_on_first_harness: Some(true),
+                    harnesses: Some(vec![HarnessTogglePatch {
+                        id: "antigravity".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    }]),
+                    projects: Some(vec![
+                        PersonalAgentProject {
+                            id: String::new(),
+                            name: "AG Project 1".into(),
+                            aliases: vec!["chat".into(), "CHAT".into()],
+                            directories: vec!["C:\\work\\chat\\".into(), "c:/work/chat".into()],
+                            native_harness: Some("antigravity".into()),
+                            native_project_id: Some("ag-1".into()),
+                            preferred_harness: Some("antigravity".into()),
+                            source: "discovered".into(),
+                        },
+                        PersonalAgentProject {
+                            id: String::new(),
+                            name: "AG Project 2".into(),
+                            aliases: vec!["chat-alt".into()],
+                            directories: vec!["C:\\work\\chat".into()],
+                            native_harness: Some("antigravity".into()),
+                            native_project_id: Some("ag-2".into()),
+                            preferred_harness: None,
+                            source: "discovered".into(),
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(saved.local_tools_enabled);
+        assert_eq!(saved.projects.len(), 2, "many-to-many native projects sharing dir must both remain");
+        assert_eq!(saved.projects[0].directories.len(), 1);
+        assert_eq!(saved.projects[0].aliases, vec!["chat"]);
+
+        // 3. Switch to Account B -> isolated unpaired state; switch back to A -> restores A's pairing
+        let st_b = rt
+            .set_active_account(Some(
+                LocalAccountScope::new(&base, &user_b.to_string()).unwrap(),
+            ))
+            .unwrap();
+        assert!(!st_b.paired);
+        assert!(rt.current_auth().is_none());
+
+        let st_a2 = rt
+            .set_active_account(Some(
+                LocalAccountScope::new(&base, &user_a.to_string()).unwrap(),
+            ))
+            .unwrap();
+        assert!(st_a2.paired);
+        assert_eq!(st_a2.host_id.as_deref(), Some(expected_host_id.to_string().as_str()));
+
+        // 4. Unbind on server & logout clears active connection/auth
+        unbind_machine_on_server(&base, expected_host_id, "user-jwt-a")
+            .await
+            .unwrap();
+        let st_out = rt.set_active_account(None).unwrap();
+        assert!(!st_out.paired);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_scoped_runtime_restricts_commands_and_binding_after_account_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.path().join("host"),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let server = "http://127.0.0.1:18080";
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let host_a = Uuid::new_v4();
+
+        // Before login, desktop-scoped commands are blocked and pairing requires a logged-in account
+        assert!(rt.verify_desktop_session_access().is_err());
+        assert!(rt
+            .pair_local_for_account(server, &host_a.to_string(), "chost_a", Some("A"), None)
+            .is_err());
+
+        // Account A logs in and pairs -> access granted
+        rt.pair_local_for_account(
+            server,
+            &host_a.to_string(),
+            "chost_a",
+            Some("A"),
+            Some(&user_a.to_string()),
+        )
+        .unwrap();
+        assert!(rt.verify_desktop_session_access().is_ok());
+
+        // Mismatched account_user_id in bind_machine_on_server is rejected before any network call
+        let acc_b = crate::local_mcp::Account {
+            server_url: server.into(),
+            user_id: user_b,
+        };
+        let mismatch = bind_machine_on_server(&rt, rt.install_id(), &acc_b, Uuid::new_v4(), "jwt-b")
+            .await
+            .unwrap_err();
+        assert!(mismatch.contains("不一致"), "{mismatch}");
+
+        // Switching to Account B immediately restricts desktop commands & clears host_id
+        rt.set_active_account(Some(
+            LocalAccountScope::new(server, &user_b.to_string()).unwrap(),
+        ))
+        .unwrap();
+        assert!(rt.status().host_id.is_none());
+        assert!(rt.verify_desktop_session_access().is_err());
+
+        // AcpHostState::current_paired_host_id checks both server and user_id
+        let state = AcpHostState::new();
+        let _ = state.runtime.set(rt.clone());
+        assert!(state
+            .current_paired_host_id(server, &user_a.to_string())
+            .is_none());
+        rt.set_active_account(Some(
+            LocalAccountScope::new(server, &user_a.to_string()).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            state.current_paired_host_id(server, &user_a.to_string()),
+            Some(host_a)
+        );
+        assert!(state
+            .current_paired_host_id(server, &user_b.to_string())
+            .is_none());
+
+        rt.shutdown_all().await;
     }
 }

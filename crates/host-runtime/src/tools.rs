@@ -32,6 +32,50 @@ const MAX_WRITE_BYTES: usize = 512 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 32 * 1024;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 60;
 const MAX_CMD_TIMEOUT_SECS: u64 = 300;
+const SCRUBBED_HOST_ENV_KEYS: &[&str] = &[
+    "DATABASE_URL",
+    "JWT_SECRET",
+    "AGENT_MASTER_KEY",
+    "AGENT_SERVICE_TOKEN",
+    "AGENT_INTERNAL_BIND",
+    "CHAT_HOST_DATA_DIR",
+    "CHAT_SUPERVISOR_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+];
+const BLOCKED_CREDENTIAL_FILENAMES: &[&str] = &[
+    "host-auth.json",
+    "local-mcp.json",
+    "host-runtime.db",
+    "host-runtime.db-wal",
+    "host-runtime.db-shm",
+    "host-runtime.lock",
+];
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LocalToolPolicy {
+    pub authorized_roots: Option<Vec<PathBuf>>,
+    pub scrub_host_env: bool,
+    pub blocked_dirs: Vec<PathBuf>,
+}
+
+fn is_blocked_path(p: &Path, policy: &LocalToolPolicy) -> bool {
+    if crate::dirs::is_sensitive_path(p) {
+        return true;
+    }
+    if p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| BLOCKED_CREDENTIAL_FILENAMES.contains(&name.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    policy.blocked_dirs.iter().any(|dir| p.starts_with(dir))
+}
+
+fn coded_err(status: u16, code: &str, message: impl Into<String>) -> (u16, Value) {
+    (status, json!({ "code": code, "error": message.into() }))
+}
 
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "post_message",
@@ -590,149 +634,17 @@ impl LocalToolExecutor {
 
     fn tool_list_dir(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
-        let root = if raw_path.is_empty() {
-            ::dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-        } else {
-            crate::dirs::expand_tilde(raw_path)
-        };
-        let canon = root
-            .canonicalize()
-            .map_err(|e| (400, json!({ "error": format!("目录不存在或无法访问：{e}") })))?;
-        if crate::dirs::is_sensitive_path(&canon) {
-            return Err((403, json!({ "error": "拒绝访问敏感路径" })));
-        }
-        if !canon.is_dir() {
-            return Err((400, json!({ "error": "目标路径不是目录" })));
-        }
-        let max_depth = args
-            .get("max_depth")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .clamp(1, 4) as usize;
-        let max_entries = args
-            .get("max_entries")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 300) as usize;
-
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        collect_dir_entries(&canon, 1, max_depth, max_entries, &mut entries, &mut truncated);
-        Ok(json!({
-            "path": crate::dirs::clean_path_str(&canon),
-            "count": entries.len(),
-            "truncated": truncated,
-            "entries": entries,
-        }))
+        exec_list_dir(&args, &LocalToolPolicy::default())
     }
 
     fn tool_read_file(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        let raw_path = args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| (400, json!({ "error": "path 不能为空" })))?;
-        let expanded = crate::dirs::expand_tilde(raw_path);
-        let canon = expanded
-            .canonicalize()
-            .map_err(|e| (400, json!({ "error": format!("文件不存在或无法访问：{e}") })))?;
-        if crate::dirs::is_sensitive_path(&canon) {
-            return Err((403, json!({ "error": "拒绝读取敏感凭证路径" })));
-        }
-        let meta = std::fs::metadata(&canon)
-            .map_err(|e| (400, json!({ "error": format!("读取文件信息失败：{e}") })))?;
-        if !meta.is_file() {
-            return Err((400, json!({ "error": "目标路径不是普通文件" })));
-        }
-        if meta.len() > 2 * 1024 * 1024 {
-            return Err((400, json!({ "error": "文件超过 2 MiB 文本读取上限，请用 run_command 分段查看" })));
-        }
-        let raw = std::fs::read_to_string(&canon)
-            .map_err(|e| (400, json!({ "error": format!("无法以 UTF-8 文本读取该文件：{e}") })))?;
-        let lines: Vec<&str> = raw.lines().collect();
-        let total_lines = lines.len();
-        let start = args
-            .get("start_line")
-            .and_then(Value::as_u64)
-            .map(|n| n.max(1) as usize)
-            .unwrap_or(1);
-        let end = args
-            .get("end_line")
-            .and_then(Value::as_u64)
-            .map(|n| (n as usize).min(total_lines.max(1)))
-            .unwrap_or(total_lines);
-
-        let selected = if total_lines == 0 || start > total_lines || end < start {
-            String::new()
-        } else {
-            lines[(start - 1)..end.min(total_lines)].join("\n")
-        };
-        let (content, truncated) = truncate_utf8(&selected, MAX_READ_BYTES);
-        Ok(json!({
-            "path": crate::dirs::clean_path_str(&canon),
-            "total_lines": total_lines,
-            "start_line": start,
-            "end_line": end.min(total_lines),
-            "truncated": truncated,
-            "content": content,
-        }))
+        exec_read_file(&args, &LocalToolPolicy::default())
     }
 
     fn tool_write_file(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        let raw_path = args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| (400, json!({ "error": "path 不能为空" })))?;
-        let content = args
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or_else(|| (400, json!({ "error": "content 必须为字符串" })))?;
-        if content.len() > MAX_WRITE_BYTES {
-            return Err((
-                400,
-                json!({ "error": format!("写入内容超过 {} KiB 上限", MAX_WRITE_BYTES / 1024) }),
-            ));
-        }
-        let target = crate::dirs::expand_tilde(raw_path);
-        if crate::dirs::is_sensitive_path(&target) {
-            return Err((403, json!({ "error": "拒绝写入敏感路径" })));
-        }
-        let create_dirs = args
-            .get("create_dirs")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if let Some(parent) = target.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                if create_dirs {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| (500, json!({ "error": format!("创建目录失败：{e}") })))?;
-                } else {
-                    return Err((400, json!({ "error": "父目录不存在" })));
-                }
-            }
-            if let Ok(canon_parent) = parent.canonicalize() {
-                if crate::dirs::is_sensitive_path(&canon_parent) {
-                    return Err((403, json!({ "error": "拒绝写入敏感目录" })));
-                }
-            }
-        }
-        std::fs::write(&target, content.as_bytes())
-            .map_err(|e| (500, json!({ "error": format!("写入文件失败：{e}") })))?;
-        let final_path = target
-            .canonicalize()
-            .map(|p| crate::dirs::clean_path_str(&p))
-            .unwrap_or_else(|_| target.to_string_lossy().into_owned());
-        Ok(json!({
-            "ok": true,
-            "path": final_path,
-            "bytes_written": content.len(),
-        }))
+        exec_write_file(&args, &LocalToolPolicy::default())
     }
 
     async fn tool_run_command(
@@ -741,92 +653,415 @@ impl LocalToolExecutor {
         args: Value,
     ) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        let command = args
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| (400, json!({ "error": "command 不能为空" })))?;
-        let cwd = match args.get("cwd").and_then(Value::as_str).map(str::trim) {
-            Some(s) if !s.is_empty() => {
-                let p = crate::dirs::expand_tilde(s);
-                let canon = p
-                    .canonicalize()
-                    .map_err(|e| (400, json!({ "error": format!("工作目录无效：{e}") })))?;
-                if !canon.is_dir() {
-                    return Err((400, json!({ "error": "cwd 不是目录" })));
-                }
-                canon
-            }
-            _ => ::dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
-        };
-        let timeout_secs = args
-            .get("timeout_secs")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
-            .clamp(1, MAX_CMD_TIMEOUT_SECS);
-
-        let mut cmd = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            #[cfg(windows)]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                c.creation_flags(CREATE_NO_WINDOW);
-            }
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-c", command]);
-            c
-        };
-
-        cmd.current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let job = ProcessJobGuard::new().ok();
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| (500, json!({ "error": format!("启动命令失败：{e}") })))?;
-        if let (Some(j), Some(pid)) = (&job, child.id()) {
-            let _ = j.assign_pid(pid);
-        }
-
-        let stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_CMD_OUTPUT_BYTES));
-        let stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_CMD_OUTPUT_BYTES));
-
-        let (timed_out, exit_code) = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            child.wait(),
-        )
-        .await
-        {
-            Ok(Ok(status)) => (false, status.code()),
-            Ok(Err(e)) => {
-                return Err((500, json!({ "error": format!("等待命令退出失败：{e}") })));
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                drop(job);
-                (true, None)
-            }
-        };
-
-        let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
-        let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
-        Ok(json!({
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "cwd": crate::dirs::clean_path_str(&cwd),
-            "stdout": stdout,
-            "stdout_truncated": stdout_truncated,
-            "stderr": stderr,
-            "stderr_truncated": stderr_truncated,
-        }))
+        exec_run_command(&args, &LocalToolPolicy::default()).await
     }
+}
+
+pub(crate) fn exec_list_dir(args: &Value, policy: &LocalToolPolicy) -> Result<Value, (u16, Value)> {
+    let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+    let root = if raw_path.is_empty() {
+        if let Some(ref roots) = policy.authorized_roots {
+            if roots.is_empty() {
+                return Err(coded_err(403, "no_authorized_directories", "尚未配置已授权目录"));
+            }
+            if roots.len() > 1 {
+                let entries: Vec<Value> = roots
+                    .iter()
+                    .map(|p| {
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| crate::dirs::clean_path_str(p));
+                        json!({
+                            "name": name,
+                            "path": crate::dirs::clean_path_str(p),
+                            "kind": "dir",
+                            "size": 0,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "path": "",
+                    "count": entries.len(),
+                    "truncated": false,
+                    "entries": entries,
+                }));
+            }
+            roots[0].clone()
+        } else {
+            ::dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+        }
+    } else {
+        crate::dirs::expand_tilde(raw_path)
+    };
+    let canon = root
+        .canonicalize()
+        .map_err(|e| (400, json!({ "error": format!("目录不存在或无法访问：{e}") })))?;
+    if is_blocked_path(&canon, policy) {
+        return Err(coded_err(403, "sensitive_path", "拒绝访问敏感路径"));
+    }
+    if let Some(ref roots) = policy.authorized_roots {
+        if roots.is_empty() {
+            return Err(coded_err(403, "no_authorized_directories", "尚未配置已授权目录"));
+        }
+        if !crate::personal_agent::is_within_roots(&canon, roots) {
+            return Err(coded_err(
+                403,
+                "path_outside_authorized_dirs",
+                "目标目录脱离已授权目录范围",
+            ));
+        }
+    }
+    if !canon.is_dir() {
+        return Err((400, json!({ "error": "目标路径不是目录" })));
+    }
+    let max_depth = args
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 4) as usize;
+    let max_entries = args
+        .get("max_entries")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 300) as usize;
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    collect_dir_entries(
+        &canon,
+        1,
+        max_depth,
+        max_entries,
+        policy,
+        &mut entries,
+        &mut truncated,
+    );
+    Ok(json!({
+        "path": crate::dirs::clean_path_str(&canon),
+        "count": entries.len(),
+        "truncated": truncated,
+        "entries": entries,
+    }))
+}
+
+pub(crate) fn exec_read_file(args: &Value, policy: &LocalToolPolicy) -> Result<Value, (u16, Value)> {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, json!({ "error": "path 不能为空" })))?;
+    let expanded = crate::dirs::expand_tilde(raw_path);
+    if is_blocked_path(&expanded, policy) {
+        return Err(coded_err(403, "sensitive_path", "拒绝读取敏感凭证路径"));
+    }
+    let canon = expanded
+        .canonicalize()
+        .map_err(|e| (400, json!({ "error": format!("文件不存在或无法访问：{e}") })))?;
+    if is_blocked_path(&canon, policy) {
+        return Err(coded_err(403, "sensitive_path", "拒绝读取敏感凭证路径"));
+    }
+    if let Some(ref roots) = policy.authorized_roots {
+        if roots.is_empty() {
+            return Err(coded_err(403, "no_authorized_directories", "尚未配置已授权目录"));
+        }
+        if !crate::personal_agent::is_within_roots(&canon, roots) {
+            return Err(coded_err(
+                403,
+                "path_outside_authorized_dirs",
+                "目标文件脱离已授权目录范围",
+            ));
+        }
+    }
+    let meta = std::fs::metadata(&canon)
+        .map_err(|e| (400, json!({ "error": format!("读取文件信息失败：{e}") })))?;
+    if !meta.is_file() {
+        return Err((400, json!({ "error": "目标路径不是普通文件" })));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err((
+            400,
+            json!({ "error": "文件超过 2 MiB 文本读取上限，请用 run_command 分段查看" }),
+        ));
+    }
+    let raw = std::fs::read_to_string(&canon)
+        .map_err(|e| (400, json!({ "error": format!("无法以 UTF-8 文本读取该文件：{e}") })))?;
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+    let start = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(1);
+    let end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).min(total_lines.max(1)))
+        .unwrap_or(total_lines);
+
+    let selected = if total_lines == 0 || start > total_lines || end < start {
+        String::new()
+    } else {
+        lines[(start - 1)..end.min(total_lines)].join("\n")
+    };
+    let (content, truncated) = truncate_utf8(&selected, MAX_READ_BYTES);
+    Ok(json!({
+        "path": crate::dirs::clean_path_str(&canon),
+        "total_lines": total_lines,
+        "start_line": start,
+        "end_line": end.min(total_lines),
+        "truncated": truncated,
+        "content": content,
+    }))
+}
+
+pub(crate) fn exec_write_file(args: &Value, policy: &LocalToolPolicy) -> Result<Value, (u16, Value)> {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, json!({ "error": "path 不能为空" })))?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (400, json!({ "error": "content 必须为字符串" })))?;
+    if content.len() > MAX_WRITE_BYTES {
+        return Err((
+            400,
+            json!({ "error": format!("写入内容超过 {} KiB 上限", MAX_WRITE_BYTES / 1024) }),
+        ));
+    }
+    let target = crate::dirs::expand_tilde(raw_path);
+    if is_blocked_path(&target, policy) {
+        return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+    }
+    if let Some(ref roots) = policy.authorized_roots {
+        if roots.is_empty() {
+            return Err(coded_err(403, "no_authorized_directories", "尚未配置已授权目录"));
+        }
+        let resolved = crate::personal_agent::resolve_nonexistent_path_within_roots(&target, roots)
+            .map_err(|e| coded_err(403, "path_outside_authorized_dirs", e))?;
+        if is_blocked_path(&resolved, policy) {
+            return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+        }
+    }
+    let create_dirs = args
+        .get("create_dirs")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            if create_dirs {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| (500, json!({ "error": format!("创建目录失败：{e}") })))?;
+            } else {
+                return Err((400, json!({ "error": "父目录不存在" })));
+            }
+        }
+        if let Ok(canon_parent) = parent.canonicalize() {
+            if is_blocked_path(&canon_parent, policy) {
+                return Err(coded_err(403, "sensitive_path", "拒绝写入敏感目录"));
+            }
+            if let Some(ref roots) = policy.authorized_roots {
+                if !crate::personal_agent::is_within_roots(&canon_parent, roots) {
+                    return Err(coded_err(
+                        403,
+                        "path_outside_authorized_dirs",
+                        "父目录脱离已授权目录范围",
+                    ));
+                }
+            }
+        }
+    }
+    if target.exists() {
+        if let Ok(canon_existing) = target.canonicalize() {
+            if is_blocked_path(&canon_existing, policy) {
+                return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+            }
+            if let Some(ref roots) = policy.authorized_roots {
+                if !crate::personal_agent::is_within_roots(&canon_existing, roots) {
+                    return Err(coded_err(
+                        403,
+                        "path_outside_authorized_dirs",
+                        "目标文件脱离已授权目录范围",
+                    ));
+                }
+            }
+        }
+    }
+    std::fs::write(&target, content.as_bytes())
+        .map_err(|e| (500, json!({ "error": format!("写入文件失败：{e}") })))?;
+    let final_path = target
+        .canonicalize()
+        .map(|p| crate::dirs::clean_path_str(&p))
+        .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+    Ok(json!({
+        "ok": true,
+        "path": final_path,
+        "bytes_written": content.len(),
+    }))
+}
+
+pub(crate) async fn exec_run_command(
+    args: &Value,
+    policy: &LocalToolPolicy,
+) -> Result<Value, (u16, Value)> {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, json!({ "error": "command 不能为空" })))?;
+    let cwd = match args.get("cwd").and_then(Value::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            let p = crate::dirs::expand_tilde(s);
+            let canon = p
+                .canonicalize()
+                .map_err(|e| (400, json!({ "error": format!("工作目录无效：{e}") })))?;
+            if !canon.is_dir() {
+                return Err((400, json!({ "error": "cwd 不是目录" })));
+            }
+            canon
+        }
+        _ => {
+            if let Some(ref roots) = policy.authorized_roots {
+                match roots.len() {
+                    0 => {
+                        return Err(coded_err(
+                            403,
+                            "no_authorized_directories",
+                            "尚未配置已授权目录",
+                        ))
+                    }
+                    1 => roots[0].clone(),
+                    _ => {
+                        return Err((
+                            400,
+                            json!({ "error": "存在多个已授权目录时必须显式指定 cwd" }),
+                        ))
+                    }
+                }
+            } else {
+                ::dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+            }
+        }
+    };
+    if is_blocked_path(&cwd, policy) {
+        return Err(coded_err(403, "sensitive_path", "拒绝在敏感目录中执行命令"));
+    }
+    if let Some(ref roots) = policy.authorized_roots {
+        if roots.is_empty() {
+            return Err(coded_err(403, "no_authorized_directories", "尚未配置已授权目录"));
+        }
+        if !crate::personal_agent::is_within_roots(&cwd, roots) {
+            return Err(coded_err(
+                403,
+                "path_outside_authorized_dirs",
+                "工作目录脱离已授权目录范围",
+            ));
+        }
+    }
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
+        .clamp(1, MAX_CMD_TIMEOUT_SECS);
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        #[cfg(unix)]
+        {
+            c.process_group(0);
+        }
+        c
+    };
+
+    if policy.scrub_host_env {
+        for key in SCRUBBED_HOST_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+
+    cmd.current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let job = ProcessJobGuard::new().ok();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (500, json!({ "error": format!("启动命令失败：{e}") })))?;
+    if let (Some(j), Some(pid)) = (&job, child.id()) {
+        let _ = j.assign_pid(pid);
+    }
+
+    let mut stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_CMD_OUTPUT_BYTES));
+    let mut stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_CMD_OUTPUT_BYTES));
+
+    let (timed_out, exit_code) = match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        child.wait(),
+    )
+    .await
+    {
+        Ok(Ok(status)) => (false, status.code()),
+        Ok(Err(e)) => {
+            return Err((500, json!({ "error": format!("等待命令退出失败：{e}") })));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            drop(job);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            (true, None)
+        }
+    };
+
+    let (stdout, stdout_truncated) = if timed_out {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), &mut stdout_task).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                stdout_task.abort();
+                (String::new(), false)
+            }
+        }
+    } else {
+        stdout_task.await.unwrap_or_default()
+    };
+    let (stderr, stderr_truncated) = if timed_out {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), &mut stderr_task).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                stderr_task.abort();
+                (String::new(), false)
+            }
+        }
+    } else {
+        stderr_task.await.unwrap_or_default()
+    };
+
+    Ok(json!({
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "cwd": crate::dirs::clean_path_str(&cwd),
+        "stdout": stdout,
+        "stdout_truncated": stdout_truncated,
+        "stderr": stderr,
+        "stderr_truncated": stderr_truncated,
+    }))
 }
 
 fn summarize_tool_args(tool_name: &str, args: &Value) -> Option<String> {
@@ -853,6 +1088,7 @@ fn collect_dir_entries(
     depth: usize,
     max_depth: usize,
     max_entries: usize,
+    policy: &LocalToolPolicy,
     out: &mut Vec<Value>,
     truncated: &mut bool,
 ) {
@@ -867,8 +1103,18 @@ fn collect_dir_entries(
             return;
         }
         let path = entry.path();
-        if crate::dirs::is_sensitive_path(&path) {
+        if is_blocked_path(&path, policy) {
             continue;
+        }
+        if let Ok(canon) = path.canonicalize() {
+            if is_blocked_path(&canon, policy) {
+                continue;
+            }
+            if let Some(ref roots) = policy.authorized_roots {
+                if !crate::personal_agent::is_within_roots(&canon, roots) {
+                    continue;
+                }
+            }
         }
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -881,7 +1127,7 @@ fn collect_dir_entries(
             "size": if is_dir { 0 } else { meta.len() },
         }));
         if is_dir && depth < max_depth {
-            collect_dir_entries(&path, depth + 1, max_depth, max_entries, out, truncated);
+            collect_dir_entries(&path, depth + 1, max_depth, max_entries, policy, out, truncated);
         }
     }
 }

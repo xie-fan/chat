@@ -35,6 +35,7 @@ mod harness;
 mod harness_sessions;
 mod invites;
 mod messages;
+mod personal_agent;
 mod polls;
 mod push;
 mod recall;

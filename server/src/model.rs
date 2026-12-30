@@ -244,6 +244,47 @@ pub struct PollView {
     pub my_option_ids: Vec<Uuid>,
 }
 
+/// 可选组合发送批次元数据：多附件拆分发送时每条携带同一 id、0-based index 与总数 count。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiBatchContext {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_invalid_batch_num")]
+    pub index: i32,
+    #[serde(default = "default_invalid_batch_num")]
+    pub count: i32,
+}
+
+fn default_invalid_batch_num() -> i32 {
+    -1
+}
+
+pub const MAX_AI_BATCH_ID_LEN: usize = 64;
+pub const MAX_AI_BATCH_COUNT: i32 = 20;
+
+impl AiBatchContext {
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= MAX_AI_BATCH_ID_LEN
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !Self::valid_id(&self.id) {
+            return Err("invalid batch id");
+        }
+        if !(2..=MAX_AI_BATCH_COUNT).contains(&self.count) {
+            return Err("batch count must be 2-20");
+        }
+        if self.index < 0 || self.index >= self.count {
+            return Err("batch index out of range");
+        }
+        Ok(())
+    }
+}
+
 /// 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主（旧客户端/旧宿主忽略）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiContext {
@@ -263,6 +304,8 @@ pub struct AiContext {
     pub permission_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referenced_message_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<AiBatchContext>,
 }
 
 pub const MAX_AI_REFERENCED_MESSAGES: usize = 20;
@@ -301,6 +344,8 @@ impl AiContext {
             thinking_level,
             permission_policy,
             referenced_message_ids,
+            // 保留原始 batch 字段，由 write_message 严格校验边界与冲突，避免静默丢弃非法批次。
+            batch: self.batch,
         };
         if out.is_empty() {
             None
@@ -318,6 +363,7 @@ impl AiContext {
             && self.thinking_level.is_none()
             && self.permission_policy.is_none()
             && self.referenced_message_ids.is_empty()
+            && self.batch.is_none()
     }
 
     /// 生成紧凑的单行回退摘要，便于不支持结构化 `ai_context` 的旧宿主或日志参考。
@@ -878,7 +924,7 @@ pub struct ResetPasswordReq {
 
 #[cfg(test)]
 mod tests {
-    use super::AiContext;
+    use super::{AiBatchContext, AiContext};
 
     #[test]
     fn ai_context_sanitize_trims_dedupes_caps_and_validates_policy() {
@@ -895,6 +941,7 @@ mod tests {
             referenced_message_ids: (0..30)
                 .map(|i| if i == 5 { "m-1".into() } else { format!(" m-{i} ") })
                 .collect(),
+            batch: None,
         };
         let cleaned = raw.sanitize().expect("non-empty context");
         assert_eq!(cleaned.project_id.as_deref(), Some("proj-1"));
@@ -944,5 +991,39 @@ mod tests {
         assert!(summary.contains("权限=auto_read"));
         assert!(summary.contains("引用=2条"));
         assert_eq!(AiContext::default().summary_line(), "");
+    }
+
+    #[test]
+    fn ai_batch_context_validates_bounds_and_preserves_in_sanitize() {
+        let valid = AiBatchContext {
+            id: "batch_01-aZ".into(),
+            index: 1,
+            count: 3,
+        };
+        assert!(valid.validate().is_ok());
+
+        let only_batch = AiContext {
+            batch: Some(valid.clone()),
+            ..Default::default()
+        };
+        assert_eq!(only_batch.sanitize().and_then(|c| c.batch), Some(valid));
+
+        for bad in [
+            AiBatchContext { id: "".into(), index: 0, count: 2 },
+            AiBatchContext { id: "bad space".into(), index: 0, count: 2 },
+            AiBatchContext { id: "a".repeat(65), index: 0, count: 2 },
+            AiBatchContext { id: "b1".into(), index: 0, count: 1 },
+            AiBatchContext { id: "b1".into(), index: 0, count: 21 },
+            AiBatchContext { id: "b1".into(), index: -1, count: 2 },
+            AiBatchContext { id: "b1".into(), index: 2, count: 2 },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+        }
+
+        // 缺省字段反序列化后应由 validate 明确拒绝而非被静默忽略
+        let partial: AiContext =
+            serde_json::from_str(r#"{"batch":{"id":"b1","index":0}}"#).unwrap();
+        let batch = partial.sanitize().and_then(|c| c.batch).unwrap();
+        assert!(batch.validate().is_err());
     }
 }
