@@ -1,0 +1,416 @@
+package chatapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	maxErrorBodyBytes   = 64 << 10
+	defaultContextLimit = 5000
+)
+
+var (
+	// ErrRedirectRejected is returned when the internal server responds with any redirect.
+	ErrRedirectRejected = errors.New("chatapi: redirect rejected to protect service credentials")
+	// ErrAttachmentTooLarge is returned when an attachment exceeds the configured byte cap.
+	ErrAttachmentTooLarge = errors.New("chatapi: attachment exceeds size limit")
+)
+
+// APIError represents an HTTP error returned by the Rust internal personal-agent API.
+type APIError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("chatapi error (status=%d, code=%s): %s", e.StatusCode, e.Code, e.Message)
+	}
+	return fmt.Sprintf("chatapi error (status=%d): %s", e.StatusCode, e.Message)
+}
+
+// IsLeaseLost reports whether this error indicates the current input lease is no longer valid.
+func (e *APIError) IsLeaseLost() bool {
+	if e == nil || e.StatusCode != http.StatusConflict {
+		return false
+	}
+	switch e.Code {
+	case "lease_superseded",
+		"lease_expired",
+		"lease_stale_instance",
+		"lease_stale_epoch",
+		"lease_not_active",
+		"agent_disabled",
+		"history_version_conflict",
+		"already_finished":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTransient reports whether the error is retryable (e.g. 5xx or 503 maintenance mode).
+func (e *APIError) IsTransient() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= http.StatusInternalServerError
+}
+
+// IsLeaseLostError checks whether err wraps a lease-invalidating APIError.
+func IsLeaseLostError(err error) bool {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
+		return apiErr.IsLeaseLost()
+	}
+	return false
+}
+
+// IsNotFoundError checks whether err wraps a 404 APIError.
+func IsNotFoundError(err error) bool {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
+		return apiErr.StatusCode == http.StatusNotFound
+	}
+	return false
+}
+
+// Client talks to Rust's /internal/agent/* endpoints over the internal network.
+type Client struct {
+	baseURL      string
+	serviceToken string
+	httpClient   *http.Client
+}
+
+// NewClient creates an internal API client that rejects all HTTP redirects so
+// service and lease tokens are never leaked to another origin.
+func NewClient(baseURL, serviceToken string, timeout time.Duration, transport http.RoundTripper) *Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	hc := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return ErrRedirectRejected
+		},
+	}
+	return &Client{
+		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		serviceToken: strings.TrimSpace(serviceToken),
+		httpClient:   hc,
+	}
+}
+
+// Claim calls POST /internal/agent/claim.
+func (c *Client) Claim(ctx context.Context, req ClaimReq) (ClaimResp, error) {
+	var resp ClaimResp
+	err := c.doJSON(ctx, http.MethodPost, "/internal/agent/claim", "", req, &resp)
+	return resp, err
+}
+
+// GetInputStatus calls GET /internal/agent/inputs/{input_id}.
+func (c *Client) GetInputStatus(ctx context.Context, inputID string) (InputStatusResp, error) {
+	var resp InputStatusResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID)
+	err := c.doJSON(ctx, http.MethodGet, path, "", nil, &resp)
+	return resp, err
+}
+
+// Renew calls POST /internal/agent/inputs/{input_id}/renew.
+func (c *Client) Renew(ctx context.Context, inputID, leaseToken string, ttlSecs uint64) (RenewResp, error) {
+	var resp RenewResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/renew"
+	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, RenewReq{LeaseTTLSecs: ttlSecs}, &resp)
+	return resp, err
+}
+
+// GetContext calls GET /internal/agent/inputs/{input_id}/context.
+func (c *Client) GetContext(ctx context.Context, inputID, leaseToken string, afterSeq int64, fromCheckpoint bool, limit int) (ContextResp, error) {
+	q := url.Values{}
+	if afterSeq > 0 {
+		q.Set("after_seq", strconv.FormatInt(afterSeq, 10))
+	}
+	if fromCheckpoint {
+		q.Set("from_checkpoint", "true")
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/context"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp ContextResp
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	return resp, err
+}
+
+// LoadFullContext paginates GET /context to retrieve the full lossless history archive and latest checkpoint.
+func (c *Client) LoadFullContext(ctx context.Context, inputID, leaseToken string) (ContextResp, error) {
+	first, err := c.GetContext(ctx, inputID, leaseToken, 0, false, defaultContextLimit)
+	if err != nil {
+		return ContextResp{}, err
+	}
+	if len(first.Records) < defaultContextLimit {
+		return first, nil
+	}
+	afterSeq := first.Records[len(first.Records)-1].Seq
+	for afterSeq < first.LastHistorySeq {
+		page, err := c.GetContext(ctx, inputID, leaseToken, afterSeq, false, defaultContextLimit)
+		if err != nil {
+			return ContextResp{}, err
+		}
+		if len(page.Records) == 0 {
+			break
+		}
+		first.Records = append(first.Records, page.Records...)
+		nextSeq := page.Records[len(page.Records)-1].Seq
+		if nextSeq <= afterSeq || len(page.Records) < defaultContextLimit {
+			break
+		}
+		afterSeq = nextSeq
+	}
+	return first, nil
+}
+
+// SearchMessages calls GET /internal/agent/inputs/{input_id}/messages/search.
+func (c *Client) SearchMessages(ctx context.Context, inputID, leaseToken string, params SearchMessagesParams) (InternalMessagesPage, error) {
+	q := url.Values{}
+	if s := strings.TrimSpace(params.Query); s != "" {
+		q.Set("q", s)
+	}
+	if s := strings.TrimSpace(params.ConversationID); s != "" {
+		q.Set("conversation_id", s)
+	}
+	if s := strings.TrimSpace(params.SenderID); s != "" {
+		q.Set("sender_id", s)
+	}
+	if s := strings.TrimSpace(params.Kind); s != "" {
+		q.Set("kind", s)
+	}
+	if s := strings.TrimSpace(params.From); s != "" {
+		q.Set("from", s)
+	}
+	if s := strings.TrimSpace(params.To); s != "" {
+		q.Set("to", s)
+	}
+	if s := strings.TrimSpace(params.Before); s != "" {
+		q.Set("before", s)
+	}
+	if s := strings.TrimSpace(params.BeforeID); s != "" {
+		q.Set("before_id", s)
+	}
+	if params.Limit > 0 {
+		q.Set("limit", strconv.Itoa(params.Limit))
+	}
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/messages/search"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp InternalMessagesPage
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	return resp, err
+}
+
+// GetMessage calls GET /internal/agent/inputs/{input_id}/messages/{message_id}.
+func (c *Client) GetMessage(ctx context.Context, inputID, leaseToken, messageID string, includeRecord bool) (InternalMessageView, error) {
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/messages/" + url.PathEscape(messageID)
+	if includeRecord {
+		path += "?include_record=1"
+	}
+	var resp InternalMessageView
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	return resp, err
+}
+
+// SaveTranscript calls PUT /internal/agent/inputs/{input_id}/messages/{message_id}/transcript.
+func (c *Client) SaveTranscript(ctx context.Context, inputID, leaseToken, messageID string, req SaveTranscriptReq) (TranscriptView, error) {
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/messages/" + url.PathEscape(messageID) + "/transcript"
+	var resp TranscriptView
+	err := c.doJSON(ctx, http.MethodPut, path, leaseToken, req, &resp)
+	return resp, err
+}
+
+// DownloadAttachment calls GET /internal/agent/inputs/{input_id}/attachments/{attachment_id}
+// with a hard byte limit. If rejectOversize is true, attachments larger than maxBytes return ErrAttachmentTooLarge.
+func (c *Client) DownloadAttachment(ctx context.Context, inputID, leaseToken, attachmentID string, maxBytes int64, rejectOversize bool) (DownloadedAttachment, error) {
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/attachments/" + url.PathEscape(attachmentID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return DownloadedAttachment{}, fmt.Errorf("chatapi: create download request: %w", err)
+	}
+	c.applyAuth(req, leaseToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return DownloadedAttachment{}, c.sanitizeTransportErr("download attachment", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		return DownloadedAttachment{}, parseAPIError(resp)
+	}
+
+	if maxBytes <= 0 {
+		maxBytes = 10 << 20
+	}
+	if rejectOversize && resp.ContentLength > maxBytes {
+		return DownloadedAttachment{}, fmt.Errorf("%w: content length %d exceeds limit %d", ErrAttachmentTooLarge, resp.ContentLength, maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return DownloadedAttachment{}, fmt.Errorf("chatapi: read attachment body: %w", err)
+	}
+	truncated := false
+	if int64(len(data)) > maxBytes {
+		if rejectOversize {
+			return DownloadedAttachment{}, fmt.Errorf("%w: size exceeds limit %d", ErrAttachmentTooLarge, maxBytes)
+		}
+		data = data[:maxBytes]
+		truncated = true
+	}
+
+	return DownloadedAttachment{
+		Data:        data,
+		ContentType: strings.TrimSpace(resp.Header.Get("Content-Type")),
+		FileName:    parseContentDispositionFilename(resp.Header.Get("Content-Disposition")),
+		Truncated:   truncated,
+	}, nil
+}
+
+// Finish calls POST /internal/agent/inputs/{input_id}/finish.
+func (c *Client) Finish(ctx context.Context, inputID, leaseToken string, req FinishReq) (FinishResp, error) {
+	if req.HistoryAppend == nil {
+		req.HistoryAppend = []HistoryRecordIn{}
+	}
+	var resp FinishResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/finish"
+	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, req, &resp)
+	return resp, err
+}
+
+// Fail calls POST /internal/agent/inputs/{input_id}/fail.
+func (c *Client) Fail(ctx context.Context, inputID, leaseToken string, req FailReq) (FailResp, error) {
+	var resp FailResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/fail"
+	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, req, &resp)
+	return resp, err
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, body any, out any) error {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("chatapi: marshal %s %s: %w", method, path, err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	if err != nil {
+		return fmt.Errorf("chatapi: create %s %s: %w", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	c.applyAuth(req, leaseToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return c.sanitizeTransportErr(method+" "+path, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		return parseAPIError(resp)
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return fmt.Errorf("chatapi: decode %s %s (status=%d): %w", method, path, resp.StatusCode, err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) applyAuth(req *http.Request, leaseToken string) {
+	if c.serviceToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.serviceToken)
+	}
+	if leaseToken != "" {
+		req.Header.Set(LeaseTokenHeader, leaseToken)
+	}
+}
+
+func (c *Client) sanitizeTransportErr(op string, err error) error {
+	if errors.Is(err, ErrRedirectRejected) {
+		return fmt.Errorf("chatapi: %s: %w", op, ErrRedirectRejected)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("chatapi: %s: %w", op, err)
+}
+
+func parseAPIError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	var payload struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	apiErr := &APIError{
+		StatusCode: resp.StatusCode,
+	}
+	if json.Unmarshal(raw, &payload) == nil && (payload.Error != "" || payload.Code != "") {
+		apiErr.Code = strings.TrimSpace(payload.Code)
+		apiErr.Message = strings.TrimSpace(payload.Error)
+	}
+	if apiErr.Message == "" {
+		apiErr.Message = strings.TrimSpace(string(raw))
+	}
+	if apiErr.Message == "" {
+		apiErr.Message = http.StatusText(resp.StatusCode)
+	}
+	return apiErr
+}
+
+func parseContentDispositionFilename(headerVal string) string {
+	if strings.TrimSpace(headerVal) == "" {
+		return ""
+	}
+	_, params, err := mime.ParseMediaType(headerVal)
+	if err == nil {
+		if name := strings.TrimSpace(params["filename"]); name != "" {
+			return name
+		}
+	}
+	// Fallback for RFC 5987 filename*=UTF-8''... if mime.ParseMediaType did not decode it.
+	if idx := strings.Index(strings.ToLower(headerVal), "filename*="); idx >= 0 {
+		val := strings.TrimSpace(headerVal[idx+len("filename*="):])
+		if semi := strings.IndexByte(val, ';'); semi >= 0 {
+			val = val[:semi]
+		}
+		val = strings.Trim(val, `"`)
+		if _, encoded, ok := strings.Cut(val, "''"); ok {
+			if decoded, err := url.QueryUnescape(encoded); err == nil {
+				return strings.TrimSpace(decoded)
+			}
+		}
+	}
+	return ""
+}
