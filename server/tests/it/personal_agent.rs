@@ -2,7 +2,7 @@ use super::*;
 use reqwest::Method;
 use uuid::Uuid;
 
-async fn api_req(
+pub(super) async fn api_req(
     base: &str,
     token: Option<&str>,
     method: Method,
@@ -25,7 +25,7 @@ async fn get_pa(base: &str, token: &str) -> (u16, Value) {
     api_req(base, Some(token), Method::GET, "/v1/personal-agent", None).await
 }
 
-async fn put_pa(base: &str, token: &str, body: Value) -> (u16, Value) {
+pub(super) async fn put_pa(base: &str, token: &str, body: Value) -> (u16, Value) {
     api_req(base, Some(token), Method::PUT, "/v1/personal-agent", Some(body)).await
 }
 
@@ -62,7 +62,7 @@ async fn assert_avatar_png(base: &str, uid: &str, ver: i32) {
     assert_eq!(r.bytes().await.unwrap().as_ref(), png_bytes().as_slice());
 }
 
-async fn open_ws(
+pub(super) async fn open_ws(
     base: &str,
     u: &TestUser,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
@@ -108,7 +108,7 @@ fn batch_frame(
     f
 }
 
-async fn upload_img(base: &str, conv: &str, token: &str, name: &str) -> String {
+pub(super) async fn upload_img(base: &str, conv: &str, token: &str, name: &str) -> String {
     let (st, att) = upload_att(base, conv, token, name, "image/png", png_bytes()).await;
     assert_eq!(st, 200, "{att}");
     att["id"].as_str().unwrap().to_string()
@@ -736,9 +736,9 @@ async fn personal_agent_backup_restore_compat_and_roundtrip() {
 
 const TEST_MASTER_KEY_HEX: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const TEST_SERVICE_TOKEN: &str = "pa-internal-service-token-0123456789abcdef";
+pub(super) const TEST_SERVICE_TOKEN: &str = "pa-internal-service-token-0123456789abcdef";
 
-async fn spawn_pa_internal(st: chat_server::state::SharedState, service_token: &str) -> String {
+pub(super) async fn spawn_pa_internal(st: chat_server::state::SharedState, service_token: &str) -> String {
     st.personal_agent
         .set_master_key(Some(
             chat_server::personal_agent::MasterKey::parse(TEST_MASTER_KEY_HEX).unwrap(),
@@ -759,7 +759,7 @@ async fn spawn_pa_internal(st: chat_server::state::SharedState, service_token: &
     format!("http://{addr}")
 }
 
-async fn internal_req(
+pub(super) async fn internal_req(
     base: &str,
     service_token: Option<&str>,
     lease_token: Option<&str>,
@@ -782,7 +782,7 @@ async fn internal_req(
     (status, r.json().await.unwrap_or(Value::Null))
 }
 
-async fn create_provider_and_model(
+pub(super) async fn create_provider_and_model(
     base: &str,
     admin_token: &str,
     name: &str,
@@ -835,7 +835,7 @@ async fn create_provider_and_model(
     (pid, model["id"].as_str().unwrap().to_string())
 }
 
-async fn grant_models(base: &str, admin_token: &str, user_id: &str, model_ids: &[&str]) {
+pub(super) async fn grant_models(base: &str, admin_token: &str, user_id: &str, model_ids: &[&str]) {
     let (code, body) = api_req(
         base,
         Some(admin_token),
@@ -2090,63 +2090,122 @@ async fn personal_agent_host_binding_authz_revalidation_and_backup_compat() {
     assert!(who2_pre63.get("host_id").is_none());
 }
 
-/// T08 真实 `chat-host` 进程 + 真实 PostgreSQL/HTTP/WS 服务端隔离端到端验收：
+pub(super) struct TempDirGuard(pub(super) std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        for _ in 0..5 {
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                break;
+            }
+            std::thread::sleep(Dur::from_millis(80));
+        }
+    }
+}
+
+pub(super) struct ChildGuard(pub(super) Option<std::process::Child>);
+impl ChildGuard {
+    pub(super) fn stop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 每个 `it` 测试进程仅构建一次真实 `chat-host` 二进制，自动尊重当前 Cargo 目标目录配置；
+/// 若 Windows 上默认目标目录中的 `chat-host.exe` 被运行中进程占用，则回退到 `server/target/it-chat-host`。
+pub(super) fn ensure_chat_host_binary() -> std::path::PathBuf {
+    static CHAT_HOST_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    CHAT_HOST_BIN
+        .get_or_init(|| {
+            fn run_build(
+                manifest: &std::path::Path,
+                target_dir: Option<&std::path::Path>,
+            ) -> std::process::Output {
+                let mut cmd = std::process::Command::new("cargo");
+                cmd.args([
+                    "build",
+                    "--locked",
+                    "--manifest-path",
+                    manifest.to_str().expect("utf8 manifest path"),
+                    "--message-format=json-render-diagnostics",
+                ]);
+                if let Some(dir) = target_dir {
+                    cmd.args(["--target-dir", dir.to_str().expect("utf8 target dir")]);
+                }
+                cmd.output().expect("run cargo build for chat-host")
+            }
+
+            let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let repo_root = manifest_dir.parent().expect("repo root");
+            let manifest = repo_root
+                .join("crates")
+                .join("host-cli")
+                .join("Cargo.toml");
+
+            let mut out = run_build(&manifest, None);
+            let mut fallback_target = None;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let locked_exe = stderr.contains("os error 5")
+                    || stderr.contains("os error 32")
+                    || stderr.contains("failed to remove file");
+                if locked_exe {
+                    let alt = manifest_dir.join("target").join("it-chat-host");
+                    out = run_build(&manifest, Some(&alt));
+                    fallback_target = Some(alt);
+                }
+            }
+            assert!(
+                out.status.success(),
+                "cargo build chat-host failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut bin_path = None;
+            for line in stdout.lines() {
+                let Ok(msg) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "chat-host" {
+                    if let Some(exe) = msg["executable"].as_str() {
+                        bin_path = Some(std::path::PathBuf::from(exe));
+                    }
+                }
+            }
+            let bin = bin_path.unwrap_or_else(|| {
+                let bin_name = if cfg!(windows) {
+                    "chat-host.exe"
+                } else {
+                    "chat-host"
+                };
+                fallback_target
+                    .unwrap_or_else(|| repo_root.join("crates").join("host-cli").join("target"))
+                    .join("debug")
+                    .join(bin_name)
+            });
+            assert!(
+                bin.is_file(),
+                "chat-host binary missing after build at {}",
+                bin.display()
+            );
+            bin
+        })
+        .clone()
+}
+
+/// 真实 `chat-host` 进程 + 真实 PostgreSQL/HTTP/WS 服务端隔离端到端验收：
 /// 配对 → `personal_agent_v1` 握手与 `host_grants_sync` → 远程旧配置不可打开本机控制 →
 /// 本地开启控制与 `list_dir` 成功 → 越界/敏感/审批拦截 → operator 执行后撤权 + 旧版本重放拒绝 →
 /// 关闭本机控制开关后主人执行亦被拒绝（已授权 Harness 保留）。
 #[tokio::test]
 async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_revoke_replay() {
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    struct ChildGuard(Option<std::process::Child>);
-    impl ChildGuard {
-        fn stop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            self.stop();
-        }
-    }
-
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repo root");
-    let bin_name = if cfg!(windows) { "chat-host.exe" } else { "chat-host" };
-    let chat_host_bin = repo_root
-        .join("crates")
-        .join("host-cli")
-        .join("target")
-        .join("debug")
-        .join(bin_name);
-    if !chat_host_bin.is_file() {
-        let status = tokio::process::Command::new("cargo")
-            .args([
-                "build",
-                "--locked",
-                "--manifest-path",
-                repo_root
-                    .join("crates")
-                    .join("host-cli")
-                    .join("Cargo.toml")
-                    .to_str()
-                    .unwrap(),
-                "--quiet",
-            ])
-            .status()
-            .await
-            .expect("build chat-host");
-        assert!(status.success(), "cargo build chat-host failed");
-    }
-    assert!(chat_host_bin.is_file());
+    let chat_host_bin = ensure_chat_host_binary();
 
     let work = TempDirGuard(
         std::env::temp_dir().join(format!("chat-t08-realhost-{}", Uuid::new_v4().simple())),
@@ -2352,7 +2411,13 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
     .await
     .unwrap();
     assert_eq!(res_a["result"]["count"], 1);
-    assert_eq!(res_a["result"]["entries"][0]["name"], "hello.txt");
+    assert!(
+        res_a["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hello.txt"),
+        "list_dir content should include hello.txt: {res_a}"
+    );
 
     // 敏感文件、脱离授权目录、未审批 write_file、Viewer 均被安全拒绝
     for (uid, tool, args, want_code) in [
@@ -2420,14 +2485,18 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
                     json!({
                         "type": "rpc_call",
                         "req_id": req_id,
-                        "method": "pa_exec_local_tool",
+                        "method": "pa_op_submit",
                         "params": {
                             "protocol": "personal_agent_v1",
                             "host_id": host_id,
                             "requester_user_id": bob_id,
                             "grants_version": old_grants_version,
-                            "tool": "list_dir",
-                            "args": { "path": sandbox_dir.to_string_lossy() }
+                            "task_id": Uuid::new_v4(),
+                            "operation_id": Uuid::new_v4(),
+                            "kind": "create",
+                            "task_kind": "local_tool",
+                            "executor": "list_dir",
+                            "params": { "path": sandbox_dir.to_string_lossy() }
                         }
                     })
                     .to_string(),

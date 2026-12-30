@@ -144,6 +144,7 @@ pub async fn run() {
     supervisor::spawn_background_loops(state.clone());
     spawn_record_preview_backfill(state.clone());
     personal_agent::spawn_internal_listener(state.clone()).await;
+    personal_agent::spawn_task_dispatcher(state.clone());
     let app = build_router(state.clone(), &cfg);
 
     // 撤回附件 & 未关联的过期 ACP 附件定时清扫（默认每小时）：

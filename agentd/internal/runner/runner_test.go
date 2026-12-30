@@ -55,6 +55,8 @@ type mockInputItem struct {
 	sourceKind        string
 	messageID         *string
 	messages          []chatapi.InternalMessageView
+	deviceEvent       *chatapi.ClaimDeviceEventView
+	referencedTasks   []chatapi.MessageTaskLinkView
 	status            string // pending | claimed | done | failed
 	leaseToken        string
 	finishedToken     string
@@ -91,6 +93,14 @@ type mockChatServer struct {
 	replies     map[string][]string
 	usage       []chatapi.UsageRecordIn
 
+	hostsByOwner   map[string][]chatapi.PersonalAgentHostView
+	tasksByID      map[string]chatapi.TaskView
+	opsByID        map[string]chatapi.OperateTaskReq
+	opsByInput     map[string][]chatapi.TaskOperationView
+	operateCalls   atomic.Int64
+	reconcileCalls atomic.Int64
+	lastReconcile  chatapi.ReconcileOperationReq
+
 	renewCount       atomic.Int64
 	revokeOnRenewAt  int64
 	renewHang        bool
@@ -103,16 +113,20 @@ func newMockChatServer(t *testing.T, leaseTTL time.Duration) *mockChatServer {
 		leaseTTL = 30 * time.Second
 	}
 	m := &mockChatServer{
-		instanceID:  "99999999-9999-9999-9999-999999999999",
-		epoch:       1,
-		leaseTTL:    leaseTTL,
-		owners:      make(map[string]*mockOwnerState),
-		inputsByID:  make(map[string]*mockInputItem),
-		messages:    make(map[string]chatapi.InternalMessageView),
-		msgOwners:   make(map[string]string),
-		attachments: make(map[string]mockAttachment),
-		transcripts: make(map[string]chatapi.SaveTranscriptReq),
-		replies:     make(map[string][]string),
+		instanceID:   "99999999-9999-9999-9999-999999999999",
+		epoch:        1,
+		leaseTTL:     leaseTTL,
+		owners:       make(map[string]*mockOwnerState),
+		inputsByID:   make(map[string]*mockInputItem),
+		messages:     make(map[string]chatapi.InternalMessageView),
+		msgOwners:    make(map[string]string),
+		attachments:  make(map[string]mockAttachment),
+		transcripts:  make(map[string]chatapi.SaveTranscriptReq),
+		replies:      make(map[string][]string),
+		hostsByOwner: make(map[string][]chatapi.PersonalAgentHostView),
+		tasksByID:    make(map[string]chatapi.TaskView),
+		opsByID:      make(map[string]chatapi.OperateTaskReq),
+		opsByInput:   make(map[string][]chatapi.TaskOperationView),
 	}
 
 	mux := http.NewServeMux()
@@ -120,6 +134,11 @@ func newMockChatServer(t *testing.T, leaseTTL time.Duration) *mockChatServer {
 	mux.HandleFunc("GET /internal/agent/inputs/{id}", m.handleGetInput)
 	mux.HandleFunc("POST /internal/agent/inputs/{id}/renew", m.handleRenew)
 	mux.HandleFunc("GET /internal/agent/inputs/{id}/context", m.handleContext)
+	mux.HandleFunc("GET /internal/agent/inputs/{id}/hosts", m.handleHosts)
+	mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/operate", m.handleOperateTask)
+	mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/reconcile", m.handleReconcileTask)
+	mux.HandleFunc("GET /internal/agent/inputs/{id}/tasks", m.handleListTasks)
+	mux.HandleFunc("GET /internal/agent/inputs/{id}/tasks/{tid}", m.handleGetTask)
 	mux.HandleFunc("GET /internal/agent/inputs/{id}/messages/search", m.handleSearch)
 	mux.HandleFunc("GET /internal/agent/inputs/{id}/messages/{mid}", m.handleGetMessage)
 	mux.HandleFunc("PUT /internal/agent/inputs/{id}/messages/{mid}/transcript", m.handleSaveTranscript)
@@ -310,6 +329,9 @@ func (m *mockChatServer) handleClaim(w http.ResponseWriter, r *http.Request) {
 				Input: chatapi.ClaimInputView{
 					ID: item.id, Seq: item.seq, SourceKind: item.sourceKind, SourceKey: item.id,
 					MessageID: item.messageID, CreatedAt: now, Messages: msgs,
+					DeviceEvent:          item.deviceEvent,
+					RegisteredOperations: slices.Clone(m.opsByInput[item.id]),
+					ReferencedTasks:      slices.Clone(item.referencedTasks),
 				},
 				Models: owner.models,
 			},

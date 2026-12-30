@@ -10,12 +10,14 @@ import (
 	"github.com/xie-fan/agent/ai"
 	"github.com/xie-fan/agent/compaction"
 	historyplugin "github.com/xie-fan/agent/plugins/history"
+	"github.com/xie-fan/agent/task"
 
 	"github.com/xie-fan/chat/agentd/internal/chatapi"
 	"github.com/xie-fan/chat/agentd/internal/config"
 	"github.com/xie-fan/chat/agentd/internal/history"
 	"github.com/xie-fan/chat/agentd/internal/media"
 	"github.com/xie-fan/chat/agentd/internal/models"
+	"github.com/xie-fan/chat/agentd/internal/tasks"
 	chattools "github.com/xie-fan/chat/agentd/internal/tools"
 )
 
@@ -86,6 +88,7 @@ func (c *sessionCache) GetOrOpen(
 	ctx context.Context,
 	job chatapi.ClaimJob,
 	client *chatapi.Client,
+	taskMgr *task.Manager,
 	factory *models.Factory,
 	cfg config.Config,
 	extraPlugins []agent.Plugin,
@@ -152,7 +155,7 @@ func (c *sessionCache) GetOrOpen(
 		}
 	}
 
-	plugins := buildPlugins(client, compactor, job.Models.Primary.Capabilities.Tools, extraPlugins)
+	plugins := buildPlugins(client, taskMgr, compactor, job.Models.Primary.Capabilities.Tools, extraPlugins)
 	ag, err := agent.New(agent.Config{
 		Model:        wrappedPrimary,
 		Plugins:      plugins,
@@ -240,7 +243,7 @@ func (c *sessionCache) CloseAll() {
 	}
 }
 
-func buildPlugins(client *chatapi.Client, compactor *compaction.AsyncSummary, allowTools bool, extra []agent.Plugin) []agent.Plugin {
+func buildPlugins(client *chatapi.Client, taskMgr *task.Manager, compactor *compaction.AsyncSummary, allowTools bool, extra []agent.Plugin) []agent.Plugin {
 	if !allowTools {
 		if compactor == nil {
 			return nil
@@ -251,10 +254,11 @@ func buildPlugins(client *chatapi.Client, compactor *compaction.AsyncSummary, al
 	if compactor != nil {
 		c = compactor
 	}
-	plugins := make([]agent.Plugin, 0, 2+len(extra))
+	plugins := make([]agent.Plugin, 0, 3+len(extra))
 	plugins = append(plugins,
 		historyplugin.New(c),
 		chattools.NewChatPlugin(client),
+		tasks.NewTaskPlugin(client, taskMgr),
 	)
 	plugins = append(plugins, extra...)
 	return plugins

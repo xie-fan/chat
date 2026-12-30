@@ -72,6 +72,9 @@ const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[
     ("agent_usage_records", 62),
     ("agent_message_transcripts", 62),
     ("agent_host_snapshots", 63),
+    ("agent_tasks", 64),
+    ("agent_operations", 64),
+    ("agent_events", 64),
 ];
 
 /// 备份/恢复过程中 FILES_DIR 里需要排除的顶层前缀

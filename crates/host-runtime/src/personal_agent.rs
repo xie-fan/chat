@@ -430,10 +430,14 @@ impl PersonalAgentLocalSettings {
     pub fn authorized_roots(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let candidates = self
-            .allowed_roots
-            .iter()
-            .chain(self.projects.iter().flat_map(|p| p.directories.iter()));
+        // 仅本机显式添加和授权的目录（allowed_roots 与 manual 项目目录）可作为直接工具权限来源；
+        // 来自 Hook 等未经确认的目录不得自动升级为可执行授权。
+        let candidates = self.allowed_roots.iter().chain(
+            self.projects
+                .iter()
+                .filter(|p| p.source == "manual")
+                .flat_map(|p| p.directories.iter()),
+        );
         for raw in candidates {
             let expanded = crate::dirs::expand_tilde(raw);
             let Ok(canon) = expanded.canonicalize() else {
@@ -497,6 +501,7 @@ impl PersonalAgentLocalSettings {
             "local_tools_enabled": self.local_tools_enabled,
             "approval_mode": self.approval_mode,
             "default_harness": self.default_harness,
+            "allowed_roots": self.allowed_roots,
             "harnesses": self.harnesses,
             "projects": self.projects,
             "capabilities": {
@@ -638,9 +643,17 @@ pub fn dedupe_and_normalize_projects(raw: Vec<PersonalAgentProject>) -> Vec<Pers
             if !item.name.trim().is_empty() {
                 target.name = name;
             }
-            let mut merged_dirs = target.directories.clone();
-            merged_dirs.extend(directories);
-            target.directories = dedupe_directories(&merged_dirs);
+            // 未经确认的 hook 来源不得向 manual 项目注入可执行目录，也不得将 hook 目录提升为 manual 授权。
+            if target.source == "manual" && source == "hook" {
+                // Keep manual project's explicitly authorized directories unchanged.
+            } else if target.source == "hook" && source == "manual" {
+                target.source = "manual".to_string();
+                target.directories = directories;
+            } else {
+                let mut merged_dirs = target.directories.clone();
+                merged_dirs.extend(directories);
+                target.directories = dedupe_directories(&merged_dirs);
+            }
             let mut merged_aliases = target.aliases.clone();
             merged_aliases.extend(aliases);
             target.aliases = dedupe_aliases(&merged_aliases);
@@ -873,5 +886,90 @@ mod tests {
         assert_eq!(projects[2].native_project_id, None);
         assert_eq!(projects[2].aliases, vec!["t1", "t2"]);
         assert_eq!(projects[2].preferred_harness.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn authorized_roots_only_trust_explicit_roots_and_sync_frame_reports_allowed_roots() {
+        let base = std::env::temp_dir().join(format!("chat_pa_roots_{}", Uuid::new_v4().simple()));
+        let explicit_dir = base.join("explicit");
+        let manual_dir = base.join("manual");
+        let hook_dir = base.join("hook_only");
+        let discovered_dir = base.join("discovered_only");
+        for d in [&explicit_dir, &manual_dir, &hook_dir, &discovered_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let mut s = PersonalAgentLocalSettings::default();
+        s.apply_patch(PersonalAgentLocalSettingsPatch {
+            allowed_roots: Some(vec![explicit_dir.to_string_lossy().into_owned()]),
+            projects: Some(vec![
+                PersonalAgentProject {
+                    id: "m1".into(),
+                    name: "Manual".into(),
+                    aliases: vec![],
+                    directories: vec![manual_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("codex".into()),
+                    native_project_id: Some("np-m1".into()),
+                    preferred_harness: None,
+                    source: "manual".into(),
+                },
+                // Hook tries to inject an unconfirmed directory into the same native project ID
+                PersonalAgentProject {
+                    id: "m1-hook".into(),
+                    name: "Manual".into(),
+                    aliases: vec![],
+                    directories: vec![hook_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("codex".into()),
+                    native_project_id: Some("np-m1".into()),
+                    preferred_harness: None,
+                    source: "hook".into(),
+                },
+                PersonalAgentProject {
+                    id: "h1".into(),
+                    name: "HookOnly".into(),
+                    aliases: vec![],
+                    directories: vec![hook_dir.to_string_lossy().into_owned()],
+                    native_harness: None,
+                    native_project_id: None,
+                    preferred_harness: None,
+                    source: "hook".into(),
+                },
+                PersonalAgentProject {
+                    id: "d1".into(),
+                    name: "Discovered".into(),
+                    aliases: vec![],
+                    directories: vec![discovered_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-d1".into()),
+                    preferred_harness: None,
+                    source: "discovered".into(),
+                },
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let roots = s.authorized_roots();
+        let canon_explicit = explicit_dir.canonicalize().unwrap();
+        let canon_manual = manual_dir.canonicalize().unwrap();
+        let canon_hook = hook_dir.canonicalize().unwrap();
+        let canon_discovered = discovered_dir.canonicalize().unwrap();
+        assert!(roots.contains(&canon_explicit));
+        assert!(roots.contains(&canon_manual));
+        assert!(!roots.contains(&canon_hook), "hook dir must not become authorized root");
+        assert!(
+            !roots.contains(&canon_discovered),
+            "unconfirmed discovered dir must not become direct tool root"
+        );
+
+        let frame = s.sync_frame("host-1", "user-1");
+        assert_eq!(
+            frame["allowed_roots"].as_array().unwrap().len(),
+            1,
+            "sync_frame must report explicit allowed_roots: {frame}"
+        );
+        assert_eq!(frame["capabilities"]["authorized_root_count"], 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

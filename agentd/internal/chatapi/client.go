@@ -312,6 +312,69 @@ func (c *Client) Fail(ctx context.Context, inputID, leaseToken string, req FailR
 	return resp, err
 }
 
+// ListHosts calls GET /internal/agent/inputs/{input_id}/hosts.
+func (c *Client) ListHosts(ctx context.Context, inputID, leaseToken string, refresh bool) ([]PersonalAgentHostView, error) {
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/hosts"
+	if refresh {
+		path += "?refresh=1"
+	}
+	var resp []PersonalAgentHostView
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	return resp, err
+}
+
+// OperateTask calls POST /internal/agent/inputs/{input_id}/tasks/operate.
+func (c *Client) OperateTask(ctx context.Context, inputID, leaseToken string, req OperateTaskReq) (OperateTaskResp, error) {
+	var resp OperateTaskResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/tasks/operate"
+	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, req, &resp)
+	return resp, err
+}
+
+// ReconcileTaskOperation calls POST /internal/agent/inputs/{input_id}/tasks/reconcile
+// for a single verifiable offline_reconnect operation bound to the active device_event turn.
+func (c *Client) ReconcileTaskOperation(ctx context.Context, inputID, leaseToken string, req ReconcileOperationReq) (OperateTaskResp, error) {
+	var resp OperateTaskResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/tasks/reconcile"
+	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, req, &resp)
+	return resp, err
+}
+
+// ListTasks calls GET /internal/agent/inputs/{input_id}/tasks.
+func (c *Client) ListTasks(ctx context.Context, inputID, leaseToken string, params ListTasksParams) (InternalTasksListResp, error) {
+	q := url.Values{}
+	if s := strings.TrimSpace(params.Status); s != "" {
+		q.Set("status", s)
+	}
+	if s := strings.TrimSpace(params.HostID); s != "" {
+		q.Set("host_id", s)
+	}
+	if s := strings.TrimSpace(params.MessageID); s != "" {
+		q.Set("message_id", s)
+	}
+	if params.CurrentInputOnly {
+		q.Set("current_input_only", "1")
+	}
+	if params.Limit > 0 {
+		q.Set("limit", strconv.Itoa(params.Limit))
+	}
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/tasks"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp InternalTasksListResp
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	return resp, err
+}
+
+// GetTask calls GET /internal/agent/inputs/{input_id}/tasks/{task_id}.
+func (c *Client) GetTask(ctx context.Context, inputID, leaseToken, taskID string) (TaskView, error) {
+	var resp TaskView
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/tasks/" + url.PathEscape(taskID)
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	return resp, err
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {

@@ -344,11 +344,15 @@ CREATE TABLE IF NOT EXISTS supervisor_context_messages(id INTEGER PRIMARY KEY AU
 CREATE TABLE IF NOT EXISTS supervisor_compaction_drafts(id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, source_epoch INTEGER NOT NULL, from_turn INTEGER NOT NULL, to_turn INTEGER NOT NULL, summary_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'staged', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS personal_agent_settings(server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, settings_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(server_url, host_id, account_user_id));
 CREATE TABLE IF NOT EXISTS personal_agent_host_auth(server_url TEXT NOT NULL, account_user_id TEXT NOT NULL, auth_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(server_url, account_user_id));
+CREATE TABLE IF NOT EXISTS pa_operations(server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, operation_id TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL, task_kind TEXT NOT NULL, executor TEXT NOT NULL, request_hash TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL, receipt_id TEXT NOT NULL, approval_id TEXT, approval_status TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0, native_session_id TEXT, result_summary TEXT, result_json TEXT, error_code TEXT, error_message TEXT, side_effect_risk INTEGER NOT NULL DEFAULT 0, exec_started INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, PRIMARY KEY(server_url, host_id, account_user_id, operation_id));
+CREATE TABLE IF NOT EXISTS pa_event_outbox(event_id TEXT PRIMARY KEY, server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL, native_session_id TEXT, native_turn_id TEXT, summary TEXT NOT NULL, content TEXT NOT NULL, artifacts_json TEXT NOT NULL DEFAULT '[]', payload_json TEXT NOT NULL DEFAULT '{}', occurred_at TEXT NOT NULL, acked_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_sent_at TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status);
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_sup_ctx_msgs ON supervisor_context_messages(conversation_id, epoch, seq);
 CREATE INDEX IF NOT EXISTS idx_sup_compact_drafts ON supervisor_compaction_drafts(conversation_id, source_epoch, status);
+CREATE INDEX IF NOT EXISTS idx_pa_ops_status ON pa_operations(server_url, host_id, status);
+CREATE INDEX IF NOT EXISTS idx_pa_outbox_pending ON pa_event_outbox(server_url, host_id, acked_at, created_at);
 "#;
 
 impl HostStore {

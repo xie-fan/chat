@@ -21,7 +21,8 @@ const ALLOWED_DEFAULT_HARNESSES: &[&str] =
     &["auto", "antigravity", "codex", "pi", "deepseek", "claude"];
 const MAX_SNAPSHOT_JSON_BYTES: usize = 256 * 1024;
 const CAPABILITIES_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCAL_TOOL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const SUBMIT_ACCEPT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_TOOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PersonalAgentHostView {
@@ -38,6 +39,7 @@ pub struct PersonalAgentHostView {
     pub local_tools_enabled: bool,
     pub approval_mode: String,
     pub default_harness: String,
+    pub allowed_roots: Vec<String>,
     pub harnesses: Value,
     pub projects: Value,
     pub capabilities: Value,
@@ -219,7 +221,7 @@ fn sanitize_local_tool_args(tool: &str, args: Value) -> AppResult<Value> {
     Ok(Value::Object(clean))
 }
 
-fn map_host_rpc_error(raw: &str) -> AppError {
+pub(crate) fn map_host_rpc_error(raw: &str) -> AppError {
     let (code, msg) = match raw.split_once(':') {
         Some((c, rest)) => (c.trim(), rest.trim()),
         None => ("", raw.trim()),
@@ -237,6 +239,7 @@ fn map_host_rpc_error(raw: &str) -> AppError {
         "local_tools_disabled" => {
             AppError::coded(StatusCode::FORBIDDEN, "local_tools_disabled", message)
         }
+        "harness_disabled" => AppError::coded(StatusCode::FORBIDDEN, "harness_disabled", message),
         "cloud_control_disabled" => {
             AppError::coded(StatusCode::FORBIDDEN, "cloud_control_disabled", message)
         }
@@ -252,6 +255,9 @@ fn map_host_rpc_error(raw: &str) -> AppError {
         "approval_required" => AppError::coded(StatusCode::FORBIDDEN, "approval_required", message),
         "stale_grants_cache" => {
             AppError::coded(StatusCode::CONFLICT, "stale_grants_cache", message)
+        }
+        "operation_conflict" => {
+            AppError::coded(StatusCode::CONFLICT, "operation_conflict", message)
         }
         "host_id_mismatch" => AppError::coded(StatusCode::CONFLICT, "host_id_mismatch", message),
         _ => AppError::bad_request(message),
@@ -295,6 +301,132 @@ where
     ))
 }
 
+fn sanitize_allowed_roots(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().count() > 1024 {
+            continue;
+        }
+        let key = super::tasks::normalize_host_path_key(trimmed)
+            .map(|(_, k)| k)
+            .unwrap_or_else(|_| trimmed.to_string());
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_allowed_roots(capabilities: &Value) -> Vec<String> {
+    sanitize_allowed_roots(capabilities.get("allowed_roots"))
+}
+
+/// 仅从本机显式添加和授权的来源（allowed_roots 与 source='manual' 的项目目录）收集直接工具根目录；
+/// 来自 hook 或未经确认来源的目录绝不作为直接工具权限来源。
+pub(crate) fn extract_authorized_direct_roots(capabilities: &Value, projects: &Value) -> Vec<String> {
+    let mut out = extract_allowed_roots(capabilities);
+    let mut seen: std::collections::HashSet<String> = out
+        .iter()
+        .map(|s| {
+            super::tasks::normalize_host_path_key(s)
+                .map(|(_, k)| k)
+                .unwrap_or_else(|_| s.clone())
+        })
+        .collect();
+    if let Some(arr) = projects.as_array() {
+        for proj in arr {
+            if proj.get("source").and_then(Value::as_str) != Some("manual") {
+                continue;
+            }
+            if let Some(dirs) = proj.get("directories").and_then(Value::as_array) {
+                for d in dirs {
+                    let Some(raw) = d.as_str() else {
+                        continue;
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().count() > 1024 {
+                        continue;
+                    }
+                    let key = super::tasks::normalize_host_path_key(trimmed)
+                        .map(|(_, k)| k)
+                        .unwrap_or_else(|_| trimmed.to_string());
+                    if seen.insert(key) {
+                        out.push(trimmed.to_string());
+                        if out.len() >= 128 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn require_paired_host_operator_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner_id: Uuid,
+    host_id: Uuid,
+) -> AppResult<(HostRole, String, i64)> {
+    let row = sqlx::query_as::<_, (String, String, i64, bool, bool)>(
+        "SELECT g.role, h.name, h.grants_version,
+                EXISTS (
+                    SELECT 1 FROM acp_host_grants og
+                      JOIN users ou ON ou.id = og.user_id
+                     WHERE og.host_id = h.id
+                       AND og.role = 'owner'
+                       AND ou.disabled_at IS NULL
+                ) AS has_active_owner,
+                EXISTS (
+                    SELECT 1 FROM acp_host_tokens ht
+                     WHERE ht.host_id = h.id
+                       AND ht.revoked_at IS NULL
+                       AND (ht.expires_at IS NULL OR ht.expires_at > now())
+                ) AS has_active_token
+           FROM acp_hosts h
+           JOIN acp_host_grants g ON g.host_id = h.id
+           JOIN users u ON u.id = g.user_id
+          WHERE h.id = $1
+            AND g.user_id = $2
+            AND u.account_kind = 'human'
+            AND u.disabled_at IS NULL
+          FOR SHARE OF h",
+    )
+    .bind(host_id)
+    .bind(owner_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AppError::not_found("host not found"))?;
+
+    if !row.3 {
+        return Err(AppError::forbidden("宿主没有可用 owner"));
+    }
+    if !row.4 {
+        return Err(AppError::coded(
+            StatusCode::FORBIDDEN,
+            "host_not_paired",
+            "目标宿主配对凭据已撤销或失效，请重新配对",
+        ));
+    }
+    let role = HostRole::from_str(&row.0)
+        .ok_or_else(|| AppError::forbidden("insufficient host role"))?;
+    if role < HostRole::Operator {
+        return Err(AppError::forbidden("insufficient host role"));
+    }
+    Ok((role, row.1, row.2))
+}
+
 async fn upsert_snapshot(
     st: &SharedState,
     host_id: Uuid,
@@ -329,11 +461,19 @@ async fn upsert_snapshot(
         .filter(|v| v.is_array())
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let capabilities = payload
+    let mut capabilities = payload
         .get("capabilities")
         .filter(|v| v.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let allowed_roots = sanitize_allowed_roots(
+        payload
+            .get("allowed_roots")
+            .or_else(|| capabilities.get("allowed_roots")),
+    );
+    if let Some(obj) = capabilities.as_object_mut() {
+        obj.insert("allowed_roots".to_string(), json!(allowed_roots));
+    }
 
     sqlx::query(
         "INSERT INTO agent_host_snapshots
@@ -418,9 +558,72 @@ pub async fn query_host_capabilities(
     Ok(data)
 }
 
-/// 服务端受控的个人 Agent 直接工具执行原语（供 T09 `operation_id` 幂等派发与隔离集成验收调用；
-/// 不直接暴露为绕过幂等的公共 HTTP 接口）。
-/// 服务端强制注入 `requester_user_id`、`host_id` 与最新 `grants_version`，剥离模型/外部传入的非允许参数。
+/// 在指定在线 `conn_id` 上刷新当前主人的本机能力快照（不在网络等待期间持有存储锁）。
+pub(crate) async fn query_host_capabilities_on_conn(
+    st: &SharedState,
+    owner_id: Uuid,
+    host_id: Uuid,
+    conn_id: Uuid,
+) -> AppResult<Value> {
+    let epoch = st.restore_epoch.load(std::sync::atomic::Ordering::Acquire);
+    for attempt in 0..2 {
+        let inflight = {
+            let Some(_storage) = crate::backup::storage_operation(st) else {
+                return Err(AppError::coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "maintenance",
+                    "服务维护中",
+                ));
+            };
+            let (_role, grants_version) =
+                require_active_human_host_operator(st, owner_id, host_id).await?;
+            crate::acp::start_personal_agent_host_rpc_on_conn(
+                st,
+                host_id,
+                conn_id,
+                "pa_get_capabilities",
+                json!({
+                    "protocol": PERSONAL_AGENT_PROTOCOL,
+                    "host_id": host_id,
+                    "requester_user_id": owner_id,
+                    "grants_version": grants_version,
+                }),
+            )?
+        };
+        match inflight.wait(CAPABILITIES_RPC_TIMEOUT).await? {
+            Ok(data) => {
+                if let Some(_storage) = crate::backup::storage_operation(st) {
+                    if st.restore_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
+                        && st
+                            .acp_hosts
+                            .get(&host_id)
+                            .is_some_and(|c| c.conn_id == conn_id)
+                    {
+                        let _ = upsert_snapshot(st, host_id, owner_id, &data).await;
+                    }
+                }
+                return Ok(data);
+            }
+            Err(host_err) => {
+                if host_err.trim_start().starts_with("stale_grants_cache:") && attempt == 0 {
+                    let _ = require_active_human_host_operator(st, owner_id, host_id).await?;
+                    crate::supervisor::relay::push_host_grants_sync(st, host_id, false).await;
+                    continue;
+                }
+                return Err(map_host_rpc_error(&host_err));
+            }
+        }
+    }
+    Err(AppError::coded(
+        StatusCode::CONFLICT,
+        "stale_grants_cache",
+        "宿主授权缓存同步失败",
+    ))
+}
+
+/// 服务端受控的个人 Agent 直接工具执行兼容封装：
+/// 统一走宿主持久幂等异步路径 `pa_op_submit`（15s 接单）+ `pa_op_status` 轮询，
+/// 不再保留任何绕过幂等的同步 `pa_exec_local_tool` 路径。
 pub async fn execute_local_tool(
     st: &SharedState,
     owner_id: Uuid,
@@ -435,24 +638,91 @@ pub async fn execute_local_tool(
         )));
     }
     let clean_args = sanitize_local_tool_args(tool, args)?;
-    invoke_personal_agent_rpc(
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+
+    let receipt = invoke_personal_agent_rpc(
         st,
         owner_id,
         host_id,
-        "pa_exec_local_tool",
-        LOCAL_TOOL_RPC_TIMEOUT,
+        "pa_op_submit",
+        SUBMIT_ACCEPT_RPC_TIMEOUT,
         |grants_version| {
             json!({
                 "protocol": PERSONAL_AGENT_PROTOCOL,
                 "host_id": host_id,
                 "requester_user_id": owner_id,
                 "grants_version": grants_version,
-                "tool": tool,
-                "args": clean_args,
+                "task_id": task_id,
+                "operation_id": op_id,
+                "kind": "create",
+                "task_kind": "local_tool",
+                "executor": tool,
+                "params": clean_args,
             })
         },
     )
-    .await
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + LOCAL_TOOL_WAIT_TIMEOUT;
+    let mut latest = receipt;
+    loop {
+        match latest.get("status").and_then(Value::as_str) {
+            Some("completed") => {
+                return Ok(json!({
+                    "tool": tool,
+                    "host_id": host_id,
+                    "requester_user_id": owner_id,
+                    "verified_role": latest.get("verified_role").cloned().unwrap_or(Value::Null),
+                    "grants_version": latest.get("grants_version").cloned().unwrap_or(Value::Null),
+                    "result": latest.get("result").cloned().unwrap_or(Value::Null),
+                    "summary": latest.get("result_summary").cloned().unwrap_or(Value::Null),
+                    "content": latest
+                        .get("latest_event")
+                        .and_then(|e| e.get("content"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                }));
+            }
+            Some("failed") => {
+                let code = latest
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local_tool_failed");
+                let msg = latest
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("本机工具执行失败");
+                return Err(map_host_rpc_error(&format!("{code}: {msg}")));
+            }
+            Some("canceled") => {
+                return Err(AppError::conflict("本机工具操作已取消"));
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::bad_gateway("等待宿主机执行结果超时"));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        latest = invoke_personal_agent_rpc(
+            st,
+            owner_id,
+            host_id,
+            "pa_op_status",
+            SUBMIT_ACCEPT_RPC_TIMEOUT,
+            |grants_version| {
+                json!({
+                    "protocol": PERSONAL_AGENT_PROTOCOL,
+                    "host_id": host_id,
+                    "requester_user_id": owner_id,
+                    "grants_version": grants_version,
+                    "task_id": task_id,
+                    "operation_id": op_id,
+                })
+            },
+        )
+        .await?;
+    }
 }
 
 fn host_view_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> PersonalAgentHostView {
@@ -463,6 +733,8 @@ fn host_view_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> Personal
         .get(&host_id)
         .map(|c| (true, c.personal_agent_v1));
     let (live_online, personal_agent_v1) = conn_caps.unwrap_or((false, false));
+    let capabilities: Value = row.get("capabilities_json");
+    let allowed_roots = extract_allowed_roots(&capabilities);
     PersonalAgentHostView {
         host_id,
         name: row.get("name"),
@@ -477,9 +749,10 @@ fn host_view_from_row(st: &SharedState, row: &sqlx::postgres::PgRow) -> Personal
         local_tools_enabled: row.get("local_tools_enabled"),
         approval_mode: row.get("approval_mode"),
         default_harness: row.get("default_harness"),
+        allowed_roots,
         harnesses: row.get("harnesses_json"),
         projects: row.get("projects_json"),
-        capabilities: row.get("capabilities_json"),
+        capabilities,
         snapshot_updated_at: row.get("snapshot_updated_at"),
     }
 }

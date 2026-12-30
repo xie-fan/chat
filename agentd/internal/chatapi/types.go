@@ -72,14 +72,17 @@ type ClaimAgentView struct {
 
 // ClaimInputView matches Rust worker::ClaimInputView.
 type ClaimInputView struct {
-	ID         string                `json:"id"`
-	Seq        int64                 `json:"seq"`
-	SourceKind string                `json:"source_kind"`
-	SourceKey  string                `json:"source_key"`
-	MessageID  *string               `json:"message_id"`
-	BatchID    *string               `json:"batch_id"`
-	CreatedAt  time.Time             `json:"created_at"`
-	Messages   []InternalMessageView `json:"messages"`
+	ID                   string                `json:"id"`
+	Seq                  int64                 `json:"seq"`
+	SourceKind           string                `json:"source_kind"`
+	SourceKey            string                `json:"source_key"`
+	MessageID            *string               `json:"message_id"`
+	BatchID              *string               `json:"batch_id"`
+	CreatedAt            time.Time             `json:"created_at"`
+	Messages             []InternalMessageView `json:"messages"`
+	DeviceEvent          *ClaimDeviceEventView `json:"device_event,omitempty"`
+	RegisteredOperations []TaskOperationView   `json:"registered_operations,omitempty"`
+	ReferencedTasks      []MessageTaskLinkView `json:"referenced_tasks,omitempty"`
 }
 
 // ClaimModelsView matches Rust worker::ClaimModelsView.
@@ -390,4 +393,254 @@ type DownloadedAttachment struct {
 	ContentType string
 	FileName    string
 	Truncated   bool
+}
+
+// HostHarnessView matches one harness entry inside PersonalAgentHostView.Harnesses.
+type HostHarnessView struct {
+	ID           string   `json:"id"`
+	Enabled      bool     `json:"enabled"`
+	Version      string   `json:"version,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	VerifiedAt   string   `json:"verified_at,omitempty"`
+}
+
+// HostProjectView matches one project entry inside PersonalAgentHostView.Projects.
+type HostProjectView struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Aliases          []string `json:"aliases,omitempty"`
+	Directories      []string `json:"directories,omitempty"`
+	NativeHarness    string   `json:"native_harness,omitempty"`
+	NativeProjectID  string   `json:"native_project_id,omitempty"`
+	PreferredHarness string   `json:"preferred_harness,omitempty"`
+	Source           string   `json:"source,omitempty"`
+}
+
+// PersonalAgentHostView matches Rust devices::PersonalAgentHostView.
+type PersonalAgentHostView struct {
+	HostID            string            `json:"host_id"`
+	Name              string            `json:"name"`
+	OS                string            `json:"os"`
+	Online            bool              `json:"online"`
+	PersonalAgentV1   bool              `json:"personal_agent_v1"`
+	MyRole            string            `json:"my_role"`
+	GrantsVersion     int64             `json:"grants_version"`
+	BoundMachineID    *string           `json:"bound_machine_id"`
+	BoundMachineName  *string           `json:"bound_machine_name"`
+	BoundAt           *time.Time        `json:"bound_at"`
+	LocalToolsEnabled bool              `json:"local_tools_enabled"`
+	ApprovalMode      string            `json:"approval_mode"`
+	DefaultHarness    string            `json:"default_harness"`
+	AllowedRoots      []string          `json:"allowed_roots"`
+	Harnesses         []HostHarnessView `json:"harnesses"`
+	Projects          []HostProjectView `json:"projects"`
+	Capabilities      json.RawMessage   `json:"capabilities"`
+	SnapshotUpdatedAt *time.Time        `json:"snapshot_updated_at"`
+}
+
+// TaskAttachmentView matches Rust tasks::TaskAttachmentView.
+type TaskAttachmentView struct {
+	AttachmentID string  `json:"attachment_id"`
+	Available    bool    `json:"available"`
+	FileName     *string `json:"file_name,omitempty"`
+	MIME         *string `json:"mime,omitempty"`
+	Size         *int64  `json:"size,omitempty"`
+}
+
+// TaskOperationView matches Rust tasks::TaskOperationView.
+type TaskOperationView struct {
+	ID                 string               `json:"id"`
+	TaskID             string               `json:"task_id"`
+	Seq                int64                `json:"seq"`
+	Kind               string               `json:"kind"`
+	ToolName           string               `json:"tool_name"`
+	Status             string               `json:"status"`
+	ApprovalRequired   bool                 `json:"approval_required"`
+	DispatchState      string               `json:"dispatch_state,omitempty"`
+	QueuedWhileOffline bool                 `json:"queued_while_offline,omitzero"`
+	ApprovalID         *string              `json:"approval_id,omitempty"`
+	ApprovalStatus     *string              `json:"approval_status,omitempty"`
+	ApprovalDecidedBy  *string              `json:"approval_decided_by,omitempty"`
+	ApprovalDecidedAt  *time.Time           `json:"approval_decided_at,omitempty"`
+	ReconcileStatus    *string              `json:"reconcile_status,omitempty"`
+	ReconcileReason    *string              `json:"reconcile_reason,omitempty"`
+	ReconcileEventID   *string              `json:"reconcile_event_id,omitempty"`
+	InputID            *string              `json:"input_id"`
+	SourceMessageID    *string              `json:"source_message_id"`
+	ReplyMessageID     *string              `json:"reply_message_id"`
+	TargetOpID         *string              `json:"target_op_id"`
+	Instruction        string               `json:"instruction"`
+	Params             json.RawMessage      `json:"params"`
+	AttachmentIDs      []string             `json:"attachment_ids"`
+	Attachments        []TaskAttachmentView `json:"attachments"`
+	ReceiptID          *string              `json:"receipt_id"`
+	ReceiptStatus      *string              `json:"receipt_status"`
+	Receipt            json.RawMessage      `json:"receipt"`
+	ReceiptAt          *time.Time           `json:"receipt_at"`
+	ResultSummary      *string              `json:"result_summary"`
+	Result             json.RawMessage      `json:"result"`
+	CreatedAt          time.Time            `json:"created_at"`
+	UpdatedAt          time.Time            `json:"updated_at"`
+}
+
+// TaskEventView matches Rust tasks::TaskEventView.
+type TaskEventView struct {
+	ID              string          `json:"id"`
+	TaskID          string          `json:"task_id"`
+	OperationID     *string         `json:"operation_id"`
+	HostID          string          `json:"host_id"`
+	ExternalEventID string          `json:"external_event_id"`
+	Kind            string          `json:"kind"`
+	NativeSessionID *string         `json:"native_session_id"`
+	NativeTurnID    *string         `json:"native_turn_id"`
+	Summary         string          `json:"summary"`
+	Content         string          `json:"content"`
+	Artifacts       json.RawMessage `json:"artifacts"`
+	Payload         json.RawMessage `json:"payload"`
+	InputID         *string         `json:"input_id"`
+	ReplyMessageID  *string         `json:"reply_message_id"`
+	OccurredAt      time.Time       `json:"occurred_at"`
+	CreatedAt       time.Time       `json:"created_at"`
+}
+
+// TaskView matches Rust tasks::TaskView.
+type TaskView struct {
+	ID              string              `json:"id"`
+	OwnerID         string              `json:"owner_id"`
+	DMID            string              `json:"dm_id"`
+	HostID          string              `json:"host_id"`
+	HostName        string              `json:"host_name"`
+	HostOnline      bool                `json:"host_online"`
+	TaskKind        string              `json:"task_kind"`
+	Executor        string              `json:"executor"`
+	ProjectID       *string             `json:"project_id"`
+	ProjectName     *string             `json:"project_name"`
+	NativeProjectID *string             `json:"native_project_id"`
+	WorkDir         string              `json:"work_dir"`
+	NativeSessionID *string             `json:"native_session_id"`
+	Title           string              `json:"title"`
+	Status          string              `json:"status"`
+	CancelRequested bool                `json:"cancel_requested"`
+	ApprovalPolicy  string              `json:"approval_policy"`
+	SourceInputID   *string             `json:"source_input_id"`
+	SourceMessageID *string             `json:"source_message_id"`
+	ReplyMessageID  *string             `json:"reply_message_id"`
+	ResultSummary   *string             `json:"result_summary"`
+	Result          json.RawMessage     `json:"result"`
+	LastEvent       *TaskEventView      `json:"last_event"`
+	Operations      []TaskOperationView `json:"operations"`
+	Events          []TaskEventView     `json:"events"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+}
+
+// MessageTaskLinkView matches Rust tasks::MessageTaskLinkView.
+type MessageTaskLinkView struct {
+	MessageID          string  `json:"message_id"`
+	LinkSource         string  `json:"link_source"`
+	TaskID             string  `json:"task_id"`
+	OperationID        *string `json:"operation_id"`
+	OperationSeq       *int64  `json:"operation_seq"`
+	EventID            *string `json:"event_id"`
+	HostID             string  `json:"host_id"`
+	HostName           string  `json:"host_name"`
+	TaskKind           string  `json:"task_kind"`
+	Executor           string  `json:"executor"`
+	ProjectName        *string `json:"project_name"`
+	WorkDir            string  `json:"work_dir"`
+	Title              string  `json:"title"`
+	Status             string  `json:"status"`
+	CancelRequested    bool    `json:"cancel_requested"`
+	InstructionExcerpt *string `json:"instruction_excerpt"`
+}
+
+// ClaimReconcileView matches Rust task_events::ClaimReconcileView.
+type ClaimReconcileView struct {
+	TaskID                string   `json:"task_id"`
+	OperationID           string   `json:"operation_id"`
+	Reason                string   `json:"reason"`
+	Status                string   `json:"status"`
+	AllowedDecisions      []string `json:"allowed_decisions"`
+	Verbatim              bool     `json:"verbatim,omitzero"`
+	HasNewerOwnerMessages bool     `json:"has_newer_owner_messages,omitzero"`
+}
+
+// ClaimDeviceEventView matches Rust task_events::ClaimDeviceEventView.
+type ClaimDeviceEventView struct {
+	EventID              string              `json:"event_id"`
+	ExternalEventID      string              `json:"external_event_id"`
+	TaskID               string              `json:"task_id"`
+	OperationID          *string             `json:"operation_id"`
+	HostID               string              `json:"host_id"`
+	HostName             string              `json:"host_name"`
+	TaskKind             string              `json:"task_kind"`
+	Executor             string              `json:"executor"`
+	ProjectID            *string             `json:"project_id"`
+	ProjectName          *string             `json:"project_name"`
+	WorkDir              string              `json:"work_dir"`
+	NativeSessionID      *string             `json:"native_session_id"`
+	NativeTurnID         *string             `json:"native_turn_id"`
+	Title                string              `json:"title"`
+	TaskStatus           string              `json:"task_status"`
+	EventKind            string              `json:"event_kind"`
+	Summary              string              `json:"summary"`
+	Content              string              `json:"content"`
+	Artifacts            json.RawMessage     `json:"artifacts"`
+	OperationInstruction *string             `json:"operation_instruction"`
+	SourceMessageID      *string             `json:"source_message_id"`
+	OccurredAt           time.Time           `json:"occurred_at"`
+	Reconcile            *ClaimReconcileView `json:"reconcile,omitempty"`
+}
+
+// ReconcileOperationReq matches Rust tasks::ReconcileOperationReq (strictly deny_unknown_fields).
+type ReconcileOperationReq struct {
+	TaskID              string `json:"task_id"`
+	OperationID         string `json:"operation_id"`
+	Decision            string `json:"decision"`
+	AdjustedInstruction string `json:"adjusted_instruction,omitempty"`
+	Summary             string `json:"summary,omitempty"`
+}
+
+// OperateTaskReq matches Rust tasks::OperateTaskReq (strictly deny_unknown_fields on Rust side).
+type OperateTaskReq struct {
+	Kind               string          `json:"kind"`
+	TaskID             string          `json:"task_id"`
+	OpID               string          `json:"op_id"`
+	BaseHistoryVersion *int64          `json:"base_history_version,omitempty"`
+	SourceMessageID    *string         `json:"source_message_id,omitempty"`
+	TaskKind           string          `json:"task_kind,omitempty"`
+	HostID             string          `json:"host_id,omitempty"`
+	Executor           string          `json:"executor,omitempty"`
+	ProjectID          string          `json:"project_id,omitempty"`
+	WorkDir            string          `json:"work_dir,omitempty"`
+	Title              string          `json:"title,omitempty"`
+	Instruction        string          `json:"instruction,omitempty"`
+	ToolArgs           json.RawMessage `json:"tool_args,omitempty"`
+	AttachmentIDs      []string        `json:"attachment_ids,omitempty"`
+	Verbatim           bool            `json:"verbatim,omitzero"`
+	TargetOpID         string          `json:"target_op_id,omitempty"`
+	Reason             string          `json:"reason,omitempty"`
+}
+
+// OperateTaskResp matches Rust tasks::OperateTaskResp.
+type OperateTaskResp struct {
+	Task      TaskView          `json:"task"`
+	Operation TaskOperationView `json:"operation"`
+	Replayed  bool              `json:"replayed"`
+}
+
+// ListTasksParams holds query parameters for GET /internal/agent/inputs/{id}/tasks.
+type ListTasksParams struct {
+	Status           string
+	HostID           string
+	MessageID        string
+	CurrentInputOnly bool
+	Limit            int
+}
+
+// InternalTasksListResp matches Rust tasks::InternalTasksListResp.
+type InternalTasksListResp struct {
+	Tasks                  []TaskView            `json:"tasks"`
+	CurrentInputOperations []TaskOperationView   `json:"current_input_operations"`
+	MessageMatches         []MessageTaskLinkView `json:"message_matches"`
 }

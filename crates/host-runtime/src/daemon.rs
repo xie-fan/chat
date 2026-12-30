@@ -6,21 +6,20 @@
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::dirs;
 use crate::personal_agent::{
-    normalize_server_url, GrantCheckResult, HarnessTogglePatch, LocalAccountScope,
-    PersonalAgentLocalSettings, PersonalAgentLocalSettingsPatch, PersonalAgentScope,
-    PERSONAL_AGENT_LOCAL_TOOLS, PERSONAL_AGENT_PROTOCOL,
+    normalize_server_url, HarnessTogglePatch, LocalAccountScope, PersonalAgentLocalSettings,
+    PersonalAgentLocalSettingsPatch, PersonalAgentScope,
 };
 use crate::store::{
     CachedMessage, GrantEntry, HostStore, LocalPolicy, PendingReply, ProcessedMessage,
     QuotedMessagePreview, Schedule, StagedAttachment, SupervisorLocalConfig,
 };
 use crate::supervisor_engine::{EngineBridge, SupervisorEngine, WakeupRequest};
-use crate::tools::{self, LocalToolPolicy};
 use crate::{host_data_dir, http_client_for_url};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -104,6 +103,7 @@ pub struct HostRuntime {
     conn_done: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
     live_out_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
     bg_started: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pub(crate) running_pa_ops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
 }
 
 impl HostRuntime {
@@ -117,6 +117,7 @@ impl HostRuntime {
 
     pub fn with_data_dir(data_dir: PathBuf, options: HostRuntimeOptions) -> Result<Self, String> {
         let store = Arc::new(HostStore::open(&data_dir)?);
+        let _ = store.pa_recover_interrupted_operations();
         let engine = SupervisorEngine::new(store.clone());
         let desktop_account_scoped = options.desktop_account_scoped;
         let auth_path = data_dir.join("host-auth.json");
@@ -151,7 +152,22 @@ impl HostRuntime {
             conn_done: Arc::new(Mutex::new(None)),
             live_out_tx: Arc::new(Mutex::new(None)),
             bg_started: Arc::new(Mutex::new(None)),
+            running_pa_ops: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub(crate) fn live_out_tx_clone(&self) -> Option<mpsc::Sender<Value>> {
+        self.live_out_tx.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_frame_for_test(
+        &self,
+        text: &str,
+        auth: &HostAuthStore,
+        out_tx: &mpsc::Sender<Value>,
+    ) -> bool {
+        self.handle_frame(text, auth, out_tx).await
     }
 
     pub fn install_id(&self) -> uuid::Uuid {
@@ -727,6 +743,7 @@ impl HostRuntime {
         if let Some(tx) = self.bg_started.lock().unwrap().take() {
             let _ = tx.send(true);
         }
+        self.engine.set_bridge(EngineBridge::default());
         self.engine.shutdown().await;
     }
 
@@ -1130,12 +1147,23 @@ impl HostRuntime {
             }
         };
         let (mut sink, mut stream) = socket.split();
-        let hello = auth.host_hello_with_install_id(self.install_id(), dirs::roots(), None);
+        let mut hello = auth.host_hello_with_install_id(self.install_id(), dirs::roots(), None);
+        if let Some(obj) = hello.as_object_mut() {
+            obj.insert(
+                "desktop_account_scoped".into(),
+                json!(self.desktop_account_scoped),
+            );
+            if let Some(active) = self.active_account() {
+                obj.insert("active_account_user_id".into(), json!(active.user_id));
+            }
+        }
         if let Err(err) = sink.send(WsMessage::Text(hello.to_string().into())).await {
             self.status.lock().unwrap().last_error = Some(format!("发送 host_hello 失败：{err}"));
             return ConnOutcome::Reconnect { was_ready: false };
         }
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+        let mut pa_outbox_tick = tokio::time::interval(Duration::from_secs(2));
+        pa_outbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut was_ready = false;
         loop {
             tokio::select! {
@@ -1151,6 +1179,12 @@ impl HostRuntime {
                         self.status.lock().unwrap().last_error = Some(format!("WebSocket 发送失败：{err}"));
                         return ConnOutcome::Reconnect { was_ready };
                     }
+                }
+                _ = pa_outbox_tick.tick(), if was_ready => {
+                    let rt = self.clone();
+                    tokio::spawn(async move {
+                        rt.flush_pa_outbox().await;
+                    });
                 }
                 frame = stream.next() => match frame {
                     Some(Ok(WsMessage::Ping(data))) => {
@@ -1265,6 +1299,7 @@ impl HostRuntime {
                 let rt = self.clone();
                 tokio::spawn(async move {
                     rt.flush_ready_replies().await;
+                    rt.flush_pa_outbox().await;
                 });
             }
             "host_grants_sync" => {
@@ -1309,6 +1344,12 @@ impl HostRuntime {
                         return true;
                     }
                 }
+                if !sync_hid.is_empty() {
+                    self.resume_readonly_accepted_ops(&auth.server_url, sync_hid);
+                }
+            }
+            "pa_task_event_ack" => {
+                self.handle_pa_task_event_ack(&v, auth);
             }
             "supervisor_config_sync" => {
                 if let Some(sup) = v.get("supervisor") {
@@ -1383,162 +1424,6 @@ impl HostRuntime {
         self.handle_rpc_with_dialect(method, params, true).await
     }
 
-    async fn handle_personal_agent_rpc(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, String> {
-        if !self.local_policy().cloud_control_enabled {
-            return Err("cloud_control_disabled: 宿主机已关闭云端控制".into());
-        }
-        if params.get("protocol").and_then(Value::as_str) != Some(PERSONAL_AGENT_PROTOCOL) {
-            return Err("invalid_protocol: 缺少或无效的 personal_agent_v1 协议声明".into());
-        }
-        let auth = self
-            .current_auth()
-            .ok_or_else(|| "host_id_mismatch: 宿主机未配对".to_string())?;
-        let current_host_id = auth
-            .host_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.engine.host_id());
-        if current_host_id.is_empty() {
-            return Err("host_id_mismatch: 宿主机缺少有效 host_id".into());
-        }
-        let req_host_id = params
-            .get("host_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if req_host_id != current_host_id {
-            return Err("host_id_mismatch: 请求 host_id 与当前宿主连接不匹配".into());
-        }
-        let requester_user_id = params
-            .get("requester_user_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "missing_requester_user_id: 缺少服务端注入的请求者身份".to_string())?;
-        let grants_version = params
-            .get("grants_version")
-            .and_then(Value::as_i64)
-            .filter(|&v| v >= 0)
-            .ok_or_else(|| "missing_grants_version: 缺少服务端注入的 grants_version".to_string())?;
-        if self.desktop_account_scoped && self.active_account().is_none() {
-            return Err("unauthorized_host_role: 桌面端未登录".into());
-        }
-        if let Some(active) = self.active_account() {
-            if active.server_url != normalize_server_url(&auth.server_url) {
-                return Err("host_id_mismatch: 桌面端已切换服务器".into());
-            }
-            if active.user_id != requester_user_id {
-                return Err("unauthorized_host_role: 请求者与当前桌面端登录账号不一致".into());
-            }
-        }
-
-        // Verify authorization strictly against local grant_cache; NEVER trust caller-supplied role or trigger_kind.
-        let (verified_role, verified_version) = match self.store.verify_personal_agent_grant(
-            &current_host_id,
-            requester_user_id,
-            grants_version,
-        )? {
-            GrantCheckResult::Authorized {
-                role,
-                grants_version,
-            } => (role, grants_version),
-            GrantCheckResult::StaleCache { reason } => {
-                return Err(format!("stale_grants_cache: {reason}"));
-            }
-            GrantCheckResult::StaleRequest {
-                cached_version,
-                request_version,
-            } => {
-                return Err(format!(
-                    "stale_request_grants_version: 请求版本 {request_version} 落后于宿主最新授权版本 {cached_version}"
-                ));
-            }
-            GrantCheckResult::Unauthorized { reason } => {
-                return Err(format!("unauthorized_host_role: {reason}"));
-            }
-        };
-
-        let scope = PersonalAgentScope::new(&auth.server_url, &current_host_id, requester_user_id)?;
-        let settings = self.store.personal_agent_settings(&scope)?;
-
-        match method {
-            "pa_get_capabilities" => {
-                let mut payload = settings.capabilities_payload(&current_host_id, requester_user_id);
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("verified_role".into(), json!(verified_role));
-                    obj.insert("grants_version".into(), json!(verified_version));
-                }
-                Ok(payload)
-            }
-            "pa_exec_local_tool" => {
-                if !settings.local_tools_enabled {
-                    return Err("local_tools_disabled: 本机未开启「允许个人 Agent 控制本机」".into());
-                }
-                let tool = params
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !PERSONAL_AGENT_LOCAL_TOOLS.contains(&tool) {
-                    return Err(format!("unsupported_local_tool: 不支持的个人 Agent 本机工具 {tool}"));
-                }
-                let raw_args = match params.get("args") {
-                    Some(Value::Object(_)) => params["args"].clone(),
-                    Some(Value::Null) | None => json!({}),
-                    _ => return Err("invalid_tool_args: args 必须为 JSON 对象".into()),
-                };
-                if let Err((code, msg)) = settings.check_tool_approval(tool) {
-                    return Err(format!("{code}: {msg}"));
-                }
-                let roots = settings.authorized_roots();
-                if roots.is_empty() {
-                    return Err("no_authorized_directories: 尚未配置已授权目录".into());
-                }
-                let blocked_dir = self
-                    .data_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.data_dir.clone());
-                let policy = LocalToolPolicy {
-                    authorized_roots: Some(roots),
-                    scrub_host_env: true,
-                    blocked_dirs: vec![blocked_dir],
-                };
-                let outcome = match tool {
-                    "list_dir" => tools::exec_list_dir(&raw_args, &policy),
-                    "read_file" => tools::exec_read_file(&raw_args, &policy),
-                    "write_file" => tools::exec_write_file(&raw_args, &policy),
-                    "run_command" => tools::exec_run_command(&raw_args, &policy).await,
-                    _ => unreachable!(),
-                };
-                match outcome {
-                    Ok(result) => Ok(json!({
-                        "tool": tool,
-                        "host_id": current_host_id,
-                        "requester_user_id": requester_user_id,
-                        "verified_role": verified_role,
-                        "grants_version": verified_version,
-                        "result": result,
-                    })),
-                    Err((_, val)) => {
-                        let msg = val["error"].as_str().unwrap_or("本机工具执行失败");
-                        if let Some(code) = val.get("code").and_then(Value::as_str) {
-                            Err(format!("{code}: {msg}"))
-                        } else {
-                            Err(msg.to_string())
-                        }
-                    }
-                }
-            }
-            other => Err(format!("不支持的个人 Agent RPC 方法：{other}")),
-        }
-    }
-
     async fn handle_rpc_with_dialect(
         &self,
         method: &str,
@@ -1554,11 +1439,11 @@ impl HostRuntime {
             Value::Object(_) => params,
             _ => return Err("宿主 RPC 参数必须为 JSON 对象".into()),
         };
-        if matches!(method, "pa_get_capabilities" | "pa_exec_local_tool") {
+        if crate::pa_executor::PA_RPC_METHODS.contains(&method) {
             if !allow_personal_agent {
                 return Err("旧版 rpc_req 通道不支持 personal_agent_v1 方法".into());
             }
-            return self.handle_personal_agent_rpc(method, params).await;
+            return self.handle_pa_rpc(method, params).await;
         }
         match method {
             "host_status" => Ok(json!({
@@ -2294,6 +2179,64 @@ mod tests {
         }
     }
 
+    async fn run_pa_local_tool(
+        rt: &HostRuntime,
+        host_id: &str,
+        requester_user_id: &str,
+        grants_version: i64,
+        executor: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let _ = rt
+            .handle_rpc(
+                "pa_op_submit",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": host_id,
+                    "requester_user_id": requester_user_id,
+                    "grants_version": grants_version,
+                    "task_id": task_id,
+                    "operation_id": op_id,
+                    "kind": "create",
+                    "task_kind": "local_tool",
+                    "executor": executor,
+                    "params": args,
+                }),
+            )
+            .await?;
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let s = rt
+                    .handle_rpc(
+                        "pa_op_status",
+                        json!({
+                            "protocol": "personal_agent_v1",
+                            "host_id": host_id,
+                            "requester_user_id": requester_user_id,
+                            "grants_version": grants_version,
+                            "task_id": task_id,
+                            "operation_id": op_id,
+                        }),
+                    )
+                    .await?;
+                match s["status"].as_str() {
+                    Some("completed") => return Ok(s),
+                    Some("failed") => {
+                        let code = s["error_code"].as_str().unwrap_or("local_tool_failed");
+                        let msg = s["error_message"].as_str().unwrap_or("failed");
+                        return Err(format!("{code}: {msg}"));
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(15)).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "pa_op_status timeout".to_string())??;
+        Ok(status)
+    }
+
     #[tokio::test]
     async fn personal_agent_grant_cache_isolation_tools_approval_timeout_and_replay() {
         let dir = tempdir().unwrap();
@@ -2395,7 +2338,20 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = rt
+        let err = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "list_dir",
+            json!({ "path": sandbox.to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("local_tools_disabled:"), "{err}");
+
+        // Legacy synchronous pa_exec_local_tool path is removed
+        let legacy_err = rt
             .handle_rpc(
                 "pa_exec_local_tool",
                 json!({
@@ -2409,12 +2365,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.starts_with("local_tools_disabled:"), "{err}");
+        assert!(legacy_err.contains("不支持"), "{legacy_err}");
 
         // Viewer is rejected even if spoofing role/trigger_kind/approved/local_tools_enabled
         let err = rt
             .handle_rpc(
-                "pa_exec_local_tool",
+                "pa_op_submit",
                 json!({
                     "protocol": "personal_agent_v1",
                     "host_id": "host-pa-1",
@@ -2424,8 +2380,12 @@ mod tests {
                     "trigger_kind": "cron",
                     "local_tools_enabled": true,
                     "approved": true,
-                    "tool": "list_dir",
-                    "args": { "path": sandbox.to_string_lossy() }
+                    "task_id": uuid::Uuid::new_v4().to_string(),
+                    "operation_id": uuid::Uuid::new_v4().to_string(),
+                    "kind": "create",
+                    "task_kind": "local_tool",
+                    "executor": "list_dir",
+                    "params": { "path": sandbox.to_string_lossy() }
                 }),
             )
             .await
@@ -2450,71 +2410,60 @@ mod tests {
         assert_eq!(sync_frame["local_tools_enabled"], true);
 
         // Account isolation: op-b is still disabled locally until explicitly configured for op-b
-        let err = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "op-b",
-                    "grants_version": 1,
-                    "tool": "list_dir",
-                    "args": { "path": sandbox.to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let err = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "op-b",
+            1,
+            "list_dir",
+            json!({ "path": sandbox.to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
         assert!(err.starts_with("local_tools_disabled:"), "{err}");
 
         // Default approval_mode=auto_read: list_dir & read_file work, write_file & run_command require approval
-        let listed = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "list_dir",
-                    "args": { "path": sandbox.to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap();
+        let listed = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "list_dir",
+            json!({ "path": sandbox.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
         // .env is hidden by sensitive filter, leaving note.txt
         assert_eq!(listed["result"]["count"], 1);
-        assert_eq!(listed["result"]["entries"][0]["name"], "note.txt");
+        assert!(listed["result"].get("entries").is_none());
+        assert!(listed["latest_event"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("note.txt"));
 
-        let read = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "read_file",
-                    "args": { "path": sandbox.join("note.txt").to_string_lossy(), "start_line": 2, "end_line": 2 }
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(read["result"]["content"], "beta");
+        let read = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "read_file",
+            json!({ "path": sandbox.join("note.txt").to_string_lossy(), "start_line": 2, "end_line": 2 }),
+        )
+        .await
+        .unwrap();
+        assert!(read["result"].get("content").is_none());
+        assert_eq!(read["latest_event"]["content"], "beta");
 
-        let need_approval = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "write_file",
-                    "args": { "path": sandbox.join("out.txt").to_string_lossy(), "content": "ok" }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let need_approval = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "write_file",
+            json!({ "path": sandbox.join("out.txt").to_string_lossy(), "content": "ok" }),
+        )
+        .await
+        .unwrap_err();
         assert!(need_approval.starts_with("approval_required:"), "{need_approval}");
 
         // Switch approval_mode=allow_all locally and verify write_file, run_command, boundary, sensitive & timeout
@@ -2529,115 +2478,94 @@ mod tests {
         let _ = rx.recv().await;
 
         // Sensitive .env & host data_dir & outside directory MUST be blocked
-        let env_err = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "read_file",
-                    "args": { "path": sandbox.join(".env").to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let env_err = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "read_file",
+            json!({ "path": sandbox.join(".env").to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
         assert!(env_err.starts_with("sensitive_path:"), "{env_err}");
 
-        let outside_err = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "read_file",
-                    "args": { "path": outside.join("secret.txt").to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let outside_err = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "read_file",
+            json!({ "path": outside.join("secret.txt").to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
         assert!(outside_err.starts_with("path_outside_authorized_dirs:"), "{outside_err}");
 
         let escape_dir = dir.path().join("escaped_new_dir");
-        let write_escape = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "write_file",
-                    "args": {
-                        "path": sandbox.join("..").join("escaped_new_dir").join("pwn.txt").to_string_lossy(),
-                        "content": "nope",
-                        "create_dirs": true
-                    }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let write_escape = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "write_file",
+            json!({
+                "path": sandbox.join("..").join("escaped_new_dir").join("pwn.txt").to_string_lossy(),
+                "content": "nope",
+                "create_dirs": true
+            }),
+        )
+        .await
+        .unwrap_err();
         assert!(write_escape.starts_with("path_outside_authorized_dirs:"), "{write_escape}");
         assert!(!escape_dir.exists(), "must reject escape BEFORE creating parent dir");
 
-        let wrote = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "write_file",
-                    "args": { "path": sandbox.join("sub").join("out.txt").to_string_lossy(), "content": "hello-pa" }
-                }),
-            )
-            .await
-            .unwrap();
+        let wrote = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "write_file",
+            json!({ "path": sandbox.join("sub").join("out.txt").to_string_lossy(), "content": "hello-pa" }),
+        )
+        .await
+        .unwrap();
         assert_eq!(wrote["result"]["ok"], true);
         assert_eq!(std::fs::read_to_string(sandbox.join("sub/out.txt")).unwrap(), "hello-pa");
 
-        let cmd_ok = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "run_command",
-                    "args": { "command": "echo pa_cmd_ok", "cwd": sandbox.to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap();
+        let cmd_ok = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "run_command",
+            json!({ "command": "echo pa_cmd_ok", "cwd": sandbox.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
         assert_eq!(cmd_ok["result"]["exit_code"], 0);
-        assert!(cmd_ok["result"]["stdout"].as_str().unwrap().contains("pa_cmd_ok"));
+        assert!(cmd_ok["result"].get("stdout").is_none());
+        assert!(cmd_ok["latest_event"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("pa_cmd_ok"));
 
         let slow_cmd = if cfg!(windows) {
             "Start-Sleep -Seconds 15"
         } else {
             "sleep 15"
         };
-        let cmd_timeout = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "run_command",
-                    "args": { "command": slow_cmd, "cwd": sandbox.to_string_lossy(), "timeout_secs": 1 }
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cmd_timeout["result"]["timed_out"], true);
-        assert!(cmd_timeout["result"]["exit_code"].is_null());
+        let cmd_timeout_err = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "run_command",
+            json!({ "command": slow_cmd, "cwd": sandbox.to_string_lossy(), "timeout_secs": 1 }),
+        )
+        .await
+        .unwrap_err();
+        assert!(cmd_timeout_err.starts_with("command_timed_out:"), "{cmd_timeout_err}");
 
         // Revoke op-b at grants_version=2 -> old grants_version=1 replay MUST be rejected!
         rt.handle_frame(
@@ -2653,20 +2581,16 @@ mod tests {
             &tx,
         )
         .await;
-        let replay_err = rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "host-pa-1",
-                    "requester_user_id": "owner-a",
-                    "grants_version": 1,
-                    "tool": "list_dir",
-                    "args": { "path": sandbox.to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let replay_err = run_pa_local_tool(
+            &rt,
+            "host-pa-1",
+            "owner-a",
+            1,
+            "list_dir",
+            json!({ "path": sandbox.to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
         assert!(replay_err.starts_with("stale_request_grants_version:"), "{replay_err}");
 
         // Switching desktop account clears grant_cache and isolates pairing status
@@ -2946,20 +2870,16 @@ mod tests {
             })
             .unwrap();
         // Owner can list dir_owner; operator has independent scope (can't read owner's dir, and gets ask approval error)
-        let ok_owner = cli_rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "cli-host-1",
-                    "requester_user_id": "owner-1",
-                    "grants_version": 1,
-                    "tool": "list_dir",
-                    "args": { "path": dir_owner.to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap();
+        let ok_owner = run_pa_local_tool(
+            &cli_rt,
+            "cli-host-1",
+            "owner-1",
+            1,
+            "list_dir",
+            json!({ "path": dir_owner.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
         assert_eq!(ok_owner["verified_role"], "owner");
         let op_caps = cli_rt
             .handle_rpc(
@@ -2975,20 +2895,16 @@ mod tests {
             .unwrap();
         assert_eq!(op_caps["verified_role"], "operator");
         assert_eq!(op_caps["approval_mode"], "ask");
-        let op_ask_err = cli_rt
-            .handle_rpc(
-                "pa_exec_local_tool",
-                json!({
-                    "protocol": "personal_agent_v1",
-                    "host_id": "cli-host-1",
-                    "requester_user_id": "op-2",
-                    "grants_version": 1,
-                    "tool": "list_dir",
-                    "args": { "path": dir_op.to_string_lossy() }
-                }),
-            )
-            .await
-            .unwrap_err();
+        let op_ask_err = run_pa_local_tool(
+            &cli_rt,
+            "cli-host-1",
+            "op-2",
+            1,
+            "list_dir",
+            json!({ "path": dir_op.to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
         assert!(op_ask_err.starts_with("approval_required:"), "{op_ask_err}");
 
         srv_task.abort();

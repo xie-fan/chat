@@ -2,10 +2,13 @@
 
 mod crypto;
 mod devices;
+mod dispatcher;
 mod input;
 mod internal;
 mod models;
 mod routes;
+mod task_events;
+mod tasks;
 mod worker;
 
 use crate::error::{AppError, AppResult};
@@ -21,6 +24,10 @@ pub use devices::{
     verify_legacy_host_claim, BindHostHarnessReq, HostHarnessBindingView, LegacyHostClaimView,
     PersonalAgentHostView, VerifyLegacyHostReq, PERSONAL_AGENT_PROTOCOL,
 };
+pub use dispatcher::{handle_host_task_event_frame, spawn_task_dispatcher};
+pub(crate) use dispatcher::{
+    mark_other_conn_dispatching_uncertain, on_host_connected, on_host_disconnected,
+};
 pub(crate) use input::{register_message_in_tx, validate_batch_for_message};
 pub use internal::{build_internal_router, spawn_internal_listener, LEASE_TOKEN_HEADER};
 pub use models::{
@@ -28,6 +35,16 @@ pub use models::{
     ResolvedOwnerModels,
 };
 pub use routes::router;
+pub use task_events::{
+    ingest_host_task_event, record_host_operation_receipt, ClaimDeviceEventView,
+    ClaimReconcileView, HostOperationReceiptIn, HostOperationReceiptResult, HostTaskEventIn,
+    IngestTaskEventResult,
+};
+pub use tasks::{
+    ClientTaskActionReq, InternalTasksListResp, ListTasksQuery, MessageTaskLinkView,
+    OperateTaskReq, OperateTaskResp, ReconcileOperationReq, TaskAttachmentView, TaskEventView,
+    TaskOperationView, TaskView,
+};
 
 pub const DEFAULT_DISPLAY_NAME: &str = "个人 Agent";
 pub const MAX_DISPLAY_NAME_CHARS: usize = 50;

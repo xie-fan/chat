@@ -2,6 +2,8 @@
 
 use super::crypto::{MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 use super::models::{self, ResolvedModelConfig};
+use super::task_events::{self, ClaimDeviceEventView};
+use super::tasks::{self, MessageTaskLinkView, TaskOperationView};
 use crate::domain::{self, MsgViewRow, PostError, PostMessage, WriteError};
 use crate::error::{AppError, AppResult};
 use crate::model::MessageView;
@@ -86,6 +88,12 @@ pub struct ClaimInputView {
     pub batch_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub messages: Vec<InternalMessageView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_event: Option<ClaimDeviceEventView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub registered_operations: Vec<TaskOperationView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub referenced_tasks: Vec<MessageTaskLinkView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -544,25 +552,25 @@ async fn hydrate_internal_messages(
 }
 
 #[derive(sqlx::FromRow)]
-struct LeaseRow {
-    input_id: Uuid,
-    owner_id: Uuid,
-    agent_user_id: Uuid,
-    dm_id: Uuid,
-    enabled: bool,
-    owner_disabled: bool,
-    agent_disabled: bool,
-    history_version: i64,
-    status: String,
-    claim_token_hash: Option<String>,
-    claim_instance_id: Option<Uuid>,
-    claim_restore_epoch: Option<i64>,
-    claim_history_version: Option<i64>,
-    lease_live: bool,
-    attempt_count: i32,
+pub(crate) struct LeaseRow {
+    pub input_id: Uuid,
+    pub owner_id: Uuid,
+    pub agent_user_id: Uuid,
+    pub dm_id: Uuid,
+    pub enabled: bool,
+    pub owner_disabled: bool,
+    pub agent_disabled: bool,
+    pub history_version: i64,
+    pub status: String,
+    pub claim_token_hash: Option<String>,
+    pub claim_instance_id: Option<Uuid>,
+    pub claim_restore_epoch: Option<i64>,
+    pub claim_history_version: Option<i64>,
+    pub lease_live: bool,
+    pub attempt_count: i32,
 }
 
-fn check_active_lease_row(
+pub(crate) fn check_active_lease_row(
     st: &SharedState,
     row: &LeaseRow,
     token_hash: &str,
@@ -899,10 +907,37 @@ async fn try_claim_owner(
         } else {
             Vec::new()
         }
+    } else if target.source_kind == "device_event" {
+        Vec::new()
     } else {
         target.message_id.into_iter().collect()
     };
     let messages = hydrate_internal_messages(&mut tx, owner_id, &ordered_msg_ids).await?;
+    let device_event = if target.source_kind == "device_event" {
+        task_events::load_device_event_for_input_in_tx(&mut tx, owner_id, target.id).await?
+    } else {
+        None
+    };
+    let registered_operations =
+        tasks::list_input_operations_in_tx(&mut tx, owner_id, target.id).await?;
+    let referenced_tasks = if !messages.is_empty() {
+        let mut ref_ids = Vec::new();
+        for m in &messages {
+            if let Some(rt) = m.message.reply_to_id {
+                ref_ids.push(rt);
+            }
+            if let Some(ref ai_ctx) = m.message.ai_context {
+                for raw in &ai_ctx.referenced_message_ids {
+                    if let Ok(uid) = Uuid::parse_str(raw.trim()) {
+                        ref_ids.push(uid);
+                    }
+                }
+            }
+        }
+        tasks::lookup_message_task_links_in_tx(&mut tx, owner_id, &ref_ids).await?
+    } else {
+        Vec::new()
+    };
 
     tx.commit().await?;
 
@@ -947,6 +982,9 @@ async fn try_claim_owner(
             batch_id: target.batch_id,
             created_at: target.created_at,
             messages,
+            device_event,
+            registered_operations,
+            referenced_tasks,
         },
         models: ClaimModelsView {
             primary,
@@ -1502,6 +1540,7 @@ struct FinishLockRow {
     history_version: i64,
     last_history_seq: i64,
     compacted_through_seq: i64,
+    source_kind: String,
     status: String,
     claim_token_hash: Option<String>,
     finished_token_hash: Option<String>,
@@ -1572,7 +1611,7 @@ pub(crate) async fn finish_input(
                 pa.enabled, (ou.disabled_at IS NOT NULL) AS owner_disabled,
                 (au.disabled_at IS NOT NULL) AS agent_disabled,
                 pa.history_version, pa.last_history_seq, pa.compacted_through_seq,
-                i.status, i.claim_token_hash, i.finished_token_hash, i.claim_instance_id,
+                i.source_kind, i.status, i.claim_token_hash, i.finished_token_hash, i.claim_instance_id,
                 i.claim_restore_epoch, i.claim_history_version,
                 (i.lease_expires_at IS NOT NULL AND i.lease_expires_at > now()) AS lease_live,
                 i.attempt_count, i.reply_message_id, i.result_summary
@@ -1749,7 +1788,25 @@ pub(crate) async fn finish_input(
 
     // 3. 短回复通过 write_message 同事务落库（空回复则跳过，仅记上下文）。
     let posted = match reply_spec {
-        Some((content, reply_to_id)) => {
+        Some((content, mut reply_to_id)) => {
+            // device_event 汇报时，若原触发消息已撤回或不在私聊内，降级为无引用回复，避免阻塞事件回报。
+            if row.source_kind == "device_event" {
+                if let Some(rt) = reply_to_id {
+                    let valid = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM messages
+                              WHERE id = $1 AND conversation_id = $2 AND deleted_at IS NULL
+                         )",
+                    )
+                    .bind(rt)
+                    .bind(dm_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !valid {
+                        reply_to_id = None;
+                    }
+                }
+            }
             let client_key = format!("pa_reply:{input_id}");
             let p = domain::write_message(
                 &mut tx,
@@ -1766,6 +1823,10 @@ pub(crate) async fn finish_input(
         }
         None => None,
     };
+
+    if let Some(p) = &posted {
+        tasks::bind_reply_message_in_tx(&mut tx, owner_id, input_id, p.message.id).await?;
+    }
 
     // 4. 更新 personal_agents 版本、历史水位与检查点；写入用量。
     let new_history_version = row.history_version + 1;
@@ -1892,7 +1953,7 @@ pub(crate) async fn fail_input(
                 pa.enabled, (ou.disabled_at IS NOT NULL) AS owner_disabled,
                 (au.disabled_at IS NOT NULL) AS agent_disabled,
                 pa.history_version, pa.last_history_seq, pa.compacted_through_seq,
-                i.status, i.claim_token_hash, i.finished_token_hash, i.claim_instance_id,
+                i.source_kind, i.status, i.claim_token_hash, i.finished_token_hash, i.claim_instance_id,
                 i.claim_restore_epoch, i.claim_history_version,
                 (i.lease_expires_at IS NOT NULL AND i.lease_expires_at > now()) AS lease_live,
                 i.attempt_count, i.reply_message_id, i.result_summary

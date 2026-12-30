@@ -8,6 +8,7 @@ pub mod guardrails;
 pub mod job_object;
 pub mod llm_provider;
 pub mod media;
+pub mod pa_executor;
 pub mod personal_agent;
 pub mod store;
 pub mod supervisor_engine;

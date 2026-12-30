@@ -95,6 +95,9 @@ pub struct AcpHostConn {
     pub run_survival: bool,
     pub host_first_v1: bool,
     pub personal_agent_v1: bool,
+    pub desktop_account_scoped: bool,
+    pub active_account_user_id: Option<Uuid>,
+    pub pa_reconciled: bool,
     pub(crate) inbox: SupervisorInbox,
 }
 
@@ -188,6 +191,12 @@ pub struct AppState {
     pub instance_id: Uuid,
     /// 个人 Agent 独立运行配置（主密钥、内网服务令牌、租约 TTL），不修改 Config 字面量。
     pub personal_agent: crate::personal_agent::PersonalAgentRuntime,
+    /// 个人 Agent 后台派发队列唤醒信号。
+    pub pa_dispatch_wake: tokio::sync::Notify,
+    /// 防止对同一 AppState 重复启动后台任务派发器。
+    pub pa_dispatcher_started: AtomicBool,
+    /// 正在派发或核对中的任务集合（防止同一任务并发重复派发）。
+    pub pa_dispatching_tasks: dashmap::DashSet<Uuid>,
 }
 
 impl AppState {
@@ -243,6 +252,9 @@ impl AppState {
             ),
             instance_id: Uuid::new_v4(),
             personal_agent: crate::personal_agent::PersonalAgentRuntime::from_env(),
+            pa_dispatch_wake: tokio::sync::Notify::new(),
+            pa_dispatcher_started: AtomicBool::new(false),
+            pa_dispatching_tasks: dashmap::DashSet::new(),
         })
     }
 
@@ -330,6 +342,9 @@ impl AppState {
                 run_survival,
                 host_first_v1,
                 personal_agent_v1,
+                desktop_account_scoped: false,
+                active_account_user_id: None,
+                pa_reconciled: false,
                 inbox: SupervisorInbox::new(host_first_v1),
             },
         ) {
@@ -339,6 +354,24 @@ impl AppState {
             true
         } else {
             false
+        }
+    }
+
+    /// 设置当前在线宿主连接的桌面登录作用域信息（仅在对应 `conn_id` 生效）。
+    pub fn set_acp_host_pa_account(
+        &self,
+        host_id: Uuid,
+        conn_id: Uuid,
+        desktop_account_scoped: bool,
+        active_account_user_id: Option<Uuid>,
+    ) {
+        if let Some(mut conn) = self
+            .acp_hosts
+            .get_mut(&host_id)
+            .filter(|c| c.conn_id == conn_id)
+        {
+            conn.desktop_account_scoped = desktop_account_scoped;
+            conn.active_account_user_id = active_account_user_id;
         }
     }
 

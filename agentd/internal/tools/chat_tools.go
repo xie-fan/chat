@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/xie-fan/agent/agent"
@@ -22,11 +23,11 @@ const (
 	ToolGetMessage     = "get_message"
 	ToolReadAttachment = "read_attachment"
 
-	defaultSearchLimit  = 20
-	maxSearchLimit      = 50
-	maxToolOutputBytes  = 16 * 1024
-	maxSnippetRunes     = 400
-	maxRecordItemsShown = 40
+	defaultSearchLimit      = 20
+	maxSearchLimit          = 50
+	maxToolOutputBytes      = 16 * 1024
+	maxSnippetRunes         = 400
+	maxRecordItemsShown     = 40
 	defaultMaxImageSize     = 10 << 20
 	defaultMaxFileSize      = 4 << 20
 	loadedImageResultPrefix = "已按本轮授权加载图片附件："
@@ -34,14 +35,19 @@ const (
 
 type turnScopeCtxKey struct{}
 
-// TurnScope provides per-turn authorized lease context to allowlisted Chat tools.
+// TurnScope provides per-turn authorized lease context to allowlisted Chat and task tools.
 type TurnScope struct {
-	InputID          string
-	LeaseToken       string
-	DMID             string
-	MaxImageBytes    int64
-	MaxTextFileBytes int64
-	OnLeaseLost      func(err error)
+	InputID              string
+	LeaseToken           string
+	DMID                 string
+	SourceKind           string
+	HistoryVersion       int64
+	MaxImageBytes        int64
+	MaxTextFileBytes     int64
+	RegisteredOperations []chatapi.TaskOperationView
+	Reconcile            *chatapi.ClaimReconcileView
+	ReconcileUsed        *atomic.Bool
+	OnLeaseLost          func(err error)
 }
 
 // WithTurnScope binds a TurnScope to ctx for the active turn.

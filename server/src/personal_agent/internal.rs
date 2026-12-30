@@ -1,6 +1,10 @@
 //! 个人 Agent 独立内网 HTTP listener 与服务鉴权路由（绝不挂载到公开 /v1）。
 
 use super::devices::{self, PersonalAgentHostView};
+use super::tasks::{
+    self, InternalTasksListResp, ListTasksQuery, OperateTaskReq, OperateTaskResp,
+    ReconcileOperationReq, TaskView,
+};
 use super::worker::{
     self, ClaimReq, ContextQuery, FailReq, FinishReq, InternalSearchQuery, MessageDetailQuery,
     RenewReq, SaveTranscriptReq,
@@ -34,6 +38,19 @@ pub fn build_internal_router(state: SharedState) -> Router {
         .route("/inputs/{input_id}/renew", post(renew_handler))
         .route("/inputs/{input_id}/context", get(context_handler))
         .route("/inputs/{input_id}/hosts", get(list_hosts_handler))
+        .route("/inputs/{input_id}/tasks", get(list_tasks_handler))
+        .route(
+            "/inputs/{input_id}/tasks/operate",
+            post(operate_task_handler),
+        )
+        .route(
+            "/inputs/{input_id}/tasks/reconcile",
+            post(reconcile_task_handler),
+        )
+        .route(
+            "/inputs/{input_id}/tasks/{task_id}",
+            get(get_task_handler),
+        )
         .route(
             "/inputs/{input_id}/messages/search",
             get(search_messages_handler),
@@ -212,6 +229,55 @@ async fn list_hosts_handler(
     let ctx = worker::verify_active_lease(&st, input_id, &token).await?;
     Ok(Json(
         devices::list_allowed_hosts_for_owner(&st, ctx.owner_id, q.refresh == Some(1)).await?,
+    ))
+}
+
+async fn operate_task_handler(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(input_id): Path<Uuid>,
+    Json(req): Json<OperateTaskReq>,
+) -> AppResult<Json<OperateTaskResp>> {
+    let token = extract_lease_token(&headers, req.lease_token.as_deref())?;
+    Ok(Json(
+        tasks::operate_task_for_lease(&st, input_id, &token, req).await?,
+    ))
+}
+
+async fn reconcile_task_handler(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(input_id): Path<Uuid>,
+    Json(req): Json<ReconcileOperationReq>,
+) -> AppResult<Json<OperateTaskResp>> {
+    let token = extract_lease_token(&headers, req.lease_token.as_deref())?;
+    Ok(Json(
+        tasks::reconcile_operation_for_lease(&st, input_id, &token, req).await?,
+    ))
+}
+
+async fn list_tasks_handler(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(input_id): Path<Uuid>,
+    Query(q): Query<ListTasksQuery>,
+) -> AppResult<Json<InternalTasksListResp>> {
+    let token = extract_lease_token(&headers, None)?;
+    let ctx = worker::verify_active_lease(&st, input_id, &token).await?;
+    Ok(Json(
+        tasks::list_tasks_for_internal(&st, ctx.owner_id, input_id, &q).await?,
+    ))
+}
+
+async fn get_task_handler(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((input_id, task_id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<TaskView>> {
+    let token = extract_lease_token(&headers, None)?;
+    let ctx = worker::verify_active_lease(&st, input_id, &token).await?;
+    Ok(Json(
+        tasks::get_task_for_owner(&st, ctx.owner_id, task_id).await?,
     ))
 }
 

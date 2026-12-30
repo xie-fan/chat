@@ -188,6 +188,10 @@ async fn host_session_inner(
     let personal_agent_v1 = hello["capabilities"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("personal_agent_v1")));
+    let desktop_account_scoped = hello["desktop_account_scoped"].as_bool().unwrap_or(false);
+    let active_account_user_id = hello["active_account_user_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
     let run_survival = hello["capabilities"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("run_survival")));
@@ -219,7 +223,7 @@ async fn host_session_inner(
         // Hold the lifecycle lock until old runs are settled (unless host declares run_survival,
         // in which case host_runs_sync immediately reconciles still-alive worker runs).
         // register_acp_host_with_caps fails pending RPCs only for the superseded conn_id.
-        let _ = st.register_acp_host_with_caps(
+        let superseded = st.register_acp_host_with_caps(
             host_id,
             legacy_uid,
             scoped.map(|(_, token_id)| token_id),
@@ -233,6 +237,20 @@ async fn host_session_inner(
             host_first_v1,
             personal_agent_v1,
         );
+        if personal_agent_v1 {
+            st.set_acp_host_pa_account(
+                host_id,
+                conn_id,
+                desktop_account_scoped,
+                active_account_user_id,
+            );
+            if superseded {
+                crate::personal_agent::mark_other_conn_dispatching_uncertain(
+                    &st, host_id, conn_id,
+                )
+                .await;
+            }
+        }
         if !run_survival {
             settle_host_running_sessions(&st, uid, host_id).await;
         }
@@ -271,6 +289,9 @@ async fn host_session_inner(
 
     if host_first_v1 {
         crate::supervisor::relay::spawn_inbox_catchup(&st, host_id, conn_id);
+    }
+    if personal_agent_v1 {
+        crate::personal_agent::on_host_connected(&st, host_id, conn_id);
     }
     // Race the whole pump, including blocked socket writes, against overflow.
     // Keep reads and heartbeat fair while prioritizing control over data writes.
@@ -410,6 +431,9 @@ async fn host_session_inner(
             broadcast_acp(&st, uid, "host_upserted", json!({ "host": h }));
         }
         crate::supervisor::broadcast_supervisor_presence(&st, host_id, false).await;
+        if personal_agent_v1 {
+            crate::personal_agent::on_host_disconnected(&st, host_id, conn_id).await;
+        }
     }
 
     Ok(())
@@ -787,12 +811,30 @@ async fn handle_host_frame(
             }
         }
         "pa_capabilities_sync" => {
+            let allows_pa = st.acp_hosts.get(&host_id).is_some_and(|c| {
+                c.conn_id == conn_id && c.personal_agent_v1
+            });
+            if allows_pa {
+                let desktop_mismatch = st.acp_hosts.get(&host_id).is_some_and(|c| {
+                    c.desktop_account_scoped
+                        && c.active_account_user_id
+                            != v.get("account_user_id")
+                                .and_then(Value::as_str)
+                                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                });
+                if !desktop_mismatch {
+                    crate::personal_agent::apply_host_capabilities_sync(st, host_id, &v).await;
+                    st.pa_dispatch_wake.notify_one();
+                }
+            }
+        }
+        "pa_task_event" => {
             let allows_pa = st
                 .acp_hosts
                 .get(&host_id)
                 .is_some_and(|c| c.conn_id == conn_id && c.personal_agent_v1);
             if allows_pa {
-                crate::personal_agent::apply_host_capabilities_sync(st, host_id, &v).await;
+                crate::personal_agent::handle_host_task_event_frame(st, host_id, conn_id, &v).await;
             }
         }
         "session_update" => {

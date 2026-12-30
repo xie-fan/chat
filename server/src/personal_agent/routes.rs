@@ -34,6 +34,9 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/batches/{batch_id}/cancel", post(cancel_batch))
         .route("/inputs/{input_id}/retry", post(retry_failed_input))
+        .route("/tasks", get(list_my_tasks))
+        .route("/tasks/{task_id}", get(get_my_task))
+        .route("/tasks/{task_id}/actions", post(post_my_task_action))
 }
 
 #[derive(sqlx::FromRow)]
@@ -654,4 +657,37 @@ async fn retry_failed_input(
         seq,
         status: "pending".to_string(),
     }))
+}
+
+/// GET /v1/personal-agent/tasks：返回当前主人自己的个人 Agent 任务清单（支持按状态、宿主、消息引用筛选）。
+async fn list_my_tasks(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<tasks::ListTasksQuery>,
+) -> AppResult<Json<Vec<tasks::TaskView>>> {
+    let uid = require_human_owner(&st, &headers).await?;
+    Ok(Json(tasks::list_tasks_for_owner(&st, uid, &q).await?))
+}
+
+/// GET /v1/personal-agent/tasks/{task_id}：返回当前主人单条任务的完整操作与事件记录（跨用户 404）。
+async fn get_my_task(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+) -> AppResult<Json<tasks::TaskView>> {
+    let uid = require_human_owner(&st, &headers).await?;
+    Ok(Json(tasks::get_task_for_owner(&st, uid, task_id).await?))
+}
+
+/// POST /v1/personal-agent/tasks/{task_id}/actions：客户端主人处理取消等任务动作。
+async fn post_my_task_action(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Json(req): Json<tasks::ClientTaskActionReq>,
+) -> AppResult<Json<tasks::OperateTaskResp>> {
+    let uid = require_human_owner(&st, &headers).await?;
+    Ok(Json(
+        tasks::execute_client_task_action(&st, uid, task_id, req).await?,
+    ))
 }

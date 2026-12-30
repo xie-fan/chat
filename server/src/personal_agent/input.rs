@@ -132,7 +132,7 @@ pub(crate) async fn register_message_in_tx(
     Ok(())
 }
 
-async fn next_input_seq(
+pub(crate) async fn next_input_seq(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
 ) -> Result<i64, sqlx::Error> {

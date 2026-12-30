@@ -7,18 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xie-fan/agent/agent"
 	"github.com/xie-fan/agent/ai"
+	"github.com/xie-fan/agent/task"
 
 	"github.com/xie-fan/chat/agentd/internal/chatapi"
 	"github.com/xie-fan/chat/agentd/internal/config"
 	"github.com/xie-fan/chat/agentd/internal/history"
 	"github.com/xie-fan/chat/agentd/internal/media"
 	"github.com/xie-fan/chat/agentd/internal/models"
+	"github.com/xie-fan/chat/agentd/internal/tasks"
 	chattools "github.com/xie-fan/chat/agentd/internal/tools"
 )
 
@@ -31,7 +35,7 @@ const (
 
 var errLeaseLost = errors.New("runner: input lease lost")
 
-// Options configures optional Runner dependencies and future plugin extension points (e.g. T09).
+// Options configures optional Runner dependencies and plugin extension points.
 type Options struct {
 	Logger       *slog.Logger
 	ExtraPlugins []agent.Plugin
@@ -48,6 +52,7 @@ type ownerGate struct {
 type Runner struct {
 	cfg          config.Config
 	client       *chatapi.Client
+	taskMgr      *task.Manager
 	factory      *models.Factory
 	sessions     *sessionCache
 	logger       *slog.Logger
@@ -100,6 +105,7 @@ func New(cfg config.Config, client *chatapi.Client, factory *models.Factory, opt
 	return &Runner{
 		cfg:          cfg,
 		client:       client,
+		taskMgr:      task.NewManager(tasks.NewHTTPStore(client)),
 		factory:      factory,
 		sessions:     newSessionCache(),
 		logger:       logger,
@@ -272,14 +278,15 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 		cancelTurn(errLeaseLost)
 	}
 
-	// 1. Filter out recalled messages; if all input messages were recalled, finish cleanly with no reply.
+	// 1. Filter out recalled messages; if all input messages were recalled (excluding device_event,
+	// which carries no user message), finish cleanly with no reply.
 	activeMsgs := make([]chatapi.InternalMessageView, 0, len(job.Input.Messages))
 	for _, m := range job.Input.Messages {
 		if !m.IsRecalled() {
 			activeMsgs = append(activeMsgs, m)
 		}
 	}
-	if len(job.Input.Messages) > 0 && len(activeMsgs) == 0 {
+	if job.Input.SourceKind != "device_event" && len(job.Input.Messages) > 0 && len(activeMsgs) == 0 {
 		stopRenewer()
 		if r.checkAborted(parentCtx, turnCtx, job.Lease.OwnerID) {
 			return
@@ -355,7 +362,7 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 		return
 	}
 
-	sess, err := r.sessions.GetOrOpen(turnCtx, job, r.client, r.factory, r.cfg, r.extraPlugins, r.logger)
+	sess, err := r.sessions.GetOrOpen(turnCtx, job, r.client, r.taskMgr, r.factory, r.cfg, r.extraPlugins, r.logger)
 	if err != nil {
 		if chatapi.IsLeaseLostError(err) {
 			onLeaseLost(err)
@@ -403,19 +410,33 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 	)
 	defer tm.Close()
 
+	var (
+		reconcileView *chatapi.ClaimReconcileView
+		reconcileUsed *atomic.Bool
+	)
+	if job.Input.DeviceEvent != nil && job.Input.DeviceEvent.Reconcile != nil {
+		reconcileView = job.Input.DeviceEvent.Reconcile
+		reconcileUsed = new(atomic.Bool)
+	}
+
 	scope := &chattools.TurnScope{
-		InputID:          job.Lease.InputID,
-		LeaseToken:       job.Lease.Token,
-		DMID:             job.Agent.DMID,
-		MaxImageBytes:    r.cfg.MaxImageBytes,
-		MaxTextFileBytes: r.cfg.MaxTextFileBytes,
-		OnLeaseLost:      onLeaseLost,
+		InputID:              job.Lease.InputID,
+		LeaseToken:           job.Lease.Token,
+		DMID:                 job.Agent.DMID,
+		SourceKind:           job.Input.SourceKind,
+		HistoryVersion:       job.Lease.HistoryVersion,
+		MaxImageBytes:        r.cfg.MaxImageBytes,
+		MaxTextFileBytes:     r.cfg.MaxTextFileBytes,
+		RegisteredOperations: job.Input.RegisteredOperations,
+		Reconcile:            reconcileView,
+		ReconcileUsed:        reconcileUsed,
+		OnLeaseLost:          onLeaseLost,
 	}
 
 	execCtx := media.WithTurnMedia(chattools.WithTurnScope(turnCtx, scope), tm)
 	sess.store.BeginTurn()
 
-	res, runErr := sess.session.SendMessage(execCtx, ai.UserText(userText), agent.WithOnEvent(func(ev agent.Event) {
+	onAgentEvent := agent.WithOnEvent(func(ev agent.Event) {
 		if ev.Type == agent.EventCompacted && ev.Compact != nil {
 			r.logger.Info("session compacted",
 				"owner_id", job.Lease.OwnerID,
@@ -424,7 +445,9 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 				"after_msgs", ev.Compact.AfterMessages,
 				"compacted_through_seq", ev.Compact.CompactedThroughSeq)
 		}
-	}))
+	})
+
+	res, runErr := sess.session.SendMessage(execCtx, ai.UserText(userText), onAgentEvent)
 
 	// Collect all usage records (STT + agent + compaction) even if the turn failed partway.
 	allUsage := collectUsageRecords(sttUsage, res, job.Models)
@@ -450,6 +473,60 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 	}
 
 	replyText := strings.TrimSpace(res.Output)
+
+	// If this is a pending offline_reconnect turn and the primary model replied without calling
+	// resolve_recovery_operation, give it one bounded reminder and fall back safely if still unresolved.
+	if isPendingOfflineReconnectScope(scope) && scope.ReconcileUsed != nil && !scope.ReconcileUsed.Load() {
+		remRes, remErr := sess.session.SendMessage(execCtx, ai.UserText(buildOfflineReconcileReminder(scope.Reconcile)), onAgentEvent)
+		allUsage = append(allUsage, collectUsageRecords(nil, remRes, job.Models)...)
+		if remErr != nil {
+			sess.store.DiscardTurn()
+			r.sessions.Evict(job.Lease.OwnerID)
+			if chatapi.IsLeaseLostError(remErr) {
+				onLeaseLost(remErr)
+			}
+			if r.checkAborted(parentCtx, turnCtx, job.Lease.OwnerID) {
+				return
+			}
+			stopRenewer()
+			code, notice := classifyModelError(remErr)
+			r.commitFailWithRetry(parentCtx, job.Lease.InputID, job.Lease.Token, chatapi.FailReq{
+				ErrorCode:    code,
+				ErrorMessage: remErr.Error(),
+				UserNotice:   new(notice),
+				Retryable:    true,
+				Usage:        allUsage,
+			}, secrets)
+			return
+		}
+		if trimmed := strings.TrimSpace(remRes.Output); trimmed != "" {
+			replyText = trimmed
+		}
+		if !scope.ReconcileUsed.Load() {
+			fallbackReply, fbErr := r.fallbackPendingOfflineReconcile(execCtx, scope, job, replyText)
+			if fbErr != nil {
+				sess.store.DiscardTurn()
+				r.sessions.Evict(job.Lease.OwnerID)
+				if chatapi.IsLeaseLostError(fbErr) {
+					onLeaseLost(fbErr)
+				}
+				if r.checkAborted(parentCtx, turnCtx, job.Lease.OwnerID) {
+					return
+				}
+				stopRenewer()
+				r.commitFailWithRetry(parentCtx, job.Lease.InputID, job.Lease.Token, chatapi.FailReq{
+					ErrorCode:    "reconcile_fallback_failed",
+					ErrorMessage: fbErr.Error(),
+					UserNotice:   new("离线恢复核对时发生错误，请稍后重试或重新指示。"),
+					Retryable:    true,
+					Usage:        allUsage,
+				}, secrets)
+				return
+			}
+			replyText = fallbackReply
+		}
+	}
+
 	if replyText == "" {
 		sess.store.DiscardTurn()
 		r.sessions.Evict(job.Lease.OwnerID)
@@ -520,6 +597,142 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 		"history_version", finResp.HistoryVersion,
 		"last_history_seq", finResp.LastHistorySeq,
 		"appended", len(finResp.AppendedSeqs))
+}
+
+func isPendingOfflineReconnectScope(scope *chattools.TurnScope) bool {
+	return scope != nil &&
+		scope.SourceKind == "device_event" &&
+		scope.Reconcile != nil &&
+		scope.Reconcile.Reason == "offline_reconnect" &&
+		scope.Reconcile.Status == "pending" &&
+		len(scope.Reconcile.AllowedDecisions) > 0
+}
+
+func buildOfflineReconcileReminder(rec *chatapi.ClaimReconcileView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[系统提醒：尚未调用 resolve_recovery_operation]\n")
+	fmt.Fprintf(&b, "你刚才仅输出了文字回复，未对绑定的离线待核对操作（task_id=%s, operation_id=%s）调用 resolve_recovery_operation，任务仍停留在 waiting/awaiting_reconcile。\n",
+		rec.TaskID, rec.OperationID)
+	fmt.Fprintf(&b, "允许决策：%v（verbatim=%t，has_newer_owner_messages=%t）。\n",
+		rec.AllowedDecisions, rec.Verbatim, rec.HasNewerOwnerMessages)
+	if rec.Verbatim {
+		b.WriteString("请立即调用一次 resolve_recovery_operation（原操作为 verbatim=true，严禁 adjust；无完成证据时直接选 continue），完成决策后再如实回复主人。")
+	} else {
+		b.WriteString("请立即调用一次 resolve_recovery_operation 完成决策（无完成证据时不可选 mark_completed），再向主人如实汇报当前状态。")
+	}
+	return b.String()
+}
+
+func (r *Runner) fallbackPendingOfflineReconcile(
+	ctx context.Context,
+	scope *chattools.TurnScope,
+	job chatapi.ClaimJob,
+	existingReply string,
+) (string, error) {
+	rec := scope.Reconcile
+	taskView, err := r.client.GetTask(ctx, scope.InputID, scope.LeaseToken, rec.TaskID)
+	if err != nil {
+		if chatapi.IsLeaseLostError(err) {
+			return "", err
+		}
+		return fmt.Sprintf("宿主机已重新上线，但暂时无法核对离线待执行操作（task_id=%s, operation_id=%s）的最新状态，未自动放行，请确认后重试或重新指示。",
+			rec.TaskID, rec.OperationID), nil
+	}
+
+	var targetOp *chatapi.TaskOperationView
+	for i := range taskView.Operations {
+		if taskView.Operations[i].ID == rec.OperationID {
+			targetOp = &taskView.Operations[i]
+			break
+		}
+	}
+	if targetOp == nil {
+		return fmt.Sprintf("宿主机已重新上线，但未找到对应的待核对操作（task_id=%s, operation_id=%s），未自动执行，请核对任务列表。",
+			rec.TaskID, rec.OperationID), nil
+	}
+
+	// Already resolved by concurrent action or prior reclaim: keep the model reply or report live state.
+	if targetOp.Status != "waiting" ||
+		targetOp.DispatchState != "awaiting_reconcile" ||
+		targetOp.ReconcileStatus == nil || *targetOp.ReconcileStatus != "pending" {
+		if existingReply != "" {
+			return existingReply, nil
+		}
+		return fmt.Sprintf("该离线操作当前状态为 %s（task_id=%s, operation_id=%s）。",
+			targetOp.Status, taskView.ID, targetOp.ID), nil
+	}
+
+	// Enforce strict safety gates before auto-continuing any unsent work.
+	if job.Input.DeviceEvent == nil ||
+		targetOp.ReconcileEventID == nil ||
+		*targetOp.ReconcileEventID != job.Input.DeviceEvent.EventID {
+		return fmt.Sprintf("该离线恢复事件已过期或与最新待核对事件不一致（task_id=%s, operation_id=%s），未自动继续，请以最新任务状态为准。",
+			taskView.ID, targetOp.ID), nil
+	}
+	if targetOp.ReconcileReason == nil || *targetOp.ReconcileReason != "offline_reconnect" || targetOp.ReceiptAt != nil {
+		return fmt.Sprintf("操作（task_id=%s, operation_id=%s）执行状态不明或已下发，系统已阻止自动重做，请你核对本机结果后明确指示。",
+			taskView.ID, targetOp.ID), nil
+	}
+	if taskView.CancelRequested {
+		return fmt.Sprintf("任务（task_id=%s）已收到取消请求，不会自动继续待核对操作（operation_id=%s）。",
+			taskView.ID, targetOp.ID), nil
+	}
+	if targetOp.ApprovalRequired && (targetOp.ApprovalStatus == nil || *targetOp.ApprovalStatus != "approved") {
+		return fmt.Sprintf("宿主机已重新上线，但操作（task_id=%s, operation_id=%s）的审批尚未生效或已失效，未自动执行，请先审批确认或重新指示。",
+			taskView.ID, targetOp.ID), nil
+	}
+	if rec.HasNewerOwnerMessages {
+		return fmt.Sprintf("宿主机已重新上线，但该离线操作（task_id=%s, operation_id=%s）登记后你发送了新的消息，无法自动判断是否仍需原样执行，请明确告知是否继续或取消。",
+			taskView.ID, targetOp.ID), nil
+	}
+	for _, ev := range taskView.Events {
+		if ev.OperationID != nil && *ev.OperationID == targetOp.ID &&
+			!strings.HasPrefix(ev.ExternalEventID, "srv:offline_reconcile:") {
+			return fmt.Sprintf("操作（task_id=%s, operation_id=%s）已有执行事件记录（%s），无法安全自动重做，请确认后明确指示。",
+				taskView.ID, targetOp.ID, ev.Kind), nil
+		}
+	}
+	if !slices.Contains(rec.AllowedDecisions, "continue") {
+		return fmt.Sprintf("离线待核对操作（task_id=%s, operation_id=%s）当前不允许自动继续，请确认后明确指示。",
+			taskView.ID, targetOp.ID), nil
+	}
+
+	if !scope.ReconcileUsed.CompareAndSwap(false, true) {
+		return existingReply, nil
+	}
+	resp, err := r.client.ReconcileTaskOperation(ctx, scope.InputID, scope.LeaseToken, chatapi.ReconcileOperationReq{
+		TaskID:      rec.TaskID,
+		OperationID: rec.OperationID,
+		Decision:    "continue",
+	})
+	if err != nil {
+		scope.ReconcileUsed.Store(false)
+		if chatapi.IsLeaseLostError(err) {
+			return "", err
+		}
+		if apiErr, ok := errors.AsType[*chatapi.APIError](err); ok {
+			if apiErr.Code == "reconcile_already_decided" {
+				if existingReply != "" {
+					return existingReply, nil
+				}
+				return fmt.Sprintf("离线操作（task_id=%s, operation_id=%s）已完成恢复决策。",
+					rec.TaskID, rec.OperationID), nil
+			}
+			if apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
+				return fmt.Sprintf("宿主机已重新上线，但原离线操作（task_id=%s, operation_id=%s）无法自动继续（%s：%s），请确认权限或重新指示。",
+					rec.TaskID, rec.OperationID, cmp.Or(apiErr.Code, fmt.Sprintf("HTTP %d", apiErr.StatusCode)), apiErr.Message), nil
+			}
+		}
+		return fmt.Sprintf("宿主机已重新上线，尝试恢复离线操作（task_id=%s, operation_id=%s）时发生临时错误，请稍后重试或明确指示。",
+			rec.TaskID, rec.OperationID), nil
+	}
+
+	if resp.Operation.ApprovalRequired && resp.Operation.ApprovalID != nil {
+		return fmt.Sprintf("宿主机已重新上线，但操作（task_id=%s, operation_id=%s）按当前策略需要你先审批确认后才能执行（approval_id=%s）。",
+			resp.Task.ID, resp.Operation.ID, *resp.Operation.ApprovalID), nil
+	}
+	return fmt.Sprintf("宿主机已重新上线，已按原授权自动继续该未下发的离线操作（task_id=%s, operation_id=%s，当前状态：%s，等待宿主机接单执行）。",
+		resp.Task.ID, resp.Operation.ID, resp.Operation.Status), nil
 }
 
 func (r *Runner) commitStandaloneContext(
@@ -879,6 +1092,15 @@ func (r *Runner) commitFailWithRetry(
 }
 
 func selectReplyToID(job chatapi.ClaimJob, activeMsgs []chatapi.InternalMessageView) *string {
+	if job.Input.SourceKind == "device_event" {
+		if job.Input.DeviceEvent != nil && job.Input.DeviceEvent.SourceMessageID != nil {
+			target := strings.TrimSpace(*job.Input.DeviceEvent.SourceMessageID)
+			if chattools.IsValidUUID(target) {
+				return new(target)
+			}
+		}
+		return nil
+	}
 	if job.Input.MessageID == nil || strings.TrimSpace(*job.Input.MessageID) == "" {
 		return nil
 	}
