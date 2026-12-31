@@ -3,6 +3,7 @@
 //! 绑定不可重指向的原生主会话 ID，并在需要主动汇报时同事务登记 `device_event` 待处理输入。
 
 use super::input;
+use super::notifications;
 use super::tasks::{
     event_row_to_view, is_terminal_status, is_work_op_kind, load_task_view_in_tx, sha256_hex_json,
     EventRow, OpRow, TaskEventView, TaskView, OP_ROW_COLUMNS,
@@ -144,6 +145,124 @@ fn validate_optional_str(
         Some(s) => Ok(Some(s.to_string())),
         None => Ok(None),
     }
+}
+
+/// 按原生回合/审批/子会话阶段计算稳定去重键：
+/// - 同一审批请求 (`kind=waiting` + `approval_id`) 无论跨通道重生多少次 `event_id`，归并到同一条事件；
+/// - 同一原生回合 (`native_turn_id` + 可选 `child_conversation_id`) 的终态/等待/进展阶段各自归并；
+/// - 无 `turn_id` 且无 `approval_id` 时返回 `None`，绝不按目录/正文/最近一条误吞不同回合。
+pub(crate) fn compute_native_dedup_key(
+    kind: &str,
+    native_turn_id: Option<&str>,
+    child_conversation_id: Option<&str>,
+    approval_id: Option<&str>,
+) -> Option<String> {
+    let child = child_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if kind == "waiting" {
+        if let Some(aid) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let digest = sha256_hex_json(&json!({ "aid": aid, "child": child }));
+            return Some(format!("apr:{}", &digest[..32]));
+        }
+    }
+    let tid = native_turn_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let phase = match kind {
+        "completed" | "failed" | "canceled" => "terminal",
+        "waiting" => "waiting",
+        "progress" => "progress",
+        _ => return None,
+    };
+    let digest = sha256_hex_json(&json!({ "turn": tid, "child": child }));
+    Some(format!("turn:{phase}:{}", &digest[..32]))
+}
+
+pub(crate) fn merge_artifact_arrays(existing: &Value, incoming: &Value) -> (Value, bool) {
+    let mut base = existing.as_array().cloned().unwrap_or_default();
+    let Some(inc) = incoming.as_array() else {
+        return (Value::Array(base), false);
+    };
+    let mut changed = false;
+    for item in inc {
+        let item_att_id = item.get("attachment_id").and_then(Value::as_str);
+        let already = base.iter().any(|b| {
+            if let Some(aid) = item_att_id {
+                b.get("attachment_id").and_then(Value::as_str) == Some(aid)
+            } else {
+                b == item
+            }
+        });
+        if !already {
+            base.push(item.clone());
+            changed = true;
+        }
+    }
+    (Value::Array(base), changed)
+}
+
+/// 当新通道/同轮补充回报命中已有事件（同 `native_dedup_key` 或已终态受控 op）时，
+/// 仅合并新增附件产物与同类型更完整原文，绝不改动其他操作或重复登记 `agent_inputs`。
+pub(crate) async fn merge_duplicate_event_enrichment_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    mut existing: EventRow,
+    incoming_kind: &str,
+    incoming_content: &str,
+    incoming_artifacts: &Value,
+    incoming_payload: &Value,
+) -> AppResult<EventRow> {
+    let (merged_artifacts, artifacts_changed) =
+        merge_artifact_arrays(&existing.artifacts_json, incoming_artifacts);
+
+    let same_kind = existing.kind == incoming_kind;
+    let existing_summary_only = existing
+        .payload_json
+        .get("text_status")
+        .and_then(Value::as_str)
+        == Some("summary_only");
+    let incoming_summary_only =
+        incoming_payload.get("text_status").and_then(Value::as_str) == Some("summary_only");
+    let should_upgrade_content = same_kind
+        && !incoming_content.trim().is_empty()
+        && ((existing_summary_only && !incoming_summary_only)
+            || incoming_content.chars().count() > existing.content.chars().count());
+
+    if !artifacts_changed && !should_upgrade_content {
+        return Ok(existing);
+    }
+
+    if artifacts_changed {
+        existing.artifacts_json = merged_artifacts;
+    }
+    if should_upgrade_content {
+        existing.content = incoming_content.to_string();
+        if let Some(obj) = existing.payload_json.as_object_mut() {
+            match incoming_payload.get("text_status") {
+                Some(ts) => {
+                    obj.insert("text_status".into(), ts.clone());
+                }
+                None if existing_summary_only => {
+                    obj.remove("text_status");
+                }
+                None => {}
+            }
+        }
+    }
+
+    sqlx::query(
+        "UPDATE agent_events
+            SET content = $2,
+                artifacts_json = $3,
+                payload_json = $4
+          WHERE id = $1",
+    )
+    .bind(existing.id)
+    .bind(&existing.content)
+    .bind(&existing.artifacts_json)
+    .bind(&existing.payload_json)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(existing)
 }
 
 /// 由已鉴权的宿主 WS 连接写入操作回执（绝不暴露给 Go 内部工作接口或用户接口）：
@@ -362,6 +481,79 @@ pub async fn ingest_host_task_event(
     authenticated_host_id: Uuid,
     req: HostTaskEventIn,
 ) -> AppResult<IngestTaskEventResult> {
+    let (owner_id, dm_id, task_host_id) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+        "SELECT owner_id, dm_id, host_id FROM agent_tasks WHERE id = $1",
+    )
+    .bind(req.task_id)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("task not found"))?;
+
+    if task_host_id != authenticated_host_id {
+        return Err(AppError::coded(
+            StatusCode::FORBIDDEN,
+            "host_mismatch",
+            "事件来源宿主与任务绑定宿主不一致",
+        ));
+    }
+
+    let mut tx = st.pool.begin().await?;
+    // 统一锁序：conversations(dm_id) -> personal_agents(owner_id) -> agent_tasks -> agent_operations / agent_events
+    sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+        .bind(dm_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let (pa_enabled, owner_disabled, agent_disabled) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
+           FROM personal_agents pa
+           JOIN users ou ON ou.id = pa.owner_id
+           JOIN users au ON au.id = pa.agent_user_id
+          WHERE pa.owner_id = $1
+          FOR UPDATE OF pa",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let (result, should_wake) = ingest_host_task_event_in_tx(
+        st,
+        &mut tx,
+        owner_id,
+        dm_id,
+        authenticated_host_id,
+        pa_enabled,
+        owner_disabled,
+        agent_disabled,
+        req,
+        true,
+    )
+    .await?;
+
+    tx.commit().await?;
+    if !result.duplicate {
+        api::notify(st, &[owner_id], "personal_agent");
+    }
+    if should_wake {
+        st.pa_dispatch_wake.notify_one();
+    }
+
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ingest_host_task_event_in_tx(
+    st: &SharedState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    dm_id: Uuid,
+    authenticated_host_id: Uuid,
+    pa_enabled: bool,
+    owner_disabled: bool,
+    agent_disabled: bool,
+    req: HostTaskEventIn,
+    allow_enqueue: bool,
+) -> AppResult<(IngestTaskEventResult, bool)> {
     let external_event_id = req.external_event_id.trim();
     if external_event_id.is_empty()
         || external_event_id.chars().count() > MAX_EXTERNAL_EVENT_ID_CHARS
@@ -433,40 +625,16 @@ pub async fn ingest_host_task_event(
         "payload": payload,
     }));
 
-    let (owner_id, dm_id, task_host_id) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-        "SELECT owner_id, dm_id, host_id FROM agent_tasks WHERE id = $1",
-    )
-    .bind(req.task_id)
-    .fetch_optional(&st.pool)
-    .await?
-    .ok_or_else(|| AppError::not_found("task not found"))?;
-
-    if task_host_id != authenticated_host_id {
-        return Err(AppError::coded(
-            StatusCode::FORBIDDEN,
-            "host_mismatch",
-            "事件来源宿主与任务绑定宿主不一致",
-        ));
-    }
-
-    let mut tx = st.pool.begin().await?;
-    // 统一锁序：conversations(dm_id) -> personal_agents(owner_id) -> agent_tasks -> agent_operations / agent_events
-    sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
-        .bind(dm_id)
-        .execute(&mut *tx)
-        .await?;
-
-    let (pa_enabled, owner_disabled, agent_disabled) = sqlx::query_as::<_, (bool, bool, bool)>(
-        "SELECT pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
-           FROM personal_agents pa
-           JOIN users ou ON ou.id = pa.owner_id
-           JOIN users au ON au.id = pa.agent_user_id
-          WHERE pa.owner_id = $1
-          FOR UPDATE OF pa",
-    )
-    .bind(owner_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let native_dedup_key = compute_native_dedup_key(
+        kind,
+        native_turn_id.as_deref(),
+        payload.get("child_conversation_id").and_then(Value::as_str),
+        payload.get("approval_id").and_then(Value::as_str),
+    );
+    let native_presented = payload
+        .get("presented_on_native")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| payload.get("source").and_then(Value::as_str) == Some("hook"));
 
     let (task_kind, mut task_status, mut cancel_requested, existing_native_session) =
         sqlx::query_as::<_, (String, String, bool, Option<String>)>(
@@ -477,7 +645,7 @@ pub async fn ingest_host_task_event(
         )
         .bind(req.task_id)
         .bind(owner_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     // 1. 按 (host_id, external_event_id) 原子去重。
@@ -492,7 +660,7 @@ pub async fn ingest_host_task_event(
     )
     .bind(authenticated_host_id)
     .bind(external_event_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     {
         if existing.owner_id == owner_id
@@ -503,20 +671,62 @@ pub async fn ingest_host_task_event(
         {
             let enqueued = existing.input_id;
             let event_view = event_row_to_view(existing);
-            let task_view = load_task_view_in_tx(st, &mut tx, owner_id, req.task_id).await?;
-            tx.rollback().await?;
-            return Ok(IngestTaskEventResult {
-                task: task_view,
-                event: event_view,
-                duplicate: true,
-                enqueued_input_id: enqueued,
-            });
+            let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
+            return Ok((
+                IngestTaskEventResult {
+                    task: task_view,
+                    event: event_view,
+                    duplicate: true,
+                    enqueued_input_id: enqueued,
+                },
+                false,
+            ));
         }
         return Err(AppError::coded(
             StatusCode::CONFLICT,
             "event_id_conflict",
             "该宿主事件标识已存在但任务/操作或内容不一致",
         ));
+    }
+
+    // 1b. 按 (task_id, native_dedup_key) 做原生回合/审批阶段幂等：
+    //     跨通道重生的 event_id 或迟到的旧轮回执合并到既有事件，绝不误关下一轮或重复汇报。
+    if let Some(ref dkey) = native_dedup_key {
+        if let Some(existing) = sqlx::query_as::<_, EventRow>(
+            "SELECT id, owner_id, task_id, operation_id, host_id, external_event_id,
+                    kind, native_session_id, native_turn_id, summary, content,
+                    artifacts_json, payload_json, content_hash, input_id,
+                    reply_message_id, occurred_at, created_at
+               FROM agent_events
+              WHERE task_id = $1 AND native_dedup_key = $2
+              FOR UPDATE",
+        )
+        .bind(req.task_id)
+        .bind(dkey)
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            let merged = merge_duplicate_event_enrichment_in_tx(
+                tx,
+                existing,
+                kind,
+                &req.content,
+                &artifacts,
+                &payload,
+            )
+            .await?;
+            let event_view = event_row_to_view(merged);
+            let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
+            return Ok((
+                IngestTaskEventResult {
+                    task: task_view,
+                    event: event_view,
+                    duplicate: true,
+                    enqueued_input_id: None,
+                },
+                false,
+            ));
+        }
     }
 
     // 2. 校验 native_session_id 不可重指向。
@@ -544,7 +754,7 @@ pub async fn ingest_host_task_event(
     let mut ops = sqlx::query_as::<_, OpRow>(&op_sql)
         .bind(req.task_id)
         .bind(owner_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
 
     let ref_op_idx = if let Some(oid) = req.operation_id {
@@ -556,7 +766,7 @@ pub async fn ingest_host_task_event(
                     "SELECT EXISTS(SELECT 1 FROM agent_operations WHERE id = $1)",
                 )
                 .bind(oid)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
                 if exists_elsewhere {
                     return Err(AppError::coded(
@@ -572,14 +782,14 @@ pub async fn ingest_host_task_event(
         None
     };
 
-    // 4. 插入去重事件记录。
+    // 4. 插入去重事件记录（含原生阶段去重键与原生呈现标志）。
     let occurred_at = req.occurred_at.unwrap_or_else(Utc::now);
     let event_row_id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO agent_events
              (owner_id, task_id, operation_id, host_id, external_event_id, kind,
               native_session_id, native_turn_id, summary, content, artifacts_json,
-              payload_json, content_hash, occurred_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+              payload_json, content_hash, occurred_at, native_dedup_key, native_presented)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          RETURNING id",
     )
     .bind(owner_id)
@@ -596,7 +806,9 @@ pub async fn ingest_host_task_event(
     .bind(&payload)
     .bind(&content_hash)
     .bind(occurred_at)
-    .fetch_one(&mut *tx)
+    .bind(&native_dedup_key)
+    .bind(native_presented)
+    .fetch_one(&mut **tx)
     .await?;
 
     // 5. 状态跃迁（与 SDK task/store.go 一致：终态不回退、早先操作迟到事件不覆盖后续已启动操作）。
@@ -704,7 +916,12 @@ pub async fn ingest_host_task_event(
             task_updated = true;
         }
     } else {
-        let target_idx = ref_op_idx.or_else(|| select_implicit_work_op(&ops, &task_status));
+        // 桌面手动/子会话 Hook（operation_id=None）不得盲选尚未派发的 queued 操作，防止误关下一轮。
+        let target_idx = if is_desktop_hook_turn {
+            None
+        } else {
+            ref_op_idx.or_else(|| select_implicit_work_op(&ops, &task_status))
+        };
         if let Some(idx) = target_idx {
             if is_work_op_kind(&ops[idx].kind) && !is_terminal_status(&ops[idx].status) {
                 let (new_op_status, set_result) = match kind {
@@ -809,20 +1026,28 @@ pub async fn ingest_host_task_event(
         }
     }
 
-    // 桌面端在上一轮完成后手动续跑产生的 Hook 事件（无活跃 Chat 操作）：更新任务状态并触发主动汇报。
+    // 桌面端在上一轮完成后手动续跑产生的 Hook 事件（无活跃已接单 Chat 操作）：更新任务状态并触发主动汇报。
     if !applied_transition
         && is_desktop_hook_turn
         && matches!(kind, "completed" | "failed" | "waiting")
-        && ops
+    {
+        if ops
             .iter()
             .all(|o| !is_work_op_kind(&o.kind) || is_terminal_status(&o.status))
-    {
-        task_status = kind.to_string();
-        cancel_requested = false;
-        next_task_result_summary = Some(result_summary_opt.clone());
-        next_task_result_json = Some(result_json_opt.clone());
-        task_updated = true;
-        applied_transition = true;
+        {
+            task_status = kind.to_string();
+            cancel_requested = false;
+            next_task_result_summary = Some(result_summary_opt.clone());
+            next_task_result_json = Some(result_json_opt.clone());
+            task_updated = true;
+            applied_transition = true;
+        } else if ops.iter().all(|o| {
+            !is_work_op_kind(&o.kind)
+                || is_terminal_status(&o.status)
+                || (o.status == "queued" && o.receipt_at.is_none())
+        }) {
+            applied_transition = true;
+        }
     }
 
     for m in mutated_ops {
@@ -848,7 +1073,7 @@ pub async fn ingest_host_task_event(
         .bind(m.reconcile_status)
         .bind(m.reconcile_reason)
         .bind(m.reconcile_event_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -875,7 +1100,7 @@ pub async fn ingest_host_task_event(
         )
         .bind(op_id)
         .bind(&dispatch_receipt)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -918,7 +1143,7 @@ pub async fn ingest_host_task_event(
         .bind(&q_res_json_val)
         .bind(task_updated)
         .bind(event_row_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await;
         if let Err(err) = upd {
             if is_unique_violation(&err) {
@@ -932,16 +1157,22 @@ pub async fn ingest_host_task_event(
         }
     }
 
-    // 6. 仅当事件产生了有效状态跃迁、属于可主动汇报类型、且个人 Agent 处于启用状态时，
+    // 任一恢复运行或终态事件到达时，收敛对应待审批补提醒，防止离开时误提醒已处理的审批。
+    if applied_transition && matches!(kind, "running" | "completed" | "failed" | "canceled") {
+        notifications::resolve_pending_reminders_in_tx(tx, req.task_id, req.operation_id).await?;
+    }
+
+    // 6. 仅当允许入队、事件产生了有效状态跃迁、属于可主动汇报类型、且个人 Agent 处于启用状态时，
     //    在同一事务内登记一条 `source_kind='device_event'` 待处理输入（每个完成事件只汇报一次）。
-    let should_enqueue = applied_transition
+    let should_enqueue = allow_enqueue
+        && applied_transition
         && matches!(kind, "completed" | "failed" | "canceled" | "waiting")
         && pa_enabled
         && !owner_disabled
         && !agent_disabled;
 
     let enqueued_input_id = if should_enqueue {
-        let seq = input::next_input_seq(&mut tx, owner_id).await?;
+        let seq = input::next_input_seq(tx, owner_id).await?;
         let new_input_id = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO agent_inputs
                  (owner_id, dm_id, seq, source_kind, source_key, message_id, batch_id, status)
@@ -952,13 +1183,13 @@ pub async fn ingest_host_task_event(
         .bind(dm_id)
         .bind(seq)
         .bind(event_row_id.to_string())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
         sqlx::query("UPDATE agent_events SET input_id = $2 WHERE id = $1")
             .bind(event_row_id)
             .bind(new_input_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         Some(new_input_id)
     } else {
@@ -974,22 +1205,20 @@ pub async fn ingest_host_task_event(
           WHERE id = $1",
     )
     .bind(event_row_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    let task_view = load_task_view_in_tx(st, &mut tx, owner_id, req.task_id).await?;
+    let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
+    let should_wake = task_status == "queued";
 
-    tx.commit().await?;
-    api::notify(st, &[owner_id], "personal_agent");
-    if task_status == "queued" {
-        st.pa_dispatch_wake.notify_one();
-    }
-
-    Ok(IngestTaskEventResult {
-        task: task_view,
-        event: event_row_to_view(event_row),
-        duplicate: false,
-        enqueued_input_id,
-    })
+    Ok((
+        IngestTaskEventResult {
+            task: task_view,
+            event: event_row_to_view(event_row),
+            duplicate: false,
+            enqueued_input_id,
+        },
+        should_wake,
+    ))
 }
 
 fn cancel_specific_work_op(

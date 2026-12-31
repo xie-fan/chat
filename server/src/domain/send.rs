@@ -44,6 +44,8 @@ pub struct PostMessage<'a> {
     pub allow_foreign_reply: bool,
     /// 可选结构化 AI 执行上下文（随消息落库并透传给机器主管宿主）。
     pub ai_context: Option<AiContext>,
+    /// 仅服务端受控设备事件通知路径置 true：随 messages.ai_context 持久化，广播与离线推送均静默。
+    pub notify_silent: bool,
 }
 
 /// 聊天记录写入负载：json 里的 attachment.id 仍是源侧 id，
@@ -79,6 +81,7 @@ impl<'a> PostMessage<'a> {
             supervisor_approval: false,
             allow_foreign_reply: false,
             ai_context: None,
+            notify_silent: false,
         }
     }
 }
@@ -423,8 +426,20 @@ pub(crate) async fn write_message(
     // id 一律在 Rust 生成：记录路径要先拿它做克隆行的 record_message_id
     // （attachments.record_message_id → messages(id) 是即刻校验的 FK，
     //   所以消息行先落库、克隆后至、record 再 UPDATE 回填）。
-    let ai_context_json = msg
-        .ai_context
+    let stored_ai_context = match (&msg.ai_context, msg.notify_silent) {
+        (Some(c), false) => Some(c.clone()),
+        (Some(c), true) => {
+            let mut cloned = c.clone();
+            cloned.notify_silent = true;
+            Some(cloned)
+        }
+        (None, true) => Some(AiContext {
+            notify_silent: true,
+            ..Default::default()
+        }),
+        (None, false) => None,
+    };
+    let ai_context_json = stored_ai_context
         .as_ref()
         .and_then(|c| serde_json::to_value(c).ok());
     let message_id = Uuid::new_v4();

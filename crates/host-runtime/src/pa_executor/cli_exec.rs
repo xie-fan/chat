@@ -541,6 +541,12 @@ impl HostRuntime {
         for key in CLI_SCRUBBED_ENV_KEYS {
             cmd.env_remove(key);
         }
+        // 仅向 Chat 主动派发的 CLI 子进程注入非敏感操作关联标记：
+        // 供本机托管 Hook 源头抑制冗余 done 回报，并在 approval/question 时携带受服务端复核的关联线索。
+        cmd.env("CHAT_PA_MANAGED_EXEC", "1")
+            .env("CHAT_PA_MANAGED_EXECUTOR", &op.executor)
+            .env("CHAT_PA_MANAGED_TASK_ID", &op.task_id)
+            .env("CHAT_PA_MANAGED_OP_ID", &op.operation_id);
         if let Some(home) = self.home_dir_override_ref() {
             cmd.env("HOME", home);
             #[cfg(windows)]

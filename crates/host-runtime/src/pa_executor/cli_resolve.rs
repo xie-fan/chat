@@ -43,6 +43,10 @@ pub(crate) const CLI_SCRUBBED_ENV_KEYS: &[&str] = &[
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "CHAT_PA_MANAGED_EXEC",
+    "CHAT_PA_MANAGED_EXECUTOR",
+    "CHAT_PA_MANAGED_TASK_ID",
+    "CHAT_PA_MANAGED_OP_ID",
 ];
 
 pub(crate) fn is_cli_harness(executor: &str) -> bool {

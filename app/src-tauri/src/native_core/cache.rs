@@ -18,6 +18,67 @@ fn mentioned(message: &Value, user: &str) -> bool {
         .is_some_and(|list| list.iter().any(|id| id == user))
 }
 
+fn is_notify_silent(message: &Value) -> bool {
+    message["notify_silent"] == true
+}
+
+fn should_notify_background_message(
+    notify: bool,
+    frame: &Value,
+    user: &str,
+    fresh: bool,
+    conv: Option<&Value>,
+) -> bool {
+    if !notify || frame["type"] != "message" {
+        return false;
+    }
+    let message = &frame["message"];
+    if message["sender_id"] == user || is_notify_silent(message) {
+        return false;
+    }
+    if !fresh && conv.is_some() {
+        return false;
+    }
+    let mention = mentioned(message, user);
+    mention || !muted(conv.unwrap_or(&Value::Null))
+}
+
+fn reminder_desktop_notification(
+    notify: bool,
+    preview: bool,
+    frame: &Value,
+    conv: Option<&Value>,
+) -> Option<(String, String, String)> {
+    if !notify || frame["type"] != "personal_agent_reminder" {
+        return None;
+    }
+    let conv_id = frame["conversation_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let msg_id = frame["message_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let _ = msg_id;
+    let header = frame["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| title(conv.unwrap_or(&Value::Null)));
+    let summary = frame["summary"].as_str().unwrap_or_default().trim();
+    let content = if preview && !summary.is_empty() {
+        format!(
+            "待审批提醒：{}",
+            summary.chars().take(120).collect::<String>()
+        )
+    } else {
+        "有待审批任务需要你处理".to_string()
+    };
+    Some((conv_id.to_owned(), header, content))
+}
+
 fn muted(conv: &Value) -> bool {
     let pref = &conv["preference"];
     pref["mute_forever"] == true
@@ -210,6 +271,28 @@ impl Session {
     }
 
     pub(super) fn background(self: &Arc<Self>, frame: &Value, view: &mut View) {
+        if frame["type"] == "personal_agent_reminder" {
+            let (notify, preview, generation) = (view.notify, view.preview, view.generation);
+            let conv = view
+                .dirty_snapshot
+                .as_ref()
+                .and_then(|s| s["conversations"].as_array())
+                .and_then(|items| items.iter().find(|c| c["id"] == frame["conversation_id"]));
+            if let Some((conv_id, title, body)) =
+                reminder_desktop_notification(notify, preview, frame, conv)
+            {
+                let app = self.app.clone();
+                let target = Target {
+                    conv_id,
+                    session: generation,
+                };
+                tauri::async_runtime::spawn(async move {
+                    let _ =
+                        crate::notifications::show_desktop(app, title, body, Some(target)).await;
+                });
+            }
+            return;
+        }
         if !matches!(
             frame["type"].as_str(),
             Some(
@@ -230,30 +313,31 @@ impl Session {
         };
         let fresh = update(snapshot, frame, &self.account.user_id);
         let message = &frame["message"];
-        if notify && frame["type"] == "message" && message["sender_id"] != self.account.user_id {
-            let conversation = snapshot["conversations"]
-                .as_array()
-                .and_then(|items| items.iter().find(|c| c["id"] == message["conversation_id"]));
-            if fresh || conversation.is_none() {
-                let conv = conversation.unwrap_or(&Value::Null);
-                let mention = mentioned(message, &self.account.user_id);
-                if mention || !muted(conv) {
-                    let app = self.app.clone();
-                    let title = title(conv);
-                    let body = body(message, mention, preview);
-                    let target = Target {
-                        conv_id: message["conversation_id"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .into(),
-                        session: generation,
-                    };
-                    tauri::async_runtime::spawn(async move {
-                        let _ = crate::notifications::show_desktop(app, title, body, Some(target))
-                            .await;
-                    });
-                }
-            }
+        let conversation = snapshot["conversations"]
+            .as_array()
+            .and_then(|items| items.iter().find(|c| c["id"] == message["conversation_id"]));
+        if should_notify_background_message(
+            notify,
+            frame,
+            &self.account.user_id,
+            fresh,
+            conversation,
+        ) {
+            let conv = conversation.unwrap_or(&Value::Null);
+            let mention = mentioned(message, &self.account.user_id);
+            let app = self.app.clone();
+            let title = title(conv);
+            let body = body(message, mention, preview);
+            let target = Target {
+                conv_id: message["conversation_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                session: generation,
+            };
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::notifications::show_desktop(app, title, body, Some(target)).await;
+            });
         }
     }
 
@@ -343,5 +427,85 @@ mod tests {
         update(&mut cache, &old, "me");
         assert_eq!(cache["messages"]["group"][0]["content"], "");
         assert_eq!(body(&old["message"], true, false), "有人@了你");
+    }
+
+    #[test]
+    fn background_respects_unified_notify_silent_and_deferred_reminders() {
+        let mut cache = json!({
+            "conversations":[{"id":"pa-dm","kind":"dm","peer":{"display_name":"个人 Agent"},"last_seq":5,"unread_count":0}],
+            "messages":{"pa-dm":[]}
+        });
+        let silent_frame = json!({
+            "type":"message",
+            "message":{
+                "id":"m-silent","conversation_id":"pa-dm","seq":6,"sender_id":"agent",
+                "sender_name":"个人 Agent","content":"桌面任务已完成","notify_silent":true
+            }
+        });
+        let fresh = update(&mut cache, &silent_frame, "me");
+        assert!(fresh);
+        assert_eq!(cache["conversations"][0]["last_seq"], 6);
+        assert_eq!(cache["conversations"][0]["unread_count"], 1);
+        assert!(!should_notify_background_message(
+            true,
+            &silent_frame,
+            "me",
+            fresh,
+            Some(&cache["conversations"][0])
+        ));
+
+        let normal_frame = json!({
+            "type":"message",
+            "message":{
+                "id":"m-loud","conversation_id":"pa-dm","seq":7,"sender_id":"agent",
+                "sender_name":"个人 Agent","content":"需要你确认"
+            }
+        });
+        let fresh2 = update(&mut cache, &normal_frame, "me");
+        assert!(should_notify_background_message(
+            true,
+            &normal_frame,
+            "me",
+            fresh2,
+            Some(&cache["conversations"][0])
+        ));
+
+        let reminder_frame = json!({
+            "type":"personal_agent_reminder",
+            "conversation_id":"pa-dm",
+            "message_id":"m-silent",
+            "message_seq":6,
+            "title":"个人 Agent",
+            "summary":"允许执行 cargo test？"
+        });
+        assert_eq!(
+            reminder_desktop_notification(
+                true,
+                true,
+                &reminder_frame,
+                Some(&cache["conversations"][0])
+            ),
+            Some((
+                "pa-dm".into(),
+                "个人 Agent".into(),
+                "待审批提醒：允许执行 cargo test？".into()
+            ))
+        );
+        assert_eq!(
+            reminder_desktop_notification(
+                true,
+                false,
+                &reminder_frame,
+                Some(&cache["conversations"][0])
+            ),
+            Some((
+                "pa-dm".into(),
+                "个人 Agent".into(),
+                "有待审批任务需要你处理".into()
+            ))
+        );
+        assert!(reminder_desktop_notification(false, true, &reminder_frame, None).is_none());
+        // 补提醒绝不往消息缓存塞重复聊天消息
+        assert_eq!(cache["messages"]["pa-dm"].as_array().unwrap().len(), 2);
     }
 }

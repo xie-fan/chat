@@ -877,8 +877,18 @@ async fn managed_helper_fails_open_and_reloads_the_loopback_credentials() {
     assert!(!config_json.contains(&format!(":{}", settings.port)));
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
+    let mut received = calls[0].1.clone();
+    let auto_event_id = received["native"]["event_id"]
+        .as_str()
+        .expect("notify.mjs must assign stable event_id before POST")
+        .to_owned();
+    assert!(auto_event_id.starts_with("hk-"), "{auto_event_id}");
+    received["native"]
+        .as_object_mut()
+        .unwrap()
+        .remove("event_id");
     assert_eq!(
-        calls[0].1,
+        received,
         json!({
             "kind":"done","harness":"Antigravity","project":"app","title":"检查","content":"完成","force":false,
             "native":{"workspace_paths":["C:\\repo\\app"]}
@@ -1582,4 +1592,221 @@ async fn cli_stop_hooks_extract_native_session_identity_for_codex_pi_dsh_and_cla
     .await;
     assert_eq!(res_dsh["received"]["native"]["conversation_id"], dsh_sid);
     assert_eq!(res_dsh["received"]["native"]["turn_id"], "t-9");
+
+    // 校验 managed_task_id / managed_op_id / presented_on_native 透传与非法 UUID 过滤。
+    let mtid = Uuid::new_v4().to_string();
+    let moid = Uuid::new_v4().to_string();
+    let res_managed = post_hook(
+        &state,
+        &base,
+        "?harness=Claude%20Code&kind=approval",
+        json!({
+            "session_id": claude_sid,
+            "cwd": "C:\\work\\repo",
+            "tool_name": "Bash",
+            "managed_task_id": &mtid,
+            "managed_op_id": &moid,
+            "presented_on_native": true
+        }),
+    )
+    .await;
+    assert_eq!(res_managed["received"]["native"]["managed_task_id"], mtid);
+    assert_eq!(res_managed["received"]["native"]["managed_op_id"], moid);
+    assert_eq!(
+        res_managed["received"]["native"]["presented_on_native"],
+        true
+    );
+
+    let res_bad_managed = post_hook(
+        &state,
+        &base,
+        "?harness=Claude%20Code&kind=approval",
+        json!({
+            "session_id": claude_sid,
+            "cwd": "C:\\work\\repo",
+            "tool_name": "Bash",
+            "managed_task_id": "not-a-uuid",
+            "managed_op_id": "also-bad"
+        }),
+    )
+    .await;
+    assert!(res_bad_managed["received"]["native"]
+        .get("managed_task_id")
+        .is_none());
+    assert!(res_bad_managed["received"]["native"]
+        .get("managed_op_id")
+        .is_none());
+}
+
+#[tokio::test]
+async fn managed_cli_hooks_suppress_done_keep_approval_correlation_and_reuse_event_id_on_retry() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    for h in ["codex", "claude", "pi", "deepseek"] {
+        hooks::change(&config, &home, h, true).unwrap();
+    }
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .config
+        .save(&config.join("local-mcp.json"))
+        .unwrap();
+
+    let mtid = Uuid::new_v4().to_string();
+    let moid = Uuid::new_v4().to_string();
+    let helper = config.join("chat-hook-notify.mjs");
+    let sid = "55555555-5555-4555-8555-555555555555";
+
+    // 1. 主动派发标记下，Codex/Claude 的 done Hook 在源头静默抑制（0 次上报），但 approval 仍放行并附带非敏感关联 ID。
+    for (harness, exec_id) in [("Codex", "codex"), ("Claude Code", "claude")] {
+        let mut child = tokio::process::Command::new("node")
+            .current_dir(dir.path())
+            .args([
+                helper.to_str().unwrap(),
+                "--harness",
+                harness,
+                "--kind",
+                "done",
+            ])
+            .env("CHAT_PA_MANAGED_EXEC", "1")
+            .env("CHAT_PA_MANAGED_EXECUTOR", exec_id)
+            .env("CHAT_PA_MANAGED_TASK_ID", &mtid)
+            .env("CHAT_PA_MANAGED_OP_ID", &moid)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"session_id": sid, "cwd": "C:\\repo", "last_assistant_message": "done"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(child.wait_with_output().await.unwrap().status.success());
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "managed CLI done hooks must be suppressed at source"
+    );
+
+    // 同一托管环境变量下，Claude PermissionRequest (approval) 不得被抑制，且自动带上 managed_task_id / managed_op_id 与稳定 event_id。
+    let mut child = tokio::process::Command::new("node")
+        .current_dir(dir.path())
+        .args([
+            helper.to_str().unwrap(),
+            "--harness",
+            "Claude Code",
+            "--kind",
+            "approval",
+        ])
+        .env("CHAT_PA_MANAGED_EXEC", "1")
+        .env("CHAT_PA_MANAGED_EXECUTOR", "claude")
+        .env("CHAT_PA_MANAGED_TASK_ID", &mtid)
+        .env("CHAT_PA_MANAGED_OP_ID", &moid)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"session_id": sid, "cwd": "C:\\repo", "tool_name": "Bash"})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(child.wait_with_output().await.unwrap().status.success());
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1["kind"], "approval");
+        assert_eq!(c[0].1["native"]["managed_task_id"], mtid);
+        assert_eq!(c[0].1["native"]["managed_op_id"], moid);
+        assert!(c[0].1["native"]["event_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("hk-")));
+    }
+
+    // 2. 验证 DSH / Pi 插件同样在受管 done 源头抑制、非受管手动回合分配稳定 event_id 并在 503 重试时复用同一 event_id。
+    let exercise = r#"
+        import assert from "node:assert/strict";
+        import { apply } from "./.dsh/chat-notify.mjs";
+
+        const attempts = [];
+        globalThis.fetch = async (_url, { body }) => {
+          const parsed = JSON.parse(body);
+          attempts.push(parsed);
+          if (attempts.length === 1) return { ok: false, status: 503, body: { cancel: async () => {} } };
+          return { ok: true, status: 200, body: { cancel: async () => {} } };
+        };
+
+        let emit;
+        const session = { id: "session-66666666-6666-4666-8666-666666666666", header: { cwd: "/repo/dsh" } };
+        apply({
+          on(ev, fn) {
+            if (ev === "session/event") emit = (type, data) => fn(session, { type, data });
+          },
+        });
+
+        // 受管模式下的 DSH turn/end (done) 应被源头抑制
+        process.env.CHAT_PA_MANAGED_EXEC = "1";
+        process.env.CHAT_PA_MANAGED_EXECUTOR = "deepseek";
+        process.env.CHAT_PA_MANAGED_TASK_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        process.env.CHAT_PA_MANAGED_OP_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        emit("turn/start", {});
+        emit("user/message", { source: { kind: "user" } });
+        emit("assistant/message", { message: { content: "managed" } });
+        emit("turn/end", { reason: { kind: "done" } });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(attempts.length, 0, "managed DSH done must be suppressed");
+
+        // 清除受管标记后（手动会话），无 turn_id/event_id 时应在首次上报前分配 event_id，并在 503 重试时复用同一 event_id
+        delete process.env.CHAT_PA_MANAGED_EXEC;
+        delete process.env.CHAT_PA_MANAGED_EXECUTOR;
+        delete process.env.CHAT_PA_MANAGED_TASK_ID;
+        delete process.env.CHAT_PA_MANAGED_OP_ID;
+        emit("turn/start", {});
+        emit("user/message", { source: { kind: "user" } });
+        emit("assistant/message", { message: { content: "manual reply" } });
+        emit("turn/end", { reason: { kind: "done" } });
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(attempts.length, 2, "503 retry must send twice");
+        assert.ok(typeof attempts[0].event_id === "string" && attempts[0].event_id.startsWith("hk-"));
+        assert.equal(attempts[0].event_id, attempts[1].event_id, "retry must reuse the exact same event_id");
+    "#;
+    run_node(&home, &["--input-type=module", "-e", exercise], "").await;
+}
+
+#[tokio::test]
+async fn hook_preserves_short_raw_content_spaces_and_crlf() {
+    let (_dir, state, base, _calls) = setup().await;
+    let raw = "  第一行\r\n第二行  ";
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({
+            "rootConversationId": "conv-raw-crlf",
+            "conversationId": "conv-raw-crlf",
+            "last_assistant_message": raw
+        }),
+    )
+    .await;
+    assert_eq!(res["skipped"], false);
+    assert_eq!(res["received"]["content"], raw);
+    assert!(res["received"]["native"].get("full_text").is_none());
 }

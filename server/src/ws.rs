@@ -872,6 +872,7 @@ mod tests {
             supervisor_approval: None,
             supervisor_card: None,
             ai_context: None,
+            notify_silent: false,
             created_at: Utc::now(),
         }
     }

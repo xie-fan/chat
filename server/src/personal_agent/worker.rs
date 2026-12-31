@@ -2,6 +2,7 @@
 
 use super::crypto::{MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 use super::models::{self, ResolvedModelConfig};
+use super::notifications;
 use super::task_events::{self, ClaimDeviceEventView};
 use super::tasks::{self, MessageTaskLinkView, TaskOperationView};
 use crate::domain::{self, MsgViewRow, PostError, PostMessage, WriteError};
@@ -826,17 +827,27 @@ async fn try_claim_owner(
                 }
                 None => None,
             };
+            let notify_eval = if target.source_kind == "device_event" {
+                notifications::evaluate_device_event_reply_in_tx(&mut tx, owner_id, target.id)
+                    .await?
+            } else {
+                None
+            };
             let posted = domain::write_message(
                 &mut tx,
                 &PostMessage {
                     client_msg_id: Some(&client_key),
                     reply_to_id: reply_to,
+                    notify_silent: notify_eval.as_ref().is_some_and(|e| e.decision.silent),
                     ..PostMessage::text(dm_id, pa.agent_user_id, err.user_hint())
                 },
                 Some(&client_key),
             )
             .await
             .map_err(map_write_err)?;
+            if let Some(eval) = &notify_eval {
+                notifications::record_event_reply_notification_in_tx(&mut tx, eval, false).await?;
+            }
 
             let summary = json!({
                 "error_code": err.code(),
@@ -1794,6 +1805,12 @@ pub(crate) async fn finish_input(
     };
 
     // 3. 短回复通过 write_message 同事务落库（空回复则跳过，仅记上下文）。
+    // 设备事件汇报受统一在场/静默/审批策略约束；普通闲聊沿用原规则（notify_silent = false）。
+    let notify_eval = if row.source_kind == "device_event" {
+        notifications::evaluate_device_event_reply_in_tx(&mut tx, owner_id, input_id).await?
+    } else {
+        None
+    };
     let posted = match reply_spec {
         Some((content, mut reply_to_id)) => {
             // device_event 汇报时，若原触发消息已撤回或不在私聊内，降级为无引用回复，避免阻塞事件回报。
@@ -1820,6 +1837,7 @@ pub(crate) async fn finish_input(
                 &PostMessage {
                     client_msg_id: Some(&client_key),
                     reply_to_id,
+                    notify_silent: notify_eval.as_ref().is_some_and(|e| e.decision.silent),
                     ..PostMessage::text(dm_id, row.agent_user_id, &content)
                 },
                 Some(&client_key),
@@ -1833,6 +1851,10 @@ pub(crate) async fn finish_input(
 
     if let Some(p) = &posted {
         tasks::bind_reply_message_in_tx(&mut tx, owner_id, input_id, p.message.id).await?;
+    }
+    if let Some(eval) = &notify_eval {
+        notifications::record_event_reply_notification_in_tx(&mut tx, eval, posted.is_some())
+            .await?;
     }
 
     // 4. 更新 personal_agents 版本、历史水位与检查点；写入用量。
@@ -2051,6 +2073,11 @@ pub(crate) async fn fail_input(
             "history version changed since claim",
         ));
     }
+    let notify_eval = if row.source_kind == "device_event" {
+        notifications::evaluate_device_event_reply_in_tx(&mut tx, owner_id, input_id).await?
+    } else {
+        None
+    };
     let posted = match user_notice {
         Some(notice) if row.enabled && !row.owner_disabled && !row.agent_disabled => {
             let client_key = format!("pa_fail:{input_id}:{}", row.attempt_count);
@@ -2058,6 +2085,7 @@ pub(crate) async fn fail_input(
                 &mut tx,
                 &PostMessage {
                     client_msg_id: Some(&client_key),
+                    notify_silent: notify_eval.as_ref().is_some_and(|e| e.decision.silent),
                     ..PostMessage::text(dm_id, row.agent_user_id, &notice)
                 },
                 Some(&client_key),
@@ -2068,6 +2096,9 @@ pub(crate) async fn fail_input(
         }
         _ => None,
     };
+    if let Some(eval) = &notify_eval {
+        notifications::record_event_reply_notification_in_tx(&mut tx, eval, false).await?;
+    }
 
     insert_usage_records(&mut tx, owner_id, input_id, &req.usage).await?;
 

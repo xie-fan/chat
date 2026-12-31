@@ -981,15 +981,20 @@ pub async fn unbind_host_harness(
 ) -> AppResult<bool> {
     let _guard = st.lock_harness(owner_id).await;
     let mut tx = st.pool.begin().await?;
-    let res = sqlx::query(
+    let unbound_ids = sqlx::query_scalar::<_, Uuid>(
         "UPDATE harness_tokens
             SET host_id = NULL, host_bound_at = NULL
-          WHERE user_id = $1 AND host_id = $2",
+          WHERE user_id = $1 AND host_id = $2
+         RETURNING id",
     )
     .bind(owner_id)
     .bind(host_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    for machine_id in &unbound_ids {
+        super::notifications::resolve_machine_reminders_in_tx(&mut tx, owner_id, *machine_id)
+            .await?;
+    }
     sqlx::query("DELETE FROM agent_host_snapshots WHERE host_id = $1 AND user_id = $2")
         .bind(host_id)
         .bind(owner_id)
@@ -999,7 +1004,7 @@ pub async fn unbind_host_harness(
     drop(_guard);
 
     api::notify(st, &[owner_id], "personal_agent");
-    Ok(res.rows_affected() > 0)
+    Ok(!unbound_ids.is_empty())
 }
 
 #[cfg(test)]

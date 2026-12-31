@@ -249,6 +249,12 @@ struct NativeMeta {
     source_runtime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_op_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presented_on_native: Option<bool>,
 }
 
 impl NativeMeta {
@@ -265,6 +271,8 @@ impl NativeMeta {
             || self.turn_id.is_some()
             || self.event_id.is_some()
             || self.approval_id.is_some()
+            || self.managed_task_id.is_some()
+            || self.managed_op_id.is_some()
     }
 }
 
@@ -624,6 +632,14 @@ fn extract_native_meta(body: &Value) -> NativeMeta {
         text_status: None,
         source_runtime: detect_antigravity_source_runtime(body),
         failed: None,
+        managed_task_id: pick_str(&["managedTaskId", "managed_task_id"])
+            .filter(|s| Uuid::parse_str(s).is_ok()),
+        managed_op_id: pick_str(&["managedOpId", "managed_op_id"])
+            .filter(|s| Uuid::parse_str(s).is_ok()),
+        presented_on_native: body
+            .get("presentedOnNative")
+            .or_else(|| body.get("presented_on_native"))
+            .and_then(Value::as_bool),
     }
 }
 
@@ -816,7 +832,7 @@ async fn notify(state: &LocalMcp, target: &Target, args: &Notification) -> Resul
         || args.title.trim().is_empty()
         || args.project.trim().chars().count() > 80
         || args.title.trim().chars().count() > 120
-        || args.content.trim().chars().count() > 16_000
+        || args.content.chars().count() > MAX_CONTENT_CHARS
         || args.harness.as_deref().unwrap_or("").trim().chars().count() > 60
         || (args.content.trim().is_empty() && args.file_path.is_none())
     {
@@ -825,8 +841,16 @@ async fn notify(state: &LocalMcp, target: &Target, args: &Notification) -> Resul
     let mut body = json!(args);
     if let Some(path) = &args.file_path {
         check()?;
-        let gate =
-            send(post("preflight").json(&json!({"kind":args.kind,"force":args.force}))).await?;
+        let mut preflight_req = json!({"kind":args.kind,"force":args.force});
+        if let Some(harness) = args
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            preflight_req["harness"] = json!(harness);
+        }
+        let gate = send(post("preflight").json(&preflight_req)).await?;
         if gate["allowed"] == false {
             return Ok(
                 json!({"skipped":true,"reason":gate["reason"],"machine":gate["machine"],

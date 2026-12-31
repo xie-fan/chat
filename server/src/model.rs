@@ -306,6 +306,9 @@ pub struct AiContext {
     pub referenced_message_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<AiBatchContext>,
+    /// 服务端写入的静默通知标记（复用 messages.ai_context 存储，客户端永远不可伪造；读出时提升到 MessageView.notify_silent）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_silent: bool,
 }
 
 pub const MAX_AI_REFERENCED_MESSAGES: usize = 20;
@@ -346,6 +349,8 @@ impl AiContext {
             referenced_message_ids,
             // 保留原始 batch 字段，由 write_message 严格校验边界与冲突，避免静默丢弃非法批次。
             batch: self.batch,
+            // 服务端专属控制标记：忽略并清零客户端传入值。
+            notify_silent: false,
         };
         if out.is_empty() {
             None
@@ -364,6 +369,7 @@ impl AiContext {
             && self.permission_policy.is_none()
             && self.referenced_message_ids.is_empty()
             && self.batch.is_none()
+            && !self.notify_silent
     }
 
     /// 生成紧凑的单行回退摘要，便于不支持结构化 `ai_context` 的旧宿主或日志参考。
@@ -441,6 +447,9 @@ pub struct MessageView {
     pub supervisor_approval: Option<crate::supervisor::SupervisorApprovalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_context: Option<AiContext>,
+    /// 个人 Agent 受控设备消息的统一静默标记（为 true 时服务端推送与客户端本地提醒均静默，仍保留消息与已读同步）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_silent: bool,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。
@@ -721,6 +730,22 @@ pub enum WsOut {
         seq: i64,
         event: serde_json::Value,
     },
+    /// 个人 Agent 离开机器后对仍待处理的原生审批单次补提醒（按权威 message_id 关联，不发重复聊天消息）。
+    PersonalAgentReminder {
+        conversation_id: Uuid,
+        message_id: Uuid,
+        message_seq: i64,
+        task_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_id: Option<Uuid>,
+        event_id: Uuid,
+        host_id: Uuid,
+        machine_id: Uuid,
+        title: String,
+        summary: String,
+        reason: &'static str,
+        reminded_at: DateTime<Utc>,
+    },
 }
 
 // ---------- 消息生命周期 REST ----------
@@ -942,8 +967,10 @@ mod tests {
                 .map(|i| if i == 5 { "m-1".into() } else { format!(" m-{i} ") })
                 .collect(),
             batch: None,
+            notify_silent: true,
         };
         let cleaned = raw.sanitize().expect("non-empty context");
+        assert!(!cleaned.notify_silent);
         assert_eq!(cleaned.project_id.as_deref(), Some("proj-1"));
         assert_eq!(cleaned.project_name.as_deref(), Some("chat-app"));
         assert_eq!(cleaned.identity_id, None);

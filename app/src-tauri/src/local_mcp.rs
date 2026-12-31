@@ -188,6 +188,7 @@ impl Runtime {
         json!({
             "account": self.active, "binding": binding, "port": self.config.port, "local_secret": self.config.local_secret,
             "config_path": self.path, "hostname": hostname(), "running": self.listener.is_some(), "error": self.error,
+            "is_remote_session": presence::is_remote_session(),
         })
     }
 

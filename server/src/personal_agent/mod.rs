@@ -9,6 +9,7 @@ mod host_attachments;
 mod input;
 mod internal;
 mod models;
+mod notifications;
 mod routes;
 mod task_events;
 mod tasks;
@@ -32,13 +33,19 @@ pub(crate) use dispatcher::{
     mark_other_conn_dispatching_uncertain, on_host_connected, on_host_disconnected,
 };
 pub use hook_ingest::{
-    ingest_harness_hook_event, HarnessHookEventIn, HookIngestOutcome, HookNativeMeta,
+    check_harness_preflight_route, ingest_harness_notify, HarnessNotifyIn,
+    HarnessNotifyRouteOutcome, HookNativeMeta,
 };
 pub(crate) use input::{register_message_in_tx, validate_batch_for_message};
 pub use internal::{build_internal_router, spawn_internal_listener, LEASE_TOKEN_HEADER};
 pub use models::{
     admin_router, resolve_owner_models, ModelCapabilities, ModelResolveError, ResolvedModelConfig,
     ResolvedOwnerModels,
+};
+pub(crate) use notifications::resolve_machine_reminders_in_tx;
+pub use notifications::{
+    dispatch_deferred_approval_reminders, evaluate_device_notification_policy,
+    DeviceNotifyDecision, DeviceNotifyPolicyInput,
 };
 pub use routes::router;
 pub use task_events::{

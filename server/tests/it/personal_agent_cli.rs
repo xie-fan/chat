@@ -79,6 +79,17 @@ fn main() {
         thread::sleep(Duration::from_millis(delay_ms));
     }
 
+    if home.join("record_managed_env.flag").exists() {
+        let managed_dump = format!(
+            "{{\"exec\":\"{}\",\"executor\":\"{}\",\"task_id\":\"{}\",\"op_id\":\"{}\"}}",
+            json_escape(&std::env::var("CHAT_PA_MANAGED_EXEC").unwrap_or_default()),
+            json_escape(&std::env::var("CHAT_PA_MANAGED_EXECUTOR").unwrap_or_default()),
+            json_escape(&std::env::var("CHAT_PA_MANAGED_TASK_ID").unwrap_or_default()),
+            json_escape(&std::env::var("CHAT_PA_MANAGED_OP_ID").unwrap_or_default()),
+        );
+        let _ = fs::write(home.join(format!("managed_env_{exe_name}.json")), managed_dump);
+    }
+
     let mut stdin_bytes = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
     let stdin_str = String::from_utf8_lossy(&stdin_bytes).into_owned();
@@ -1561,5 +1572,207 @@ async fn personal_agent_cli_list_dir_limits_and_manual_stop_hook_binding() {
     );
 
     fx.finish_turn(&job, "done").await;
+    host.stop();
+}
+
+#[tokio::test]
+async fn personal_agent_t11a_cli_dual_report_race_and_managed_correlation() {
+    let fx = CliE2EFixture::new("t11a_race", &["codex", "pi", "dsh", "claude"]).await;
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-harness",
+        "codex=on",
+        "--pa-harness",
+        "pi=on",
+        "--pa-harness",
+        "deepseek=on",
+        "--pa-harness",
+        "claude=on",
+        "--pa-allow-root",
+        &repo_str,
+    ])
+    .await;
+    std::fs::write(fx.home_dir.join("record_managed_env.flag"), "1").unwrap();
+    // 让 codex 在退出前暂停 900ms，精准复现「CLI 退出前 Hook 先到达，随后进程正常退出回报同一 UUID」双路竞态。
+    std::fs::write(fx.home_dir.join("delay_codex.txt"), "900").unwrap();
+
+    let mut host = fx.start_host();
+    fx.wait_host_ready().await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-race-{}", uniq()), "content": "启动 codex 任务" }),
+    )
+    .await;
+    let job = fx.claim_next().await;
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let (c, created) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(job["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/tasks/operate",
+            job["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "task_kind": "harness",
+            "host_id": fx.host_id,
+            "executor": "codex",
+            "work_dir": &repo_str,
+            "instruction": "race check"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{created}");
+    fx.finish_turn(&job, "已派发 Codex").await;
+
+    // 等待宿主真正启动 codex 子进程并拿到 dispatched 回执。
+    fx.wait_op_status(task_id, op_id, "running").await;
+
+    // 在 codex 退出前，模拟受校验的 approval Hook 带着新会话 UUID + managed_task_id + managed_op_id 先到：
+    // 必须绑定到同一个 create 任务（绝不另建第 2 个手动任务），且随后的进程退出不得报 native_session_conflict！
+    let expected_codex_sid = "11111111-1111-4111-8111-000000000001";
+    let (c, apr_hook) = api_req(
+        &fx.base,
+        Some(&fx.machine_token),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(json!({
+            "project": "repo",
+            "title": "需要审批 · Shell",
+            "content": "允许执行？",
+            "harness": "Codex",
+            "kind": "approval",
+            "native": {
+                "conversation_id": expected_codex_sid,
+                "cwd": &repo_str,
+                "approval_id": "apr-codex-1",
+                "managed_task_id": task_id,
+                "managed_op_id": op_id,
+                "event_id": "hk-codex-apr-1"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{apr_hook}");
+    assert_eq!(apr_hook["routed"], "personal_agent");
+    assert_eq!(apr_hook["task_id"], task_id.to_string());
+    assert_eq!(apr_hook["operation_id"], op_id.to_string());
+    assert_eq!(apr_hook["created_task"], false);
+
+    // 等待 codex 进程正常退出，宿主回报同一 UUID -> 原任务必须 completed（不能因重复原生 ID 变 failed）。
+    let done_task = fx.wait_op_status(task_id, op_id, "completed").await;
+    assert_eq!(done_task["status"], "completed");
+    assert_eq!(done_task["native_session_id"], expected_codex_sid);
+
+    // 确认子进程确实收到了全部 4 个非敏感 CHAT_PA_MANAGED_* 关联环境变量。
+    let env_raw = std::fs::read_to_string(fx.home_dir.join("managed_env_codex.json")).unwrap();
+    let env_json: Value = serde_json::from_str(&env_raw).unwrap();
+    assert_eq!(env_json["exec"], "1");
+    assert_eq!(env_json["executor"], "codex");
+    assert_eq!(env_json["task_id"], task_id.to_string());
+    assert_eq!(env_json["op_id"], op_id.to_string());
+
+    // 若迟到的旧脚本 done Hook 再携带同一 managed_op_id 到达，必须去重归并且绝不建第 2 个任务。
+    let (c, late_done) = api_req(
+        &fx.base,
+        Some(&fx.machine_token),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(json!({
+            "project": "repo",
+            "title": "迟到完成",
+            "content": "stale done",
+            "harness": "Codex",
+            "kind": "done",
+            "native": {
+                "conversation_id": expected_codex_sid,
+                "cwd": &repo_str,
+                "managed_task_id": task_id,
+                "managed_op_id": op_id,
+                "event_id": "hk-codex-late-done"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{late_done}");
+    assert_eq!(late_done["duplicate"], true);
+    assert_eq!(late_done["task_id"], task_id.to_string());
+
+    let task_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agent_tasks WHERE owner_id = $1")
+            .bind(alice_uid)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        task_count, 1,
+        "dual-report race must result in exactly 1 task"
+    );
+
+    // 确认其余 3 家（pi / deepseek / claude）同样给子进程注入 CHAT_PA_MANAGED_*。
+    for (exec, bin_key) in [("pi", "pi"), ("deepseek", "dsh"), ("claude", "claude")] {
+        let _ = ws_send(
+            &mut ws,
+            &fx.alice_dm,
+            json!({ "client_msg_id": format!("cm-{exec}-{}", uniq()), "content": format!("run {exec}") }),
+        )
+        .await;
+        // 消费前面可能残余的 device_event 直到拿到本条消息
+        let msg_job = loop {
+            let j = fx.claim_next().await;
+            if j["input"]["source_kind"] == "message" {
+                break j;
+            }
+            fx.finish_turn(&j, "ok").await;
+        };
+        let tid = Uuid::new_v4();
+        let oid = Uuid::new_v4();
+        let (c, r) = internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(msg_job["lease"]["token"].as_str().unwrap()),
+            Method::POST,
+            &format!(
+                "/internal/agent/inputs/{}/tasks/operate",
+                msg_job["lease"]["input_id"].as_str().unwrap()
+            ),
+            Some(json!({
+                "kind": "create",
+                "task_id": tid,
+                "op_id": oid,
+                "task_kind": "harness",
+                "host_id": fx.host_id,
+                "executor": exec,
+                "work_dir": &repo_str,
+                "instruction": "env check"
+            })),
+        )
+        .await;
+        assert_eq!(c, 200, "{r}");
+        fx.finish_turn(&msg_job, "dispatched").await;
+        fx.wait_op_status(tid, oid, "completed").await;
+        let dumped: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.home_dir.join(format!("managed_env_{bin_key}.json")))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dumped["exec"], "1", "{exec}: {dumped}");
+        assert_eq!(dumped["executor"], exec, "{exec}: {dumped}");
+        assert_eq!(dumped["task_id"], tid.to_string(), "{exec}: {dumped}");
+        assert_eq!(dumped["op_id"], oid.to_string(), "{exec}: {dumped}");
+    }
+
     host.stop();
 }

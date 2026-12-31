@@ -344,6 +344,14 @@ impl MsgViewRow {
                     .as_ref()
                     .is_some_and(|ids| ids.contains(&viewer)));
         let reply_to_preview = if visible { self.take_preview() } else { None };
+        let mut ai_context = self.ai_context.map(|j| j.0);
+        let notify_silent = ai_context
+            .as_mut()
+            .map(|ctx| std::mem::take(&mut ctx.notify_silent))
+            .unwrap_or(false);
+        if ai_context.as_ref().is_some_and(AiContext::is_empty) {
+            ai_context = None;
+        }
         MessageView {
             id: self.id,
             conversation_id: self.conversation_id,
@@ -393,7 +401,8 @@ impl MsgViewRow {
             supervisor_card: None,
             subagent_refs: None,
             supervisor_approval: None,
-            ai_context: self.ai_context.map(|j| j.0),
+            ai_context,
+            notify_silent,
         }
     }
 }

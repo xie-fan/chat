@@ -2289,6 +2289,8 @@ async fn apply_cancel_in_tx(
     .execute(&mut **tx)
     .await?;
 
+    super::notifications::resolve_pending_reminders_in_tx(tx, task_id, target_op_id).await?;
+
     let task = load_task_view_in_tx(st, tx, owner_id, task_id).await?;
     let operation = task
         .operations
@@ -2482,6 +2484,13 @@ async fn execute_client_approval_action(
 
     match (action, ops[idx].approval_status.as_deref()) {
         ("approve", Some("approved")) | ("reject", Some("rejected")) => {
+            super::notifications::resolve_pending_reminders_in_tx(
+                &mut tx,
+                task_id,
+                Some(target_op_id),
+            )
+            .await?;
+
             let task = load_task_view_in_tx(st, &mut tx, owner_id, task_id).await?;
             let operation = task
                 .operations
@@ -2618,6 +2627,9 @@ async fn execute_client_approval_action(
                 .await?;
         }
     }
+
+    super::notifications::resolve_pending_reminders_in_tx(&mut tx, task_id, Some(target_op_id))
+        .await?;
 
     let task = load_task_view_in_tx(st, &mut tx, owner_id, task_id).await?;
     let operation = task

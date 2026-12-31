@@ -328,7 +328,7 @@ async fn save_registration(
 }
 
 pub(crate) fn schedule(st: &SharedState, msg: &MessageView) {
-    if st.fcm.is_none() {
+    if st.fcm.is_none() || msg.notify_silent {
         return;
     }
     let (st, msg) = (st.clone(), msg.clone());
@@ -337,6 +337,71 @@ pub(crate) fn schedule(st: &SharedState, msg: &MessageView) {
             tracing::warn!("could not query Android push recipients");
         }
     });
+}
+
+/// 个人 Agent 离开机器后的待审批单次补提醒：沿用同一权威 message_id，不发重复消息。
+pub(crate) fn schedule_reminder(st: &SharedState, owner_id: Uuid, conv_id: Uuid, message_id: Uuid) {
+    if st.fcm.is_none() {
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        if dispatch_reminder(&st, owner_id, conv_id, message_id)
+            .await
+            .is_err()
+        {
+            tracing::warn!("could not dispatch Android reminder push");
+        }
+    });
+}
+
+async fn dispatch_reminder(
+    st: &SharedState,
+    owner_id: Uuid,
+    conv_id: Uuid,
+    message_id: Uuid,
+) -> AppResult<()> {
+    let Some(fcm) = android_push_client(st).await else {
+        return Ok(());
+    };
+    let devices = sqlx::query_as::<_, (String, Uuid, Uuid)>(
+        "SELECT d.token, d.session_id, d.binding
+           FROM android_fcm_devices d
+           JOIN sessions s ON s.id = d.session_id AND s.revoked_at IS NULL
+           JOIN users u ON u.id = s.user_id AND u.disabled_at IS NULL
+           JOIN memberships m ON m.user_id = s.user_id AND m.conversation_id = $2
+           JOIN conversations c ON c.id = m.conversation_id AND c.type = 'dm'
+           JOIN messages msg ON msg.id = $3 AND msg.conversation_id = $2 AND msg.deleted_at IS NULL
+          WHERE d.token IS NOT NULL AND s.user_id = $1
+            AND EXISTS (
+                 SELECT 1 FROM refresh_tokens r WHERE r.session_id = s.id
+                   AND r.revoked_at IS NULL AND r.expires_at > now())",
+    )
+    .bind(owner_id)
+    .bind(conv_id)
+    .bind(message_id)
+    .fetch_all(&st.pool)
+    .await?;
+    for (token, sid, binding) in devices {
+        match fcm
+            .send(payload(&token, binding, conv_id, message_id))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                sqlx::query(
+                    "UPDATE android_fcm_devices SET token = NULL WHERE token = $1 AND session_id = $2 AND binding = $3",
+                )
+                .bind(&token)
+                .bind(sid)
+                .bind(binding)
+                .execute(&st.pool)
+                .await?;
+            }
+            Err(error) => tracing::warn!(error, "Android reminder push failed"),
+        }
+    }
+    Ok(())
 }
 
 async fn dispatch(st: &SharedState, msg: &MessageView) -> AppResult<()> {

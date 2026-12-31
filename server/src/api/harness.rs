@@ -383,6 +383,13 @@ pub(super) async fn put_presence(
             return Err(AppError::not_found("机器不存在"));
         }
     }
+    let prev_present_token_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT present_token_id FROM harness_settings WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(uid)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
     let presence = sqlx::query_as(
         "INSERT INTO harness_settings (user_id, present_token_id, present_updated_at)
          VALUES ($1, $2, now())
@@ -396,6 +403,10 @@ pub(super) async fn put_presence(
     .await?;
     tx.commit().await?;
     broadcast_presence(&st, uid, &presence);
+    drop(_guard);
+    if let Some(left_id) = prev_present_token_id.filter(|&prev| Some(prev) != req.token_id) {
+        crate::personal_agent::dispatch_deferred_approval_reminders(&st, uid, left_id).await;
+    }
     Ok(Json(presence))
 }
 
@@ -436,6 +447,11 @@ async fn away(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<Json<AwayResul
         }
         None => settings_for(&mut db, uid).await?.presence,
     };
+    drop(db);
+    drop(_guard);
+    if cleared {
+        crate::personal_agent::dispatch_deferred_approval_reminders(st, uid, id).await;
+    }
     Ok(Json(AwayResult { cleared, presence }))
 }
 
@@ -591,6 +607,7 @@ pub(super) async fn delete_machine(
     .await?;
     // 必须先做 CAS；外键的 ON DELETE SET NULL 无法更新在场时间。
     let presence = cas_away(&mut tx, uid, id).await?;
+    crate::personal_agent::resolve_machine_reminders_in_tx(&mut tx, uid, id).await?;
     sqlx::query("DELETE FROM harness_tokens WHERE user_id = $1 AND id = $2 RETURNING id")
         .bind(uid)
         .bind(id)
@@ -774,15 +791,44 @@ impl NotificationOptions {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct PreflightReq {
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(flatten)]
+    options: NotificationOptions,
+}
+
 pub(super) async fn preflight(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Json(req): Json<NotificationOptions>,
+    Json(req): Json<PreflightReq>,
 ) -> AppResult<Json<Value>> {
     let client = require_client(&st, &headers).await?;
     let mut db = st.pool.acquire().await?;
     let state = client.state(&mut db).await?;
-    let decision = req.decide(&state)?;
+    let decision = req.options.decide(&state)?;
+    drop(db);
+    if let Some(host_id) = state.host_id {
+        if crate::personal_agent::check_harness_preflight_route(
+            &st,
+            client.user_id,
+            host_id,
+            req.harness.as_deref(),
+        )
+        .await?
+        {
+            return Ok(Json(json!({
+                "allowed": true,
+                "reason": "personal_agent_active",
+                "route": "personal_agent",
+                "notify_allowed": decision.allowed,
+                "notify_reason": decision.reason,
+                "machine": state.name,
+                "present_machine": state.present_machine,
+            })));
+        }
+    }
     Ok(Json(json!({
         "allowed": decision.allowed, "reason": decision.reason,
         "machine": state.name, "present_machine": state.present_machine,
@@ -853,6 +899,12 @@ pub(crate) struct NativeMeta {
     pub(crate) source_runtime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_task_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_op_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) presented_on_native: Option<bool>,
 }
 
 fn clean_native_token(raw: Option<String>, field: &str, max: usize) -> AppResult<Option<String>> {
@@ -934,7 +986,10 @@ impl NativeMeta {
             && self.full_text.is_none()
             && self.text_status.is_none()
             && self.source_runtime.is_none()
-            && self.failed.is_none();
+            && self.failed.is_none()
+            && self.managed_task_id.is_none()
+            && self.managed_op_id.is_none()
+            && self.presented_on_native.is_none();
         Ok((!empty).then_some(self))
     }
 
@@ -955,6 +1010,9 @@ impl NativeMeta {
             }),
             source_runtime: self.source_runtime,
             failed: self.failed,
+            managed_task_id: self.managed_task_id,
+            managed_op_id: self.managed_op_id,
+            presented_on_native: self.presented_on_native,
         }
     }
 }
@@ -985,11 +1043,110 @@ pub(super) async fn notify(
         .map(NativeMeta::normalize)
         .transpose()?
         .flatten();
+    let state = {
+        let _guard = st.lock_harness(uid).await;
+        let mut db = st.pool.acquire().await?;
+        client.state(&mut db).await?
+    };
+    let decision = req.options.decide(&state)?;
+    let kind = req.options.kind().to_owned();
+    let _ = decision;
+
+    // 已配对宿主在落库旧机器频道前先裁决是否归属个人 Agent：
+    // 命中个人 Agent 时直接登记任务事件或来源提示，绝不再写入旧 harness_messages 或触发旧频道推送。
+    if let Some(host_id) = state.host_id {
+        let project_label: String = req.project.trim().chars().take(80).collect();
+        let title_label: String = req.title.trim().chars().take(120).collect();
+        let harness_label: String = req
+            .harness
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(60)
+            .collect();
+        // 短 Hook 未携带 native.full_text 时必须保留原始前后空格与 CRLF（仅全空白判空，摘要才 trim）。
+        let content_raw: String = if req.content.trim().is_empty() {
+            String::new()
+        } else {
+            req.content.chars().take(MAX_CONTENT_CHARS).collect()
+        };
+        let pa_outcome = crate::personal_agent::ingest_harness_notify(
+            &st,
+            crate::personal_agent::HarnessNotifyIn {
+                owner_id: uid,
+                host_id,
+                token_id: id,
+                machine_name: state.name.clone(),
+                send_policy: state.send_policy.clone(),
+                is_present_on_machine: state.present_token_id == Some(state.machine_id),
+                kind: kind.clone(),
+                force: req.options.force,
+                harness_name: harness_label,
+                project_label,
+                title: title_label,
+                content: content_raw,
+                attachment_id: req.attachment_id,
+                native: normalized_native.map(NativeMeta::into_pa_hook_meta),
+            },
+        )
+        .await?;
+
+        match pa_outcome {
+            crate::personal_agent::HarnessNotifyRouteOutcome::ControlledTask {
+                task_id,
+                event_id,
+                operation_id,
+                duplicate,
+                created_task,
+                notify_decision,
+            } => {
+                let _ = sqlx::query("UPDATE harness_tokens SET last_used_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&st.pool)
+                    .await;
+                return Ok(Json(json!({
+                    "skipped": notify_decision.silent,
+                    "routed": "personal_agent",
+                    "notify_silent": notify_decision.silent,
+                    "reason": notify_decision.reason,
+                    "machine_id": id,
+                    "machine": state.name,
+                    "task_id": task_id,
+                    "event_id": event_id,
+                    "operation_id": operation_id,
+                    "duplicate": duplicate,
+                    "created_task": created_task,
+                })));
+            }
+            crate::personal_agent::HarnessNotifyRouteOutcome::SourceOnlyNotice {
+                message_id,
+                duplicate,
+                notify_decision,
+            } => {
+                let _ = sqlx::query("UPDATE harness_tokens SET last_used_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&st.pool)
+                    .await;
+                return Ok(Json(json!({
+                    "skipped": notify_decision.silent,
+                    "routed": "personal_agent_notice",
+                    "notify_silent": notify_decision.silent,
+                    "reason": notify_decision.reason,
+                    "machine_id": id,
+                    "machine": state.name,
+                    "message_id": message_id,
+                    "duplicate": duplicate,
+                })));
+            }
+            crate::personal_agent::HarnessNotifyRouteOutcome::FallbackLegacy => {}
+        }
+    }
+
     let _guard = st.lock_harness(uid).await;
     let mut tx = st.pool.begin().await?;
     let state = client.state(&mut tx).await?;
     let decision = req.options.decide(&state)?;
-    let kind = req.options.kind().to_owned();
     if !decision.allowed {
         let path = match req.attachment_id {
             Some(attachment) => discard_upload(&mut tx, &client, attachment).await?,
@@ -999,38 +1156,6 @@ pub(super) async fn notify(
         drop(_guard);
         if let Some(path) = path {
             remove_files(&st.cfg.files_dir, vec![path]).await;
-        }
-        // 即便旧机器频道因用户在场/静音跳过弹窗，仍将已绑定宿主的受控 Hook 原生事件同步给个人 Agent 任务系统。
-        if let (Some(host_id), Some(native)) = (state.host_id, normalized_native) {
-            let project_label = req.project.trim().chars().take(80).collect();
-            let title_label = req.title.trim().chars().take(120).collect();
-            let harness_label = req
-                .harness
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(60)
-                .collect();
-            let content_label = req.content.trim().chars().take(MAX_CONTENT_CHARS).collect();
-            if let Err(err) = crate::personal_agent::ingest_harness_hook_event(
-                &st,
-                crate::personal_agent::HarnessHookEventIn {
-                    owner_id: uid,
-                    host_id,
-                    machine_name: state.name.clone(),
-                    kind,
-                    harness_name: harness_label,
-                    project_label,
-                    title: title_label,
-                    content: content_label,
-                    native: native.into_pa_hook_meta(),
-                },
-            )
-            .await
-            {
-                tracing::warn!(%uid, %host_id, error = ?err, "personal agent hook ingest failed (presence-skipped notify)");
-            }
         }
         let hint = if decision.reason == "machine_muted" {
             "这台机器已静音。"
@@ -1103,27 +1228,6 @@ pub(super) async fn notify(
     let view = machine(&st, &mut tx, uid, id).await?;
     tx.commit().await?;
     drop(_guard);
-
-    if let (Some(host_id), Some(native)) = (state.host_id, normalized_native) {
-        if let Err(err) = crate::personal_agent::ingest_harness_hook_event(
-            &st,
-            crate::personal_agent::HarnessHookEventIn {
-                owner_id: uid,
-                host_id,
-                machine_name: state.name.clone(),
-                kind: kind.clone(),
-                harness_name: harness_name.clone(),
-                project_label: project_name.clone(),
-                title: task_title.clone(),
-                content: content.clone(),
-                native: native.into_pa_hook_meta(),
-            },
-        )
-        .await
-        {
-            tracing::warn!(%uid, %host_id, error = ?err, "personal agent hook ingest failed");
-        }
-    }
 
     let message = HarnessMessageView {
         id: message_id,
@@ -1285,30 +1389,42 @@ fn start_grace(st: &SharedState, uid: Uuid, id: Uuid) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             };
-            let _guard = st.lock_harness(uid).await;
-            if st
-                .harness_disconnects
-                .remove_if(&id, |_, current| *current == generation)
-                .is_some()
-                && !st.harness_machine_conns.contains_key(&id)
-            {
-                if let Err(e) = expire_presence(&st, uid, id).await {
-                    tracing::warn!(error = ?e, %id, "harness presence timeout failed");
+            let expired = {
+                let _guard = st.lock_harness(uid).await;
+                if st
+                    .harness_disconnects
+                    .remove_if(&id, |_, current| *current == generation)
+                    .is_some()
+                    && !st.harness_machine_conns.contains_key(&id)
+                {
+                    match expire_presence(&st, uid, id).await {
+                        Ok(cleared) => cleared,
+                        Err(e) => {
+                            tracing::warn!(error = ?e, %id, "harness presence timeout failed");
+                            false
+                        }
+                    }
+                } else {
+                    false
                 }
+            };
+            if expired {
+                crate::personal_agent::dispatch_deferred_approval_reminders(&st, uid, id).await;
             }
             return;
         }
     });
 }
 
-async fn expire_presence(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<()> {
+async fn expire_presence(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<bool> {
     let mut db = st.pool.acquire().await?;
     if let Some(presence) = cas_away(&mut db, uid, id).await? {
         broadcast_presence(st, uid, &presence);
         let view = machine(st, &mut db, uid, id).await?;
         broadcast_machine(st, uid, &view);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn detach(st: &SharedState, uid: Uuid, conn: Uuid) {

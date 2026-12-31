@@ -2708,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66]
+        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67]
     );
 
     // 1) 空库直接使用候选版本迁移。
@@ -2949,6 +2949,24 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
         .execute(&pool)
         .await
         .unwrap();
+
+    // 0067：agent_events 具备原生去重键与通知/补提醒索引。
+    let mig67_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes
+          WHERE schemaname = current_schema()
+            AND indexname IN ('uq_agent_events_task_native_dedup', 'idx_agent_events_deferred_reminder')
+          ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig67_indexes,
+        vec![
+            "idx_agent_events_deferred_reminder".to_string(),
+            "uq_agent_events_task_native_dedup".to_string(),
+        ]
+    );
 
     pool.close().await;
 }

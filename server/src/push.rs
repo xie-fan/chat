@@ -333,6 +333,9 @@ fn excerpt(msg: &MessageView) -> String {
 pub fn schedule(st: &SharedState, conv: Uuid, posted: &domain::Posted) {
     // 发送者的已读已推进到这条：清掉他手机上这个会话的通知
     clear(st, posted.message.sender_id, conv);
+    if posted.message.notify_silent {
+        return;
+    }
     let st = st.clone();
     let message = posted.message.clone();
     tokio::spawn(async move {
@@ -520,6 +523,82 @@ pub fn clear_harness(st: &SharedState, uid: Uuid, machine: Uuid) {
             tracing::warn!(user = %uid, %machine, error = ?e, "harness push clear failed");
         }
     });
+}
+
+/// 离开机器后针对仍待处理的原生审批发一次高优补提醒：
+/// 复用个人 Agent 私聊会话的 `sequence_id`，已读该私聊时自动清掉手机通知。
+pub fn schedule_personal_agent_reminder(
+    st: &SharedState,
+    owner_id: Uuid,
+    conv: Uuid,
+    title: String,
+    summary: String,
+) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        if let Err(e) =
+            dispatch_personal_agent_reminder(&st, owner_id, conv, &title, &summary).await
+        {
+            tracing::warn!(user = %owner_id, %conv, error = ?e, "personal agent reminder push failed");
+        }
+    });
+}
+
+async fn dispatch_personal_agent_reminder(
+    st: &SharedState,
+    owner_id: Uuid,
+    conv: Uuid,
+    title: &str,
+    summary: &str,
+) -> AppResult<()> {
+    let s = settings::load(&st.pool).await?;
+    if s.push_ntfy_base.is_empty() {
+        return Ok(());
+    }
+    let Some((enabled, preview, topics)) = sqlx::query_as::<_, (bool, bool, Vec<String>)>(
+        "SELECT ps.enabled, ps.preview, array_agg(pd.topic)
+           FROM push_settings ps
+           JOIN push_devices pd ON pd.user_id = ps.user_id
+           JOIN memberships m ON m.user_id = ps.user_id AND m.conversation_id = $2
+          WHERE ps.user_id = $1
+          GROUP BY ps.enabled, ps.preview",
+    )
+    .bind(owner_id)
+    .bind(conv)
+    .fetch_optional(&st.pool)
+    .await?
+    else {
+        return Ok(());
+    };
+    if !enabled || topics.is_empty() {
+        return Ok(());
+    }
+    // 记入 push_last，用户在任意端读过该私聊后通过同一 sequence_id 清掉通知。
+    st.push_last.insert((owner_id, conv), Instant::now());
+    let seq_id = conv.to_string();
+    let body = if preview && !summary.trim().is_empty() {
+        format!(
+            "待审批提醒：{}",
+            summary.trim().chars().take(120).collect::<String>()
+        )
+    } else {
+        "有待审批任务需要你处理".to_string()
+    };
+    for topic in &topics {
+        let p = NtfyPayload {
+            topic,
+            title,
+            message: &body,
+            priority: 4,
+            tags: &["speech_balloon"],
+            click: public_url(&s),
+            sequence_id: Some(&seq_id),
+        };
+        if let Err(e) = send(&s, &p).await {
+            tracing::warn!(user = %owner_id, error = %e, "personal agent reminder ntfy push failed");
+        }
+    }
+    Ok(())
 }
 
 /// 普通通知按机器合并；提问和审批单独占用紧急通知位，且不消耗普通合并窗口。

@@ -1665,3 +1665,1694 @@ async fn personal_agent_antigravity_conflicts_same_dir_projects_tampered_bat_att
     fx.finish_turn(&job_dis, "Antigravity 入口已关闭").await;
     assert_eq!(fx.fake_api.send_calls().len(), 0);
 }
+
+#[tokio::test]
+async fn personal_agent_t11a_dedup_scope_toggle_and_no_legacy_pollution() {
+    let fx = AntigravityE2EFixture::new("t11a_dedup").await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    let proj_json = json!({
+        "id": "proj-chat",
+        "name": "ChatRepo",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-chat",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    })
+    .to_string();
+
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+        "--install-antigravity-sidecar",
+    ])
+    .await;
+    let _host = fx.start_host();
+    fx.wait_host_ready().await;
+
+    let _sidecar = fx.start_sidecar();
+    fx.wait_sidecar_state(true, true).await;
+    for conv in ["conv-a", "conv-b"] {
+        fx.fake_api.set_metadata(
+            conv,
+            json!({
+                "conversationId": conv,
+                "rootConversationId": conv,
+                "projectId": "ag-proj-chat",
+                "workspacePaths": [&repo_str]
+            }),
+        );
+    }
+
+    // 1. 同机桌面手动打开 A、B，B 最后回报；旧 harness_messages 必须为 0 条。
+    for (conv, tid, eid, text) in [
+        ("conv-a", "t-init-a", "ev-init-a", "会话 A 初始回报"),
+        ("conv-b", "t-init-b", "ev-init-b", "会话 B 最后回报"),
+    ] {
+        let (c, body) = fx
+            .post_hook(json!({
+                "project": "ChatRepo", "title": conv, "content": text,
+                "harness": "Antigravity", "kind": "done",
+                "native": {
+                    "root_conversation_id": conv,
+                    "conversation_id": conv,
+                    "project_id": "ag-proj-chat",
+                    "workspace_paths": [&repo_str],
+                    "turn_id": tid,
+                    "event_id": eid
+                }
+            }))
+            .await;
+        assert_eq!(c, 200, "{body}");
+        assert_eq!(body["routed"], "personal_agent");
+    }
+    let job_a0 = fx.claim_next().await;
+    let task_a =
+        Uuid::parse_str(job_a0["input"]["device_event"]["task_id"].as_str().unwrap()).unwrap();
+    let fin_a0 = fx.finish_turn(&job_a0, "A 已汇报").await;
+    let msg_a0 = fin_a0["reply_message_id"].as_str().unwrap().to_string();
+    let job_b0 = fx.claim_next().await;
+    fx.finish_turn(&job_b0, "B 已汇报").await;
+
+    let legacy_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM harness_messages")
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_cnt, 0,
+        "controlled PA hooks must never pollute harness_messages"
+    );
+
+    // 2. 引用 A 发起 append #1 (op1 -> running) 并在运行中 append #2 (op2 -> queued)。
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-op1-{}", uniq()), "content": "第1轮追加", "reply_to_id": &msg_a0 }),
+    )
+    .await;
+    let j1 = fx.claim_next().await;
+    let op1 = Uuid::new_v4();
+    let (c, r1) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j1["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!("/internal/agent/inputs/{}/tasks/operate", j1["lease"]["input_id"].as_str().unwrap()),
+        Some(json!({ "kind": "append", "task_id": task_a, "op_id": op1, "instruction": "第1轮指令" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r1}");
+    fx.finish_turn(&j1, "第1轮已派发").await;
+    fx.wait_op_status(task_a, op1, "running").await;
+
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-op2-{}", uniq()), "content": "第2轮追加", "reply_to_id": &msg_a0 }),
+    )
+    .await;
+    let j2 = fx.claim_next().await;
+    let op2 = Uuid::new_v4();
+    let (c, r2) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j2["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!("/internal/agent/inputs/{}/tasks/operate", j2["lease"]["input_id"].as_str().unwrap()),
+        Some(json!({ "kind": "append", "task_id": task_a, "op_id": op2, "instruction": "第2轮指令" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r2}");
+    fx.finish_turn(&j2, "第2轮已排队").await;
+    let t_queued = fx.get_task(task_a).await;
+    assert_eq!(
+        t_queued["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == op2.to_string())
+            .unwrap()["status"],
+        "queued"
+    );
+
+    // 3. 第 1 轮 Stop 到达 -> op1 completed，op2 自动派发变为 running。
+    let (c, s1) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "轮1", "content": "同一段测试结论",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-a",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-1",
+                "event_id": "ev-chan1-t1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{s1}");
+    assert_eq!(s1["duplicate"], false);
+    assert_eq!(s1["operation_id"], op1.to_string());
+    fx.wait_op_status(task_a, op1, "completed").await;
+    fx.wait_op_status(task_a, op2, "running").await;
+    let ev_j1 = fx.claim_next().await;
+    assert_eq!(
+        ev_j1["input"]["device_event"]["operation_id"],
+        op1.to_string()
+    );
+    fx.finish_turn(&ev_j1, "第1轮结果已回报").await;
+
+    // 4. 同一第 1 轮的 Stop 经新通道重生 event_id 再次到达（顺带上传同一轮截图）：
+    //    必须命中原生回合幂等合并截图、绝不把 op2 误置成 completed、绝不发第二次私聊！
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"fake-png-turn1".to_vec())
+            .file_name("turn1.png")
+            .mime_str("image/png")
+            .unwrap(),
+    );
+    let up_resp: Value = http()
+        .post(format!("{}/v1/harness/client/files", fx.base))
+        .header("authorization", authz(&fx.machine_token))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let att_id = up_resp["id"].as_str().unwrap().to_string();
+
+    let (c, dup_s1) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "轮1重投", "content": "同一段测试结论（带完整补充）",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": &att_id,
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-a",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-1",
+                "event_id": "ev-chan2-regenerated-t1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{dup_s1}");
+    assert_eq!(dup_s1["duplicate"], true);
+    assert_eq!(dup_s1["operation_id"], op1.to_string());
+    assert!(
+        fx.try_claim_once().await.is_none(),
+        "duplicate turn-1 stop must not enqueue second DM reply"
+    );
+
+    // 子会话事件同样不得关闭正在运行的 op2。
+    let (c, child_ev) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "子会话", "content": "子代理搜索完成",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-child-99",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-child-1",
+                "event_id": "ev-child-99"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{child_ev}");
+
+    let mid_task = fx.get_task(task_a).await;
+    assert_eq!(
+        mid_task["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == op2.to_string())
+            .unwrap()["status"],
+        "running",
+        "op2 must remain running after duplicate turn-1 and child session hooks"
+    );
+    let t1_ev = mid_task["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["native_turn_id"] == "turn-1")
+        .unwrap();
+    assert_eq!(
+        t1_ev["artifacts"].as_array().unwrap().len(),
+        1,
+        "same-turn screenshot must merge into turn-1 event artifacts"
+    );
+
+    // 5. 真正第 2 轮 Stop 到达（相同正文内容，不同 turn_id）-> 正常绑定 op2 并完成！
+    let (c, s2) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "轮2", "content": "同一段测试结论",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-a",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-2",
+                "event_id": "ev-chan1-t2"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{s2}");
+    assert_eq!(s2["duplicate"], false);
+    assert_eq!(s2["operation_id"], op2.to_string());
+    fx.wait_op_status(task_a, op2, "completed").await;
+    let ev_j2 = fx.claim_next().await;
+    assert_eq!(
+        ev_j2["input"]["device_event"]["operation_id"],
+        op2.to_string()
+    );
+    fx.finish_turn(&ev_j2, "第2轮结果已回报").await;
+
+    let legacy_cnt_after: i64 = sqlx::query_scalar("SELECT count(*) FROM harness_messages")
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    assert_eq!(legacy_cnt_after, 0, "still zero harness_messages pollution");
+
+    // 6. 已完成旧会话收到全授权外目录的 Hook -> 必须拒绝进入任务，不送主模型！
+    let events_before = fx.get_task(task_a).await["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    let (c, unauth_old) = fx
+        .post_hook(json!({
+            "project": "Outside", "title": "越界目录", "content": "OUTSIDE_SECRET",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-a",
+                "project_id": "ag-proj-chat",
+                "cwd": fx._work.0.join("not-authorized").to_string_lossy(),
+                "workspace_paths": [fx._work.0.join("not-authorized").to_string_lossy()],
+                "turn_id": "turn-3-unauth",
+                "event_id": "ev-t3-unauth"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{unauth_old}");
+    assert!(fx.try_claim_once().await.is_none());
+    assert_eq!(
+        fx.get_task(task_a).await["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        events_before,
+        "out-of-bounds hook on completed task must not append event"
+    );
+
+    // 7. 发起 op3 在途运行，然后明确关闭 antigravity=off 并刷新快照：
+    //    在途 op3 收尾释放（不送停用后外部内容给主模型），之后已完成旧会话的新 Hook 被彻底拒绝，可读历史仍在。
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-op3-{}", uniq()), "content": "第3轮在途", "reply_to_id": &msg_a0 }),
+    )
+    .await;
+    let j3 = fx.claim_next().await;
+    let op3 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j3["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!("/internal/agent/inputs/{}/tasks/operate", j3["lease"]["input_id"].as_str().unwrap()),
+        Some(json!({ "kind": "append", "task_id": task_a, "op_id": op3, "instruction": "第3轮指令" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    fx.finish_turn(&j3, "第3轮已派发").await;
+    fx.wait_op_status(task_a, op3, "running").await;
+
+    drop(_host);
+    for _ in 0..100 {
+        if !fx.st.acp_hosts.contains_key(&fx.host_id) {
+            break;
+        }
+        tokio::time::sleep(Dur::from_millis(50)).await;
+    }
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-harness",
+        "antigravity=off",
+    ])
+    .await;
+    let _host2 = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = chat_server::personal_agent::query_host_capabilities(&fx.st, alice_uid, fx.host_id)
+        .await
+        .unwrap();
+    // 宿主在 op3 运行中重启可能先触发一次 host_restarted_uncertain 核对输入，先消费干净，再验证停用后的 Hook 绝不送主模型。
+    while let Some(reconcile_job) = fx.try_claim_once().await {
+        assert_eq!(
+            reconcile_job["input"]["device_event"]["payload"]["reconcile_reason"],
+            "host_restarted_uncertain"
+        );
+        fx.finish_turn(&reconcile_job, "宿主重启核对中").await;
+    }
+
+    // 在途 op3 的 Stop -> 收尾释放，但不把停用后外部文本送入 agent_inputs / 主模型！
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "停用后在途收尾", "content": "POST_DISABLE_LEAK_GUARD",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-a",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-4-settle",
+                "event_id": "ev-t4-settle"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    assert!(
+        fx.try_claim_once().await.is_none(),
+        "post-disable settlement must NOT forward external content to main model"
+    );
+    let settled_task = fx.wait_op_status(task_a, op3, "completed").await;
+    let settled_ev_cnt = settled_task["events"].as_array().unwrap().len();
+    assert!(
+        settled_task["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["payload"]["settled_after_revoke"] == json!(true)),
+        "in-flight op must be cleanly settled with settled_after_revoke"
+    );
+    assert!(
+        !settled_task["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("POST_DISABLE_LEAK_GUARD")),
+        "post-disable external content must not be stored into task event"
+    );
+
+    // 停用后已完成会话再收新 Hook -> 0 新增事件、0 主模型输入。
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "停用后第5轮", "content": "should stay out of PA",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "conversation_id": "conv-a",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-5-disabled",
+                "event_id": "ev-t5-disabled"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    assert!(fx.try_claim_once().await.is_none());
+    assert_eq!(
+        fx.get_task(task_a).await["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        settled_ev_cnt
+    );
+
+    // 8. 跨用户/未知来源保护：Bob 伪造 Alice 的 managed_task_id/managed_op_id 绝不能影响 Alice 任务。
+    let bob = register(&fx.base, &format!("bob_{}", uniq())).await;
+    let (c, bob_m) = api_req(
+        &fx.base,
+        Some(&bob.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "BobPC" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{bob_m}");
+    let bob_tok = bob_m["token"].as_str().unwrap();
+    let (c, _) = api_req(
+        &fx.base,
+        Some(bob_tok),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(json!({
+            "project": "ChatRepo", "title": "越权试探", "content": "spoof",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-a",
+                "managed_task_id": task_a,
+                "managed_op_id": op2,
+                "event_id": "ev-bob-spoof"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(
+        fx.get_task(task_a).await["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        settled_ev_cnt
+    );
+}
+
+#[tokio::test]
+async fn personal_agent_t11a_unified_notify_policy_and_deferred_away_reminder() {
+    let fx = AntigravityE2EFixture::new("t11a_notify").await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    // 配置 fake ntfy 并为 Alice 开启推送
+    let ntfy = crate::push::fake_ntfy().await;
+    let put_cfg =
+        admin_put_settings(&fx.base, &fx.alice, json!({ "push_ntfy_base": &ntfy.base })).await;
+    assert_eq!(put_cfg.status(), 200);
+    fx.st
+        .push_coalesce_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/users/me/push",
+        Some(json!({ "enabled": true, "preview": true })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/users/me/push/devices",
+        Some(json!({ "name": "AlicePhone" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    // 创建第二台机器 B（验证 B 在场绝不能让 A 静默）
+    let (c, mb_resp) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "MachineB" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{mb_resp}");
+    let machine_b_id = Uuid::parse_str(mb_resp["machine"]["id"].as_str().unwrap()).unwrap();
+
+    let proj_json = json!({
+        "id": "proj-chat",
+        "name": "ChatRepo",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-chat",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    })
+    .to_string();
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+    ])
+    .await;
+    let _host = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = chat_server::personal_agent::query_host_capabilities(&fx.st, alice_uid, fx.host_id)
+        .await
+        .unwrap();
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    async fn next_ws_of<S>(ws: &mut S, want_type: &str) -> Value
+    where
+        S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let deadline = std::time::Instant::now() + Dur::from_secs(5);
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let item = tokio::time::timeout(rem, ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting ws frame {want_type}"))
+                .unwrap()
+                .unwrap();
+            if let WsMsg::Text(t) = item {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == want_type {
+                    return v;
+                }
+            }
+        }
+    }
+    async fn next_ws_message_id<S>(ws: &mut S, want_id: &str) -> Value
+    where
+        S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let deadline = std::time::Instant::now() + Dur::from_secs(5);
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let item = tokio::time::timeout(rem, ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting ws message {want_id}"))
+                .unwrap()
+                .unwrap();
+            if let WsMsg::Text(t) = item {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "message" && v["message"]["id"] == want_id {
+                    return v;
+                }
+            }
+        }
+    }
+
+    // 1. 本机 A 在场（auto）：preflight 不得丢弃受控事件与附件；落库后 DM WS 带 notify_silent=true，0 次 ntfy；
+    //    历史接口同样带 notify_silent=true，撤回后掩去；普通闲聊仍正常提醒。
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    let (c, pre) = api_req(
+        &fx.base,
+        Some(&fx.machine_token),
+        Method::POST,
+        "/v1/harness/client/preflight",
+        Some(json!({ "kind": "done", "harness": "Antigravity" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{pre}");
+    assert_eq!(pre["allowed"], true);
+    assert_eq!(pre["route"], "personal_agent");
+    assert_eq!(pre["notify_allowed"], false);
+
+    // 上传附件并在在场静默态发 Hook -> 附件必须保留在事件 artifacts 中。
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"present-shot".to_vec())
+            .file_name("shot.png")
+            .mime_str("image/png")
+            .unwrap(),
+    );
+    let up: Value = http()
+        .post(format!("{}/v1/harness/client/files", fx.base))
+        .header("authorization", authz(&fx.machine_token))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (c, h1) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "本机在场完成", "content": "ok",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": up["id"],
+            "native": {
+                "root_conversation_id": "conv-pol-1",
+                "conversation_id": "conv-pol-1",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "p-t1",
+                "event_id": "ev-pol-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h1}");
+    assert_eq!(h1["notify_silent"], true);
+    let task_pol = Uuid::parse_str(h1["task_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        fx.get_task(task_pol).await["events"][0]["artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let j1 = fx.claim_next().await;
+    let f1 = fx.finish_turn(&j1, "在场静默回报").await;
+    let silent_msg_id = f1["reply_message_id"].as_str().unwrap().to_string();
+    let ws_m1 = next_ws_of(&mut ws, "message").await;
+    assert_eq!(ws_m1["message"]["id"], silent_msg_id);
+    assert_eq!(ws_m1["message"]["notify_silent"], true);
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert!(
+        ntfy.wait_hits(1, 200).await.is_empty(),
+        "silent reply must suppress ntfy"
+    );
+
+    // 历史拉取保留 notify_silent=true，撤回后掩去。
+    let agent_uid: Uuid =
+        sqlx::query_scalar("SELECT agent_user_id FROM personal_agents WHERE owner_id = $1")
+            .bind(alice_uid)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    let (c, hist) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/conversations/{}/messages?limit=10", fx.alice_dm),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200);
+    let hist_m1 = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == silent_msg_id)
+        .unwrap();
+    assert_eq!(hist_m1["notify_silent"], true);
+    let recalled = chat_server::domain::recall_message(
+        &fx.st.pool,
+        Uuid::parse_str(&silent_msg_id).unwrap(),
+        agent_uid,
+        3600,
+    )
+    .await
+    .unwrap();
+    let recalled_json = serde_json::to_value(recalled.row.into_view(alice_uid)).unwrap();
+    assert!(recalled_json.get("notify_silent").is_none());
+
+    // 普通闲聊回复（非 device_event）即使本机在场仍正常推送、无 notify_silent。
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-chat-{}", uniq()), "content": "普通闲聊" }),
+    )
+    .await;
+    let j_chat = fx.claim_next().await;
+    let f_chat = fx.finish_turn(&j_chat, "正常闲聊回复").await;
+    let ws_chat = next_ws_message_id(&mut ws, f_chat["reply_message_id"].as_str().unwrap()).await;
+    assert!(ws_chat["message"].get("notify_silent").is_none());
+    let hits_chat = ntfy.wait_hits(1, 2000).await;
+    assert_eq!(hits_chat.len(), 1);
+    let mut expected_ntfy = 1usize;
+
+    // 2. 始终通知 (always)、始终静默 (muted)、另一台机器 B 在场（不得让 A 静默）。
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PATCH,
+        &format!("/v1/harness/machines/{}", fx.machine_id),
+        Some(json!({ "send_policy": "always" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "始终通知", "content": "always ok",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "p-t2", "event_id": "ev-pol-2"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j2 = fx.claim_next().await;
+    let f2 = fx.finish_turn(&j2, "always 应响铃").await;
+    let ws_m2 = next_ws_message_id(&mut ws, f2["reply_message_id"].as_str().unwrap()).await;
+    assert!(ws_m2["message"].get("notify_silent").is_none());
+    expected_ntfy += 1;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy, 2000).await.len(),
+        expected_ntfy
+    );
+
+    // 机器 A 设为 muted 且用户离开 -> 常规事件仍静默。
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": null })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PATCH,
+        &format!("/v1/harness/machines/{}", fx.machine_id),
+        Some(json!({ "send_policy": "muted" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "机器静音", "content": "muted ok",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "p-t3", "event_id": "ev-pol-3"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j3 = fx.claim_next().await;
+    let f3 = fx.finish_turn(&j3, "muted 静默").await;
+    let ws_m3 = next_ws_message_id(&mut ws, f3["reply_message_id"].as_str().unwrap()).await;
+    assert_eq!(ws_m3["message"]["notify_silent"], true);
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy + 1, 200).await.len(),
+        expected_ntfy
+    );
+
+    // 切回 auto，用户在机器 B 在场（非 A）-> A 的常规事件仍提醒！
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PATCH,
+        &format!("/v1/harness/machines/{}", fx.machine_id),
+        Some(json!({ "send_policy": "auto" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": machine_b_id })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "另一台机器在场", "content": "notify A",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "p-t4", "event_id": "ev-pol-4"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j4 = fx.claim_next().await;
+    let f4 = fx.finish_turn(&j4, "B 在场不影响 A 提醒").await;
+    let ws_m4 = next_ws_message_id(&mut ws, f4["reply_message_id"].as_str().unwrap()).await;
+    assert!(ws_m4["message"].get("notify_silent").is_none());
+    expected_ntfy += 1;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy, 2000).await.len(),
+        expected_ntfy
+    );
+
+    // 3. 原生待审批在目标机 A 在场时静默 -> 离开 A 时按权威 message_id 补提醒一次，绝不新发聊天消息；再离开不补第二次！
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, h_apr) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "需要审批", "content": "允许运行命令？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "approval_id": "apr-away-once",
+                "presented_on_native": true, "event_id": "ev-apr-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h_apr}");
+    assert_eq!(h_apr["notify_silent"], true);
+    let j_apr = fx.claim_next().await;
+    let f_apr = fx.finish_turn(&j_apr, "请在桌面审批：允许运行命令？").await;
+    let apr_msg_id = f_apr["reply_message_id"].as_str().unwrap().to_string();
+    let ws_apr = next_ws_message_id(&mut ws, &apr_msg_id).await;
+    assert_eq!(ws_apr["message"]["notify_silent"], true);
+    let dm_count_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE conversation_id = $1")
+            .bind(Uuid::parse_str(&fx.alice_dm).unwrap())
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+
+    // 离开机器 A -> 触发唯一一次 personal_agent_reminder（带权威 message_id）+ 1 次 ntfy，DM 消息总数不变！
+    let (c, away_res) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/presence/away",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{away_res}");
+    assert_eq!(away_res["cleared"], true);
+    let rem = next_ws_of(&mut ws, "personal_agent_reminder").await;
+    assert_eq!(rem["conversation_id"], fx.alice_dm);
+    assert_eq!(rem["message_id"], apr_msg_id);
+    assert_eq!(rem["task_id"], task_pol.to_string());
+    assert_eq!(rem["reason"], "away_pending_approval");
+    expected_ntfy += 1;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy, 2000).await.len(),
+        expected_ntfy
+    );
+    let dm_count_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE conversation_id = $1")
+            .bind(Uuid::parse_str(&fx.alice_dm).unwrap())
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        dm_count_after, dm_count_before,
+        "deferred reminder must never post a duplicate chat message"
+    );
+
+    // 再次回到 A 再离开 -> 已补发过，绝不补第二次！
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/presence/away",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy + 1, 200).await.len(),
+        expected_ntfy
+    );
+
+    // 4. 已解决的原生审批离开后绝不补提醒！
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "审批后即解决", "content": "允许？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "approval_id": "apr-resolved",
+                "presented_on_native": true, "event_id": "ev-apr-res"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j_res = fx.claim_next().await;
+    let f_res = fx.finish_turn(&j_res, "待审批（马上解决）").await;
+    let _ = next_ws_message_id(&mut ws, f_res["reply_message_id"].as_str().unwrap()).await;
+    // 在原生界面完成该回合 -> 收敛待补提醒
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "已完成", "content": "已通过并完成",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "p-t5-res", "event_id": "ev-pol-5"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j_res_done = fx.claim_next().await;
+    let f_res_done = fx.finish_turn(&j_res_done, "已完成").await;
+    let _ = next_ws_message_id(&mut ws, f_res_done["reply_message_id"].as_str().unwrap()).await;
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/presence/away",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy + 1, 200).await.len(),
+        expected_ntfy,
+        "resolved approval must not remind on away"
+    );
+
+    // 4b. 已撤回的原生审批消息，离开后同样不得补提醒。
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "待撤回审批", "content": "允许？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-pol-1", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "approval_id": "apr-recalled",
+                "presented_on_native": true, "event_id": "ev-apr-rec"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j_rec = fx.claim_next().await;
+    let f_rec = fx.finish_turn(&j_rec, "待撤回的审批消息").await;
+    let rec_msg_id = f_rec["reply_message_id"].as_str().unwrap();
+    let _ = next_ws_message_id(&mut ws, rec_msg_id).await;
+    chat_server::domain::recall_message(
+        &fx.st.pool,
+        Uuid::parse_str(rec_msg_id).unwrap(),
+        agent_uid,
+        3600,
+    )
+    .await
+    .unwrap();
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/presence/away",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert_eq!(
+        ntfy.wait_hits(expected_ntfy + 1, 200).await.len(),
+        expected_ntfy,
+        "recalled approval message must not remind on away"
+    );
+
+    // 5. 无法定位原会话的授权通知（无原生 ID）-> 仅在 DM 显示来源提示（静默遵循在场、0 agent_tasks、0 agent_inputs、0 harness_messages），重试幂等。
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    let (c, unloc1) = fx
+        .post_hook(json!({
+            "project": "LegacyTool", "title": "构建完成", "content": "产物已就绪",
+            "harness": "CustomCLI", "kind": "done",
+            "native": { "event_id": "ev-unloc-1" }
+        }))
+        .await;
+    assert_eq!(c, 200, "{unloc1}");
+    assert_eq!(unloc1["routed"], "personal_agent_notice");
+    assert_eq!(unloc1["notify_silent"], true);
+    assert_eq!(unloc1["duplicate"], false);
+    assert!(
+        fx.try_claim_once().await.is_none(),
+        "unlocatable notice must not invoke main model"
+    );
+    let ws_unloc = next_ws_message_id(&mut ws, unloc1["message_id"].as_str().unwrap()).await;
+    assert_eq!(ws_unloc["message"]["notify_silent"], true);
+    assert!(ws_unloc["message"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("未绑定可接续会话"));
+
+    let (c, unloc2) = fx
+        .post_hook(json!({
+            "project": "LegacyTool", "title": "构建完成", "content": "产物已就绪",
+            "harness": "CustomCLI", "kind": "done",
+            "native": { "event_id": "ev-unloc-1" }
+        }))
+        .await;
+    assert_eq!(c, 200, "{unloc2}");
+    assert_eq!(unloc2["duplicate"], true);
+    assert_eq!(unloc2["message_id"], unloc1["message_id"]);
+
+    let legacy_total: i64 = sqlx::query_scalar("SELECT count(*) FROM harness_messages")
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    assert_eq!(legacy_total, 0);
+}
+
+#[tokio::test]
+async fn personal_agent_t11a2_attachment_ownership_raw_text_and_no_24h_expiry() {
+    let fx = AntigravityE2EFixture::new("t11a2_fix").await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    // 配置 fake ntfy 并开启推送以验收离开补提醒无 24h 限制与显式 expires_at。
+    let ntfy = crate::push::fake_ntfy().await;
+    let put_cfg =
+        admin_put_settings(&fx.base, &fx.alice, json!({ "push_ntfy_base": &ntfy.base })).await;
+    assert_eq!(put_cfg.status(), 200);
+    fx.st
+        .push_coalesce_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/users/me/push",
+        Some(json!({ "enabled": true, "preview": true })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/users/me/push/devices",
+        Some(json!({ "name": "AlicePhone" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    // 同一主人 Alice 的另一台机器 B（用于上传跨机附件）
+    let (c, mb_resp) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "MachineB" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{mb_resp}");
+    let machine_b_token = mb_resp["token"].as_str().unwrap().to_string();
+
+    let proj_json = json!({
+        "id": "proj-chat",
+        "name": "ChatRepo",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-chat",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    })
+    .to_string();
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+        "--install-antigravity-sidecar",
+    ])
+    .await;
+    let _host = fx.start_host();
+    fx.wait_host_ready().await;
+    let _sidecar = fx.start_sidecar();
+    fx.wait_sidecar_state(true, true).await;
+    fx.fake_api.set_metadata(
+        "conv-t11a2",
+        json!({
+            "conversationId": "conv-t11a2",
+            "rootConversationId": "conv-t11a2",
+            "projectId": "ag-proj-chat",
+            "workspacePaths": [&repo_str]
+        }),
+    );
+    let _ = chat_server::personal_agent::query_host_capabilities(&fx.st, alice_uid, fx.host_id)
+        .await
+        .unwrap();
+
+    async fn upload_machine_file(
+        base: &str,
+        token: &str,
+        name: &str,
+        mime: &str,
+        body: &[u8],
+    ) -> Uuid {
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(body.to_vec())
+                .file_name(name.to_string())
+                .mime_str(mime)
+                .unwrap(),
+        );
+        let resp = http()
+            .post(format!("{base}/v1/harness/client/files"))
+            .header("authorization", authz(token))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: Value = resp.json().await.unwrap();
+        Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()
+    }
+
+    let att_b = upload_machine_file(
+        &fx.base,
+        &machine_b_token,
+        "b-secret.png",
+        "image/png",
+        b"machine-b",
+    )
+    .await;
+    let att_a1 = upload_machine_file(
+        &fx.base,
+        &fx.machine_token,
+        "shot.png",
+        "image/png",
+        b"a-image",
+    )
+    .await;
+    let att_a2 = upload_machine_file(
+        &fx.base,
+        &fx.machine_token,
+        "report.txt",
+        "text/plain",
+        b"a-doc",
+    )
+    .await;
+    let att_a3 = upload_machine_file(
+        &fx.base,
+        &fx.machine_token,
+        "notice.txt",
+        "text/plain",
+        b"a-notice",
+    )
+    .await;
+    let dm_uuid = Uuid::parse_str(&fx.alice_dm).unwrap();
+
+    // 1a. 首次新建任务引用 B 机附件 -> 400 回滚：0 任务、0 输入、B 机附件完好。
+    let (c, err1) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "越权跨机附件", "content": "should fail",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_b,
+            "native": {
+                "root_conversation_id": "conv-t11a2",
+                "conversation_id": "conv-t11a2",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-bad-1",
+                "event_id": "ev-bad-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 400, "{err1}");
+    let task_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_tasks WHERE owner_id = $1")
+        .bind(alice_uid)
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task_cnt, 0,
+        "invalid attachment must roll back task creation"
+    );
+    assert!(fx.try_claim_once().await.is_none());
+    let b_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM harness_attachments WHERE id = $1)")
+            .bind(att_b)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert!(b_exists, "Machine B attachment must stay untouched");
+
+    // 1b. 来源提示引用 B 机附件 -> 400 回滚：DM 消息数不变、B 机附件完好。
+    let dm_cnt_0: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE conversation_id = $1")
+            .bind(dm_uuid)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    let (c, err_src) = fx
+        .post_hook(json!({
+            "project": "Tool", "title": "旧来源", "content": "hello",
+            "harness": "CustomCLI", "kind": "done",
+            "attachment_id": att_b,
+            "native": { "event_id": "ev-src-bad" }
+        }))
+        .await;
+    assert_eq!(c, 400, "{err_src}");
+    let dm_cnt_after_bad: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE conversation_id = $1")
+            .bind(dm_uuid)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(dm_cnt_after_bad, dm_cnt_0);
+
+    // 2. 合法短 Hook（不带 native.full_text，首尾各两个空格 + CRLF）+ 本机附件 att_a1：
+    //    保留完整原文、保留原附件 UUID、网络重试幂等、同回合第二 event_id 补 att_a2 合并双文件且只触发 1 次主回报。
+    let raw_short = "  第一行\r\n第二行  ";
+    let (c, h1) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "短原文保留", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_a1,
+            "native": {
+                "root_conversation_id": "conv-t11a2",
+                "conversation_id": "conv-t11a2",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-raw-1",
+                "event_id": "ev-raw-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h1}");
+    assert_eq!(h1["created_task"], true);
+    assert_eq!(h1["duplicate"], false);
+    let task_id = Uuid::parse_str(h1["task_id"].as_str().unwrap()).unwrap();
+
+    let (stored_content, stored_summary): (String, String) =
+        sqlx::query_as("SELECT content, summary FROM agent_events WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored_content, raw_short,
+        "leading/trailing spaces and CRLF must be preserved"
+    );
+    assert!(stored_summary.contains("第一行"));
+    assert!(!stored_summary.starts_with(' '));
+    let a1_in_chat: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE id = $1 AND conv_id = $2 AND recalled_at IS NULL)",
+    )
+    .bind(att_a1)
+    .bind(dm_uuid)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    assert!(a1_in_chat, "transferred attachment must keep original UUID");
+
+    // 同一 event_id + 同一已转入 att_a1 网络重试 -> 200 幂等成功，附件不被删除。
+    let (c, h1_retry) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "短原文保留", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_a1,
+            "native": {
+                "root_conversation_id": "conv-t11a2",
+                "conversation_id": "conv-t11a2",
+                "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str],
+                "turn_id": "turn-raw-1",
+                "event_id": "ev-raw-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h1_retry}");
+    assert_eq!(h1_retry["duplicate"], true);
+    assert_eq!(h1_retry["event_id"], h1["event_id"]);
+
+    // 同一 event_id 混入 B 机 att_b -> 400；混入 A 机另一未引用 att_a2 -> 409，两者都不被误删。
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "短原文保留", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_b,
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-raw-1", "event_id": "ev-raw-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 400);
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "短原文保留", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_a2,
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-raw-1", "event_id": "ev-raw-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 409);
+
+    // 第二个 event_id + 同一 native_turn_id 补本机有效产物 att_a2 -> 200 合并，保留双文件，只触发 1 次主回报。
+    let (c, h2) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "补文档产物", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_a2,
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-raw-1", "event_id": "ev-raw-2"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h2}");
+    assert_eq!(h2["duplicate"], true);
+    assert_eq!(h2["event_id"], h1["event_id"]);
+
+    // 重试 ev-raw-2 + att_a2 -> 200 幂等；ev-raw-3 同回合混入 B 机 att_b -> 400 回滚。
+    let (c, h2_retry) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "补文档产物", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_a2,
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-raw-1", "event_id": "ev-raw-2"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h2_retry}");
+    assert_eq!(h2_retry["duplicate"], true);
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "越权合并", "content": raw_short,
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_b,
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-raw-1", "event_id": "ev-raw-3"
+            }
+        }))
+        .await;
+    assert_eq!(c, 400);
+
+    let tv = fx.get_task(task_id).await;
+    assert_eq!(tv["events"].as_array().unwrap().len(), 1);
+    let arts = tv["events"][0]["artifacts"].as_array().unwrap();
+    assert_eq!(arts.len(), 2, "{arts:?}");
+    let art_ids: Vec<&str> = arts
+        .iter()
+        .filter_map(|a| a["attachment_id"].as_str())
+        .collect();
+    assert!(art_ids.contains(&att_a1.to_string().as_str()));
+    assert!(art_ids.contains(&att_a2.to_string().as_str()));
+    let chat_att_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM attachments WHERE id = ANY($1) AND conv_id = $2 AND recalled_at IS NULL",
+    )
+    .bind(vec![att_a1, att_a2])
+    .bind(dm_uuid)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    assert_eq!(chat_att_cnt, 2);
+
+    // 仅触发 1 次主模型 device_event 输入与汇报。
+    let j1 = fx.claim_next().await;
+    let f1 = fx.finish_turn(&j1, "收到图文两个产物").await;
+    let msg_t1 = f1["reply_message_id"].as_str().unwrap().to_string();
+    assert!(fx.try_claim_once().await.is_none());
+
+    // 新回合（不同 turn_id）复用已绑定 att_a1 -> 409 回滚；引用 B 机 att_b -> 400 回滚。
+    for (aid, want_status, eid) in [(att_a1, 409, "ev-reuse-1"), (att_b, 400, "ev-cross-2")] {
+        let (c, resp) = fx
+            .post_hook(json!({
+                "project": "ChatRepo", "title": "新回合坏附件", "content": "nope",
+                "harness": "Antigravity", "kind": "done",
+                "attachment_id": aid,
+                "native": {
+                    "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                    "workspace_paths": [&repo_str], "turn_id": "turn-raw-2", "event_id": eid
+                }
+            }))
+            .await;
+        assert_eq!(c, want_status, "{resp}");
+    }
+    assert_eq!(
+        fx.get_task(task_id).await["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(fx.try_claim_once().await.is_none());
+
+    // 受管 append 在途期间收到带 B 机 att_b 的回报 -> 400 回滚，不改在途 op 状态。
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-t11a2-ap-{}", uniq()), "content": "继续检查", "reply_to_id": &msg_t1 }),
+    )
+    .await;
+    let j_ap = fx.claim_next().await;
+    let op_id = Uuid::new_v4();
+    let (c, ap) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_ap["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/tasks/operate",
+            j_ap["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({ "kind": "append", "task_id": task_id, "op_id": op_id, "instruction": "继续检查" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{ap}");
+    let _ = fx.finish_turn(&j_ap, "已派发继续检查").await;
+    fx.wait_op_status(task_id, op_id, "running").await;
+    let (c, err_mgd) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "受管坏附件", "content": "bad",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_b,
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-mgd-1", "event_id": "ev-mgd-bad",
+                "managed_task_id": task_id, "managed_op_id": op_id
+            }
+        }))
+        .await;
+    assert_eq!(c, 400, "{err_mgd}");
+    let op_status_after: String =
+        sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+            .bind(op_id)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(op_status_after, "running");
+    assert!(fx.try_claim_once().await.is_none());
+    // 正常完成受管 op 以供后续测试。
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "受管完成", "content": "done",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "turn_id": "turn-mgd-1", "event_id": "ev-mgd-ok",
+                "managed_task_id": task_id, "managed_op_id": op_id
+            }
+        }))
+        .await;
+    assert_eq!(c, 200);
+    let j_mgd = fx.claim_next().await;
+    let _ = fx.finish_turn(&j_mgd, "受管完成").await;
+
+    // 1c. 来源提示正常附件 att_a3 -> 200 保留 UUID + 同一 event_id 重试幂等 + 另一 event_id 复用报 409。
+    let (c, src1) = fx
+        .post_hook(json!({
+            "project": "Tool", "title": "来源附件", "content": raw_short,
+            "harness": "CustomCLI", "kind": "done",
+            "attachment_id": att_a3,
+            "native": { "event_id": "ev-src-a3" }
+        }))
+        .await;
+    assert_eq!(c, 200, "{src1}");
+    assert_eq!(src1["duplicate"], false);
+    let src_msg_id = Uuid::parse_str(src1["message_id"].as_str().unwrap()).unwrap();
+    let src_att: Option<Uuid> =
+        sqlx::query_scalar("SELECT attachment_id FROM messages WHERE id = $1")
+            .bind(src_msg_id)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(src_att, Some(att_a3));
+    let (c, src1_retry) = fx
+        .post_hook(json!({
+            "project": "Tool", "title": "来源附件", "content": raw_short,
+            "harness": "CustomCLI", "kind": "done",
+            "attachment_id": att_a3,
+            "native": { "event_id": "ev-src-a3" }
+        }))
+        .await;
+    assert_eq!(c, 200, "{src1_retry}");
+    assert_eq!(src1_retry["duplicate"], true);
+    let (c, _) = fx
+        .post_hook(json!({
+            "project": "Tool", "title": "复用失败", "content": "reuse",
+            "harness": "CustomCLI", "kind": "done",
+            "attachment_id": att_a3,
+            "native": { "event_id": "ev-src-a3-reuse" }
+        }))
+        .await;
+    assert_eq!(c, 409);
+
+    // 确认 B 机附件全程完好无损。
+    let b_still_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM harness_attachments WHERE id = $1)")
+            .bind(att_b)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert!(
+        b_still_exists,
+        "Machine B attachment must never be deleted by Machine A replays"
+    );
+
+    // 3. 审批离开补提醒无自设 24h 时限（超过 48h 仍待处理照常补提醒），但遵守原生显式 expires_at。
+    let hits_before = ntfy.wait_hits(100, 150).await.len();
+
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, h_old_apr) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "48h 前待审批", "content": "允许继续？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "approval_id": "apr-48h-still-pending",
+                "presented_on_native": true, "event_id": "ev-apr-48h"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h_old_apr}");
+    let old_apr_ev_id = Uuid::parse_str(h_old_apr["event_id"].as_str().unwrap()).unwrap();
+    let j_old = fx.claim_next().await;
+    let f_old = fx.finish_turn(&j_old, "48小时前待审批，现仍有效").await;
+    let old_msg_id = f_old["reply_message_id"].as_str().unwrap().to_string();
+
+    // 把 occurred_at / created_at 拨回 48 小时前，验证没有人为 24h 过期限制。
+    sqlx::query(
+        "UPDATE agent_events
+            SET occurred_at = now() - interval '48 hours',
+                created_at = now() - interval '48 hours'
+          WHERE id = $1",
+    )
+    .bind(old_apr_ev_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    let (c, away_res) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/presence/away",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{away_res}");
+    assert_eq!(away_res["cleared"], true);
+
+    let deadline = std::time::Instant::now() + Dur::from_secs(5);
+    let rem = loop {
+        let rem_t = deadline.saturating_duration_since(std::time::Instant::now());
+        let item = tokio::time::timeout(rem_t, ws.next())
+            .await
+            .expect("expected personal_agent_reminder for >48h pending approval")
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(t) = item {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "personal_agent_reminder" {
+                break v;
+            }
+        }
+    };
+    assert_eq!(rem["message_id"], old_msg_id);
+    assert_eq!(rem["event_id"], old_apr_ev_id.to_string());
+    assert_eq!(
+        ntfy.wait_hits(hits_before + 1, 2000).await.len(),
+        hits_before + 1,
+        "pending approval older than 24h must still remind on away"
+    );
+
+    // 若原生显式提供了已过期的 payload.expires_at，离开后不得补提醒。
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        "/v1/harness/presence",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    let (c, h_exp_apr) = fx
+        .post_hook(json!({
+            "project": "ChatRepo", "title": "显式过期审批", "content": "允许？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-t11a2", "project_id": "ag-proj-chat",
+                "workspace_paths": [&repo_str], "approval_id": "apr-explicit-exp",
+                "presented_on_native": true, "event_id": "ev-apr-exp"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h_exp_apr}");
+    let exp_apr_ev_id = Uuid::parse_str(h_exp_apr["event_id"].as_str().unwrap()).unwrap();
+    let j_exp = fx.claim_next().await;
+    let _ = fx.finish_turn(&j_exp, "带显式 expires_at 的审批").await;
+    sqlx::query(
+        "UPDATE agent_events
+            SET payload_json = payload_json || jsonb_build_object(
+                'expires_at', to_char(now() AT TIME ZONE 'UTC' - interval '1 minute', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+            )
+          WHERE id = $1",
+    )
+    .bind(exp_apr_ev_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/presence/away",
+        Some(json!({ "token_id": fx.machine_id })),
+    )
+    .await;
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert_eq!(
+        ntfy.wait_hits(hits_before + 2, 200).await.len(),
+        hits_before + 1,
+        "approval with explicit expired expires_at must not remind"
+    );
+}
