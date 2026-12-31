@@ -124,6 +124,29 @@ fn ensure_fake_language_server_binary() -> PathBuf {
     .clone()
 }
 
+fn resolve_node_bin() -> PathBuf {
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let path_env = std::env::var_os("PATH").expect("PATH must be set in test environment");
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(node_name);
+        if !cand.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let Ok(meta) = std::fs::metadata(&cand) else {
+                continue;
+            };
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return cand.canonicalize().unwrap_or(cand);
+    }
+    panic!("could not find `{node_name}` in test environment PATH");
+}
+
 struct FakeAgentApiEnv {
     bat_dir: PathBuf,
     meta_dir: PathBuf,
@@ -216,6 +239,7 @@ struct AntigravityE2EFixture {
     chat_host_bin: PathBuf,
     host_data_dir: PathBuf,
     home_dir: PathBuf,
+    empty_cli_bin: PathBuf,
     repo_dir: PathBuf,
     host_id: Uuid,
     machine_id: Uuid,
@@ -231,8 +255,10 @@ impl AntigravityE2EFixture {
         );
         let host_data_dir = work.0.join("host-data");
         let home_dir = work.0.join("home");
+        let empty_cli_bin = work.0.join("cli-bin");
         let repo_dir = work.0.join("repo");
         std::fs::create_dir_all(&host_data_dir).unwrap();
+        std::fs::create_dir_all(&empty_cli_bin).unwrap();
         std::fs::create_dir_all(home_dir.join(".gemini/config")).unwrap();
         std::fs::create_dir_all(home_dir.join(".gemini/antigravity")).unwrap();
         std::fs::write(
@@ -282,6 +308,8 @@ impl AntigravityE2EFixture {
 
         let pair_out = tokio::process::Command::new(&chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &host_data_dir)
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
             .args([
                 "--server",
                 &base,
@@ -291,6 +319,8 @@ impl AntigravityE2EFixture {
                 &format!("AGHost-{tag}"),
                 "--pa-home-dir",
                 home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                empty_cli_bin.to_str().unwrap(),
                 "--no-run",
             ])
             .output()
@@ -360,6 +390,7 @@ impl AntigravityE2EFixture {
             chat_host_bin,
             host_data_dir,
             home_dir,
+            empty_cli_bin,
             repo_dir,
             host_id,
             machine_id,
@@ -371,7 +402,14 @@ impl AntigravityE2EFixture {
     async fn configure_host(&self, extra_args: &[&str]) {
         let mut cmd = tokio::process::Command::new(&self.chat_host_bin);
         cmd.env("CHAT_HOST_DATA_DIR", &self.host_data_dir)
-            .args(["--pa-home-dir", self.home_dir.to_str().unwrap()])
+            .env("HOME", &self.home_dir)
+            .env("USERPROFILE", &self.home_dir)
+            .args([
+                "--pa-home-dir",
+                self.home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                self.empty_cli_bin.to_str().unwrap(),
+            ])
             .args(extra_args)
             .arg("--no-run");
         let out = cmd.output().await.expect("configure chat-host");
@@ -385,7 +423,14 @@ impl AntigravityE2EFixture {
     fn start_host(&self) -> ChildGuard {
         let child = std::process::Command::new(&self.chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &self.host_data_dir)
-            .args(["--pa-home-dir", self.home_dir.to_str().unwrap()])
+            .env("HOME", &self.home_dir)
+            .env("USERPROFILE", &self.home_dir)
+            .args([
+                "--pa-home-dir",
+                self.home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                self.empty_cli_bin.to_str().unwrap(),
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -399,7 +444,14 @@ impl AntigravityE2EFixture {
             .join(".gemini/config/sidecars/chat-personal-agent");
         let script = sidecar_dir.join("chat-sidecar.mjs");
         assert!(script.is_file(), "sidecar script not installed: {script:?}");
-        let child = std::process::Command::new("node")
+        // Resolve node from the test environment PATH first so the isolated child can keep
+        // PATH restricted strictly to fake_api.bat_dir on Unix without leaking real agentapi.
+        let node_bin = resolve_node_bin();
+        assert!(
+            node_bin.is_absolute(),
+            "resolved node path must be absolute: {node_bin:?}"
+        );
+        let child = std::process::Command::new(&node_bin)
             .current_dir(&sidecar_dir)
             .env("PATH", &self.fake_api.bat_dir)
             .arg("chat-sidecar.mjs")

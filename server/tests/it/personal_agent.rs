@@ -2211,9 +2211,13 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
         std::env::temp_dir().join(format!("chat-t08-realhost-{}", Uuid::new_v4().simple())),
     );
     let host_data_dir = work.0.join("host-data");
+    let home_dir = work.0.join("home");
+    let empty_cli_bin = work.0.join("cli-bin");
     let sandbox_dir = work.0.join("sandbox");
     let outside_dir = work.0.join("outside");
     std::fs::create_dir_all(&host_data_dir).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&empty_cli_bin).unwrap();
     std::fs::create_dir_all(&sandbox_dir).unwrap();
     std::fs::create_dir_all(&outside_dir).unwrap();
     std::fs::write(sandbox_dir.join("hello.txt"), "real-host-ok").unwrap();
@@ -2237,7 +2241,21 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
 
     let pair_out = tokio::process::Command::new(&chat_host_bin)
         .env("CHAT_HOST_DATA_DIR", &host_data_dir)
-        .args(["--server", &base, "--pair", pair_code, "--name", "RealOfficeHost", "--no-run"])
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .args([
+            "--server",
+            &base,
+            "--pair",
+            pair_code,
+            "--name",
+            "RealOfficeHost",
+            "--pa-home-dir",
+            home_dir.to_str().unwrap(),
+            "--pa-cli-path",
+            empty_cli_bin.to_str().unwrap(),
+            "--no-run",
+        ])
         .output()
         .await
         .expect("run chat-host pair");
@@ -2275,6 +2293,14 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
     let spawn_host_daemon = || -> ChildGuard {
         let child = std::process::Command::new(&chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &host_data_dir)
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
+            .args([
+                "--pa-home-dir",
+                home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                empty_cli_bin.to_str().unwrap(),
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2364,6 +2390,14 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
         args.extend(extra);
         let out = tokio::process::Command::new(&chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &host_data_dir)
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
+            .args([
+                "--pa-home-dir",
+                home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                empty_cli_bin.to_str().unwrap(),
+            ])
             .args(&args)
             .output()
             .await
@@ -2525,7 +2559,19 @@ async fn personal_agent_real_chat_host_e2e_pair_grant_sync_list_dir_toggle_and_r
     wait_host_offline().await;
     let off_out = tokio::process::Command::new(&chat_host_bin)
         .env("CHAT_HOST_DATA_DIR", &host_data_dir)
-        .args(["--pa-account", &alice.id, "--pa-local-tools", "off", "--no-run"])
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .args([
+            "--pa-home-dir",
+            home_dir.to_str().unwrap(),
+            "--pa-cli-path",
+            empty_cli_bin.to_str().unwrap(),
+            "--pa-account",
+            &alice.id,
+            "--pa-local-tools",
+            "off",
+            "--no-run",
+        ])
         .output()
         .await
         .expect("disable local tools");

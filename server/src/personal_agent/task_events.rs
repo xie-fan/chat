@@ -296,9 +296,16 @@ pub async fn record_host_operation_receipt(
     sqlx::query(
         "UPDATE agent_operations
             SET receipt_id = COALESCE($2, receipt_id),
-                receipt_status = $3,
-                receipt_json = $4,
-                receipt_at = $5,
+                receipt_status = CASE
+                    WHEN receipt_status = 'dispatched' AND $3 = 'accepted' THEN receipt_status
+                    ELSE $3
+                END,
+                receipt_json = CASE
+                    WHEN receipt_status = 'dispatched' AND $3 = 'accepted'
+                        THEN $4 || COALESCE(receipt_json, '{}'::jsonb)
+                    ELSE $4
+                END,
+                receipt_at = COALESCE(receipt_at, $5),
                 dispatch_state = 'accepted',
                 queued_while_offline = false,
                 updated_at = now()
@@ -846,12 +853,18 @@ pub async fn ingest_host_task_event(
     }
 
     if let Some(op_id) = dispatched_op_id {
+        let waiting_for_hook = payload
+            .get("waiting_for_hook")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let dispatch_receipt = json!({
             "dispatched_to_native": true,
-            "waiting_for_hook": true,
+            "waiting_for_hook": waiting_for_hook,
             "dispatch_event_id": event_row_id,
             "verified_project_id": payload.get("verified_project_id"),
             "attachment_count": payload.get("attachment_count"),
+            "delivered_instruction_bytes": payload.get("delivered_instruction_bytes"),
+            "delivered_instruction_sha256": payload.get("delivered_instruction_sha256"),
         });
         sqlx::query(
             "UPDATE agent_operations

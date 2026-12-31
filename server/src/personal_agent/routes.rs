@@ -51,6 +51,7 @@ struct PersonalAgentRow {
     username: String,
     display_name: String,
     persona: String,
+    default_harness: String,
     has_avatar: bool,
     avatar_version: i32,
     primary_model_id: Option<Uuid>,
@@ -70,6 +71,7 @@ impl From<PersonalAgentRow> for PersonalAgentView {
             username: Some(r.username),
             display_name: r.display_name,
             persona: r.persona,
+            default_harness: r.default_harness,
             has_avatar: r.has_avatar,
             avatar_version: r.avatar_version,
             primary_model_id: r.primary_model_id,
@@ -102,7 +104,7 @@ where
     let row = sqlx::query_as::<_, PersonalAgentRow>(
         "SELECT pa.enabled, pa.agent_user_id, pa.dm_id,
                 u.username::text AS username, u.display_name,
-                pa.persona, (u.avatar_path IS NOT NULL) AS has_avatar,
+                pa.persona, pa.default_harness, (u.avatar_path IS NOT NULL) AS has_avatar,
                 u.avatar_version, pa.primary_model_id, pa.summary_model_id,
                 pa.stt_model_id, pa.updated_at
            FROM personal_agents pa
@@ -286,11 +288,17 @@ async fn put_personal_agent(
         .map(normalize_display_name)
         .transpose()?;
     let persona = req.persona.as_deref().map(normalize_persona).transpose()?;
+    let default_harness = req
+        .default_harness
+        .as_deref()
+        .map(normalize_default_harness)
+        .transpose()?;
     let primary_patch = req.primary_model_id;
     let summary_patch = resolve_summary_patch(&req)?;
     let stt_patch = req.stt_model_id;
     let has_setting_patch = display_name.is_some()
         || persona.is_some()
+        || default_harness.is_some()
         || primary_patch.is_some()
         || summary_patch.is_some()
         || stt_patch.is_some();
@@ -323,36 +331,56 @@ async fn put_personal_agent(
                 return Err(AppError::forbidden("只有普通用户账号可以使用个人 Agent"));
             }
 
-            let (agent_user_id, cur_enabled, cur_persona, cur_primary, cur_summary, cur_stt) =
-                sqlx::query_as::<_, (Uuid, bool, String, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
-                    "SELECT agent_user_id, enabled, persona,
-                            primary_model_id, summary_model_id, stt_model_id
-                       FROM personal_agents
-                      WHERE owner_id = $1
-                      FOR UPDATE",
-                )
-                .bind(uid)
-                .fetch_one(&mut *tx)
-                .await?;
+            let (
+                agent_user_id,
+                cur_enabled,
+                cur_persona,
+                cur_default_harness,
+                cur_primary,
+                cur_summary,
+                cur_stt,
+            ) = sqlx::query_as::<
+                _,
+                (
+                    Uuid,
+                    bool,
+                    String,
+                    String,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                ),
+            >(
+                "SELECT agent_user_id, enabled, persona, default_harness,
+                        primary_model_id, summary_model_id, stt_model_id
+                   FROM personal_agents
+                  WHERE owner_id = $1
+                  FOR UPDATE",
+            )
+            .bind(uid)
+            .fetch_one(&mut *tx)
+            .await?;
 
             validate_model_patches(&mut tx, uid, primary_patch, summary_patch, stt_patch).await?;
 
             let next_enabled = req.enabled.unwrap_or(cur_enabled);
             let next_persona = persona.as_deref().unwrap_or(&cur_persona);
+            let next_default_harness = default_harness.as_deref().unwrap_or(&cur_default_harness);
             let next_primary = primary_patch.unwrap_or(cur_primary);
             let next_summary = summary_patch.unwrap_or(cur_summary);
             let next_stt = stt_patch.unwrap_or(cur_stt);
 
             sqlx::query(
                 "UPDATE personal_agents
-                    SET enabled = $2, persona = $3,
-                        primary_model_id = $4, summary_model_id = $5, stt_model_id = $6,
+                    SET enabled = $2, persona = $3, default_harness = $4,
+                        primary_model_id = $5, summary_model_id = $6, stt_model_id = $7,
                         updated_at = now()
                   WHERE owner_id = $1",
             )
             .bind(uid)
             .bind(next_enabled)
             .bind(next_persona)
+            .bind(next_default_harness)
             .bind(next_primary)
             .bind(next_summary)
             .bind(next_stt)
@@ -425,6 +453,7 @@ async fn put_personal_agent(
                     .await?;
                 let name = display_name.as_deref().unwrap_or(DEFAULT_DISPLAY_NAME);
                 let persona_val = persona.as_deref().unwrap_or_default();
+                let default_harness_val = default_harness.as_deref().unwrap_or("auto");
                 let next_primary = primary_patch.flatten();
                 let next_summary = summary_patch.flatten();
                 let next_stt = stt_patch.flatten();
@@ -440,14 +469,15 @@ async fn put_personal_agent(
                 let dm_id = domain::ensure_dm(&mut tx, uid, agent_user_id).await?;
                 sqlx::query(
                     "INSERT INTO personal_agents
-                         (owner_id, agent_user_id, dm_id, enabled, persona,
+                         (owner_id, agent_user_id, dm_id, enabled, persona, default_harness,
                           primary_model_id, summary_model_id, stt_model_id)
-                     VALUES ($1, $2, $3, true, $4, $5, $6, $7)",
+                     VALUES ($1, $2, $3, true, $4, $5, $6, $7, $8)",
                 )
                 .bind(uid)
                 .bind(agent_user_id)
                 .bind(dm_id)
                 .bind(persona_val)
+                .bind(default_harness_val)
                 .bind(next_primary)
                 .bind(next_summary)
                 .bind(next_stt)

@@ -1531,3 +1531,55 @@ async fn antigravity_distinguishes_desktop_vs_cli_data_dir_and_marks_failed_hook
         );
     }
 }
+
+#[tokio::test]
+async fn cli_stop_hooks_extract_native_session_identity_for_codex_pi_dsh_and_claude() {
+    let (_dir, state, base, _calls) = setup().await;
+
+    let codex_tid = "11111111-1111-4111-8111-111111111111";
+    let res_codex = post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({
+            "thread-id": codex_tid,
+            "turn-id": "turn-42",
+            "cwd": "C:\\work\\repo",
+            "last-assistant-message": "Codex completed"
+        }),
+    )
+    .await;
+    assert_eq!(res_codex["received"]["content"], "Codex completed");
+    assert_eq!(res_codex["received"]["native"]["conversation_id"], codex_tid);
+    assert_eq!(res_codex["received"]["native"]["turn_id"], "turn-42");
+
+    let claude_sid = "44444444-4444-4444-8444-444444444444";
+    let res_claude = post_hook(
+        &state,
+        &base,
+        "?harness=Claude%20Code&kind=done",
+        json!({
+            "session_id": claude_sid,
+            "cwd": "C:\\work\\repo",
+            "last_assistant_message": "Claude completed"
+        }),
+    )
+    .await;
+    assert_eq!(res_claude["received"]["native"]["conversation_id"], claude_sid);
+
+    let dsh_sid = "session-33333333-3333-4333-8333-333333333333";
+    let res_dsh = post_hook(
+        &state,
+        &base,
+        "?harness=DeepSeek%20Harness&kind=done",
+        json!({
+            "session_id": dsh_sid,
+            "turn_id": "t-9",
+            "cwd": "C:\\work\\repo",
+            "last_assistant_message": "DSH completed"
+        }),
+    )
+    .await;
+    assert_eq!(res_dsh["received"]["native"]["conversation_id"], dsh_sid);
+    assert_eq!(res_dsh["received"]["native"]["turn_id"], "t-9");
+}

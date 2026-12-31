@@ -41,6 +41,7 @@ type TurnScope struct {
 	LeaseToken           string
 	DMID                 string
 	SourceKind           string
+	GlobalDefaultHarness string
 	HistoryVersion       int64
 	MaxImageBytes        int64
 	MaxTextFileBytes     int64

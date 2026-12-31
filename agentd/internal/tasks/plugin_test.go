@@ -731,25 +731,32 @@ func TestVerbatimPreservationAndRegisteredOpReuseOnReclaim(t *testing.T) {
 func TestFormatHostsAndDetailShowAntigravitySidecarAndNativeIDs(t *testing.T) {
 	hostsOut := formatHosts([]chatapi.PersonalAgentHostView{
 		{
-			HostID:            "host-ag-1",
-			Name:              "WinDesk",
-			OS:                "windows",
-			Online:            true,
-			PersonalAgentV1:   true,
-			MyRole:            "owner",
-			ApprovalMode:      "auto_read",
-			DefaultHarness:    "auto",
-			Harnesses:         []chatapi.HostHarnessView{{ID: "antigravity", Enabled: true, Capabilities: []string{"continue_only", "continue_session"}}},
-			Capabilities:      json.RawMessage(`{"antigravity_sidecar":{"install_status":"installed","connected":true,"agentapi_available":true,"supports_continue":true,"supports_create_in_existing_project":false}}`),
+			HostID:          "host-ag-1",
+			Name:            "WinDesk",
+			OS:              "windows",
+			Online:          true,
+			PersonalAgentV1: true,
+			MyRole:          "owner",
+			ApprovalMode:    "auto_read",
+			DefaultHarness:  "codex",
+			Harnesses:       []chatapi.HostHarnessView{{ID: "antigravity", Enabled: true, Capabilities: []string{"continue_only", "continue_session"}}},
+			Projects:        []chatapi.HostProjectView{{ID: "proj-1", Name: "Chat", Directories: []string{"C:/repo/chat"}, PreferredHarness: "pi"}},
+			Capabilities:    json.RawMessage(`{"antigravity_sidecar":{"install_status":"installed","connected":true,"agentapi_available":true,"supports_continue":true,"supports_create_in_existing_project":false}}`),
 		},
-	})
+	}, "deepseek")
 	for _, want := range []string{
+		"主人全局默认 Harness：deepseek",
+		"default_harness=codex",
+		"preferred_harness=pi",
 		"antigravity[continue_only,continue_session]",
 		"Antigravity Sidecar：install=installed connected=true agentapi=true continue_ready=true create_in_existing_project=false",
 	} {
 		if !strings.Contains(hostsOut, want) {
 			t.Fatalf("formatHosts missing %q in:\n%s", want, hostsOut)
 		}
+	}
+	if strings.Contains(hostsOut, "默认新建入口") {
+		t.Fatalf("formatHosts should not emit guessed default entry:\n%s", hostsOut)
 	}
 
 	detail := formatTaskDetail(chatapi.TaskView{
@@ -770,5 +777,29 @@ func TestFormatHostsAndDetailShowAntigravitySidecarAndNativeIDs(t *testing.T) {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("formatTaskDetail missing %q in:\n%s", want, detail)
 		}
+	}
+}
+
+func TestDeviceLocalToolListDirLimits(t *testing.T) {
+	// list_dir strict 4/300 validation in plugin tool handler.
+	client := chatapi.NewClient("http://127.0.0.1:1", "tok", time.Second, nil)
+	mgr := task.NewManager(NewHTTPStore(client))
+	plugin := NewTaskPlugin(client, mgr)
+	byName := make(map[string]int, len(plugin.Tools))
+	for i, tool := range plugin.Tools {
+		byName[tool.Definition().Name] = i
+	}
+	ctx := chattools.WithTurnScope(t.Context(), &chattools.TurnScope{
+		InputID:        "11111111-1111-1111-1111-111111111111",
+		LeaseToken:     "tok-1",
+		SourceKind:     "message",
+		HistoryVersion: 1,
+	})
+	const validHostID = "22222222-2222-2222-2222-222222222222"
+	if res, err := plugin.Tools[byName[ToolDeviceLocalTool]].Execute(ctx, json.RawMessage(`{"host_id":"`+validHostID+`","tool":"list_dir","path":"/tmp","max_depth":5}`)); err == nil && !strings.Contains(res.Content, "1..4") {
+		t.Fatalf("max_depth=5 should reject with 1..4 message, got (%+v, %v)", res, err)
+	}
+	if res, err := plugin.Tools[byName[ToolDeviceLocalTool]].Execute(ctx, json.RawMessage(`{"host_id":"`+validHostID+`","tool":"list_dir","path":"/tmp","max_entries":301}`)); err == nil && !strings.Contains(res.Content, "1..300") {
+		t.Fatalf("max_entries=301 should reject with 1..300 message, got (%+v, %v)", res, err)
 	}
 }

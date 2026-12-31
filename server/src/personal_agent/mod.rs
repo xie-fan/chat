@@ -3,6 +3,7 @@
 mod crypto;
 mod devices;
 mod dispatcher;
+mod harness_select;
 mod hook_ingest;
 mod host_attachments;
 mod input;
@@ -54,6 +55,14 @@ pub use tasks::{
 pub const DEFAULT_DISPLAY_NAME: &str = "个人 Agent";
 pub const MAX_DISPLAY_NAME_CHARS: usize = 50;
 pub const MAX_PERSONA_CHARS: usize = 8000;
+pub const DEFAULT_HARNESS_OPTIONS: &[&str] = &[
+    "auto",
+    "antigravity",
+    "codex",
+    "pi",
+    "deepseek",
+    "claude",
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PersonalAgentView {
@@ -63,6 +72,7 @@ pub struct PersonalAgentView {
     pub username: Option<String>,
     pub display_name: String,
     pub persona: String,
+    pub default_harness: String,
     pub has_avatar: bool,
     pub avatar_version: i32,
     pub primary_model_id: Option<Uuid>,
@@ -82,6 +92,7 @@ impl PersonalAgentView {
             username: None,
             display_name: DEFAULT_DISPLAY_NAME.to_string(),
             persona: String::new(),
+            default_harness: "auto".to_string(),
             has_avatar: false,
             avatar_version: 0,
             primary_model_id: None,
@@ -110,6 +121,8 @@ pub struct UpdatePersonalAgentReq {
     pub display_name: Option<String>,
     #[serde(default)]
     pub persona: Option<String>,
+    #[serde(default)]
+    pub default_harness: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub primary_model_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -150,6 +163,16 @@ pub(crate) fn normalize_persona(raw: &str) -> AppResult<String> {
         return Err(AppError::bad_request("persona exceeds 8000 chars"));
     }
     Ok(persona.to_string())
+}
+
+pub(crate) fn normalize_default_harness(raw: &str) -> AppResult<String> {
+    let val = raw.trim();
+    if !DEFAULT_HARNESS_OPTIONS.contains(&val) {
+        return Err(AppError::bad_request(
+            "default_harness must be one of auto, antigravity, codex, pi, deepseek, claude",
+        ));
+    }
+    Ok(val.to_string())
 }
 
 pub(crate) fn generate_agent_username() -> String {

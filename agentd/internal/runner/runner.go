@@ -424,6 +424,7 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 		LeaseToken:           job.Lease.Token,
 		DMID:                 job.Agent.DMID,
 		SourceKind:           job.Input.SourceKind,
+		GlobalDefaultHarness: job.Agent.DefaultHarness,
 		HistoryVersion:       job.Lease.HistoryVersion,
 		MaxImageBytes:        r.cfg.MaxImageBytes,
 		MaxTextFileBytes:     r.cfg.MaxTextFileBytes,

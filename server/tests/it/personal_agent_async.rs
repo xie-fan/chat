@@ -5,7 +5,50 @@ use crate::personal_agent::{
 };
 use reqwest::Method;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use uuid::Uuid;
+
+fn ensure_version_stub_binary() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("chat-pa-async-version-stub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("stub.rs");
+        let exe = if cfg!(windows) {
+            dir.join("version_stub.exe")
+        } else {
+            dir.join("version_stub")
+        };
+        std::fs::write(
+            &src,
+            r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("codex 0.180.0-isolated-stub");
+        return;
+    }
+    eprintln!("isolated stub refuses real execution");
+    std::process::exit(1);
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new("rustc")
+            .args(["--edition=2021", "-O", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("compile isolated version_stub");
+        assert!(
+            out.status.success(),
+            "rustc version_stub failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        exe
+    })
+    .clone()
+}
 
 struct AsyncHostFixture {
     _db: testdb::TempDb,
@@ -19,6 +62,8 @@ struct AsyncHostFixture {
     bob_dm: String,
     chat_host_bin: PathBuf,
     host_data_dir: PathBuf,
+    home_dir: PathBuf,
+    cli_bin_dir: PathBuf,
     sandbox_dir: PathBuf,
     host_id: Uuid,
 }
@@ -30,8 +75,12 @@ impl AsyncHostFixture {
             std::env::temp_dir().join(format!("chat-pa-async-{tag}-{}", Uuid::new_v4().simple())),
         );
         let host_data_dir = work.0.join("host-data");
+        let home_dir = work.0.join("home");
+        let cli_bin_dir = work.0.join("cli-bin");
         let sandbox_dir = work.0.join("sandbox");
         std::fs::create_dir_all(&host_data_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&cli_bin_dir).unwrap();
         std::fs::create_dir_all(&sandbox_dir).unwrap();
 
         let (db, base, st) = spawn_named_state(&format!("chat_it_pa_async_{tag}_{}", uniq())).await;
@@ -82,6 +131,8 @@ impl AsyncHostFixture {
 
         let pair_out = tokio::process::Command::new(&chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &host_data_dir)
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
             .args([
                 "--server",
                 &base,
@@ -89,6 +140,10 @@ impl AsyncHostFixture {
                 pair_code,
                 "--name",
                 &format!("RealHost-{tag}"),
+                "--pa-home-dir",
+                home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                cli_bin_dir.to_str().unwrap(),
                 "--no-run",
             ])
             .output()
@@ -123,14 +178,39 @@ impl AsyncHostFixture {
             bob_dm: b_pa["dm_id"].as_str().unwrap().to_string(),
             chat_host_bin,
             host_data_dir,
+            home_dir,
+            cli_bin_dir,
             sandbox_dir,
             host_id,
+        }
+    }
+
+    fn install_isolated_codex_stub(&self) {
+        let src = ensure_version_stub_binary();
+        let dst = if cfg!(windows) {
+            self.cli_bin_dir.join("codex.exe")
+        } else {
+            self.cli_bin_dir.join("codex")
+        };
+        std::fs::copy(&src, &dst).expect("copy isolated codex stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
         }
     }
 
     async fn configure_host(&self, args: &[&str]) {
         let out = tokio::process::Command::new(&self.chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &self.host_data_dir)
+            .env("HOME", &self.home_dir)
+            .env("USERPROFILE", &self.home_dir)
+            .args([
+                "--pa-home-dir",
+                self.home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                self.cli_bin_dir.to_str().unwrap(),
+            ])
             .args(args)
             .arg("--no-run")
             .output()
@@ -146,6 +226,14 @@ impl AsyncHostFixture {
     fn start_host(&self) -> ChildGuard {
         let child = std::process::Command::new(&self.chat_host_bin)
             .env("CHAT_HOST_DATA_DIR", &self.host_data_dir)
+            .env("HOME", &self.home_dir)
+            .env("USERPROFILE", &self.home_dir)
+            .args([
+                "--pa-home-dir",
+                self.home_dir.to_str().unwrap(),
+                "--pa-cli-path",
+                self.cli_bin_dir.to_str().unwrap(),
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -572,7 +660,53 @@ async fn personal_agent_async_direct_tools_switch_idempotency_approval_and_harne
     assert_eq!(rej_resp["operation"]["approval_status"], "rejected");
     assert!(!rejected_file.exists());
 
-    // C. 未接入的 Harness（codex 已开）清楚保留未启动原因，且绝不并发错投缺少 native_session_id 的 append
+    // C. 隔离 PATH 下未安装 codex 时明确报 unavailable（409 harness_unavailable）；
+    //    安装隔离 stub 但目标目录非 Git 仓库时，宿主清晰保留 not_started 原因且绝不并发错投缺少 native_session_id 的 append
+    let codex_cap_missing = cap["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_cap_missing["installed"], false);
+    assert_eq!(codex_cap_missing["available"], false);
+    assert_eq!(codex_cap_missing["unavailable_code"], "cli_not_installed");
+
+    let (c, unavail) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": Uuid::new_v4(),
+            "op_id": Uuid::new_v4(),
+            "task_kind": "harness",
+            "host_id": fx.host_id,
+            "executor": "codex",
+            "work_dir": &sandbox_str,
+            "instruction": "检查代码"
+        })),
+    )
+    .await;
+    assert_eq!(c, 409, "{unavail}");
+    assert_eq!(unavail["code"], "harness_unavailable");
+
+    fx.install_isolated_codex_stub();
+    let cap_stub =
+        chat_server::personal_agent::query_host_capabilities(&fx.st, alice_id, fx.host_id)
+            .await
+            .unwrap();
+    let codex_cap_ok = cap_stub["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_cap_ok["installed"], true);
+    assert_eq!(codex_cap_ok["available"], true);
+
     let h_task_id = Uuid::new_v4();
     let h_op1_id = Uuid::new_v4();
     let h_op2_id = Uuid::new_v4();
@@ -611,7 +745,7 @@ async fn personal_agent_async_direct_tools_switch_idempotency_approval_and_harne
     .await;
     assert_eq!(c, 200, "{h2}");
 
-    // 等待 op1 收到宿主明确的 harness_adapter_unavailable 未启动失败事件
+    // 等待 op1 收到宿主明确的 codex_untrusted_directory 未启动失败事件（未触发任何真实进程）
     let mut h_view = Value::Null;
     for _ in 0..160 {
         let t = fx.get_task(&fx.alice, h_task_id).await;
@@ -624,7 +758,7 @@ async fn personal_agent_async_direct_tools_switch_idempotency_approval_and_harne
     assert_eq!(h_view["operations"][0]["status"], "failed", "{h_view}");
     assert_eq!(
         h_view["events"][0]["payload"]["reason_code"],
-        "harness_adapter_unavailable"
+        "codex_untrusted_directory"
     );
     assert_eq!(h_view["events"][0]["payload"]["not_started"], true);
     // 无 native_session_id 时，op2 绝不可被错投到宿主
@@ -670,6 +804,7 @@ async fn personal_agent_async_offline_queue_cancel_race_and_reconnect_recovery()
     std::fs::write(&read_target, "offline-readable-ok").unwrap();
 
     let sandbox_str = fx.sandbox_dir.to_string_lossy().to_string();
+    fx.install_isolated_codex_stub();
     fx.configure_host(&[
         "--pa-account",
         &fx.alice.id,
@@ -1942,6 +2077,7 @@ async fn personal_agent_async_offline_write_verify_verbatim_reconcile_and_orphan
     let before_mtime = std::fs::metadata(&same_file).unwrap().modified().unwrap();
 
     let sandbox_str = fx.sandbox_dir.to_string_lossy().to_string();
+    fx.install_isolated_codex_stub();
     fx.configure_host(&[
         "--pa-account",
         &fx.alice.id,

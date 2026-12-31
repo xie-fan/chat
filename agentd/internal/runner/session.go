@@ -29,6 +29,7 @@ type sessionFingerprint struct {
 	compactedThroughSeq   int64
 	displayName           string
 	persona               string
+	defaultHarness        string
 	primaryModelFP        string
 	summaryModelFP        string
 	summaryFollowsPrimary bool
@@ -75,6 +76,7 @@ func fingerprintForJob(job chatapi.ClaimJob) sessionFingerprint {
 		compactedThroughSeq:   job.Agent.CompactedThroughSeq,
 		displayName:           job.Agent.DisplayName,
 		persona:               job.Agent.Persona,
+		defaultHarness:        job.Agent.DefaultHarness,
 		primaryModelFP:        models.ConfigFingerprint(&job.Models.Primary),
 		summaryModelFP:        models.ConfigFingerprint(job.Models.Summary),
 		summaryFollowsPrimary: job.Models.SummaryFollowsPrimary,

@@ -96,7 +96,10 @@ fn normalize_hook_path(raw: &str) -> Option<(String, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    let cleaned = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let cleaned = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         let rest = &trimmed[7..];
         let path_part = if rest.starts_with('/') {
             rest
@@ -443,6 +446,21 @@ fn make_summary(title: &str, text: &str, fallback: &str) -> String {
     combined.chars().take(400).collect()
 }
 
+fn is_valid_hook_root_id(executor: &str, raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s != raw || s.starts_with('-') || s.chars().any(char::is_control) {
+        return false;
+    }
+    match executor {
+        "codex" | "pi" | "claude" => s.len() == 36 && Uuid::parse_str(s).is_ok(),
+        "deepseek" => s
+            .strip_prefix("session-")
+            .is_some_and(|rest| rest.len() == 36 && Uuid::parse_str(rest).is_ok()),
+        "antigravity" => true,
+        _ => false,
+    }
+}
+
 pub async fn ingest_harness_hook_event(
     st: &SharedState,
     req: HarnessHookEventIn,
@@ -469,6 +487,9 @@ pub async fn ingest_harness_hook_event(
     else {
         return Ok(HookIngestOutcome::IgnoredNoIdentity);
     };
+    if !is_valid_hook_root_id(executor, &root_id) {
+        return Ok(HookIngestOutcome::IgnoredNoIdentity);
+    }
 
     let is_child_session = req.native.root_conversation_id.is_some()
         && req.native.conversation_id.is_some()
@@ -920,4 +941,119 @@ pub async fn ingest_harness_hook_event(
         duplicate: false,
         created_task: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_with_roots(roots: &[&str]) -> SnapshotRow {
+        SnapshotRow {
+            local_tools_enabled: false,
+            approval_mode: "auto_read".into(),
+            default_harness: "auto".into(),
+            harnesses_json: json!([{ "id": "codex", "enabled": true }]),
+            projects_json: json!([]),
+            capabilities_json: json!({ "allowed_roots": roots }),
+        }
+    }
+
+    #[test]
+    fn normalize_hook_path_handles_ascii_chinese_and_escaped_file_uris() {
+        // ASCII Windows & Unix paths
+        assert_eq!(
+            normalize_hook_path("/workspace/project"),
+            Some(("/workspace/project".into(), "/workspace/project".into()))
+        );
+        assert_eq!(
+            normalize_hook_path(r"C:\Work\Repo\"),
+            Some(("C:/Work/Repo".into(), "c:/work/repo".into()))
+        );
+
+        // Multi-byte UTF-8 paths whose byte index 7 falls inside a Chinese character (previously panicked)
+        assert_eq!(
+            normalize_hook_path("C:/项目/界面"),
+            Some(("C:/项目/界面".into(), "c:/项目/界面".into()))
+        );
+        assert_eq!(
+            normalize_hook_path(r"C:\项目\界面"),
+            Some(("C:/项目/界面".into(), "c:/项目/界面".into()))
+        );
+        assert_eq!(
+            normalize_hook_path("/home/设计/项目"),
+            Some(("/home/设计/项目".into(), "/home/设计/项目".into()))
+        );
+
+        // Escaped & uppercase file:// URIs (Windows drive, %3A drive, localhost host, Unix)
+        assert_eq!(
+            normalize_hook_path("file:///C:/%E9%A1%B9%E7%9B%AE/%E7%95%8C%E9%9D%A2"),
+            Some(("C:/项目/界面".into(), "c:/项目/界面".into()))
+        );
+        assert_eq!(
+            normalize_hook_path("FILE:///C%3A/%E9%A1%B9%E7%9B%AE/%E7%95%8C%E9%9D%A2"),
+            Some(("C:/项目/界面".into(), "c:/项目/界面".into()))
+        );
+        assert_eq!(
+            normalize_hook_path("file:///home/%E8%AE%BE%E8%AE%A1/%E9%A1%B9%E7%9B%AE"),
+            Some(("/home/设计/项目".into(), "/home/设计/项目".into()))
+        );
+        assert_eq!(
+            normalize_hook_path("file://localhost/home/%E8%AE%BE%E8%AE%A1/%E9%A1%B9%E7%9B%AE"),
+            Some(("/home/设计/项目".into(), "/home/设计/项目".into()))
+        );
+        assert_eq!(
+            normalize_hook_path("file:///C:/项目/界面"),
+            Some(("C:/项目/界面".into(), "c:/项目/界面".into()))
+        );
+
+        // Traversal & relative paths remain rejected
+        assert_eq!(normalize_hook_path("C:/项目/../越界"), None);
+        assert_eq!(
+            normalize_hook_path("file:///home/%E8%AE%BE%E8%AE%A1/../../etc/passwd"),
+            None
+        );
+        assert_eq!(normalize_hook_path("项目/界面"), None);
+    }
+
+    #[test]
+    fn resolve_manual_hook_scope_preserves_auth_for_chinese_paths_and_uris() {
+        let snap = snapshot_with_roots(&["/workspace/project", "C:/授权/仓库"]);
+
+        // Authorized Chinese path via raw path and percent-escaped file URI both bind cleanly
+        for raw in [
+            "C:/授权/仓库/子目录",
+            "file:///C:/%E6%8E%88%E6%9D%83/%E4%BB%93%E5%BA%93/%E5%AD%90%E7%9B%AE%E5%BD%95",
+        ] {
+            let native = HookNativeMeta {
+                cwd: Some(raw.into()),
+                ..Default::default()
+            };
+            match resolve_manual_hook_scope(&snap, "codex", &native) {
+                ManualScopeResolution::Bound { work_dir, .. } => {
+                    assert_eq!(work_dir, "C:/授权/仓库/子目录");
+                }
+                _ => panic!("expected Bound for {raw}"),
+            }
+        }
+
+        // Unauthorized Chinese Windows/Unix paths & escaped file URIs ignore cleanly without panic
+        for raw in [
+            "C:/项目/界面",
+            "/home/设计/项目",
+            "file:///C:/%E9%A1%B9%E7%9B%AE/%E7%95%8C%E9%9D%A2",
+            "file:///home/%E8%AE%BE%E8%AE%A1/%E9%A1%B9%E7%9B%AE",
+        ] {
+            let native = HookNativeMeta {
+                cwd: Some(raw.into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_manual_hook_scope(&snap, "codex", &native),
+                    ManualScopeResolution::Unauthorized
+                ),
+                "expected Unauthorized for {raw}"
+            );
+        }
+    }
 }

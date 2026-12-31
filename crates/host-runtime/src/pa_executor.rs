@@ -5,6 +5,12 @@
 //! and Tauri desktop.
 
 mod antigravity;
+mod cli_exec;
+mod cli_parse;
+mod cli_protocol;
+pub(crate) mod cli_resolve;
+#[cfg(test)]
+mod cli_tests;
 mod format;
 mod store;
 
@@ -387,6 +393,7 @@ impl HostRuntime {
         match method {
             "pa_get_capabilities" => {
                 let settings = self.store.personal_agent_settings(&ctx.scope)?;
+                self.refresh_cli_probe_cache(&settings).await;
                 let mut payload =
                     settings.capabilities_payload(&ctx.scope.host_id, &ctx.scope.account_user_id);
                 self.enrich_pa_capabilities(&settings, &mut payload);
@@ -805,6 +812,8 @@ impl HostRuntime {
                 "found": false,
                 "status": "not_found",
                 "stopped": false,
+                "cancel_state": "not_found",
+                "cancel_supported": false,
                 "task_id": task_id,
                 "operation_id": operation_id,
             })),
@@ -814,6 +823,8 @@ impl HostRuntime {
                 "status": row.status,
                 "stopped": row.status == "canceled",
                 "already_terminal": true,
+                "cancel_state": "already_terminal",
+                "cancel_supported": false,
                 "cancel_requested": row.cancel_requested,
                 "task_id": row.task_id,
                 "operation_id": row.operation_id,
@@ -832,6 +843,8 @@ impl HostRuntime {
                     "found": true,
                     "status": "canceled",
                     "stopped": true,
+                    "cancel_state": "canceled_immediately",
+                    "cancel_supported": true,
                     "cancel_requested": true,
                     "task_id": row.task_id,
                     "operation_id": row.operation_id,
@@ -839,18 +852,46 @@ impl HostRuntime {
             }
             PaCancelOutcome::CancelRequested(row) => {
                 let key = op_runtime_key(&ctx.scope, operation_id);
-                if let Some(cancel_tx) = self.running_pa_ops.lock().unwrap().get(&key).cloned() {
+                let running_tx = self.running_pa_ops.lock().unwrap().get(&key).cloned();
+                if let Some(cancel_tx) = running_tx {
                     let _ = cancel_tx.send(true);
+                    Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "status": row.status,
+                        "stopped": false,
+                        "cancel_state": "stopping",
+                        "cancel_supported": true,
+                        "cancel_requested": true,
+                        "task_id": row.task_id,
+                        "operation_id": row.operation_id,
+                    }))
+                } else if row.executor == "antigravity" {
+                    Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "status": row.status,
+                        "stopped": false,
+                        "cancel_state": "unsupported_by_native",
+                        "cancel_supported": false,
+                        "cancel_requested": true,
+                        "message": "Antigravity 桌面端不支持远程中止正在运行的会话，请在桌面端手动停止",
+                        "task_id": row.task_id,
+                        "operation_id": row.operation_id,
+                    }))
+                } else {
+                    Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "status": row.status,
+                        "stopped": false,
+                        "cancel_state": "stopping",
+                        "cancel_supported": true,
+                        "cancel_requested": true,
+                        "task_id": row.task_id,
+                        "operation_id": row.operation_id,
+                    }))
                 }
-                Ok(json!({
-                    "ok": true,
-                    "found": true,
-                    "status": row.status,
-                    "stopped": false,
-                    "cancel_requested": true,
-                    "task_id": row.task_id,
-                    "operation_id": row.operation_id,
-                }))
             }
         }
     }
@@ -858,6 +899,7 @@ impl HostRuntime {
     pub(crate) fn spawn_pa_op_execution(&self, scope: PersonalAgentScope, op: PaOperationRow) {
         let rt = self.clone();
         tokio::spawn(async move {
+            tokio::task::yield_now().await;
             rt.execute_pa_operation(scope, op.operation_id).await;
         });
     }
@@ -1197,6 +1239,9 @@ impl HostRuntime {
                 if op.executor == "antigravity" {
                     self.execute_antigravity_operation(&scope, &op, &req_val, &settings)
                         .await;
+                } else if cli_resolve::is_cli_harness(&op.executor) {
+                    self.execute_cli_harness_operation(&scope, &op, &req_val, &settings, cancel_rx)
+                        .await;
                 } else {
                     let summary = format!(
                         "Harness 适配器（{}）尚未接入本机运行时，任务未启动",
@@ -1271,10 +1316,13 @@ impl HostRuntime {
                 "payload": norm.payload,
                 "occurred_at": ev.occurred_at,
             });
-            if out_tx.send(frame).await.is_err() {
-                break;
+            match tokio::time::timeout(std::time::Duration::from_secs(2), out_tx.send(frame)).await
+            {
+                Ok(Ok(())) => {
+                    let _ = self.store.pa_mark_outbox_sent(&ev.event_id);
+                }
+                _ => break,
             }
-            let _ = self.store.pa_mark_outbox_sent(&ev.event_id);
         }
     }
 
@@ -1362,6 +1410,17 @@ impl HostRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let suffix = format!("|{operation_id}");
+        if self
+            .running_pa_ops
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.ends_with(&suffix))
+        {
+            // An active local CLI/tool execution owns its own finalization and attachment cleanup.
+            return;
+        }
         let _ = self.store.pa_settle_operation_from_server(
             &auth.server_url,
             cur_hid,
@@ -1441,10 +1500,22 @@ mod tests {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("host-data");
         let sandbox = dir.path().join("sandbox");
+        let empty_home = dir.path().join("home");
+        let empty_cli_bin = dir.path().join("cli-bin");
         std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&empty_home).unwrap();
+        std::fs::create_dir_all(&empty_cli_bin).unwrap();
         std::fs::write(sandbox.join("hello.txt"), "one\ntwo\nthree").unwrap();
 
-        let rt = HostRuntime::with_data_dir(data_dir, HostRuntimeOptions::default()).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            data_dir,
+            HostRuntimeOptions {
+                home_dir_override: Some(empty_home),
+                cli_search_paths_override: Some(vec![empty_cli_bin]),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
         let auth = HostAuthStore {
             server_url: "http://127.0.0.1:3000".into(),
             host_id: Some("host-pa-exec".into()),
@@ -1593,7 +1664,9 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // Enabled but unimplemented Harness preserves not_started reason; disabled harness rejected.
+        // Enabled CLI Harness without installed binary in isolated PATH fails with not_started;
+        // non-git sandbox triggers codex_untrusted_directory or cli_not_installed cleanly without real CLI.
+        std::fs::create_dir_all(sandbox.join(".git")).unwrap();
         let h_task = Uuid::new_v4().to_string();
         let h_op = Uuid::new_v4().to_string();
         let h_rcpt = rt
@@ -1630,7 +1703,7 @@ mod tests {
             &["failed"],
         )
         .await;
-        assert_eq!(h_status["error_code"], "harness_adapter_unavailable");
+        assert_eq!(h_status["error_code"], "cli_not_installed");
         assert_eq!(h_status["result"]["not_started"], true);
 
         let dis_err = rt

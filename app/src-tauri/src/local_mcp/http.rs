@@ -600,11 +600,19 @@ fn extract_native_meta(body: &Value) -> NativeMeta {
     };
     NativeMeta {
         root_conversation_id: pick_str(&["rootConversationId", "root_conversation_id"]),
-        conversation_id: pick_str(&["conversationId", "conversation_id"]),
+        conversation_id: pick_str(&[
+            "conversationId",
+            "conversation_id",
+            "session_id",
+            "sessionId",
+            "thread_id",
+            "threadId",
+            "thread-id",
+        ]),
         project_id: pick_str(&["projectId", "project_id"]),
         workspace_paths: extract_workspace_paths(body),
         cwd: bounded_str(&body["cwd"], MAX_NATIVE_PATH_CHARS),
-        turn_id: pick_id(&["turnId", "turn_id"]),
+        turn_id: pick_id(&["turnId", "turn_id", "turn-id"]),
         event_id: pick_id(&["eventId", "event_id"]),
         approval_id: pick_id(&[
             "approvalId",
@@ -665,6 +673,7 @@ fn hook_notification(
     let raw_text = [
         "content",
         "last_assistant_message",
+        "last-assistant-message",
         "lastAssistantMessage",
         "message",
         "reason",
@@ -746,6 +755,7 @@ async fn hook(
         && [
             "content",
             "last_assistant_message",
+            "last-assistant-message",
             "lastAssistantMessage",
             "message",
             "reason",

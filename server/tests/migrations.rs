@@ -2708,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65]
+        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66]
     );
 
     // 1) 空库直接使用候选版本迁移。

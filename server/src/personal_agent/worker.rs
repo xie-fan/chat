@@ -73,6 +73,7 @@ pub struct ClaimAgentView {
     pub dm_id: Uuid,
     pub display_name: String,
     pub persona: String,
+    pub default_harness: String,
     pub history_version: i64,
     pub last_history_seq: i64,
     pub compacted_through_seq: i64,
@@ -178,6 +179,7 @@ pub struct ContextResp {
     pub dm_id: Uuid,
     pub display_name: String,
     pub persona: String,
+    pub default_harness: String,
     pub history_version: i64,
     pub last_history_seq: i64,
     pub compacted_through_seq: i64,
@@ -687,6 +689,7 @@ struct LockedAgentRow {
     enabled: bool,
     display_name: String,
     persona: String,
+    default_harness: String,
     primary_model_id: Option<Uuid>,
     summary_model_id: Option<Uuid>,
     stt_model_id: Option<Uuid>,
@@ -737,6 +740,7 @@ async fn try_claim_owner(
 
     let Some(pa) = sqlx::query_as::<_, LockedAgentRow>(
         "SELECT pa.agent_user_id, pa.enabled, au.display_name, pa.persona,
+                pa.default_harness,
                 pa.primary_model_id, pa.summary_model_id, pa.stt_model_id,
                 pa.history_version, pa.last_history_seq, pa.compacted_through_seq,
                 (ou.disabled_at IS NOT NULL) AS owner_disabled,
@@ -969,6 +973,7 @@ async fn try_claim_owner(
             dm_id,
             display_name: pa.display_name,
             persona: pa.persona,
+            default_harness: pa.default_harness,
             history_version: pa.history_version,
             last_history_seq: pa.last_history_seq,
             compacted_through_seq: pa.compacted_through_seq,
@@ -1238,16 +1243,17 @@ pub(crate) async fn get_context(
     q: ContextQuery,
 ) -> AppResult<ContextResp> {
     let ctx = verify_active_lease(st, input_id, lease_token).await?;
-    let (display_name, persona, history_version, last_history_seq, compacted_through_seq, checkpoint): (
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        Option<Value>,
-    ) = sqlx::query_as(
-        "SELECT au.display_name, pa.persona, pa.history_version, pa.last_history_seq,
-                pa.compacted_through_seq, pa.compaction_checkpoint
+    let (
+        display_name,
+        persona,
+        default_harness,
+        history_version,
+        last_history_seq,
+        compacted_through_seq,
+        checkpoint,
+    ): (String, String, String, i64, i64, i64, Option<Value>) = sqlx::query_as(
+        "SELECT au.display_name, pa.persona, pa.default_harness, pa.history_version,
+                pa.last_history_seq, pa.compacted_through_seq, pa.compaction_checkpoint
            FROM personal_agents pa
            JOIN users au ON au.id = pa.agent_user_id
           WHERE pa.owner_id = $1",
@@ -1290,6 +1296,7 @@ pub(crate) async fn get_context(
         dm_id: ctx.dm_id,
         display_name,
         persona,
+        default_harness,
         history_version,
         last_history_seq,
         compacted_through_seq,

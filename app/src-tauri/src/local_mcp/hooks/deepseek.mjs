@@ -8,8 +8,13 @@ function readConfig(signal) {
   return fs.readFile(__CHAT_CONFIG__, { encoding: "utf8", signal });
 }
 
+function sessionId(session) {
+  const id = session?.id ?? session?.header?.id;
+  return typeof id === "string" && id.trim() ? id.trim() : undefined;
+}
+
 function sessionKey(session) {
-  return session?.id ?? session?.header?.id ?? session;
+  return sessionId(session) ?? session;
 }
 
 function internalTurn(turn) {
@@ -58,6 +63,8 @@ export function apply(ctx) {
             ["aborted", "interrupted", "forked"].includes(reason?.kind)) return;
         void notify("DeepSeek Harness", "done", {
           cwd: cwd(session),
+          session_id: sessionId(session),
+          turn_id: event.data?.turnId ?? event.data?.turn_id,
           last_assistant_message: turn.texts.at(-1), reason,
           error: reason?.kind === "error" ? reason.error?.message || reason.error?.code : undefined,
           hook_event_name: "turn/end",
@@ -73,7 +80,7 @@ export function apply(ctx) {
     const session = request?.agent?.session;
     if (!isSubagent(session) && !internalTurn(turns.get(sessionKey(session)))) {
       void notify("DeepSeek Harness", "approval", {
-        cwd: cwd(session), tool_name: request?.toolName,
+        cwd: cwd(session), session_id: sessionId(session), tool_name: request?.toolName,
         reason: request?.reason, hook_event_name: "approval/request",
       });
     }

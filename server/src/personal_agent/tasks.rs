@@ -367,6 +367,7 @@ pub(crate) struct EventRow {
 pub(crate) struct SnapshotRow {
     pub(crate) local_tools_enabled: bool,
     pub(crate) approval_mode: String,
+    pub(crate) default_harness: String,
     pub(crate) harnesses_json: Value,
     pub(crate) projects_json: Value,
     pub(crate) capabilities_json: Value,
@@ -376,6 +377,7 @@ pub(crate) struct SnapshotRow {
 struct LeaseOperateRow {
     #[sqlx(flatten)]
     lease: LeaseRow,
+    default_harness: String,
     source_kind: String,
     source_key: Option<String>,
     message_id: Option<Uuid>,
@@ -553,12 +555,12 @@ async fn validate_attachments_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     attachment_ids: &[Uuid],
-) -> AppResult<()> {
+) -> AppResult<super::harness_select::AttachmentHints> {
     if attachment_ids.is_empty() {
-        return Ok(());
+        return Ok(super::harness_select::AttachmentHints::default());
     }
-    let rows = sqlx::query_as::<_, (Uuid, i64)>(
-        "SELECT a.id, a.size
+    let rows = sqlx::query_as::<_, (Uuid, i64, String)>(
+        "SELECT a.id, a.size, a.mime
            FROM attachments a
            JOIN memberships m ON m.conversation_id = a.conv_id AND m.user_id = $2
           WHERE a.id = ANY($1)
@@ -589,9 +591,13 @@ async fn validate_attachments_in_tx(
 
     let max_single = (st.cfg.upload_max_bytes as i64).max(25 * 1024 * 1024);
     let mut total_size: i64 = 0;
-    for (_, size) in rows {
+    let mut has_image = false;
+    for (_, size, mime) in rows {
         if size < 0 || size > max_single {
             return Err(AppError::bad_request("attachment exceeds size limit"));
+        }
+        if mime.trim().to_ascii_lowercase().starts_with("image/") {
+            has_image = true;
         }
         total_size = total_size.saturating_add(size);
     }
@@ -600,7 +606,10 @@ async fn validate_attachments_in_tx(
             "total attachment size exceeds 100 MB limit",
         ));
     }
-    Ok(())
+    Ok(super::harness_select::AttachmentHints {
+        has_any: true,
+        has_image,
+    })
 }
 
 async fn load_visible_attachments_map<'e, E>(
@@ -851,7 +860,8 @@ pub(crate) async fn load_owner_snapshot_in_tx(
     owner_id: Uuid,
 ) -> AppResult<SnapshotRow> {
     let row = sqlx::query_as::<_, SnapshotRow>(
-        "SELECT local_tools_enabled, approval_mode, harnesses_json, projects_json, capabilities_json
+        "SELECT local_tools_enabled, approval_mode, default_harness,
+                harnesses_json, projects_json, capabilities_json
            FROM agent_host_snapshots
           WHERE host_id = $1 AND user_id = $2",
     )
@@ -863,6 +873,7 @@ pub(crate) async fn load_owner_snapshot_in_tx(
     Ok(row.unwrap_or(SnapshotRow {
         local_tools_enabled: false,
         approval_mode: "auto_read".to_string(),
+        default_harness: "auto".to_string(),
         harnesses_json: json!([]),
         projects_json: json!([]),
         capabilities_json: json!({}),
@@ -879,6 +890,7 @@ pub(crate) fn harness_enabled_in_snapshot(harnesses: &Value, executor: &str) -> 
 }
 
 struct ResolvedHarnessTarget {
+    project: Option<SnapshotProject>,
     project_id: Option<String>,
     project_name: Option<String>,
     native_project_id: Option<String>,
@@ -886,12 +898,13 @@ struct ResolvedHarnessTarget {
 }
 
 #[derive(Clone)]
-struct SnapshotProject {
-    id: String,
-    name: String,
-    directories: Vec<String>,
-    native_harness: Option<String>,
-    native_project_id: Option<String>,
+pub(crate) struct SnapshotProject {
+    pub id: String,
+    pub name: String,
+    pub directories: Vec<String>,
+    pub native_harness: Option<String>,
+    pub native_project_id: Option<String>,
+    pub preferred_harness: Option<String>,
 }
 
 fn parse_snapshot_projects(projects_json: &Value) -> Vec<SnapshotProject> {
@@ -936,12 +949,19 @@ fn parse_snapshot_projects(projects_json: &Value) -> Vec<SnapshotProject> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let preferred_harness = p
+            .get("preferred_harness")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         out.push(SnapshotProject {
             id,
             name,
             directories,
             native_harness,
             native_project_id,
+            preferred_harness,
         });
     }
     out
@@ -949,7 +969,7 @@ fn parse_snapshot_projects(projects_json: &Value) -> Vec<SnapshotProject> {
 
 fn resolve_harness_target(
     snapshot: &SnapshotRow,
-    executor: &str,
+    explicit_executor: Option<&str>,
     req_project_id: Option<&str>,
     req_work_dir: Option<&str>,
 ) -> AppResult<ResolvedHarnessTarget> {
@@ -962,9 +982,11 @@ fn resolve_harness_target(
             .filter(|p| p.id == pid || p.native_project_id.as_deref() == Some(pid))
             .collect();
         if matches.len() > 1 {
-            matches.retain(|p| {
-                p.native_harness.is_none() || p.native_harness.as_deref() == Some(executor)
-            });
+            if let Some(ex) = explicit_executor {
+                matches.retain(|p| {
+                    p.native_harness.is_none() || p.native_harness.as_deref() == Some(ex)
+                });
+            }
         }
         if matches.is_empty() {
             return Err(AppError::coded(
@@ -988,15 +1010,12 @@ fn resolve_harness_target(
             ));
         }
         let proj = matches[0];
-        if let Some(ref nh) = proj.native_harness {
-            if nh != executor {
+        if let (Some(ex), Some(ref nh)) = (explicit_executor, &proj.native_harness) {
+            if nh != ex {
                 return Err(AppError::coded(
                     StatusCode::BAD_REQUEST,
                     "harness_project_mismatch",
-                    format!(
-                        "项目 {} 属于原生入口 {}，不能与 {} 混用",
-                        proj.name, nh, executor
-                    ),
+                    format!("项目 {} 属于原生入口 {}，不能与 {} 混用", proj.name, nh, ex),
                 ));
             }
         }
@@ -1020,6 +1039,7 @@ fn resolve_harness_target(
                 .unwrap_or_default(),
         };
         return Ok(ResolvedHarnessTarget {
+            project: Some(proj.clone()),
             project_id: (!proj.id.is_empty()).then(|| proj.id.clone()),
             project_name: (!proj.name.is_empty()).then(|| proj.name.clone()),
             native_project_id: proj.native_project_id.clone(),
@@ -1042,8 +1062,11 @@ fn resolve_harness_target(
     let matching_projects: Vec<&SnapshotProject> = projects
         .iter()
         .filter(|p| {
-            (p.native_harness.is_none() || p.native_harness.as_deref() == Some(executor))
-                && path_within_any_root(&wd_key, &p.directories)
+            let harness_ok = match explicit_executor {
+                Some(ex) => p.native_harness.is_none() || p.native_harness.as_deref() == Some(ex),
+                None => true,
+            };
+            harness_ok && path_within_any_root(&wd_key, &p.directories)
         })
         .collect();
 
@@ -1066,6 +1089,7 @@ fn resolve_harness_target(
     }
     if let Some(proj) = matching_projects.first() {
         return Ok(ResolvedHarnessTarget {
+            project: Some((*proj).clone()),
             project_id: (!proj.id.is_empty()).then(|| proj.id.clone()),
             project_name: (!proj.name.is_empty()).then(|| proj.name.clone()),
             native_project_id: proj.native_project_id.clone(),
@@ -1075,6 +1099,7 @@ fn resolve_harness_target(
 
     if path_within_any_root(&wd_key, &allowed_roots) {
         return Ok(ResolvedHarnessTarget {
+            project: None,
             project_id: None,
             project_name: None,
             native_project_id: None,
@@ -1101,6 +1126,7 @@ pub(crate) fn validate_local_tool_request(
     snapshot: &SnapshotRow,
     executor: &str,
     raw_args: Option<Value>,
+    strict_new_limits: bool,
 ) -> AppResult<ValidatedLocalTool> {
     if !snapshot.local_tools_enabled {
         return Err(AppError::coded(
@@ -1158,17 +1184,23 @@ pub(crate) fn validate_local_tool_request(
             check_direct_path_allowed(&key, &authorized_roots)?;
             clean.insert("path".into(), json!(display));
             if let Some(v) = obj.get("max_depth") {
+                let limit = if strict_new_limits { 4 } else { 10 };
                 let n = v
                     .as_i64()
-                    .filter(|&n| (1..=10).contains(&n))
-                    .ok_or_else(|| AppError::bad_request("max_depth must be 1..=10"))?;
+                    .filter(|&n| (1..=limit).contains(&n))
+                    .ok_or_else(|| {
+                        AppError::bad_request(format!("max_depth must be 1..={limit}"))
+                    })?;
                 clean.insert("max_depth".into(), json!(n));
             }
             if let Some(v) = obj.get("max_entries") {
+                let limit = if strict_new_limits { 300 } else { 500 };
                 let n = v
                     .as_i64()
-                    .filter(|&n| (1..=500).contains(&n))
-                    .ok_or_else(|| AppError::bad_request("max_entries must be 1..=500"))?;
+                    .filter(|&n| (1..=limit).contains(&n))
+                    .ok_or_else(|| {
+                        AppError::bad_request(format!("max_entries must be 1..={limit}"))
+                    })?;
                 clean.insert("max_entries".into(), json!(n));
             }
             let instr = format!("list_dir {display}");
@@ -1508,7 +1540,7 @@ pub(crate) async fn operate_task_for_lease(
         "SELECT i.id AS input_id, i.owner_id, pa.agent_user_id, pa.dm_id,
                 pa.enabled, (ou.disabled_at IS NOT NULL) AS owner_disabled,
                 (au.disabled_at IS NOT NULL) AS agent_disabled,
-                pa.history_version,
+                pa.history_version, pa.default_harness,
                 i.status, i.claim_token_hash, i.claim_instance_id,
                 i.claim_restore_epoch, i.claim_history_version,
                 (i.lease_expires_at IS NOT NULL AND i.lease_expires_at > now()) AS lease_live,
@@ -1575,6 +1607,7 @@ pub(crate) async fn operate_task_for_lease(
                 dm_id,
                 input_id,
                 source_message_id,
+                &row.default_harness,
                 &req,
                 &dedup_atts,
                 &request_hash,
@@ -1639,6 +1672,7 @@ async fn apply_create_in_tx(
     dm_id: Uuid,
     input_id: Uuid,
     source_message_id: Option<Uuid>,
+    owner_default_harness: &str,
     req: &OperateTaskReq,
     dedup_atts: &[Uuid],
     request_hash: &str,
@@ -1667,18 +1701,14 @@ async fn apply_create_in_tx(
     let host_id = req
         .host_id
         .ok_or_else(|| AppError::bad_request("create requires host_id"))?;
-    let executor = req
-        .executor
-        .as_deref()
-        .map(str::trim)
-        .ok_or_else(|| AppError::bad_request("create requires executor"))?;
 
     let (_role, host_name, _grants_version) =
         devices::require_paired_host_operator_in_tx(tx, owner_id, host_id).await?;
     let snapshot = load_owner_snapshot_in_tx(tx, host_id, owner_id).await?;
-    validate_attachments_in_tx(st, tx, owner_id, dedup_atts).await?;
+    let att_hints = validate_attachments_in_tx(st, tx, owner_id, dedup_atts).await?;
 
     let (
+        resolved_executor,
         tool_name,
         project_id,
         project_name,
@@ -1690,28 +1720,35 @@ async fn apply_create_in_tx(
         approval_required,
     ) = match task_kind {
         "harness" => {
-            if !HARNESS_EXECUTORS.contains(&executor) {
-                return Err(AppError::bad_request(format!(
-                    "unsupported harness executor: {executor}"
-                )));
-            }
             if req.tool_args.is_some() {
                 return Err(AppError::bad_request(
                     "harness task must not supply local tool_args",
                 ));
             }
-            if !harness_enabled_in_snapshot(&snapshot.harnesses_json, executor) {
-                return Err(AppError::coded(
-                    StatusCode::FORBIDDEN,
-                    "harness_disabled",
-                    format!("目标宿主未接入或未开启 Harness：{executor}"),
-                ));
+            let explicit_executor = req
+                .executor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "auto");
+            if let Some(ex) = explicit_executor {
+                if !HARNESS_EXECUTORS.contains(&ex) {
+                    return Err(AppError::bad_request(format!(
+                        "unsupported harness executor: {ex}"
+                    )));
+                }
             }
             let target = resolve_harness_target(
                 &snapshot,
-                executor,
+                explicit_executor,
                 req.project_id.as_deref(),
                 req.work_dir.as_deref(),
+            )?;
+            let selected = super::harness_select::select_harness_for_new_task(
+                explicit_executor,
+                target.project.as_ref(),
+                &snapshot,
+                owner_default_harness,
+                att_hints,
             )?;
             let instr = normalize_instruction(
                 req.instruction.as_deref(),
@@ -1722,7 +1759,11 @@ async fn apply_create_in_tx(
             if req.verbatim {
                 params.insert("verbatim".into(), json!(true));
             }
+            if selected.source != "explicit" {
+                params.insert("harness_selection_source".into(), json!(selected.source));
+            }
             (
+                selected.executor,
                 "harness_create",
                 target.project_id,
                 target.project_name,
@@ -1735,6 +1776,12 @@ async fn apply_create_in_tx(
             )
         }
         "local_tool" => {
+            let executor = req
+                .executor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::bad_request("create requires executor"))?;
             if !LOCAL_TOOL_EXECUTORS.contains(&executor) {
                 return Err(AppError::bad_request(format!(
                     "unsupported local_tool executor: {executor}"
@@ -1746,7 +1793,7 @@ async fn apply_create_in_tx(
                 ));
             }
             let validated =
-                validate_local_tool_request(&snapshot, executor, req.tool_args.clone())?;
+                validate_local_tool_request(&snapshot, executor, req.tool_args.clone(), true)?;
             let instr = match req.instruction.as_deref() {
                 Some(raw) if !raw.trim().is_empty() => {
                     normalize_instruction(Some(raw), req.verbatim, "instruction is required")?
@@ -1754,6 +1801,7 @@ async fn apply_create_in_tx(
                 _ => validated.default_instruction,
             };
             (
+                executor.to_string(),
                 executor,
                 None,
                 None,
@@ -1790,7 +1838,7 @@ async fn apply_create_in_tx(
     .bind(host_id)
     .bind(&host_name)
     .bind(task_kind)
-    .bind(executor)
+    .bind(&resolved_executor)
     .bind(&project_id)
     .bind(&project_name)
     .bind(&native_project_id)
@@ -2624,7 +2672,7 @@ pub(crate) async fn reconcile_operation_for_lease(
         "SELECT i.id AS input_id, i.owner_id, pa.agent_user_id, pa.dm_id,
                 pa.enabled, (ou.disabled_at IS NOT NULL) AS owner_disabled,
                 (au.disabled_at IS NOT NULL) AS agent_disabled,
-                pa.history_version,
+                pa.history_version, pa.default_harness,
                 i.status, i.claim_token_hash, i.claim_instance_id,
                 i.claim_restore_epoch, i.claim_history_version,
                 (i.lease_expires_at IS NOT NULL AND i.lease_expires_at > now()) AS lease_live,
@@ -2764,6 +2812,7 @@ pub(crate) async fn reconcile_operation_for_lease(
                     &snapshot,
                     &executor,
                     Some(ops[idx].params_json.clone()),
+                    false,
                 )?;
                 validated.approval_required
                     && ops[idx].approval_status.as_deref() != Some("approved")
@@ -2969,6 +3018,9 @@ pub(crate) async fn get_task_for_owner(
     task_id: Uuid,
 ) -> AppResult<TaskView> {
     let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
     let view = load_task_view_in_tx(st, &mut tx, owner_id, task_id).await?;
     tx.commit().await?;
     Ok(view)
@@ -2991,6 +3043,9 @@ pub(crate) async fn list_tasks_for_owner(
     }
 
     let mut tx = st.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
     let task_ids: Vec<Uuid> = if let Some(msg_id) = q.message_id {
         let links = lookup_message_task_links_in_tx(&mut tx, owner_id, &[msg_id]).await?;
         let mut seen = HashSet::new();

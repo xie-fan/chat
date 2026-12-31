@@ -75,8 +75,12 @@ pub struct HostRuntimeOptions {
     /// When true (desktop app mode), do not auto-load global `host-auth.json` on boot;
     /// credentials activate only for the logged-in desktop account.
     pub desktop_account_scoped: bool,
-    /// Optional isolated home directory override (used for controlled Sidecar testing/isolation).
+    /// Optional isolated home directory override (used for controlled Sidecar/CLI testing/isolation).
     pub home_dir_override: Option<PathBuf>,
+    /// Optional isolated CLI binary search path override (for deterministic CLI testing without touching OS PATH).
+    pub cli_search_paths_override: Option<Vec<PathBuf>>,
+    /// Per-turn execution timeout for local CLI Harness adapters (default 600s to allow slow cold starts).
+    pub cli_timeout: Duration,
 }
 
 impl Default for HostRuntimeOptions {
@@ -87,6 +91,8 @@ impl Default for HostRuntimeOptions {
             grace: Duration::from_secs(5),
             desktop_account_scoped: false,
             home_dir_override: None,
+            cli_search_paths_override: None,
+            cli_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -109,6 +115,8 @@ pub struct HostRuntime {
     live_out_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
     bg_started: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub(crate) running_pa_ops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pa_session_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    cli_probe_cache: Arc<crate::pa_executor::cli_resolve::CliProbeCache>,
     sidecar_bridge: Arc<AntigravitySidecarBridge>,
 }
 
@@ -161,6 +169,8 @@ impl HostRuntime {
             live_out_tx: Arc::new(Mutex::new(None)),
             bg_started: Arc::new(Mutex::new(None)),
             running_pa_ops: Arc::new(Mutex::new(HashMap::new())),
+            pa_session_locks: Arc::new(Mutex::new(HashMap::new())),
+            cli_probe_cache: Arc::new(crate::pa_executor::cli_resolve::CliProbeCache::default()),
             sidecar_bridge,
         })
     }
@@ -170,6 +180,73 @@ impl HostRuntime {
             .home_dir_override
             .clone()
             .or_else(::dirs::home_dir)
+    }
+
+    pub(crate) fn cli_search_paths_override(&self) -> Option<&[PathBuf]> {
+        self._options.cli_search_paths_override.as_deref()
+    }
+
+    pub(crate) fn home_dir_override_ref(&self) -> Option<&std::path::Path> {
+        self._options.home_dir_override.as_deref()
+    }
+
+    pub(crate) fn cli_execution_timeout(&self) -> Duration {
+        self._options.cli_timeout
+    }
+
+    pub(crate) fn acquire_pa_session_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.pa_session_locks.lock().unwrap();
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn refresh_cli_probe_cache(&self, settings: &PersonalAgentLocalSettings) -> bool {
+        use crate::pa_executor::cli_resolve::{is_cli_harness, probe_cli_status};
+        let mut forbidden = settings.authorized_roots();
+        forbidden.push(self.data_dir.clone());
+        let enabled_clis: Vec<String> = settings
+            .harnesses
+            .iter()
+            .filter(|h| h.enabled && is_cli_harness(&h.id))
+            .map(|h| h.id.clone())
+            .collect();
+        if enabled_clis.is_empty() {
+            return false;
+        }
+        let futs: Vec<_> = enabled_clis
+            .into_iter()
+            .map(|id| {
+                let cache = self.cli_probe_cache.clone();
+                let search_override = self._options.cli_search_paths_override.clone();
+                let home_override = self._options.home_dir_override.clone();
+                let forbidden_dirs = forbidden.clone();
+                async move {
+                    let before = cache.get_any(&id);
+                    let after = probe_cli_status(
+                        &id,
+                        &cache,
+                        search_override.as_deref(),
+                        &forbidden_dirs,
+                        home_override.as_deref(),
+                    )
+                    .await;
+                    before.as_ref().map(|b| {
+                        (b.installed, b.available, b.version.as_deref(), b.unavailable_code.as_deref())
+                    }) != Some((
+                        after.installed,
+                        after.available,
+                        after.version.as_deref(),
+                        after.unavailable_code.as_deref(),
+                    ))
+                }
+            })
+            .collect();
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .any(|changed| changed)
     }
 
     pub fn sidecar_bridge(&self) -> &Arc<AntigravitySidecarBridge> {
@@ -236,7 +313,7 @@ impl HostRuntime {
         Ok(status)
     }
 
-    fn push_live_capabilities_refresh(&self) {
+    pub fn push_live_capabilities_refresh(&self) {
         let Some(auth) = self.current_auth() else {
             return;
         };
@@ -248,46 +325,127 @@ impl HostRuntime {
         }
     }
 
-    pub(crate) fn enrich_pa_capabilities(
+    pub fn enrich_pa_capabilities(
         &self,
         settings: &PersonalAgentLocalSettings,
         payload: &mut Value,
     ) {
+        use crate::pa_executor::cli_resolve::{
+            cli_capabilities, is_cli_harness, resolve_cli_program, CliProbeSnapshot,
+        };
+
         let ag_enabled = settings
             .harnesses
             .iter()
             .find(|h| h.id == "antigravity")
             .map(|h| h.enabled);
-        let Ok(st) = self.antigravity_sidecar_status(None, ag_enabled) else {
-            return;
-        };
-        if let Some(caps) = payload.get_mut("capabilities").and_then(Value::as_object_mut) {
-            caps.insert(
-                "antigravity_sidecar".into(),
-                json!({
-                    "sidecar_id": st.sidecar_id,
-                    "detected": st.detected,
-                    "install_status": st.install_status,
-                    "bridge_running": st.bridge_running,
-                    "connected": st.connected,
-                    "agentapi_available": st.agentapi_available,
-                    "agentapi_error": st.agentapi_error,
-                    "supports_continue": st.supports_continue,
-                    "supports_create_in_existing_project": false,
-                }),
-            );
+        let ag_status = self.antigravity_sidecar_status(None, ag_enabled).ok();
+        if let Some(ref st) = ag_status {
+            if let Some(caps) = payload.get_mut("capabilities").and_then(Value::as_object_mut) {
+                caps.insert(
+                    "antigravity_sidecar".into(),
+                    json!({
+                        "sidecar_id": st.sidecar_id,
+                        "detected": st.detected,
+                        "install_status": st.install_status,
+                        "bridge_running": st.bridge_running,
+                        "connected": st.connected,
+                        "agentapi_available": st.agentapi_available,
+                        "agentapi_error": st.agentapi_error,
+                        "supports_continue": st.supports_continue,
+                        "supports_create_in_existing_project": false,
+                    }),
+                );
+            }
         }
+
+        let mut forbidden = settings.authorized_roots();
+        forbidden.push(self.data_dir.clone());
+        let mut cli_summary = serde_json::Map::new();
+
         if let Some(arr) = payload.get_mut("harnesses").and_then(Value::as_array_mut) {
             for h in arr {
-                if h.get("id").and_then(Value::as_str) == Some("antigravity") {
-                    let mut caps = vec!["continue_only".to_string()];
-                    if st.supports_continue {
-                        caps.push("continue_session".to_string());
+                let id = h
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let enabled = h.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                if id == "antigravity" {
+                    if let Some(ref st) = ag_status {
+                        let mut caps = vec!["continue_only".to_string()];
+                        if st.supports_continue {
+                            caps.push("continue_session".to_string());
+                        }
+                        if let Some(obj) = h.as_object_mut() {
+                            obj.insert("capabilities".into(), json!(caps));
+                            obj.insert("installed".into(), json!(st.detected));
+                            obj.insert("available".into(), json!(st.supports_continue));
+                            obj.insert("supports_create".into(), json!(false));
+                            if !st.supports_continue {
+                                obj.insert("unavailable_code".into(), json!("antigravity_sidecar_unavailable"));
+                                if let Some(ref err) = st.agentapi_error {
+                                    obj.insert("unavailable_reason".into(), json!(err));
+                                }
+                            }
+                        }
                     }
+                } else if is_cli_harness(&id) {
+                    let caps = cli_capabilities(&id);
                     if let Some(obj) = h.as_object_mut() {
                         obj.insert("capabilities".into(), json!(caps));
+                        obj.insert("supports_create".into(), json!(true));
+                        if enabled {
+                            let snap = self.cli_probe_cache.get_any(&id).unwrap_or_else(|| {
+                                match resolve_cli_program(
+                                    &id,
+                                    self.cli_search_paths_override(),
+                                    &forbidden,
+                                ) {
+                                    Ok(r) => CliProbeSnapshot {
+                                        installed: true,
+                                        available: true,
+                                        version: None,
+                                        mode: Some(r.mode.to_string()),
+                                        unavailable_code: None,
+                                        unavailable_reason: None,
+                                        verified_at: None,
+                                    },
+                                    Err(err) => CliProbeSnapshot {
+                                        installed: false,
+                                        available: false,
+                                        version: None,
+                                        mode: None,
+                                        unavailable_code: Some(err.code().to_string()),
+                                        unavailable_reason: Some(err.message().to_string()),
+                                        verified_at: None,
+                                    },
+                                }
+                            });
+                            obj.insert("installed".into(), json!(snap.installed));
+                            obj.insert("available".into(), json!(snap.available));
+                            if let Some(ref ver) = snap.version {
+                                obj.insert("version".into(), json!(ver));
+                            }
+                            if let Some(ref va) = snap.verified_at {
+                                obj.insert("verified_at".into(), json!(va));
+                            }
+                            if let Some(ref uc) = snap.unavailable_code {
+                                obj.insert("unavailable_code".into(), json!(uc));
+                            }
+                            if let Some(ref ur) = snap.unavailable_reason {
+                                obj.insert("unavailable_reason".into(), json!(ur));
+                            }
+                            cli_summary.insert(id, json!(snap));
+                        }
                     }
                 }
+            }
+        }
+
+        if !cli_summary.is_empty() {
+            if let Some(caps) = payload.get_mut("capabilities").and_then(Value::as_object_mut) {
+                caps.insert("cli_harnesses".into(), Value::Object(cli_summary));
             }
         }
     }
@@ -702,6 +860,7 @@ impl HostRuntime {
     pub fn unpair(&self) -> Result<(), String> {
         self.account_epoch.fetch_add(1, Ordering::SeqCst);
         self.stop_ws_only();
+        self.cli_probe_cache.clear();
         let _ = self.store.clear_grant_cache();
         let active = self.active_account();
         if let Some(ref acc) = active {
@@ -778,6 +937,21 @@ impl HostRuntime {
     ) -> Result<PersonalAgentLocalSettings, String> {
         let saved = self.store.update_personal_agent_settings(scope, patch)?;
         self.push_personal_agent_sync(scope, &saved);
+        if self.live_out_tx.lock().unwrap().is_some()
+            && tokio::runtime::Handle::try_current().is_ok()
+            && saved
+                .harnesses
+                .iter()
+                .any(|h| h.enabled && crate::pa_executor::cli_resolve::is_cli_harness(&h.id))
+        {
+            let rt = self.clone();
+            let saved_clone = saved.clone();
+            tokio::spawn(async move {
+                if rt.refresh_cli_probe_cache(&saved_clone).await {
+                    rt.push_live_capabilities_refresh();
+                }
+            });
+        }
         Ok(saved)
     }
 
@@ -886,6 +1060,7 @@ impl HostRuntime {
 
     pub async fn shutdown_all(&self) {
         self.stop_ws_only();
+        self.cli_probe_cache.clear();
         self.sidecar_bridge.stop();
         if let Some(tx) = self.bg_started.lock().unwrap().take() {
             let _ = tx.send(true);
@@ -1439,6 +1614,40 @@ impl HostRuntime {
                 self.install_online_bridge(auth, out_tx);
                 if let Some(ref h) = hid {
                     self.push_all_personal_agent_syncs(&auth.server_url, h, out_tx);
+                    let rt_probe = self.clone();
+                    let srv_url = auth.server_url.clone();
+                    let hid_clone = h.clone();
+                    tokio::spawn(async move {
+                        let mut changed = false;
+                        if let Some(acc) = rt_probe.active_account() {
+                            if acc.server_url == normalize_server_url(&srv_url) {
+                                if let Ok(scope) =
+                                    PersonalAgentScope::new(&srv_url, &hid_clone, &acc.user_id)
+                                {
+                                    if let Ok(settings) =
+                                        rt_probe.store.personal_agent_settings(&scope)
+                                    {
+                                        changed |= rt_probe.refresh_cli_probe_cache(&settings).await;
+                                    }
+                                }
+                            }
+                        } else if let Ok(entries) = rt_probe
+                            .store
+                            .list_personal_agent_accounts_for_host(&srv_url, &hid_clone)
+                        {
+                            for (_uid, settings) in entries {
+                                changed |= rt_probe.refresh_cli_probe_cache(&settings).await;
+                            }
+                        }
+                        if changed
+                            && rt_probe.current_auth().is_some_and(|a| {
+                                normalize_server_url(&a.server_url) == normalize_server_url(&srv_url)
+                                    && a.host_id.as_deref() == Some(hid_clone.as_str())
+                            })
+                        {
+                            rt_probe.push_live_capabilities_refresh();
+                        }
+                    });
                 }
                 if let Some(cb) = self.callbacks() {
                     cb.on_status(true, hid);
@@ -1861,9 +2070,12 @@ pub fn run_cli() {
     let mut pa_first_harness_local_tools: Option<bool> = None;
     let mut pa_approval_mode: Option<String> = None;
     let mut pa_allow_roots: Vec<String> = Vec::new();
+    let mut pa_default_harness: Option<String> = None;
     let mut pa_harnesses: Vec<HarnessTogglePatch> = Vec::new();
     let mut pa_projects: Vec<PersonalAgentProject> = Vec::new();
     let mut pa_home_dir: Option<PathBuf> = None;
+    let mut pa_cli_paths: Vec<PathBuf> = Vec::new();
+    let mut pa_cli_timeout_secs: Option<u64> = None;
     let mut install_ag_sidecar = false;
 
     let parse_on_off = |raw: &str, flag: &str| -> bool {
@@ -1923,6 +2135,10 @@ pub fn run_cli() {
                 i += 1;
                 pa_allow_roots.push(args[i].clone());
             }
+            "--pa-default-harness" if i + 1 < args.len() => {
+                i += 1;
+                pa_default_harness = Some(args[i].clone());
+            }
             "--pa-harness" if i + 1 < args.len() => {
                 i += 1;
                 let Some((hid, state)) = args[i].split_once('=') else {
@@ -1949,6 +2165,20 @@ pub fn run_cli() {
                 i += 1;
                 pa_home_dir = Some(PathBuf::from(&args[i]));
             }
+            "--pa-cli-path" if i + 1 < args.len() => {
+                i += 1;
+                pa_cli_paths.push(PathBuf::from(&args[i]));
+            }
+            "--pa-cli-timeout-secs" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].trim().parse::<u64>() {
+                    Ok(v) if v >= 1 => pa_cli_timeout_secs = Some(v.clamp(1, 3600)),
+                    _ => {
+                        eprintln!("--pa-cli-timeout-secs 需要正整数秒数，收到：{}", args[i]);
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--install-antigravity-sidecar" => {
                 install_ag_sidecar = true;
             }
@@ -1966,6 +2196,8 @@ pub fn run_cli() {
         grace: Duration::from_secs(5),
         desktop_account_scoped: false,
         home_dir_override: pa_home_dir,
+        cli_search_paths_override: (!pa_cli_paths.is_empty()).then_some(pa_cli_paths),
+        cli_timeout: Duration::from_secs(pa_cli_timeout_secs.unwrap_or(600)),
     });
     runtime.set_callbacks(Arc::new(CliLogCallbacks));
 
@@ -2010,6 +2242,7 @@ pub fn run_cli() {
             || pa_first_harness_local_tools.is_some()
             || pa_approval_mode.is_some()
             || !pa_allow_roots.is_empty()
+            || pa_default_harness.is_some()
             || !pa_harnesses.is_empty()
             || !pa_projects.is_empty();
         if has_pa_patch {
@@ -2030,7 +2263,7 @@ pub fn run_cli() {
                 enable_local_tools_on_first_harness: pa_first_harness_local_tools,
                 approval_mode: pa_approval_mode,
                 allowed_roots: (!pa_allow_roots.is_empty()).then_some(pa_allow_roots),
-                default_harness: None,
+                default_harness: pa_default_harness,
                 harnesses: (!pa_harnesses.is_empty()).then_some(pa_harnesses),
                 projects: (!pa_projects.is_empty()).then_some(pa_projects),
             };

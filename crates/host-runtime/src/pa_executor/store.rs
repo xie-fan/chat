@@ -105,7 +105,9 @@ impl HostStore {
         let ev_sql = format!(
             "SELECT {OUTBOX_SELECT_COLS} FROM pa_event_outbox
               WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3 AND operation_id = ?4
-              ORDER BY created_at DESC LIMIT 1"
+              ORDER BY CASE WHEN kind IN ('completed', 'failed', 'canceled') THEN 1 ELSE 0 END DESC,
+                       created_at DESC, rowid DESC
+              LIMIT 1"
         );
         let ev = conn
             .query_row(
@@ -289,7 +291,8 @@ impl HostStore {
                         error_code = ?8,
                         error_message = ?9,
                         updated_at = ?10,
-                        finished_at = COALESCE(?11, finished_at)
+                        finished_at = COALESCE(?11, finished_at),
+                        native_session_id = COALESCE(native_session_id, ?12)
                   WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
                     AND operation_id = ?4
                     AND status NOT IN ('completed', 'failed', 'canceled')",
@@ -305,6 +308,7 @@ impl HostStore {
                     error_message,
                     ts,
                     finished_at,
+                    event.native_session_id,
                 ],
             )
             .map_err(|e| e.to_string())?;

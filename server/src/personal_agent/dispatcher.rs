@@ -1985,6 +1985,7 @@ async fn reconcile_offline_task_head(
                     &snapshot,
                     &executor,
                     Some(head.params_json.clone()),
+                    false,
                 ) {
                     Err(err) => {
                         let (_status, code, msg) = app_err_parts(&err);
@@ -2754,8 +2755,12 @@ async fn dispatch_single_task_head(
             return;
         };
         if task_kind == "local_tool" {
-            match validate_local_tool_request(&snapshot, &executor, Some(head.params_json.clone()))
-            {
+            match validate_local_tool_request(
+                &snapshot,
+                &executor,
+                Some(head.params_json.clone()),
+                false,
+            ) {
                 Err(err) => {
                     let _ = tx.rollback().await;
                     let (_status, code, msg) = app_err_parts(&err);

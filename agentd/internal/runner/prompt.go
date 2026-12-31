@@ -38,6 +38,9 @@ func buildSystemPrompt(agentInfo chatapi.ClaimAgentView, primary chatapi.Resolve
 	if !primary.Capabilities.Vision {
 		b.WriteString("\n6. 当前主模型不支持图片视觉识别（vision=false），如主人需要看图请明确说明并建议切换支持视觉的模型。")
 	}
+	if def := strings.TrimSpace(agentInfo.DefaultHarness); def != "" && def != "auto" {
+		fmt.Fprintf(&b, "\n7. 主人的全局默认 Harness 入口为：%s（新建任务按「本次明确指定 > 已唯一定位项目偏好 > 本机默认 > 全局默认 > 自动结合可用能力」选择；未明确指定入口时可省略 harness 或传 auto）。", def)
+	}
 	if persona := strings.TrimSpace(agentInfo.Persona); persona != "" {
 		b.WriteString("\n\n## 主人设定的性格与风格偏好\n")
 		b.WriteString(persona)

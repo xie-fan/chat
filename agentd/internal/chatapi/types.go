@@ -65,6 +65,7 @@ type ClaimAgentView struct {
 	DMID                string `json:"dm_id"`
 	DisplayName         string `json:"display_name"`
 	Persona             string `json:"persona"`
+	DefaultHarness      string `json:"default_harness,omitempty"`
 	HistoryVersion      int64  `json:"history_version"`
 	LastHistorySeq      int64  `json:"last_history_seq"`
 	CompactedThroughSeq int64  `json:"compacted_through_seq"`
@@ -273,6 +274,7 @@ type ContextResp struct {
 	DMID                string              `json:"dm_id"`
 	DisplayName         string              `json:"display_name"`
 	Persona             string              `json:"persona"`
+	DefaultHarness      string              `json:"default_harness,omitempty"`
 	HistoryVersion      int64               `json:"history_version"`
 	LastHistorySeq      int64               `json:"last_history_seq"`
 	CompactedThroughSeq int64               `json:"compacted_through_seq"`
@@ -397,11 +399,16 @@ type DownloadedAttachment struct {
 
 // HostHarnessView matches one harness entry inside PersonalAgentHostView.Harnesses.
 type HostHarnessView struct {
-	ID           string   `json:"id"`
-	Enabled      bool     `json:"enabled"`
-	Version      string   `json:"version,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	VerifiedAt   string   `json:"verified_at,omitempty"`
+	ID                string   `json:"id"`
+	Enabled           bool     `json:"enabled"`
+	Installed         *bool    `json:"installed,omitempty"`
+	Available         *bool    `json:"available,omitempty"`
+	SupportsCreate    *bool    `json:"supports_create,omitempty"`
+	Version           string   `json:"version,omitempty"`
+	Capabilities      []string `json:"capabilities,omitempty"`
+	VerifiedAt        string   `json:"verified_at,omitempty"`
+	UnavailableCode   string   `json:"unavailable_code,omitempty"`
+	UnavailableReason string   `json:"unavailable_reason,omitempty"`
 }
 
 // HostProjectView matches one project entry inside PersonalAgentHostView.Projects.

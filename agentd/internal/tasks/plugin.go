@@ -64,7 +64,7 @@ func NewTaskPlugin(client *chatapi.Client, mgr *task.Manager) agent.Plugin {
 			"设备与任务工具约定：",
 			"1. 需要确认可用电脑、项目、显式授权目录（allowed_roots）或已开启的 Harness 入口时，先调用 discover_devices。",
 			"2. 当主人引用了历史消息或已给出 [引用消息精确关联的任务记录] 时，优先沿用对应 task_id（可调 query_tasks 核对）；若命中多个候选任务或同一目录对应多个项目，请简洁列出设备、项目和标题向主人澄清，不要猜测。",
-			"3. 新建 Harness 任务用 create_device_task，向已有任务追加要求用 append_device_task（锁定原 task_id，不可更换设备/项目）；直接本机操作用 device_local_tool（list_dir/read_file/write_file/run_command）。绝不编造或传入用户身份、角色、权限或原生会话号。",
+			"3. 新建 Harness 任务用 create_device_task（主人本次明确指定入口时才传具体 harness；未指定时省略 harness 或传 auto，由服务端按「明确指定 > 已唯一定位项目偏好 > 本机默认 > 主人全局默认 > 自动结合可用能力」选择），向已有任务追加要求用 append_device_task（锁定原 task_id，不可更换设备/项目/原会话）；直接本机操作用 device_local_tool（list_dir/read_file/write_file/run_command，其中 list_dir 深度 1..4、条目 1..300）。绝不编造或传入用户身份、角色、权限或原生会话号。",
 			"4. 需要把本轮或对话中主人有权访问的图片/文件交给 Harness 时，在 attachment_ids 中传入合法附件 UUID。",
 			"5. 所有登记与取消工具只在 Rust 持久化后立即返回真实状态（queued/waiting/canceled/cancel_requested），请立刻用文字准确告知主人当前状态；状态为 queued 或 waiting 时绝不宣称「已发送」或「已完成」。",
 			"6. 当上下文已包含 [本轮输入已登记的设备操作（重领恢复）] 时，直接核对并汇报已登记操作，不要重复登记同一任务。",
@@ -99,7 +99,7 @@ func newDiscoverDevicesTool(client *chatapi.Client) tools.Tool {
 			}
 			return tools.Result{}, err
 		}
-		return tools.Result{Content: formatHosts(hosts)}, nil
+		return tools.Result{Content: formatHosts(hosts, scope.GlobalDefaultHarness)}, nil
 	}).WithParallel(true)
 }
 
@@ -119,7 +119,7 @@ func newCreateDeviceTaskTool(client *chatapi.Client, mgr *task.Manager) tools.To
 		Type: ai.TypeObject,
 		Properties: map[string]ai.Schema{
 			"host_id":        {Type: ai.TypeString, Description: "Authorized target host UUID from discover_devices."},
-			"harness":        {Type: ai.TypeString, Description: "Enabled Harness executor on the target host.", Enum: []any{"antigravity", "codex", "pi", "deepseek", "claude"}},
+			"harness":        {Type: ai.TypeString, Description: "Optional Harness executor. Pass an explicit ID only when the owner explicitly specified it; omit or pass 'auto' to apply priority (project preferred > host default > owner global default > auto).", Enum: []any{"auto", "antigravity", "codex", "pi", "deepseek", "claude"}},
 			"project_id":     {Type: ai.TypeString, Description: "Optional project id or native_project_id from discover_devices (required when multiple projects share one directory)."},
 			"work_dir":       {Type: ai.TypeString, Description: "Optional absolute project or allowed_root directory path from discover_devices."},
 			"title":          {Type: ai.TypeString, Description: "Short human-readable task title (<= 200 chars)."},
@@ -127,7 +127,7 @@ func newCreateDeviceTaskTool(client *chatapi.Client, mgr *task.Manager) tools.To
 			"attachment_ids": {Type: ai.TypeArray, Description: "Optional list of authorized Chat attachment UUIDs (max 20).", Items: &ai.Schema{Type: ai.TypeString}},
 			"verbatim":       {Type: ai.TypeBoolean, Description: "Set true when the owner requested sending the text verbatim."},
 		},
-		Required: []string{"host_id", "harness", "instruction"},
+		Required: []string{"host_id", "instruction"},
 	}
 	const desc = "Register a NEW Harness task on an authorized host and project/directory. Returns immediately with the persisted task_id, operation_id, and real status (e.g. queued). Never accepts identity, role, or native_session_id."
 
@@ -144,9 +144,10 @@ func newCreateDeviceTaskTool(client *chatapi.Client, mgr *task.Manager) tools.To
 			return tools.Result{}, fmt.Errorf("%w: host_id must be a valid UUID", ai.ErrInvalidToolParams)
 		}
 		harness := strings.TrimSpace(in.Harness)
-		if !slices.Contains(allowedHarnesses, harness) {
+		if harness != "" && harness != "auto" && !slices.Contains(allowedHarnesses, harness) {
 			return tools.Result{}, fmt.Errorf("%w: unsupported harness %q", ai.ErrInvalidToolParams, harness)
 		}
+		idHarness := cmp.Or(harness, "auto")
 		projectID := strings.TrimSpace(in.ProjectID)
 		workDir := strings.TrimSpace(in.WorkDir)
 		if projectID == "" && workDir == "" {
@@ -164,7 +165,7 @@ func newCreateDeviceTaskTool(client *chatapi.Client, mgr *task.Manager) tools.To
 			return tools.Result{}, err
 		}
 
-		taskID, opID, err := resolveCreateIDs(ctx, client, scope, "harness", hostID, harness, projectID, workDir)
+		taskID, opID, err := resolveCreateIDs(ctx, client, scope, "harness", hostID, idHarness, projectID, workDir)
 		if err != nil {
 			return tools.Result{}, err
 		}
@@ -284,8 +285,8 @@ func newDeviceLocalTool(client *chatapi.Client, mgr *task.Manager) tools.Tool {
 			"host_id":      {Type: ai.TypeString, Description: "Authorized target host UUID from discover_devices."},
 			"tool":         {Type: ai.TypeString, Description: "Direct local tool to register.", Enum: []any{"list_dir", "read_file", "write_file", "run_command"}},
 			"path":         {Type: ai.TypeString, Description: "Absolute path inside host allowed_roots/manual projects (required for list_dir, read_file, write_file)."},
-			"max_depth":    {Type: ai.TypeInteger, Description: "Optional depth 1..10 for list_dir."},
-			"max_entries":  {Type: ai.TypeInteger, Description: "Optional max entries 1..500 for list_dir."},
+			"max_depth":    {Type: ai.TypeInteger, Description: "Optional depth 1..4 for list_dir.", Minimum: new(1.0), Maximum: new(4.0)},
+			"max_entries":  {Type: ai.TypeInteger, Description: "Optional max entries 1..300 for list_dir.", Minimum: new(1.0), Maximum: new(300.0)},
 			"start_line":   {Type: ai.TypeInteger, Description: "Optional 1-based start line for read_file."},
 			"end_line":     {Type: ai.TypeInteger, Description: "Optional 1-based end line for read_file."},
 			"content":      {Type: ai.TypeString, Description: "File content for write_file (<= 128 KiB)."},
@@ -327,9 +328,15 @@ func newDeviceLocalTool(client *chatapi.Client, mgr *task.Manager) tools.Tool {
 			targetKey = p
 			argsMap["path"] = p
 			if in.MaxDepth != nil {
+				if *in.MaxDepth < 1 || *in.MaxDepth > 4 {
+					return tools.Result{}, fmt.Errorf("%w: max_depth must be between 1 and 4", ai.ErrInvalidToolParams)
+				}
 				argsMap["max_depth"] = *in.MaxDepth
 			}
 			if in.MaxEntries != nil {
+				if *in.MaxEntries < 1 || *in.MaxEntries > 300 {
+					return tools.Result{}, fmt.Errorf("%w: max_entries must be between 1 and 300", ai.ErrInvalidToolParams)
+				}
 				argsMap["max_entries"] = *in.MaxEntries
 			}
 		case "read_file":
@@ -684,7 +691,7 @@ func resolveCreateIDs(
 		t, ok := tasksByID[op.TaskID]
 		if !ok || t.TaskKind != taskKind ||
 			!strings.EqualFold(t.HostID, hostID) ||
-			!strings.EqualFold(t.Executor, executor) {
+			(executor != "" && executor != "auto" && !strings.EqualFold(t.Executor, executor)) {
 			continue
 		}
 		targetMatch := false
@@ -790,12 +797,13 @@ func formatUserFacingAPIError(prefix string, err error) (string, bool) {
 	return "", false
 }
 
-func formatHosts(hosts []chatapi.PersonalAgentHostView) string {
+func formatHosts(hosts []chatapi.PersonalAgentHostView, globalDefaultHarness string) string {
 	if len(hosts) == 0 {
 		return "当前账号名下没有已授权（owner/operator）的电脑设备。"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "已发现 %d 台获授权设备：\n", len(hosts))
+	fmt.Fprintf(&b, "已发现 %d 台获授权设备（主人全局默认 Harness：%s）：\n",
+		len(hosts), cmp.Or(strings.TrimSpace(globalDefaultHarness), "auto"))
 	for _, h := range hosts {
 		onlineText := "离线"
 		if h.Online {
@@ -809,6 +817,13 @@ func formatHosts(hosts []chatapi.PersonalAgentHostView) string {
 				label := hr.ID
 				if hr.Version != "" {
 					label += "(" + hr.Version + ")"
+				}
+				if hr.Available != nil {
+					if *hr.Available {
+						label += " available=true"
+					} else {
+						label += " available=false(" + cmp.Or(hr.UnavailableCode, "unavailable") + ")"
+					}
 				}
 				if len(hr.Capabilities) > 0 {
 					label += "[" + strings.Join(hr.Capabilities, ",") + "]"
@@ -1061,12 +1076,12 @@ func formatAntigravitySidecarSummary(rawCaps json.RawMessage) string {
 	}
 	var caps struct {
 		Sidecar *struct {
-			InstallStatus                  string `json:"install_status"`
-			Connected                      bool   `json:"connected"`
-			AgentAPIAvailable              bool   `json:"agentapi_available"`
-			AgentAPIError                  string `json:"agentapi_error"`
-			SupportsContinue               bool   `json:"supports_continue"`
-			SupportsCreateInExistingProj   bool   `json:"supports_create_in_existing_project"`
+			InstallStatus                string `json:"install_status"`
+			Connected                    bool   `json:"connected"`
+			AgentAPIAvailable            bool   `json:"agentapi_available"`
+			AgentAPIError                string `json:"agentapi_error"`
+			SupportsContinue             bool   `json:"supports_continue"`
+			SupportsCreateInExistingProj bool   `json:"supports_create_in_existing_project"`
 		} `json:"antigravity_sidecar"`
 	}
 	if json.Unmarshal(rawCaps, &caps) != nil || caps.Sidecar == nil {

@@ -383,7 +383,10 @@ pub async fn host_get_personal_agent_settings(
     let scope =
         rt.resolve_personal_agent_scope(server_url.as_deref(), account_user_id.as_deref())?;
     let settings = rt.get_personal_agent_settings(&scope)?;
-    Ok(settings.capabilities_payload(&scope.host_id, &scope.account_user_id))
+    rt.refresh_cli_probe_cache(&settings).await;
+    let mut payload = settings.capabilities_payload(&scope.host_id, &scope.account_user_id);
+    rt.enrich_pa_capabilities(&settings, &mut payload);
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -399,7 +402,12 @@ pub async fn host_update_personal_agent_settings(
     let scope =
         rt.resolve_personal_agent_scope(server_url.as_deref(), account_user_id.as_deref())?;
     let saved = rt.update_personal_agent_settings(&scope, patch)?;
-    Ok(saved.capabilities_payload(&scope.host_id, &scope.account_user_id))
+    if rt.refresh_cli_probe_cache(&saved).await {
+        rt.push_live_capabilities_refresh();
+    }
+    let mut payload = saved.capabilities_payload(&scope.host_id, &scope.account_user_id);
+    rt.enrich_pa_capabilities(&saved, &mut payload);
+    Ok(payload)
 }
 
 #[tauri::command]
