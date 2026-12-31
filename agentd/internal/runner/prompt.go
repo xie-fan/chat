@@ -3,6 +3,7 @@ package runner
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -296,10 +297,17 @@ func formatDeviceEventTurnInput(job chatapi.ClaimJob) string {
 	if ev.ProjectName != nil && *ev.ProjectName != "" {
 		fmt.Fprintf(&b, " project=%q", *ev.ProjectName)
 	}
+	if ev.NativeProjectID != nil && strings.TrimSpace(*ev.NativeProjectID) != "" {
+		fmt.Fprintf(&b, " native_project_id=%s", strings.TrimSpace(*ev.NativeProjectID))
+	}
+	if ev.NativeSessionID != nil && strings.TrimSpace(*ev.NativeSessionID) != "" {
+		fmt.Fprintf(&b, " native_session_id=%s", strings.TrimSpace(*ev.NativeSessionID))
+	}
 	if ev.WorkDir != "" {
 		fmt.Fprintf(&b, " work_dir=%q", ev.WorkDir)
 	}
 	b.WriteByte('\n')
+	writeDeviceEventStructuredHints(&b, ev.Payload)
 	if ev.OperationInstruction != nil && strings.TrimSpace(*ev.OperationInstruction) != "" {
 		fmt.Fprintf(&b, "对应原指令：%s\n", truncateRunesRaw(*ev.OperationInstruction, maxOpInstructionContext))
 	}
@@ -345,6 +353,58 @@ func formatDeviceEventTurnInput(job chatapi.ClaimJob) string {
 	}
 	b.WriteString("请对照原指令核对上述结果，在私聊中用简洁文字向主人汇报最终状态与关键结论；若需主人决定请明确提问，不要执行任何设备操作。")
 	return strings.TrimSpace(b.String())
+}
+
+func writeDeviceEventStructuredHints(b *strings.Builder, rawPayload json.RawMessage) {
+	if len(rawPayload) == 0 || string(rawPayload) == "null" || string(rawPayload) == "{}" {
+		return
+	}
+	var meta struct {
+		NotStarted                bool   `json:"not_started"`
+		ReasonCode                string `json:"reason_code"`
+		ErrorCode                 string `json:"error_code"`
+		ApprovalRequired          bool   `json:"approval_required"`
+		ApprovalCallbackSupported *bool  `json:"approval_callback_supported"`
+		NativeUIRequired          bool   `json:"native_ui_required"`
+		ProjectAmbiguous          bool   `json:"project_ambiguous"`
+		IsChildSession            bool   `json:"is_child_session"`
+		ChildConversationID       string `json:"child_conversation_id"`
+		Advice                    string `json:"advice"`
+		CandidateProjects         []struct {
+			ProjectID       string `json:"project_id"`
+			Name            string `json:"name"`
+			NativeProjectID string `json:"native_project_id"`
+		} `json:"candidate_projects"`
+	}
+	if json.Unmarshal(rawPayload, &meta) != nil {
+		return
+	}
+	if meta.NotStarted {
+		fmt.Fprintf(b, "[任务尚未启动 reason_code=%s] 请明确告知主人该操作尚未启动及具体原因，切勿声称已发送或已执行。\n",
+			cmp.Or(meta.ReasonCode, meta.ErrorCode, "unknown"))
+	}
+	if meta.ApprovalRequired && (meta.NativeUIRequired || (meta.ApprovalCallbackSupported != nil && !*meta.ApprovalCallbackSupported)) {
+		b.WriteString("[原界面审批提示] 当前 Harness 不支持从 Chat 远程回传审批结果，请提醒主人在原桌面界面（Antigravity）直接处理。\n")
+	}
+	if meta.ProjectAmbiguous {
+		b.WriteString("[项目归属待澄清] 该目录关联多个已授权项目且事件未提供 projectId")
+		if len(meta.CandidateProjects) > 0 {
+			var parts []string
+			for _, c := range meta.CandidateProjects {
+				parts = append(parts, fmt.Sprintf("%s(id=%s,native=%s)",
+					cmp.Or(c.Name, c.ProjectID), c.ProjectID, c.NativeProjectID))
+			}
+			fmt.Fprintf(b, "，候选项目：%s", strings.Join(parts, " / "))
+		}
+		b.WriteString("。请向主人说明并在后续需要接续时澄清目标项目。\n")
+	}
+	if meta.IsChildSession && meta.ChildConversationID != "" {
+		fmt.Fprintf(b, "[子会话事件 child_conversation_id=%s] 该事件来自原生根会话的子会话，根会话可能仍在运行。\n",
+			meta.ChildConversationID)
+	}
+	if advice := strings.TrimSpace(meta.Advice); advice != "" {
+		fmt.Fprintf(b, "[系统建议] %s\n", truncateRunesSimple(advice, 300))
+	}
 }
 
 func writeReferencedTasksSnapshot(b *strings.Builder, links []chatapi.MessageTaskLinkView) {

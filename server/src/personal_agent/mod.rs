@@ -3,6 +3,8 @@
 mod crypto;
 mod devices;
 mod dispatcher;
+mod hook_ingest;
+mod host_attachments;
 mod input;
 mod internal;
 mod models;
@@ -27,6 +29,9 @@ pub use devices::{
 pub use dispatcher::{handle_host_task_event_frame, spawn_task_dispatcher};
 pub(crate) use dispatcher::{
     mark_other_conn_dispatching_uncertain, on_host_connected, on_host_disconnected,
+};
+pub use hook_ingest::{
+    ingest_harness_hook_event, HarnessHookEventIn, HookIngestOutcome, HookNativeMeta,
 };
 pub(crate) use input::{register_message_in_tx, validate_batch_for_message};
 pub use internal::{build_internal_router, spawn_internal_listener, LEASE_TOKEN_HEADER};

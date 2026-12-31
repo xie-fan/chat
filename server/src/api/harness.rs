@@ -849,6 +849,10 @@ pub(crate) struct NativeMeta {
     pub(crate) full_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text_status: Option<NativeTextStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed: Option<bool>,
 }
 
 fn clean_native_token(raw: Option<String>, field: &str, max: usize) -> AppResult<Option<String>> {
@@ -906,6 +910,19 @@ impl NativeMeta {
         {
             return Err(AppError::bad_request("native.text_status 与 native.full_text 冲突"));
         }
+        self.source_runtime = match self.source_runtime.take() {
+            Some(raw) => {
+                let s = raw.trim();
+                if s.is_empty() {
+                    None
+                } else if matches!(s, "antigravity_desktop" | "antigravity_cli") {
+                    Some(s.to_owned())
+                } else {
+                    return Err(AppError::bad_request("native.source_runtime 无效"));
+                }
+            }
+            None => None,
+        };
         let empty = self.root_conversation_id.is_none()
             && self.conversation_id.is_none()
             && self.project_id.is_none()
@@ -915,8 +932,30 @@ impl NativeMeta {
             && self.event_id.is_none()
             && self.approval_id.is_none()
             && self.full_text.is_none()
-            && self.text_status.is_none();
+            && self.text_status.is_none()
+            && self.source_runtime.is_none()
+            && self.failed.is_none();
         Ok((!empty).then_some(self))
+    }
+
+    fn into_pa_hook_meta(self) -> crate::personal_agent::HookNativeMeta {
+        crate::personal_agent::HookNativeMeta {
+            root_conversation_id: self.root_conversation_id,
+            conversation_id: self.conversation_id,
+            project_id: self.project_id,
+            workspace_paths: self.workspace_paths,
+            cwd: self.cwd,
+            turn_id: self.turn_id,
+            event_id: self.event_id,
+            approval_id: self.approval_id,
+            full_text: self.full_text,
+            text_status: self.text_status.map(|s| match s {
+                NativeTextStatus::Truncated => "truncated".to_string(),
+                NativeTextStatus::SummaryOnly => "summary_only".to_string(),
+            }),
+            source_runtime: self.source_runtime,
+            failed: self.failed,
+        }
     }
 }
 
@@ -941,10 +980,16 @@ pub(super) async fn notify(
     let client = require_client(&st, &headers).await?;
     let uid = client.user_id;
     let id = client.token_id;
+    let normalized_native = req
+        .native
+        .map(NativeMeta::normalize)
+        .transpose()?
+        .flatten();
     let _guard = st.lock_harness(uid).await;
     let mut tx = st.pool.begin().await?;
     let state = client.state(&mut tx).await?;
     let decision = req.options.decide(&state)?;
+    let kind = req.options.kind().to_owned();
     if !decision.allowed {
         let path = match req.attachment_id {
             Some(attachment) => discard_upload(&mut tx, &client, attachment).await?,
@@ -954,6 +999,38 @@ pub(super) async fn notify(
         drop(_guard);
         if let Some(path) = path {
             remove_files(&st.cfg.files_dir, vec![path]).await;
+        }
+        // 即便旧机器频道因用户在场/静音跳过弹窗，仍将已绑定宿主的受控 Hook 原生事件同步给个人 Agent 任务系统。
+        if let (Some(host_id), Some(native)) = (state.host_id, normalized_native) {
+            let project_label = req.project.trim().chars().take(80).collect();
+            let title_label = req.title.trim().chars().take(120).collect();
+            let harness_label = req
+                .harness
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(60)
+                .collect();
+            let content_label = req.content.trim().chars().take(MAX_CONTENT_CHARS).collect();
+            if let Err(err) = crate::personal_agent::ingest_harness_hook_event(
+                &st,
+                crate::personal_agent::HarnessHookEventIn {
+                    owner_id: uid,
+                    host_id,
+                    machine_name: state.name.clone(),
+                    kind,
+                    harness_name: harness_label,
+                    project_label,
+                    title: title_label,
+                    content: content_label,
+                    native: native.into_pa_hook_meta(),
+                },
+            )
+            .await
+            {
+                tracing::warn!(%uid, %host_id, error = ?err, "personal agent hook ingest failed (presence-skipped notify)");
+            }
         }
         let hint = if decision.reason == "machine_muted" {
             "这台机器已静音。"
@@ -974,11 +1051,6 @@ pub(super) async fn notify(
         MAX_CONTENT_CHARS,
         req.attachment_id.is_none(),
     )?;
-    let _native = req
-        .native
-        .map(NativeMeta::normalize)
-        .transpose()?
-        .flatten();
     let (channel, last_seq) = client.channel(&mut tx, &state.name).await?;
     let attachment = if let Some(aid) = req.attachment_id {
         let file = sqlx::query_as::<_, HarnessAttachmentView>(
@@ -995,7 +1067,6 @@ pub(super) async fn notify(
     } else {
         None
     };
-    let kind = req.options.kind();
     let seq = last_seq + 1;
     let (message_id, created_at) = sqlx::query_as(
         "INSERT INTO harness_messages
@@ -1005,7 +1076,7 @@ pub(super) async fn notify(
     )
     .bind(channel)
     .bind(seq)
-    .bind(kind)
+    .bind(&kind)
     .bind(&harness_name)
     .bind(&project_name)
     .bind(&task_title)
@@ -1031,12 +1102,34 @@ pub(super) async fn notify(
         .await?;
     let view = machine(&st, &mut tx, uid, id).await?;
     tx.commit().await?;
+    drop(_guard);
+
+    if let (Some(host_id), Some(native)) = (state.host_id, normalized_native) {
+        if let Err(err) = crate::personal_agent::ingest_harness_hook_event(
+            &st,
+            crate::personal_agent::HarnessHookEventIn {
+                owner_id: uid,
+                host_id,
+                machine_name: state.name.clone(),
+                kind: kind.clone(),
+                harness_name: harness_name.clone(),
+                project_label: project_name.clone(),
+                title: task_title.clone(),
+                content: content.clone(),
+                native: native.into_pa_hook_meta(),
+            },
+        )
+        .await
+        {
+            tracing::warn!(%uid, %host_id, error = ?err, "personal agent hook ingest failed");
+        }
+    }
 
     let message = HarnessMessageView {
         id: message_id,
         machine_id: id,
         seq,
-        kind: kind.to_owned(),
+        kind: kind.clone(),
         harness_name,
         project_name,
         task_title,

@@ -1,0 +1,599 @@
+//! Antigravity Desktop App Harness executor backed by the controlled Sidecar bridge.
+//!
+//! Guarantees:
+//! - Never silently falls back to `agy` CLI and never creates sessions in the dedicated Sidecar project.
+//! - Rejects `create` before execution (`not_started: true`, `antigravity_create_unsupported`).
+//! - Verifies Sidecar installation, connection, `agentapi` availability, authorized directory/project,
+//!   and stages any attachments into an authorized directory before dispatching verbatim text.
+//! - Treats Sidecar `dispatched` as `running` (waiting for Hook), NEVER as `completed`.
+
+use super::{build_outbox_event, now_rfc3339, PaOperationRow, PaOutboxEvent};
+use crate::antigravity::bridge::SidecarDispatchError;
+use crate::antigravity::{SidecarAttachmentSpec, SidecarJob};
+use crate::daemon::HostRuntime;
+use crate::pa_attachments;
+use crate::pa_executor::format::{enforce_compact_json_budget, MAX_PA_PAYLOAD_BYTES};
+use crate::personal_agent::{
+    is_within_roots, normalized_dir_key, PersonalAgentLocalSettings, PersonalAgentScope,
+};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+const CREATE_UNSUPPORTED_MSG: &str = "Antigravity 桌面 App 当前不支持通过 Sidecar 在指定已有项目下新建会话（agentapi new-conversation 无目标项目参数），任务尚未启动。请先在 Antigravity 桌面端对应项目中新建会话，收到汇报后引用该消息即可接续。";
+
+fn dir_matches_project(work_dir_key: &str, project_dirs: &[String]) -> bool {
+    project_dirs.iter().any(|d| {
+        let pk = normalized_dir_key(d);
+        if work_dir_key == pk {
+            return true;
+        }
+        if pk.ends_with('/') {
+            work_dir_key.starts_with(&pk)
+        } else {
+            work_dir_key
+                .strip_prefix(&pk)
+                .is_some_and(|rest| rest.starts_with('/'))
+        }
+    })
+}
+
+fn collect_project_context(
+    settings: &PersonalAgentLocalSettings,
+    work_dir: Option<&str>,
+    expected_native_project_id: Option<&str>,
+) -> Result<(bool, Vec<String>), (String, String)> {
+    let Some(raw_wd) = work_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((false, Vec::new()));
+    };
+
+    let resolved = pa_attachments::resolve_harness_work_dir(raw_wd);
+    let auth_roots = settings.authorized_roots();
+    if let Ok(canon) = resolved.canonicalize() {
+        if crate::dirs::is_sensitive_path(&canon) || !is_within_roots(&canon, &auth_roots) {
+            return Err((
+                "path_outside_authorized_dirs".into(),
+                "目标工作目录不在本机已授权目录范围内，任务尚未启动".into(),
+            ));
+        }
+    } else if !auth_roots.is_empty() {
+        // Fallback lexical key check against configured directories if work_dir is non-local format.
+        let wd_key = normalized_dir_key(raw_wd);
+        let in_roots = settings.allowed_roots.iter().chain(
+            settings
+                .projects
+                .iter()
+                .filter(|p| p.source == "manual")
+                .flat_map(|p| p.directories.iter()),
+        );
+        let allowed = in_roots.into_iter().any(|r| {
+            let rk = normalized_dir_key(r);
+            wd_key == rk
+                || if rk.ends_with('/') {
+                    wd_key.starts_with(&rk)
+                } else {
+                    wd_key
+                        .strip_prefix(&rk)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                }
+        });
+        if !allowed {
+            return Err((
+                "path_outside_authorized_dirs".into(),
+                "目标工作目录不在本机已授权目录范围内，任务尚未启动".into(),
+            ));
+        }
+    }
+
+    let wd_key = normalized_dir_key(raw_wd);
+    let matching_projects: Vec<_> = settings
+        .projects
+        .iter()
+        .filter(|p| {
+            p.source == "manual"
+                && (p.native_harness.is_none()
+                    || p.native_harness.as_deref() == Some("antigravity"))
+                && dir_matches_project(&wd_key, &p.directories)
+        })
+        .collect();
+
+    if let Some(exp_pid) = expected_native_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(known) = settings.projects.iter().find(|p| {
+            p.source == "manual"
+                && p.native_project_id.as_deref() == Some(exp_pid)
+                && (p.native_harness.is_none()
+                    || p.native_harness.as_deref() == Some("antigravity"))
+        }) {
+            if !known.directories.is_empty() && !dir_matches_project(&wd_key, &known.directories) {
+                return Err((
+                    "antigravity_project_conflict".into(),
+                    format!(
+                        "目标项目（{exp_pid}）在本机绑定的目录与任务工作目录冲突，任务尚未启动"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut authorized_project_ids = Vec::new();
+    for p in &matching_projects {
+        if let Some(ref npid) = p.native_project_id {
+            if seen.insert(npid.clone()) {
+                authorized_project_ids.push(npid.clone());
+            }
+        }
+    }
+    let ambiguous_work_dir = matching_projects.len() > 1 || authorized_project_ids.len() > 1;
+    Ok((ambiguous_work_dir, authorized_project_ids))
+}
+
+impl HostRuntime {
+    fn finish_antigravity_failure(
+        &self,
+        scope: &PersonalAgentScope,
+        op: &PaOperationRow,
+        not_started: bool,
+        reason_code: &str,
+        summary: &str,
+        extra: Value,
+    ) {
+        pa_attachments::cleanup_operation_attachments(&self.store, &op.operation_id);
+        let mut map = match extra {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        map.insert("not_started".into(), json!(not_started));
+        map.insert("reason_code".into(), json!(reason_code));
+        map.insert("error_code".into(), json!(reason_code));
+        map.insert("error".into(), json!(summary));
+        map.insert("executor".into(), json!("antigravity"));
+        let payload = enforce_compact_json_budget(Value::Object(map), MAX_PA_PAYLOAD_BYTES);
+        let result_str = serde_json::to_string(&payload).ok();
+        let ev = build_outbox_event(scope, op, "failed", summary, summary, payload);
+        let _ = self.store.pa_finish_operation_with_event(
+            scope,
+            &op.operation_id,
+            "failed",
+            Some(summary),
+            result_str.as_deref(),
+            Some(reason_code),
+            Some(summary),
+            &ev,
+        );
+    }
+
+    pub(super) async fn execute_antigravity_operation(
+        &self,
+        scope: &PersonalAgentScope,
+        op: &PaOperationRow,
+        req_val: &Value,
+        settings: &PersonalAgentLocalSettings,
+    ) {
+        let work_dir = req_val
+            .get("work_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let project_id = req_val
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_native_project_id = req_val
+            .get("native_project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // 1. Official Antigravity Sidecar new-conversation has no target project parameter.
+        if op.kind != "append" {
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                "antigravity_create_unsupported",
+                CREATE_UNSUPPORTED_MSG,
+                json!({
+                    "project_id": project_id,
+                    "native_project_id": expected_native_project_id,
+                    "work_dir": work_dir,
+                    "advice": "请先在 Antigravity 桌面端对应项目中新建会话，收到汇报后引用该消息即可接续",
+                }),
+            );
+            return;
+        }
+
+        // 2. Continuation requires a credible bound native root conversation ID.
+        let Some(native_session_id) = op
+            .native_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                "antigravity_session_missing",
+                "该 Antigravity 任务尚未绑定原生桌面根会话 ID，无法安全接续，任务尚未启动。请先在 Antigravity 桌面端对应项目发起会话并引用其汇报消息。",
+                json!({ "work_dir": work_dir }),
+            );
+            return;
+        };
+
+        // 3. Preserve verbatim instruction (including leading/trailing whitespace & indentation).
+        let instruction = req_val
+            .get("instruction")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if instruction.trim().is_empty() || instruction.contains('\0') {
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                "invalid_instruction",
+                "接续指令为空或包含非法字符，任务尚未启动",
+                json!({ "native_session_id": native_session_id }),
+            );
+            return;
+        }
+
+        // 4. Verify local authorized directory and project mapping before touching Sidecar.
+        let (ambiguous_work_dir, authorized_project_ids) =
+            match collect_project_context(settings, work_dir, expected_native_project_id) {
+                Ok(ctx) => ctx,
+                Err((code, msg)) => {
+                    self.finish_antigravity_failure(
+                        scope,
+                        op,
+                        true,
+                        &code,
+                        &msg,
+                        json!({
+                            "native_session_id": native_session_id,
+                            "native_project_id": expected_native_project_id,
+                            "work_dir": work_dir,
+                        }),
+                    );
+                    return;
+                }
+            };
+
+        // 5. Inspect controlled Sidecar installation, connection, and agentapi health.
+        let status = match self.antigravity_sidecar_status(None, Some(true)) {
+            Ok(st) => st,
+            Err(err) => {
+                self.finish_antigravity_failure(
+                    scope,
+                    op,
+                    true,
+                    "antigravity_sidecar_not_installed",
+                    &format!("无法检查 Antigravity Sidecar 状态（{err}），任务尚未启动"),
+                    json!({ "native_session_id": native_session_id }),
+                );
+                return;
+            }
+        };
+        if status.install_status != "installed" {
+            let msg = match status.install_status.as_str() {
+                "outdated" => "Chat Antigravity Sidecar 需要更新后方可使用，请先在桌面端 Hook/Sidecar 管理中更新，任务尚未启动".to_string(),
+                "error" => format!("{}，任务尚未启动", status.note),
+                _ => "尚未安装 Chat Antigravity Sidecar，请先在桌面端 Hook/Sidecar 管理中安装并在 Antigravity Automations 页面启用，任务尚未启动".to_string(),
+            };
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                "antigravity_sidecar_not_installed",
+                &msg,
+                json!({
+                    "native_session_id": native_session_id,
+                    "install_status": status.install_status,
+                }),
+            );
+            return;
+        }
+        if !status.connected {
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                "antigravity_sidecar_not_enabled",
+                "Chat Antigravity Sidecar 尚未在 Antigravity 桌面 App 的 Automations 页面启用或未连接，任务尚未启动",
+                json!({
+                    "native_session_id": native_session_id,
+                    "install_status": status.install_status,
+                }),
+            );
+            return;
+        }
+        if !status.agentapi_available {
+            let code = status
+                .agentapi_error
+                .as_deref()
+                .unwrap_or("agentapi_unavailable");
+            let msg = if code == "agentapi_wrapper_untrusted" {
+                "Antigravity agentapi.bat 包装校验未通过，已拒绝经 cmd.exe 执行，任务尚未启动"
+            } else {
+                "Antigravity Sidecar 环境中未检测到可用的 agentapi，任务尚未启动"
+            };
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                code,
+                msg,
+                json!({ "native_session_id": native_session_id }),
+            );
+            return;
+        }
+
+        // 6. Stage authorized original attachments into an authorized readable path (cleanup on failure).
+        let attachment_ids: Vec<String> = req_val
+            .get("attachment_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let staged_attachments: Vec<SidecarAttachmentSpec> = if attachment_ids.is_empty() {
+            Vec::new()
+        } else {
+            let Some(host_token) = self
+                .current_auth()
+                .and_then(|a| a.host_token)
+                .filter(|t| !t.trim().is_empty())
+            else {
+                self.finish_antigravity_failure(
+                    scope,
+                    op,
+                    true,
+                    "attachment_forbidden",
+                    "宿主机缺少有效配对凭据，无法下载受限原图/附件，任务尚未启动",
+                    json!({ "native_session_id": native_session_id }),
+                );
+                return;
+            };
+            match pa_attachments::stage_operation_attachments(
+                &self.store,
+                &scope.server_url,
+                &host_token,
+                &op.task_id,
+                &op.operation_id,
+                &attachment_ids,
+                work_dir,
+                settings,
+                &self.data_dir,
+            )
+            .await
+            {
+                Ok(batch) => batch
+                    .files
+                    .into_iter()
+                    .map(|f| SidecarAttachmentSpec {
+                        attachment_id: f.attachment_id,
+                        file_name: f.file_name,
+                        mime: f.mime,
+                        size: f.size,
+                        local_path: f.local_path,
+                    })
+                    .collect(),
+                Err((code, msg)) => {
+                    self.finish_antigravity_failure(
+                        scope,
+                        op,
+                        true,
+                        &code,
+                        &msg,
+                        json!({
+                            "native_session_id": native_session_id,
+                            "work_dir": work_dir,
+                        }),
+                    );
+                    return;
+                }
+            }
+        };
+
+        // 7. Re-check cancel flag and live authorization right before side-effecting dispatch.
+        if let Ok(Some((latest, _))) = self.store.pa_get_operation(scope, &op.operation_id) {
+            if latest.cancel_requested {
+                pa_attachments::cleanup_operation_attachments(&self.store, &op.operation_id);
+                let summary = "操作在向 Antigravity 投递前已被取消".to_string();
+                let ev = build_outbox_event(
+                    scope,
+                    op,
+                    "canceled",
+                    &summary,
+                    "",
+                    json!({ "stopped": true, "canceled_before_start": true }),
+                );
+                let _ = self.store.pa_finish_operation_with_event(
+                    scope,
+                    &op.operation_id,
+                    "canceled",
+                    Some(&summary),
+                    None,
+                    None,
+                    None,
+                    &ev,
+                );
+                return;
+            }
+        }
+        if let Err((code, msg)) = self.verify_live_execution_auth(scope, op) {
+            self.finish_antigravity_failure(
+                scope,
+                op,
+                true,
+                &code,
+                &msg,
+                json!({ "native_session_id": native_session_id }),
+            );
+            return;
+        }
+
+        // 8. Dispatch exactly once via authenticated loopback Sidecar bridge.
+        let job = SidecarJob {
+            job_id: op.operation_id.clone(),
+            task_id: op.task_id.clone(),
+            operation_id: op.operation_id.clone(),
+            kind: "append".to_string(),
+            native_session_id: native_session_id.to_string(),
+            expected_native_project_id: expected_native_project_id.map(str::to_string),
+            expected_work_dir: work_dir.map(str::to_string),
+            ambiguous_work_dir,
+            authorized_project_ids,
+            instruction: instruction.to_string(),
+            attachments: staged_attachments,
+        };
+
+        match self.sidecar_bridge().dispatch_job(job).await {
+            Ok(res) if res.status == "dispatched" => {
+                // Dispatch receipt MUST stay `running` (waiting for desktop Hook), NEVER `completed`.
+                let summary = "指令已投递至 Antigravity 桌面会话，等待桌面端执行与 Hook 回报";
+                let payload = enforce_compact_json_budget(
+                    json!({
+                        "dispatched_to_native": true,
+                        "waiting_for_hook": true,
+                        "executor": "antigravity",
+                        "native_session_id": native_session_id,
+                        "verified_project_id": res.verified_project_id,
+                        "verified_workspace_paths": res.verified_workspace_paths,
+                        "attachment_count": res.attachment_paths.len(),
+                    }),
+                    MAX_PA_PAYLOAD_BYTES,
+                );
+                let result_str = serde_json::to_string(&payload).ok();
+                let ts = now_rfc3339();
+                let ev = PaOutboxEvent {
+                    event_id: format!("pa:{}:dispatched", op.operation_id),
+                    server_url: scope.server_url.clone(),
+                    host_id: scope.host_id.clone(),
+                    account_user_id: scope.account_user_id.clone(),
+                    task_id: op.task_id.clone(),
+                    operation_id: op.operation_id.clone(),
+                    kind: "running".to_string(),
+                    native_session_id: Some(native_session_id.to_string()),
+                    native_turn_id: None,
+                    summary: summary.to_string(),
+                    content: String::new(),
+                    artifacts_json: "[]".to_string(),
+                    payload_json: payload.to_string(),
+                    occurred_at: ts.clone(),
+                    acked_at: None,
+                    attempts: 0,
+                    last_sent_at: None,
+                    created_at: ts,
+                };
+                let _ = self.store.pa_mark_operation_dispatched(
+                    scope,
+                    &op.operation_id,
+                    Some(summary),
+                    result_str.as_deref(),
+                    &ev,
+                );
+            }
+            Ok(res) => {
+                let not_started = res.status == "not_started";
+                let code = res.reason_code.unwrap_or_else(|| {
+                    if not_started {
+                        "antigravity_not_started".to_string()
+                    } else {
+                        "antigravity_send_failed".to_string()
+                    }
+                });
+                let msg = res
+                    .error
+                    .unwrap_or_else(|| "向 Antigravity 桌面会话投递指令失败".to_string());
+                self.finish_antigravity_failure(
+                    scope,
+                    op,
+                    not_started,
+                    &code,
+                    &msg,
+                    json!({
+                        "native_session_id": native_session_id,
+                        "verified_project_id": res.verified_project_id,
+                    }),
+                );
+            }
+            Err(SidecarDispatchError::NotConnected | SidecarDispatchError::BridgeStopped) => {
+                self.finish_antigravity_failure(
+                    scope,
+                    op,
+                    true,
+                    "antigravity_sidecar_not_enabled",
+                    "Antigravity Sidecar 已断开或未启用，任务尚未启动",
+                    json!({ "native_session_id": native_session_id }),
+                );
+            }
+            Err(SidecarDispatchError::AgentApiUnavailable { code, message }) => {
+                self.finish_antigravity_failure(
+                    scope,
+                    op,
+                    true,
+                    &code,
+                    &message,
+                    json!({ "native_session_id": native_session_id }),
+                );
+            }
+            Err(SidecarDispatchError::TimeoutAfterHandedOff) => {
+                // Job was already handed to Sidecar: never blindly re-send; mark uncertain + waiting.
+                let summary = "指令已移交 Antigravity Sidecar 但回执超时，为防止重复发送已停止重试，请在桌面端核对后告知是否继续";
+                let payload = enforce_compact_json_budget(
+                    json!({
+                        "uncertain": true,
+                        "reconcile_required": true,
+                        "reconcile_reason": "antigravity_dispatch_timeout_uncertain",
+                        "executor": "antigravity",
+                        "native_session_id": native_session_id,
+                    }),
+                    MAX_PA_PAYLOAD_BYTES,
+                );
+                let result_str = serde_json::to_string(&payload).ok();
+                let ts = now_rfc3339();
+                let ev = PaOutboxEvent {
+                    event_id: format!("pa:{}:uncertain", op.operation_id),
+                    server_url: scope.server_url.clone(),
+                    host_id: scope.host_id.clone(),
+                    account_user_id: scope.account_user_id.clone(),
+                    task_id: op.task_id.clone(),
+                    operation_id: op.operation_id.clone(),
+                    kind: "waiting".to_string(),
+                    native_session_id: Some(native_session_id.to_string()),
+                    native_turn_id: None,
+                    summary: summary.to_string(),
+                    content: summary.to_string(),
+                    artifacts_json: "[]".to_string(),
+                    payload_json: payload.to_string(),
+                    occurred_at: ts.clone(),
+                    acked_at: None,
+                    attempts: 0,
+                    last_sent_at: None,
+                    created_at: ts,
+                };
+                let _ = self.store.pa_finish_operation_with_event(
+                    scope,
+                    &op.operation_id,
+                    "uncertain",
+                    Some(summary),
+                    result_str.as_deref(),
+                    Some("antigravity_dispatch_timeout_uncertain"),
+                    Some(summary),
+                    &ev,
+                );
+            }
+            Err(SidecarDispatchError::AlreadyDispatched) => {}
+        }
+    }
+}

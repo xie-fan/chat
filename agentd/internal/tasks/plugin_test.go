@@ -727,3 +727,48 @@ func TestVerbatimPreservationAndRegisteredOpReuseOnReclaim(t *testing.T) {
 		t.Fatalf("task detail lost verbatim formatting: %q (err=%v)", detailOut.Content, err)
 	}
 }
+
+func TestFormatHostsAndDetailShowAntigravitySidecarAndNativeIDs(t *testing.T) {
+	hostsOut := formatHosts([]chatapi.PersonalAgentHostView{
+		{
+			HostID:            "host-ag-1",
+			Name:              "WinDesk",
+			OS:                "windows",
+			Online:            true,
+			PersonalAgentV1:   true,
+			MyRole:            "owner",
+			ApprovalMode:      "auto_read",
+			DefaultHarness:    "auto",
+			Harnesses:         []chatapi.HostHarnessView{{ID: "antigravity", Enabled: true, Capabilities: []string{"continue_only", "continue_session"}}},
+			Capabilities:      json.RawMessage(`{"antigravity_sidecar":{"install_status":"installed","connected":true,"agentapi_available":true,"supports_continue":true,"supports_create_in_existing_project":false}}`),
+		},
+	})
+	for _, want := range []string{
+		"antigravity[continue_only,continue_session]",
+		"Antigravity Sidecar：install=installed connected=true agentapi=true continue_ready=true create_in_existing_project=false",
+	} {
+		if !strings.Contains(hostsOut, want) {
+			t.Fatalf("formatHosts missing %q in:\n%s", want, hostsOut)
+		}
+	}
+
+	detail := formatTaskDetail(chatapi.TaskView{
+		ID:              "task-ag-1",
+		Title:           "Desktop A",
+		Status:          "running",
+		HostID:          "host-ag-1",
+		HostName:        "WinDesk",
+		HostOnline:      true,
+		TaskKind:        "harness",
+		Executor:        "antigravity",
+		NativeProjectID: new("ag-proj-alpha"),
+		NativeSessionID: new("conv-root-a"),
+		WorkDir:         "C:/repo/chat",
+		ApprovalPolicy:  "owner",
+	})
+	for _, want := range []string{"native_project_id=ag-proj-alpha", "native_session_id=conv-root-a"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("formatTaskDetail missing %q in:\n%s", want, detail)
+		}
+	}
+}

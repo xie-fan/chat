@@ -715,3 +715,95 @@ pub async fn local_mcp_trigger_away(service: State<'_, McpService>) -> Result<()
 pub fn local_mcp_set_tray_presence(app: AppHandle, enabled: bool, present: bool, away: bool) {
     crate::tray::set_presence(&app, enabled, present, away);
 }
+
+fn current_antigravity_harness_enabled(rt: &host_runtime::HostRuntime) -> Option<bool> {
+    let scope = rt.resolve_personal_agent_scope(None, None).ok()?;
+    let settings = rt.get_personal_agent_settings(&scope).ok()?;
+    settings
+        .harnesses
+        .iter()
+        .find(|h| h.id == "antigravity")
+        .map(|h| h.enabled)
+}
+
+#[tauri::command]
+pub async fn local_mcp_antigravity_sidecar_status(
+    app: AppHandle,
+    service: State<'_, McpService>,
+    acp: State<'_, crate::acp_host::AcpHostState>,
+) -> Result<host_runtime::antigravity::AntigravitySidecarStatus, String> {
+    let _guard = match service.get() {
+        Ok(state) => Some(state.hooks_lock.clone().lock_owned().await),
+        Err(_) => None,
+    };
+    let rt = acp.bind_app(&app).clone();
+    let enabled = current_antigravity_harness_enabled(&rt);
+    tokio::task::spawn_blocking(move || rt.antigravity_sidecar_status(None, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_mcp_install_antigravity_sidecar(
+    app: AppHandle,
+    service: State<'_, McpService>,
+    acp: State<'_, crate::acp_host::AcpHostState>,
+) -> Result<host_runtime::antigravity::AntigravitySidecarStatus, String> {
+    let _guard = match service.get() {
+        Ok(state) => Some(state.hooks_lock.clone().lock_owned().await),
+        Err(_) => None,
+    };
+    let rt = acp.bind_app(&app).clone();
+    let enabled = current_antigravity_harness_enabled(&rt);
+    rt.install_antigravity_sidecar(None, enabled).await
+}
+
+#[tauri::command]
+pub async fn local_mcp_uninstall_antigravity_sidecar(
+    app: AppHandle,
+    service: State<'_, McpService>,
+    acp: State<'_, crate::acp_host::AcpHostState>,
+) -> Result<host_runtime::antigravity::AntigravitySidecarStatus, String> {
+    let _guard = match service.get() {
+        Ok(state) => Some(state.hooks_lock.clone().lock_owned().await),
+        Err(_) => None,
+    };
+    let rt = acp.bind_app(&app).clone();
+    let enabled = current_antigravity_harness_enabled(&rt);
+    tokio::task::spawn_blocking(move || rt.uninstall_antigravity_sidecar(None, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_mcp_set_antigravity_enabled(
+    app: AppHandle,
+    service: State<'_, McpService>,
+    acp: State<'_, crate::acp_host::AcpHostState>,
+    enabled: bool,
+) -> Result<host_runtime::antigravity::AntigravitySidecarStatus, String> {
+    let _guard = match service.get() {
+        Ok(state) => Some(state.hooks_lock.clone().lock_owned().await),
+        Err(_) => None,
+    };
+    let rt = acp.bind_app(&app).clone();
+    rt.verify_desktop_session_access()?;
+    let scope = rt.resolve_personal_agent_scope(None, None)?;
+    rt.update_personal_agent_settings(
+        &scope,
+        host_runtime::personal_agent::PersonalAgentLocalSettingsPatch {
+            harnesses: Some(vec![host_runtime::personal_agent::HarnessTogglePatch {
+                id: "antigravity".to_string(),
+                enabled: Some(enabled),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+    )?;
+    if enabled {
+        let _ = rt.ensure_sidecar_bridge().await;
+    }
+    tokio::task::spawn_blocking(move || rt.antigravity_sidecar_status(None, Some(enabled)))
+        .await
+        .map_err(|e| e.to_string())?
+}

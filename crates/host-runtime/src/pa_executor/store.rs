@@ -686,4 +686,166 @@ impl HostStore {
             .map_err(|e| e.to_string())?;
         Ok(changed > 0)
     }
+
+    pub fn pa_mark_operation_dispatched(
+        &self,
+        scope: &PersonalAgentScope,
+        operation_id: &str,
+        result_summary: Option<&str>,
+        result_json: Option<&str>,
+        event: &PaOutboxEvent,
+    ) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ts = now_rfc3339();
+        let changed = tx
+            .execute(
+                "UPDATE pa_operations
+                    SET status = 'running',
+                        result_summary = COALESCE(?5, result_summary),
+                        result_json = COALESCE(?6, result_json),
+                        updated_at = ?7
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
+                    AND operation_id = ?4
+                    AND status NOT IN ('completed', 'failed', 'canceled')",
+                params![
+                    scope.server_url,
+                    scope.host_id,
+                    scope.account_user_id,
+                    operation_id,
+                    result_summary,
+                    result_json,
+                    ts,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO pa_event_outbox (
+                 event_id, server_url, host_id, account_user_id, task_id, operation_id, kind,
+                 native_session_id, native_turn_id, summary, content, artifacts_json, payload_json,
+                 occurred_at, acked_at, attempts, last_sent_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 0, NULL, ?15)",
+            params![
+                event.event_id,
+                event.server_url,
+                event.host_id,
+                event.account_user_id,
+                event.task_id,
+                event.operation_id,
+                event.kind,
+                event.native_session_id,
+                event.native_turn_id,
+                event.summary,
+                event.content,
+                event.artifacts_json,
+                event.payload_json,
+                event.occurred_at,
+                ts,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn pa_settle_operation_from_server(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        task_id: &str,
+        operation_id: &str,
+        final_status: &str,
+        summary: Option<&str>,
+    ) -> Result<bool, String> {
+        if !is_terminal_pa_status(final_status) {
+            return Ok(false);
+        }
+        let norm_url = normalize_server_url(server_url);
+        let ts = now_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE pa_operations
+                    SET status = ?5,
+                        result_summary = COALESCE(?6, result_summary),
+                        updated_at = ?7,
+                        finished_at = COALESCE(finished_at, ?7)
+                  WHERE server_url = ?1 AND host_id = ?2 AND task_id = ?3 AND operation_id = ?4
+                    AND status NOT IN ('completed', 'failed', 'canceled')",
+                params![
+                    norm_url,
+                    host_id.trim(),
+                    task_id.trim(),
+                    operation_id.trim(),
+                    final_status,
+                    summary,
+                    ts,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn pa_record_staged_dir(
+        &self,
+        operation_id: &str,
+        staging_dir: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pa_staged_attachments(operation_id, staging_dir, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(operation_id) DO UPDATE SET staging_dir = excluded.staging_dir",
+            params![operation_id.trim(), staging_dir, now_rfc3339()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn pa_take_staged_dir(&self, operation_id: &str) -> Result<Option<String>, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let dir: Option<String> = tx
+            .query_row(
+                "SELECT staging_dir FROM pa_staged_attachments WHERE operation_id = ?1",
+                [operation_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if dir.is_some() {
+            tx.execute(
+                "DELETE FROM pa_staged_attachments WHERE operation_id = ?1",
+                [operation_id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    pub fn pa_list_terminal_staged_ops(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.operation_id
+                   FROM pa_staged_attachments s
+                   LEFT JOIN pa_operations o ON o.operation_id = s.operation_id
+                  WHERE o.operation_id IS NULL
+                     OR o.status IN ('completed', 'failed', 'canceled')",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        Ok(iter.filter_map(Result::ok).collect())
+    }
 }

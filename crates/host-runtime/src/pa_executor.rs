@@ -4,6 +4,7 @@
 //! `pa_op_submit` / `pa_op_status` / `pa_op_cancel` / `pa_op_verify_write` pipeline shared by CLI
 //! and Tauri desktop.
 
+mod antigravity;
 mod format;
 mod store;
 
@@ -388,6 +389,7 @@ impl HostRuntime {
                 let settings = self.store.personal_agent_settings(&ctx.scope)?;
                 let mut payload =
                     settings.capabilities_payload(&ctx.scope.host_id, &ctx.scope.account_user_id);
+                self.enrich_pa_capabilities(&settings, &mut payload);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("verified_role".into(), json!(ctx.verified_role));
                     obj.insert("grants_version".into(), json!(ctx.verified_version));
@@ -817,6 +819,10 @@ impl HostRuntime {
                 "operation_id": row.operation_id,
             })),
             PaCancelOutcome::CanceledImmediately(row) => {
+                crate::pa_attachments::cleanup_operation_attachments(
+                    &self.store,
+                    &row.operation_id,
+                );
                 let rt = self.clone();
                 tokio::spawn(async move {
                     rt.flush_pa_outbox().await;
@@ -1188,32 +1194,37 @@ impl HostRuntime {
                 }
             }
             "harness" => {
-                let summary = format!(
-                    "Harness 适配器（{}）尚未接入本机运行时，任务未启动",
-                    op.executor
-                );
-                let payload = enforce_compact_json_budget(
-                    json!({
-                        "not_started": true,
-                        "reason_code": "harness_adapter_unavailable",
-                        "executor": op.executor,
-                        "work_dir": req_val.get("work_dir"),
-                        "project_id": req_val.get("project_id"),
-                    }),
-                    MAX_PA_PAYLOAD_BYTES,
-                );
-                let result_str = serde_json::to_string(&payload).ok();
-                let ev = build_outbox_event(&scope, &op, "failed", &summary, &summary, payload);
-                let _ = self.store.pa_finish_operation_with_event(
-                    &scope,
-                    &operation_id,
-                    "failed",
-                    Some(&summary),
-                    result_str.as_deref(),
-                    Some("harness_adapter_unavailable"),
-                    Some(&summary),
-                    &ev,
-                );
+                if op.executor == "antigravity" {
+                    self.execute_antigravity_operation(&scope, &op, &req_val, &settings)
+                        .await;
+                } else {
+                    let summary = format!(
+                        "Harness 适配器（{}）尚未接入本机运行时，任务未启动",
+                        op.executor
+                    );
+                    let payload = enforce_compact_json_budget(
+                        json!({
+                            "not_started": true,
+                            "reason_code": "harness_adapter_unavailable",
+                            "executor": op.executor,
+                            "work_dir": req_val.get("work_dir"),
+                            "project_id": req_val.get("project_id"),
+                        }),
+                        MAX_PA_PAYLOAD_BYTES,
+                    );
+                    let result_str = serde_json::to_string(&payload).ok();
+                    let ev = build_outbox_event(&scope, &op, "failed", &summary, &summary, payload);
+                    let _ = self.store.pa_finish_operation_with_event(
+                        &scope,
+                        &operation_id,
+                        "failed",
+                        Some(&summary),
+                        result_str.as_deref(),
+                        Some("harness_adapter_unavailable"),
+                        Some(&summary),
+                        &ev,
+                    );
+                }
             }
             _ => {}
         }
@@ -1309,6 +1320,57 @@ impl HostRuntime {
             task_id,
             operation_id,
         );
+    }
+
+    pub(crate) fn handle_pa_op_settled(&self, v: &Value, auth: &HostAuthStore) {
+        let Some(cur_hid) = auth
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if let Some(frame_hid) = v.get("host_id").and_then(Value::as_str).map(str::trim) {
+            if !frame_hid.is_empty() && frame_hid != cur_hid {
+                return;
+            }
+        }
+        let Some(task_id) = v
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(operation_id) = v
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let status = v
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("completed");
+        let summary = v
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let _ = self.store.pa_settle_operation_from_server(
+            &auth.server_url,
+            cur_hid,
+            task_id,
+            operation_id,
+            status,
+            summary,
+        );
+        crate::pa_attachments::cleanup_operation_attachments(&self.store, operation_id);
     }
 }
 

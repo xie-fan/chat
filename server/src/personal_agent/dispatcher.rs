@@ -313,6 +313,31 @@ fn send_frame_on_conn(st: &SharedState, host_id: Uuid, conn_id: Uuid, frame: Val
         .is_some_and(|c| c.tx.try_send(ConnMsg::Frame(payload)).is_ok())
 }
 
+/// 当服务端经由受控 Hook 将某条在途操作收敛至终态时，通知在线宿主同步收敛并清理该操作的临时附件。
+pub(crate) fn notify_host_operation_settled(
+    st: &SharedState,
+    host_id: Uuid,
+    task_id: Uuid,
+    operation_id: Uuid,
+    status: &str,
+    summary: Option<&str>,
+) {
+    let frame = json!({
+        "type": "pa_op_settled",
+        "host_id": host_id,
+        "task_id": task_id,
+        "operation_id": operation_id,
+        "status": status,
+        "summary": summary,
+    })
+    .to_string();
+    if let Some(conn) = st.acp_hosts.get(&host_id) {
+        if conn.personal_agent_v1 {
+            let _ = conn.tx.try_send(ConnMsg::Frame(frame));
+        }
+    }
+}
+
 /// 新连接顶替旧连接时，将旧连接仍处于 `dispatching` 的操作转为 `uncertain`，
 /// 避免重连后盲目重发或被误判为尚未下发。
 pub(crate) async fn mark_other_conn_dispatching_uncertain(
@@ -621,6 +646,9 @@ pub(crate) fn validate_harness_snapshot_access(
     let mut matched_project_dirs: Option<Vec<String>> = None;
     if let Some(arr) = snapshot.projects_json.as_array() {
         for p in arr {
+            if p.get("source").and_then(Value::as_str) == Some("hook") {
+                continue;
+            }
             let dirs: Vec<String> = p
                 .get("directories")
                 .and_then(Value::as_array)
@@ -1797,6 +1825,47 @@ async fn reconcile_host_on_connect(st: &SharedState, host_id: Uuid, conn_id: Uui
             continue;
         };
         reconcile_offline_task_head(st, host_id, conn_id, epoch, owner_id, task_id).await;
+    }
+
+    // Phase 3.5: 同步近期在宿主离线期间已由 Hook 收口的含附件操作，确保宿主及时清理临时附件。
+    let settled_with_atts: Vec<(Uuid, Uuid, String, Option<String>)> = {
+        let Some(_storage) = backup::storage_operation(st) else {
+            return;
+        };
+        if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+            return;
+        }
+        sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
+            "SELECT o.id, o.task_id, o.status, o.result_summary
+               FROM agent_operations o
+               JOIN agent_tasks t ON t.id = o.task_id
+              WHERE t.host_id = $1
+                AND t.task_kind = 'harness'
+                AND o.status IN ('completed', 'failed', 'canceled')
+                AND cardinality(o.attachment_ids) > 0
+                AND o.updated_at >= now() - interval '7 days'
+              ORDER BY o.updated_at DESC
+              LIMIT 32",
+        )
+        .bind(host_id)
+        .fetch_all(&st.pool)
+        .await
+        .unwrap_or_default()
+    };
+    for (op_id, task_id, status, summary) in settled_with_atts {
+        let _ = send_frame_on_conn(
+            st,
+            host_id,
+            conn_id,
+            json!({
+                "type": "pa_op_settled",
+                "host_id": host_id,
+                "task_id": task_id,
+                "operation_id": op_id,
+                "status": status,
+                "summary": summary,
+            }),
+        );
     }
 
     // Phase 4: 标记该连接核对完成，释放稳态派发。

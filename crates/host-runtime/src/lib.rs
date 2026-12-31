@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod auth;
 pub mod context_store;
 pub mod cron;
@@ -8,6 +9,7 @@ pub mod guardrails;
 pub mod job_object;
 pub mod llm_provider;
 pub mod media;
+pub mod pa_attachments;
 pub mod pa_executor;
 pub mod personal_agent;
 pub mod store;

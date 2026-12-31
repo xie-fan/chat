@@ -1033,3 +1033,60 @@ func TestRunner_OfflineReconnectReminderAndSafeFallback(t *testing.T) {
 		t.Fatalf("expected clear blocker explanations in replies, got %v", lastThree)
 	}
 }
+
+func TestFormatDeviceEventTurnInput_AntigravityStructuredHints(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		wants   []string
+	}{
+		{
+			name:    "not_started_create_unsupported",
+			payload: `{"not_started":true,"reason_code":"antigravity_create_unsupported","advice":"请先在桌面端新建会话"}`,
+			wants:   []string{"[任务尚未启动 reason_code=antigravity_create_unsupported]", "[系统建议] 请先在桌面端新建会话"},
+		},
+		{
+			name:    "native_ui_approval_required",
+			payload: `{"approval_required":true,"approval_callback_supported":false,"native_ui_required":true}`,
+			wants:   []string{"[原界面审批提示]", "Antigravity"},
+		},
+		{
+			name:    "ambiguous_project_and_child_session",
+			payload: `{"project_ambiguous":true,"is_child_session":true,"child_conversation_id":"conv-child-9","candidate_projects":[{"project_id":"p1","name":"Alpha","native_project_id":"ag-alpha"},{"project_id":"p2","name":"Beta","native_project_id":"ag-beta"}]}`,
+			wants:   []string{"[项目归属待澄清]", "Alpha(id=p1,native=ag-alpha)", "Beta(id=p2,native=ag-beta)", "[子会话事件 child_conversation_id=conv-child-9]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatDeviceEventTurnInput(chatapi.ClaimJob{
+				Input: chatapi.ClaimInputView{
+					ID:         "in-1",
+					SourceKind: "device_event",
+					DeviceEvent: &chatapi.ClaimDeviceEventView{
+						EventID:         "ev-1",
+						ExternalEventID: "hook:antigravity:1",
+						TaskID:          "task-1",
+						HostID:          "host-1",
+						HostName:        "WinDesk",
+						TaskKind:        "harness",
+						Executor:        "antigravity",
+						NativeProjectID: new("ag-alpha"),
+						NativeSessionID: new("conv-root-a"),
+						WorkDir:         "C:/repo/chat",
+						Title:           "AG Task",
+						TaskStatus:      "waiting",
+						EventKind:       "waiting",
+						Summary:         "summary",
+						Payload:         json.RawMessage(tc.payload),
+						OccurredAt:      time.Now().UTC(),
+					},
+				},
+			})
+			for _, w := range tc.wants {
+				if !strings.Contains(got, w) {
+					t.Fatalf("missing %q in prompt:\n%s", w, got)
+				}
+			}
+		})
+	}
+}

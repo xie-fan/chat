@@ -1480,3 +1480,54 @@ async fn antigravity_long_text_summary_only_and_legacy_compat() {
     );
     assert_eq!(calls.lock().unwrap().len(), count);
 }
+
+#[tokio::test]
+async fn antigravity_distinguishes_desktop_vs_cli_data_dir_and_marks_failed_hook() {
+    let (_dir, state, base, _calls) = setup().await;
+    let cases = [
+        (
+            json!({
+                "rootConversationId": "conv-cli-1",
+                "conversationId": "conv-cli-1",
+                "transcriptPath": "C:\\Users\\alice\\.gemini\\antigravity-cli\\brain\\conv-cli-1\\transcript.jsonl",
+                "last_assistant_message": "cli output"
+            }),
+            Some("antigravity_cli"),
+            None,
+        ),
+        (
+            json!({
+                "rootConversationId": "conv-desk-1",
+                "conversationId": "conv-desk-1",
+                "transcriptPath": "/home/alice/.gemini/antigravity/brain/conv-desk-1/transcript.jsonl",
+                "last_assistant_message": "desktop output"
+            }),
+            Some("antigravity_desktop"),
+            None,
+        ),
+        (
+            json!({
+                "rootConversationId": "conv-desk-err",
+                "conversationId": "conv-desk-err",
+                "transcriptPath": "C:\\Users\\alice\\.gemini\\antigravity\\brain\\conv-desk-err\\transcript.jsonl",
+                "terminationReason": "ERROR",
+                "error": "build failed"
+            }),
+            Some("antigravity_desktop"),
+            Some(true),
+        ),
+    ];
+    for (body, want_runtime, want_failed) in cases {
+        let res = post_hook(&state, &base, "?harness=Antigravity&kind=done", body).await;
+        assert_eq!(res["skipped"], false);
+        assert_eq!(
+            res["received"]["native"]["source_runtime"].as_str(),
+            want_runtime
+        );
+        assert_eq!(res["received"]["native"]["failed"].as_bool(), want_failed);
+        assert!(
+            !res["received"].to_string().contains("transcript.jsonl"),
+            "transcriptPath must never leak"
+        );
+    }
+}

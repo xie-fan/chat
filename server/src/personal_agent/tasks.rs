@@ -2370,14 +2370,22 @@ async fn execute_client_approval_action(
         })
         .transpose()?;
 
-    let (dm_id, host_id) = sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT dm_id, host_id FROM agent_tasks WHERE id = $1 AND owner_id = $2",
+    let (dm_id, host_id, task_kind, executor) = sqlx::query_as::<_, (Uuid, Uuid, String, String)>(
+        "SELECT dm_id, host_id, task_kind, executor FROM agent_tasks WHERE id = $1 AND owner_id = $2",
     )
     .bind(task_id)
     .bind(owner_id)
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("task not found"))?;
+
+    if task_kind == "harness" && executor == "antigravity" {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "approval_callback_unsupported",
+            "Antigravity 桌面 App 当前没有可用的远程审批回传协议，请在 Antigravity 桌面界面直接处理该审批",
+        ));
+    }
 
     let mut tx = st.pool.begin().await?;
     // 统一锁序：conversations(dm_id) -> personal_agents(owner_id) -> agent_tasks -> agent_operations

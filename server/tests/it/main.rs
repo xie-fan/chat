@@ -36,6 +36,7 @@ mod harness_sessions;
 mod invites;
 mod messages;
 mod personal_agent;
+mod personal_agent_antigravity;
 mod personal_agent_async;
 mod personal_agent_tasks;
 mod polls;

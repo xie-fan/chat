@@ -37,6 +37,10 @@ pub fn router() -> Router<SharedState> {
         .route("/tasks", get(list_my_tasks))
         .route("/tasks/{task_id}", get(get_my_task))
         .route("/tasks/{task_id}/actions", post(post_my_task_action))
+        .route(
+            "/host-ops/{task_id}/{operation_id}/attachments/{attachment_id}",
+            get(host_attachments::download_host_op_attachment),
+        )
 }
 
 #[derive(sqlx::FromRow)]

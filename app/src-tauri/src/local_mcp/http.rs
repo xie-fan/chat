@@ -245,6 +245,10 @@ struct NativeMeta {
     full_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text_status: Option<TextStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed: Option<bool>,
 }
 
 impl NativeMeta {
@@ -552,6 +556,39 @@ async fn read_transcript_reply(path: &str) -> Option<String> {
     None
 }
 
+fn detect_antigravity_source_runtime(body: &Value) -> Option<String> {
+    for key in ["runtime", "client", "source", "app", "sourceRuntime", "source_runtime"] {
+        if let Some(raw) = nonempty(&body[key]) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "antigravity_cli" | "antigravity-cli" | "agy" | "agy-cli" | "cli" => {
+                    return Some("antigravity_cli".to_string());
+                }
+                "antigravity_desktop" | "antigravity-desktop" | "desktop" => {
+                    return Some("antigravity_desktop".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    for key in ["transcriptPath", "transcript_path", "dataDir", "data_dir"] {
+        if let Some(raw) = nonempty(&body[key]) {
+            let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+            if norm.contains("/.gemini/antigravity-cli/")
+                || norm.ends_with("/.gemini/antigravity-cli")
+                || norm.contains("/antigravity-cli/")
+            {
+                return Some("antigravity_cli".to_string());
+            }
+            if norm.contains("/.gemini/antigravity/")
+                || norm.ends_with("/.gemini/antigravity")
+            {
+                return Some("antigravity_desktop".to_string());
+            }
+        }
+    }
+    None
+}
+
 fn extract_native_meta(body: &Value) -> NativeMeta {
     let pick_str = |keys: &[&str]| {
         keys.iter()
@@ -577,6 +614,8 @@ fn extract_native_meta(body: &Value) -> NativeMeta {
         ]),
         full_text: None,
         text_status: None,
+        source_runtime: detect_antigravity_source_runtime(body),
+        failed: None,
     }
 }
 
@@ -606,6 +645,9 @@ fn hook_notification(
     let input = nonempty(&body["lastUserInput"]).or_else(|| nonempty(&body["last_user_input"]));
     let error = hook_error(body);
     let failed = hook_failed(body);
+    if kind == Kind::Done && failed && native_meta.has_context() {
+        native_meta.failed = Some(true);
+    }
     let title = match nonempty(&body["title"]) {
         Some(title) => title.to_owned(),
         None => match kind {

@@ -577,6 +577,7 @@ type ClaimDeviceEventView struct {
 	Executor             string              `json:"executor"`
 	ProjectID            *string             `json:"project_id"`
 	ProjectName          *string             `json:"project_name"`
+	NativeProjectID      *string             `json:"native_project_id,omitempty"`
 	WorkDir              string              `json:"work_dir"`
 	NativeSessionID      *string             `json:"native_session_id"`
 	NativeTurnID         *string             `json:"native_turn_id"`
@@ -586,6 +587,7 @@ type ClaimDeviceEventView struct {
 	Summary              string              `json:"summary"`
 	Content              string              `json:"content"`
 	Artifacts            json.RawMessage     `json:"artifacts"`
+	Payload              json.RawMessage     `json:"payload,omitempty"`
 	OperationInstruction *string             `json:"operation_instruction"`
 	SourceMessageID      *string             `json:"source_message_id"`
 	OccurredAt           time.Time           `json:"occurred_at"`

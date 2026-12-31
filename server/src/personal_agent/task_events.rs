@@ -102,6 +102,8 @@ pub struct ClaimDeviceEventView {
     pub executor: String,
     pub project_id: Option<String>,
     pub project_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_project_id: Option<String>,
     pub work_dir: String,
     pub native_session_id: Option<String>,
     pub native_turn_id: Option<String>,
@@ -111,6 +113,7 @@ pub struct ClaimDeviceEventView {
     pub summary: String,
     pub content: String,
     pub artifacts: Value,
+    pub payload: Value,
     pub operation_instruction: Option<String>,
     pub source_message_id: Option<Uuid>,
     pub occurred_at: DateTime<Utc>,
@@ -604,9 +607,18 @@ pub async fn ingest_host_task_event(
     let mut next_task_result_summary: Option<Option<String>> = None;
     let mut next_task_result_json: Option<Option<Value>> = None;
     let mut applied_transition = false;
+    let mut dispatched_op_id: Option<Uuid> = None;
     let is_host_restarted_uncertain = kind == "waiting"
         && payload.get("reconcile_reason").and_then(Value::as_str)
             == Some("host_restarted_uncertain");
+    let is_native_dispatch_event = kind == "running"
+        && payload
+            .get("dispatched_to_native")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let is_desktop_hook_turn = req.operation_id.is_none()
+        && payload.get("source").and_then(Value::as_str) == Some("hook")
+        && task_kind == "harness";
 
     if let Some(idx) = ref_op_idx.filter(|&i| ops[i].kind == "cancel") {
         if kind == "canceled" {
@@ -700,6 +712,9 @@ pub async fn ingest_host_task_event(
                 };
                 let op_status_owned = new_op_status.to_string();
                 let target_op_id = ops[idx].id;
+                if is_native_dispatch_event {
+                    dispatched_op_id = Some(target_op_id);
+                }
                 ops[idx].has_event = true;
                 ops[idx].status = op_status_owned.clone();
                 if set_result {
@@ -787,6 +802,22 @@ pub async fn ingest_host_task_event(
         }
     }
 
+    // 桌面端在上一轮完成后手动续跑产生的 Hook 事件（无活跃 Chat 操作）：更新任务状态并触发主动汇报。
+    if !applied_transition
+        && is_desktop_hook_turn
+        && matches!(kind, "completed" | "failed" | "waiting")
+        && ops
+            .iter()
+            .all(|o| !is_work_op_kind(&o.kind) || is_terminal_status(&o.status))
+    {
+        task_status = kind.to_string();
+        cancel_requested = false;
+        next_task_result_summary = Some(result_summary_opt.clone());
+        next_task_result_json = Some(result_json_opt.clone());
+        task_updated = true;
+        applied_transition = true;
+    }
+
     for m in mutated_ops {
         sqlx::query(
             "UPDATE agent_operations
@@ -810,6 +841,27 @@ pub async fn ingest_host_task_event(
         .bind(m.reconcile_status)
         .bind(m.reconcile_reason)
         .bind(m.reconcile_event_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if let Some(op_id) = dispatched_op_id {
+        let dispatch_receipt = json!({
+            "dispatched_to_native": true,
+            "waiting_for_hook": true,
+            "dispatch_event_id": event_row_id,
+            "verified_project_id": payload.get("verified_project_id"),
+            "attachment_count": payload.get("attachment_count"),
+        });
+        sqlx::query(
+            "UPDATE agent_operations
+                SET receipt_status = 'dispatched',
+                    receipt_json = COALESCE(receipt_json, '{}'::jsonb) || $2,
+                    updated_at = now()
+              WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+        )
+        .bind(op_id)
+        .bind(&dispatch_receipt)
         .execute(&mut *tx)
         .await?;
     }
@@ -1051,6 +1103,7 @@ struct ClaimDeviceEventRow {
     executor: String,
     project_id: Option<String>,
     project_name: Option<String>,
+    native_project_id: Option<String>,
     work_dir: String,
     native_session_id: Option<String>,
     native_turn_id: Option<String>,
@@ -1061,6 +1114,7 @@ struct ClaimDeviceEventRow {
     summary: String,
     content: String,
     artifacts_json: Value,
+    payload_json: Value,
     operation_instruction: Option<String>,
     op_source_message_id: Option<Uuid>,
     task_source_message_id: Option<Uuid>,
@@ -1084,10 +1138,10 @@ pub(crate) async fn load_device_event_for_input_in_tx(
     let row = sqlx::query_as::<_, ClaimDeviceEventRow>(
         "SELECT e.id AS event_id, e.external_event_id, e.task_id, e.operation_id,
                 e.host_id, COALESCE(NULLIF(h.name, ''), t.host_name) AS host_name,
-                t.task_kind, t.executor, t.project_id, t.project_name, t.work_dir,
+                t.task_kind, t.executor, t.project_id, t.project_name, t.native_project_id, t.work_dir,
                 COALESCE(e.native_session_id, t.native_session_id) AS native_session_id,
                 e.native_turn_id, t.title, t.status AS task_status, t.cancel_requested,
-                e.kind AS event_kind, e.summary, e.content, e.artifacts_json,
+                e.kind AS event_kind, e.summary, e.content, e.artifacts_json, e.payload_json,
                 o.instruction AS operation_instruction,
                 o.source_message_id AS op_source_message_id,
                 t.source_message_id AS task_source_message_id,
@@ -1171,6 +1225,7 @@ pub(crate) async fn load_device_event_for_input_in_tx(
             executor: r.executor,
             project_id: r.project_id,
             project_name: r.project_name,
+            native_project_id: r.native_project_id,
             work_dir: r.work_dir,
             native_session_id: r.native_session_id,
             native_turn_id: r.native_turn_id,
@@ -1180,6 +1235,7 @@ pub(crate) async fn load_device_event_for_input_in_tx(
             summary: r.summary,
             content: r.content,
             artifacts: r.artifacts_json,
+            payload: r.payload_json,
             operation_instruction: r.operation_instruction,
             source_message_id: r.op_source_message_id.or(r.task_source_message_id),
             occurred_at: r.occurred_at,

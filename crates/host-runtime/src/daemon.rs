@@ -3,11 +3,13 @@
 //! Runs ONLY the built-in `DirectApiDriver` host agent with 6 native local tools.
 //! All legacy external CLI/ACP/Pi/subagent/worktree orchestration has been removed.
 
+use crate::antigravity::bridge::AntigravitySidecarBridge;
+use crate::antigravity::AntigravitySidecarStatus;
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::dirs;
 use crate::personal_agent::{
     normalize_server_url, HarnessTogglePatch, LocalAccountScope, PersonalAgentLocalSettings,
-    PersonalAgentLocalSettingsPatch, PersonalAgentScope,
+    PersonalAgentLocalSettingsPatch, PersonalAgentProject, PersonalAgentScope,
 };
 use crate::store::{
     CachedMessage, GrantEntry, HostStore, LocalPolicy, PendingReply, ProcessedMessage,
@@ -73,6 +75,8 @@ pub struct HostRuntimeOptions {
     /// When true (desktop app mode), do not auto-load global `host-auth.json` on boot;
     /// credentials activate only for the logged-in desktop account.
     pub desktop_account_scoped: bool,
+    /// Optional isolated home directory override (used for controlled Sidecar testing/isolation).
+    pub home_dir_override: Option<PathBuf>,
 }
 
 impl Default for HostRuntimeOptions {
@@ -82,6 +86,7 @@ impl Default for HostRuntimeOptions {
             host_name: None,
             grace: Duration::from_secs(5),
             desktop_account_scoped: false,
+            home_dir_override: None,
         }
     }
 }
@@ -104,6 +109,7 @@ pub struct HostRuntime {
     live_out_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
     bg_started: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub(crate) running_pa_ops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    sidecar_bridge: Arc<AntigravitySidecarBridge>,
 }
 
 impl HostRuntime {
@@ -118,7 +124,9 @@ impl HostRuntime {
     pub fn with_data_dir(data_dir: PathBuf, options: HostRuntimeOptions) -> Result<Self, String> {
         let store = Arc::new(HostStore::open(&data_dir)?);
         let _ = store.pa_recover_interrupted_operations();
+        crate::pa_attachments::cleanup_terminal_staged_attachments(&store);
         let engine = SupervisorEngine::new(store.clone());
+        let sidecar_bridge = Arc::new(AntigravitySidecarBridge::new(data_dir.clone()));
         let desktop_account_scoped = options.desktop_account_scoped;
         let auth_path = data_dir.join("host-auth.json");
         let auth_loaded = if desktop_account_scoped {
@@ -153,7 +161,135 @@ impl HostRuntime {
             live_out_tx: Arc::new(Mutex::new(None)),
             bg_started: Arc::new(Mutex::new(None)),
             running_pa_ops: Arc::new(Mutex::new(HashMap::new())),
+            sidecar_bridge,
         })
+    }
+
+    pub fn home_dir(&self) -> Option<PathBuf> {
+        self._options
+            .home_dir_override
+            .clone()
+            .or_else(::dirs::home_dir)
+    }
+
+    pub fn sidecar_bridge(&self) -> &Arc<AntigravitySidecarBridge> {
+        &self.sidecar_bridge
+    }
+
+    pub async fn ensure_sidecar_bridge(&self) -> Result<u16, String> {
+        self.sidecar_bridge.ensure_started().await
+    }
+
+    pub fn antigravity_sidecar_status(
+        &self,
+        home_dir: Option<&std::path::Path>,
+        harness_enabled: Option<bool>,
+    ) -> Result<AntigravitySidecarStatus, String> {
+        let resolved_home = match home_dir {
+            Some(p) => p.to_path_buf(),
+            None => self.home_dir().ok_or_else(|| "无法获取用户目录".to_string())?,
+        };
+        Ok(crate::antigravity::install::inspect_sidecar(
+            &self.sidecar_bridge.config_path(),
+            &resolved_home,
+            self.sidecar_bridge.runtime_snapshot(),
+            harness_enabled,
+        ))
+    }
+
+    pub async fn install_antigravity_sidecar(
+        &self,
+        home_dir: Option<&std::path::Path>,
+        harness_enabled: Option<bool>,
+    ) -> Result<AntigravitySidecarStatus, String> {
+        let resolved_home = match home_dir {
+            Some(p) => p.to_path_buf(),
+            None => self.home_dir().ok_or_else(|| "无法获取用户目录".to_string())?,
+        };
+        let _ = self.sidecar_bridge.ensure_started().await?;
+        let status = crate::antigravity::install::install_sidecar(
+            &self.sidecar_bridge.config_path(),
+            &resolved_home,
+            self.sidecar_bridge.runtime_snapshot(),
+            harness_enabled,
+        )?;
+        self.push_live_capabilities_refresh();
+        Ok(status)
+    }
+
+    pub fn uninstall_antigravity_sidecar(
+        &self,
+        home_dir: Option<&std::path::Path>,
+        harness_enabled: Option<bool>,
+    ) -> Result<AntigravitySidecarStatus, String> {
+        let resolved_home = match home_dir {
+            Some(p) => p.to_path_buf(),
+            None => self.home_dir().ok_or_else(|| "无法获取用户目录".to_string())?,
+        };
+        let status = crate::antigravity::install::uninstall_sidecar(
+            &self.sidecar_bridge.config_path(),
+            &resolved_home,
+            self.sidecar_bridge.runtime_snapshot(),
+            harness_enabled,
+        )?;
+        self.push_live_capabilities_refresh();
+        Ok(status)
+    }
+
+    fn push_live_capabilities_refresh(&self) {
+        let Some(auth) = self.current_auth() else {
+            return;
+        };
+        let Some(host_id) = auth.host_id.as_deref() else {
+            return;
+        };
+        if let Some(tx) = self.live_out_tx.lock().unwrap().clone() {
+            self.push_all_personal_agent_syncs(&auth.server_url, host_id, &tx);
+        }
+    }
+
+    pub(crate) fn enrich_pa_capabilities(
+        &self,
+        settings: &PersonalAgentLocalSettings,
+        payload: &mut Value,
+    ) {
+        let ag_enabled = settings
+            .harnesses
+            .iter()
+            .find(|h| h.id == "antigravity")
+            .map(|h| h.enabled);
+        let Ok(st) = self.antigravity_sidecar_status(None, ag_enabled) else {
+            return;
+        };
+        if let Some(caps) = payload.get_mut("capabilities").and_then(Value::as_object_mut) {
+            caps.insert(
+                "antigravity_sidecar".into(),
+                json!({
+                    "sidecar_id": st.sidecar_id,
+                    "detected": st.detected,
+                    "install_status": st.install_status,
+                    "bridge_running": st.bridge_running,
+                    "connected": st.connected,
+                    "agentapi_available": st.agentapi_available,
+                    "agentapi_error": st.agentapi_error,
+                    "supports_continue": st.supports_continue,
+                    "supports_create_in_existing_project": false,
+                }),
+            );
+        }
+        if let Some(arr) = payload.get_mut("harnesses").and_then(Value::as_array_mut) {
+            for h in arr {
+                if h.get("id").and_then(Value::as_str) == Some("antigravity") {
+                    let mut caps = vec!["continue_only".to_string()];
+                    if st.supports_continue {
+                        caps.push("continue_session".to_string());
+                    }
+                    if let Some(obj) = h.as_object_mut() {
+                        obj.insert("capabilities".into(), json!(caps));
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn live_out_tx_clone(&self) -> Option<mpsc::Sender<Value>> {
@@ -658,7 +794,9 @@ impl HostRuntime {
             return;
         }
         if let Some(tx) = self.live_out_tx.lock().unwrap().clone() {
-            let _ = tx.try_send(settings.sync_frame(&scope.host_id, &scope.account_user_id));
+            let mut frame = settings.sync_frame(&scope.host_id, &scope.account_user_id);
+            self.enrich_pa_capabilities(settings, &mut frame);
+            let _ = tx.try_send(frame);
         }
     }
 
@@ -673,7 +811,9 @@ impl HostRuntime {
             if acc.server_url == normalize_server_url(server_url) {
                 if let Ok(scope) = PersonalAgentScope::new(server_url, host_id, &acc.user_id) {
                     if let Ok(settings) = self.store.personal_agent_settings(&scope) {
-                        let _ = out_tx.try_send(settings.sync_frame(host_id, &acc.user_id));
+                        let mut frame = settings.sync_frame(host_id, &acc.user_id);
+                        self.enrich_pa_capabilities(&settings, &mut frame);
+                        let _ = out_tx.try_send(frame);
                     }
                 }
             }
@@ -684,7 +824,9 @@ impl HostRuntime {
             .list_personal_agent_accounts_for_host(server_url, host_id)
         {
             for (uid, settings) in entries {
-                let _ = out_tx.try_send(settings.sync_frame(host_id, &uid));
+                let mut frame = settings.sync_frame(host_id, &uid);
+                self.enrich_pa_capabilities(&settings, &mut frame);
+                let _ = out_tx.try_send(frame);
             }
         }
     }
@@ -699,6 +841,10 @@ impl HostRuntime {
             return Err("宿主机尚未配对".into());
         }
         self.stop_ws_only();
+        let bridge = self.sidecar_bridge.clone();
+        tokio::spawn(async move {
+            let _ = bridge.ensure_started().await;
+        });
         let (stop_tx, stop_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         *self.conn_stop.lock().unwrap() = Some(stop_tx);
@@ -740,6 +886,7 @@ impl HostRuntime {
 
     pub async fn shutdown_all(&self) {
         self.stop_ws_only();
+        self.sidecar_bridge.stop();
         if let Some(tx) = self.bg_started.lock().unwrap().take() {
             let _ = tx.send(true);
         }
@@ -1351,6 +1498,9 @@ impl HostRuntime {
             "pa_task_event_ack" => {
                 self.handle_pa_task_event_ack(&v, auth);
             }
+            "pa_op_settled" => {
+                self.handle_pa_op_settled(&v, auth);
+            }
             "supervisor_config_sync" => {
                 if let Some(sup) = v.get("supervisor") {
                     self.apply_supervisor_config_sync(sup);
@@ -1712,6 +1862,9 @@ pub fn run_cli() {
     let mut pa_approval_mode: Option<String> = None;
     let mut pa_allow_roots: Vec<String> = Vec::new();
     let mut pa_harnesses: Vec<HarnessTogglePatch> = Vec::new();
+    let mut pa_projects: Vec<PersonalAgentProject> = Vec::new();
+    let mut pa_home_dir: Option<PathBuf> = None;
+    let mut install_ag_sidecar = false;
 
     let parse_on_off = |raw: &str, flag: &str| -> bool {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -1782,6 +1935,23 @@ pub fn run_cli() {
                     ..Default::default()
                 });
             }
+            "--pa-project" if i + 1 < args.len() => {
+                i += 1;
+                match serde_json::from_str::<PersonalAgentProject>(&args[i]) {
+                    Ok(p) => pa_projects.push(p),
+                    Err(e) => {
+                        eprintln!("--pa-project JSON 无效：{e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--pa-home-dir" if i + 1 < args.len() => {
+                i += 1;
+                pa_home_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--install-antigravity-sidecar" => {
+                install_ag_sidecar = true;
+            }
             other => {
                 eprintln!("未知参数：{other}\n\n{CLI_USAGE}");
                 std::process::exit(1);
@@ -1795,6 +1965,7 @@ pub fn run_cli() {
         host_name: name.clone(),
         grace: Duration::from_secs(5),
         desktop_account_scoped: false,
+        home_dir_override: pa_home_dir,
     });
     runtime.set_callbacks(Arc::new(CliLogCallbacks));
 
@@ -1839,7 +2010,8 @@ pub fn run_cli() {
             || pa_first_harness_local_tools.is_some()
             || pa_approval_mode.is_some()
             || !pa_allow_roots.is_empty()
-            || !pa_harnesses.is_empty();
+            || !pa_harnesses.is_empty()
+            || !pa_projects.is_empty();
         if has_pa_patch {
             let Some(acc_id) = pa_account.as_deref() else {
                 eprintln!("修改个人 Agent 本机配置时必须提供 --pa-account <USER_ID>");
@@ -1860,16 +2032,23 @@ pub fn run_cli() {
                 allowed_roots: (!pa_allow_roots.is_empty()).then_some(pa_allow_roots),
                 default_harness: None,
                 harnesses: (!pa_harnesses.is_empty()).then_some(pa_harnesses),
-                projects: None,
+                projects: (!pa_projects.is_empty()).then_some(pa_projects),
             };
             if let Err(e) = runtime.update_personal_agent_settings(&scope, patch) {
                 eprintln!("保存个人 Agent 本机配置失败：{e}");
                 return 1;
             }
         }
+        if install_ag_sidecar {
+            if let Err(e) = runtime.install_antigravity_sidecar(None, None).await {
+                eprintln!("安装 Antigravity Sidecar 失败：{e}");
+                return 1;
+            }
+        }
         if no_run {
             return 0;
         }
+        let _ = runtime.ensure_sidecar_bridge().await;
         if let Err(e) = runtime.start_embedded() {
             eprintln!("启动宿主失败：{e}");
             return 1;
