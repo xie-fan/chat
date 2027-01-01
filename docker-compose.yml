@@ -42,6 +42,12 @@ services:
       CLIENT_UPDATE_PROXY: ${CLIENT_UPDATE_PROXY:-}
       # 测试/GHE 才用：GitHub API 地址，默认 https://api.github.com
       GITHUB_API_BASE: ${GITHUB_API_BASE:-}
+      # 个人 Agent（可选）：未设 AGENT_SERVICE_TOKEN 时内网监听自动关闭，不影响旧 Chat 默认启动
+      # 内网监听端口绝不映射到宿主机 ports，仅在 Compose 网络内给 agent 服务访问
+      AGENT_INTERNAL_BIND: ${AGENT_INTERNAL_BIND:-0.0.0.0:8081}
+      AGENT_MASTER_KEY: ${AGENT_MASTER_KEY:-}
+      AGENT_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN:-}
+      AGENT_LEASE_TTL_SECS: ${AGENT_LEASE_TTL_SECS:-60}
       # 服务器对外地址（public_url）不走环境变量，在客户端「管理」后台设置；
       # 默认 https://chat.287152.xyz，是推送 Click 与客户端更新下载地址的前缀
       # （显式设为空 = 更新下载地址按请求 Host 拼）
@@ -53,3 +59,23 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  # 个人 Agent 常驻进程（默认不随 `docker compose up` 启动，保持旧 Chat 零配置可启动；
+  # 在 .env 配置 AGENT_MASTER_KEY / AGENT_SERVICE_TOKEN 并设 COMPOSE_PROFILES=agent 或用 --profile agent 启用；
+  # 私有 Go SDK 构建通过 gitignored docker-compose.override.yml 挂载 BuildKit secret `agent_sdk_deploy_key`，见 README）
+  agent:
+    profiles: ["agent"]
+    build:
+      context: ./agentd
+      dockerfile: Dockerfile
+      args:
+        LOCAL_SDK_PROXY: ${AGENT_LOCAL_SDK_PROXY:-false}
+    restart: unless-stopped
+    environment:
+      AGENT_INTERNAL_URL: ${AGENT_INTERNAL_URL:-http://server:8081}
+      AGENT_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN:-}
+      AGENT_LEASE_TTL_SECS: ${AGENT_LEASE_TTL_SECS:-60}
+      AGENT_MAX_CONCURRENCY: ${AGENT_MAX_CONCURRENCY:-8}
+      AGENT_LOG_LEVEL: ${AGENT_LOG_LEVEL:-info}
+    depends_on:
+      - server

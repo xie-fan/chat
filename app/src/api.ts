@@ -1,5 +1,9 @@
 import { cacheKey, removeLocalCache } from "./localCache";
 import {
+  bootNative, forgetNative, nativeAccess, nativeAttached, nativeCall, nativeDesktop, nativeJson,
+  restoreNative, saveNativeLogin, stopNative, updateNativeAccess, whileActive,
+} from "./nativeCore";
+import {
   accountIdOf,
   authKey,
   encServer,
@@ -73,6 +77,8 @@ import type {
   BackupCreated,
   BackupList,
   BackupTicket,
+  CancelBatchResp,
+  ClientTaskActionReq,
   RestoreResult,
   ChatRecord,
   ConversationDetail,
@@ -88,16 +94,23 @@ import type {
   HarnessPresence,
   HarnessSettingsView,
   InviteView,
+  MessageTaskDetailView,
   MessagesPage,
   MessageView,
+  OperateTaskResp,
+  PersonalAgentHostView,
+  PersonalAgentView,
   PrefUpdate,
   PushState,
   RequestsView,
+  RetryInputResp,
   SessionView,
   AnnouncementView,
   PinEntry,
   ServerInfo,
   StorageView,
+  UpdatePersonalAgentReq,
+  UserModelView,
   UserPublic,
 } from "./types";
 
@@ -160,6 +173,7 @@ export function setServer(url: string) {
     sessionStorage.setItem(SS_CUR_SERVER, next); // 每次都重写：清了 sessionStorage 也能补回
   } catch {}
   if (next === getServer()) return;
+  stopNative();
   currentServer = next;
   // 已在列表里的服务器顶到最近使用；没登录过的新地址等登录成功才入列
   try {
@@ -223,10 +237,19 @@ export function removeServer(url: string): string {
   try {
     const rts = new Set<string>();
     const curRt = readAuth(localStorage, scope)?.refresh;
-    if (curRt) rts.add(curRt);
+    const activeUser = readAuth(localStorage, scope)?.user.id;
+    if (__IS_DESKTOP_TARGET__ && nativeDesktop && curRt && activeUser && curRt.startsWith("native:")) {
+      forgetNative({ server: norm, userId: activeUser }, curRt, true);
+    } else if (curRt) {
+      rts.add(curRt);
+    }
     for (const acc of listSavedAccountsIn(localStorage)) {
       if ((normalizeServerUrl(acc.serverUrl) ?? acc.serverUrl) === norm) {
-        if (acc.refresh) rts.add(acc.refresh);
+        if (__IS_DESKTOP_TARGET__ && nativeDesktop && acc.refresh.startsWith("native:")) {
+          if (acc.refresh !== curRt) forgetNative({ server: norm, userId: acc.user.id }, acc.refresh, true);
+        } else if (acc.refresh) {
+          rts.add(acc.refresh);
+        }
         removeSavedAccountIn(localStorage, acc.id);
       }
     }
@@ -240,6 +263,7 @@ export function removeServer(url: string): string {
     removeServerData(localStorage, scope);
     removeServerEntry(localStorage, norm);
     bootstrapFallbackServers.delete(norm);
+    personalAgentUnsupportedServers.delete(norm);
   } catch {}
   try {
     sessionStorage.removeItem(kickReasonKey(scope));
@@ -311,17 +335,17 @@ export function watchIdentity(onChange: () => void) {
   });
 }
 
-export function saveSession(r: AuthResponse, serverName?: string) {
+export async function saveSession(r: AuthResponse, serverName?: string) {
   const srv = getServer();
   const scope = encServer(srv);
   const prev = readAuth(localStorage, scope)?.user.id ?? "";
+  const credentials = { access: r.access_token, refresh: r.refresh_token, user: r.user };
+  const gen = session();
+  const saved = nativeDesktop ? await saveNativeLogin({ server: srv, userId: r.user.id }, credentials) : credentials;
+  requireSession(gen);
   // 换号：清掉上一个账号在本服务器键下的快照，防串号（别的服务器不动）
   if (prev && prev !== r.user.id) removeLocalCache(localStorage, cacheKey(scope, prev));
-  writeAuth(localStorage, scope, {
-    access: r.access_token,
-    refresh: r.refresh_token,
-    user: r.user,
-  });
+  writeAuth(localStorage, scope, saved);
   try {
     upsertServer(localStorage, srv, {
       username: r.user.username,
@@ -332,25 +356,61 @@ export function saveSession(r: AuthResponse, serverName?: string) {
     upsertSavedAccountIn(localStorage, {
       serverUrl: srv,
       serverName: knownName,
-      access: r.access_token,
-      refresh: r.refresh_token,
-      user: r.user,
+      ...saved,
     });
   } catch {}
   sessionGen++; // 新登录 = 新会话
   boundIdentity = storedIdentity();
 }
+export function activeCredentials() {
+  return readAuth(localStorage, serverScope());
+}
+
+// 在 React 首次读取账号前对齐托盘期间的令牌轮换、强制下线和离线快照。
+export async function prepareNativeSession() {
+  if (!nativeDesktop) return;
+  const beforeBoot = session();
+  const resume = await bootNative();
+  if (session() !== beforeBoot) return;
+  if (resume) {
+    setServer(resume.server);
+    sessionGen = resume.generation;
+  }
+  const auth = activeCredentials();
+  if (!auth || hasSkipAutoLogin()) return;
+  const gen = session();
+  const account = { server: getServer(), userId: auth.user.id };
+  // 兼容早期客户端存放在 WebView 的登录态。
+  if (!auth.refresh.startsWith("native:")) {
+    const migrated = await saveNativeLogin(account, auth);
+    if (session() !== gen) return;
+    writeAuth(localStorage, serverScope(), migrated);
+    updateSavedAccountTokensIn(localStorage, accountIdOf(account.server, account.userId), migrated);
+    auth.refresh = migrated.refresh;
+  }
+  const restored = await restoreNative(account, auth.refresh);
+  if (session() !== gen) return;
+  if (!restored || restored.revoked) {
+    clearSession();
+    sessionStorage.setItem(kickReasonKey(serverScope()), restored?.revoked === "disabled" ? LOGOUT_DISABLED : LOGOUT_EXPIRED);
+  }
+}
+
 export function loadSession(): { user: UserPublic } | null {
   const a = readAuth(localStorage, serverScope());
   return a ? { user: a.user } : null;
 }
 /** 仅清某服务器上当前活跃用户的凭据与敏感/用户专属数据，保留同服务器其他已保存账号的缓存与草稿 */
-function clearActiveUserOnScope(srv: string, scope: string) {
-  const uid = readAuth(localStorage, scope)?.user.id;
+function clearActiveUserOnScope(srv: string, scope: string, logout = false) {
+  const account = readAuth(localStorage, scope);
+  const uid = account?.user.id;
   try {
     localStorage.removeItem(authKey(scope));
   } catch {}
   if (uid) {
+    if (__IS_DESKTOP_TARGET__ && nativeDesktop && account.refresh.startsWith("native:")) {
+      forgetNative({ server: srv, userId: uid }, account.refresh, logout);
+    }
     removeSavedAccountIn(localStorage, accountIdOf(srv, uid));
     removeUserServerData(localStorage, scope, uid);
   } else {
@@ -361,10 +421,10 @@ function clearActiveUserOnScope(srv: string, scope: string) {
     if (!hasOthers) removeServerData(localStorage, scope);
   }
 }
-export function clearSession() {
+export function clearSession(logout = false) {
   // 登出/被踢：只清本服务器当前账号的凭据与数据，其他服务器及同服其他已保存账号不受影响
   const srv = getServer();
-  clearActiveUserOnScope(srv, encServer(srv));
+  clearActiveUserOnScope(srv, encServer(srv), logout);
   sessionGen++; // 登出 = 旧会话作废
   boundIdentity = storedIdentity();
 }
@@ -398,7 +458,7 @@ export function currentAccountId(): string | null {
 export function removeAccount(id: string): SavedAccount[] {
   const curId = currentAccountId();
   const target = listSavedAccountsIn(localStorage).find((a) => a.id === id);
-  if (target?.refresh) {
+  if (target?.refresh && (!__IS_DESKTOP_TARGET__ || !nativeDesktop || !target.refresh.startsWith("native:"))) {
     const base = normalizeServerUrl(target.serverUrl) ?? target.serverUrl;
     void timedFetch(`${base}/v1/auth/logout`, {
       method: "POST",
@@ -408,10 +468,13 @@ export function removeAccount(id: string): SavedAccount[] {
   }
   const next = removeSavedAccountIn(localStorage, id);
   if (curId && id === curId) {
-    clearSession();
+    clearSession(true);
     window.dispatchEvent(new Event("chat:logout"));
   } else if (target) {
     const base = normalizeServerUrl(target.serverUrl) ?? target.serverUrl;
+    if (__IS_DESKTOP_TARGET__ && nativeDesktop && target.refresh.startsWith("native:")) {
+      forgetNative({ server: base, userId: target.user.id }, target.refresh, true);
+    }
     removeUserServerData(localStorage, encServer(base), target.user.id);
   }
   return next;
@@ -462,6 +525,12 @@ export async function addAccount(
       }
     } catch {}
   }
+  const credentials = { access: authResp.access_token, refresh: authResp.refresh_token, user };
+  const saved = nativeDesktop ? await saveNativeLogin({ server: srv, userId: user.id }, credentials) : credentials;
+  if (nativeDesktop && readAuth(localStorage, encServer(srv))?.user.id === user.id) {
+    // 重新验证一个已在使用的账号时，同步替换服务器当前的登录标识。
+    writeAuth(localStorage, encServer(srv), saved);
+  }
   const cleanName = serverName?.trim() || undefined;
   upsertServer(localStorage, srv, {
     username: user.username,
@@ -470,9 +539,7 @@ export async function addAccount(
   const updated = upsertSavedAccountIn(localStorage, {
     serverUrl: srv,
     serverName: cleanName ?? listServersIn(localStorage).find((s) => s.url === srv)?.name,
-    access: authResp.access_token,
-    refresh: authResp.refresh_token,
-    user,
+    ...saved,
   });
   return updated.find((a) => a.id === accountIdOf(srv, user.id))!;
 }
@@ -641,6 +708,18 @@ async function refreshOnce(gen: number, srv: string, rt: string): Promise<Refres
     return cur !== undefined && cur !== rt;
   };
   if (swapped()) return { r: "ok" };
+  if (nativeAttached()) {
+    try {
+      const access = await nativeCall<string>("refresh", { access: nativeAccess() ?? "" });
+      if (gen !== session() || getServer() !== srv) return { r: "invalid" };
+      updateNativeAccess(access);
+      return { r: "ok" };
+    } catch {
+      // 明确拒绝通过 force_logout 统一处理，网络错误保留当前登录。
+      return { r: "transient" };
+    }
+  }
+  if (nativeDesktop) return { r: "transient" };
   let r: AuthResponse;
   try {
     const res = await timedFetch(`${srv}/v1/auth/refresh`, {
@@ -768,7 +847,7 @@ async function raw(
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string>),
   };
-  const at = readAuth(localStorage, encServer(srv))?.access;
+  const at = nativeAccess() ?? readAuth(localStorage, encServer(srv))?.access;
   if (at) headers["authorization"] = `Bearer ${at}`;
   if (typeof init?.body === "string") headers["Content-Type"] = "application/json";
   if (
@@ -800,9 +879,19 @@ async function callWithResponse<T>(
 ): Promise<{ data: T; res: Response }> {
   const gen = session();
   const srv = getServer();
-  let res = await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 1);
+  requireIdentity();
+  const native = nativeAttached() && !NO_REFRESH_PATHS.has(path) && !init?.signal &&
+    (init?.body == null || typeof init.body === "string");
+  let res = native
+    ? await nativeJson(path, init, opts?.timeoutMs ?? REQUEST_TIMEOUT_MS)
+    : await raw(srv, path, init, opts?.timeoutMs, opts?.onProgress, 1);
   requireSession(gen);
   if (res.status === 401 && !NO_REFRESH_PATHS.has(path)) {
+    // Rust 已使用本次请求的 access 做过单飞刷新和一次重试。
+    if (native) {
+      if (await serverDenied(res)) denySession(401, LOGOUT_EXPIRED, srv);
+      throw new ApiError(503, "暂时连不上服务器，请稍后再试");
+    }
     const refreshed = await tryRefresh(gen, srv);
     requireSession(gen);
     if (refreshed.r === "transient") throw new ApiError(503, "暂时连不上服务器，请稍后再试");
@@ -860,8 +949,12 @@ async function callWithResponse<T>(
 }
 
 async function call<T>(path: string, init?: RequestInit, opts?: CallOptions): Promise<T> {
-  return (await callWithResponse<T>(path, init, opts)).data;
+  const task = callWithResponse<T>(path, init, opts);
+  return (await (nativeDesktop && init?.method ? whileActive(task) : task)).data;
 }
+
+/** 供按需加载的子模块（如管理员模型配置）复用统一鉴权、刷新与错误处理，避免增大初始 Web 包体。 */
+export const apiRequest = call;
 
 function parseGrantVersionHeader(res: Response): number | null {
   const rawVer = res.headers?.get?.("x-grant-version");
@@ -952,11 +1045,27 @@ function syncAccountProfile(u: UserPublic) {
 // ---------- bootstrap ----------
 // 按服务器记录是否缺少 GET /v1/bootstrap（404 降级后本会话不再重复请求）
 const bootstrapFallbackServers = new Set<string>();
+const personalAgentUnsupportedServers = new Set<string>();
 
 /** 测试用：清理按服务器记录的 /v1/bootstrap 404 降级缓存 */
 export function resetBootstrapFallback(srv?: string) {
   if (srv) bootstrapFallbackServers.delete(normalizeServerUrl(srv) ?? srv);
   else bootstrapFallbackServers.clear();
+}
+
+export function isPersonalAgentUnsupported(srv?: string): boolean {
+  const key = normalizeServerUrl(srv ?? getServer()) ?? (srv ?? getServer());
+  return personalAgentUnsupportedServers.has(key);
+}
+
+export function markPersonalAgentUnsupported(srv?: string): void {
+  const key = normalizeServerUrl(srv ?? getServer()) ?? (srv ?? getServer());
+  personalAgentUnsupportedServers.add(key);
+}
+
+export function resetPersonalAgentUnsupported(srv?: string): void {
+  if (srv) personalAgentUnsupportedServers.delete(normalizeServerUrl(srv) ?? srv);
+  else personalAgentUnsupportedServers.clear();
 }
 
 async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResult> {
@@ -1026,6 +1135,13 @@ export const bootstrap = {
   },
 };
 
+function avatarFormData(file: Blob): FormData {
+  const fd = new FormData();
+  const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
+  fd.append("file", file, `avatar.${ext}`);
+  return fd;
+}
+
 // ---------- auth ----------
 export const auth = {
   register: (username: string, password: string, display_name?: string, inviteCode?: string) =>
@@ -1041,8 +1157,10 @@ export const auth = {
   logout: () => {
     if (!identityMatches()) return; // 存储里已是别的标签页的账号
     const rt = readAuth(localStorage, serverScope())?.refresh;
-    if (rt) post("/auth/logout", { refresh_token: rt }).catch(() => {});
-    clearSession();
+    if (rt && (!__IS_DESKTOP_TARGET__ || !nativeDesktop || !rt.startsWith("native:"))) {
+      post("/auth/logout", { refresh_token: rt }).catch(() => {});
+    }
+    clearSession(true);
   },
   me: async () => {
     const u = await get<UserPublic>("/users/me");
@@ -1056,10 +1174,7 @@ export const auth = {
   },
   /** 上传已裁好的头像；字段名 file，返回更新后的本人资料 */
   uploadAvatar: async (file: Blob) => {
-    const fd = new FormData();
-    const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
-    fd.append("file", file, `avatar.${ext}`);
-    const u = await call<UserPublic>("/users/me/avatar", { method: "PUT", body: fd }, { timeoutMs: 0 });
+    const u = await call<UserPublic>("/users/me/avatar", { method: "PUT", body: avatarFormData(file) }, { timeoutMs: 0 });
     syncAccountProfile(u);
     return u;
   },
@@ -1352,7 +1467,7 @@ export const files = {
       return timedFetch(url, {
         cache: "no-store",
         headers: {
-          authorization: `Bearer ${readAuth(localStorage, encServer(srv))?.access ?? ""}`,
+          authorization: `Bearer ${nativeAccess() ?? readAuth(localStorage, encServer(srv))?.access ?? ""}`,
         },
       });
     };
@@ -1407,9 +1522,9 @@ export const admin = {
   createInvite: (body: CreateInviteReq) => post<InviteView>("/admin/invites", body),
   /** 撤销（幂等 204） */
   revokeInvite: (id: string) => del<void>(`/admin/invites/${id}`),
-  users: (q = "", offset = 0) =>
+  users: (q = "", offset = 0, opts?: { humanOnly?: boolean }) =>
     get<AdminUserView[]>(
-      `/admin/users?offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ""}`,
+      `/admin/users?offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ""}${opts?.humanOnly ? "&human_only=true" : ""}`,
     ),
   disable: (id: string) => post(`/admin/users/${id}/disable`),
   enable: (id: string) => post(`/admin/users/${id}/enable`),
@@ -1439,7 +1554,7 @@ export const admin = {
       if (!identityMatches()) return reject(new ApiError(0, "session changed"));
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `${getServer()}/v1/admin/restore`);
-      const at = readAuth(localStorage, serverScope())?.access;
+      const at = nativeAccess() ?? readAuth(localStorage, serverScope())?.access;
       if (at) xhr.setRequestHeader("authorization", `Bearer ${at}`);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable && onProgress)
@@ -1475,7 +1590,7 @@ export const admin = {
       await invoke("restore_dropped_backup", {
         id,
         server: getServer(),
-        access: readAuth(localStorage, serverScope())?.access ?? "",
+        access: nativeAccess() ?? readAuth(localStorage, serverScope())?.access ?? "",
         progress,
       });
     } catch (e) {
@@ -2007,4 +2122,28 @@ export const harnessApi = {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
+};
+
+// 个人 Agent（M1）用户侧接口
+export const personalAgentApi = {
+  get: () => get<PersonalAgentView>("/personal-agent"),
+  update: (body: UpdatePersonalAgentReq) => put<PersonalAgentView>("/personal-agent", body),
+  models: () => get<UserModelView[]>("/personal-agent/models"),
+  hosts: (refresh = false) =>
+    get<PersonalAgentHostView[]>(`/personal-agent/hosts${refresh ? "?refresh=1" : ""}`),
+  host: (hostId: string, refresh = false) =>
+    get<PersonalAgentHostView>(
+      `/personal-agent/hosts/${encodeURIComponent(hostId)}${refresh ? "?refresh=1" : ""}`,
+    ),
+  uploadAvatar: (file: Blob) =>
+    call<PersonalAgentView>("/personal-agent/avatar", { method: "PUT", body: avatarFormData(file) }, { timeoutMs: 0 }),
+  removeAvatar: () => call<PersonalAgentView>("/personal-agent/avatar", { method: "DELETE" }),
+  cancelBatch: (batchId: string) =>
+    post<CancelBatchResp>(`/personal-agent/batches/${encodeURIComponent(batchId)}/cancel`, {}),
+  retryInput: (inputId: string) =>
+    post<RetryInputResp>(`/personal-agent/inputs/${encodeURIComponent(inputId)}/retry`, {}),
+  messageDetail: (messageId: string) =>
+    get<MessageTaskDetailView>(`/personal-agent/messages/${encodeURIComponent(messageId)}/detail`),
+  taskAction: (taskId: string, body: ClientTaskActionReq) =>
+    post<OperateTaskResp>(`/personal-agent/tasks/${encodeURIComponent(taskId)}/actions`, body),
 };

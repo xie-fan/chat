@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, serverScope } from "./api";
+import { clearSkipAutoLogin, getServer, hasSkipAutoLogin, loadSession, prepareNativeSession, serverScope, session } from "./api";
 import { startAcpHost, stopAcpHost } from "./acpHost";
 import { clearMcpAccount, useDesktopHarness } from "./localMcp";
 import { clearAndroidPush, watchAndroidPush } from "./androidPush";
 import { draftsKey, readDrafts } from "./drafts";
 import { clearReedits, purgeReedits } from "./reedit";
-import { cacheKey, clearRecent, readLocalCache, seedRecent } from "./localCache";
+import { cacheKey, clearRecent, parseSnapshot, readLocalCache, seedRecent } from "./localCache";
+import { nativeDesktop, takeNativeResume, takeNativeSnapshot } from "./nativeCore";
 import { listenForNotificationClicks, notificationReady, syncWindowTitle } from "./notify";
 import { commitDraft, flushDrafts, getState, resetSessionState, setState, useAppSelector } from "./store";
 import { openConversationFromNotification, runBootstrap, startWs, stopWs } from "./ws";
@@ -20,7 +21,11 @@ function hydrateSavedSession(): boolean {
   if (!cached) return false;
   const scope = serverScope();
   purgeReedits(localStorage, scope, cached.id);
-  const snap = readLocalCache(localStorage, cacheKey(scope, cached.id));
+  const snap = __IS_DESKTOP_TARGET__ && nativeDesktop
+    ? (parseSnapshot(takeNativeSnapshot(getServer(), cached.id)) ??
+      readLocalCache(localStorage, cacheKey(scope, cached.id)))
+    : readLocalCache(localStorage, cacheKey(scope, cached.id));
+  const resume = takeNativeResume(cached.id);
   if (snap) seedRecent(snap.recent);
   setState({
     me: cached,
@@ -29,6 +34,11 @@ function hydrateSavedSession(): boolean {
     messages: snap?.messages ?? {},
     friends: snap?.friends ?? [],
     friendsLoaded: false,
+    ...(resume ? {
+      tab: resume.tab,
+      activeConv: resume.activeConv,
+      activeHarnessMachineId: resume.activeHarnessMachineId,
+    } : {}),
   });
   return true;
 }
@@ -43,7 +53,7 @@ export default function App() {
   useEffect(() => {
     clearSkipAutoLogin();
     if (bootFromSession) {
-      void runBootstrap();
+      if (!nativeDesktop) void runBootstrap();
       void startWs();
     }
   }, [bootFromSession]);
@@ -57,8 +67,8 @@ export default function App() {
     if (!meId) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenForNotificationClicks((id) => {
-      if (!disposed && getState().me) openConversationFromNotification(id);
+    void listenForNotificationClicks((id, jump) => {
+      if (!disposed && getState().me) openConversationFromNotification(id, jump);
     }, meId).then((stop) => {
       if (disposed) stop?.();
       else {
@@ -72,14 +82,15 @@ export default function App() {
     };
   }, [meId]);
 
-  // 桌面壳登录/切换账号后自动接入本地 ACP 宿主；退出时保留已独立配对的宿主凭据连接
+  const server = getServer();
+  // 桌面壳登录/切换账号后自动同步并接入本地 ACP 宿主；注销/切换时先停旧连接并清空活动归属
   useEffect(() => {
     if (meId) {
-      void startAcpHost(getServer());
+      void startAcpHost(server, meId);
     } else {
       void stopAcpHost({ keepPaired: true });
     }
-  }, [meId, bootSeq]);
+  }, [meId, bootSeq, server]);
 
   useEffect(() => {
     if (meId) return watchAndroidPush();
@@ -89,6 +100,7 @@ export default function App() {
   useEffect(() => {
     const onBeforeSwitch = () => {
       clearMcpAccount();
+      void stopAcpHost({ keepPaired: true });
       clearAndroidPush();
       flushDrafts();
     };
@@ -98,11 +110,17 @@ export default function App() {
       stopWs();
       void stopAcpHost({ keepPaired: true });
       resetSessionState();
-      if (hydrateSavedSession()) {
-        void runBootstrap();
-        void startWs();
-      }
-      setBootSeq((n) => n + 1);
+      const gen = session();
+      const restore = () => {
+        if (gen !== session()) return;
+        if (hydrateSavedSession()) {
+          if (!nativeDesktop) void runBootstrap();
+          void startWs();
+        }
+        setBootSeq((n) => n + 1);
+      };
+      if (nativeDesktop) void prepareNativeSession().catch(console.error).finally(restore);
+      else restore();
     };
     const onLogout = () => {
       clearMcpAccount();
@@ -128,7 +146,7 @@ export default function App() {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost();
+      void stopAcpHost({ keepPaired: true });
       resetSessionState();
     };
     window.addEventListener("chat:before-switch-account", onBeforeSwitch);

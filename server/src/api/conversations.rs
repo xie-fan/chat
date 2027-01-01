@@ -225,6 +225,7 @@ pub(super) async fn hydrate_conversation_last_message_cards(
     }
     if !card_msgs.is_empty() {
         crate::supervisor::hydrate_supervisor_cards(&st.pool, uid, &mut card_msgs).await;
+        crate::personal_agent::hydrate_message_statuses(&st.pool, uid, &mut card_msgs).await;
         for (idx, hydrated) in card_indices.into_iter().zip(card_msgs) {
             out[idx].last_message = Some(hydrated);
         }
@@ -294,6 +295,9 @@ pub(super) async fn create_group(
         return Err(AppError::bad_request("invite at least one friend"));
     }
     domain::ensure_friends(&st.pool, uid, &ids).await?;
+    if crate::personal_agent::contains_personal_agent(&st.pool, &ids).await? {
+        return Err(AppError::forbidden("个人 Agent 暂不支持加入群聊"));
+    }
 
     let name = req
         .name
@@ -455,6 +459,9 @@ pub(super) async fn add_members(
     domain::membership(&mut *tx, conv, uid)
         .await?
         .ok_or_else(|| AppError::forbidden("not a member of this conversation"))?;
+    if crate::personal_agent::contains_personal_agent(&mut *tx, &ids).await? {
+        return Err(AppError::forbidden("个人 Agent 暂不支持加入群聊"));
+    }
     let before = domain::member_ids(&mut *tx, conv).await?;
     // delivered_seq 从入群这一刻算：bot 只拉得到入群之后 @ 它的消息（行锁内读 last_seq）
     sqlx::query(

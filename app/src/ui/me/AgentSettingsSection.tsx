@@ -9,6 +9,7 @@ import {
   pairLocalHost,
   renameHostLocalFirst,
   setCloudControlEnabled,
+  subscribeLocalHostEvents,
   unpairLocalHost,
 } from "../../acpHost";
 import { useShallow } from "zustand/react/shallow";
@@ -29,6 +30,7 @@ import { LazyFallback } from "../ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import { confirmDialog } from "../Modal";
 import { hostRoleLabel, hostRoleRank } from "../supervisor/supervisorMeta";
+import { resolveLocalHostConnection } from "./localHarnessMeta";
 
 declare const __CHAT_DEV_API_TARGET__: string | undefined;
 
@@ -92,14 +94,36 @@ export default function AgentSettingsSection() {
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
 
   useEffect(() => {
-    if (desktop) {
-      void getLocalPolicy().then((p) => {
-        setCloudControlState(p.cloud_control_enabled);
-      });
+    if (!desktop) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void getLocalPolicy().then((p) => {
+      if (active) setCloudControlState(p.cloud_control_enabled);
+    });
+    void getHostPairStatus()
+      .then((st) => {
+        if (active) setPairStatus(st);
+      })
+      .catch(() => {});
+    void subscribeLocalHostEvents((ev) => {
+      if (!active || ev.type !== "host_status") return;
       void getHostPairStatus()
-        .then(setPairStatus)
+        .then((st) => {
+          if (!active) return;
+          setPairStatus(st);
+          if (st.paired && st.online) {
+            void refreshAcpBootstrap().catch(() => {});
+          }
+        })
         .catch(() => {});
-    }
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, [desktop]);
 
   useEffect(() => {
@@ -265,7 +289,7 @@ export default function AgentSettingsSection() {
               <strong>本机内置 Agent 宿主</strong>
               <span className="muted" style={{ fontSize: 12 }}>
                 {pairStatus?.paired
-                  ? `${pairStatus.host_name || "本机"} · ${pairStatus.online ? "在线" : "离线"}`
+                  ? `${pairStatus.host_name || "本机"} · ${resolveLocalHostConnection(pairStatus, cloudControl).label}`
                   : "将本机配对为内嵌宿主，直接在聊天里使用直连 LLM 与 6 个本机原生工具"}
               </span>
             </div>

@@ -211,8 +211,15 @@ impl Drop for ProcessJobGuard {
         #[cfg(not(windows))]
         if let Ok(mut pids) = self.pids.lock() {
             for pid in pids.drain(..) {
+                let pgid = format!("-{pid}");
                 let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
+                    .args(["-TERM", &pgid])
+                    .status();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pgid])
+                    .status();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
                     .status();
             }
         }

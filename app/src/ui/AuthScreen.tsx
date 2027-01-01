@@ -36,6 +36,7 @@ import {
 } from "../theme";
 import type { RegistrationMode } from "../types";
 import { runBootstrap, startWs } from "../ws";
+import { nativeDesktop } from "../nativeCore";
 import {
   ChevronDownIcon,
   EyeIcon,
@@ -186,14 +187,14 @@ export default function AuthScreen() {
               displayName.trim() || undefined,
               inviteCode.trim() || undefined,
             );
-      saveSession(r);
+      await saveSession(r);
       setServers(listServers());
       setAccounts(savedAccounts());
       setState({
         me: r.user,
         drafts: readDrafts(localStorage, serverScope(), r.user.id),
       });
-      void runBootstrap();
+      if (!nativeDesktop) void runBootstrap();
       void startWs();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : "操作失败");

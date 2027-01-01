@@ -9,12 +9,18 @@ use std::time::Duration;
 
 const MAX_TOKENS_PER_USER: i64 = 50;
 const MAX_CONTENT_CHARS: usize = 16_000;
+const MAX_NATIVE_ID_CHARS: usize = 256;
+const MAX_NATIVE_PATH_CHARS: usize = 512;
+const MAX_NATIVE_WORKSPACE_PATHS: usize = 16;
+const MAX_NATIVE_FULL_TEXT_CHARS: usize = 64_000;
 
 #[derive(Serialize, sqlx::FromRow)]
 pub(super) struct HarnessMachineView {
     id: Uuid,
     name: String,
     send_policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_id: Option<Uuid>,
     #[sqlx(skip)]
     online: bool,
     is_present: bool,
@@ -136,6 +142,29 @@ async fn machines(
 ) -> AppResult<Vec<HarnessMachineView>> {
     let mut rows = sqlx::query_as::<_, HarnessMachineView>(
         "SELECT t.id, t.name, t.send_policy, t.created_at, t.last_used_at,
+                CASE WHEN t.host_id IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM acp_host_grants g
+                           WHERE g.host_id = t.host_id
+                             AND g.user_id = t.user_id
+                             AND g.role IN ('owner', 'operator')
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM acp_host_grants og
+                            JOIN users ou ON ou.id = og.user_id
+                           WHERE og.host_id = t.host_id
+                             AND og.role = 'owner'
+                             AND ou.disabled_at IS NULL
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM acp_host_tokens ht
+                           WHERE ht.host_id = t.host_id
+                             AND ht.revoked_at IS NULL
+                             AND (ht.expires_at IS NULL OR ht.expires_at > now())
+                      )
+                     THEN t.host_id
+                     ELSE NULL
+                END AS host_id,
                 COALESCE(cfg.present_token_id = t.id, false) AS is_present,
                 latest.created_at AS last_message_at, latest.kind AS last_message_kind,
                 COALESCE(s.last_message_preview, '') AS last_message_preview,
@@ -354,6 +383,13 @@ pub(super) async fn put_presence(
             return Err(AppError::not_found("机器不存在"));
         }
     }
+    let prev_present_token_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT present_token_id FROM harness_settings WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(uid)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
     let presence = sqlx::query_as(
         "INSERT INTO harness_settings (user_id, present_token_id, present_updated_at)
          VALUES ($1, $2, now())
@@ -367,6 +403,10 @@ pub(super) async fn put_presence(
     .await?;
     tx.commit().await?;
     broadcast_presence(&st, uid, &presence);
+    drop(_guard);
+    if let Some(left_id) = prev_present_token_id.filter(|&prev| Some(prev) != req.token_id) {
+        crate::personal_agent::dispatch_deferred_approval_reminders(&st, uid, left_id).await;
+    }
     Ok(Json(presence))
 }
 
@@ -407,6 +447,11 @@ async fn away(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<Json<AwayResul
         }
         None => settings_for(&mut db, uid).await?.presence,
     };
+    drop(db);
+    drop(_guard);
+    if cleared {
+        crate::personal_agent::dispatch_deferred_approval_reminders(st, uid, id).await;
+    }
     Ok(Json(AwayResult { cleared, presence }))
 }
 
@@ -562,6 +607,7 @@ pub(super) async fn delete_machine(
     .await?;
     // 必须先做 CAS；外键的 ON DELETE SET NULL 无法更新在场时间。
     let presence = cas_away(&mut tx, uid, id).await?;
+    crate::personal_agent::resolve_machine_reminders_in_tx(&mut tx, uid, id).await?;
     sqlx::query("DELETE FROM harness_tokens WHERE user_id = $1 AND id = $2 RETURNING id")
         .bind(uid)
         .bind(id)
@@ -621,6 +667,8 @@ struct ClientState {
     name: String,
     send_policy: String,
     present_token_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_id: Option<Uuid>,
     #[serde(skip)]
     present_machine: Option<String>,
 }
@@ -629,6 +677,29 @@ impl Client {
     async fn state(&self, db: &mut PgConnection) -> AppResult<ClientState> {
         sqlx::query_as(
             "SELECT t.id AS machine_id, t.name, t.send_policy, cfg.present_token_id,
+                    CASE WHEN t.host_id IS NOT NULL
+                          AND EXISTS (
+                              SELECT 1 FROM acp_host_grants g
+                               WHERE g.host_id = t.host_id
+                                 AND g.user_id = t.user_id
+                                 AND g.role IN ('owner', 'operator')
+                          )
+                          AND EXISTS (
+                              SELECT 1 FROM acp_host_grants og
+                                JOIN users ou ON ou.id = og.user_id
+                               WHERE og.host_id = t.host_id
+                                 AND og.role = 'owner'
+                                 AND ou.disabled_at IS NULL
+                          )
+                          AND EXISTS (
+                              SELECT 1 FROM acp_host_tokens ht
+                               WHERE ht.host_id = t.host_id
+                                 AND ht.revoked_at IS NULL
+                                 AND (ht.expires_at IS NULL OR ht.expires_at > now())
+                          )
+                         THEN t.host_id
+                         ELSE NULL
+                    END AS host_id,
                     p.name AS present_machine
                FROM harness_tokens t
                LEFT JOIN harness_settings cfg ON cfg.user_id = t.user_id
@@ -720,15 +791,44 @@ impl NotificationOptions {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct PreflightReq {
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(flatten)]
+    options: NotificationOptions,
+}
+
 pub(super) async fn preflight(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Json(req): Json<NotificationOptions>,
+    Json(req): Json<PreflightReq>,
 ) -> AppResult<Json<Value>> {
     let client = require_client(&st, &headers).await?;
     let mut db = st.pool.acquire().await?;
     let state = client.state(&mut db).await?;
-    let decision = req.decide(&state)?;
+    let decision = req.options.decide(&state)?;
+    drop(db);
+    if let Some(host_id) = state.host_id {
+        if crate::personal_agent::check_harness_preflight_route(
+            &st,
+            client.user_id,
+            host_id,
+            req.harness.as_deref(),
+        )
+        .await?
+        {
+            return Ok(Json(json!({
+                "allowed": true,
+                "reason": "personal_agent_active",
+                "route": "personal_agent",
+                "notify_allowed": decision.allowed,
+                "notify_reason": decision.reason,
+                "machine": state.name,
+                "present_machine": state.present_machine,
+            })));
+        }
+    }
     Ok(Json(json!({
         "allowed": decision.allowed, "reason": decision.reason,
         "machine": state.name, "present_machine": state.present_machine,
@@ -766,6 +866,157 @@ async fn discard_upload(
     Ok(Some(path))
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NativeTextStatus {
+    Truncated,
+    SummaryOnly,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct NativeMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) root_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) workspace_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) full_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_status: Option<NativeTextStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_task_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_op_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) presented_on_native: Option<bool>,
+}
+
+fn clean_native_token(raw: Option<String>, field: &str, max: usize) -> AppResult<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.chars().any(char::is_control) || s.chars().count() > max {
+        return Err(AppError::bad_request(format!("{field} 无效或超过 {max} 字符")));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+impl NativeMeta {
+    pub(crate) fn normalize(mut self) -> AppResult<Option<Self>> {
+        for (slot, field) in [
+            (&mut self.root_conversation_id, "native.root_conversation_id"),
+            (&mut self.conversation_id, "native.conversation_id"),
+            (&mut self.project_id, "native.project_id"),
+            (&mut self.turn_id, "native.turn_id"),
+            (&mut self.event_id, "native.event_id"),
+            (&mut self.approval_id, "native.approval_id"),
+        ] {
+            *slot = clean_native_token(slot.take(), field, MAX_NATIVE_ID_CHARS)?;
+        }
+        self.cwd = clean_native_token(self.cwd.take(), "native.cwd", MAX_NATIVE_PATH_CHARS)?;
+        if self.workspace_paths.len() > MAX_NATIVE_WORKSPACE_PATHS {
+            return Err(AppError::bad_request(format!(
+                "native.workspace_paths 不能超过 {MAX_NATIVE_WORKSPACE_PATHS} 项"
+            )));
+        }
+        let mut paths = Vec::with_capacity(self.workspace_paths.len());
+        for raw in self.workspace_paths.drain(..) {
+            if let Some(p) = clean_native_token(Some(raw), "native.workspace_paths", MAX_NATIVE_PATH_CHARS)? {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        self.workspace_paths = paths;
+        self.full_text = match self.full_text.take() {
+            Some(t) if t.trim().is_empty() => None,
+            Some(t) if t.chars().count() > MAX_NATIVE_FULL_TEXT_CHARS => {
+                return Err(AppError::bad_request(format!(
+                    "native.full_text 不能超过 {MAX_NATIVE_FULL_TEXT_CHARS} 字符"
+                )));
+            }
+            other => other,
+        };
+        if matches!(self.text_status, Some(NativeTextStatus::SummaryOnly)) && self.full_text.is_some()
+            || matches!(self.text_status, Some(NativeTextStatus::Truncated)) && self.full_text.is_none()
+        {
+            return Err(AppError::bad_request("native.text_status 与 native.full_text 冲突"));
+        }
+        self.source_runtime = match self.source_runtime.take() {
+            Some(raw) => {
+                let s = raw.trim();
+                if s.is_empty() {
+                    None
+                } else if matches!(s, "antigravity_desktop" | "antigravity_cli") {
+                    Some(s.to_owned())
+                } else {
+                    return Err(AppError::bad_request("native.source_runtime 无效"));
+                }
+            }
+            None => None,
+        };
+        let empty = self.root_conversation_id.is_none()
+            && self.conversation_id.is_none()
+            && self.project_id.is_none()
+            && self.workspace_paths.is_empty()
+            && self.cwd.is_none()
+            && self.turn_id.is_none()
+            && self.event_id.is_none()
+            && self.approval_id.is_none()
+            && self.full_text.is_none()
+            && self.text_status.is_none()
+            && self.source_runtime.is_none()
+            && self.failed.is_none()
+            && self.managed_task_id.is_none()
+            && self.managed_op_id.is_none()
+            && self.presented_on_native.is_none();
+        Ok((!empty).then_some(self))
+    }
+
+    fn into_pa_hook_meta(self) -> crate::personal_agent::HookNativeMeta {
+        crate::personal_agent::HookNativeMeta {
+            root_conversation_id: self.root_conversation_id,
+            conversation_id: self.conversation_id,
+            project_id: self.project_id,
+            workspace_paths: self.workspace_paths,
+            cwd: self.cwd,
+            turn_id: self.turn_id,
+            event_id: self.event_id,
+            approval_id: self.approval_id,
+            full_text: self.full_text,
+            text_status: self.text_status.map(|s| match s {
+                NativeTextStatus::Truncated => "truncated".to_string(),
+                NativeTextStatus::SummaryOnly => "summary_only".to_string(),
+            }),
+            source_runtime: self.source_runtime,
+            failed: self.failed,
+            managed_task_id: self.managed_task_id,
+            managed_op_id: self.managed_op_id,
+            presented_on_native: self.presented_on_native,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct NotifyReq {
     project: String,
@@ -773,6 +1024,8 @@ pub(super) struct NotifyReq {
     content: String,
     harness: Option<String>,
     attachment_id: Option<Uuid>,
+    #[serde(default)]
+    native: Option<NativeMeta>,
     #[serde(flatten)]
     options: NotificationOptions,
 }
@@ -785,6 +1038,111 @@ pub(super) async fn notify(
     let client = require_client(&st, &headers).await?;
     let uid = client.user_id;
     let id = client.token_id;
+    let normalized_native = req
+        .native
+        .map(NativeMeta::normalize)
+        .transpose()?
+        .flatten();
+    let state = {
+        let _guard = st.lock_harness(uid).await;
+        let mut db = st.pool.acquire().await?;
+        client.state(&mut db).await?
+    };
+    let decision = req.options.decide(&state)?;
+    let kind = req.options.kind().to_owned();
+    let _ = decision;
+
+    // 已配对宿主在落库旧机器频道前先裁决是否归属个人 Agent：
+    // 命中个人 Agent 时直接登记任务事件或来源提示，绝不再写入旧 harness_messages 或触发旧频道推送。
+    if let Some(host_id) = state.host_id {
+        let project_label: String = req.project.trim().chars().take(80).collect();
+        let title_label: String = req.title.trim().chars().take(120).collect();
+        let harness_label: String = req
+            .harness
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(60)
+            .collect();
+        // 短 Hook 未携带 native.full_text 时必须保留原始前后空格与 CRLF（仅全空白判空，摘要才 trim）。
+        let content_raw: String = if req.content.trim().is_empty() {
+            String::new()
+        } else {
+            req.content.chars().take(MAX_CONTENT_CHARS).collect()
+        };
+        let pa_outcome = crate::personal_agent::ingest_harness_notify(
+            &st,
+            crate::personal_agent::HarnessNotifyIn {
+                owner_id: uid,
+                host_id,
+                token_id: id,
+                machine_name: state.name.clone(),
+                send_policy: state.send_policy.clone(),
+                is_present_on_machine: state.present_token_id == Some(state.machine_id),
+                kind: kind.clone(),
+                force: req.options.force,
+                harness_name: harness_label,
+                project_label,
+                title: title_label,
+                content: content_raw,
+                attachment_id: req.attachment_id,
+                native: normalized_native.map(NativeMeta::into_pa_hook_meta),
+            },
+        )
+        .await?;
+
+        match pa_outcome {
+            crate::personal_agent::HarnessNotifyRouteOutcome::ControlledTask {
+                task_id,
+                event_id,
+                operation_id,
+                duplicate,
+                created_task,
+                notify_decision,
+            } => {
+                let _ = sqlx::query("UPDATE harness_tokens SET last_used_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&st.pool)
+                    .await;
+                return Ok(Json(json!({
+                    "skipped": notify_decision.silent,
+                    "routed": "personal_agent",
+                    "notify_silent": notify_decision.silent,
+                    "reason": notify_decision.reason,
+                    "machine_id": id,
+                    "machine": state.name,
+                    "task_id": task_id,
+                    "event_id": event_id,
+                    "operation_id": operation_id,
+                    "duplicate": duplicate,
+                    "created_task": created_task,
+                })));
+            }
+            crate::personal_agent::HarnessNotifyRouteOutcome::SourceOnlyNotice {
+                message_id,
+                duplicate,
+                notify_decision,
+            } => {
+                let _ = sqlx::query("UPDATE harness_tokens SET last_used_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&st.pool)
+                    .await;
+                return Ok(Json(json!({
+                    "skipped": notify_decision.silent,
+                    "routed": "personal_agent_notice",
+                    "notify_silent": notify_decision.silent,
+                    "reason": notify_decision.reason,
+                    "machine_id": id,
+                    "machine": state.name,
+                    "message_id": message_id,
+                    "duplicate": duplicate,
+                })));
+            }
+            crate::personal_agent::HarnessNotifyRouteOutcome::FallbackLegacy => {}
+        }
+    }
+
     let _guard = st.lock_harness(uid).await;
     let mut tx = st.pool.begin().await?;
     let state = client.state(&mut tx).await?;
@@ -834,7 +1192,6 @@ pub(super) async fn notify(
     } else {
         None
     };
-    let kind = req.options.kind();
     let seq = last_seq + 1;
     let (message_id, created_at) = sqlx::query_as(
         "INSERT INTO harness_messages
@@ -844,7 +1201,7 @@ pub(super) async fn notify(
     )
     .bind(channel)
     .bind(seq)
-    .bind(kind)
+    .bind(&kind)
     .bind(&harness_name)
     .bind(&project_name)
     .bind(&task_title)
@@ -870,12 +1227,13 @@ pub(super) async fn notify(
         .await?;
     let view = machine(&st, &mut tx, uid, id).await?;
     tx.commit().await?;
+    drop(_guard);
 
     let message = HarnessMessageView {
         id: message_id,
         machine_id: id,
         seq,
-        kind: kind.to_owned(),
+        kind: kind.clone(),
         harness_name,
         project_name,
         task_title,
@@ -1031,30 +1389,42 @@ fn start_grace(st: &SharedState, uid: Uuid, id: Uuid) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             };
-            let _guard = st.lock_harness(uid).await;
-            if st
-                .harness_disconnects
-                .remove_if(&id, |_, current| *current == generation)
-                .is_some()
-                && !st.harness_machine_conns.contains_key(&id)
-            {
-                if let Err(e) = expire_presence(&st, uid, id).await {
-                    tracing::warn!(error = ?e, %id, "harness presence timeout failed");
+            let expired = {
+                let _guard = st.lock_harness(uid).await;
+                if st
+                    .harness_disconnects
+                    .remove_if(&id, |_, current| *current == generation)
+                    .is_some()
+                    && !st.harness_machine_conns.contains_key(&id)
+                {
+                    match expire_presence(&st, uid, id).await {
+                        Ok(cleared) => cleared,
+                        Err(e) => {
+                            tracing::warn!(error = ?e, %id, "harness presence timeout failed");
+                            false
+                        }
+                    }
+                } else {
+                    false
                 }
+            };
+            if expired {
+                crate::personal_agent::dispatch_deferred_approval_reminders(&st, uid, id).await;
             }
             return;
         }
     });
 }
 
-async fn expire_presence(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<()> {
+async fn expire_presence(st: &SharedState, uid: Uuid, id: Uuid) -> AppResult<bool> {
     let mut db = st.pool.acquire().await?;
     if let Some(presence) = cas_away(&mut db, uid, id).await? {
         broadcast_presence(st, uid, &presence);
         let view = machine(st, &mut db, uid, id).await?;
         broadcast_machine(st, uid, &view);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn detach(st: &SharedState, uid: Uuid, conn: Uuid) {
@@ -1210,4 +1580,63 @@ pub async fn sweep_expired_harness_sessions(
     tx.commit().await?;
     remove_files(files_dir, paths).await;
     Ok(swept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_req_parses_legacy_and_validates_native_meta() {
+        let legacy: NotifyReq = serde_json::from_value(json!({
+            "project": "chat", "title": "完成", "content": "ok", "harness": "Antigravity"
+        }))
+        .unwrap();
+        assert!(legacy.native.is_none());
+
+        let full_body = format!("{}END", "A".repeat(20_000));
+        let modern: NotifyReq = serde_json::from_value(json!({
+            "project": "chat", "title": "审批", "content": "A".repeat(MAX_CONTENT_CHARS),
+            "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-root", "conversation_id": "conv-child",
+                "project_id": "ag-proj-1", "workspace_paths": ["C:\\repo\\chat", "C:\\repo\\chat"],
+                "cwd": "C:\\repo\\chat\\app", "turn_id": "t1", "event_id": "e1", "approval_id": "a1",
+                "full_text": full_body, "future_field": true
+            }
+        }))
+        .unwrap();
+        let meta = modern.native.unwrap().normalize().unwrap().unwrap();
+        assert_eq!(meta.root_conversation_id.as_deref(), Some("conv-root"));
+        assert_eq!(meta.conversation_id.as_deref(), Some("conv-child"));
+        assert_eq!(meta.project_id.as_deref(), Some("ag-proj-1"));
+        assert_eq!(meta.workspace_paths, vec!["C:\\repo\\chat"]);
+        assert!(meta.full_text.as_deref().unwrap().ends_with("END"));
+
+        let no_proj: NativeMeta = serde_json::from_value(json!({
+            "root_conversation_id": "conv-a", "text_status": "summary_only"
+        }))
+        .unwrap();
+        let no_proj = no_proj.normalize().unwrap().unwrap();
+        assert!(no_proj.project_id.is_none());
+        assert_eq!(no_proj.text_status, Some(NativeTextStatus::SummaryOnly));
+        assert!(serde_json::from_value::<NativeMeta>(json!({"project_id": " "}))
+            .unwrap()
+            .normalize()
+            .unwrap()
+            .is_none());
+
+        assert!(serde_json::from_value::<NativeMeta>(json!({"text_status": "bogus"})).is_err());
+        for bad in [
+            json!({"root_conversation_id": "x".repeat(MAX_NATIVE_ID_CHARS + 1)}),
+            json!({"project_id": "bad\nid"}),
+            json!({"workspace_paths": (0..=MAX_NATIVE_WORKSPACE_PATHS).map(|i| format!("/r/{i}")).collect::<Vec<_>>()}),
+            json!({"full_text": "a".repeat(MAX_NATIVE_FULL_TEXT_CHARS + 1)}),
+            json!({"text_status": "summary_only", "full_text": "unexpected"}),
+            json!({"text_status": "truncated"}),
+        ] {
+            let meta: NativeMeta = serde_json::from_value(bad.clone()).unwrap();
+            assert!(meta.normalize().is_err(), "{bad}");
+        }
+    }
 }

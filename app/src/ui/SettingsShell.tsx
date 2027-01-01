@@ -31,11 +31,14 @@ export default function SettingsShell({
   sections,
   title,
   header,
+  jumpTarget,
 }: {
   sections: SettingsSection[];
   title?: string;
   /** 可选顶栏概览卡片（仅展示，不含 button 以保持导航焦点序） */
   header?: ReactNode;
+  /** 可选页内跳转目标（每次递增 seq 触发跳转） */
+  jumpTarget?: { id: string; seq: number } | null;
 }) {
   const all = leaves(sections);
   const [id, setId] = useState(all[0].id);
@@ -44,6 +47,12 @@ export default function SettingsShell({
   // 折叠起来的分组；默认全部展开
   const [folded, setFolded] = useState<Set<string>>(new Set());
   const cur = all.find((x) => x.id === id) ?? all[0];
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    setId(jumpTarget.id);
+    setOpened(true);
+  }, [jumpTarget]);
 
   const isMobile = useMobileLayout();
   const navRef = useRef<HTMLElement>(null);

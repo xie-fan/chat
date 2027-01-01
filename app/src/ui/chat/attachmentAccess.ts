@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { files, session, type AttachmentAccess } from "../../api";
+import { useAppSelector } from "../../store";
 import {
   getPendingLocalPreviewUrl,
   isLocalAttachmentId,
@@ -8,13 +9,15 @@ import {
 
 export function useAttachmentAccess(id: string | undefined, thumb = false): AttachmentAccess | undefined {
   const generation = session();
+  const wsReady = useAppSelector((s) => s.wsReady);
   const isLocal = isLocalAttachmentId(id);
   const syncLocalUrl = isLocal ? getPendingLocalPreviewUrl(id) : undefined;
   const key = id ? `${generation}:${id}:${thumb}` : undefined;
   const [ready, setReady] = useState<{ key: string; access: AttachmentAccess }>();
+  const hasReady = ready?.key === key;
 
   useEffect(() => {
-    if (!id || !key) return;
+    if (!id || !key || hasReady) return;
     if (isLocal) {
       if (syncLocalUrl) return;
       let current = true;
@@ -32,10 +35,10 @@ export function useAttachmentAccess(id: string | undefined, thumb = false): Atta
       if (current) setReady({ key, access });
     }).catch(() => {});
     return () => { current = false; };
-  }, [id, isLocal, key, syncLocalUrl, thumb]);
+  }, [hasReady, id, isLocal, key, syncLocalUrl, thumb, wsReady]);
 
   if (isLocal && syncLocalUrl) {
     return { url: syncLocalUrl, expiresAt: Number.MAX_SAFE_INTEGER };
   }
-  return ready?.key === key ? ready?.access : undefined;
+  return hasReady ? ready?.access : undefined;
 }

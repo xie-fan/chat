@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getServer, osOfUa } from "../../api";
+import { holdWebview } from "../../nativeCore";
 import {
   apkProgressPercent,
   apkProgressText,
@@ -95,6 +96,10 @@ function ShellUpdate() {
   const [hint, setHint] = useState("");
   const [flow, setFlow] = useState<ApkFlow>({ phase: "idle" });
   const pollRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (busy) return holdWebview();
+  }, [busy]);
 
   useEffect(() => {
     void import("@tauri-apps/api/app").then((m) => m.getVersion()).then(setCurrent);

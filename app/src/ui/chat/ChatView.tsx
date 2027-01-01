@@ -4,6 +4,7 @@ import {
   ApiError,
   convs,
   files,
+  getServer,
   msgs as msgsApi,
   serverInfo,
   serverScope,
@@ -35,9 +36,13 @@ import {
   applyLiveMessage,
   applyUpdatedMessage,
   getState,
+  isPersonalAgentDm,
+  isPersonalAgentEnabled,
   isReadonlyDm,
   mergeSubagentRunHosts,
+  personalAgentAccountKeyOf,
   pushToast,
+  selectPersonalAgent,
   setActiveBrainRunIds,
   setBrainEventsDetail,
   patchDraftAi,
@@ -234,8 +239,20 @@ export default function ChatView() {
     );
   });
 
+  const paAccountKey = personalAgentAccountKeyOf(getServer(), meId);
+  const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
+  const paEnabled = isPersonalAgentEnabled(personalAgent);
+  const isPaDm = isPersonalAgentDm(personalAgent, conv?.id);
+
+  useEffect(() => {
+    if ((paEnabled || isPaDm) && supDrawer.open) {
+      setSupDrawer(INITIAL_SUP_DRAWER);
+    }
+  }, [paEnabled, isPaDm, supDrawer.open]);
+
   const activeConvHasSupervisor = Boolean(
     conv &&
+      !isPaDm &&
       (activeSupervisor ||
         (conv.kind === "dm" && isSupervisorUser(conv.peer)) ||
         members.some((m) => isSupervisorUser(m.user)) ||

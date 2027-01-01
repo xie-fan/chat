@@ -21,6 +21,7 @@
 - 暗色模式与主题色：跟随系统 / 浅色 / 深色一键切换，提供靛蓝 / 翡翠绿 / 深海蓝三套强调色
 - 多账号登录与秒级切换：支持同服多身份或跨服务器账号管理，一键切换会话身份
 - ACP 智能体工作区与机器主管（Desktop + Headless CLI）：`@Host（宿主机器）→ 工作目录（cwd）→ 多并发会话` 管理本地 Claude Code / Codex / Antigravity / Pi 等 CLI Agent，支持流式输出、执行计划、终端回显、Git 分支切换与四态工具审批；桌面端可独立配对本机嵌入式宿主，无头服务器可在「设置 → Agent 配置」生成配对码后执行 `chat-host pair --server <URL> --code <CODE>` 接入，并用 `chat-host init --with-defaults --allow-cwd <项目目录>` 自动探测本机 Agent 与初始化默认身份
+- 个人 Agent（可选）：每名普通用户可启用唯一受管个人 Agent 与私聊，由服务端加密中转模型与语音转写，经可选内网 Go 服务 `chat-agentd` 执行主会话，并按授权派发到已配对宿主的本机工具或已验证的外部 Harness
 - 存储配额：管理员可设每人附件总量上限，「设置 → 通用设置」显示已用空间
 - 注册开关：管理员可切换开放注册 / 邀请码 / 关闭注册，并可签发、撤销邀请码
 - 登录设备与改密：可查看本账号的登录设备并移出；自助改密码后其他设备立即下线
@@ -60,6 +61,45 @@ git pull --ff-only && docker compose up -d --build  # 更新
 环境变量（compose 自动读本目录 `.env`，全部字段见 [.env.example](.env.example)）：`DATABASE_URL`、`JWT_SECRET`（必填，至少 32 个字符；不设置服务端拒绝启动。换掉后已登录的设备会自动刷新凭据，不用重新登录）、`PORT`、`BIND`、`APP_DIST`、`FILES_DIR`（附件存储目录，compose 默认挂 `./data/files`；数据库数据默认挂 `./data/pgdata`）、`UPLOAD_MAX_MB`（单文件上限，默认 25）。挂在 nginx / Caddy 等反向代理后面时设 `TRUST_PROXY=1`，登录 / 注册限流按 `X-Forwarded-For` 认客户端 IP；直接对外时不要设，否则谁都能伪造这个头绕过限流。
 
 Android FCM 后台私聊通知（可选）：把 [Firebase 服务账号 JSON 密钥](docs/release-runners.md#androidfcm-后台私聊通知可选) 存为与 `docker-compose.yml` 同级的 `secrets/fcm.json`，然后运行 `docker compose up -d`。不需要修改 `.env` 或创建 Compose 覆盖文件。Compose 以只读方式挂载 `secrets/`，密钥不进入 Git 或镜像构建；没有密钥文件（或没有目录）时，不启用 FCM，原有部署照常运行。
+
+### 个人 Agent 部署（可选）
+
+普通部署默认只启动 `db` 与 `server`，不增加必填项，也不改动已有数据；未配置有效 `AGENT_SERVICE_TOKEN` 时，服务端自动跳过内网监听，原有 Chat 照常运行。
+
+如需启用个人 Agent：
+
+1. **配置环境变量（全部样例见 [.env.example](.env.example)）**：在 `.env` 补充 `AGENT_MASTER_KEY`（32 字节，可用 `openssl rand -hex 32` 生成，用于 Rust 端 AES-256-GCM 加密供应商 API Key）与 `AGENT_SERVICE_TOKEN`（不少于 32 字符，可用 `openssl rand -hex 32` 生成，用于 Rust 与 Go 内网通信鉴权）。
+2. **启动 `agent` 服务**：
+   ```bash
+   docker compose --profile agent up -d --build
+   # 或在 .env 取消注释 COMPOSE_PROFILES=agent 后，继续使用 docker compose up -d --build / ./scripts/run.sh
+   ```
+3. **Go 独立进程与网络隔离**：`server` 仅在内网监听 `AGENT_INTERNAL_BIND`（Compose 内默认 `0.0.0.0:8081`，不映射到宿主机 `ports`；`/internal/agent/*` 不挂载到公开 `/v1`）。若将 `chat-agentd` 作为宿主机独立进程运行，请将 `server` 设为 `AGENT_INTERNAL_BIND=127.0.0.1:8081`，Go 进程配置 `AGENT_INTERNAL_URL=http://127.0.0.1:8081` 与同一 `AGENT_SERVICE_TOKEN`（可选 `AGENT_LEASE_TTL_SECS`、`AGENT_MAX_CONCURRENCY`、`AGENT_LOG_LEVEL`）；客户端始终只连接 `chat-server`。
+4. **私有 Go SDK 拉取方式**：`agentd/go.mod` 固定依赖 `github.com/xie-fan/agent v0.0.0-20261230064226-29e965a59c84`（不要向 `agentd/go.mod` 添加本地 `replace`）：
+   - **生产/部署机（推荐，保持 SDK 私有）**：在部署机**仓库目录与 `secrets/` 之外**独立生成专用只读 Deploy Key（切勿复用 CI 密钥，也勿放入 `secrets/` 或镜像构建上下文），并在仓库根目录创建已被 `.gitignore` 忽略的 `docker-compose.override.yml` 挂载 BuildKit secret `agent_sdk_deploy_key`（仅在 `agentd/Dockerfile` 的 `go mod download` 步骤临时使用，沿用 CI 固定 GitHub `ssh-ed25519` 主机指纹，拉取后立即清理并执行 `go mod verify`，密钥不进入镜像层、日志、源码或运行时容器）：
+     ```yaml
+     services:
+       agent:
+         build:
+           secrets:
+             - agent_sdk_deploy_key
+
+     secrets:
+       agent_sdk_deploy_key:
+         file: /path/outside/repo/agent_sdk_deploy_ed25519
+     ```
+     配置完成后，常规 `docker compose --profile agent up -d --build`（或在 `.env` 启用 `COMPOSE_PROFILES=agent` 后执行 `docker compose up -d --build` / `./scripts/run.sh`）会自动复用；未启用 `agent` 时无需该文件与密钥。
+   - **本地代理 / 公开回落**：本地已有已校验模块缓存时可设 `AGENT_LOCAL_SDK_PROXY=true` 并传入 `--build-context sdk_proxy=<GOMODCACHE>/cache/download`；若 SDK 公开且未配置上述两项，自动回落默认 `go mod download && go mod verify`。
+5. **配置主模型与语音转写（STT）**：
+   - 管理员在客户端「管理 → 模型与权限」（`/v1/admin/personal-agent/*`）添加供应商、模型与普通用户授权：对话/摘要模型（`llm`）支持 `openai_chat`、`openai_responses`、`gemini`；语音转写模型（`stt`，可选）支持 `openai_stt`、`gemini`。
+   - 用户在客户端「设置 → 个人 Agent」（`/v1/personal-agent`）开启开关，选择已授权的主模型、摘要模型（默认跟随主模型）与语音转写模型；在「设置 → 本机与 Harness」管理本机工具与 Harness 接入授权。
+6. **常规状态检查**：
+   - 容器与日志：`docker compose --profile agent ps`、`docker compose logs --tail=50 server agent`，确认 `server` 输出 `personal agent internal listener started`、`agent` 输出 `chat-agentd starting` 且无持续 `claim failed` 告警。
+   - 接口探测：公共存活检查 `curl -sf http://localhost:28080/v1/server-info`（200 JSON）；已登录用户侧状态检查 `GET /v1/personal-agent`。
+7. **备份与恢复边界**：
+   - 「管理 → 数据备份」打包 Postgres `public` 全部业务表（含个人 Agent 配置、加密后的供应商密文、历史、任务与事件）与 `FILES_DIR` 附件，但**不含 `.env` 与 `AGENT_MASTER_KEY` / `AGENT_SERVICE_TOKEN` / `JWT_SECRET`**。异机或重建环境恢复含供应商密钥的备份时，必须保持同一 `AGENT_MASTER_KEY`，否则密文无法解密、需重新填写密钥。
+   - 恢复期间维护闸同时对公开 `/v1` 与内网 `/internal/agent/*` 返回 503，并递增 `restore_epoch` 使恢复前旧租约写入被拒绝（409 `lease_stale_epoch`），恢复后由新一轮领取接管；旧版无个人 Agent 表的备份可向前兼容恢复（新增表保持为空），新版备份不可降级恢复。
+   - 恢复后所有用户需重新登录；桌面宿主本机 SQLite 记录与外部 Harness 原生会话不在服务端备份内，宿主重连后按恢复记录重新核对，已落盘的本机改动不会自动回滚。
 
 ## 开发
 
@@ -308,12 +348,15 @@ app/              React + TS + Vite（Web/Tauri 共用 UI）
 server/           axum + sqlx + PostgreSQL
   src/api/        REST：account/users/friends/conversations/messages/avatar/files/admin/bots
   src/domain/     membership / seq / 发消息 / 消息生命周期 / 投票 / 转发
+  src/personal_agent/  个人 Agent 身份、模型中转、任务派发与内网工作接口
   src/ws.rs       WS：连接注册、消息广播、presence、typing、read、sync
   migrations/     SQL 迁移（sqlx::migrate! 编译期嵌入）
   tests/it/       集成测试，按领域分文件，公用 helper 在 common.rs
+agentd/           可选 Go 常驻进程（chat-agentd），经内网接口执行个人 Agent 主会话与工具调用
+crates/           host-runtime（桌面/无头共享宿主运行时）与 host-cli（chat-host）
 docs/archive/     已完成的开发计划、任务单、交付文档（只读）
 scripts/devin/    并行派发 Devin / Grok 的 worktree 脚本
-docker-compose.yml  db + server（托管 app/dist）
+docker-compose.yml  db + server（托管 app/dist）+ 可选 profile agent（chat-agentd）
 ```
 
 ## 目录约定

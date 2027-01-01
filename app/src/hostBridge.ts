@@ -6,9 +6,14 @@ import type {
   BrainRunView,
   DirectApiModelsResult,
   DirectSessionView,
+  HostHarnessBindingView,
   HostPairStatus,
+  LocalBinding,
   LocalScheduleView,
   PendingReplyView,
+  PersonalAgentLocalSettingsPatch,
+  PersonalAgentLocalSettingsUpdateResult,
+  PersonalAgentLocalSettingsView,
   ReplyPreview,
   SubagentRunView,
   SupervisorActivityState,
@@ -62,7 +67,8 @@ export type HostBridgeEvent =
   | { type: "approval_created"; conversation_id: string; approval: SupervisorApprovalView }
   | { type: "approval_updated"; conversation_id: string; approval: SupervisorApprovalView }
   | { type: "direct_session_upserted"; session: DirectSessionView }
-  | { type: "direct_turn"; session_id: string; turn: AcpTurn };
+  | { type: "direct_turn"; session_id: string; turn: AcpTurn }
+  | { type: "pa_discovered_projects_updated"; host_id: string; account_user_id: string };
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (__IS_DESKTOP_TARGET__ && isDesktopShell()) {
@@ -105,12 +111,19 @@ const desktopHostBridge = {
           online: false,
         }),
 
+  setActiveAccount: (args: {
+    serverUrl: string | null;
+    accountUserId: string | null;
+    accessToken?: string | null;
+  }) => invoke<HostPairStatus>("host_set_active_account", args),
+
   pairLocal: (args: {
     serverUrl: string;
     hostId: string;
     hostToken: string;
     accessToken: string;
     hostName: string;
+    accountUserId?: string | null;
   }) => invoke<HostPairStatus>("acp_host_pair_local", args),
 
   unpairLocal: () => invoke<HostPairStatus>("acp_host_unpair_local"),
@@ -130,6 +143,44 @@ const desktopHostBridge = {
     invoke<LocalPolicyView>("acp_host_set_local_allow_all", { enabled }),
   setCloudControl: (enabled: boolean) =>
     invoke<LocalPolicyView>("acp_host_set_cloud_control", { enabled }),
+
+  // ---- Personal Agent local desktop settings & host-machine binding ----
+  getPersonalAgentSettings: (args?: {
+    serverUrl?: string | null;
+    accountUserId?: string | null;
+    rediscover?: boolean;
+  }) =>
+    invoke<PersonalAgentLocalSettingsView>("host_get_personal_agent_settings", {
+      serverUrl: args?.serverUrl ?? null,
+      accountUserId: args?.accountUserId ?? null,
+      rediscover: args?.rediscover ?? false,
+    }),
+
+  updatePersonalAgentSettings: (args: {
+    patch: PersonalAgentLocalSettingsPatch;
+    serverUrl?: string | null;
+    accountUserId?: string | null;
+  }) =>
+    invoke<PersonalAgentLocalSettingsUpdateResult>("host_update_personal_agent_settings", {
+      patch: args.patch,
+      serverUrl: args.serverUrl ?? null,
+      accountUserId: args.accountUserId ?? null,
+    }),
+
+  bindPersonalAgentMachine: (args: {
+    accessToken?: string | null;
+    machineId?: string | null;
+  }) =>
+    invoke<HostHarnessBindingView>("host_bind_personal_agent_machine", {
+      accessToken: args.accessToken ?? null,
+      machineId: args.machineId ?? null,
+    }),
+
+  unbindPersonalAgentMachine: (args?: { accessToken?: string | null }) =>
+    invoke<{ unbound_host_id: string | null; binding: LocalBinding | null }>(
+      "host_unbind_personal_agent_machine",
+      { accessToken: args?.accessToken ?? null },
+    ),
 
   // ---- Built-in Supervisor SQLite config ----
   getSupervisorConfig: () => invoke<SupervisorLocalConfig>("host_get_supervisor_config"),

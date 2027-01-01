@@ -55,6 +55,7 @@ GitHub 每个组只保留**一个**排队中的 run：一个 release run 正在�
 | `TAURI_SIGNING_PRIVATE_KEY` | 是 | 开发机上 `~/.tauri/chat-updater.key` 的全部文本。为空时 windows/linux job 直接报错：没有它产不出 `.sig`，在线更新装不上 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 否 | 私钥口令；没设过就留空 |
 | `ANDROID_DEBUG_KEYSTORE` | 是 | Fixed Debug Keystore 的 base64——一个标准 debug keystore（alias `androiddebugkey`、口令 `android`，AGP 只认这套默认值）：<br>`base64 -w0 ~/.android/debug.keystore`（Linux）<br>`[Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\.android\debug.keystore"))`（PowerShell）<br>**未设置 android job 直接红**：宁可不发 APK，也不发一个自动签名、装了也覆盖不了的包 |
+| `AGENT_SDK_DEPLOY_KEY` | 是 | 私有 Go SDK 仓库 `xie-fan/agent` 的单仓只读 Ed25519 Deploy Key 私钥，供 `ci.yml` 的 `agentd` job（及 `release.yml` 经 `workflow_call` 显式传入）在同仓受信任事件拉取并校验依赖；禁用 Go 缓存且测试前清理私钥 |
 
 把 `chat-updater.key`（与 `app/src-tauri/tauri.conf.json` 里的 updater pubkey 配对）和
 `debug.keystore` 备份到安全的地方。丢了私钥就再也推不了在线更新，只能让大家手动重装；

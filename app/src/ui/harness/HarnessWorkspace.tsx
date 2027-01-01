@@ -314,7 +314,7 @@ function MachineTimeline({ machine, mobile }: { machine: HarnessMachineView; mob
   );
 }
 
-export default function HarnessWorkspace() {
+export default function HarnessWorkspace({ embedded = false }: { embedded?: boolean } = {}) {
   const machines = useAppSelector((s) => s.harnessMachines);
   const loaded = useAppSelector((s) => s.harnessLoaded);
   const activeId = useAppSelector((s) => s.activeHarnessMachineId);
@@ -325,14 +325,18 @@ export default function HarnessWorkspace() {
   const active = machines.find((m) => m.id === activeId);
   const filtered = machines.filter((m) =>
     [m.name, m.last_message_preview].some((text) => text.toLowerCase().includes(query.trim().toLowerCase())));
+  const selectMachine = (id: string) => {
+    if (embedded) setState({ activeHarnessMachineId: id });
+    else openHarnessMachine(id);
+  };
 
   useEffect(() => {
     void refreshHarnessMachines().catch((e) => setError(String(e)));
   }, []);
   useEffect(() => {
-    if (!mobile && !active && machines.length) openHarnessMachine(machines[0].id);
+    if (!mobile && !active && machines.length) selectMachine(machines[0].id);
     if (mobile && active) return pushBackLayer(() => setState({ activeHarnessMachineId: null }), { priority: 0 });
-  }, [mobile, active?.id, machines.length]);
+  }, [embedded, mobile, active?.id, machines.length]);
 
   const choose = (id: string | null) => {
     setError("");
@@ -358,7 +362,7 @@ export default function HarnessWorkspace() {
             <div className={styles.list}>
               {filtered.map((m) => (
                 <button className={styles.machine} key={m.id} aria-current={m.id === activeId}
-                  onClick={() => openHarnessMachine(m.id)}>
+                  onClick={() => selectMachine(m.id)}>
                   <span className={styles.avatar}><TerminalIcon size={19} />
                     <i data-online={m.online} title={m.online ? "在线" : "离线"} /></span>
                   <b>{m.name}</b>
@@ -371,7 +375,7 @@ export default function HarnessWorkspace() {
                 </button>
               ))}
               {!filtered.length && <p className={styles.emptyState}>{!loaded ? "正在读取机器…" : query ?
-                "没有匹配的机器" : "在桌面端「设置 → 本机 MCP」启用通知后，机器会出现在这里。"}</p>}
+                "没有匹配的机器" : "在桌面端「设置 → 本机与 Harness」配对或启用通知后，机器会出现在这里。"}</p>}
             </div>
           </aside>
         )}

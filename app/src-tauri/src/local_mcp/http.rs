@@ -16,6 +16,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
 
 const SESSION: &str = "mcp-session-id";
+const MAX_CONTENT_CHARS: usize = 16_000;
+const MAX_NATIVE_FULL_TEXT_CHARS: usize = 64_000;
+const MAX_NATIVE_ID_CHARS: usize = 256;
+const MAX_NATIVE_PATH_CHARS: usize = 512;
+const MAX_NATIVE_WORKSPACE_PATHS: usize = 16;
+const TRANSCRIPT_TAIL_BYTES: u64 = 262_144;
 const INSTRUCTIONS: &str = "Automatic completion hooks send ordinary done notifications. When installed, do not duplicate them with chat_notify. Call chat_notify once for local file attachments (file_path), mid-task questions (kind: question), or completion in a harness without a completion hook (kind: done). Use kind: approval for approval prompts without a hook. Use force: true only when the user explicitly requests a notification regardless of policy. Notifications are one-way. Never wait for a reply in Chat. On skipped: true, finish normally and do not retry.";
 
 pub(super) fn router(state: LocalMcp) -> Router {
@@ -210,6 +216,66 @@ async fn mcp(
         .into_response()
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum TextStatus {
+    Truncated,
+    SummaryOnly,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+struct NativeMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workspace_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_status: Option<TextStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_op_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presented_on_native: Option<bool>,
+}
+
+impl NativeMeta {
+    fn has_identity(&self) -> bool {
+        self.root_conversation_id.is_some()
+            || self.conversation_id.is_some()
+            || self.project_id.is_some()
+    }
+
+    fn has_context(&self) -> bool {
+        self.has_identity()
+            || !self.workspace_paths.is_empty()
+            || self.cwd.is_some()
+            || self.turn_id.is_some()
+            || self.event_id.is_some()
+            || self.approval_id.is_some()
+            || self.managed_task_id.is_some()
+            || self.managed_op_id.is_some()
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Notification {
@@ -223,9 +289,15 @@ struct Notification {
     force: bool,
     #[serde(skip_serializing)]
     file_path: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeMeta>,
 }
 
 impl Notification {
+    fn has_native_identity(&self) -> bool {
+        self.native.as_ref().is_some_and(NativeMeta::has_identity)
+    }
+
     fn dedup_key(&self) -> (String, String) {
         // MCP 的 clientInfo.name 和 Hook 的显示名可能不同，原名仍随通知发送。
         let name = self.harness.as_deref().unwrap_or("").trim().to_lowercase();
@@ -256,13 +328,70 @@ fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
 }
 
+fn bounded_str(value: &Value, max_chars: usize) -> Option<String> {
+    let text = nonempty(value)?.trim();
+    (!text.chars().any(char::is_control) && text.chars().count() <= max_chars)
+        .then(|| text.to_owned())
+}
+
+fn bounded_id(value: &Value, max_chars: usize) -> Option<String> {
+    bounded_str(value, max_chars).or_else(|| {
+        let s = value
+            .as_i64()
+            .map(|n| n.to_string())
+            .or_else(|| value.as_u64().map(|n| n.to_string()))?;
+        (s.chars().count() <= max_chars).then_some(s)
+    })
+}
+
+fn extract_workspace_paths(body: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    let Some(items) = body["workspacePaths"]
+        .as_array()
+        .or_else(|| body["workspace_paths"].as_array())
+    else {
+        return paths;
+    };
+    for item in items {
+        if let Some(path) = bounded_str(item, MAX_NATIVE_PATH_CHARS) {
+            if !paths.contains(&path) {
+                paths.push(path);
+                if paths.len() >= MAX_NATIVE_WORKSPACE_PATHS {
+                    break;
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn hook_termination(body: &Value) -> Option<&str> {
+    nonempty(&body["terminationReason"]).or_else(|| nonempty(&body["termination_reason"]))
+}
+
+fn hook_error(body: &Value) -> Option<&str> {
+    nonempty(&body["error"])
+        .or_else(|| nonempty(&body["reason"]["error"]["message"]))
+        .or_else(|| nonempty(&body["error"]["message"]))
+        .or_else(|| nonempty(&body["reason"]["error"]["code"]))
+}
+
+fn hook_failed(body: &Value) -> bool {
+    hook_termination(body) == Some("ERROR")
+        || body["reason"]["kind"] == "error"
+        || hook_error(body).is_some()
+        || body["error"] == true
+        || body["error"].as_object().is_some_and(|e| !e.is_empty())
+        || body["error"].as_array().is_some_and(|e| !e.is_empty())
+}
+
 fn hook_skip_reason(body: &Value) -> Option<&'static str> {
     let reason = &body["reason"];
     if body["stop_hook_active"] == true {
         Some("stop_hook_active")
     } else if body["continuationActive"] == true {
         Some("continuation_active")
-    } else if body["terminationReason"] == "USER_CANCELED"
+    } else if hook_termination(body) == Some("USER_CANCELED")
         || reason == "aborted"
         || reason["kind"] == "aborted"
         || body["canceled"] == true
@@ -372,7 +501,7 @@ fn is_transcript_user_boundary(entry: &Value) -> bool {
 
 fn extract_transcript_assistant(entry: &Value) -> Option<String> {
     if entry["type"] == "PLANNER_RESPONSE" {
-        return nonempty(&entry["content"]).map(str::to_owned);
+        return extract_text_blocks(&entry["content"]);
     }
     if entry["type"] == "assistant" {
         return extract_text_blocks(&entry["message"]["content"])
@@ -390,7 +519,7 @@ fn extract_transcript_assistant(entry: &Value) -> Option<String> {
     None
 }
 
-// 仅在 Hook payload 缺少回复正文时读取本机 .jsonl 对话记录末尾，限制 128 KB 且遇到上一条用户输入即停止。
+// 仅在 Hook payload 缺少回复正文时读取本机 .jsonl 对话记录末尾，限制 256 KB 且遇到上一条用户输入即停止。
 async fn read_transcript_reply(path: &str) -> Option<String> {
     let file_path = Path::new(path);
     if !file_path
@@ -405,12 +534,12 @@ async fn read_transcript_reply(path: &str) -> Option<String> {
         return None;
     }
     let mut file = tokio::fs::File::open(file_path).await.ok()?;
-    let start = meta.len().saturating_sub(131_072);
+    let start = meta.len().saturating_sub(TRANSCRIPT_TAIL_BYTES);
     if start > 0 {
         file.seek(SeekFrom::Start(start)).await.ok()?;
     }
     let mut bytes = Vec::new();
-    file.take(131_072).read_to_end(&mut bytes).await.ok()?;
+    file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut bytes).await.ok()?;
     let raw = String::from_utf8_lossy(&bytes);
     let tail = if start > 0 {
         raw.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
@@ -435,28 +564,114 @@ async fn read_transcript_reply(path: &str) -> Option<String> {
     None
 }
 
+fn detect_antigravity_source_runtime(body: &Value) -> Option<String> {
+    for key in ["runtime", "client", "source", "app", "sourceRuntime", "source_runtime"] {
+        if let Some(raw) = nonempty(&body[key]) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "antigravity_cli" | "antigravity-cli" | "agy" | "agy-cli" | "cli" => {
+                    return Some("antigravity_cli".to_string());
+                }
+                "antigravity_desktop" | "antigravity-desktop" | "desktop" => {
+                    return Some("antigravity_desktop".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    for key in ["transcriptPath", "transcript_path", "dataDir", "data_dir"] {
+        if let Some(raw) = nonempty(&body[key]) {
+            let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+            if norm.contains("/.gemini/antigravity-cli/")
+                || norm.ends_with("/.gemini/antigravity-cli")
+                || norm.contains("/antigravity-cli/")
+            {
+                return Some("antigravity_cli".to_string());
+            }
+            if norm.contains("/.gemini/antigravity/")
+                || norm.ends_with("/.gemini/antigravity")
+            {
+                return Some("antigravity_desktop".to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_native_meta(body: &Value) -> NativeMeta {
+    let pick_str = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| bounded_str(&body[*key], MAX_NATIVE_ID_CHARS))
+    };
+    let pick_id = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| bounded_id(&body[*key], MAX_NATIVE_ID_CHARS))
+    };
+    NativeMeta {
+        root_conversation_id: pick_str(&["rootConversationId", "root_conversation_id"]),
+        conversation_id: pick_str(&[
+            "conversationId",
+            "conversation_id",
+            "session_id",
+            "sessionId",
+            "thread_id",
+            "threadId",
+            "thread-id",
+        ]),
+        project_id: pick_str(&["projectId", "project_id"]),
+        workspace_paths: extract_workspace_paths(body),
+        cwd: bounded_str(&body["cwd"], MAX_NATIVE_PATH_CHARS),
+        turn_id: pick_id(&["turnId", "turn_id", "turn-id"]),
+        event_id: pick_id(&["eventId", "event_id"]),
+        approval_id: pick_id(&[
+            "approvalId",
+            "approval_id",
+            "approvalRequestId",
+            "approval_request_id",
+        ]),
+        full_text: None,
+        text_status: None,
+        source_runtime: detect_antigravity_source_runtime(body),
+        failed: None,
+        managed_task_id: pick_str(&["managedTaskId", "managed_task_id"])
+            .filter(|s| Uuid::parse_str(s).is_ok()),
+        managed_op_id: pick_str(&["managedOpId", "managed_op_id"])
+            .filter(|s| Uuid::parse_str(s).is_ok()),
+        presented_on_native: body
+            .get("presentedOnNative")
+            .or_else(|| body.get("presented_on_native"))
+            .and_then(Value::as_bool),
+    }
+}
+
 fn hook_notification(
     body: &Value,
     kind: Kind,
     harness: Option<String>,
     transcript_reply: Option<&str>,
 ) -> Result<Notification, String> {
-    let project = nonempty(&body["project"])
-        .or_else(|| nonempty(&body["cwd"]).and_then(basename))
-        .or_else(|| nonempty(&body["workspacePaths"][0]).and_then(basename))
-        .unwrap_or("Hook");
+    let mut native_meta = extract_native_meta(body);
+    let project = truncate(
+        nonempty(&body["project"])
+            .or_else(|| native_meta.cwd.as_deref().and_then(basename))
+            .or_else(|| {
+                native_meta
+                    .workspace_paths
+                    .first()
+                    .and_then(|path| basename(path))
+            })
+            .or_else(|| nonempty(&body["cwd"]).and_then(basename))
+            .or_else(|| nonempty(&body["workspacePaths"][0]).and_then(basename))
+            .or_else(|| nonempty(&body["workspace_paths"][0]).and_then(basename))
+            .unwrap_or("Hook"),
+        80,
+    );
     let tool = nonempty(&body["tool_name"]).or_else(|| nonempty(&body["toolName"]));
-    let input = nonempty(&body["lastUserInput"]);
-    let error = nonempty(&body["error"])
-        .or_else(|| nonempty(&body["reason"]["error"]["message"]))
-        .or_else(|| nonempty(&body["error"]["message"]))
-        .or_else(|| nonempty(&body["reason"]["error"]["code"]));
-    let failed = body["terminationReason"] == "ERROR"
-        || body["reason"]["kind"] == "error"
-        || error.is_some()
-        || body["error"] == true
-        || body["error"].as_object().is_some_and(|e| !e.is_empty())
-        || body["error"].as_array().is_some_and(|e| !e.is_empty());
+    let input = nonempty(&body["lastUserInput"]).or_else(|| nonempty(&body["last_user_input"]));
+    let error = hook_error(body);
+    let failed = hook_failed(body);
+    if kind == Kind::Done && failed && native_meta.has_context() {
+        native_meta.failed = Some(true);
+    }
     let title = match nonempty(&body["title"]) {
         Some(title) => title.to_owned(),
         None => match kind {
@@ -471,29 +686,55 @@ fn hook_notification(
             Kind::Question => "等待确认".into(),
         },
     };
-    let content = ["content", "last_assistant_message", "message", "reason"]
-        .iter()
-        .find_map(|key| nonempty(&body[*key]))
-        .or(error)
-        .or(transcript_reply)
-        .map(|s| truncate(s, 16_000))
-        .unwrap_or_else(|| match kind {
-            Kind::Approval => match tool {
-                Some(name) => truncate(&format!("需要审批 · {name}"), 16_000),
-                None => format!("{} 正在等待审批", harness.as_deref().unwrap_or("Hook")),
-            },
-            Kind::Done if failed => match input {
-                Some(text) => format!("任务执行出错：{}", excerpt(text)),
-                None => format!("{} 执行出错", harness.as_deref().unwrap_or("任务")),
-            },
-            Kind::Done => match input {
-                Some(text) => format!("任务已完成：{}", excerpt(text)),
-                None => format!("{} 已完成本轮执行", harness.as_deref().unwrap_or("任务")),
-            },
-            Kind::Question => "需要确认".into(),
-        });
+    let raw_text = [
+        "content",
+        "last_assistant_message",
+        "last-assistant-message",
+        "lastAssistantMessage",
+        "message",
+        "reason",
+    ]
+    .iter()
+    .find_map(|key| nonempty(&body[*key]))
+    .or(error)
+    .or(transcript_reply);
+
+    let content = match raw_text {
+        Some(raw) => {
+            let chars = raw.chars().count();
+            if chars > MAX_CONTENT_CHARS {
+                native_meta.full_text = Some(truncate(raw, MAX_NATIVE_FULL_TEXT_CHARS));
+                if chars > MAX_NATIVE_FULL_TEXT_CHARS {
+                    native_meta.text_status = Some(TextStatus::Truncated);
+                }
+            }
+            truncate(raw, MAX_CONTENT_CHARS)
+        }
+        None => {
+            if native_meta.has_context() {
+                native_meta.text_status = Some(TextStatus::SummaryOnly);
+            }
+            match kind {
+                Kind::Approval => match tool {
+                    Some(name) => truncate(&format!("需要审批 · {name}"), MAX_CONTENT_CHARS),
+                    None => format!("{} 正在等待审批", harness.as_deref().unwrap_or("Hook")),
+                },
+                Kind::Done if failed => match input {
+                    Some(text) => format!("任务执行出错：{}", excerpt(text)),
+                    None => format!("{} 执行出错", harness.as_deref().unwrap_or("任务")),
+                },
+                Kind::Done => match input {
+                    Some(text) => format!("任务已完成：{}", excerpt(text)),
+                    None => format!("{} 已完成本轮执行", harness.as_deref().unwrap_or("任务")),
+                },
+                Kind::Question => "需要确认".into(),
+            }
+        }
+    };
+    let native = (native_meta.has_context() || native_meta.full_text.is_some()).then_some(native_meta);
+
     Ok(Notification {
-        project: truncate(project, 80),
+        project,
         title: truncate(&title, 120),
         content,
         harness,
@@ -505,7 +746,92 @@ fn hook_notification(
             .map_err(|e| e.to_string())?
             .unwrap_or(false),
         file_path: Option::<String>::deserialize(&body["file_path"]).map_err(|e| e.to_string())?,
+        native,
     })
+}
+
+async fn maybe_record_hook_project_discovery(
+    state: &LocalMcp,
+    target: &Target,
+    body: &Value,
+    args: &Notification,
+) {
+    let Some(host_id) = target.binding.host_id else {
+        return;
+    };
+    let Some(rt) = state.host_runtime() else {
+        return;
+    };
+    let Some(harness) = args
+        .harness
+        .as_deref()
+        .and_then(host_runtime::pa_discovery::canonical_harness_id)
+    else {
+        return;
+    };
+    // 不接入 agy CLI 作为用户 Antigravity 桌面任务/项目候选。
+    if harness == "antigravity"
+        && args
+            .native
+            .as_ref()
+            .and_then(|n| n.source_runtime.as_deref())
+            == Some("antigravity_cli")
+    {
+        return;
+    }
+
+    let mut directories = Vec::new();
+    let native_project_id = if let Some(ref native) = args.native {
+        directories.extend(native.workspace_paths.iter().cloned());
+        if let Some(ref cwd) = native.cwd {
+            directories.push(cwd.clone());
+        }
+        native.project_id.clone()
+    } else {
+        directories.extend(extract_workspace_paths(body));
+        if let Some(cwd) = bounded_str(&body["cwd"], MAX_NATIVE_PATH_CHARS) {
+            directories.push(cwd);
+        }
+        None
+    };
+    if directories.is_empty() {
+        return;
+    }
+
+    let input = host_runtime::pa_discovery::DiscoveredProjectInput {
+        harness: harness.to_string(),
+        native_project_id,
+        directories,
+        name_hint: nonempty(&body["project"]).map(str::to_owned),
+        source: "hook".to_string(),
+    };
+    let extra_blocked_dirs: Vec<std::path::PathBuf> = state.config_dir().into_iter().collect();
+    let state_check = state.clone();
+    let expected_gen = target.generation;
+    let expected_binding_gen = target.binding_generation;
+    let expected_server = target.server.clone();
+    let expected_user_id = target.user_id;
+    let expected_host_id = host_id.to_string();
+
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = rt.record_discovered_project_from_hook(
+            &expected_server,
+            &expected_user_id.to_string(),
+            &expected_host_id,
+            input,
+            &extra_blocked_dirs,
+            move || {
+                let guard = state_check.inner.lock().unwrap();
+                guard.generation == expected_gen
+                    && guard.binding_generation == expected_binding_gen
+                    && guard.active.as_ref().map(|a| a.user_id) == Some(expected_user_id)
+                    && guard
+                        .binding()
+                        .is_some_and(|b| b.enabled && b.host_id == Some(host_id))
+            },
+        );
+    })
+    .await;
 }
 
 async fn hook(
@@ -524,20 +850,18 @@ async fn hook(
     if let Some(reason) = hook_skip_reason(&body) {
         return Json(json!({"skipped":true,"reason":reason})).into_response();
     }
-    let failed = body["terminationReason"] == "ERROR"
-        || body["reason"]["kind"] == "error"
-        || nonempty(&body["error"]).is_some()
-        || nonempty(&body["reason"]["error"]["message"]).is_some()
-        || nonempty(&body["error"]["message"]).is_some()
-        || nonempty(&body["reason"]["error"]["code"]).is_some()
-        || body["error"] == true
-        || body["error"].as_object().is_some_and(|e| !e.is_empty())
-        || body["error"].as_array().is_some_and(|e| !e.is_empty());
     let needs_transcript = kind == Kind::Done
-        && !failed
-        && ["content", "last_assistant_message", "message", "reason"]
-            .iter()
-            .all(|key| nonempty(&body[*key]).is_none());
+        && !hook_failed(&body)
+        && [
+            "content",
+            "last_assistant_message",
+            "last-assistant-message",
+            "lastAssistantMessage",
+            "message",
+            "reason",
+        ]
+        .iter()
+        .all(|key| nonempty(&body[*key]).is_none());
     let transcript_reply = if needs_transcript {
         match nonempty(&body["transcriptPath"]).or_else(|| nonempty(&body["transcript_path"])) {
             Some(path) => read_transcript_reply(path).await,
@@ -550,7 +874,8 @@ async fn hook(
         Ok(args) => args,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
-    if args.kind == Kind::Done && !args.force {
+    maybe_record_hook_project_discovery(&state, &target, &body, &args).await;
+    if args.kind == Kind::Done && !args.force && !args.has_native_identity() {
         let (harness, project) = args.dedup_key();
         let mut rt = state.inner.lock().unwrap();
         if rt.generation == target.generation && rt.matches_mcp_done(&harness, &project) {
@@ -592,7 +917,7 @@ async fn notify(state: &LocalMcp, target: &Target, args: &Notification) -> Resul
         || args.title.trim().is_empty()
         || args.project.trim().chars().count() > 80
         || args.title.trim().chars().count() > 120
-        || args.content.trim().chars().count() > 16_000
+        || args.content.chars().count() > MAX_CONTENT_CHARS
         || args.harness.as_deref().unwrap_or("").trim().chars().count() > 60
         || (args.content.trim().is_empty() && args.file_path.is_none())
     {
@@ -601,8 +926,16 @@ async fn notify(state: &LocalMcp, target: &Target, args: &Notification) -> Resul
     let mut body = json!(args);
     if let Some(path) = &args.file_path {
         check()?;
-        let gate =
-            send(post("preflight").json(&json!({"kind":args.kind,"force":args.force}))).await?;
+        let mut preflight_req = json!({"kind":args.kind,"force":args.force});
+        if let Some(harness) = args
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            preflight_req["harness"] = json!(harness);
+        }
+        let gate = send(post("preflight").json(&preflight_req)).await?;
         if gate["allowed"] == false {
             return Ok(
                 json!({"skipped":true,"reason":gate["reason"],"machine":gate["machine"],

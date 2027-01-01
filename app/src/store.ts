@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { useRef } from "react";
 import { loadSession, serverScope } from "./api";
+import { nativeDesktop, nativeSaveSnapshot } from "./nativeCore";
 import { newClientId } from "./clientId";
 import {
   clearSentAiRefs,
@@ -16,7 +17,7 @@ import {
   type SentAiReplyRef,
 } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
-import { cacheKey, getRecent, touchRecent, writeLocalCache } from "./localCache";
+import { cacheKey, getRecent, serializeSnapshot, touchRecent, writeLocalCache } from "./localCache";
 import type {
   AcpHost,
   AcpTurn,
@@ -106,6 +107,21 @@ import {
   type PresenceState,
 } from "./stores/presenceSlice";
 import {
+  createPersonalAgentSlice,
+  initialPersonalAgentState,
+  isNewerPersonalAgentView,
+  isPersonalAgentActiveDm,
+  isPersonalAgentDm,
+  isPersonalAgentEnabled,
+  isPersonalAgentUser,
+  paTimestamp,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
+  type PersonalAgentState,
+  type PersonalAgentStatus,
+  type PersonalAgentTaskEventSignal,
+} from "./stores/personalAgentSlice";
+import {
   applySubagentStreamEvent,
   applySupervisorActivity,
   brainEventRecency,
@@ -190,6 +206,15 @@ export {
   sortHarnessMachines,
   upsertHarnessMessage,
   upsertHarnessMachine,
+  // Personal Agent helpers (reusable by T12a / T12b / T13)
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
+  isPersonalAgentDm,
+  isPersonalAgentActiveDm,
+  isPersonalAgentUser,
+  isPersonalAgentEnabled,
+  isNewerPersonalAgentView,
+  paTimestamp,
   // ACP helpers
   pendingAcpApprovalsCount,
   reconcileAcpSelection,
@@ -239,6 +264,8 @@ export type {
   PresenceState,
   ContactsState,
   HarnessState,
+  PersonalAgentState,
+  PersonalAgentStatus,
   AcpState,
   HostConfirmedRole,
   SupervisorState,
@@ -250,6 +277,7 @@ export type AppState = AuthShellState &
   PresenceState &
   ContactsState &
   HarnessState &
+  PersonalAgentState &
   AcpState &
   SupervisorState;
 
@@ -349,6 +377,7 @@ function initialAppState(): AppState {
     ...initialPresenceState(),
     ...initialContactsState(),
     ...initialHarnessState(),
+    ...initialPersonalAgentState(),
     ...initialAcpState(),
     ...initialSupervisorState(),
   };
@@ -402,6 +431,7 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createPresenceSlice<AppState>()(...a),
   ...createContactsSlice<AppState>()(...a),
   ...createHarnessSlice<AppState>()(...a),
+  ...createPersonalAgentSlice<AppState>()(...a),
   ...createAcpSlice<AppState>()(...a),
   ...createSupervisorSlice<AppState>()(...a),
 }));
@@ -424,12 +454,35 @@ function transformPatch(
 ): Partial<AppState> {
   let nextPatch = patch;
 
-  // 1. Absorb `me` avatar info automatically when `me` changes.
+  // 1. Absorb `me` avatar info automatically when `me` changes, and drop stale
+  //    account-scoped personal agent state on account switch / logout.
   if ("me" in nextPatch && nextPatch.me !== prev.me) {
     const baseAvatars = nextPatch.avatars ?? prev.avatars;
     const absorbed = absorbAvatarUsers(baseAvatars, [nextPatch.me]);
     if (absorbed !== baseAvatars) {
       nextPatch = { ...nextPatch, avatars: absorbed };
+    }
+    if (
+      nextPatch.me?.id !== prev.me?.id &&
+      !("personalAgent" in nextPatch) &&
+      !("personalAgentStatus" in nextPatch) &&
+      !("personalAgentAccountKey" in nextPatch)
+    ) {
+      nextPatch = { ...nextPatch, ...initialPersonalAgentState() };
+    }
+  }
+
+  const pa = nextPatch.personalAgent;
+  const paAgentUserId = pa?.agent_user_id;
+  if ("personalAgent" in nextPatch && pa && paAgentUserId) {
+    const baseAvatars = nextPatch.avatars ?? prev.avatars;
+    const curAv = baseAvatars[paAgentUserId];
+    const merged = mergeAvatar(curAv, { version: pa.avatar_version, has: pa.has_avatar });
+    if (curAv?.version !== merged.version || curAv?.has !== merged.has) {
+      nextPatch = {
+        ...nextPatch,
+        avatars: { ...baseAvatars, [paAgentUserId]: merged },
+      };
     }
   }
 
@@ -884,21 +937,25 @@ export function cancelCachePersist(): void {
 export function scheduleCachePersist(): void {
   if (suppressCachePersist) return;
   if (cacheTimer != null) clearTimeout(cacheTimer);
-  cacheTimer = setTimeout(() => {
-    cacheTimer = null;
-    const { me, conversations, messages, friends } = useAppStore.getState();
-    // 凭据已清（登出/被踢/换号）就不得再写：防抖窗口里清过的快照不能被救活
-    if (!me || typeof localStorage === "undefined" || loadSession()?.user.id !== me.id) return;
-    // 已打开过的会话排前（touchRecent 顺序），仅被别的路径加载过消息的排后——丢消息时也先丢后者
-    const recent = getRecent().filter((id) => messages[id]?.length);
-    const ids = [...recent, ...Object.keys(messages).filter((id) => !recent.includes(id))];
-    writeLocalCache(localStorage, cacheKey(serverScope(), me.id), {
-      conversations,
-      friends,
-      recent: ids,
-      messages: Object.fromEntries(ids.map((id) => [id, messages[id]])),
-    });
-  }, 500);
+  cacheTimer = setTimeout(persistSnapshot, 500);
+}
+
+export function persistSnapshot() {
+  cancelCachePersist();
+  const { me, conversations, messages, friends } = useAppStore.getState();
+  // 凭据已清（登出/被踢/换号）就不得再写：防抖窗口里清过的快照不能被救活
+  if (!me || typeof localStorage === "undefined" || loadSession()?.user.id !== me.id) return;
+  // 已打开过的会话排前（touchRecent 顺序），仅被别的路径加载过消息的排后——丢消息时也先丢后者
+  const recent = getRecent().filter((id) => messages[id]?.length);
+  const ids = [...recent, ...Object.keys(messages).filter((id) => !recent.includes(id))];
+  // Windows 待发消息由 SQLite 队列单独恢复，快照只包含已确认的消息。
+  const data = { conversations, friends, recent: ids, messages };
+  if (nativeDesktop) {
+    const snapshot = serializeSnapshot(data, true);
+    if (snapshot) nativeSaveSnapshot(snapshot);
+    return Boolean(snapshot);
+  }
+  writeLocalCache(localStorage, cacheKey(serverScope(), me.id), data);
 }
 
 useAppStore.subscribe((next, prev) => {
@@ -1113,7 +1170,7 @@ export function shouldNotify(
   s: Pick<AuthShellState, "me" | "tab"> & Pick<ChatState, "activeConv" | "conversations">,
   m: MessageView,
 ): boolean {
-  if (s.me == null || isOwnMessage(m, s.me.id)) return false;
+  if (s.me == null || isOwnMessage(m, s.me.id) || m.notify_silent) return false;
   if (isViewing(s, m.conversation_id)) return false;
   const conv = s.conversations.find((c) => c.id === m.conversation_id);
   if (conv && isMuted(conv) && !m.mentions.includes(s.me.id)) return false;

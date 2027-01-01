@@ -2708,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59, 60]
+        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68]
     );
 
     // 1) 空库直接使用候选版本迁移。
@@ -2917,6 +2917,106 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     );
     assert!(views[1].record_preview.is_none());
     assert!(views[1].ai_context.is_none());
+
+    // 0063：旧 harness_tokens 允许多个未绑定行（host_id IS NULL），同一 (user_id, host_id) 仅允许唯一有效归属。
+    let tok1 = Uuid::new_v4();
+    let tok2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO harness_tokens (id, user_id, name, token)
+         VALUES ($1, $3, 'legacy-1', 'ch_harn_mig63_1'), ($2, $3, 'legacy-2', 'ch_harn_mig63_2')",
+    )
+    .bind(tok1)
+    .bind(tok2)
+    .bind(u)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE harness_tokens SET host_id = $2, host_bound_at = now() WHERE id = $1")
+        .bind(tok1)
+        .bind(host)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dup = sqlx::query("UPDATE harness_tokens SET host_id = $2, host_bound_at = now() WHERE id = $1")
+        .bind(tok2)
+        .bind(host)
+        .execute(&pool)
+        .await;
+    assert!(dup.is_err(), "uq_harness_tokens_user_host must reject duplicate (user_id, host_id)");
+    sqlx::query("INSERT INTO agent_host_snapshots (host_id, user_id) VALUES ($1, $2)")
+        .bind(host)
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 0067：agent_events 具备原生去重键与通知/补提醒索引。
+    let mig67_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes
+          WHERE schemaname = current_schema()
+            AND indexname IN ('uq_agent_events_task_native_dedup', 'idx_agent_events_deferred_reminder')
+          ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig67_indexes,
+        vec![
+            "idx_agent_events_deferred_reminder".to_string(),
+            "uq_agent_events_task_native_dedup".to_string(),
+        ]
+    );
+
+    // 0068：agent_operations 具备实发指令与附件留痕列，agent_artifacts 具备唯一与检索索引。
+    let mig68_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns
+          WHERE table_schema = current_schema()
+            AND table_name = 'agent_operations'
+            AND column_name IN (
+                'delivered_instruction',
+                'delivered_instruction_truncated',
+                'delivered_attachments_json'
+            )
+          ORDER BY column_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig68_cols,
+        vec![
+            "delivered_attachments_json".to_string(),
+            "delivered_instruction".to_string(),
+            "delivered_instruction_truncated".to_string(),
+        ]
+    );
+    let mig68_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes
+          WHERE schemaname = current_schema()
+            AND tablename = 'agent_artifacts'
+            AND indexname IN (
+                'uq_agent_artifacts_attachment',
+                'uq_agent_artifacts_message',
+                'idx_agent_artifacts_task_created',
+                'idx_agent_artifacts_event_created',
+                'idx_agent_artifacts_owner_pending'
+            )
+          ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig68_indexes,
+        vec![
+            "idx_agent_artifacts_event_created".to_string(),
+            "idx_agent_artifacts_owner_pending".to_string(),
+            "idx_agent_artifacts_task_created".to_string(),
+            "uq_agent_artifacts_attachment".to_string(),
+            "uq_agent_artifacts_message".to_string(),
+        ]
+    );
 
     pool.close().await;
 }

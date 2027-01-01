@@ -12,6 +12,7 @@ import {
   switchToAccount,
   type SavedAccount,
 } from "../../api";
+import { nativeDesktop } from "../../nativeCore";
 import { useAppStore } from "../../store";
 import Avatar from "../Avatar";
 import { confirmDialog } from "../Modal";
@@ -68,7 +69,7 @@ export default function AccountSwitcherCard() {
       setModalOpen(false);
       setUsername("");
       setPassword("");
-      if (switchNow) {
+      if (switchNow || (nativeDesktop && added.id === curId)) {
         switchToAccount(added.id);
       }
     } catch (ex) {

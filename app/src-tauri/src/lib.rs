@@ -3,6 +3,8 @@
 mod acp_host;
 #[cfg(desktop)]
 mod local_mcp;
+#[cfg(target_os = "windows")]
+mod native_core;
 #[cfg(desktop)]
 mod tray;
 #[cfg(desktop)]
@@ -43,6 +45,11 @@ pub fn run() {
     let builder = builder.plugin(notifications::init());
     #[cfg(target_os = "windows")]
     let builder = builder
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("native-core")
+                .js_init_script("Object.defineProperty(window,'__CHAT_NATIVE__',{value:true});")
+                .build(),
+        )
         .manage(notifications::WindowsActivation::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !notifications::handle_windows_args(app, args) {
@@ -80,11 +87,47 @@ pub fn run() {
             restore_drop::select_dropped_backup,
             #[cfg(target_os = "linux")]
             restore_drop::restore_dropped_backup,
+            #[cfg(target_os = "windows")]
+            native_core::native_boot,
+            #[cfg(target_os = "windows")]
+            native_core::native_save_login,
+            #[cfg(target_os = "windows")]
+            native_core::native_restore,
+            #[cfg(target_os = "windows")]
+            native_core::native_forget,
+            #[cfg(target_os = "windows")]
+            native_core::native_attach,
+            #[cfg(target_os = "windows")]
+            native_core::native_stop,
+            #[cfg(target_os = "windows")]
+            native_core::native_send,
+            #[cfg(target_os = "windows")]
+            native_core::native_queue,
+            #[cfg(target_os = "windows")]
+            native_core::native_hold_batch,
+            #[cfg(target_os = "windows")]
+            native_core::native_snapshot,
+            #[cfg(target_os = "windows")]
+            native_core::native_online,
+            #[cfg(target_os = "windows")]
+            native_core::http::native_request,
+            #[cfg(target_os = "windows")]
+            native_core::http::native_refresh,
+            #[cfg(target_os = "windows")]
+            native_core::socket::native_sync,
+            #[cfg(target_os = "windows")]
+            native_core::socket::native_forget_conversation,
+            #[cfg(target_os = "windows")]
+            native_core::window::native_park,
             startup::show_startup_window,
             local_mcp::local_mcp_get_state,
             local_mcp::local_mcp_list_hooks,
             local_mcp::local_mcp_install_hook,
             local_mcp::local_mcp_uninstall_hook,
+            local_mcp::local_mcp_antigravity_sidecar_status,
+            local_mcp::local_mcp_install_antigravity_sidecar,
+            local_mcp::local_mcp_uninstall_antigravity_sidecar,
+            local_mcp::local_mcp_set_antigravity_enabled,
             local_mcp::local_mcp_set_account,
             local_mcp::local_mcp_clear_account,
             local_mcp::local_mcp_save_binding,
@@ -96,6 +139,11 @@ pub fn run() {
             acp_host::acp_host_pair_status,
             acp_host::acp_host_pair_local,
             acp_host::acp_host_unpair_local,
+            acp_host::host_set_active_account,
+            acp_host::host_get_personal_agent_settings,
+            acp_host::host_update_personal_agent_settings,
+            acp_host::host_bind_personal_agent_machine,
+            acp_host::host_unbind_personal_agent_machine,
             acp_host::acp_host_start_embedded,
             acp_host::acp_host_stop,
             acp_host::acp_host_info,
@@ -117,6 +165,8 @@ pub fn run() {
             acp_host::host_list_pending_replies
         ])
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            native_core::Core::install(app.handle())?;
             local_mcp::install(app.handle());
             tray::install(app.handle())?;
             #[cfg(target_os = "windows")]
@@ -142,6 +192,18 @@ pub fn run() {
         apk_installer::open_install_permission_settings,
         apk_installer::install_update_apk
     ]);
+    #[cfg(target_os = "windows")]
+    builder
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                if native_core::window::keep_alive(app) {
+                    api.prevent_exit();
+                }
+            }
+        });
+    #[cfg(not(target_os = "windows"))]
     builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

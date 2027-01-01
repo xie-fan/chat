@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 const HELPER: &str = "chat-hook-notify.mjs";
+const HELPER_MANAGED: &str = "// @chat-hook-notify";
 const MANAGED: &str = "// @chat-notify-managed";
 const YAML_START: &str = "# >>> chat-notify-managed";
 const YAML_END: &str = "# <<< chat-notify-managed <<<";
@@ -447,6 +448,14 @@ fn plan(
             let helper = config_dir.join(HELPER);
             if install {
                 let before = read(&helper)?;
+                if let Some(ref text) = before {
+                    if !text.starts_with(HELPER_MANAGED) {
+                        return Err(format!(
+                            "{} 不是 Chat 托管文件，已保留原文件",
+                            helper.display()
+                        ));
+                    }
+                }
                 let source = script(include_str!("hooks/chat-hook-notify.mjs"), config_dir)?;
                 plan.edit(helper.clone(), before, Some(source));
             }
@@ -526,6 +535,107 @@ pub(super) fn change(
     }
     commit(&edits)?;
     Ok(list(config_dir, home_dir))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutdatedHookRefresh {
+    pub harness: String,
+    pub action: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 复用 list/change，仅为指定 Harness 更新可识别为 Chat 托管且状态为 outdated 的旧脚本；
+/// 保留未安装、已是最新、用户自定义及损坏配置的原状态并返回反馈。
+pub(crate) fn upgrade_outdated(
+    config_dir: &Path,
+    home_dir: &Path,
+    harness_ids: &[String],
+) -> Vec<OutdatedHookRefresh> {
+    let mut seen = Vec::new();
+    for raw in harness_ids {
+        let id = raw.trim();
+        if !id.is_empty() && !seen.iter().any(|s: &String| s == id) {
+            seen.push(id.to_string());
+        }
+    }
+    if seen.is_empty() {
+        return Vec::new();
+    }
+
+    let mut current = list(config_dir, home_dir);
+    let mut results = Vec::with_capacity(seen.len());
+    for id in seen {
+        let Some(entry) = current.iter().find(|h| h.id == id).cloned() else {
+            results.push(OutdatedHookRefresh {
+                harness: id.clone(),
+                action: "error".into(),
+                status: "error".into(),
+                error: Some(format!("未知的 Harness，{id}")),
+            });
+            continue;
+        };
+        match entry.status.as_str() {
+            "installed" => results.push(OutdatedHookRefresh {
+                harness: id,
+                action: "skipped_installed".into(),
+                status: "installed".into(),
+                error: None,
+            }),
+            "not_installed" => results.push(OutdatedHookRefresh {
+                harness: id,
+                action: "skipped_not_installed".into(),
+                status: "not_installed".into(),
+                error: None,
+            }),
+            "error" => results.push(OutdatedHookRefresh {
+                harness: id,
+                action: "error".into(),
+                status: "error".into(),
+                error: entry.note,
+            }),
+            "outdated" => match change(config_dir, home_dir, &id, true) {
+                Ok(updated) => {
+                    current = updated;
+                    let next = current.iter().find(|h| h.id == id);
+                    let next_status = next
+                        .map(|h| h.status.clone())
+                        .unwrap_or_else(|| "installed".into());
+                    let action = if next_status == "installed" {
+                        "upgraded".into()
+                    } else {
+                        "error".into()
+                    };
+                    let error = if action == "error" {
+                        next.and_then(|h| h.note.clone())
+                            .or_else(|| Some("更新旧版 Hook 后状态仍未就绪".into()))
+                    } else {
+                        None
+                    };
+                    results.push(OutdatedHookRefresh {
+                        harness: id,
+                        action,
+                        status: next_status,
+                        error,
+                    });
+                }
+                Err(err) => results.push(OutdatedHookRefresh {
+                    harness: id,
+                    action: "error".into(),
+                    status: "outdated".into(),
+                    error: Some(err),
+                }),
+            },
+            other => results.push(OutdatedHookRefresh {
+                harness: id,
+                action: "error".into(),
+                status: other.to_string(),
+                error: entry.note,
+            }),
+        }
+    }
+    results
 }
 
 #[cfg(test)]

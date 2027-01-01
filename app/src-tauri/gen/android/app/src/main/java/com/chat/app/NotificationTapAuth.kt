@@ -17,18 +17,24 @@ internal object NotificationTapAuth {
   private const val KEY_BYTES = 32
 
   @Synchronized
-  fun sign(context: Context, convId: String, account: String): ByteArray {
+  fun sign(context: Context, convId: String, account: String, messageId: String? = null): ByteArray {
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val key = readKey(context) ?: ByteArray(KEY_BYTES).also {
       SecureRandom().nextBytes(it)
       check(prefs.edit().putString(KEY, Base64.encodeToString(it, Base64.NO_WRAP)).commit())
     }
-    return tag(key, convId, account)
+    return tag(key, convId, account, messageId)
   }
 
-  fun verify(context: Context, convId: String, account: String, token: ByteArray): Boolean {
+  fun verify(
+    context: Context,
+    convId: String,
+    account: String,
+    token: ByteArray,
+    messageId: String? = null,
+  ): Boolean {
     val key = readKey(context) ?: return false
-    return matches(key, convId, account, token)
+    return matches(key, convId, account, token, messageId)
   }
 
   private fun readKey(context: Context): ByteArray? {
@@ -41,15 +47,35 @@ internal object NotificationTapAuth {
     }
   }
 
-  internal fun tag(key: ByteArray, convId: String, account: String): ByteArray {
+  internal fun tag(
+    key: ByteArray,
+    convId: String,
+    account: String,
+    messageId: String? = null,
+  ): ByteArray {
     val conv = convId.toByteArray(Charsets.UTF_8)
+    val acct = account.toByteArray(Charsets.UTF_8)
     val mac = Mac.getInstance(ALGORITHM)
     mac.init(SecretKeySpec(key, ALGORITHM))
     mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(conv.size).array())
     mac.update(conv)
-    return mac.doFinal(account.toByteArray(Charsets.UTF_8))
+    if (messageId != null) {
+      val msg = messageId.toByteArray(Charsets.UTF_8)
+      mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(acct.size).array())
+      mac.update(acct)
+      mac.update(1.toByte())
+      mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(msg.size).array())
+      return mac.doFinal(msg)
+    }
+    return mac.doFinal(acct)
   }
 
-  internal fun matches(key: ByteArray, convId: String, account: String, token: ByteArray): Boolean =
-    MessageDigest.isEqual(tag(key, convId, account), token)
+  internal fun matches(
+    key: ByteArray,
+    convId: String,
+    account: String,
+    token: ByteArray,
+    messageId: String? = null,
+  ): Boolean =
+    MessageDigest.isEqual(tag(key, convId, account, messageId), token)
 }

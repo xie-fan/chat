@@ -302,6 +302,7 @@ async fn message_views(
     hydrate_reply_visibility(pool, &mut rows, &[viewer]).await?;
     let mut out: Vec<_> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
     crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    crate::personal_agent::hydrate_message_statuses(pool, viewer, &mut out).await;
     Ok(out)
 }
 
@@ -344,6 +345,14 @@ impl MsgViewRow {
                     .as_ref()
                     .is_some_and(|ids| ids.contains(&viewer)));
         let reply_to_preview = if visible { self.take_preview() } else { None };
+        let mut ai_context = self.ai_context.map(|j| j.0);
+        let notify_silent = ai_context
+            .as_mut()
+            .map(|ctx| std::mem::take(&mut ctx.notify_silent))
+            .unwrap_or(false);
+        if ai_context.as_ref().is_some_and(AiContext::is_empty) {
+            ai_context = None;
+        }
         MessageView {
             id: self.id,
             conversation_id: self.conversation_id,
@@ -393,7 +402,10 @@ impl MsgViewRow {
             supervisor_card: None,
             subagent_refs: None,
             supervisor_approval: None,
-            ai_context: self.ai_context.map(|j| j.0),
+            ai_context,
+            notify_silent,
+            personal_agent_task: None,
+            personal_agent_retry_input_id: None,
         }
     }
 }
@@ -612,6 +624,9 @@ pub async fn ensure_self_conversation(
 
 /// 好友成立时确保 DM 会话存在（dm_key 幂等），双方为 member。返回会话 id。
 pub async fn ensure_dm(tx: &mut Transaction<'_, Postgres>, a: Uuid, b: Uuid) -> AppResult<Uuid> {
+    if crate::personal_agent::is_foreign_personal_agent_dm(&mut **tx, a, b).await? {
+        return Err(AppError::forbidden("只有主人可以与个人 Agent 建立私聊"));
+    }
     let (lo, hi) = canonical_pair(a, b);
     let key = format!("{lo}:{hi}");
 
@@ -652,7 +667,7 @@ pub enum PostError {
 }
 
 impl PostError {
-    fn deny(code: &'static str, message: &'static str) -> Self {
+    pub(crate) fn deny(code: &'static str, message: &'static str) -> Self {
         Self::Deny { code, message }
     }
 

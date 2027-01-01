@@ -229,6 +229,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "base64",
  "chrono",
  "dashmap",
  "flate2",
@@ -239,6 +240,7 @@ dependencies = [
  "libc",
  "rand_core 0.6.4",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

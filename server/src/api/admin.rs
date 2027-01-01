@@ -88,21 +88,28 @@ pub(super) async fn admin_users(
             .replace('_', "\\_");
         sqlx::query_as::<_, UserRow>(
             "SELECT * FROM users
-              WHERE username ILIKE '%' || $1 || '%' ESCAPE '\\'
-                 OR display_name ILIKE '%' || $1 || '%' ESCAPE '\\'
-              ORDER BY created_at LIMIT $2 OFFSET $3",
+              WHERE (NOT $4 OR account_kind = 'human')
+                AND (username ILIKE '%' || $1 || '%' ESCAPE '\\'
+                  OR display_name ILIKE '%' || $1 || '%' ESCAPE '\\')
+              ORDER BY created_at, id LIMIT $2 OFFSET $3",
         )
         .bind(esc)
         .bind(ADMIN_PAGE)
         .bind(q.offset.max(0))
+        .bind(q.human_only)
         .fetch_all(&st.pool)
         .await?
     } else {
-        sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY created_at LIMIT $1 OFFSET $2")
-            .bind(ADMIN_PAGE)
-            .bind(q.offset.max(0))
-            .fetch_all(&st.pool)
-            .await?
+        sqlx::query_as::<_, UserRow>(
+            "SELECT * FROM users
+              WHERE (NOT $3 OR account_kind = 'human')
+              ORDER BY created_at, id LIMIT $1 OFFSET $2",
+        )
+        .bind(ADMIN_PAGE)
+        .bind(q.offset.max(0))
+        .bind(q.human_only)
+        .fetch_all(&st.pool)
+        .await?
     };
     // 每人附件已用存储（V2 P2-1，MF1 修订）：同一 storage_path 只归最早一行的
     // 上传者计费——转发/记录克隆行 uploader=转发者但更晚，不会被计入其配额。
@@ -175,6 +182,17 @@ pub(super) async fn admin_disable(
     }
     revoke_all_refresh(&mut tx, target).await?;
     revoke_all_sessions(&mut tx, target).await?;
+    sqlx::query(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL
+          WHERE user_id = $1 AND host_id IS NOT NULL",
+    )
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM agent_host_snapshots WHERE user_id = $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     notify(&st, &[target], "me");
     if let Some(epoch) = st.kick_user(target, "disabled") {

@@ -94,6 +94,10 @@ pub struct AcpHostConn {
     pub run_ids: bool,
     pub run_survival: bool,
     pub host_first_v1: bool,
+    pub personal_agent_v1: bool,
+    pub desktop_account_scoped: bool,
+    pub active_account_user_id: Option<Uuid>,
+    pub pa_reconciled: bool,
     pub(crate) inbox: SupervisorInbox,
 }
 
@@ -109,6 +113,13 @@ impl AcpHostConn {
     }
 }
 
+/// 待宿主响应的单个 ACP RPC 请求，绑定到具体的宿主与连接实例。
+pub struct PendingHostRpc {
+    pub host_id: Uuid,
+    pub conn_id: Uuid,
+    pub tx: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
+}
+
 pub struct AppState {
     pub pool: PgPool,
     pub cfg: Config,
@@ -122,14 +133,8 @@ pub struct AppState {
     pub acp_sub_active: DashMap<Uuid, bool>,
     pub subagent_subs: SubagentSubs,
     acp_host_locks: [tokio::sync::Mutex<()>; 64],
-    /// 待宿主响应的 ACP RPC 请求：req_id -> (host_id, oneshot sender)
-    pub acp_rpc_wait: DashMap<
-        Uuid,
-        (
-            Uuid,
-            tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
-        ),
-    >,
+    /// 待宿主响应的 ACP RPC 请求：req_id -> PendingHostRpc
+    pub acp_rpc_wait: DashMap<Uuid, PendingHostRpc>,
     /// 一次性 ACP headless host 配对码：code -> (uid, issued)
     pub acp_pair_codes: DashMap<String, (Uuid, Instant)>,
     /// 一次性 WS ticket -> 授权信息
@@ -182,6 +187,16 @@ pub struct AppState {
     /// 是否允许 `builtin_api`/`custom_http` 驱动访问 loopback/私网地址（默认 false 防 SSRF；
     /// 自托管 Ollama/vLLM 可通过 `SUPERVISOR_ALLOW_PRIVATE_URLS=true` 显式开启）。
     pub allow_private_driver_urls: AtomicBool,
+    /// 当前服务端进程实例标识（重启后变化，用于使旧个人 Agent 租约失效）。
+    pub instance_id: Uuid,
+    /// 个人 Agent 独立运行配置（主密钥、内网服务令牌、租约 TTL），不修改 Config 字面量。
+    pub personal_agent: crate::personal_agent::PersonalAgentRuntime,
+    /// 个人 Agent 后台派发队列唤醒信号。
+    pub pa_dispatch_wake: tokio::sync::Notify,
+    /// 防止对同一 AppState 重复启动后台任务派发器。
+    pub pa_dispatcher_started: AtomicBool,
+    /// 正在派发或核对中的任务集合（防止同一任务并发重复派发）。
+    pub pa_dispatching_tasks: dashmap::DashSet<Uuid>,
 }
 
 impl AppState {
@@ -235,6 +250,11 @@ impl AppState {
                 std::env::var("SUPERVISOR_ALLOW_PRIVATE_URLS")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ),
+            instance_id: Uuid::new_v4(),
+            personal_agent: crate::personal_agent::PersonalAgentRuntime::from_env(),
+            pa_dispatch_wake: tokio::sync::Notify::new(),
+            pa_dispatcher_started: AtomicBool::new(false),
+            pa_dispatching_tasks: dashmap::DashSet::new(),
         })
     }
 
@@ -288,6 +308,7 @@ impl AppState {
             run_ids,
             false,
             false,
+            false,
         )
     }
 
@@ -305,6 +326,7 @@ impl AppState {
         run_ids: bool,
         run_survival: bool,
         host_first_v1: bool,
+        personal_agent_v1: bool,
     ) -> bool {
         if let Some(prev) = self.acp_hosts.insert(
             host_id,
@@ -319,14 +341,37 @@ impl AppState {
                 run_ids,
                 run_survival,
                 host_first_v1,
+                personal_agent_v1,
+                desktop_account_scoped: false,
+                active_account_user_id: None,
+                pa_reconciled: false,
                 inbox: SupervisorInbox::new(host_first_v1),
             },
         ) {
             let frame = serde_json::json!({ "type": "host_superseded" }).to_string();
             prev.push_control(ConnMsg::Shutdown(frame));
+            self.fail_acp_host_rpcs_for_conn(host_id, prev.conn_id);
             true
         } else {
             false
+        }
+    }
+
+    /// 设置当前在线宿主连接的桌面登录作用域信息（仅在对应 `conn_id` 生效）。
+    pub fn set_acp_host_pa_account(
+        &self,
+        host_id: Uuid,
+        conn_id: Uuid,
+        desktop_account_scoped: bool,
+        active_account_user_id: Option<Uuid>,
+    ) {
+        if let Some(mut conn) = self
+            .acp_hosts
+            .get_mut(&host_id)
+            .filter(|c| c.conn_id == conn_id)
+        {
+            conn.desktop_account_scoped = desktop_account_scoped;
+            conn.active_account_user_id = active_account_user_id;
         }
     }
 
@@ -394,18 +439,33 @@ impl AppState {
             .is_some_and(|subs| subs.contains(&session_id))
     }
 
-    /// 让指定宿主上仍在等待的 RPC 立即失败（避免等满 15 秒超时）。
+    /// 让指定宿主连接上仍在等待的 RPC 立即以断连失败（不波及已接管的新连接）。
+    pub fn fail_acp_host_rpcs_for_conn(&self, host_id: Uuid, conn_id: Uuid) {
+        let req_ids: Vec<Uuid> = self
+            .acp_rpc_wait
+            .iter()
+            .filter(|e| e.value().host_id == host_id && e.value().conn_id == conn_id)
+            .map(|e| *e.key())
+            .collect();
+        for req_id in req_ids {
+            // 移除并丢弃 oneshot 发送端，让 call_host_rpc 将 RecvError 映射为 503 host_offline。
+            self.acp_rpc_wait.remove_if(&req_id, |_, p| {
+                p.host_id == host_id && p.conn_id == conn_id
+            });
+        }
+    }
+
+    /// 让指定宿主上仍在等待的 RPC 立即以断连失败（避免等满 15 秒超时）。
     pub fn fail_acp_host_rpcs(&self, host_id: Uuid) {
         let req_ids: Vec<Uuid> = self
             .acp_rpc_wait
             .iter()
-            .filter(|e| e.value().0 == host_id)
+            .filter(|e| e.value().host_id == host_id)
             .map(|e| *e.key())
             .collect();
         for req_id in req_ids {
-            if let Some((_, (_, tx))) = self.acp_rpc_wait.remove(&req_id) {
-                let _ = tx.send(Err("宿主机器已断开连接".to_string()));
-            }
+            self.acp_rpc_wait
+                .remove_if(&req_id, |_, p| p.host_id == host_id);
         }
     }
 
@@ -418,12 +478,17 @@ impl AppState {
         reason: &str,
         pred: impl Fn(&AcpHostConn) -> bool,
     ) {
-        if let Some(conn) = self.acp_hosts.get(&host_id) {
+        let kicked_conn = self.acp_hosts.get(&host_id).and_then(|conn| {
             if pred(conn.value()) {
                 let frame = serde_json::json!({"type":"force_logout","reason":reason}).to_string();
                 conn.push_control(ConnMsg::Shutdown(frame));
-                self.fail_acp_host_rpcs(host_id);
+                Some(conn.conn_id)
+            } else {
+                None
             }
+        });
+        if let Some(conn_id) = kicked_conn {
+            self.fail_acp_host_rpcs_for_conn(host_id, conn_id);
         }
     }
 
@@ -443,10 +508,17 @@ impl AppState {
         })
         .to_string();
         for hid in host_ids {
-            if let Some(conn) = self.acp_hosts.get(&hid) {
-                conn.push_control(ConnMsg::Shutdown(frame.clone()));
+            let kicked_conn = self.acp_hosts.get(&hid).and_then(|conn| {
+                if pred(conn.value()) {
+                    conn.push_control(ConnMsg::Shutdown(frame.clone()));
+                    Some(conn.conn_id)
+                } else {
+                    None
+                }
+            });
+            if let Some(conn_id) = kicked_conn {
+                self.fail_acp_host_rpcs_for_conn(hid, conn_id);
             }
-            self.fail_acp_host_rpcs(hid);
         }
     }
 

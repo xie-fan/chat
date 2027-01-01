@@ -1,5 +1,5 @@
 // ===== T1 =====
-// 会话/消息的本地快照：localStorage 键 chat_cache:<enc(server)>:<userId>
+// 会话/消息的本地快照：Windows 写入本机 SQLite，其余平台使用 chat_cache:<enc(server)>:<userId>
 // （enc = encodeURIComponent(规范化地址)，见 api.serverScope()）。
 // 服务端暂时连不上时回放（会话列表 + 最近打开会话的最后 50 条消息），登出/换号清除。
 // 读写都吞异常（隐私模式/损坏数据按空处理），总量约 1MB，超限丢最旧。
@@ -37,7 +37,12 @@ export function cacheKey(server: string, userId: string): string {
 /** 读取某用户在某服务器上的快照；缺失/损坏/形态不对一律返回 null */
 export function readLocalCache(storage: CacheStorage, key: string): LocalCacheData | null {
   try {
-    const raw = storage.getItem(key);
+    return parseSnapshot(storage.getItem(key));
+  } catch { return null; }
+}
+
+export function parseSnapshot(raw?: string | null): LocalCacheData | null {
+  try {
     if (!raw) return null;
     const v: unknown = JSON.parse(raw);
     if (!v || typeof v !== "object" || Array.isArray(v)) return null;
@@ -69,6 +74,13 @@ export function writeLocalCache(
   key: string,
   data: LocalCacheData,
 ): void {
+  const text = serializeSnapshot(data);
+  if (text) {
+    try { storage.setItem(key, text); } catch {}
+  }
+}
+
+export function serializeSnapshot(data: LocalCacheData, confirmedOnly = false): string | null {
   try {
     let recent = data.recent.slice(0, MAX_CACHED_CONVS);
     let conversations = data.conversations;
@@ -78,7 +90,11 @@ export function writeLocalCache(
       recent,
       messages: Object.fromEntries(
         recent
-          .map((id) => [id, (data.messages[id] ?? []).slice(-MAX_MSG_PER_CONV)] as const)
+          .map((id) => {
+            const messages = data.messages[id] ?? [];
+            const stored = confirmedOnly ? messages.filter((m) => m.seq > 0) : messages;
+            return [id, stored.slice(-MAX_MSG_PER_CONV)] as const;
+          })
           .filter(([, list]) => list.length > 0),
       ),
     });
@@ -92,8 +108,10 @@ export function writeLocalCache(
       conversations = conversations.slice(0, -1);
       json = JSON.stringify(pack());
     }
-    if (size(json) <= MAX_BYTES) storage.setItem(key, json);
-  } catch {}
+    return size(json) <= MAX_BYTES ? json : null;
+  } catch {
+    return null;
+  }
 }
 
 export function removeLocalCache(storage: CacheStorage, key: string): void {

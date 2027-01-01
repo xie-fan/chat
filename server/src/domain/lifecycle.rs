@@ -500,6 +500,7 @@ pub async fn sweep_unattached_attachments(
           WHERE a.created_at <= now() - make_interval(secs => $1)
             AND a.recalled_at IS NULL AND a.record_message_id IS NULL
             AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.attachment_id = a.id)
+            AND NOT EXISTS (SELECT 1 FROM agent_artifacts aa WHERE aa.attachment_id = a.id)
           FOR UPDATE SKIP LOCKED",
     )
     .bind(age.as_secs_f64())
@@ -513,7 +514,8 @@ pub async fn sweep_unattached_attachments(
     let deleted = sqlx::query(
         "DELETE FROM attachments a
           WHERE a.id = ANY($1)
-            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.attachment_id = a.id)",
+            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.attachment_id = a.id)
+            AND NOT EXISTS (SELECT 1 FROM agent_artifacts aa WHERE aa.attachment_id = a.id)",
     )
     .bind(&ids)
     .execute(&mut *tx)

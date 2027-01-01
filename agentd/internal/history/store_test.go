@@ -1,0 +1,106 @@
+package history
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/xie-fan/agent/agent"
+	"github.com/xie-fan/agent/ai"
+
+	"github.com/xie-fan/chat/agentd/internal/chatapi"
+)
+
+func TestStoreStagingPreservesSeqSignaturesToolsAndDiscardsOnFailure(t *testing.T) {
+	initialUser, err := EncodeMessage(ai.UserText("hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFromContext(chatapi.ContextResp{
+		HistoryVersion:      1,
+		LastHistorySeq:      1,
+		CompactedThroughSeq: 0,
+		Records: []chatapi.HistoryRecordView{{
+			Seq:       1,
+			Timestamp: time.Now().UTC(),
+			Message:   initialUser,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store.BeginTurn()
+	assistantMsg := ai.AssistantParts(
+		ai.ThinkingPart{Text: "plan", ThoughtSignature: "c2lnLTE="},
+		ai.ToolCallPart{ID: "call_1", Name: "get_message", Arguments: json.RawMessage(`{"message_id":"x"}`), ThoughtSignature: "c2lnLTI="},
+	)
+	toolMsg := ai.ToolResults(ai.ToolResultPart{ToolCallID: "call_1", Name: "get_message", Content: "found"})
+
+	recs, err := store.Append(t.Context(), assistantMsg, toolMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 || recs[0].Seq != 2 || recs[1].Seq != 3 {
+		t.Fatalf("unexpected staged seqs: %+v", recs)
+	}
+	if err := store.SaveCheckpoint(t.Context(), agent.CompactionCheckpoint{
+		CompactedThroughSeq: 2,
+		Prefix:              []ai.Message{ai.UserText("summary prefix")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Committed state must remain untouched before CommitTurn.
+	committed, err := store.Load(t.Context())
+	if err != nil || len(committed) != 1 {
+		t.Fatalf("committed store modified before commit: len=%d err=%v", len(committed), err)
+	}
+
+	// Encode delta for Rust /finish and verify round-trip decoding retains signatures and tool calls.
+	delta, cp, err := store.StagedDelta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delta) != 2 || *delta[0].Seq != 2 || *delta[1].Seq != 3 || cp == nil || cp.CompactedThroughSeq != 2 {
+		t.Fatalf("unexpected staged delta: delta=%+v cp=%+v", delta, cp)
+	}
+
+	reloaded, err := NewFromContext(chatapi.ContextResp{
+		HistoryVersion:      2,
+		LastHistorySeq:      3,
+		CompactedThroughSeq: 2,
+		Checkpoint:          cp,
+		Records: []chatapi.HistoryRecordView{
+			{Seq: 1, Timestamp: time.Now().UTC(), Message: initialUser},
+			{Seq: *delta[0].Seq, Timestamp: *delta[0].Timestamp, Message: delta[0].Message},
+			{Seq: *delta[1].Seq, Timestamp: *delta[1].Timestamp, Message: delta[1].Message},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadedRecs, _ := reloaded.Load(t.Context())
+	if len(loadedRecs) != 3 {
+		t.Fatalf("expected 3 records, got %d", len(loadedRecs))
+	}
+	tp, ok := loadedRecs[1].Message.Parts[0].(ai.ThinkingPart)
+	if !ok || tp.ThoughtSignature != "c2lnLTE=" {
+		t.Fatalf("thinking signature lost: %+v", loadedRecs[1].Message.Parts[0])
+	}
+	tc, ok := loadedRecs[1].Message.Parts[1].(ai.ToolCallPart)
+	if !ok || tc.ThoughtSignature != "c2lnLTI=" || tc.ID != "call_1" {
+		t.Fatalf("tool call signature lost: %+v", loadedRecs[1].Message.Parts[1])
+	}
+	loadedCP, _ := reloaded.LoadCheckpoint(t.Context())
+	if loadedCP == nil || loadedCP.CompactedThroughSeq != 2 || len(loadedCP.Prefix) != 1 || loadedCP.Prefix[0].Text() != "summary prefix" {
+		t.Fatalf("checkpoint lost: %+v", loadedCP)
+	}
+
+	// DiscardTurn drops staged records cleanly.
+	store.DiscardTurn()
+	d2, cp2, err := store.StagedDelta()
+	if err != nil || len(d2) != 0 || cp2 != nil {
+		t.Fatalf("DiscardTurn did not clear staged buffers: %+v %+v %v", d2, cp2, err)
+	}
+}

@@ -3,7 +3,9 @@ import {
   cacheKey,
   clearRecent,
   getRecent,
+  parseSnapshot,
   readLocalCache,
+  serializeSnapshot,
   removeLocalCache,
   seedRecent,
   touchRecent,
@@ -51,6 +53,18 @@ describe("本地会话缓存（localStorage chat_cache:<enc(server)>:<userId>）
     expect(cacheKey("http%3A%2F%2Fa", "u1")).toBe("chat_cache:http%3A%2F%2Fa:u1");
     expect(cacheKey("enc-a", "u1")).not.toBe(cacheKey("enc-b", "u1"));
     expect(cacheKey("enc-a", "u1")).not.toBe(cacheKey("enc-a", "u2"));
+  });
+
+  it("原生待发队列单独恢复，排队消息不占用快照的 50 条历史记录", () => {
+    const history = Array.from({ length: 50 }, (_, i) => msg("m" + i, i + 1));
+    const pending = msg("client:pending", 0);
+    const data = {
+      conversations: [conv("c")],
+      messages: { c: [...history, pending] },
+      recent: ["c"],
+    };
+    expect(parseSnapshot(serializeSnapshot(data, true))?.messages.c).toEqual(history);
+    expect(parseSnapshot(serializeSnapshot(data))?.messages.c).toEqual([...history.slice(1), pending]);
   });
 
   it("persists friends with cached history and tolerates legacy snapshots", () => {

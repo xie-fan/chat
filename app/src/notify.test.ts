@@ -1,6 +1,7 @@
 import { initialHarnessState } from "./stores/harnessSlice";
+import { initialPersonalAgentState } from "./stores/personalAgentSlice";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getServer, session } from "./api";
+import { clearSession, getServer, session } from "./api";
 import { accountIdOf } from "./servers";
 import {
   listenForNotificationClicks,
@@ -11,6 +12,7 @@ import {
   notifyPermission,
   notificationReady,
   notifyPreview,
+  setNotifyClaim,
   setNotifyEnabled,
   setNotifyPreview,
   showSystemNotification,
@@ -86,6 +88,7 @@ function state(patch: Partial<AppState> = {}): AppState {
   return {
     me,
     ...initialHarnessState(),
+    ...initialPersonalAgentState(),
     drafts: {},
     conversations: [conv()],
     messages: {},
@@ -142,6 +145,7 @@ const BG = { foreground: false, enabled: true };
 beforeEach(() => {
   invoke.mockReset();
   listen.mockReset();
+  setNotifyClaim(null);
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (k: string) => storage.get(k) ?? null,
@@ -150,7 +154,10 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  setNotifyClaim(null);
+  vi.unstubAllGlobals();
+});
 
 describe("shouldSystemNotify", () => {
   it("窗口在前台不弹", () => {
@@ -181,6 +188,12 @@ describe("shouldSystemNotify", () => {
     const s = state({ activeConv: "other" });
     expect(shouldSystemNotify(s, msg(), BG)).toBe(true);
   });
+
+  it("服务端 notify_silent=true 恒不弹（即使后台或 @我）", () => {
+    const s = state({ activeConv: "other" });
+    expect(shouldSystemNotify(s, msg({ notify_silent: true }), BG)).toBe(false);
+    expect(shouldSystemNotify(s, msg({ notify_silent: true, mentions: ["me"] }), BG)).toBe(false);
+  });
 });
 
 describe("unreadTitle", () => {
@@ -208,6 +221,19 @@ describe("unreadTitle", () => {
   it("Dock badge uses the same count and clears when read", () => {
     expect(unreadLabel([conv({ unread_count: 150 })])).toBe("99+");
     expect(unreadLabel([conv({ unread_count: 0 })])).toBeNull();
+  });
+
+  it("keeps official Chat title even when Windows Native Core is active", async () => {
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    try {
+      vi.resetModules();
+      const mod = await import("./notify");
+      expect(mod.unreadTitle([])).toBe("Chat");
+      expect(mod.unreadTitle([conv({ unread_count: 3 })])).toBe("(3) Chat");
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.resetModules();
+    }
   });
 });
 
@@ -393,6 +419,46 @@ describe("native notifications", () => {
     expect(event).toBe("chat-notification-open");
     clicked({ payload: { convId: "old", session: session() + 1 } });
     clicked({ payload: { convId: "c", session: session() } });
-    expect(open).toHaveBeenCalledExactlyOnceWith("c");
+    clicked({ payload: { convId: "pa-dm", session: session(), messageId: "m-rem", messageSeq: 9 } });
+    expect(open.mock.calls).toEqual([["c"], ["pa-dm", { messageId: "m-rem", seq: 9 }]]);
+  });
+
+  it("routes Android reminder object payload with messageId and ignores stale web notification click after logout", async () => {
+    vi.stubGlobal("navigator", { userAgent: "Android" });
+    const open = vi.fn();
+    invoke.mockImplementationOnce((_command, { channel }) => {
+      channel.onmessage({ convId: "pa-dm", messageId: "m-rem" });
+    });
+    const stop = await listenForNotificationClicks(open, me.id);
+    expect(open).toHaveBeenCalledExactlyOnceWith("pa-dm", { messageId: "m-rem", seq: undefined });
+    stop?.();
+
+    const instances: Array<{ onclick?: () => void }> = [];
+    class FakeNotification {
+      static permission = "granted";
+      onclick?: () => void;
+      constructor(public title: string, public opts?: { body?: string; tag?: string }) {
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal("window", { focus: vi.fn(), Notification: FakeNotification });
+    vi.stubGlobal("Notification", FakeNotification);
+    const onWebOpen = vi.fn();
+    const shown = await showSystemNotification({
+      title: "青岚",
+      body: "待审批提醒：确认执行",
+      convId: "pa-dm",
+      messageId: "m-rem",
+      messageSeq: 12,
+      onOpen: onWebOpen,
+    });
+    expect(shown).toBe(true);
+    instances[0].onclick?.();
+    expect(onWebOpen).toHaveBeenCalledExactlyOnceWith("pa-dm", { messageId: "m-rem", seq: 12 });
+
+    // 登出/切号使 session() 换代后，旧浏览器通知点击必须被丢弃
+    clearSession();
+    instances[0].onclick?.();
+    expect(onWebOpen).toHaveBeenCalledTimes(1);
   });
 });

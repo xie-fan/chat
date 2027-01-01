@@ -35,12 +35,16 @@ internal object ChatSystemNotification {
     }
     val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
     if (convId != null && account != null) {
+      val mid = messageId?.takeIf { it.isNotEmpty() }
       intent.action = OPEN_CHAT_NOTIFICATION
-      intent.data = Uri.Builder().scheme("chat-notification").authority("open")
-        .appendPath(account).appendPath(convId).build()
+      val uri = Uri.Builder().scheme("chat-notification").authority("open")
+        .appendPath(account).appendPath(convId)
+      if (mid != null) uri.appendPath(mid)
+      intent.data = uri.build()
       intent.putExtra("convId", convId)
       intent.putExtra("account", account)
-      intent.putExtra(NOTIFICATION_TAP_TOKEN, NotificationTapAuth.sign(context, convId, account))
+      if (mid != null) intent.putExtra("messageId", mid)
+      intent.putExtra(NOTIFICATION_TAP_TOKEN, NotificationTapAuth.sign(context, convId, account, mid))
     }
     val pending = PendingIntent.getActivity(
       context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT

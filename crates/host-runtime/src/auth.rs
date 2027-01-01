@@ -27,6 +27,8 @@ pub struct HostAuthStore {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,21 +220,31 @@ impl HostAuthStore {
             access_token: access,
             refresh_token: value["refresh_token"].as_str().map(str::to_string),
             host_name: host_name.map(str::to_string),
+            account_user_id: None,
         };
         store.save()?;
         Ok(store)
     }
 
     pub fn host_hello(&self, roots: Vec<String>, ip: Option<String>) -> Value {
+        self.host_hello_with_install_id(crate::install_id(), roots, ip)
+    }
+
+    pub fn host_hello_with_install_id(
+        &self,
+        install_id: uuid::Uuid,
+        roots: Vec<String>,
+        ip: Option<String>,
+    ) -> Value {
         let mut hello = json!({
             "type": "host_hello",
-            "install_id": crate::install_id(),
+            "install_id": install_id,
             "name": self.host_name.clone().unwrap_or_else(crate::default_host_name),
             "os": crate::host_os_label(),
             "ip": ip,
             "roots": roots,
             "run_ids": true,
-            "capabilities": ["host_first_v1", "builtin_api_only"],
+            "capabilities": ["host_first_v1", "builtin_api_only", "personal_agent_v1"],
         });
         if let Some(host_id) = &self.host_id {
             hello["host_id"] = json!(host_id);
@@ -246,7 +258,7 @@ pub async fn pair_with_code(
     code: &str,
     host_name: Option<&str>,
 ) -> Result<HostAuthStore, String> {
-    let client = Client::new();
+    let client = crate::http_client_for_url(server_url);
     HostAuthStore::pair_with_code(&client, server_url, code, host_name).await
 }
 
@@ -306,6 +318,7 @@ mod tests {
             access_token: "a".into(),
             refresh_token: Some("r".into()),
             host_name: Some("n".into()),
+            account_user_id: None,
         };
         store.save_to(&path).unwrap();
         assert_eq!(HostAuthStore::load_from(&path), Some(store));

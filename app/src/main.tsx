@@ -1,9 +1,12 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
-import { watchIdentity } from "./api";
+import { getServer, prepareNativeSession, session, watchIdentity } from "./api";
+import { installNativeSleep, nativeDesktop } from "./nativeCore";
+import { notifyEnabled, notifyPreview } from "./notify";
+import { hasPendingWebviewWork } from "./ws";
 import { installFileDropGuard } from "./fileDrop";
-import { flushDrafts } from "./store";
+import { flushDrafts, getState, persistSnapshot } from "./store";
 import { applyAccent, applyTheme, readAccentChoice, readThemeChoice } from "./theme";
 import { mountWithAsyncStyles } from "./asyncStyles";
 import "./styles/global.css";
@@ -37,4 +40,20 @@ const mount = () => {
 };
 
 // 等待非阻塞入口样式就绪后再替换 #startup，避免慢网下首屏闪现未样式化的控件；超时或失败时提供可重试状态
-void mountWithAsyncStyles(mount);
+async function startDesktop() {
+  await prepareNativeSession();
+  await installNativeSleep(() => {
+    const { me, activeConv, activeHarnessMachineId, tab, editingMessage } = getState();
+    if (editingMessage || hasPendingWebviewWork() || document.querySelector('[role="dialog"], dialog[open]')) return null;
+    if (!me && Array.from(document.querySelectorAll("input")).some((input) => input.value && input.type !== "url")) return null;
+    flushDrafts();
+    if (me && !persistSnapshot()) return null;
+    return { server: getServer(), userId: me?.id, generation: session(), activeConv, activeHarnessMachineId, tab };
+  }, () => ({ notify: notifyEnabled(), preview: notifyPreview() }));
+}
+
+if (nativeDesktop) {
+  void startDesktop().catch(console.error).finally(() => mountWithAsyncStyles(mount));
+} else {
+  void mountWithAsyncStyles(mount);
+}

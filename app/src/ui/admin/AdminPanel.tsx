@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { admin } from "../../api";
 import { useAppStore } from "../../store";
 import type { AdminOverview, AdminUserView } from "../../types";
 import AdminSettings from "./AdminSettings";
 import Avatar from "../Avatar";
 import BackupPanel from "./BackupPanel";
+import { LazyFallback } from "../ChunkErrorBoundary";
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import SettingsShell from "../SettingsShell";
-import { ArchiveIcon, DatabaseIcon, PollIcon, ServerIcon, UsersIcon, WarningIcon } from "../icons";
+import { DatabaseIcon, PollIcon, ServerIcon, SparklesIcon, UsersIcon, WarningIcon } from "../icons";
 import { alertDialog, confirmDialog } from "../Modal";
 import { bindStyles } from "../../styles/cx";
 import styles from "./AdminPanel.module.css";
 
 const cx = bindStyles(styles);
+const AdminModelsPanel = retryableLazy(() => import("./AdminModelsPanel"));
 
 const PAGE = 50;
 
@@ -283,6 +286,19 @@ export default function AdminPanel() {
             { id: "update", label: "客户端更新", render: () => <AdminSettings part="update" /> },
             { id: "quota", label: "存储配额", render: () => <AdminSettings part="quota" /> },
           ],
+        },
+        {
+          id: "models",
+          label: "模型与权限",
+          icon: () => <SparklesIcon size={18} />,
+          wide: true,
+          render: () => (
+            <LazyErrorBoundary label="模型与权限">
+              <Suspense fallback={<LazyFallback label="正在加载模型与权限…" />}>
+                <AdminModelsPanel />
+              </Suspense>
+            </LazyErrorBoundary>
+          ),
         },
         { id: "data", label: "数据备份", icon: DatabaseIcon, render: () => <BackupPanel /> },
         {

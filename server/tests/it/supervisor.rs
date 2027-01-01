@@ -1048,4 +1048,64 @@ async fn sup_live_rpc_control_plane_authz_and_config_sync() {
     let dm_res = dm_task.await.unwrap();
     assert_eq!(dm_res["models"], json!(["deepseek-chat", "gpt-4o"]));
     assert_eq!(dm_res["default_model"], "gpt-4o");
+
+    // 6. Viewer remains blocked on write/cancel RPC routes, and ok=false / disconnect map to 400 / 503 host_offline
+    let put_forbid = http()
+        .put(format!("{base}/v1/acp/hosts/{host_id}/local-config"))
+        .header("authorization", authz(&viewer.access))
+        .json(&json!({ "patch": { "allow_local_tools": true } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_forbid.status(), StatusCode::FORBIDDEN);
+    let cancel_forbid = http()
+        .post(format!("{base}/v1/supervisors/{bot_id}/brain/cancel"))
+        .header("authorization", authz(&viewer.access))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_forbid.status(), StatusCode::FORBIDDEN);
+
+    let owner_token4 = owner.access.clone();
+    let cfg_url4 = format!("{base}/v1/acp/hosts/{host_id}/local-config");
+    let err_task = tokio::spawn(async move {
+        http()
+            .put(cfg_url4)
+            .header("authorization", authz(&owner_token4))
+            .json(&json!({ "expected_version": 99, "patch": { "model": "x" } }))
+            .send()
+            .await
+            .unwrap()
+    });
+    let err_rpc = recv_type(&mut hws, "rpc_call").await;
+    hws.send(WsMsg::Text(
+        json!({ "type": "rpc_result", "req_id": err_rpc["req_id"], "ok": false, "error": "版本冲突" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let err_resp = err_task.await.unwrap();
+    assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(err_resp.json::<Value>().await.unwrap()["error"], "版本冲突");
+
+    let owner_token5 = owner.access.clone();
+    let disc_url = format!("{base}/v1/acp/hosts/{host_id}/local-config");
+    let disc_task = tokio::spawn(async move {
+        http()
+            .get(disc_url)
+            .header("authorization", authz(&owner_token5))
+            .send()
+            .await
+            .unwrap()
+    });
+    let _disc_rpc = recv_type(&mut hws, "rpc_call").await;
+    hws.close(None).await.unwrap();
+    let disc_resp = tokio::time::timeout(Dur::from_secs(3), disc_task)
+        .await
+        .expect("disconnect should fail RPC without waiting for 15s timeout")
+        .unwrap();
+    assert_eq!(disc_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(disc_resp.json::<Value>().await.unwrap()["code"], "host_offline");
 }

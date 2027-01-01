@@ -1,5 +1,5 @@
 import { aiContextChips } from "./aiComposer";
-import { lazy, memo, Suspense, useMemo, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { copyPlainText } from "../../clipboard";
 import type { ReeditEntry } from "../../reedit";
 import RichText, { openExternal } from "../../richText";
@@ -17,9 +17,15 @@ import type {
   SupervisorApprovalView,
   SupervisorView,
 } from "../../types";
-import { discardSend, retrySend } from "../../ws";
+import { discardSend, retryOutboxBatch, retrySend } from "../../ws";
+import {
+  cancelPersonalAgentBatch,
+  openPersonalAgentModelSettings,
+  retryPersonalAgentFailedInput,
+} from "./personalAgentChat";
 import Avatar from "../Avatar";
 import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import { CpuIcon } from "../icons";
 import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AttachmentImage from "./AttachmentImage";
@@ -56,6 +62,7 @@ const cx = bindStyles(styles);
 const AcpMarkdown = lazy(() =>
   import("../acp/AcpMarkdown").then((m) => ({ default: m.AcpMarkdown })),
 );
+const PersonalAgentTaskBlock = retryableLazy(() => import("./PersonalAgentTaskBlock"));
 
 export interface MessageRowProps {
   m: MessageView;
@@ -76,6 +83,10 @@ export interface MessageRowProps {
   isVisitActive?: (id: number) => boolean;
   isSupervisorMsg: boolean;
   isSupervisorSender: boolean;
+  isPersonalAgentDm?: boolean;
+  isPersonalAgentActiveDm?: boolean;
+  suppressPaTaskCard?: boolean;
+  hasSiblingPaEventReply?: boolean;
   reeditEntry?: ReeditEntry;
   recalledUrl?: string;
   members: MemberView[];
@@ -130,6 +141,10 @@ const MessageRow = memo(function MessageRow({
   isVisitActive,
   isSupervisorMsg,
   isSupervisorSender,
+  isPersonalAgentDm,
+  isPersonalAgentActiveDm = false,
+  suppressPaTaskCard = false,
+  hasSiblingPaEventReply = false,
   reeditEntry,
   recalledUrl,
   members,
@@ -179,6 +194,61 @@ const MessageRow = memo(function MessageRow({
     shallowEqual,
   );
 
+  const [paRetrying, setPaRetrying] = useState(false);
+  const [paRetryErr, setPaRetryErr] = useState<string | null>(null);
+  const paRetryBusyRef = useRef(false);
+  const [batchCancelling, setBatchCancelling] = useState(false);
+  const [batchCancelErr, setBatchCancelErr] = useState<string | null>(null);
+  const batchCancelBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!m.personal_agent_retry_input_id) {
+      paRetryBusyRef.current = false;
+      setPaRetrying(false);
+      setPaRetryErr(null);
+    }
+  }, [m.id, m.personal_agent_retry_input_id]);
+
+  const handlePaRetry = async (inputId: string) => {
+    if (paRetryBusyRef.current) return;
+    paRetryBusyRef.current = true;
+    setPaRetrying(true);
+    setPaRetryErr(null);
+    try {
+      const res = await retryPersonalAgentFailedInput(conv.id, m.id, inputId);
+      if (mountedRef.current && !res.ok && !res.skipped && res.message) {
+        setPaRetryErr(res.message);
+      }
+    } finally {
+      paRetryBusyRef.current = false;
+      if (mountedRef.current) setPaRetrying(false);
+    }
+  };
+
+  const handleCancelBatch = async (batchId: string) => {
+    if (batchCancelBusyRef.current) return;
+    batchCancelBusyRef.current = true;
+    setBatchCancelling(true);
+    setBatchCancelErr(null);
+    try {
+      const res = await cancelPersonalAgentBatch(conv.id, batchId);
+      if (mountedRef.current && res.status === "error") {
+        setBatchCancelErr(res.message);
+      }
+    } finally {
+      batchCancelBusyRef.current = false;
+      if (mountedRef.current) setBatchCancelling(false);
+    }
+  };
+
   const mentionNames = useMemo<false | ReadonlySet<string>>(() => {
     if (m.forwarded_from || !m.mentions.length) return false;
     return new Set(
@@ -215,6 +285,13 @@ const MessageRow = memo(function MessageRow({
   const canForwardMsg =
     !pendingId && !m.deleted_at && m.kind !== "poll" && m.kind !== "system";
   const canPinMsg = canActMsg;
+  const showPaTask =
+    !pending &&
+    !isTombstone(m) &&
+    !m.forwarded_from &&
+    (isPersonalAgentDm ?? isPersonalAgentActiveDm) &&
+    Boolean(m.personal_agent_task) &&
+    !suppressPaTaskCard;
 
   return (
     <div>
@@ -466,6 +543,7 @@ const MessageRow = memo(function MessageRow({
                     !m.reply_to_id &&
                     !m.edited_at &&
                     !(m.local_sync_status && m.local_sync_status !== "synced") &&
+                    !showPaTask &&
                     aiContextChips(m.ai_context).length === 0
                       ? "is-media"
                       : ""
@@ -624,6 +702,25 @@ const MessageRow = memo(function MessageRow({
                       </div>
                     );
                   })()}
+                  {showPaTask && m.personal_agent_task && (
+                    <LazyErrorBoundary
+                      label="任务状态"
+                      inline
+                      interactive={!msMode}
+                      inlineFallback={null}
+                    >
+                      <Suspense fallback={null}>
+                        <PersonalAgentTaskBlock
+                          m={m}
+                          convId={conv.id}
+                          task={m.personal_agent_task}
+                          interactive={!msMode}
+                          hasSiblingEventReply={hasSiblingPaEventReply}
+                          onOpenPreview={onOpenPreview}
+                        />
+                      </Suspense>
+                    </LazyErrorBoundary>
+                  )}
                   {m.local_sync_status && m.local_sync_status !== "synced" && (
                     <span
                       className={`sup-local-tag is-${m.local_sync_status}`}
@@ -667,24 +764,77 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
               {pending && m.send_error && (
-                <div className={cx("send-fail")}>
-                  <span>发送失败：{m.send_error}</span>
-                  {!msMode && <>
-                  <button
-                    type="button"
-                    onClick={() => retrySend(m.id.slice("client:".length))}
-                  >
-                    重试
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => discardSend(m.id.slice("client:".length))}
-                  >
-                    删除
-                  </button>
-                  </>}
+                <div className={cx("send-fail")} data-testid={m.ai_context?.batch ? "batch-send-fail" : undefined}>
+                  <span>
+                    {m.ai_context?.batch
+                      ? `第 ${m.ai_context.batch.index + 1}/${m.ai_context.batch.count} 项发送失败：${m.send_error}`
+                      : `发送失败：${m.send_error}`}
+                  </span>
+                  {!msMode &&
+                    (m.ai_context?.batch ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={batchCancelling}
+                          onClick={() => {
+                            setBatchCancelErr(null);
+                            retryOutboxBatch(m.ai_context!.batch!.id);
+                          }}
+                        >
+                          重试
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchCancelling}
+                          onClick={() => void handleCancelBatch(m.ai_context!.batch!.id)}
+                        >
+                          {batchCancelling ? "取消中…" : "取消本批"}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => retrySend(m.id.slice("client:".length))}
+                        >
+                          重试
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => discardSend(m.id.slice("client:".length))}
+                        >
+                          删除
+                        </button>
+                      </>
+                    ))}
+                  {batchCancelErr && <span className={cx("pa-inline-err")}>{batchCancelErr}</span>}
                 </div>
               )}
+              {!pending &&
+                !isTombstone(m) &&
+                !msMode &&
+                isPersonalAgentActiveDm &&
+                m.personal_agent_retry_input_id && (
+                  <div className={cx("pa-retry-bar")} data-testid="pa-retry-bar">
+                    <button
+                      type="button"
+                      className={cx("pa-retry-btn")}
+                      disabled={paRetrying}
+                      onClick={() => void handlePaRetry(m.personal_agent_retry_input_id!)}
+                    >
+                      {paRetrying ? "重试中…" : "重试"}
+                    </button>
+                    <button
+                      type="button"
+                      className={cx("pa-switch-model-btn")}
+                      disabled={paRetrying}
+                      onClick={openPersonalAgentModelSettings}
+                    >
+                      切换模型
+                    </button>
+                    {paRetryErr && <span className={cx("pa-inline-err")}>{paRetryErr}</span>}
+                  </div>
+                )}
             </div>
           </div>
         </div>

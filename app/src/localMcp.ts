@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect } from "react";
 import { getServer, harnessApi, isDesktopShell, session } from "./api";
 import { applyHarnessEvent, getState, pushToast, setState, useAppSelector } from "./store";
 import { accountBinding } from "./stores/harnessSlice";
-import type { HarnessHookStatus, LocalBinding, LocalMcpState } from "./types";
+import type { AntigravitySidecarStatus, HarnessHookStatus, LocalBinding, LocalMcpState } from "./types";
+import { takeTrayActivation } from "./nativeCore";
 import { syncHarnessBinding } from "./ws";
 
 async function invoke<T>(command: string, args?: Record<string, unknown>) {
@@ -37,6 +38,9 @@ export const localMcpApi = {
   listHooks: () => invoke<HarnessHookStatus[]>("list_hooks"),
   installHook: (harness: HarnessHookStatus["id"] | "all") => invoke<HarnessHookStatus[]>("install_hook", { harness }),
   uninstallHook: (harness: HarnessHookStatus["id"] | "all") => invoke<HarnessHookStatus[]>("uninstall_hook", { harness }),
+  antigravitySidecarStatus: () => invoke<AntigravitySidecarStatus>("antigravity_sidecar_status"),
+  installAntigravitySidecar: () => invoke<AntigravitySidecarStatus>("install_antigravity_sidecar"),
+  uninstallAntigravitySidecar: () => invoke<AntigravitySidecarStatus>("uninstall_antigravity_sidecar"),
   port: (port: number) => change("set_port", { port }),
   options: (options: Partial<Omit<LocalBinding, "machine_id">>, machineId = currentBinding()?.machine_id) =>
     change("set_options", { machineId, options }),
@@ -91,10 +95,10 @@ export function createFocusGate() {
   };
 }
 
-const focusGate = createFocusGate();
+const focusGate = __IS_DESKTOP_TARGET__ ? createFocusGate() : (null as unknown as ReturnType<typeof createFocusGate>);
 
 export async function setHarnessPresence(id: string | null, manual = true) {
-  if (manual) focusGate.manual();
+  if (__IS_DESKTOP_TARGET__ && manual) focusGate.manual();
   const gen = session();
   const presence = await harnessApi.setPresence(id);
   if (gen === session()) setState((s) => applyHarnessEvent(s, "presence_updated", { ...presence }));
@@ -166,6 +170,7 @@ export function clearMcpAccount() {
 }
 
 export function useDesktopHarness(meId: string | null, bootSeq: number) {
+  if (!__IS_DESKTOP_TARGET__) return;
   const server = getServer();
   const binding = useAppSelector((s) => accountBinding(s.localMcp, server, meId));
   const present = useAppSelector((s) => s.harnessPresence.present_token_id);
@@ -195,6 +200,7 @@ export function useDesktopHarness(meId: string | null, bootSeq: number) {
   }, [binding, present]);
   useEffect(() => {
     if (!__IS_DESKTOP_TARGET__ || !binding || !loaded || currentBinding()?.machine_id !== binding.machine_id) return;
+    if (machine && takeTrayActivation(session())) autoPresent(true);
     if (!machine) void localMcpApi.remove(binding.machine_id).catch(console.error);
     else if (binding.machine_name !== machine.name) {
       void localMcpApi.options({ machine_name: machine.name }, binding.machine_id).catch(console.error);

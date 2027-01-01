@@ -1,13 +1,10 @@
 use crate::error::{AppError, AppResult};
-use crate::state::{ConnMsg, SharedState};
-use axum::http::StatusCode;
+use crate::state::SharedState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
-use std::time::Duration;
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub mod authz;
@@ -351,65 +348,332 @@ pub(crate) fn broadcast_acp(st: &SharedState, uid: Uuid, event: &str, data: Valu
     }
 }
 
-pub(crate) async fn call_host_rpc(
-    st: &SharedState,
-    uid: Uuid,
-    host_id: Uuid,
-    method: &str,
-    params: Value,
-) -> AppResult<Value> {
-    crate::acp::authz::require_host_role(
-        &st.pool,
-        uid,
-        host_id,
-        crate::acp::authz::HostRole::Viewer,
-    )
-    .await?;
+mod rpc {
+    use super::authz::{require_host_role, HostRole};
+    use crate::error::{AppError, AppResult};
+    use crate::state::{ConnMsg, PendingHostRpc, SharedState};
+    use axum::http::StatusCode;
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
 
-    let tx = {
-        let Some(conn) = st.acp_hosts.get(&host_id) else {
+    /// 按宿主 RPC 方法判定最低所需宿主角色；默认 fail-closed 为 Owner，避免 viewer 越权调用管理或执行方法。
+    fn rpc_min_role(method: &str) -> HostRole {
+        match method {
+            "host_status"
+            | "brain_history"
+            | "supervisor_summary"
+            | "subagent_list"
+            | "subagent_detail" => HostRole::Viewer,
+            "brain_cancel"
+            | "subagent_cancel"
+            | "subagent_followup"
+            | "subagent_merge_worktree"
+            | "subagent_cleanup_worktree"
+            | "probe_workspace"
+            | "git_checkout"
+            | "pa_get_capabilities"
+            | "pa_op_submit"
+            | "pa_op_status"
+            | "pa_op_cancel" => HostRole::Operator,
+            _ => HostRole::Owner,
+        }
+    }
+
+    fn validate_rpc_call(method: &str, params: Value) -> AppResult<(String, Value)> {
+        let method = method.trim();
+        if method.is_empty() || method.len() > 128 {
+            return Err(AppError::bad_request("invalid rpc method"));
+        }
+        let params = match params {
+            Value::Null => json!({}),
+            Value::Object(_) => params,
+            _ => return Err(AppError::bad_request("rpc params must be a JSON object")),
+        };
+        Ok((method.to_string(), params))
+    }
+
+    /// 已绑定到具体 `(host_id, conn_id)` 且已入队待发送的在途宿主 RPC；
+    /// 发送步骤同步完成（可被 `storage_operation` 覆盖），随后释放锁在外部 `wait()` 等待回执。
+    pub(crate) struct InFlightHostRpc {
+        st: SharedState,
+        req_id: Uuid,
+        rx: Option<oneshot::Receiver<Result<Value, String>>>,
+    }
+
+    impl Drop for InFlightHostRpc {
+        fn drop(&mut self) {
+            self.st.acp_rpc_wait.remove(&self.req_id);
+        }
+    }
+
+    impl InFlightHostRpc {
+        pub(crate) async fn wait(mut self, timeout: Duration) -> AppResult<Result<Value, String>> {
+            let Some(rx) = self.rx.take() else {
+                return Err(AppError::internal("in-flight rpc missing receiver"));
+            };
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(_)) => Err(AppError::coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "host_offline",
+                    "机器节点已断开连接",
+                )),
+                Err(_) => Err(AppError::bad_gateway("宿主机器响应超时")),
+            }
+        }
+    }
+
+    fn start_host_rpc_raw(
+        st: &SharedState,
+        host_id: Uuid,
+        expected_conn_id: Option<Uuid>,
+        method: &str,
+        params: Value,
+        require_personal_agent_v1: bool,
+    ) -> AppResult<InFlightHostRpc> {
+        let (method, params) = validate_rpc_call(method, params)?;
+        let req_id = Uuid::new_v4();
+        let (wait_tx, wait_rx) = oneshot::channel();
+        let payload = json!({
+            "type": "rpc_call",
+            "req_id": req_id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+
+        let sent = {
+            let Some(conn) = st.acp_hosts.get(&host_id) else {
+                return Err(AppError::coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "host_offline",
+                    "机器节点当前离线",
+                ));
+            };
+            if let Some(cid) = expected_conn_id {
+                if conn.conn_id != cid {
+                    return Err(AppError::coded(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "host_offline",
+                        "宿主连接已切换",
+                    ));
+                }
+            }
+            if require_personal_agent_v1 && !conn.personal_agent_v1 {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "host_capability_unsupported",
+                    "宿主机尚未支持 personal_agent_v1 协议，请升级或重新连接桌面宿主",
+                ));
+            }
+            st.acp_rpc_wait.insert(
+                req_id,
+                PendingHostRpc {
+                    host_id,
+                    conn_id: conn.conn_id,
+                    tx: wait_tx,
+                },
+            );
+            conn.tx.try_send(ConnMsg::Frame(payload)).is_ok()
+        };
+        if !sent {
+            st.acp_rpc_wait.remove(&req_id);
             return Err(AppError::coded(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "host_offline",
-                "机器节点当前离线",
+                "机器节点连接繁忙或已断开",
             ));
-        };
-        conn.tx.clone()
-    };
+        }
 
-    let req_id = Uuid::new_v4();
-    let (wait_tx, wait_rx) = oneshot::channel();
-    st.acp_rpc_wait.insert(req_id, (host_id, wait_tx));
-    let payload = json!({
-        "type": "rpc_call",
-        "req_id": req_id,
-        "method": method,
-        "params": params,
-    })
-    .to_string();
-    if tx.try_send(ConnMsg::Frame(payload)).is_err() {
-        st.acp_rpc_wait.remove(&req_id);
-        return Err(AppError::coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_offline",
-            "机器节点连接繁忙或已断开",
-        ));
+        Ok(InFlightHostRpc {
+            st: st.clone(),
+            req_id,
+            rx: Some(wait_rx),
+        })
     }
 
-    match tokio::time::timeout(Duration::from_secs(15), wait_rx).await {
-        Ok(Ok(Ok(data))) => Ok(data),
-        Ok(Ok(Err(err_msg))) => Err(AppError::bad_request(err_msg)),
-        Ok(Err(_)) => Err(AppError::coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_offline",
-            "机器节点已断开连接",
-        )),
-        Err(_) => {
-            st.acp_rpc_wait.remove(&req_id);
-            Err(AppError::bad_gateway("宿主机器响应超时"))
+    async fn send_host_rpc_raw(
+        st: &SharedState,
+        host_id: Uuid,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        require_personal_agent_v1: bool,
+    ) -> AppResult<Result<Value, String>> {
+        let inflight = start_host_rpc_raw(st, host_id, None, method, params, require_personal_agent_v1)?;
+        inflight.wait(timeout).await
+    }
+
+    async fn send_host_rpc(
+        st: &SharedState,
+        host_id: Uuid,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> AppResult<Value> {
+        match send_host_rpc_raw(st, host_id, method, params, timeout, false).await? {
+            Ok(data) => Ok(data),
+            Err(err_msg) => Err(AppError::bad_request(err_msg)),
+        }
+    }
+
+    pub(crate) async fn call_host_rpc(
+        st: &SharedState,
+        uid: Uuid,
+        host_id: Uuid,
+        method: &str,
+        params: Value,
+    ) -> AppResult<Value> {
+        let (method, params) = validate_rpc_call(method, params)?;
+        require_host_role(&st.pool, uid, host_id, rpc_min_role(&method)).await?;
+        send_host_rpc(st, host_id, &method, params, Duration::from_secs(15)).await
+    }
+
+    /// 仅向声明 `personal_agent_v1` 的当前宿主连接发送专属个人 Agent RPC。
+    /// 调用方须先完成主人/operator 角色校验并注入服务端权威上下文。
+    pub(crate) async fn call_personal_agent_host_rpc(
+        st: &SharedState,
+        host_id: Uuid,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> AppResult<Result<Value, String>> {
+        send_host_rpc_raw(st, host_id, method, params, timeout, true).await
+    }
+
+    /// 绑定指定 `conn_id` 的两阶段个人 Agent RPC 发送原语：
+    /// 调用方可在短时 `storage_operation` 读锁内调用此同步函数发出帧，随即释放锁再调用 `.wait(timeout)`。
+    pub(crate) fn start_personal_agent_host_rpc_on_conn(
+        st: &SharedState,
+        host_id: Uuid,
+        conn_id: Uuid,
+        method: &str,
+        params: Value,
+    ) -> AppResult<InFlightHostRpc> {
+        start_host_rpc_raw(st, host_id, Some(conn_id), method, params, true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::config::Config;
+        use crate::state::AppState;
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::sync::mpsc;
+
+        fn dummy_state() -> SharedState {
+            let pool = PgPoolOptions::new()
+                .connect_lazy("postgres://chat:chat@localhost:5432/postgres")
+                .unwrap();
+            AppState::new(
+                pool,
+                Config {
+                    database_url: String::new(),
+                    jwt_secret: "x".repeat(32),
+                    bind: "127.0.0.1".into(),
+                    port: 0,
+                    app_dist: None,
+                    files_dir: String::new(),
+                    upload_max_bytes: 0,
+                    trust_proxy: false,
+                    recall_attachment_ttl_secs: 86400,
+                    recall_sweep_interval_secs: 3600,
+                },
+            )
+        }
+
+        #[test]
+        fn role_and_validation_prevent_viewer_escalation() {
+            assert_eq!(rpc_min_role("host_status"), HostRole::Viewer);
+            assert_eq!(rpc_min_role("supervisor_summary"), HostRole::Viewer);
+            assert_eq!(rpc_min_role("brain_cancel"), HostRole::Operator);
+            for restricted in [
+                "host_get_supervisor_config",
+                "host_set_supervisor_config",
+                "host_upsert_schedule",
+                "list_dir",
+                "read_file",
+                "run_command",
+                "unknown_method",
+            ] {
+                assert_eq!(rpc_min_role(restricted), HostRole::Owner);
+            }
+            assert!(validate_rpc_call("  ", json!({})).is_err());
+            assert!(validate_rpc_call("host_status", json!(["bad"])).is_err());
+            let (m, p) = validate_rpc_call(" host_status ", Value::Null).unwrap();
+            assert_eq!((m.as_str(), p), ("host_status", json!({})));
+        }
+
+        #[tokio::test]
+        async fn supersede_timeout_and_drop_cleanup_are_conn_scoped() {
+            let st = dummy_state();
+            let (host_id, uid) = (Uuid::new_v4(), Uuid::new_v4());
+            let (conn1, conn2) = (Uuid::new_v4(), Uuid::new_v4());
+            let (tx1, mut rx1) = mpsc::channel(8);
+            assert!(!st.register_acp_host(host_id, Some(uid), None, conn1, None, tx1, true));
+
+            let st_old = st.clone();
+            let t_old = tokio::spawn(async move {
+                send_host_rpc(&st_old, host_id, "host_status", json!({}), Duration::from_secs(5))
+                    .await
+            });
+            let _ = rx1.recv().await.unwrap();
+
+            let (tx2, mut rx2) = mpsc::channel(8);
+            assert!(st.register_acp_host(host_id, Some(uid), None, conn2, None, tx2, true));
+            assert!(matches!(
+                t_old.await.unwrap(),
+                Err(AppError::Coded { status: StatusCode::SERVICE_UNAVAILABLE, code: "host_offline", .. })
+            ));
+
+            let st_new = st.clone();
+            let t_new = tokio::spawn(async move {
+                send_host_rpc(&st_new, host_id, "host_status", json!({}), Duration::from_secs(2))
+                    .await
+            });
+            let Some(ConnMsg::Frame(raw)) = rx2.recv().await else {
+                panic!("expected rpc_call on conn2");
+            };
+            let req_id = Uuid::parse_str(
+                serde_json::from_str::<Value>(&raw).unwrap()["req_id"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            st.fail_acp_host_rpcs_for_conn(host_id, conn1);
+            let (_, pending) = st
+                .acp_rpc_wait
+                .remove_if(&req_id, |_, p| p.host_id == host_id && p.conn_id == conn2)
+                .expect("conn2 waiter should survive conn1 cleanup");
+            let _ = pending.tx.send(Ok(json!({ "conn": 2 })));
+            assert_eq!(t_new.await.unwrap().unwrap(), json!({ "conn": 2 }));
+
+            assert!(matches!(
+                send_host_rpc(&st, host_id, "host_status", json!({}), Duration::from_millis(15)).await,
+                Err(AppError::BadGateway(_))
+            ));
+            let _ = rx2.recv().await;
+            assert!(st.acp_rpc_wait.is_empty());
+
+            let st_drop = st.clone();
+            let t_drop = tokio::spawn(async move {
+                send_host_rpc(&st_drop, host_id, "host_status", json!({}), Duration::from_secs(5))
+                    .await
+            });
+            let _ = rx2.recv().await.unwrap();
+            t_drop.abort();
+            let _ = t_drop.await;
+            assert!(st.acp_rpc_wait.is_empty());
         }
     }
 }
+
+pub(crate) use rpc::{
+    call_host_rpc, call_personal_agent_host_rpc, start_personal_agent_host_rpc_on_conn,
+    InFlightHostRpc,
+};
 
 pub(crate) async fn load_settings(pool: &PgPool, uid: Uuid) -> AppResult<AcpSettingsView> {
     let perm = sqlx::query_scalar::<_, String>(

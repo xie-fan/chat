@@ -13,7 +13,37 @@ fn report(state: &LocalMcp) {
     });
 }
 
-pub(super) use platform::{install, stop};
+pub(super) use platform::{install, is_remote_session, stop};
+
+/// Windows WTS 会话切换事件中可确定代表「不再物理坐在本机前」的信号：
+/// 锁屏、本地控制台断开、RDP 远控接入/断开、会话注销。
+/// 解锁/控制台接入不自动视为在场；不猜测 RustDesk 等第三方远控进程。
+#[cfg(any(target_os = "windows", test))]
+fn windows_wts_code_means_away(code: u32) -> bool {
+    const WTS_CONSOLE_DISCONNECT_CODE: u32 = 0x2;
+    const WTS_REMOTE_CONNECT_CODE: u32 = 0x3;
+    const WTS_REMOTE_DISCONNECT_CODE: u32 = 0x4;
+    const WTS_SESSION_LOGOFF_CODE: u32 = 0x6;
+    const WTS_SESSION_LOCK_CODE: u32 = 0x7;
+    matches!(
+        code,
+        WTS_CONSOLE_DISCONNECT_CODE
+            | WTS_REMOTE_CONNECT_CODE
+            | WTS_REMOTE_DISCONNECT_CODE
+            | WTS_SESSION_LOGOFF_CODE
+            | WTS_SESSION_LOCK_CODE
+    )
+}
+
+#[test]
+fn windows_wts_away_codes_cover_lock_logoff_and_deterministic_rdp_transitions() {
+    for away_code in [0x2, 0x3, 0x4, 0x6, 0x7] {
+        assert!(windows_wts_code_means_away(away_code));
+    }
+    for non_away in [0x1, 0x5, 0x8, 0x9] {
+        assert!(!windows_wts_code_means_away(non_away));
+    }
+}
 
 // dbus-monitor 每条信号的首个参数紧跟在头部之后，只消费这一行。
 #[cfg(any(target_os = "linux", test))]
@@ -64,13 +94,17 @@ mod platform {
         thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
+    pub fn is_remote_session() -> bool {
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+    }
+
     unsafe extern "system" fn on_message(
         hwnd: HWND,
         msg: u32,
         code: WPARAM,
         data: LPARAM,
     ) -> LRESULT {
-        if (msg == WM_WTSSESSION_CHANGE && code == WTS_SESSION_LOCK as usize)
+        if (msg == WM_WTSSESSION_CHANGE && windows_wts_code_means_away(code as u32))
             || (msg == WM_POWERBROADCAST && code == PBT_APMSUSPEND as usize)
         {
             if let Some(state) = STATE.get() {
@@ -168,6 +202,10 @@ mod platform {
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    pub fn is_remote_session() -> bool {
+        false
+    }
+
     struct Watchers(Vec<tauri::async_runtime::JoinHandle<()>>);
 
     async fn watch(state: LocalMcp, bus: &str, rules: &[&str]) -> std::io::Result<()> {
@@ -223,6 +261,10 @@ mod platform {
     use objc2_foundation::NSString;
     use std::cell::RefCell;
     use std::ptr::null_mut;
+
+    pub fn is_remote_session() -> bool {
+        false
+    }
 
     struct Observer {
         center: Retained<AnyObject>,

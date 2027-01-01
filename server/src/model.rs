@@ -244,6 +244,47 @@ pub struct PollView {
     pub my_option_ids: Vec<Uuid>,
 }
 
+/// 可选组合发送批次元数据：多附件拆分发送时每条携带同一 id、0-based index 与总数 count。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiBatchContext {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_invalid_batch_num")]
+    pub index: i32,
+    #[serde(default = "default_invalid_batch_num")]
+    pub count: i32,
+}
+
+fn default_invalid_batch_num() -> i32 {
+    -1
+}
+
+pub const MAX_AI_BATCH_ID_LEN: usize = 64;
+pub const MAX_AI_BATCH_COUNT: i32 = 20;
+
+impl AiBatchContext {
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= MAX_AI_BATCH_ID_LEN
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !Self::valid_id(&self.id) {
+            return Err("invalid batch id");
+        }
+        if !(2..=MAX_AI_BATCH_COUNT).contains(&self.count) {
+            return Err("batch count must be 2-20");
+        }
+        if self.index < 0 || self.index >= self.count {
+            return Err("batch index out of range");
+        }
+        Ok(())
+    }
+}
+
 /// 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主（旧客户端/旧宿主忽略）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiContext {
@@ -263,6 +304,11 @@ pub struct AiContext {
     pub permission_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referenced_message_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<AiBatchContext>,
+    /// 服务端写入的静默通知标记（复用 messages.ai_context 存储，客户端永远不可伪造；读出时提升到 MessageView.notify_silent）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_silent: bool,
 }
 
 pub const MAX_AI_REFERENCED_MESSAGES: usize = 20;
@@ -301,6 +347,10 @@ impl AiContext {
             thinking_level,
             permission_policy,
             referenced_message_ids,
+            // 保留原始 batch 字段，由 write_message 严格校验边界与冲突，避免静默丢弃非法批次。
+            batch: self.batch,
+            // 服务端专属控制标记：忽略并清零客户端传入值。
+            notify_silent: false,
         };
         if out.is_empty() {
             None
@@ -318,6 +368,8 @@ impl AiContext {
             && self.thinking_level.is_none()
             && self.permission_policy.is_none()
             && self.referenced_message_ids.is_empty()
+            && self.batch.is_none()
+            && !self.notify_silent
     }
 
     /// 生成紧凑的单行回退摘要，便于不支持结构化 `ai_context` 的旧宿主或日志参考。
@@ -395,6 +447,15 @@ pub struct MessageView {
     pub supervisor_approval: Option<crate::supervisor::SupervisorApprovalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_context: Option<AiContext>,
+    /// 个人 Agent 受控设备消息的统一静默标记（为 true 时服务端推送与客户端本地提醒均静默，仍保留消息与已读同步）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_silent: bool,
+    /// 个人 Agent 私聊消息的轻量任务/当轮状态标志（展开时再按需请求 GET /v1/personal-agent/messages/{id}/detail）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_agent_task: Option<crate::personal_agent::PersonalAgentMessageStatusView>,
+    /// 个人 Agent 失败提示消息对应的可重试输入 ID（仅当前主人、唯一 DM、未撤回且允许重试时水合）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_agent_retry_input_id: Option<Uuid>,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。
@@ -675,6 +736,40 @@ pub enum WsOut {
         seq: i64,
         event: serde_json::Value,
     },
+    /// 个人 Agent 离开机器后对仍待处理的原生审批单次补提醒（按权威 message_id 关联，不发重复聊天消息）。
+    PersonalAgentReminder {
+        conversation_id: Uuid,
+        message_id: Uuid,
+        message_seq: i64,
+        task_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_id: Option<Uuid>,
+        event_id: Uuid,
+        host_id: Uuid,
+        machine_id: Uuid,
+        title: String,
+        summary: String,
+        reason: &'static str,
+        reminded_at: DateTime<Utc>,
+    },
+    /// 个人 Agent 任务/操作/审批/产物状态变化时的轻量同步帧（仅发给主人本人，不含长指令/原文/附件内容）。
+    PersonalAgentTaskUpdated {
+        conversation_id: Uuid,
+        task_id: Uuid,
+        task_status: String,
+        cancel_requested: bool,
+        message_ids: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_updates: Vec<crate::personal_agent::PersonalAgentMessageStatusUpdate>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_id: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_status: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        approval_status: Option<String>,
+        artifact_count: i64,
+        updated_at: DateTime<Utc>,
+    },
 }
 
 // ---------- 消息生命周期 REST ----------
@@ -859,11 +954,26 @@ pub struct StorageView {
     pub quota_bytes: Option<i64>,
 }
 
+fn deserialize_query_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)?.as_deref() {
+        Some("1") | Some("true") | Some("TRUE") => Ok(true),
+        Some("0") | Some("false") | Some("FALSE") | Some("") | None => Ok(false),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid boolean query value: {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AdminUsersQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub offset: i64,
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    pub human_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -878,7 +988,7 @@ pub struct ResetPasswordReq {
 
 #[cfg(test)]
 mod tests {
-    use super::AiContext;
+    use super::{AiBatchContext, AiContext};
 
     #[test]
     fn ai_context_sanitize_trims_dedupes_caps_and_validates_policy() {
@@ -895,8 +1005,11 @@ mod tests {
             referenced_message_ids: (0..30)
                 .map(|i| if i == 5 { "m-1".into() } else { format!(" m-{i} ") })
                 .collect(),
+            batch: None,
+            notify_silent: true,
         };
         let cleaned = raw.sanitize().expect("non-empty context");
+        assert!(!cleaned.notify_silent);
         assert_eq!(cleaned.project_id.as_deref(), Some("proj-1"));
         assert_eq!(cleaned.project_name.as_deref(), Some("chat-app"));
         assert_eq!(cleaned.identity_id, None);
@@ -944,5 +1057,39 @@ mod tests {
         assert!(summary.contains("权限=auto_read"));
         assert!(summary.contains("引用=2条"));
         assert_eq!(AiContext::default().summary_line(), "");
+    }
+
+    #[test]
+    fn ai_batch_context_validates_bounds_and_preserves_in_sanitize() {
+        let valid = AiBatchContext {
+            id: "batch_01-aZ".into(),
+            index: 1,
+            count: 3,
+        };
+        assert!(valid.validate().is_ok());
+
+        let only_batch = AiContext {
+            batch: Some(valid.clone()),
+            ..Default::default()
+        };
+        assert_eq!(only_batch.sanitize().and_then(|c| c.batch), Some(valid));
+
+        for bad in [
+            AiBatchContext { id: "".into(), index: 0, count: 2 },
+            AiBatchContext { id: "bad space".into(), index: 0, count: 2 },
+            AiBatchContext { id: "a".repeat(65), index: 0, count: 2 },
+            AiBatchContext { id: "b1".into(), index: 0, count: 1 },
+            AiBatchContext { id: "b1".into(), index: 0, count: 21 },
+            AiBatchContext { id: "b1".into(), index: -1, count: 2 },
+            AiBatchContext { id: "b1".into(), index: 2, count: 2 },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+        }
+
+        // 缺省字段反序列化后应由 validate 明确拒绝而非被静默忽略
+        let partial: AiContext =
+            serde_json::from_str(r#"{"batch":{"id":"b1","index":0}}"#).unwrap();
+        let batch = partial.sanitize().and_then(|c| c.batch).unwrap();
+        assert!(batch.validate().is_err());
     }
 }

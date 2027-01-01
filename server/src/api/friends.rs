@@ -78,6 +78,9 @@ pub(super) async fn delete_friend(
     Path(friend_id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
+    if crate::personal_agent::is_personal_agent_pair(&st.pool, uid, friend_id).await? {
+        return Err(AppError::forbidden("不能解除与个人 Agent 的好友关系"));
+    }
     let (lo, hi) = domain::canonical_pair(uid, friend_id);
     let res = sqlx::query("DELETE FROM friendships WHERE user_a = $1 AND user_b = $2")
         .bind(lo)

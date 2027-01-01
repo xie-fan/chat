@@ -331,6 +331,18 @@ export function cleanAiContext(ctx: AiContext | null | undefined): AiContext | n
     .filter((id) => id.length > 0 && !seen.has(id) && (seen.add(id), true))
     .slice(0, MAX_AI_REFERENCED_MESSAGES);
 
+  const batch =
+    ctx.batch &&
+    typeof ctx.batch.id === "string" &&
+    ctx.batch.id.trim().length > 0 &&
+    Number.isInteger(ctx.batch.count) &&
+    ctx.batch.count >= 2 &&
+    Number.isInteger(ctx.batch.index) &&
+    ctx.batch.index >= 0 &&
+    ctx.batch.index < ctx.batch.count
+      ? { id: ctx.batch.id.trim(), index: ctx.batch.index, count: ctx.batch.count }
+      : undefined;
+
   const out: AiContext = {};
   if (project_id) out.project_id = project_id;
   if (project_name) out.project_name = project_name;
@@ -340,6 +352,7 @@ export function cleanAiContext(ctx: AiContext | null | undefined): AiContext | n
   if (thinking_level) out.thinking_level = thinking_level;
   if (permission_policy) out.permission_policy = permission_policy;
   if (referenced_message_ids.length > 0) out.referenced_message_ids = referenced_message_ids;
+  if (batch) out.batch = batch;
 
   return Object.keys(out).length > 0 ? out : null;
 }

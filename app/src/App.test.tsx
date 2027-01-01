@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { auth, saveSession, serverScope, skipAutoLoginOnce } from "./api";
+import { auth, getServer, saveSession, serverScope, skipAutoLoginOnce } from "./api";
+import { startAcpHost, stopAcpHost } from "./acpHost";
 import { draftsKey } from "./drafts";
 import { cacheKey, getRecent, writeLocalCache } from "./localCache";
 import { getState, isReadonlyDm, resetSessionState, setState } from "./store";
@@ -11,7 +12,7 @@ import { runBootstrap, startWs } from "./ws";
 import App from "./App";
 
 vi.mock("./acpHost", () => ({ startAcpHost: vi.fn(), stopAcpHost: vi.fn() }));
-vi.mock("./ws", () => ({ runBootstrap: vi.fn(), startWs: vi.fn(), stopWs: vi.fn() }));
+vi.mock("./ws", () => ({ runBootstrap: vi.fn(), startWs: vi.fn(), stopWs: vi.fn(), syncHarnessBinding: vi.fn() }));
 vi.mock("./notify", () => ({
   syncWindowTitle: vi.fn(),
   unreadTitle: vi.fn(),
@@ -154,12 +155,32 @@ describe("cold-start cache hydration", () => {
     expect(getState().me?.id).toBe("user2");
     expect(runBootstrap).toHaveBeenCalledTimes(2);
     expect(startWs).toHaveBeenCalledTimes(2);
+    expect(startAcpHost).toHaveBeenLastCalledWith(getServer(), "user2");
+    expect(stopAcpHost).toHaveBeenCalledWith({ keepPaired: true });
 
     await act(async () => {
       window.dispatchEvent(new Event("chat:logout"));
     });
     await act(async () => { await vi.dynamicImportSettled(); });
     expect(container.textContent).toBe("auth");
+    expect(stopAcpHost).toHaveBeenLastCalledWith({ keepPaired: true });
+
+    await act(async () => r.unmount());
+  });
+
+  it("still syncs startAcpHost with the active user when local_mcp_set_account fails on desktop", async () => {
+    const tauriInvoke = vi.fn(async (cmd: string) => {
+      if (cmd === "local_mcp_set_account") throw new Error("local-mcp.json 损坏");
+      return undefined;
+    });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke: tauriInvoke });
+    const container = document.createElement("div");
+    const r = createRoot(container);
+    await act(async () => r.render(<App />));
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    expect(getState().localMcpError).toContain("local-mcp.json 损坏");
+    expect(startAcpHost).toHaveBeenCalledWith(getServer(), me.id);
 
     await act(async () => r.unmount());
   });

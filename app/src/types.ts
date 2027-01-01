@@ -148,7 +148,14 @@ export interface CreatePollReq {
   client_msg_id?: string;
 }
 
-/** 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主 */
+/** 个人 Agent 组合发送批次元数据：多附件拆分发送时每条携带同一 id、0 起 index 与总数 count */
+export interface AiBatchContext {
+  id: string;
+  index: number;
+  count: number;
+}
+
+/** 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主或个人 Agent */
 export interface AiContext {
   project_id?: string | null;
   project_name?: string | null;
@@ -158,6 +165,7 @@ export interface AiContext {
   thinking_level?: string | null;
   permission_policy?: "ask" | "auto_read" | "allow_all" | null;
   referenced_message_ids?: string[];
+  batch?: AiBatchContext | null;
 }
 
 export interface MessageView {
@@ -201,8 +209,14 @@ export interface MessageView {
   subagent_refs?: SubagentRefView[] | null;
   /** kind='supervisor_approval' 时的紧凑权限审批条 */
   supervisor_approval?: SupervisorApprovalView | null;
-  /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息） */
+  /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息/组合批次） */
   ai_context?: AiContext | null;
+  /** 个人 Agent 私聊消息的轻量任务/当轮状态标志（展开时按需请求详情；旧服务端/普通消息缺省） */
+  personal_agent_task?: PersonalAgentMessageStatusView | null;
+  /** 个人 Agent 失败提示消息对应的可重试输入 ID（仅当前主人唯一 DM 有效；非空时显示原地重试入口） */
+  personal_agent_retry_input_id?: string | null;
+  /** 服务端统一在场/静默判定标记：true 时入库、更新会话与已读同步照常，但所有端抑制本地提醒 */
+  notify_silent?: boolean;
   /** 仅客户端：本地发送/回声绑定用 client_msg_id */
   client_msg_id?: string | null;
   /** 仅客户端：离线主管回复同步状态 */
@@ -399,6 +413,35 @@ export type WsOut =
       run_id: string;
       seq: number;
       event: unknown;
+    }
+  | {
+      type: "personal_agent_reminder";
+      conversation_id: string;
+      message_id: string;
+      message_seq: number;
+      task_id: string;
+      operation_id?: string | null;
+      event_id: string;
+      host_id: string;
+      machine_id: string;
+      title: string;
+      summary: string;
+      reason: string;
+      reminded_at: string;
+    }
+  | {
+      type: "personal_agent_task_updated";
+      conversation_id: string;
+      task_id: string;
+      task_status: string;
+      cancel_requested: boolean;
+      message_ids: string[];
+      message_updates?: PersonalAgentMessageStatusUpdate[];
+      operation_id?: string | null;
+      operation_status?: string | null;
+      approval_status?: string | null;
+      artifact_count: number;
+      updated_at: string;
     }
   | {
       type: "error";
@@ -1422,6 +1465,7 @@ export interface HarnessMachineView {
   send_policy: HarnessPolicy;
   online: boolean;
   is_present: boolean;
+  host_id?: string | null;
   last_used_at: string | null;
   last_message_at: string | null;
   last_message_preview: string;
@@ -1450,6 +1494,7 @@ export interface LocalBinding {
   machine_name: string;
   auto_present_on_focus: boolean;
   auto_away_on_lock: boolean;
+  host_id?: string | null;
 }
 
 export interface LocalMcpState {
@@ -1461,4 +1506,508 @@ export interface LocalMcpState {
   running: boolean;
   error: string | null;
   binding: LocalBinding | null;
+  is_remote_session?: boolean;
+}
+
+// ---------- Personal Agent (M1) ----------
+
+export type PersonalAgentDefaultHarness =
+  | "auto"
+  | "antigravity"
+  | "codex"
+  | "pi"
+  | "deepseek"
+  | "claude";
+
+export interface PersonalAgentView {
+  enabled: boolean;
+  agent_user_id: string | null;
+  dm_id: string | null;
+  username: string | null;
+  display_name: string;
+  persona: string;
+  default_harness: PersonalAgentDefaultHarness | (string & {});
+  has_avatar: boolean;
+  avatar_version: number;
+  primary_model_id: string | null;
+  summary_model_id: string | null;
+  summary_follows_primary: boolean;
+  effective_summary_model_id: string | null;
+  stt_model_id: string | null;
+  updated_at: string | null;
+}
+
+export interface UpdatePersonalAgentReq {
+  enabled?: boolean;
+  display_name?: string;
+  persona?: string;
+  default_harness?: PersonalAgentDefaultHarness;
+  primary_model_id?: string | null;
+  summary_model_id?: string | null;
+  summary_follow_primary?: boolean;
+  stt_model_id?: string | null;
+}
+
+export type ModelProtocol = "openai_chat" | "openai_responses" | "gemini" | "openai_stt";
+export type ModelKind = "llm" | "stt";
+
+export interface ModelCapabilities {
+  vision: boolean;
+  tools: boolean;
+  streaming: boolean;
+  thinking: boolean;
+  audio_input: boolean;
+}
+
+export interface UserModelView {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  model_id: string;
+  display_name: string;
+  model_kind: ModelKind;
+  protocol: ModelProtocol | (string & {});
+  capabilities: ModelCapabilities;
+  context_limit: number;
+  max_output_tokens: number;
+}
+
+export interface AdminProviderView {
+  id: string;
+  name: string;
+  protocol: ModelProtocol | (string & {});
+  base_url: string;
+  has_api_key: boolean;
+  enabled: boolean;
+  extra_config: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateProviderReq {
+  name: string;
+  protocol: ModelProtocol;
+  base_url?: string;
+  api_key?: string;
+  enabled?: boolean;
+  extra_config?: Record<string, unknown>;
+}
+
+export interface UpdateProviderReq {
+  name?: string;
+  protocol?: ModelProtocol;
+  base_url?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  enabled?: boolean;
+  extra_config?: Record<string, unknown>;
+}
+
+export interface AdminModelView {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  provider_protocol: ModelProtocol | (string & {});
+  provider_enabled: boolean;
+  has_api_key: boolean;
+  model_id: string;
+  display_name: string;
+  model_kind: ModelKind;
+  protocol: ModelProtocol | (string & {});
+  capabilities: ModelCapabilities;
+  context_limit: number;
+  max_output_tokens: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateModelReq {
+  provider_id: string;
+  model_id: string;
+  display_name?: string;
+  model_kind: ModelKind;
+  protocol?: ModelProtocol;
+  capabilities?: ModelCapabilities;
+  context_limit: number;
+  max_output_tokens: number;
+  enabled?: boolean;
+}
+
+export interface UpdateModelReq {
+  model_id?: string;
+  display_name?: string;
+  model_kind?: ModelKind;
+  protocol?: ModelProtocol;
+  capabilities?: ModelCapabilities;
+  context_limit?: number;
+  max_output_tokens?: number;
+  enabled?: boolean;
+}
+
+export interface AdminUserGrantsView {
+  user_id: string;
+  model_ids: string[];
+  models: AdminModelView[];
+}
+
+export type PersonalAgentHarnessId =
+  | "antigravity"
+  | "codex"
+  | "pi"
+  | "deepseek"
+  | "claude";
+
+export type PersonalAgentApprovalMode = "ask" | "auto_read" | "allow_all";
+export type PersonalAgentProjectSource = "manual" | "discovered" | "hook";
+
+export interface PersonalAgentHarnessView {
+  id: PersonalAgentHarnessId | (string & {});
+  enabled: boolean;
+  version?: string | null;
+  capabilities: string[];
+  verified_at?: string | null;
+  installed?: boolean;
+  available?: boolean;
+  supports_create?: boolean;
+  unavailable_code?: string | null;
+  unavailable_reason?: string | null;
+}
+
+export interface PersonalAgentProject {
+  id: string;
+  name: string;
+  aliases: string[];
+  directories: string[];
+  native_harness?: PersonalAgentHarnessId | (string & {}) | null;
+  native_project_id?: string | null;
+  preferred_harness?: PersonalAgentDefaultHarness | (string & {}) | null;
+  source: PersonalAgentProjectSource | (string & {});
+}
+
+export interface DiscoveredProjectView {
+  id: string;
+  name: string;
+  directories: string[];
+  harness: PersonalAgentHarnessId | (string & {});
+  harnesses: string[];
+  native_harness?: PersonalAgentHarnessId | (string & {}) | null;
+  native_project_id?: string | null;
+  source: PersonalAgentProjectSource | (string & {});
+  last_seen_at: string;
+  matched_project_id?: string | null;
+}
+
+export interface HookUpgradeResult {
+  harness: string;
+  action: "upgraded" | "skipped_installed" | "skipped_not_installed" | "error" | (string & {});
+  status: string;
+  error?: string | null;
+}
+
+export interface AntigravitySidecarSnapshot {
+  sidecar_id: string;
+  detected: boolean;
+  install_status: "not_installed" | "installed" | "outdated" | "error" | (string & {});
+  bridge_running: boolean;
+  connected: boolean;
+  agentapi_available: boolean;
+  agentapi_error?: string | null;
+  supports_continue: boolean;
+  supports_create_in_existing_project: boolean;
+}
+
+export interface AntigravitySidecarStatus extends AntigravitySidecarSnapshot {
+  display_name: string;
+  sidecar_dir: string;
+  config_path: string;
+  script_path: string;
+  harness_enabled: boolean | null;
+  last_seen_at: string | null;
+  sidecar_version: string | null;
+  agentapi_mode: string | null;
+  note: string;
+}
+
+export interface PersonalAgentCapabilitiesSummary {
+  protocol?: string;
+  direct_tools?: string[];
+  authorized_root_count?: number;
+  antigravity_sidecar?: AntigravitySidecarSnapshot;
+  cli_harnesses?: Record<string, {
+    installed: boolean;
+    available: boolean;
+    version?: string | null;
+    mode?: string | null;
+    unavailable_code?: string | null;
+    unavailable_reason?: string | null;
+    verified_at?: string | null;
+  }>;
+}
+
+export interface PersonalAgentHostView {
+  host_id: string;
+  name: string;
+  os: string;
+  online: boolean;
+  personal_agent_v1: boolean;
+  my_role: "owner" | "operator" | (string & {});
+  grants_version: number;
+  bound_machine_id: string | null;
+  bound_machine_name: string | null;
+  bound_at: string | null;
+  local_tools_enabled: boolean;
+  approval_mode: PersonalAgentApprovalMode | (string & {});
+  default_harness: PersonalAgentDefaultHarness | (string & {});
+  allowed_roots: string[];
+  harnesses: PersonalAgentHarnessView[];
+  projects: PersonalAgentProject[];
+  capabilities: PersonalAgentCapabilitiesSummary;
+  snapshot_updated_at: string | null;
+}
+
+export interface HostHarnessBindingView {
+  host_id: string;
+  machine_id: string;
+  machine_name: string;
+  my_role: string;
+  bound_at: string;
+}
+
+export interface PersonalAgentLocalSettingsView {
+  protocol: string;
+  host_id: string;
+  account_user_id: string;
+  local_tools_enabled: boolean;
+  local_tools_explicitly_set: boolean;
+  approval_mode: PersonalAgentApprovalMode | (string & {});
+  allowed_roots: string[];
+  default_harness: PersonalAgentDefaultHarness | (string & {});
+  harnesses: PersonalAgentHarnessView[];
+  projects: PersonalAgentProject[];
+  capabilities: PersonalAgentCapabilitiesSummary;
+  revision: number;
+  updated_at: string;
+  discovery_active: boolean;
+  discovered_projects: DiscoveredProjectView[];
+  rediscovered_at?: string;
+}
+
+export interface PersonalAgentLocalSettingsUpdateResult extends PersonalAgentLocalSettingsView {
+  hook_upgrades?: HookUpgradeResult[];
+}
+
+export interface HarnessTogglePatch {
+  id: PersonalAgentHarnessId | (string & {});
+  enabled?: boolean;
+  version?: string;
+  capabilities?: string[];
+  verified_at?: string;
+}
+
+export interface PersonalAgentLocalSettingsPatch {
+  local_tools_enabled?: boolean;
+  enable_local_tools_on_first_harness?: boolean;
+  approval_mode?: PersonalAgentApprovalMode;
+  allowed_roots?: string[];
+  default_harness?: PersonalAgentDefaultHarness;
+  harnesses?: HarnessTogglePatch[];
+  projects?: PersonalAgentProject[];
+}
+
+export interface CancelBatchResp {
+  batch_id: string;
+  status: string;
+  received_count: number;
+  item_count: number;
+}
+
+export interface RetryInputResp {
+  input_id: string;
+  seq: number;
+  status: string;
+}
+
+export interface PersonalAgentMessageStatusUpdate {
+  message_id: string;
+  status: string;
+  approval_pending: boolean;
+  can_cancel: boolean;
+  can_approve: boolean;
+  can_reject: boolean;
+  artifact_count: number;
+}
+
+export interface PersonalAgentMessageStatusView {
+  task_id: string;
+  operation_id?: string | null;
+  event_id?: string | null;
+  link_source: string;
+  task_kind: string;
+  executor: string;
+  status: string;
+  task_status: string;
+  cancel_requested: boolean;
+  has_detail: boolean;
+  has_instruction: boolean;
+  has_result: boolean;
+  artifact_count: number;
+  approval_pending: boolean;
+  approval_id?: string | null;
+  approval_callback_supported: boolean;
+  can_cancel: boolean;
+  can_approve: boolean;
+  can_reject: boolean;
+}
+
+export interface TaskAttachmentView {
+  attachment_id: string;
+  available: boolean;
+  file_name?: string | null;
+  mime?: string | null;
+  size?: number | null;
+}
+
+export interface TaskArtifactView {
+  artifact_id: string;
+  attachment_id: string;
+  message_id?: string | null;
+  task_id: string;
+  operation_id?: string | null;
+  event_id?: string | null;
+  source: string;
+  source_path?: string | null;
+  available: boolean;
+  file_name?: string | null;
+  mime?: string | null;
+  size?: number | null;
+  width?: number | null;
+  height?: number | null;
+  has_thumb: boolean;
+  created_at: string;
+}
+
+export interface MessageDetailTargetView {
+  host_id: string;
+  host_name: string;
+  host_online: boolean;
+  host_authorized: boolean;
+  project_id?: string | null;
+  project_name?: string | null;
+  native_project_id?: string | null;
+  work_dir: string;
+  native_session_id?: string | null;
+  native_turn_id?: string | null;
+  is_child_session?: boolean;
+  child_conversation_id?: string | null;
+}
+
+export interface MessageDetailApprovalView {
+  required: boolean;
+  id?: string | null;
+  status?: string | null;
+  decided_at?: string | null;
+  callback_supported: boolean;
+  native_ui_required: boolean;
+  advice?: string | null;
+}
+
+export interface MessageDetailOperationView {
+  id: string;
+  seq: number;
+  kind: string;
+  tool_name: string;
+  status: string;
+  dispatch_state: string;
+  queued_while_offline: boolean;
+  verbatim: boolean;
+  source_message_id?: string | null;
+  reply_message_id?: string | null;
+  source_recalled?: boolean;
+  instruction: string;
+  delivered_instruction?: string | null;
+  delivered_instruction_truncated?: boolean;
+  delivered_attachments: unknown;
+  params: Record<string, unknown>;
+  attachments: TaskAttachmentView[];
+  approval: MessageDetailApprovalView;
+  reconcile_status?: string | null;
+  reconcile_reason?: string | null;
+  receipt_status?: string | null;
+  receipt_at?: string | null;
+  result_summary?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MessageDetailEventView {
+  id: string;
+  external_event_id: string;
+  kind: string;
+  summary: string;
+  content: string;
+  text_status: "full" | "truncated" | "summary_only" | (string & {});
+  content_truncated: boolean;
+  content_chars: number;
+  not_started?: boolean;
+  reason_code?: string | null;
+  occurred_at: string;
+}
+
+export interface MessageDetailActionsView {
+  can_cancel: boolean;
+  can_approve: boolean;
+  can_reject: boolean;
+  cancel_target_op_id?: string | null;
+  approval_id?: string | null;
+  approval_op_id?: string | null;
+  approval_callback_supported: boolean;
+  native_ui_required: boolean;
+  disabled_reason?: string | null;
+}
+
+export interface MessageTaskDetailView {
+  message_id: string;
+  conversation_id: string;
+  link_source: string;
+  task_id: string;
+  task_kind: string;
+  executor: string;
+  title: string;
+  status: string;
+  task_status: string;
+  approval_pending: boolean;
+  cancel_requested: boolean;
+  target: MessageDetailTargetView;
+  operation?: MessageDetailOperationView | null;
+  event?: MessageDetailEventView | null;
+  artifacts: TaskArtifactView[];
+  task_artifact_count: number;
+  actions: MessageDetailActionsView;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ClientTaskActionReq {
+  action: "cancel" | "approve" | "reject";
+  operation_id?: string;
+  approval_id?: string;
+  client_op_id?: string;
+  reason?: string;
+}
+
+export interface OperateTaskResp {
+  task: {
+    id: string;
+    status: string;
+    cancel_requested: boolean;
+    updated_at: string;
+  };
+  operation: {
+    id: string;
+    status: string;
+    approval_status?: string | null;
+    updated_at: string;
+  };
+  replayed: boolean;
 }

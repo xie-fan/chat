@@ -1,5 +1,6 @@
 import { getServer, isDesktopShell, session } from "./api";
 import { accountIdOf } from "./servers";
+import { nativeHidden } from "./nativeCore";
 import { convTitle, isMuted, isOwnMessage, type AppState } from "./store";
 import { RECORD_TITLE_MAX, recordLabel } from "./ui/chat/chatRecord";
 import { systemBarText } from "./ui/chat/systemMessage";
@@ -17,8 +18,21 @@ const LS_PREVIEW = "chat_notify_preview";
 
 export type NotifyKind = "web" | "tauri" | "none";
 export type NotifyPermission = "granted" | "denied" | "default" | "unavailable";
+export interface NotificationJump {
+  messageId: string;
+  seq?: number;
+}
 
-const isAndroidShell = () => __IS_DESKTOP_TARGET__ && notifySupport() === "tauri" && !isDesktopShell();
+let notifyClaim: ((accountKey: string | null, keys: string[]) => boolean) | null = null;
+export function setNotifyClaim(
+  fn: ((accountKey: string | null, keys: string[]) => boolean) | null,
+): void {
+  notifyClaim = fn;
+}
+
+export const isAndroidNotifyShell = () =>
+  __IS_DESKTOP_TARGET__ && notifySupport() === "tauri" && !isDesktopShell();
+const isAndroidShell = isAndroidNotifyShell;
 const invokeNotify = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
   if (!__IS_DESKTOP_TARGET__) {
     throw new Error("Tauri notify unavailable in web build");
@@ -75,7 +89,7 @@ export async function notifyPermission(): Promise<NotifyPermission> {
       return "denied";
     }
   }
-  if (kind === "tauri") {
+  if (__IS_DESKTOP_TARGET__ && kind === "tauri") {
     try {
       return await invokeNotify<NotifyPermission>("notification_permission");
     } catch {
@@ -90,7 +104,7 @@ export async function requestNotifyPermission(): Promise<boolean> {
   const kind = notifySupport();
   try {
     if (kind === "web") return (await Notification.requestPermission()) === "granted";
-    if (kind === "tauri") {
+    if (__IS_DESKTOP_TARGET__ && kind === "tauri") {
       return await invokeNotify<NotifyPermission>("notification_permission", { request: true }) === "granted";
     }
   } catch {}
@@ -103,22 +117,22 @@ export interface NotifyEnv {
   enabled: boolean;
 }
 
-function windowForeground(): boolean {
+export function windowForeground(): boolean {
   try {
-    return !document.hidden && document.hasFocus();
+    return !nativeHidden && !document.hidden && document.hasFocus();
   } catch {
     return true; // 读不到就当前台处理，宁可不打扰
   }
 }
 
 /**
- * 系统通知判定：本设备已开启 + 窗口不在前台 + 非本人消息；
+ * 系统通知判定：本设备已开启 + 窗口不在前台 + 非本人消息 + 非服务端静默；
  * 静音会话只放行 @本人。与 shouldNotify 的差异：窗口已在后台时，
  * 「当前打开的会话」也需要系统通知（用户实际看不到它）。
  */
 export function shouldSystemNotify(s: AppState, m: MessageView, env: NotifyEnv): boolean {
   if (!env.enabled || env.foreground) return false;
-  if (s.me == null || isOwnMessage(m, s.me.id)) return false;
+  if (s.me == null || isOwnMessage(m, s.me.id) || m.notify_silent) return false;
   const conv = s.conversations.find((c) => c.id === m.conversation_id);
   if (conv && isMuted(conv) && !m.mentions.includes(s.me.id)) return false;
   return true;
@@ -183,40 +197,59 @@ export function notificationBody(
 
 /**
  * 弹一条系统通知。Web 端用 tag 保证同会话通知互相替换（不刷屏）；
- * 点击聚焦窗口并打开会话；桌面壳由原生通知处理点击。
+ * 点击聚焦窗口并打开会话（切号/登出后忽略旧会话点击）；桌面壳由原生通知处理点击。
  */
 export async function showSystemNotification(o: {
   title: string;
   body: string;
   convId?: string;
+  messageId?: string;
+  messageSeq?: number;
+  tag?: string;
   androidAccount?: string;
   androidMessageId?: string;
-  onOpen?: (convId: string) => void;
+  onOpen?: (convId: string, jump?: NotificationJump) => void;
 }): Promise<boolean> {
   const kind = notifySupport();
   if (kind === "web") {
     try {
       if (Notification.permission !== "granted") return false;
-      const n = new Notification(o.title, { body: o.body, tag: `chat-${o.convId ?? "test"}` });
+      const gen = session();
+      const n = new Notification(o.title, {
+        body: o.body,
+        tag: o.tag ?? `chat-${o.convId ?? "test"}`,
+      });
       n.onclick = () => {
+        if (gen !== session()) return;
         try {
           window.focus();
         } catch {}
-        if (o.convId) o.onOpen?.(o.convId);
+        if (o.convId) {
+          if (o.messageId) o.onOpen?.(o.convId, { messageId: o.messageId, seq: o.messageSeq });
+          else o.onOpen?.(o.convId);
+        }
       };
       return true;
     } catch {}
   }
-  if (kind === "tauri") {
+  if (__IS_DESKTOP_TARGET__ && kind === "tauri") {
     try {
+      const target = o.convId
+        ? {
+            convId: o.convId,
+            session: session(),
+            ...(o.messageId ? { messageId: o.messageId } : {}),
+            ...(o.messageId && o.messageSeq ? { messageSeq: o.messageSeq } : {}),
+          }
+        : null;
       const shown = await invokeNotify<boolean>("show_chat_notification", {
         title: o.title,
         body: o.body,
-        target: o.convId ? { convId: o.convId, session: session() } : null,
+        target,
         ...(o.androidAccount ? { androidAccount: o.androidAccount } : {}),
         ...(o.androidMessageId ? { androidMessageId: o.androidMessageId } : {}),
       });
-      if (__IS_DESKTOP_TARGET__ && shown && isDesktopShell()) {
+      if (shown && isDesktopShell()) {
         void import("@tauri-apps/api/window")
           .then(({ getCurrentWindow, UserAttentionType }) =>
             getCurrentWindow().requestUserAttention(UserAttentionType.Informational),
@@ -229,11 +262,11 @@ export async function showSystemNotification(o: {
   return false;
 }
 
-/** ws 新消息入口：读环境 → 判定 → 组文案 → 弹通知（Tauri 顺带闪任务栏） */
+/** ws 新消息入口：读环境 → 判定 → 跨页/重放去重 → 组文案 → 弹通知（Tauri 顺带闪任务栏） */
 export async function notifyIncoming(
   s: AppState,
   m: MessageView,
-  onOpen?: (convId: string) => void,
+  onOpen?: (convId: string, jump?: NotificationJump) => void,
 ): Promise<void> {
   if (notifySupport() === "none") return;
   // Android 的原生通知入口按 Activity 状态判断前后台。
@@ -242,13 +275,15 @@ export async function notifyIncoming(
     enabled: notifyEnabled(),
   }))
     return;
+  const accountKey = s.me ? accountIdOf(getServer(), s.me.id) : null;
+  if (notifyClaim && !notifyClaim(accountKey, [`msg:${m.id}`])) return;
   const conv = s.conversations.find((c) => c.id === m.conversation_id);
   const mentioned = s.me != null && m.mentions.includes(s.me.id);
   await showSystemNotification({
     title: conv ? convTitle(conv) : "新消息",
     body: notificationBody(m, { preview: notifyPreview(), mentioned }),
     convId: m.conversation_id,
-    androidAccount: isAndroidShell() && s.me ? accountIdOf(getServer(), s.me.id) : undefined,
+    androidAccount: isAndroidShell() && accountKey ? accountKey : undefined,
     androidMessageId: isAndroidShell() ? m.id : undefined,
     onOpen,
   });
@@ -274,15 +309,26 @@ export function syncWindowTitle(conversations: ConversationView[]): void {
   }
 }
 
-export async function listenForNotificationClicks(onOpen: (convId: string) => void, userId?: string) {
+export async function listenForNotificationClicks(
+  onOpen: (convId: string, jump?: NotificationJump) => void,
+  userId?: string,
+) {
   if (!__IS_DESKTOP_TARGET__ || notifySupport() !== "tauri") return;
   if (isAndroidShell()) {
     if (!userId) return;
     const gen = session();
     const { Channel, invoke } = await import("@tauri-apps/api/core");
     if (gen !== session()) return;
-    const channel = new Channel<string>((convId) => {
-      if (gen === session()) onOpen(convId);
+    const channel = new Channel<
+      string | { convId: string; messageId?: string; messageSeq?: number }
+    >((raw) => {
+      if (gen !== session()) return;
+      if (typeof raw === "string") {
+        onOpen(raw);
+      } else if (raw?.convId) {
+        if (raw.messageId) onOpen(raw.convId, { messageId: raw.messageId, seq: raw.messageSeq });
+        else onOpen(raw.convId);
+      }
     });
     await invoke("listen_for_android_notification_open", {
       account: accountIdOf(getServer(), userId),
@@ -291,9 +337,17 @@ export async function listenForNotificationClicks(onOpen: (convId: string) => vo
     return () => { channel.onmessage = () => {}; };
   }
   const { listen } = await import("@tauri-apps/api/event");
-  return listen<{ convId: string; session: number }>("chat-notification-open", ({ payload }) => {
-    if (payload.session === session()) onOpen(payload.convId);
-  });
+  return listen<{ convId: string; session: number; messageId?: string; messageSeq?: number }>(
+    "chat-notification-open",
+    ({ payload }) => {
+      if (payload.session !== session()) return;
+      if (payload.messageId) {
+        onOpen(payload.convId, { messageId: payload.messageId, seq: payload.messageSeq });
+      } else {
+        onOpen(payload.convId);
+      }
+    },
+  );
 }
 
 export async function notificationReady(): Promise<void> {

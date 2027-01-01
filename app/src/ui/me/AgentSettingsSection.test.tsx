@@ -10,8 +10,18 @@ import AgentSettingsSection from "./AgentSettingsSection";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const invokeMock = vi.fn();
+const eventListeners: Array<(ev: { payload: unknown }) => void> = [];
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_name: string, cb: (ev: { payload: unknown }) => void) => {
+    eventListeners.push(cb);
+    return () => {
+      const i = eventListeners.indexOf(cb);
+      if (i >= 0) eventListeners.splice(i, 1);
+    };
+  }),
 }));
 
 const mounted: Array<{ root: Root; host: HTMLDivElement }> = [];
@@ -40,6 +50,7 @@ beforeEach(() => {
   sessionStorage.clear();
   setServer("http://127.0.0.1:18080");
   invokeMock.mockReset();
+  eventListeners.length = 0;
   setState(resetSessionState());
   vi.spyOn(acp, "bootstrap").mockResolvedValue({
     settings: { default_permission: "auto_read" },
@@ -228,5 +239,37 @@ describe("AgentSettingsSection (Slim Built-in Agent)", () => {
     await vi.waitFor(() => {
       expect(el.querySelector("dialog")).toBeNull();
     });
+  });
+
+  it("syncs local host pairStatus from connecting to connected when host_status event fires", async () => {
+    setDesktop(true);
+    let online = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return {
+          paired: true,
+          host_id: "host-sync",
+          server_url: "http://127.0.0.1:18080",
+          host_name: "14X",
+          online,
+        };
+      }
+      return [];
+    });
+
+    const el = await mount(<AgentSettingsSection />);
+    expect(el.textContent).toContain("14X · 连接中");
+
+    online = true;
+    await act(async () => {
+      for (const cb of eventListeners) {
+        cb({ payload: { type: "host_status", online: true, host_id: "host-sync" } });
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(el.textContent).toContain("14X · 已连接");
   });
 });

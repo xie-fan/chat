@@ -9,9 +9,15 @@ function isSubagent(ctx) {
   return ctx?.agentKind === "sub" || ctx?.sessionManager?.getHeader?.()?.parentSession;
 }
 
+function sessionId(ctx) {
+  const manager = ctx?.sessionManager;
+  const id = manager?.getSessionId?.() ?? manager?.getHeader?.()?.id;
+  return typeof id === "string" && id.trim() ? id.trim() : undefined;
+}
+
 function sessionKey(ctx) {
   const manager = ctx?.sessionManager;
-  return manager?.getSessionId?.() ?? manager?.getHeader?.()?.id ?? manager ?? ctx;
+  return sessionId(ctx) ?? manager ?? ctx;
 }
 
 function assistantText(message) {
@@ -64,7 +70,8 @@ export default function chatNotify(pi) {
         event?.reason === "aborted" || event?.reason?.kind === "aborted" ||
         last?.stopReason === "aborted" || event?.messages?.at(-1)?.stopReason === "aborted") return;
     send("done", {
-      cwd: ctx?.cwd, last_assistant_message: last?.text || lastAssistantText(event?.messages),
+      cwd: ctx?.cwd, session_id: sessionId(ctx),
+      last_assistant_message: last?.text || lastAssistantText(event?.messages),
       hook_event_name: "agent_end",
       terminationReason: last?.stopReason === "error" ? "ERROR" : undefined, error: last?.error,
     });
@@ -72,7 +79,8 @@ export default function chatNotify(pi) {
   pi.on("tool_approval_requested", (event, ctx) => {
     if (isSubagent(ctx)) return;
     send("approval", {
-      cwd: ctx?.cwd, tool_name: event?.toolName ?? event?.tool_name,
+      cwd: ctx?.cwd, session_id: sessionId(ctx),
+      tool_name: event?.toolName ?? event?.tool_name,
       reason: event?.reason, hook_event_name: "tool_approval_requested",
     });
   });

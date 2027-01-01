@@ -1,4 +1,5 @@
 import { newClientId } from "./clientId";
+import { nativeDesktop, nativeHoldBatch, nativeQueue } from "./nativeCore";
 import type { AiContext, AttachmentView, MessageView } from "./types";
 
 export type OutboxStatus = "queued" | "sending" | "backoff" | "failed";
@@ -103,7 +104,17 @@ export const PERMANENT_SEND_ERRORS = new Set([
   "not_found",
   "bad_request",
   "bad_frame",
+  "conflict",
 ]);
+
+const CONFLICT_ERROR_TEXT: Record<string, string> = {
+  "batch already cancelled": "本批已取消",
+  "batch already completed": "本批已处理",
+  "personal agent is disabled": "个人 Agent 已停用",
+  "duplicate batch index": "批次项重复",
+  "batch count mismatch": "批次数量不匹配",
+  "batch belongs to another conversation": "批次不属于当前会话",
+};
 
 /** MM2：复用发送被服务端拒收时按这些码走「退回草稿 + chip 过期」路径 */
 export const REUSE_FAIL_CODES = new Set([
@@ -129,6 +140,7 @@ export class OutboxCoordinator {
   private readonly items: Outgoing[] = [];
   private readonly requestToClientMsgId = new Map<string, string>();
   private readonly backoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly heldBatches = new Set<string>();
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private storageKey = "";
   private orderKey = "";
@@ -171,7 +183,7 @@ export class OutboxCoordinator {
    * Restore persisted outbox entries for the current account, migrating legacy
    * entries that predate `localOrder`, `attemptCount`, or `status`.
    */
-  restore(storageKey: string, orderKey: string) {
+  restore(storageKey: string, orderKey: string, nativeItems?: Outgoing[]) {
     this.clearTimers();
     this.stopped = false;
     this.storageKey = storageKey;
@@ -188,7 +200,7 @@ export class OutboxCoordinator {
 
     let migrated = false;
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem(storageKey) || "[]");
+      const saved: unknown = nativeItems ?? JSON.parse(localStorage.getItem(storageKey) || "[]");
       if (Array.isArray(saved)) {
         for (const raw of saved) {
           if (!raw || typeof raw !== "object") continue;
@@ -217,7 +229,7 @@ export class OutboxCoordinator {
           if (error || x.status === "failed") {
             status = "failed";
             error = error ?? "发送失败，请重试";
-          } else if (attemptCount >= this.maxRetryAttempts && !wasInFlight) {
+          } else if (!nativeItems && attemptCount >= this.maxRetryAttempts && !wasInFlight) {
             status = "failed";
             error = "发送失败，请重试";
             migrated = true;
@@ -267,7 +279,26 @@ export class OutboxCoordinator {
     if (this.items.length > 0) {
       this.deps.onRestoreMessages(this.items);
     }
-    this.scheduleWatchdog();
+    if (!nativeDesktop) this.scheduleWatchdog();
+  }
+
+  /** Windows 由 Rust 持久化和投递。此列表仅供乐观气泡、文件预览与手动重试。 */
+  private persistNative(item: Outgoing) {
+    void nativeQueue(item.clientMsgId, item).catch(() => {
+      if (this.items.includes(item)) this.failItem(item, "无法保存待发消息，请重试");
+    });
+  }
+
+  nativeFailure(id: string, message: string, reuse: boolean) {
+    const item = this.find(id);
+    if (!item) return;
+    if (reuse) {
+      this.take(id);
+      this.deps.onReuseFailed(item);
+      return;
+    }
+    item.attemptCount = Math.max(item.attemptCount, 1);
+    this.failItem(item, message);
   }
 
   enqueue(input: OutboxEnqueueInput): Outgoing {
@@ -298,11 +329,24 @@ export class OutboxCoordinator {
       status: "queued",
     };
     this.items.push(item);
+    if (nativeDesktop) this.persistNative(item);
     this.save();
     return item;
   }
 
   flush() {
+    if (nativeDesktop) {
+      if (!this.deps.isOpen()) return;
+      const busy = new Set<string>();
+      for (const item of this.items) {
+        if (item.status === "failed" || !item.stagedLocalPath || busy.has(item.convId)) continue;
+        const batchId = item.aiContext?.batch?.id;
+        if (batchId && this.heldBatches.has(batchId)) continue;
+        busy.add(item.convId);
+        this.deps.prepareAttachment?.(item);
+      }
+      return;
+    }
     const sock = this.deps.currentSocket();
     if (!this.deps.isOpen() || !sock) return;
     const now = Date.now();
@@ -311,6 +355,8 @@ export class OutboxCoordinator {
     for (const item of [...this.items]) {
       if (waitingForAttachment.has(item.convId)) continue;
       if (item.status === "failed" || item.status === "sending") continue;
+      const batchId = item.aiContext?.batch?.id;
+      if (batchId && this.heldBatches.has(batchId)) continue;
       if (item.status === "backoff") {
         if (item.nextRetryAt != null && now < item.nextRetryAt) continue;
         this.clearBackoffTimer(item.clientMsgId);
@@ -408,7 +454,12 @@ export class OutboxCoordinator {
     }
 
     if (PERMANENT_SEND_ERRORS.has(frame.code)) {
-      this.failItem(item, SEND_ERROR_TEXT[frame.code] ?? frame.message);
+      this.failItem(
+        item,
+        frame.code === "conflict"
+          ? CONFLICT_ERROR_TEXT[frame.message] ?? (frame.message || "发送冲突")
+          : SEND_ERROR_TEXT[frame.code] ?? frame.message,
+      );
       return true;
     }
 
@@ -462,37 +513,77 @@ export class OutboxCoordinator {
   }
 
   persistAttachmentUpdate(item: Outgoing) {
-    if (this.items.includes(item)) this.save();
+    if (!this.items.includes(item)) return;
+    if (nativeDesktop) this.persistNative(item);
+    this.save();
   }
 
   failAttachment(item: Outgoing, error: string) {
-    if (this.items.includes(item)) this.failItem(item, error);
+    if (!this.items.includes(item)) return;
+    this.failItem(item, error);
+    if (nativeDesktop) this.persistNative(item);
+  }
+
+  private resetForRetry(item: Outgoing) {
+    this.clearBackoffTimer(item.clientMsgId);
+    if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
+    item.attemptCount = 0;
+    item.status = "queued";
+    item.unconfirmed = item.unknownProbeCount = item.error = item.sentOn = item.sentAt = item.requestId = item.nextRetryAt = undefined;
+    item.optimistic = { ...item.optimistic, send_error: undefined };
+    if (nativeDesktop) this.persistNative(item);
+    this.deps.onItemError(item, undefined);
   }
 
   /** Manual user retry on a failed bubble: resets attemptCount and re-queues with same client_msg_id. */
   retrySend(clientMsgId: string) {
     const item = this.items.find((x) => x.clientMsgId === clientMsgId);
     if (!item) return;
-    this.clearBackoffTimer(clientMsgId);
-    if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
-    item.attemptCount = 0;
-    item.status = "queued";
-    item.unconfirmed = undefined;
-    item.unknownProbeCount = undefined;
-    item.error = undefined;
-    item.sentOn = undefined;
-    item.sentAt = undefined;
-    item.requestId = undefined;
-    item.nextRetryAt = undefined;
-    item.optimistic = { ...item.optimistic, send_error: undefined };
+    this.resetForRetry(item);
     this.save();
-    this.deps.onItemError(item, undefined);
     this.flush();
   }
 
   /** Manual user discard on a failed bubble. */
   discardSend(clientMsgId: string): Outgoing | undefined {
+    if (nativeDesktop) void nativeQueue(clientMsgId).catch(console.error);
     return this.take(clientMsgId);
+  }
+
+  getBatchItems(batchId: string): Outgoing[] {
+    return this.items.filter((x) => x.aiContext?.batch?.id === batchId);
+  }
+
+  holdBatch(batchId: string, hold: boolean) {
+    if (hold) {
+      this.heldBatches.add(batchId);
+      if (nativeDesktop) void nativeHoldBatch(batchId, true).catch(console.error);
+    } else if (this.heldBatches.delete(batchId)) {
+      if (nativeDesktop) void nativeHoldBatch(batchId, false).catch(console.error);
+      this.flush();
+    }
+  }
+
+  /** Retry all failed items in a batch, preserving each item's clientMsgId and batch metadata. */
+  retryBatch(batchId: string): Outgoing[] {
+    const failed = this.items.filter(
+      (x) => x.aiContext?.batch?.id === batchId && x.status === "failed",
+    );
+    if (!failed.length) return [];
+    failed.forEach((item) => this.resetForRetry(item));
+    this.save();
+    this.flush();
+    return failed;
+  }
+
+  /** Remove all remaining local unsent items of a cancelled/completed batch without affecting other batches. */
+  discardBatch(batchId: string): Outgoing[] {
+    const wasHeld = this.heldBatches.delete(batchId);
+    const removed = this.getBatchItems(batchId)
+      .map((x) => this.discardSend(x.clientMsgId))
+      .filter((x): x is Outgoing => Boolean(x));
+    if (wasHeld && nativeDesktop) void nativeHoldBatch(batchId, false).catch(console.error);
+    return removed;
   }
 
   /** Clear in-memory state and timers on logout / stopWs (preserves localStorage for next login). */
@@ -501,6 +592,7 @@ export class OutboxCoordinator {
     this.clearTimers();
     this.items.length = 0;
     this.requestToClientMsgId.clear();
+    this.heldBatches.clear();
     this.storageKey = "";
     this.orderKey = "";
   }
@@ -607,7 +699,7 @@ export class OutboxCoordinator {
   }
 
   private save() {
-    if (!this.storageKey) return;
+    if (nativeDesktop || !this.storageKey) return;
     try {
       if (this.items.length === 0) {
         localStorage.removeItem(this.storageKey);

@@ -77,7 +77,7 @@ export default function SecuritySettings() {
     try {
       const r = await auth.changePassword(oldPw, newPw);
       // 改密成功：换新凭据、重建 WS（旧连接的凭据版本已失效）；不跳登录页
-      saveSession(r);
+      await saveSession(r);
       stopWs();
       void startWs();
       setOldPw("");

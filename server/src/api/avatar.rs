@@ -70,9 +70,18 @@ pub(super) async fn notify_avatar_changed(st: &SharedState, uid: Uuid) {
 pub(super) async fn put_avatar(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    mut mp: Multipart,
+    mp: Multipart,
 ) -> AppResult<Json<UserPublic>> {
     let uid = uid_of(&headers, &st).await?;
+    Ok(Json(put_avatar_for_user(&st, uid, mp).await?))
+}
+
+/// 复用的头像上传逻辑（用户本人与个人 Agent 共用存储、魔数校验、乐观锁与通知）。
+pub(crate) async fn put_avatar_for_user(
+    st: &SharedState,
+    uid: Uuid,
+    mut mp: Multipart,
+) -> AppResult<UserPublic> {
     let mut buf: Vec<u8> = Vec::new();
     let mut got_file = false;
     let mut too_large = false;
@@ -108,7 +117,7 @@ pub(super) async fn put_avatar(
     }
     let img = sniff_avatar(&buf).ok_or_else(|| AppError::bad_request("unsupported image"))?;
 
-    let me = load_user_row(&st, uid).await?;
+    let me = load_user_row(st, uid).await?;
     let version = me.avatar_version + 1;
     // 文件名带随机段：并发上传各写各的文件，乐观锁输掉的一方只删自己的，不会删掉赢家的
     let stored = format!(
@@ -137,10 +146,10 @@ pub(super) async fn put_avatar(
         let _ = tokio::fs::remove_file(&path).await;
         return Err(AppError::conflict("avatar changed, retry"));
     }
-    cleanup_old_avatar(&st, me.avatar_path).await;
-    notify_avatar_changed(&st, uid).await;
-    let row = load_user_row(&st, uid).await?;
-    Ok(Json(self_public(&st, &row).await?))
+    cleanup_old_avatar(st, me.avatar_path).await;
+    notify_avatar_changed(st, uid).await;
+    let row = load_user_row(st, uid).await?;
+    self_public(st, &row).await
 }
 
 pub(super) async fn delete_avatar(
@@ -148,7 +157,14 @@ pub(super) async fn delete_avatar(
     headers: HeaderMap,
 ) -> AppResult<Json<UserPublic>> {
     let uid = uid_of(&headers, &st).await?;
-    let me = load_user_row(&st, uid).await?;
+    Ok(Json(delete_avatar_for_user(&st, uid).await?))
+}
+
+pub(crate) async fn delete_avatar_for_user(
+    st: &SharedState,
+    uid: Uuid,
+) -> AppResult<UserPublic> {
+    let me = load_user_row(st, uid).await?;
     if me.avatar_path.is_some() {
         sqlx::query(
             "UPDATE users SET avatar_path = NULL, avatar_version = avatar_version + 1
@@ -157,11 +173,11 @@ pub(super) async fn delete_avatar(
         .bind(uid)
         .execute(&st.pool)
         .await?;
-        cleanup_old_avatar(&st, me.avatar_path).await;
-        notify_avatar_changed(&st, uid).await;
+        cleanup_old_avatar(st, me.avatar_path).await;
+        notify_avatar_changed(st, uid).await;
     }
-    let row = load_user_row(&st, uid).await?;
-    Ok(Json(self_public(&st, &row).await?))
+    let row = load_user_row(st, uid).await?;
+    self_public(st, &row).await
 }
 
 #[derive(Deserialize)]

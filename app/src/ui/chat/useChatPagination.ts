@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { convs } from "../../api";
+import { convs, msgs as msgsApi } from "../../api";
+import { nativeCall, nativeDesktop } from "../../nativeCore";
+import { contiguousSeq } from "../../syncCoordinator";
 import { fetchForward, getState, prependMessages, setState, upsertMessage } from "../../store";
 
 /** 正在拉取初始历史页的会话（避免 StrictMode 双挂载/快速切换重复请求） */
@@ -16,7 +18,7 @@ export function useChatPagination(convId: string, lastSeq: number) {
     historyInflight.add(convId);
     convs
       .messages(convId, { limit: 50 })
-      .then((p) =>
+      .then((p) => {
         setState((st) => {
           const merged = p.messages.reduce(
             (l, m) => upsertMessage(l, m),
@@ -27,8 +29,12 @@ export function useChatPagination(convId: string, lastSeq: number) {
             hasMore: { ...st.hasMore, [convId]: (merged[0]?.seq ?? 1) > 1 },
             historyLoaded: { ...st.historyLoaded, [convId]: true },
           };
-        }),
-      )
+        });
+        if (nativeDesktop) {
+          const seq = contiguousSeq(getState().messages[convId] ?? []);
+          if (seq > 0) void nativeCall("sync", { cursors: { [convId]: seq }, seedOnly: true }).catch(console.warn);
+        }
+      })
       .catch(console.warn)
       .finally(() => historyInflight.delete(convId));
   }, [convId]);
@@ -59,17 +65,29 @@ export function useChatPagination(convId: string, lastSeq: number) {
     async (id: string, seq: number, isStillCurrent: () => boolean): Promise<boolean> => {
       if ((getState().messages[convId] ?? []).some((x) => x.id === id)) return true;
       try {
-        // 补到缓存最早一条为止，不留断档；缓存为空时补到最新（随后的首屏历史与之重叠）
+        let targetSeq = seq;
+        if (targetSeq <= 0) {
+          const refreshed = await msgsApi.refresh(convId, [id]);
+          if (!isStillCurrent()) return false;
+          const hit = refreshed.messages.find((x) => x.id === id);
+          if (!hit) return false;
+          targetSeq = hit.seq;
+        }
+        // 补到缓存最早一条为止，不留断档；缓存为空或目标晚于缓存最早一条时补到目标/最新
         const cached = (getState().messages[convId] ?? []).filter(
           (x) => !x.id.startsWith("client:"),
         );
-        const stop = cached[0]?.seq ?? lastSeq + 1;
+        const firstSeq = cached[0]?.seq;
+        const stop =
+          firstSeq != null && firstSeq > targetSeq
+            ? firstSeq
+            : Math.max(lastSeq + 1, targetSeq + 1);
         const got = await fetchForward(
           async (after) => {
             if (!isStillCurrent()) return { messages: [], has_more: false };
             return convs.messages(convId, { after_seq: after, limit: 200 });
           },
-          Math.max(0, seq - 25),
+          Math.max(0, targetSeq - 25),
           stop,
         );
         if (!isStillCurrent()) return false;

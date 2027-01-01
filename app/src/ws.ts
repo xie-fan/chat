@@ -1,6 +1,7 @@
 import { newClientId } from "./clientId";
 import {
   acp,
+  activeCredentials,
   ApiError,
   auth,
   bootstrap,
@@ -11,7 +12,11 @@ import {
   getServer,
   harnessApi,
   isDesktopShell,
+  isPersonalAgentUnsupported,
+  markPersonalAgentUnsupported,
   msgs,
+  personalAgentApi,
+  resetPersonalAgentUnsupported,
   serverScope,
   session,
   supervisors,
@@ -20,9 +25,14 @@ import {
 import { isLocalSupervisorDm } from "./acpHost";
 import { accountBinding, latestPresence } from "./stores/harnessSlice";
 import { hostBridge, type StagedAttachmentPayload } from "./hostBridge";
-import { messageLine, notifyIncoming } from "./notify";
+import {
+  isAndroidNotifyShell,
+  messageLine,
+  notifyIncoming,
+  type NotificationJump,
+} from "./notify";
 import { clearReuseOnAck, failReuseSend } from "./drafts";
-import { kickReasonKey } from "./servers";
+import { accountIdOf, kickReasonKey } from "./servers";
 import {
   type AppState,
   absorbAvatarUsers,
@@ -45,12 +55,16 @@ import {
   dropConversationCache,
   dropOptimistic,
   getState,
+  isNewerPersonalAgentView,
   isOwnMessage,
+  isPersonalAgentEnabled,
   isViewing,
   mergeConversationLists,
+  personalAgentAccountKeyOf,
   pushToast,
   replyPreview,
   resolveAck,
+  selectPersonalAgent,
   setState,
   shouldNotify,
   sortHarnessMachines,
@@ -58,10 +72,16 @@ import {
   upsertMessage,
 } from "./store";
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
-import { SyncCoordinator } from "./syncCoordinator";
-import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
+import { contiguousSeq, SyncCoordinator } from "./syncCoordinator";
+import { attachNative, nativeCall, nativeDesktop, nativeHidden, nativeQueue, stopNative, updateNativeAccess, type CoreEvent } from "./nativeCore";
+import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, PersonalAgentView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
+let nativeOnline = false;
+
+function connected() {
+  return wsGen === session() && (nativeDesktop ? nativeOnline : ws?.readyState === WebSocket.OPEN);
+}
 let reconnectTimer: number | null = null;
 let attempts = 0;
 let stopped = false;
@@ -164,6 +184,7 @@ function ensureReadSession() {
 }
 
 function forgetConversation(convId: string) {
+  if (nativeDesktop) void nativeCall("forget_conversation", { conversation: convId }).catch(console.error);
   syncCoordinator.forget(convId);
   readSeq.delete(convId);
   pendingReads.delete(convId);
@@ -287,28 +308,30 @@ function base64ToFile(base64: string, fileName: string, mime: string): File {
 }
 
 const syncCoordinator = new SyncCoordinator({
-  isOpen: () => wsGen === session() && ws?.readyState === WebSocket.OPEN,
+  isOpen: connected,
   send: (frame) => wsSend(frame),
   fetchMessages: (convId, opts) => convs.messages(convId, opts),
-  onMessages: (convId, messages) => {
-    if (messages.length > 0) {
-      setState((cur) => applySyncMessages(cur, convId, messages));
-      const s = getState();
-      if (isReading(s, convId) && s.conversations.some((c) => c.id === convId)) {
-        let latest = 0;
-        for (const m of messages) {
-          if (m.conversation_id === convId && !isOwnMessage(m, s.me?.id)) {
-            latest = Math.max(latest, m.seq);
-          }
-        }
-        if (latest > 0) sendRead(convId, latest);
-      }
-    }
-  },
+  onMessages: applyHistory,
 });
 
+function applyHistory(convId: string, messages: MessageView[]) {
+  if (messages.length > 0) {
+    setState((cur) => applySyncMessages(cur, convId, messages));
+    const s = getState();
+    if (isReading(s, convId) && s.conversations.some((c) => c.id === convId)) {
+      let latest = 0;
+      for (const m of messages) {
+        if (m.conversation_id === convId && !isOwnMessage(m, s.me?.id)) {
+          latest = Math.max(latest, m.seq);
+        }
+      }
+      if (latest > 0) sendRead(convId, latest);
+    }
+  }
+}
+
 const outboxCoordinator = new OutboxCoordinator({
-  isOpen: () => wsGen === session() && ws?.readyState === WebSocket.OPEN,
+  isOpen: connected,
   currentSocket: () => ws,
   sendFrame: (frame) => wsSend(frame),
   prepareAttachment: (item) => {
@@ -353,16 +376,19 @@ const outboxCoordinator = new OutboxCoordinator({
 });
 
 /** 登录后取回本账号未发出的消息，放回各会话列表；连上后 outboxCoordinator.flush 按原 client_msg_id 重发 */
-function restoreOutbox() {
+function restoreOutbox(items?: Outgoing[]) {
   const me = getState().me;
   const scope = serverScope();
   const outboxKey = me ? `chat_outbox:${scope}:${me.id}` : "";
   const orderKey = me ? `chat_outbox_order:${scope}:${me.id}` : "";
-  outboxCoordinator.restore(outboxKey, orderKey);
+  outboxCoordinator.restore(outboxKey, orderKey, items);
 }
 
 export function stopWs() {
   connectionAttempt++;
+  nativeOnline = false;
+  stopNative();
+  window.removeEventListener?.("online", nativeNetworkAvailable);
   clearHeartbeat();
   window.removeEventListener?.("offline", reconnectNow);
   window.removeEventListener?.("online", onOnline);
@@ -397,6 +423,11 @@ export function stopWs() {
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
   hostGrantsLatestReqGenById.clear();
+  personalAgentAppliedGen = ++personalAgentReqGen;
+  personalAgentInflight = null;
+  paTaskBridge?.reset(true);
+  pendingMeSection = null;
+  closePersonalAgentChannel();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   revokeAllLocalPreviews();
@@ -428,6 +459,19 @@ export async function startWs() {
   stopped = false;
   wsGen = session(); // P1-10：绑定当前登录会话
   ensureReadSession();
+  openPersonalAgentChannel();
+  if (nativeDesktop) {
+    window.addEventListener("online", nativeNetworkAvailable);
+    const gen = wsGen;
+    await connectNative();
+    // 已经连上的原生会话由 open 事件统一拉目录。握手慢或离线时先显示 HTTP 结果。
+    if (!nativeOnline && gen === wsGen && !stopped) {
+      window.setTimeout(() => {
+        if (!nativeOnline && gen === wsGen && !stopped) void runBootstrapInternal();
+      }, 600);
+    }
+    return;
+  }
   window.addEventListener?.("offline", reconnectNow);
   window.addEventListener?.("online", onOnline);
   restoreOutbox();
@@ -526,8 +570,118 @@ export async function refreshCatalogs(): Promise<void> {
   if (applyConvs) flushNotificationRead();
 }
 
+export function hasPendingWebviewWork() {
+  return uploadingOutboxIds.size > 0 || outboxCoordinator.getItems().some((item) =>
+    item.status !== "failed" && (item.stagedLocalPath || item.reuse));
+}
+
+function nativeNetworkAvailable() {
+  if (!stopped && !nativeOnline) void nativeCall("online").catch(console.error);
+}
+
+async function connectNative() {
+  const auth = activeCredentials();
+  if (stopped || !auth) return;
+  const gen = wsGen;
+  const account = { server: getServer(), userId: auth.user.id };
+  try {
+    await attachNative(account, auth.refresh, gen, (event) => {
+      if (gen === wsGen && gen === session() && !stopped) handleNative(event, gen);
+    });
+  } catch (e) {
+    if (gen !== wsGen || gen !== session() || stopped) return;
+    nativeOnline = false;
+    setState({ wsReady: false });
+    pushToast({ title: "本机连接初始化失败", text: String(e) });
+    scheduleReconnect(gen);
+  }
+}
+
+function handleNative(event: CoreEvent, gen: number) {
+  switch (event.event) {
+    case "access":
+      updateNativeAccess(event.access);
+      break;
+    case "outbox": {
+      if (!__IS_DESKTOP_TARGET__) break;
+      const me = getState().me;
+      const outboxKey = me ? `chat_outbox:${serverScope()}:${me.id}` : "";
+      let legacyRaw: string | null = null;
+      let legacy: Outgoing[] = [];
+      if (outboxKey) {
+        try {
+          legacyRaw = localStorage.getItem(outboxKey);
+          if (legacyRaw) {
+            const parsed: unknown = JSON.parse(legacyRaw);
+            if (Array.isArray(parsed)) legacy = parsed as Outgoing[];
+          }
+        } catch {}
+      }
+      const seen = new Set(event.items.map((row) => row.clientMsgId));
+      const merged: Outgoing[] = [...event.items];
+      for (const item of outboxCoordinator.getItems()) {
+        if (!seen.has(item.clientMsgId)) {
+          seen.add(item.clientMsgId);
+          merged.push(item);
+        }
+      }
+      const toMigrate: string[] = [];
+      for (const item of legacy) {
+        if (
+          item?.clientMsgId &&
+          typeof item.convId === "string" &&
+          item.optimistic?.sender_id === me?.id &&
+          !seen.has(item.clientMsgId)
+        ) {
+          seen.add(item.clientMsgId);
+          merged.push(item);
+          toMigrate.push(item.clientMsgId);
+        }
+      }
+      restoreOutbox(merged);
+      if (outboxKey && legacyRaw != null) {
+        const items = toMigrate
+          .map((id) => outboxCoordinator.find(id))
+          .filter((x): x is Outgoing => Boolean(x));
+        void Promise.all(items.map((item) => nativeQueue(item.clientMsgId, item)))
+          .then(() => {
+            if (gen === wsGen && gen === session()) {
+              try {
+                localStorage.removeItem(outboxKey);
+              } catch {}
+            }
+          })
+          .catch(console.error);
+      }
+      break;
+    }
+    case "open":
+      connectionAttempt++;
+      attempts = 0;
+      nativeOnline = true;
+      setState({ wsReady: true });
+      syncHarnessBinding(true);
+      flushAcpSubscriptions();
+      void afterOpen(null, gen);
+      break;
+    case "close":
+      nativeOnline = false;
+      setState({ wsReady: false });
+      break;
+    case "history":
+      applyHistory(event.conversation, event.messages);
+      break;
+    case "failed":
+      outboxCoordinator.nativeFailure(event.id, event.message, event.reuse);
+      break;
+    case "frame":
+      dispatch(event.frame);
+  }
+}
+
 async function connect() {
   if (stopped) return;
+  if (nativeDesktop) return connectNative();
   const attempt = ++connectionAttempt;
   const gen = wsGen;
   let ticket: string;
@@ -552,7 +706,7 @@ async function connect() {
     setState({ wsReady: true });
     syncHarnessBinding(true);
     scheduleHeartbeat(sock);
-    flushAcpSubscriptions(sock);
+    flushAcpSubscriptions();
     void afterOpen(sock, gen);
   };
   sock.onmessage = (ev) => {
@@ -1469,16 +1623,28 @@ export function runBootstrap(): Promise<void> {
   return runBootstrapInternal();
 }
 
-async function afterOpen(sock: WebSocket, gen: number) {
+function syncNativeHistory(s: AppState) {
+  const cursors: Record<string, number> = {};
+  for (const [id, messages] of Object.entries(s.messages)) {
+    const last = contiguousSeq(messages);
+    if (last > 0) cursors[id] = last;
+  }
+  void nativeCall("sync", { cursors }).catch(console.error);
+  return Object.keys(cursors);
+}
+
+async function afterOpen(sock: WebSocket | null, gen: number) {
+  const attempt = connectionAttempt;
   const alive = () =>
-    !stopped && gen === wsGen && gen === session() && ws === sock && sock.readyState === WebSocket.OPEN;
+    !stopped && gen === wsGen && attempt === connectionAttempt && ws === sock && connected();
   if (!alive()) return;
   // 1. 先立即恢复 WS 队列：重发待发消息并同步已缓存会话的 seq，避免慢目录/慢 bootstrap 延迟待发消息
   const s = getState();
-  const syncedConvs = syncCoordinator.syncOnOpen(
+  const syncedConvs = nativeDesktop ? syncNativeHistory(s) : syncCoordinator.syncOnOpen(
     Object.keys(s.messages),
     (conv) => s.messages[conv] ?? [],
   );
+  paTaskBridge?.reset(false);
   for (const conv of syncedConvs) {
     // seq 同步只补新消息；离线期间的编辑/删除/reaction 要靠按 id 回刷缓存补齐
     void refreshCachedMessages(conv, gen);
@@ -1505,11 +1671,24 @@ async function refreshCachedMessages(convId: string, gen: number) {
     .map((m) => m.id);
   for (let i = 0; i < ids.length; i += 100) {
     if (stopped || gen !== wsGen || gen !== session()) return;
+    const beforeSeq = paTaskBridge?.seq() ?? 0;
     try {
       const p = await msgs.refresh(convId, ids.slice(i, i + 100));
       if (stopped || gen !== wsGen || gen !== session()) return;
       if (!getState().messages[convId]) return;
-      setState((cur) => applyRefreshed(cur, convId, p.messages));
+      setState((cur) => {
+        const safe = paTaskBridge ? paTaskBridge.preserveNewer(cur.messages[convId], p.messages, beforeSeq) : p.messages;
+        const patch = applyRefreshed(cur, convId, safe);
+        if (cur.personalAgent?.dm_id !== convId) return patch;
+        return {
+          ...patch,
+          personalAgentTaskEvent: {
+            seq: (cur.personalAgentTaskEvent?.seq ?? 0) + 1,
+            convId,
+            messageIds: safe.map((m) => m.id),
+          },
+        };
+      });
     } catch (e) {
       if (stopped || gen !== wsGen || gen !== session()) return;
       let inaccessible = e instanceof ApiError && e.status === 403;
@@ -1595,7 +1774,7 @@ function dispatch(f: WsOut) {
         outboxCoordinator.hasPending(f.client_msg_id, msgWithCid.conversation_id)
       ) {
         resolveSend(f.client_msg_id, msgWithCid);
-      } else {
+      } else if (!nativeDesktop) {
         syncCoordinator.trackIncomingSeq(
           msgWithCid.conversation_id,
           msgWithCid.seq,
@@ -1652,7 +1831,27 @@ function dispatch(f: WsOut) {
     case "message_updated":
     case "message_deleted":
     case "reaction_update":
-      setState((cur) => applyUpdatedMessage(cur, f.message));
+      setState((cur) => {
+        const patch = applyUpdatedMessage(cur, f.message);
+        if (f.type === "message_deleted" && cur.personalAgent?.dm_id === f.conversation_id) {
+          return {
+            ...patch,
+            personalAgentTaskEvent: {
+              seq: (cur.personalAgentTaskEvent?.seq ?? 0) + 1,
+              convId: f.conversation_id,
+              messageIds: [f.message.id],
+              recalled: true,
+            },
+          };
+        }
+        return patch;
+      });
+      break;
+    case "personal_agent_task_updated":
+      runPaBridge((b, alive) => b.onTaskUpdated(f, alive));
+      break;
+    case "personal_agent_reminder":
+      runPaBridge((b, alive) => b.onReminder(f, alive));
       break;
     case "preference_updated": {
       // 偏好只发本人连接：直接按 conversation_id 合并；本地不认识该会话时拉目录兜底
@@ -1982,7 +2181,7 @@ function dispatch(f: WsOut) {
 
 /** 窗口在前台（可见且有焦点）：只有这时「打开着的会话」才算正在看 */
 function inForeground(): boolean {
-  return typeof document === "undefined" || (!document.hidden && document.hasFocus());
+  return !nativeHidden && (typeof document === "undefined" || (!document.hidden && document.hasFocus()));
 }
 
 /** 通知跳转先选中目标，等目录确认后由 flushNotificationRead 负责首次已读。 */
@@ -2011,11 +2210,19 @@ function onMessage(m: MessageView) {
   if (!known) void refreshCatalogs().catch((e) => console.warn("refresh failed", e));
   // 当前打开且在前台的会话收到别人消息 → 上报已读
   if (isActive && !mine) sendRead(m.conversation_id, m.seq);
-  // 最小应用内提示：静音会话被抑制（@我 除外）；点击打开会话
   const cur = getState();
   const existed = (s.messages[m.conversation_id] ?? []).some((x) => x.id === m.id)
     || s.conversations.some((c) => c.last_message?.id === m.id);
-  if (!existed && shouldNotify(cur, m)) {
+  if (existed || m.notify_silent) return;
+  const fg = inForeground();
+  const markFg = () => {
+    if (fg && !isAndroidNotifyShell() && cur.me) {
+      paTaskBridge?.markNotice(accountIdOf(getServer(), cur.me.id), [`msg:${m.id}`]);
+    }
+  };
+  if (isActive && !mine) markFg();
+  if (shouldNotify(cur, m)) {
+    markFg();
     const c = cur.conversations.find((x) => x.id === m.conversation_id);
     const tag = cur.me && m.mentions.includes(cur.me.id) ? "[有人@我] " : "";
     pushToast({
@@ -2024,8 +2231,8 @@ function onMessage(m: MessageView) {
       text: `${tag}${messageLine(m)}`,
     });
   }
-  // P1-1 系统通知：窗口不在前台时弹出（与 toast 共用 !existed 去重；开关/权限/静音在内部判定）
-  if (!existed) void notifyIncoming(cur, m, openConversation);
+  // P1-1 系统通知：窗口不在前台时弹出（与 toast 共用 !existed 去重；开关/权限/静音/跨页去重在内部判定）
+  void notifyIncoming(cur, m, openConversationFromNotification);
 }
 
 async function refreshByWhat(what: string) {
@@ -2040,6 +2247,8 @@ async function refreshByWhat(what: string) {
         appliedGen.me = gen;
         setState({ me });
       }
+    } else if (what === "personal_agent") {
+      await refreshPersonalAgent({ force: true, bumpRevision: true });
     }
   } catch (e) {
     console.warn("refresh failed", e);
@@ -2073,7 +2282,7 @@ function resolveSend(
       },
     };
   });
-  syncCoordinator.trackIncomingSeq(
+  if (!nativeDesktop) syncCoordinator.trackIncomingSeq(
     confirmed.conversation_id,
     confirmed.seq,
     getState().messages[confirmed.conversation_id] ?? [],
@@ -2109,6 +2318,32 @@ export function discardSend(clientMsgId: string) {
     }
     outboxCoordinator.flush();
   }
+}
+
+export const getOutboxBatchItems = (batchId: string): Outgoing[] => outboxCoordinator.getBatchItems(batchId);
+export const holdOutboxBatch = (batchId: string, hold: boolean) => outboxCoordinator.holdBatch(batchId, hold);
+
+export function retryOutboxBatch(batchId: string) {
+  for (const item of outboxCoordinator.getBatchItems(batchId)) {
+    if (item.status === "failed") {
+      clearUploadRetry(item.clientMsgId);
+      uploadRetryAttempts.delete(item.clientMsgId);
+    }
+  }
+  outboxCoordinator.retryBatch(batchId);
+}
+
+export function discardOutboxBatch(batchId: string): Outgoing[] {
+  const removed = outboxCoordinator.discardBatch(batchId);
+  if (removed.length) {
+    setState((s) => {
+      const ids = new Set(removed.map((x) => `client:${x.clientMsgId}`));
+      const convId = removed[0].convId;
+      return { messages: { ...s.messages, [convId]: (s.messages[convId] ?? []).filter((m) => !ids.has(m.id)) } };
+    });
+    outboxCoordinator.flush();
+  }
+  return removed;
 }
 
 async function uploadStagedOutboxItem(item: Outgoing) {
@@ -2237,36 +2472,36 @@ async function uploadStagedOutboxItem(item: Outgoing) {
       uploadingOutboxIds.delete(item.clientMsgId);
     }
   }
-  if (shouldFlush && !stopped && gen === wsGen && gen === session() && ws?.readyState === WebSocket.OPEN) {
+  if (shouldFlush && !stopped && gen === wsGen && connected()) {
     outboxCoordinator.flush();
   }
 }
 
 // ---------- 发送 ----------
 export function wsSend(obj: unknown) {
-  if (wsGen === session() && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  if (!connected()) return;
+  if (nativeDesktop) void nativeCall("send", { frame: obj }).catch(console.error);
+  else ws?.send(JSON.stringify(obj));
 }
 
 // ---------- ACP / 子代理按需订阅（引用计数 + 断线重连自动续订） ----------
 const acpSubCounts = new Map<string, number>();
 const subagentSubs = new Map<string, { hostId: string; runId: string; afterSeq?: number; count: number }>();
 
-function flushAcpSubscriptions(sock: WebSocket) {
+function flushAcpSubscriptions() {
   for (const sessionId of acpSubCounts.keys()) {
     try {
-      sock.send(JSON.stringify({ type: "acp_subscribe", session_id: sessionId }));
+      wsSend({ type: "acp_subscribe", session_id: sessionId });
     } catch {}
   }
   for (const sub of subagentSubs.values()) {
     try {
-      sock.send(
-        JSON.stringify({
-          type: "subagent_subscribe",
-          host_id: sub.hostId,
-          run_id: sub.runId,
-          ...(sub.afterSeq != null ? { after_seq: sub.afterSeq } : {}),
-        }),
-      );
+      wsSend({
+        type: "subagent_subscribe",
+        host_id: sub.hostId,
+        run_id: sub.runId,
+        ...(sub.afterSeq != null ? { after_seq: sub.afterSeq } : {}),
+      });
     } catch {}
   }
 }
@@ -2489,7 +2724,7 @@ export function sendRead(convId: string, seq: number) {
     pendingReads.set(convId, pending);
   }
   if (pending.sentAttempt === connectionAttempt) return;
-  if (wsGen !== session() || ws?.readyState !== WebSocket.OPEN) return;
+  if (!connected()) return;
   wsSend({ type: "read", conversation_id: convId, seq: pending.seq });
   pending.sentAttempt = connectionAttempt;
 }
@@ -2520,11 +2755,17 @@ export function openConversation(id: string) {
   markConversationRead(c);
 }
 
-export function openConversationFromNotification(id: string) {
+export function openConversationFromNotification(id: string, jump?: NotificationJump) {
   const known = getState().conversations.some((c) => c.id === id);
   const sess = session();
   pendingNotificationRead = { id, session: sess, minCatalogGen: known ? appliedGen.conversations : domainGen + 1 };
-  setState({ activeConv: id, tab: "chats" });
+  setState({
+    activeConv: id,
+    tab: "chats",
+    ...(jump?.messageId
+      ? { pendingJump: { convId: id, messageId: jump.messageId, seq: jump.seq ?? 0 } }
+      : {}),
+  });
   if (!known && catalogStartedSession === sess) {
     // 新群的通知可能先于 invalidate 到达，重新确认一次目录。
     void refreshByWhat("conversations");
@@ -2542,7 +2783,7 @@ function flushNotificationRead() {
     return;
   }
   if (catalogSession !== pending.session || appliedGen.conversations < pending.minCatalogGen) return;
-  if (!s.wsReady || wsGen !== pending.session || ws?.readyState !== WebSocket.OPEN) return;
+  if (!s.wsReady || wsGen !== pending.session || !connected()) return;
   const c = s.conversations.find((x) => x.id === pending.id);
   if (!c) return;
   pendingNotificationRead = null;
@@ -2609,7 +2850,24 @@ export async function refreshHarnessMachines(): Promise<void> {
   });
 }
 
+let pendingMeSection: { id: string; seq: number } | null = null;
+let meSectionSeq = 0;
+
+export function takePendingMeSection(): { id: string; seq: number } | null {
+  const next = pendingMeSection;
+  pendingMeSection = null;
+  return next;
+}
+
 export function openHarnessMachine(id: string) {
+  const cur = getState();
+  const pa = selectPersonalAgent(cur, currentPersonalAgentAccountKey());
+  if (isPersonalAgentEnabled(pa)) {
+    pendingMeSection = { id: "machine-history", seq: ++meSectionSeq };
+    setState({ tab: "me", activeHarnessMachineId: id });
+    window.dispatchEvent?.(new Event("chat:me-section"));
+    return;
+  }
   setState({ tab: "tasks", activeHarnessMachineId: id });
 }
 
@@ -2628,4 +2886,224 @@ export async function updateHarnessMachine(
       send_policy: patch.send_policy === undefined ? m.send_policy : updated.send_policy,
     }),
   }));
+}
+
+// ---------- 个人 Agent（M1）轻量状态同步 ----------
+
+export interface PaTaskWsBridge {
+  onTaskUpdated: (
+    f: Extract<WsOut, { type: "personal_agent_task_updated" }>,
+    isCurrent: () => boolean,
+  ) => void;
+  onReminder: (
+    f: Extract<WsOut, { type: "personal_agent_reminder" }>,
+    isCurrent: () => boolean,
+  ) => void;
+  markNotice: (accountKey: string | null, keys: string[]) => void;
+  preserveNewer: (
+    cached: MessageView[] | undefined,
+    incoming: MessageView[],
+    beforeSeq: number,
+  ) => MessageView[];
+  seq: () => number;
+  reset: (full: boolean) => void;
+}
+let paTaskBridge: PaTaskWsBridge | null = null;
+export function setPaTaskWsBridge(b: PaTaskWsBridge | null): void {
+  paTaskBridge = b;
+}
+
+function runPaBridge(fn: (b: PaTaskWsBridge, alive: () => boolean) => void) {
+  const gen = wsGen;
+  const alive = () => !stopped && gen === wsGen && gen === session();
+  if (paTaskBridge) {
+    fn(paTaskBridge, alive);
+  } else {
+    void import("./personalAgentTaskSync").then((m) => {
+      m.installPaTaskWsBridge();
+      if (alive() && paTaskBridge) fn(paTaskBridge, alive);
+    });
+  }
+}
+
+function commitPersonalAgent(accountKey: string, view: PersonalAgentView, bumpRevision?: boolean) {
+  setState((s) => ({
+    personalAgent: view,
+    personalAgentAccountKey: accountKey,
+    personalAgentStatus: "ready",
+    personalAgentError: "",
+    ...(bumpRevision ? { personalAgentRevision: s.personalAgentRevision + 1 } : {}),
+  }));
+  if (!isPersonalAgentEnabled(view) || getState().tab !== "tasks") return;
+  const dmId = view.dm_id!;
+  const c = getState().conversations.find((x) => x.id === dmId);
+  setState({ tab: "chats", activeConv: dmId });
+  if (c && inForeground()) markConversationRead(c);
+  if (!c) void refreshCatalogs().catch(() => {});
+}
+
+const PA_SYNC_CHANNEL = "chat:personal_agent";
+let personalAgentReqGen = 0;
+let personalAgentAppliedGen = 0;
+let personalAgentInflight: {
+  sess: number;
+  accountKey: string;
+  promise: Promise<PersonalAgentView | null>;
+} | null = null;
+let personalAgentChannel: BroadcastChannel | null = null;
+
+function currentPersonalAgentAccountKey(): string | null {
+  return personalAgentAccountKeyOf(getServer(), getState().me?.id);
+}
+
+function openPersonalAgentChannel() {
+  if (personalAgentChannel || typeof BroadcastChannel === "undefined") return;
+  try {
+    const ch = new BroadcastChannel(PA_SYNC_CHANNEL);
+    ch.onmessage = (ev: MessageEvent) => {
+      const data = ev.data as { accountKey?: unknown; view?: PersonalAgentView } | null;
+      if (!data || typeof data.accountKey !== "string" || !data.view) return;
+      const curKey = currentPersonalAgentAccountKey();
+      if (!curKey || data.accountKey !== curKey) return;
+      const cur = getState();
+      const curView = cur.personalAgentAccountKey === curKey ? cur.personalAgent : null;
+      if (cur.personalAgentStatus === "ready" && !isNewerPersonalAgentView(curView, data.view)) return;
+      personalAgentAppliedGen = ++personalAgentReqGen;
+      commitPersonalAgent(curKey, data.view);
+    };
+    personalAgentChannel = ch;
+  } catch {}
+}
+
+function closePersonalAgentChannel() {
+  if (!personalAgentChannel) return;
+  try {
+    personalAgentChannel.close();
+  } catch {}
+  personalAgentChannel = null;
+}
+
+function broadcastPersonalAgentView(accountKey: string, view: PersonalAgentView) {
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    if (personalAgentChannel) {
+      personalAgentChannel.postMessage({ accountKey, view });
+      return;
+    }
+    const ch = new BroadcastChannel(PA_SYNC_CHANNEL);
+    ch.postMessage({ accountKey, view });
+    ch.close();
+  } catch {}
+}
+
+/** 写入最新个人 Agent 视图并作废早先在途 GET，向同源其他窗口广播。 */
+export function applyPersonalAgentView(
+  view: PersonalAgentView,
+  opts?: { broadcast?: boolean; bumpRevision?: boolean },
+): void {
+  const accountKey = currentPersonalAgentAccountKey();
+  if (!accountKey) return;
+  personalAgentAppliedGen = ++personalAgentReqGen;
+  personalAgentInflight = null;
+  commitPersonalAgent(accountKey, view, opts?.bumpRevision);
+  if (opts?.broadcast !== false) broadcastPersonalAgentView(accountKey, view);
+}
+
+/** 拉取当前账号的个人 Agent 状态：兼容旧服 404、合并并发初次请求、按代次丢弃陈旧响应。 */
+export async function refreshPersonalAgent(opts?: {
+  force?: boolean;
+  bumpRevision?: boolean;
+  retryUnsupported?: boolean;
+}): Promise<PersonalAgentView | null> {
+  const sess = session();
+  const srv = getServer();
+  const accountKey = currentPersonalAgentAccountKey();
+  if (!accountKey) return null;
+  if (opts?.retryUnsupported) resetPersonalAgentUnsupported(srv);
+  if (isPersonalAgentUnsupported(srv)) {
+    setState({
+      personalAgent: null,
+      personalAgentAccountKey: accountKey,
+      personalAgentStatus: "unsupported",
+      personalAgentError: "",
+    });
+    return null;
+  }
+  if (
+    !opts?.force &&
+    personalAgentInflight &&
+    personalAgentInflight.sess === sess &&
+    personalAgentInflight.accountKey === accountKey
+  ) {
+    return personalAgentInflight.promise;
+  }
+  const reqGen = ++personalAgentReqGen;
+  const cur = getState();
+  if (cur.personalAgentStatus === "idle" || cur.personalAgentAccountKey !== accountKey) {
+    setState({
+      personalAgentAccountKey: accountKey,
+      personalAgentStatus: "loading",
+      personalAgentError: "",
+    });
+  }
+  let promise!: Promise<PersonalAgentView | null>;
+  promise = (async (): Promise<PersonalAgentView | null> => {
+    try {
+      const view = await personalAgentApi.get();
+      if (
+        sess !== session() ||
+        reqGen < personalAgentAppliedGen ||
+        currentPersonalAgentAccountKey() !== accountKey
+      ) {
+        return null;
+      }
+      personalAgentAppliedGen = reqGen;
+      commitPersonalAgent(accountKey, view, opts?.bumpRevision);
+      return view;
+    } catch (e) {
+      if (
+        sess !== session() ||
+        reqGen < personalAgentAppliedGen ||
+        currentPersonalAgentAccountKey() !== accountKey
+      ) {
+        return null;
+      }
+      if (e instanceof ApiError && e.status === 404) {
+        markPersonalAgentUnsupported(srv);
+        personalAgentAppliedGen = reqGen;
+        setState({
+          personalAgent: null,
+          personalAgentAccountKey: accountKey,
+          personalAgentStatus: "unsupported",
+          personalAgentError: "",
+        });
+        return null;
+      }
+      const msg = e instanceof Error ? e.message : "加载个人 Agent 状态失败";
+      setState((s) => {
+        const keep = s.personalAgentAccountKey === accountKey && s.personalAgent !== null;
+        return {
+          personalAgentAccountKey: accountKey,
+          personalAgentStatus: keep ? "ready" : "error",
+          personalAgentError: msg,
+        };
+      });
+      return null;
+    } finally {
+      if (personalAgentInflight?.promise === promise) personalAgentInflight = null;
+    }
+  })();
+  personalAgentInflight = { sess, accountKey, promise };
+  return promise;
+}
+
+/** 打开个人 Agent 唯一私聊；若会话目录尚未同步到该私聊则补一次目录刷新。 */
+export function openPersonalAgentDm(dmId?: string | null): void {
+  const s = getState();
+  const id = dmId ?? s.personalAgent?.dm_id;
+  if (!id) return;
+  openConversation(id);
+  if (!s.conversations.some((c) => c.id === id)) {
+    void refreshCatalogs().catch(() => {});
+  }
 }

@@ -1,4 +1,5 @@
 import { initialHarnessState } from "./stores/harnessSlice";
+import { initialPersonalAgentState } from "./stores/personalAgentSlice";
 import { describe, expect, it } from "vitest";
 import {
   applyGroupLeft,
@@ -60,6 +61,7 @@ function state(patch: Partial<AppState> = {}): AppState {
   return {
     me: null,
     ...initialHarnessState(),
+    ...initialPersonalAgentState(),
     conversations: [
       {
         id: CONV,

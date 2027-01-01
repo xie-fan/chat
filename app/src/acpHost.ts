@@ -1,59 +1,102 @@
-import { acp, getServer, isDesktopShell, serverScope } from "./api";
-import { hostBridge, listenHostEvents, type LocalPolicyView } from "./hostBridge";
+import {
+  acp,
+  activeCredentials,
+  getServer,
+  isDesktopShell,
+  loadSession,
+  normalizeServerUrl,
+  serverScope,
+  session,
+} from "./api";
+import { hostBridge, listenHostEvents, type HostBridgeEvent, type LocalPolicyView } from "./hostBridge";
+import { nativeAccess, nativeDesktop, waitNativeReady } from "./nativeCore";
 import { applyLocalHostEvent, getState, setState } from "./store";
-import type { AcpHost, HostPairStatus, PendingReplyView } from "./types";
+import type {
+  AcpHost,
+  HostHarnessBindingView,
+  HostPairStatus,
+  LocalBinding,
+  PendingReplyView,
+  PersonalAgentLocalSettingsPatch,
+  PersonalAgentLocalSettingsUpdateResult,
+  PersonalAgentLocalSettingsView,
+} from "./types";
 
 export type { LocalPolicyView };
 
 let unlistenHost: (() => void) | null = null;
-let startedServer: string | null = null;
+let startedIdentity: string | null = null;
 let memLocalHostId: string | null = null;
-let memLocalMeta: { install_id: string; name: string; os: string; roots: string[] } | null = null;
+let memLocalHostScope: string | null = null;
+let hostStopped = false;
+let hostLifecycleGen = 0;
+let hydrateGen = 0;
+let lifecycleQueue: Promise<void> = Promise.resolve();
 
 const LOCAL_HOST_KEY_PREFIX = "chat_acp_local_host_v1:";
 
-function readStoredLocalHostId(): string | null {
+function enqueueLifecycle<T>(action: () => Promise<T>): Promise<T> {
+  const run = lifecycleQueue.then(action, action);
+  lifecycleQueue = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+function currentUserId(): string | null {
+  return getState().me?.id ?? loadSession()?.user.id ?? null;
+}
+
+function currentScopeId(userId = currentUserId()): string {
+  return `${serverScope()}:${userId ?? ""}`;
+}
+
+function localHostStorageKey(userId = currentUserId()): string | null {
+  if (!userId) return null;
+  return `${LOCAL_HOST_KEY_PREFIX}${serverScope()}:${userId}`;
+}
+
+function normalizeServer(url: string | null | undefined): string | null {
+  if (!url) return null;
+  return normalizeServerUrl(url) ?? (url.trim().replace(/\/+$/, "") || null);
+}
+
+function readStoredLocalHostId(userId = currentUserId()): string | null {
   if (typeof localStorage === "undefined") return null;
+  const key = localHostStorageKey(userId);
+  if (!key) return null;
   try {
-    return localStorage.getItem(LOCAL_HOST_KEY_PREFIX + serverScope()) || null;
+    return localStorage.getItem(key) || null;
   } catch {
     return null;
   }
 }
 
-export function setLocalAcpHostId(hostId: string | null) {
+export function setLocalAcpHostId(hostId: string | null, userId = currentUserId()) {
   if (!__IS_DESKTOP_TARGET__) return;
+  if (hostId) hostStopped = false;
   memLocalHostId = hostId;
+  memLocalHostScope = hostId ? currentScopeId(userId) : null;
   if (typeof localStorage === "undefined") return;
+  const key = localHostStorageKey(userId);
+  if (!key) return;
   try {
-    const key = LOCAL_HOST_KEY_PREFIX + serverScope();
     if (hostId) localStorage.setItem(key, hostId);
     else localStorage.removeItem(key);
   } catch {}
 }
 
-export function getLocalAcpHostId(): string | null {
-  if (!__IS_DESKTOP_TARGET__) return null;
-  return memLocalHostId ?? readStoredLocalHostId();
+export function getLocalAcpHostId(userId = currentUserId()): string | null {
+  if (!__IS_DESKTOP_TARGET__ || hostStopped) return null;
+  if (memLocalHostId && memLocalHostScope === currentScopeId(userId)) return memLocalHostId;
+  return readStoredLocalHostId(userId);
 }
 
 export function isLocalAcpHost(hostId: string | null | undefined): boolean {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell() || !hostId) return false;
   const known = getLocalAcpHostId();
-  if (known && hostId === known) return true;
-  if (!known && memLocalMeta) {
-    const h = getState().acpHosts.find((x) => x.id === hostId);
-    if (
-      h &&
-      (h.ip === "Client-Daemon" || h.ip === "Local-Only") &&
-      h.os === memLocalMeta.os &&
-      h.name === memLocalMeta.name
-    ) {
-      setLocalAcpHostId(h.id);
-      return true;
-    }
-  }
-  return false;
+  return Boolean(known && hostId === known);
 }
 
 /** 判断某会话是否是当前桌面端本机宿主的机器主管私聊（支持零服务端往返与离线纯文本） */
@@ -71,42 +114,58 @@ export function isLocalSupervisorDm(convId: string | null | undefined): boolean 
 async function fetchLocalHostMeta() {
   try {
     const info = await hostBridge.info();
-    const meta = {
+    return {
       host_id: info?.host_id ?? null,
       install_id: info?.install_id || "local-host",
       name: info?.name || "Desktop",
       os: info?.os || "",
       roots: Array.isArray(info?.roots) ? info.roots : [],
     };
-    memLocalMeta = {
-      install_id: meta.install_id,
-      name: meta.name,
-      os: meta.os,
-      roots: meta.roots,
-    };
-    return meta;
   } catch {
     return { host_id: null, install_id: "local-host", name: "Desktop", os: "", roots: [] };
   }
 }
 
-async function ensureHostEventBridge(): Promise<void> {
+async function ensureHostEventBridge(expectedGen: number): Promise<void> {
   if (!isDesktopShell() || unlistenHost) return;
   try {
-    unlistenHost = await listenHostEvents((ev) => {
-      if (ev.type === "host_status" && ev.host_id) {
-        setLocalAcpHostId(ev.host_id);
+    const stop = await listenHostEvents((ev) => {
+      const uid = getState().me?.id ?? null;
+      if (hostStopped || !uid || startedIdentity !== currentScopeId(uid)) return;
+      const confirmedHostId = getLocalAcpHostId(uid);
+      if (ev.type === "host_status" && ev.host_id && confirmedHostId && ev.host_id !== confirmedHostId) {
+        return;
       }
-      setState((cur) => applyLocalHostEvent(cur, ev, getLocalAcpHostId()));
+      setState((cur) => applyLocalHostEvent(cur, ev, confirmedHostId));
     });
+    if (expectedGen !== hostLifecycleGen || unlistenHost) {
+      stop();
+      return;
+    }
+    unlistenHost = stop;
   } catch {}
 }
 
 /** 启动/预热桌面端本机宿主，订阅 host:event 并加载本地待补传回复 */
 export async function hydrateLocalHostState(): Promise<void> {
-  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell() || hostStopped) return;
+  const appSession = session();
+  const lifecycleGen = hostLifecycleGen;
+  const myHydrateGen = ++hydrateGen;
+  const scope = currentScopeId();
+  const expectedHostId = getLocalAcpHostId();
   try {
     const replies = await hostBridge.listPendingReplies(null).catch(() => []);
+    if (
+      hostStopped ||
+      appSession !== session() ||
+      lifecycleGen !== hostLifecycleGen ||
+      myHydrateGen !== hydrateGen ||
+      scope !== currentScopeId() ||
+      expectedHostId !== getLocalAcpHostId()
+    ) {
+      return;
+    }
     const localPendingReplies: Record<string, PendingReplyView[]> = {};
     for (const r of replies) {
       if (r.status === "synced") continue;
@@ -116,42 +175,128 @@ export async function hydrateLocalHostState(): Promise<void> {
   } catch {}
 }
 
-export async function startAcpHost(serverUrl = getServer()): Promise<void> {
+export async function startAcpHost(
+  serverUrl = getServer(),
+  userId = currentUserId(),
+): Promise<void> {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
-  await ensureHostEventBridge();
-  const meta = await fetchLocalHostMeta();
-  const status = await hostBridge.pairStatus();
-  if (status.host_id && (!status.server_url || status.server_url === serverUrl)) {
-    setLocalAcpHostId(status.host_id);
-  } else if (meta.host_id) {
-    setLocalAcpHostId(meta.host_id);
-  }
-  await hydrateLocalHostState();
-  if (startedServer === serverUrl && status.online) return;
-  const policy = await getLocalPolicy();
-  if (status.paired && status.server_url === serverUrl && policy.cloud_control_enabled) {
-    try {
-      const next = await hostBridge.startEmbedded();
-      if (next.host_id) setLocalAcpHostId(next.host_id);
-      startedServer = serverUrl;
-    } catch (e) {
-      console.warn("startEmbedded host failed", e);
+  const uid = userId?.trim() || null;
+  const gen = ++hostLifecycleGen;
+  hydrateGen++;
+  const appSession = session();
+  const normServer = normalizeServer(serverUrl) ?? serverUrl;
+
+  const isStale = () =>
+    gen !== hostLifecycleGen ||
+    appSession !== session() ||
+    normalizeServer(getServer()) !== normServer ||
+    (uid !== null && currentUserId() !== uid);
+
+  // 立即清空内存中的旧账号宿主标识，避免异步同步完成前把旧宿主误判为本机。
+  hostStopped = true;
+  memLocalHostId = null;
+  memLocalHostScope = null;
+  startedIdentity = null;
+
+  return enqueueLifecycle(async () => {
+    if (isStale()) return;
+    if (!uid) {
+      await hostBridge
+        .setActiveAccount({ serverUrl: null, accountUserId: null, accessToken: null })
+        .catch(() => {});
+      if (!isStale()) setState({ localPendingReplies: {} });
+      return;
     }
-  }
+
+    if (nativeDesktop && !nativeAccess()) {
+      await waitNativeReady().catch(() => {});
+      if (isStale()) return;
+    }
+    const stored = activeCredentials();
+    const accessToken =
+      nativeAccess() || (stored?.user.id === uid ? stored.access : "") || null;
+
+    // 无论本地通知(local_mcp)是否成功，都由宿主自身直接同步当前登录身份并校验旧凭据归属；
+    // 若同步失败，严禁回退到无账号归属信息的 pairStatus，以免误启同服旧账号连接。
+    let status: HostPairStatus;
+    try {
+      status = await hostBridge.setActiveAccount({
+        serverUrl: normServer,
+        accountUserId: uid,
+        accessToken,
+      });
+    } catch {
+      if (!isStale()) {
+        hostStopped = true;
+        startedIdentity = null;
+        setLocalAcpHostId(null, uid);
+        setState({ localPendingReplies: {} });
+      }
+      return;
+    }
+    if (isStale()) return;
+
+    const statusServer = status ? normalizeServer(status.server_url) : null;
+    const pairedForAccount = Boolean(
+      status?.paired && status.host_id && statusServer && statusServer === normServer,
+    );
+
+    if (!pairedForAccount || !status.host_id) {
+      hostStopped = true;
+      startedIdentity = null;
+      setLocalAcpHostId(null, uid);
+      setState({ localPendingReplies: {} });
+      return;
+    }
+
+    setLocalAcpHostId(status.host_id, uid);
+    startedIdentity = currentScopeId(uid);
+
+    await ensureHostEventBridge(gen);
+    if (isStale()) return;
+
+    await hydrateLocalHostState();
+    if (isStale()) return;
+
+    if (status.online) return;
+    const policy = await getLocalPolicy();
+    if (isStale()) return;
+    if (policy.cloud_control_enabled) {
+      try {
+        const next = await hostBridge.startEmbedded();
+        if (isStale()) return;
+        const nextServer = next ? normalizeServer(next.server_url) : null;
+        if (next?.paired && next.host_id && nextServer === normServer) {
+          setLocalAcpHostId(next.host_id, uid);
+        }
+      } catch (e) {
+        console.warn("startEmbedded host failed", e);
+      }
+    }
+  });
 }
 
 export async function stopAcpHost(opts?: { keepPaired?: boolean }): Promise<void> {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return;
   const keepPaired = opts?.keepPaired ?? true;
-  startedServer = null;
+  hostLifecycleGen++;
+  hydrateGen++;
+  hostStopped = true;
+  startedIdentity = null;
+  setLocalAcpHostId(null);
   if (unlistenHost) {
     unlistenHost();
     unlistenHost = null;
   }
-  if (!keepPaired) {
-    setLocalAcpHostId(null);
-  }
-  await hostBridge.stop(keepPaired).catch(() => {});
+  setState({ localPendingReplies: {} });
+  return enqueueLifecycle(async () => {
+    if (keepPaired) {
+      await hostBridge
+        .setActiveAccount({ serverUrl: null, accountUserId: null, accessToken: null })
+        .catch(() => {});
+    }
+    await hostBridge.stop(keepPaired).catch(() => {});
+  });
 }
 
 export async function getHostPairStatus(): Promise<HostPairStatus> {
@@ -165,36 +310,86 @@ export async function pairLocalHost(hostName?: string): Promise<HostPairStatus> 
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     throw new Error("仅桌面客户端支持本机宿主配对");
   }
-  await ensureHostEventBridge();
+  const uid = currentUserId();
+  const appSession = session();
   const serverUrl = getServer();
-  const meta = await fetchLocalHostMeta();
-  const name = hostName?.trim() || meta.name;
-  const bundle = await acp.pairLocal({
-    install_id: meta.install_id,
-    host_name: name,
-    os: meta.os,
-    roots: meta.roots,
+  const normServer = normalizeServer(serverUrl) ?? serverUrl;
+  const gen = ++hostLifecycleGen;
+  hydrateGen++;
+  const isStale = () =>
+    gen !== hostLifecycleGen ||
+    appSession !== session() ||
+    normalizeServer(getServer()) !== normServer ||
+    (uid !== null && currentUserId() !== uid);
+
+  return enqueueLifecycle(async () => {
+    if (isStale()) {
+      throw new Error("登录会话已切换");
+    }
+    const meta = await fetchLocalHostMeta();
+    if (isStale()) {
+      throw new Error("登录会话已切换");
+    }
+    const name = hostName?.trim() || meta.name;
+    const bundle = await acp.pairLocal({
+      install_id: meta.install_id,
+      host_name: name,
+      os: meta.os,
+      roots: meta.roots,
+    });
+    if (isStale()) {
+      throw new Error("登录会话已切换");
+    }
+    const status = await hostBridge.pairLocal({
+      serverUrl,
+      hostId: bundle.host_id,
+      hostToken: bundle.host_token,
+      accessToken: bundle.access_token,
+      hostName: name,
+      ...(uid ? { accountUserId: uid } : {}),
+    });
+    if (isStale()) return status;
+    const statusServer = status ? normalizeServer(status.server_url) : null;
+    if (status?.paired && status.host_id && (!statusServer || statusServer === normServer)) {
+      setLocalAcpHostId(status.host_id, uid);
+      startedIdentity = currentScopeId(uid);
+      await ensureHostEventBridge(gen);
+      if (!isStale()) await hydrateLocalHostState();
+      if (!isStale() && !status.online) {
+        // pair_local 异步建连可能在监听器挂好前已完成 host_ready，立即补读一次最新状态并同步到 store。
+        const latest = await hostBridge.pairStatus().catch(() => status);
+        if (!isStale() && latest?.paired && latest.host_id === status.host_id) {
+          setState((cur) =>
+            applyLocalHostEvent(
+              cur,
+              { type: "host_status", online: latest.online, host_id: latest.host_id },
+              latest.host_id,
+            ),
+          );
+          return latest;
+        }
+      }
+    }
+    return status;
   });
-  const status = await hostBridge.pairLocal({
-    serverUrl,
-    hostId: bundle.host_id,
-    hostToken: bundle.host_token,
-    accessToken: bundle.access_token,
-    hostName: name,
-  });
-  setLocalAcpHostId(bundle.host_id);
-  startedServer = serverUrl;
-  await hydrateLocalHostState();
-  return status;
 }
 
 export async function unpairLocalHost(): Promise<HostPairStatus> {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { paired: false, host_id: null, server_url: null, host_name: "", online: false };
   }
-  startedServer = null;
-  setLocalAcpHostId(null);
-  return hostBridge.unpairLocal();
+  const uid = currentUserId();
+  hostLifecycleGen++;
+  hydrateGen++;
+  hostStopped = true;
+  startedIdentity = null;
+  setLocalAcpHostId(null, uid);
+  if (unlistenHost) {
+    unlistenHost();
+    unlistenHost = null;
+  }
+  setState({ localPendingReplies: {} });
+  return enqueueLifecycle(() => hostBridge.unpairLocal());
 }
 
 export async function getLocalPolicy(): Promise<LocalPolicyView> {
@@ -228,14 +423,26 @@ export async function setCloudControlEnabled(enabled: boolean): Promise<LocalPol
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
   }
+  const appSession = session();
+  const lifecycleGen = hostLifecycleGen;
+  const uid = currentUserId();
+  const normServer = normalizeServer(getServer());
   const policy = await hostBridge.setCloudControl(enabled);
   if (!enabled) {
-    startedServer = null;
+    startedIdentity = null;
   } else {
     const status = await hostBridge.pairStatus();
-    if (status.paired && status.server_url === getServer()) {
+    if (
+      appSession === session() &&
+      lifecycleGen === hostLifecycleGen &&
+      (uid === null || (!hostStopped && currentUserId() === uid)) &&
+      normalizeServer(getServer()) === normServer &&
+      status.paired &&
+      status.host_id &&
+      normalizeServer(status.server_url) === normServer
+    ) {
       await hostBridge.startEmbedded().catch(() => {});
-      startedServer = getServer();
+      startedIdentity = currentScopeId(uid);
     }
   }
   return policy;
@@ -247,6 +454,78 @@ export async function renameHostLocalFirst(hostId: string, name: string): Promis
     acpHosts: cur.acpHosts.map((x) => (x.id === uh.id ? uh : x)),
   }));
   return uh;
+}
+
+async function resolveInMemoryAccessToken(uid: string | null): Promise<string | null> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return null;
+  if (nativeDesktop && !nativeAccess()) {
+    await waitNativeReady().catch(() => {});
+  }
+  const stored = activeCredentials();
+  return nativeAccess() || (uid && stored?.user.id === uid ? stored.access : "") || null;
+}
+
+export async function subscribeLocalHostEvents(
+  handler: (event: HostBridgeEvent) => void,
+): Promise<() => void> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return () => {};
+  try {
+    return await listenHostEvents(handler);
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getPersonalAgentLocalSettings(opts?: {
+  rediscover?: boolean;
+}): Promise<PersonalAgentLocalSettingsView> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持读取本机个人 Agent 配置");
+  }
+  return hostBridge.getPersonalAgentSettings({
+    serverUrl: getServer(),
+    accountUserId: currentUserId(),
+    rediscover: opts?.rediscover ?? false,
+  });
+}
+
+export async function updatePersonalAgentLocalSettings(
+  patch: PersonalAgentLocalSettingsPatch,
+): Promise<PersonalAgentLocalSettingsUpdateResult> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持修改本机个人 Agent 配置");
+  }
+  return hostBridge.updatePersonalAgentSettings({
+    patch,
+    serverUrl: getServer(),
+    accountUserId: currentUserId(),
+  });
+}
+
+export async function bindPersonalAgentMachine(
+  machineId?: string | null,
+): Promise<HostHarnessBindingView> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持绑定本机通知身份");
+  }
+  const uid = currentUserId();
+  const accessToken = await resolveInMemoryAccessToken(uid);
+  return hostBridge.bindPersonalAgentMachine({
+    accessToken,
+    machineId: machineId ?? null,
+  });
+}
+
+export async function unbindPersonalAgentMachine(): Promise<{
+  unbound_host_id: string | null;
+  binding: LocalBinding | null;
+}> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持解绑本机通知身份");
+  }
+  const uid = currentUserId();
+  const accessToken = await resolveInMemoryAccessToken(uid);
+  return hostBridge.unbindPersonalAgentMachine({ accessToken });
 }
 
 const PLACEHOLDER_MODELS = new Set([

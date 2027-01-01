@@ -558,6 +558,7 @@ describe("removeUserServerData", () => {
       [`chat_cache:${scope}:u1`]: "c1",
       [`chat_outbox:${scope}:u1`]: "o1",
       [`chat_reedit:${scope}:u1`]: "r1",
+      [`chat_acp_local_host_v1:${scope}:u1`]: "host-u1",
       [`chat_drafts:${scope}:u1`]: JSON.stringify({
         c1: { text: "keep plain", reuse: { attachment_id: "att1", file_name: "f", mime: "text/plain", size: 1, kind: "file", conversation_id: "c1" } },
         c2: { text: "", reuse: { attachment_id: "att2", file_name: "f2", mime: "text/plain", size: 2, kind: "file", conversation_id: "c2" } },
@@ -565,6 +566,7 @@ describe("removeUserServerData", () => {
       [`chat_cache:${scope}:u2`]: "c2-sibling",
       [`chat_outbox:${scope}:u2`]: "o2-sibling",
       [`chat_reedit:${scope}:u2`]: "r2-sibling",
+      [`chat_acp_local_host_v1:${scope}:u2`]: "host-u2",
       [`chat_drafts:${scope}:u2`]: JSON.stringify({ c9: { text: "sib", reuse: { attachment_id: "att9", file_name: "s", mime: "text/plain", size: 3, kind: "file", conversation_id: "c9" } } }),
     });
 
@@ -573,13 +575,19 @@ describe("removeUserServerData", () => {
     expect(st.raw.get(`chat_cache:${scope}:u1`)).toBeUndefined();
     expect(st.raw.get(`chat_outbox:${scope}:u1`)).toBeUndefined();
     expect(st.raw.get(`chat_reedit:${scope}:u1`)).toBeUndefined();
+    expect(st.raw.get(`chat_acp_local_host_v1:${scope}:u1`)).toBeUndefined();
     expect(JSON.parse(st.raw.get(`chat_drafts:${scope}:u1`)!)).toEqual({ c1: "keep plain" });
 
     // Sibling u2 data + reuse chip remain completely untouched
     expect(st.raw.get(`chat_cache:${scope}:u2`)).toBe("c2-sibling");
     expect(st.raw.get(`chat_outbox:${scope}:u2`)).toBe("o2-sibling");
     expect(st.raw.get(`chat_reedit:${scope}:u2`)).toBe("r2-sibling");
+    expect(st.raw.get(`chat_acp_local_host_v1:${scope}:u2`)).toBe("host-u2");
     expect(JSON.parse(st.raw.get(`chat_drafts:${scope}:u2`)!).c9.reuse.attachment_id).toBe("att9");
     expect(st.raw.get(authKey(scope))).toBe("{}");
+
+    // Removing the server clears desktop local-host keys for remaining users on that server too
+    removeServerData(st, scope);
+    expect(st.raw.get(`chat_acp_local_host_v1:${scope}:u2`)).toBeUndefined();
   });
 });

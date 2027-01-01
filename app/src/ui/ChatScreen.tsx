@@ -1,11 +1,16 @@
 import { bindStyles } from "../styles/cx";
 import styles from "./ChatScreen.module.css";
 import { Suspense, useEffect, useRef, useState } from "react";
+import { getServer } from "../api";
 import { revealDownloaded } from "../download";
+import { windowForeground } from "../notify";
 import {
   dismissToast,
   harnessRailSummary,
   isMuted,
+  isPersonalAgentEnabled,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
   setState,
   useAppSelector,
 } from "../store";
@@ -14,7 +19,15 @@ import {
   resolveRenderedDark,
   toggleQuickTheme,
 } from "../theme";
-import { openConversation, openHarnessMachine, refreshHarnessMachines } from "../ws";
+import {
+  openConversation,
+  openConversationFromNotification,
+  openHarnessMachine,
+  openPersonalAgentDm,
+  refreshHarnessMachines,
+  refreshPersonalAgent,
+} from "../ws";
+import { installPaTaskWsBridge } from "../personalAgentTaskSync";
 import Avatar from "./Avatar";
 import { LazyFallback } from "./ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
@@ -63,6 +76,9 @@ export default function ChatScreen() {
   );
   const taskBadgeCount = useAppSelector((s) => harnessRailSummary(s.harnessMachines));
   const pendingReq = useAppSelector((s) => s.requests.incoming.length);
+  const paAccountKey = personalAgentAccountKeyOf(getServer(), me?.id);
+  const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
+  const paEnabled = isPersonalAgentEnabled(personalAgent);
   const [isDark, setIsDark] = useState(() =>
     resolveRenderedDark(readThemeChoice(localStorage)),
   );
@@ -77,8 +93,18 @@ export default function ChatScreen() {
 
   const isMobile = useMobileLayout();
   const mobileChatCovered = isMobile && tab === "chats" && hasActiveConv;
-  const mobileTaskCovered = isMobile && tab === "tasks" && hasActiveTask;
+  const mobileTaskCovered = !paEnabled && isMobile && tab === "tasks" && hasActiveTask;
   const railRef = useRef<HTMLElement>(null);
+
+  // 启用个人 Agent 后若仍处于隐藏的「任务」页（含托盘恢复/他端开启），自动切回个人 Agent 唯一私聊
+  useEffect(() => {
+    if (!paEnabled || tab !== "tasks" || !personalAgent?.dm_id) return;
+    if (windowForeground()) {
+      openPersonalAgentDm(personalAgent.dm_id);
+    } else {
+      setState({ tab: "chats", activeConv: personalAgent.dm_id });
+    }
+  }, [paEnabled, tab, personalAgent?.dm_id]);
 
   // 移动端全屏会话/任务覆盖在底部栏与列表之上时，对被遮挡的底层区域置 inert 防止焦点穿透
   useEffect(() => {
@@ -93,11 +119,17 @@ export default function ChatScreen() {
   // 移动端系统侧滑返回 / Android 返回键 / 浏览器后退历史同步
   useEffect(() => bindBackHistory(), []);
 
-  // 登录或重连后同步机器列表、在场状态和未读数。
+  const paSyncedAccountRef = useRef<string | null>(null);
+  // 登录、切号或重连后同步机器列表、在场状态、未读数与个人 Agent 状态。
   useEffect(() => {
-    if (!wsReady) return;
+    installPaTaskWsBridge();
+    if (!wsReady || !me?.id) return;
     void refreshHarnessMachines().catch(() => {});
-  }, [wsReady]);
+    const key = `${getServer()}|${me.id}`;
+    const force = paSyncedAccountRef.current === key;
+    paSyncedAccountRef.current = key;
+    void refreshPersonalAgent({ force }).catch(() => {});
+  }, [wsReady, me?.id]);
 
   return (
     <div className={cx("shell")} data-critical="shell">
@@ -134,24 +166,26 @@ export default function ChatScreen() {
           <span>消息</span>
         </button>
 
-        <button
-          type="button"
-          className={cx(`rail-btn${tab === "tasks" ? " on" : ""}`)}
-          aria-current={tab === "tasks" ? "page" : undefined}
-          onClick={() => setState({ tab: "tasks" })}
-          data-testid="rail-tasks"
-          title="机器通知"
-        >
-          <span className={cx("rail-ico")}>
-            <TerminalIcon size={20} />
-            {taskBadgeCount > 0 && (
-              <em className={cx("badge")}>
-                {taskBadgeCount > 99 ? "99+" : taskBadgeCount}
-              </em>
-            )}
-          </span>
-          <span>任务</span>
-        </button>
+        {!paEnabled && (
+          <button
+            type="button"
+            className={cx(`rail-btn${tab === "tasks" ? " on" : ""}`)}
+            aria-current={tab === "tasks" ? "page" : undefined}
+            onClick={() => setState({ tab: "tasks" })}
+            data-testid="rail-tasks"
+            title="机器通知"
+          >
+            <span className={cx("rail-ico")}>
+              <TerminalIcon size={20} />
+              {taskBadgeCount > 0 && (
+                <em className={cx("badge")}>
+                  {taskBadgeCount > 99 ? "99+" : taskBadgeCount}
+                </em>
+              )}
+            </span>
+            <span>任务</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -220,7 +254,7 @@ export default function ChatScreen() {
           <ChatView />
         </>
       )}
-      {tab === "tasks" && (
+      {!paEnabled && tab === "tasks" && (
         <LazyErrorBoundary label="任务" resetKey={tab}>
           <Suspense fallback={<LazyFallback label="正在加载任务工作区…" />}>
             <HarnessWorkspace />
@@ -259,7 +293,16 @@ export default function ChatScreen() {
               dismissToast(t.id);
               if (t.filePath) void revealDownloaded(t.filePath);
               else if (t.harnessMachineId) openHarnessMachine(t.harnessMachineId);
-              else if (t.convId) openConversation(t.convId);
+              else if (t.convId) {
+                if (t.messageId) {
+                  openConversationFromNotification(t.convId, {
+                    messageId: t.messageId,
+                    seq: t.messageSeq,
+                  });
+                } else {
+                  openConversation(t.convId);
+                }
+              }
             }}
             actions={
               t.action ? (

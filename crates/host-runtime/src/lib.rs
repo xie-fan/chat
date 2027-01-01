@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod auth;
 pub mod context_store;
 pub mod cron;
@@ -8,6 +9,10 @@ pub mod guardrails;
 pub mod job_object;
 pub mod llm_provider;
 pub mod media;
+pub mod pa_attachments;
+pub mod pa_discovery;
+pub mod pa_executor;
+pub mod personal_agent;
 pub mod store;
 pub mod supervisor_engine;
 pub mod tools;
@@ -29,8 +34,25 @@ pub(crate) fn ensure_rustls_provider() {
     });
 }
 
-pub(crate) fn http_client() -> reqwest::Client {
-    http_client_with_timeout(std::time::Duration::from_secs(30))
+pub(crate) fn is_loopback_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn http_client_for_url(raw: &str) -> reqwest::Client {
+    ensure_rustls_provider();
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30));
+    if is_loopback_url(raw) {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub(crate) fn http_client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
@@ -60,8 +82,9 @@ pub fn host_data_dir() -> PathBuf {
     dir
 }
 
-pub fn install_id() -> Uuid {
-    let file = host_data_dir().join("install-id");
+pub fn install_id_in(dir: &std::path::Path) -> Uuid {
+    let _ = std::fs::create_dir_all(dir);
+    let file = dir.join("install-id");
     if let Ok(raw) = std::fs::read_to_string(&file) {
         if let Ok(id) = Uuid::parse_str(raw.trim()) {
             return id;
@@ -70,6 +93,10 @@ pub fn install_id() -> Uuid {
     let id = Uuid::new_v4();
     let _ = std::fs::write(&file, id.to_string());
     id
+}
+
+pub fn install_id() -> Uuid {
+    install_id_in(&host_data_dir())
 }
 
 pub fn default_host_name() -> String {

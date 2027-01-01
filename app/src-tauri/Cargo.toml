@@ -55,10 +55,11 @@ objc2-foundation = { version = "0.3", features = ["NSError"] }
 objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotificationCenter"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 tauri-plugin-single-instance = "2"
 tauri-winrt-notification = "0.7.3"
 windows = { version = "0.61", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_UI_WindowsAndMessaging"] }
-windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop", "Win32_System_Power", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop", "Win32_System_Power", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

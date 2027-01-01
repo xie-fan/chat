@@ -1,0 +1,6 @@
+.env
+.env.*
+*.key
+*.pem
+id_*
+known_hosts
