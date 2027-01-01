@@ -51,8 +51,9 @@ fn collect_project_context(
 
     let resolved = pa_attachments::resolve_harness_work_dir(raw_wd);
     let auth_roots = settings.authorized_roots();
-    if let Ok(canon) = resolved.canonicalize() {
-        if crate::dirs::is_sensitive_path(&canon) || !is_within_roots(&canon, &auth_roots) {
+    let canonical_wd = resolved.canonicalize().ok();
+    if let Some(ref canon) = canonical_wd {
+        if crate::dirs::is_sensitive_path(canon) || !is_within_roots(canon, &auth_roots) {
             return Err((
                 "path_outside_authorized_dirs".into(),
                 "目标工作目录不在本机已授权目录范围内，任务尚未启动".into(),
@@ -87,7 +88,10 @@ fn collect_project_context(
         }
     }
 
-    let wd_key = normalized_dir_key(raw_wd);
+    let wd_key = canonical_wd
+        .as_deref()
+        .map(|p| normalized_dir_key(&crate::dirs::clean_path_str(p)))
+        .unwrap_or_else(|| normalized_dir_key(raw_wd));
     let matching_projects: Vec<_> = settings
         .projects
         .iter()

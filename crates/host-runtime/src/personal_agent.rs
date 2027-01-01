@@ -76,11 +76,87 @@ pub fn normalize_dir_display(raw: &str) -> Option<String> {
     }
 }
 
-pub fn normalized_dir_key(raw: &str) -> String {
-    let display = normalize_dir_display(raw).unwrap_or_else(|| raw.trim().to_string());
-    let mut s = display.replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix("//?/") {
-        s = stripped.to_string();
+fn strip_verbatim_drive_prefix(raw: &str) -> &str {
+    for prefix in ["\\\\?\\", "//?/"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let b = rest.as_bytes();
+            if b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+            {
+                return rest;
+            }
+        }
+    }
+    raw
+}
+
+fn expand_tilde_for_key(raw: &str, home_dir: Option<&Path>) -> PathBuf {
+    let trimmed = strip_verbatim_drive_prefix(raw.trim());
+    if trimmed == "~" {
+        return home_dir
+            .map(Path::to_path_buf)
+            .or_else(::dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = home_dir.map(Path::to_path_buf).or_else(::dirs::home_dir) {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn is_local_canonicalizable_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let s = path.to_string_lossy();
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        !s.starts_with("//")
+    }
+}
+
+fn lexical_dir_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            s = rest.to_string();
+        }
+    }
+    if !s.starts_with("//") {
+        let mut collapsed = String::with_capacity(s.len());
+        let mut prev_slash = false;
+        for ch in s.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    collapsed.push('/');
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
+        }
+        s = collapsed;
     }
     while s.len() > 1 && s.ends_with('/') {
         let bytes = s.as_bytes();
@@ -89,14 +165,38 @@ pub fn normalized_dir_key(raw: &str) -> String {
         }
         s.pop();
     }
-    let is_windows_drive = s.len() >= 2
-        && s.as_bytes()[0].is_ascii_alphabetic()
-        && s.as_bytes()[1] == b':';
+    let is_windows_drive =
+        s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
     if cfg!(windows) || is_windows_drive {
         s.to_ascii_lowercase()
     } else {
         s
     }
+}
+
+/// Computes a canonical comparison key for local directories:
+/// - Resolves existing local absolute paths via `canonicalize()` (unifying Windows 8.3 short paths,
+///   casing, separators, and verbatim drive prefixes) while never probing UNC/network/relative paths.
+/// - Gracefully falls back to lexical normalization when a directory does not exist or is unavailable.
+pub fn normalized_dir_key_with_home(raw: &str, home_dir: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded = expand_tilde_for_key(trimmed, home_dir);
+    if is_local_canonicalizable_path(&expanded) {
+        if let Ok(canon) = expanded.canonicalize() {
+            if is_local_canonicalizable_path(&canon) {
+                return lexical_dir_key(&crate::dirs::clean_path_str(&canon));
+            }
+        }
+    }
+    let cleaned = crate::dirs::clean_path_str(&expanded);
+    lexical_dir_key(&cleaned)
+}
+
+pub fn normalized_dir_key(raw: &str) -> String {
+    normalized_dir_key_with_home(raw, None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1081,6 +1181,117 @@ mod tests {
         // sync_frame must NEVER leak discovered_projects
         let frame = s1.sync_frame("host-1", "user-1");
         assert!(frame.get("discovered_projects").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_equivalence_unifies_existing_aliases_and_keeps_unavailable_dirs_compatible() {
+        let base = std::env::temp_dir().join(format!(
+            "chat_pa_long_dir_equivalence_{}",
+            Uuid::new_v4().simple()
+        ));
+        let existing = base.join("long_project_folder_name_83").join("WorkDir");
+        let missing = base.join("offline_unavailable_dir");
+        std::fs::create_dir_all(&existing).unwrap();
+
+        let long_str = existing.to_string_lossy().into_owned();
+        let slash_variant = format!("{}/", long_str.replace('\\', "/"));
+        let mut variants = vec![long_str.clone(), slash_variant.clone()];
+
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetShortPathNameW(
+                    lpsz_short_path: *const u16,
+                    lpsz_long_path: *mut u16,
+                    cch_buffer: u32,
+                ) -> u32;
+            }
+
+            let wide: Vec<u16> = existing
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+            if needed > 0 {
+                let mut buf = vec![0u16; needed as usize];
+                let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+                if len > 0 && len < needed {
+                    let short_str = OsString::from_wide(&buf[..len as usize])
+                        .to_string_lossy()
+                        .into_owned();
+                    assert_eq!(
+                        normalized_dir_key(&short_str),
+                        normalized_dir_key(&long_str)
+                    );
+                    variants.push(short_str);
+                }
+            }
+            variants.push(format!(
+                "//?/{}",
+                long_str.replace('\\', "/").to_uppercase()
+            ));
+        }
+
+        let missing_a = format!("{}/", missing.to_string_lossy().replace('\\', "/"));
+        let missing_b = missing.to_string_lossy().into_owned();
+
+        let mut all_dirs = variants.clone();
+        all_dirs.push(missing_a.clone());
+        all_dirs.push(missing_b.clone());
+        let deduped = dedupe_directories(&all_dirs);
+        assert_eq!(
+            deduped.len(),
+            2,
+            "expected 1 existing + 1 unavailable: {deduped:?}"
+        );
+
+        // Manual directory-only project with alias (e.g. Windows 8.3 short path) deduplicates
+        // against discovered entry with long path without overwriting manual metadata.
+        let projects = dedupe_and_normalize_projects(vec![
+            PersonalAgentProject {
+                id: "manual-dir".into(),
+                name: "Manual Name".into(),
+                aliases: vec!["hand".into()],
+                directories: vec![variants.last().unwrap().clone()],
+                native_harness: None,
+                native_project_id: None,
+                preferred_harness: Some("codex".into()),
+                source: "manual".into(),
+            },
+            PersonalAgentProject {
+                id: "disc-dir".into(),
+                name: "Discovered Name".into(),
+                aliases: vec!["auto".into()],
+                directories: vec![long_str],
+                native_harness: None,
+                native_project_id: None,
+                preferred_harness: Some("claude".into()),
+                source: "discovered".into(),
+            },
+        ]);
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].source, "manual");
+        assert_eq!(projects[0].name, "Manual Name");
+        assert_eq!(projects[0].aliases, vec!["hand"]);
+
+        // Unavailable directory stays preserved in settings, never enters authorized_roots.
+        let mut settings = PersonalAgentLocalSettings::default();
+        settings
+            .apply_patch(PersonalAgentLocalSettingsPatch {
+                allowed_roots: Some(vec![variants.last().unwrap().clone(), missing_b]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(settings.allowed_roots.len(), 2);
+        let roots = settings.authorized_roots();
+        assert_eq!(roots, vec![existing.canonicalize().unwrap()]);
 
         let _ = std::fs::remove_dir_all(&base);
     }

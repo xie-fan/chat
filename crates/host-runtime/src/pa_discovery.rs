@@ -6,7 +6,7 @@
 
 use crate::personal_agent::{
     dedupe_directories, is_valid_harness_id, normalize_dir_display, normalized_dir_key,
-    PersonalAgentLocalSettings,
+    normalized_dir_key_with_home, PersonalAgentLocalSettings,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -490,7 +490,7 @@ pub fn reconcile_discovered_projects(
         let dir_keys: HashSet<String> = p
             .directories
             .iter()
-            .map(|d| normalized_dir_key(d))
+            .map(|d| normalized_dir_key_with_home(d, home_dir))
             .collect();
         manual_all_dirs.extend(dir_keys.iter().cloned());
         if let Some(ref npid) = p.native_project_id {
@@ -553,7 +553,10 @@ pub fn reconcile_discovered_projects(
                 if let Some((mid, existing_dirs)) = manual_match {
                     let unconfirmed: Vec<String> = valid_dirs
                         .into_iter()
-                        .filter(|d| !existing_dirs.contains(&normalized_dir_key(d)))
+                        .filter(|d| {
+                            let dkey = normalized_dir_key_with_home(d, home_dir);
+                            !existing_dirs.contains(&dkey)
+                        })
                         .collect();
                     (Some((*mid).to_string()), unconfirmed)
                 } else {
@@ -584,7 +587,7 @@ pub fn reconcile_discovered_projects(
             });
         } else {
             for dir in valid_dirs {
-                let dkey = normalized_dir_key(&dir);
+                let dkey = normalized_dir_key_with_home(&dir, home_dir);
                 if manual_all_dirs.contains(&dkey) {
                     continue;
                 }
@@ -949,5 +952,159 @@ mod tests {
             .prune_discovered_projects(&scope_a, &rec.removed_keys, &rec.updated_rows)
             .unwrap();
         assert_eq!(store2.list_discovered_projects(&scope_a).unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    fn windows_short_path(path: &Path) -> Option<String> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetShortPathNameW(
+                lpsz_short_path: *const u16,
+                lpsz_long_path: *mut u16,
+                cch_buffer: u32,
+            ) -> u32;
+        }
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+        if len == 0 || len >= needed {
+            return None;
+        }
+        Some(
+            OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    #[test]
+    fn reconcile_matches_equivalent_manual_paths_and_preserves_unavailable_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("long_runneradmin_home_for_83");
+        let dir_a = fake_home.join("work_directory_long").join("chat");
+        let dir_b = fake_home.join("work_directory_long").join("chat-extra");
+        let missing_dir = fake_home
+            .join("work_directory_long")
+            .join("offline-missing");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        #[cfg(windows)]
+        let manual_dir_a = windows_short_path(&dir_a)
+            .unwrap_or_else(|| dir_a.to_string_lossy().replace('\\', "/").to_uppercase());
+        #[cfg(not(windows))]
+        let manual_dir_a = format!("{}/", dir_a.to_string_lossy());
+
+        let mut settings = PersonalAgentLocalSettings::default();
+        settings
+            .apply_patch(PersonalAgentLocalSettingsPatch {
+                harnesses: Some(vec![
+                    HarnessTogglePatch {
+                        id: "antigravity".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    HarnessTogglePatch {
+                        id: "codex".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                ]),
+                projects: Some(vec![PersonalAgentProject {
+                    id: "manual-ag-1".into(),
+                    name: "Manual Short Path".into(),
+                    aliases: vec![],
+                    directories: vec![
+                        manual_dir_a.clone(),
+                        missing_dir.to_string_lossy().into_owned(),
+                    ],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("antigravity".into()),
+                    source: "manual".into(),
+                }]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut stored = Vec::new();
+        stored.extend(build_discovered_candidates(
+            &DiscoveredProjectInput {
+                harness: "antigravity".into(),
+                native_project_id: Some("ag-1".into()),
+                directories: vec![
+                    dir_a.to_string_lossy().into_owned(),
+                    dir_b.to_string_lossy().into_owned(),
+                ],
+                name_hint: Some("AutoName".into()),
+                source: "hook".into(),
+            },
+            Some(&fake_home),
+            &[],
+        ));
+        stored.extend(build_discovered_candidates(
+            &DiscoveredProjectInput {
+                harness: "antigravity".into(),
+                native_project_id: Some("ag-2".into()),
+                directories: vec![dir_a.to_string_lossy().into_owned()],
+                name_hint: Some("Second AG".into()),
+                source: "hook".into(),
+            },
+            Some(&fake_home),
+            &[],
+        ));
+        stored.extend(build_discovered_candidates(
+            &DiscoveredProjectInput {
+                harness: "codex".into(),
+                native_project_id: None,
+                directories: vec![
+                    dir_a.to_string_lossy().into_owned(),
+                    dir_b.to_string_lossy().into_owned(),
+                ],
+                name_hint: None,
+                source: "hook".into(),
+            },
+            Some(&fake_home),
+            &[],
+        ));
+
+        let res = reconcile_discovered_projects(stored, &settings, Some(&fake_home), &[]);
+        assert_eq!(res.views.len(), 3, "{:?}", res.views);
+        let ag1 = res
+            .views
+            .iter()
+            .find(|v| v.native_project_id.as_deref() == Some("ag-1"))
+            .unwrap();
+        assert_eq!(ag1.matched_project_id.as_deref(), Some("manual-ag-1"));
+        assert_eq!(ag1.directories.len(), 1);
+        assert_eq!(
+            normalized_dir_key(&ag1.directories[0]),
+            normalized_dir_key(&dir_b.to_string_lossy())
+        );
+
+        let codex_b = res
+            .views
+            .iter()
+            .find(|v| v.native_project_id.is_none())
+            .unwrap();
+        assert_eq!(codex_b.directories.len(), 1);
+        assert_eq!(
+            normalized_dir_key(&codex_b.directories[0]),
+            normalized_dir_key(&dir_b.to_string_lossy())
+        );
+        // Unavailable manual directory stays intact in manual project settings.
+        assert_eq!(settings.projects[0].directories.len(), 2);
     }
 }

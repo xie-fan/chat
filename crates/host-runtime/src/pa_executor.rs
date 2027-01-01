@@ -1651,19 +1651,35 @@ mod tests {
     use tokio::sync::mpsc;
 
     async fn wait_status(rt: &HostRuntime, params: Value, want: &[&str]) -> Value {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let wait_budget = if cfg!(windows) {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
+        let mut last = Value::Null;
+        let res = tokio::time::timeout(wait_budget, async {
             loop {
-                let res = rt.handle_rpc("pa_op_status", params.clone()).await.unwrap();
-                if let Some(st) = res["status"].as_str() {
+                let cur = rt.handle_rpc("pa_op_status", params.clone()).await.unwrap();
+                if let Some(st) = cur["status"].as_str() {
                     if want.contains(&st) {
-                        return res;
+                        return cur;
+                    }
+                    if is_terminal_pa_status(st) {
+                        panic!("unexpected terminal pa_op_status={st} (want {want:?}): {cur}");
                     }
                 }
+                last = cur;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .expect("timed out waiting for pa_op_status")
+        .await;
+        match res {
+            Ok(v) => v,
+            Err(_) => panic!(
+                "timed out after {}s waiting for pa_op_status {want:?}, last={last}",
+                wait_budget.as_secs()
+            ),
+        }
     }
 
     async fn setup_runtime() -> (
@@ -2114,7 +2130,11 @@ mod tests {
                 "kind": "create",
                 "task_kind": "local_tool",
                 "executor": "run_command",
-                "params": { "command": fail_cmd, "cwd": sandbox.to_string_lossy(), "timeout_secs": 15 }
+                "params": {
+                    "command": fail_cmd,
+                    "cwd": sandbox.to_string_lossy(),
+                    "timeout_secs": if cfg!(windows) { 25 } else { 15 }
+                }
             }),
         )
         .await

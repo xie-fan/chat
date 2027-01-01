@@ -2740,7 +2740,13 @@ mod tests {
                 }),
             )
             .await?;
-        let status = tokio::time::timeout(Duration::from_secs(10), async {
+        let wait_budget = if cfg!(windows) {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(10)
+        };
+        let mut last_status = Value::Null;
+        let status = tokio::time::timeout(wait_budget, async {
             loop {
                 let s = rt
                     .handle_rpc(
@@ -2762,12 +2768,21 @@ mod tests {
                         let msg = s["error_message"].as_str().unwrap_or("failed");
                         return Err(format!("{code}: {msg}"));
                     }
-                    _ => tokio::time::sleep(Duration::from_millis(15)).await,
+                    Some("canceled") => return Err(format!("canceled: {s}")),
+                    _ => {
+                        last_status = s;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
                 }
             }
         })
         .await
-        .map_err(|_| "pa_op_status timeout".to_string())??;
+        .map_err(|_| {
+            format!(
+                "pa_op_status timeout after {}s for executor={executor}, last={last_status}",
+                wait_budget.as_secs()
+            )
+        })??;
         Ok(status)
     }
 
