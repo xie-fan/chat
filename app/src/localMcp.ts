@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect } from "react";
 import { getServer, harnessApi, isDesktopShell, session } from "./api";
 import { applyHarnessEvent, getState, pushToast, setState, useAppSelector } from "./store";
 import { accountBinding } from "./stores/harnessSlice";
-import type { HarnessHookStatus, LocalBinding, LocalMcpState } from "./types";
+import type { AntigravitySidecarStatus, HarnessHookStatus, LocalBinding, LocalMcpState } from "./types";
 import { takeTrayActivation } from "./nativeCore";
 import { syncHarnessBinding } from "./ws";
 
@@ -38,6 +38,9 @@ export const localMcpApi = {
   listHooks: () => invoke<HarnessHookStatus[]>("list_hooks"),
   installHook: (harness: HarnessHookStatus["id"] | "all") => invoke<HarnessHookStatus[]>("install_hook", { harness }),
   uninstallHook: (harness: HarnessHookStatus["id"] | "all") => invoke<HarnessHookStatus[]>("uninstall_hook", { harness }),
+  antigravitySidecarStatus: () => invoke<AntigravitySidecarStatus>("antigravity_sidecar_status"),
+  installAntigravitySidecar: () => invoke<AntigravitySidecarStatus>("install_antigravity_sidecar"),
+  uninstallAntigravitySidecar: () => invoke<AntigravitySidecarStatus>("uninstall_antigravity_sidecar"),
   port: (port: number) => change("set_port", { port }),
   options: (options: Partial<Omit<LocalBinding, "machine_id">>, machineId = currentBinding()?.machine_id) =>
     change("set_options", { machineId, options }),

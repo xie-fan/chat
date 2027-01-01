@@ -94,6 +94,7 @@ import type {
   InviteView,
   MessagesPage,
   MessageView,
+  PersonalAgentHostView,
   PersonalAgentView,
   PrefUpdate,
   PushState,
@@ -2112,6 +2113,12 @@ export const personalAgentApi = {
   get: () => get<PersonalAgentView>("/personal-agent"),
   update: (body: UpdatePersonalAgentReq) => put<PersonalAgentView>("/personal-agent", body),
   models: () => get<UserModelView[]>("/personal-agent/models"),
+  hosts: (refresh = false) =>
+    get<PersonalAgentHostView[]>(`/personal-agent/hosts${refresh ? "?refresh=1" : ""}`),
+  host: (hostId: string, refresh = false) =>
+    get<PersonalAgentHostView>(
+      `/personal-agent/hosts/${encodeURIComponent(hostId)}${refresh ? "?refresh=1" : ""}`,
+    ),
   uploadAvatar: (file: Blob) =>
     call<PersonalAgentView>("/personal-agent/avatar", { method: "PUT", body: avatarFormData(file) }, { timeoutMs: 0 }),
   removeAvatar: () => call<PersonalAgentView>("/personal-agent/avatar", { method: "DELETE" }),

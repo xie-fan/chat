@@ -8,10 +8,19 @@ import {
   serverScope,
   session,
 } from "./api";
-import { hostBridge, listenHostEvents, type LocalPolicyView } from "./hostBridge";
+import { hostBridge, listenHostEvents, type HostBridgeEvent, type LocalPolicyView } from "./hostBridge";
 import { nativeAccess, nativeDesktop, waitNativeReady } from "./nativeCore";
 import { applyLocalHostEvent, getState, setState } from "./store";
-import type { AcpHost, HostPairStatus, PendingReplyView } from "./types";
+import type {
+  AcpHost,
+  HostHarnessBindingView,
+  HostPairStatus,
+  LocalBinding,
+  PendingReplyView,
+  PersonalAgentLocalSettingsPatch,
+  PersonalAgentLocalSettingsUpdateResult,
+  PersonalAgentLocalSettingsView,
+} from "./types";
 
 export type { LocalPolicyView };
 
@@ -346,6 +355,20 @@ export async function pairLocalHost(hostName?: string): Promise<HostPairStatus> 
       startedIdentity = currentScopeId(uid);
       await ensureHostEventBridge(gen);
       if (!isStale()) await hydrateLocalHostState();
+      if (!isStale() && !status.online) {
+        // pair_local 异步建连可能在监听器挂好前已完成 host_ready，立即补读一次最新状态并同步到 store。
+        const latest = await hostBridge.pairStatus().catch(() => status);
+        if (!isStale() && latest?.paired && latest.host_id === status.host_id) {
+          setState((cur) =>
+            applyLocalHostEvent(
+              cur,
+              { type: "host_status", online: latest.online, host_id: latest.host_id },
+              latest.host_id,
+            ),
+          );
+          return latest;
+        }
+      }
     }
     return status;
   });
@@ -431,6 +454,78 @@ export async function renameHostLocalFirst(hostId: string, name: string): Promis
     acpHosts: cur.acpHosts.map((x) => (x.id === uh.id ? uh : x)),
   }));
   return uh;
+}
+
+async function resolveInMemoryAccessToken(uid: string | null): Promise<string | null> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return null;
+  if (nativeDesktop && !nativeAccess()) {
+    await waitNativeReady().catch(() => {});
+  }
+  const stored = activeCredentials();
+  return nativeAccess() || (uid && stored?.user.id === uid ? stored.access : "") || null;
+}
+
+export async function subscribeLocalHostEvents(
+  handler: (event: HostBridgeEvent) => void,
+): Promise<() => void> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) return () => {};
+  try {
+    return await listenHostEvents(handler);
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getPersonalAgentLocalSettings(opts?: {
+  rediscover?: boolean;
+}): Promise<PersonalAgentLocalSettingsView> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持读取本机个人 Agent 配置");
+  }
+  return hostBridge.getPersonalAgentSettings({
+    serverUrl: getServer(),
+    accountUserId: currentUserId(),
+    rediscover: opts?.rediscover ?? false,
+  });
+}
+
+export async function updatePersonalAgentLocalSettings(
+  patch: PersonalAgentLocalSettingsPatch,
+): Promise<PersonalAgentLocalSettingsUpdateResult> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持修改本机个人 Agent 配置");
+  }
+  return hostBridge.updatePersonalAgentSettings({
+    patch,
+    serverUrl: getServer(),
+    accountUserId: currentUserId(),
+  });
+}
+
+export async function bindPersonalAgentMachine(
+  machineId?: string | null,
+): Promise<HostHarnessBindingView> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持绑定本机通知身份");
+  }
+  const uid = currentUserId();
+  const accessToken = await resolveInMemoryAccessToken(uid);
+  return hostBridge.bindPersonalAgentMachine({
+    accessToken,
+    machineId: machineId ?? null,
+  });
+}
+
+export async function unbindPersonalAgentMachine(): Promise<{
+  unbound_host_id: string | null;
+  binding: LocalBinding | null;
+}> {
+  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
+    throw new Error("仅桌面客户端支持解绑本机通知身份");
+  }
+  const uid = currentUserId();
+  const accessToken = await resolveInMemoryAccessToken(uid);
+  return hostBridge.unbindPersonalAgentMachine({ accessToken });
 }
 
 const PLACEHOLDER_MODELS = new Set([

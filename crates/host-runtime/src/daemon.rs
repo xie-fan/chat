@@ -1146,7 +1146,17 @@ impl HostRuntime {
             let _ = tx.send(true);
         }
         *self.live_out_tx.lock().unwrap() = None;
-        self.status.lock().unwrap().online = false;
+        let prev = {
+            let mut st = self.status.lock().unwrap();
+            let was = st.online;
+            st.online = false;
+            was.then(|| st.host_id.clone())
+        };
+        if let Some(hid) = prev {
+            if let Some(cb) = self.callbacks() {
+                cb.on_status(false, hid);
+            }
+        }
     }
 
     pub fn stop(&self, keep_paired: bool) {
@@ -1525,6 +1535,9 @@ impl HostRuntime {
                 Err(err) => {
                     let msg = format!("获取连接凭证失败：{err}");
                     self.status.lock().unwrap().last_error = Some(msg);
+                    if let Some(cb) = cb {
+                        cb.on_status(false, auth.host_id.clone());
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
                         res = stop_rx.changed() => {

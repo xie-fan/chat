@@ -1422,6 +1422,7 @@ export interface HarnessMachineView {
   send_policy: HarnessPolicy;
   online: boolean;
   is_present: boolean;
+  host_id?: string | null;
   last_used_at: string | null;
   last_message_at: string | null;
   last_message_preview: string;
@@ -1450,6 +1451,7 @@ export interface LocalBinding {
   machine_name: string;
   auto_present_on_focus: boolean;
   auto_away_on_lock: boolean;
+  host_id?: string | null;
 }
 
 export interface LocalMcpState {
@@ -1461,6 +1463,7 @@ export interface LocalMcpState {
   running: boolean;
   error: string | null;
   binding: LocalBinding | null;
+  is_remote_session?: boolean;
 }
 
 // ---------- Personal Agent (M1) ----------
@@ -1603,4 +1606,168 @@ export interface AdminUserGrantsView {
   user_id: string;
   model_ids: string[];
   models: AdminModelView[];
+}
+
+export type PersonalAgentHarnessId =
+  | "antigravity"
+  | "codex"
+  | "pi"
+  | "deepseek"
+  | "claude";
+
+export type PersonalAgentApprovalMode = "ask" | "auto_read" | "allow_all";
+export type PersonalAgentProjectSource = "manual" | "discovered" | "hook";
+
+export interface PersonalAgentHarnessView {
+  id: PersonalAgentHarnessId | (string & {});
+  enabled: boolean;
+  version?: string | null;
+  capabilities: string[];
+  verified_at?: string | null;
+  installed?: boolean;
+  available?: boolean;
+  supports_create?: boolean;
+  unavailable_code?: string | null;
+  unavailable_reason?: string | null;
+}
+
+export interface PersonalAgentProject {
+  id: string;
+  name: string;
+  aliases: string[];
+  directories: string[];
+  native_harness?: PersonalAgentHarnessId | (string & {}) | null;
+  native_project_id?: string | null;
+  preferred_harness?: PersonalAgentDefaultHarness | (string & {}) | null;
+  source: PersonalAgentProjectSource | (string & {});
+}
+
+export interface DiscoveredProjectView {
+  id: string;
+  name: string;
+  directories: string[];
+  harness: PersonalAgentHarnessId | (string & {});
+  harnesses: string[];
+  native_harness?: PersonalAgentHarnessId | (string & {}) | null;
+  native_project_id?: string | null;
+  source: PersonalAgentProjectSource | (string & {});
+  last_seen_at: string;
+  matched_project_id?: string | null;
+}
+
+export interface HookUpgradeResult {
+  harness: string;
+  action: "upgraded" | "skipped_installed" | "skipped_not_installed" | "error" | (string & {});
+  status: string;
+  error?: string | null;
+}
+
+export interface AntigravitySidecarSnapshot {
+  sidecar_id: string;
+  detected: boolean;
+  install_status: "not_installed" | "installed" | "outdated" | "error" | (string & {});
+  bridge_running: boolean;
+  connected: boolean;
+  agentapi_available: boolean;
+  agentapi_error?: string | null;
+  supports_continue: boolean;
+  supports_create_in_existing_project: boolean;
+}
+
+export interface AntigravitySidecarStatus extends AntigravitySidecarSnapshot {
+  display_name: string;
+  sidecar_dir: string;
+  config_path: string;
+  script_path: string;
+  harness_enabled: boolean | null;
+  last_seen_at: string | null;
+  sidecar_version: string | null;
+  agentapi_mode: string | null;
+  note: string;
+}
+
+export interface PersonalAgentCapabilitiesSummary {
+  protocol?: string;
+  direct_tools?: string[];
+  authorized_root_count?: number;
+  antigravity_sidecar?: AntigravitySidecarSnapshot;
+  cli_harnesses?: Record<string, {
+    installed: boolean;
+    available: boolean;
+    version?: string | null;
+    mode?: string | null;
+    unavailable_code?: string | null;
+    unavailable_reason?: string | null;
+    verified_at?: string | null;
+  }>;
+}
+
+export interface PersonalAgentHostView {
+  host_id: string;
+  name: string;
+  os: string;
+  online: boolean;
+  personal_agent_v1: boolean;
+  my_role: "owner" | "operator" | (string & {});
+  grants_version: number;
+  bound_machine_id: string | null;
+  bound_machine_name: string | null;
+  bound_at: string | null;
+  local_tools_enabled: boolean;
+  approval_mode: PersonalAgentApprovalMode | (string & {});
+  default_harness: PersonalAgentDefaultHarness | (string & {});
+  allowed_roots: string[];
+  harnesses: PersonalAgentHarnessView[];
+  projects: PersonalAgentProject[];
+  capabilities: PersonalAgentCapabilitiesSummary;
+  snapshot_updated_at: string | null;
+}
+
+export interface HostHarnessBindingView {
+  host_id: string;
+  machine_id: string;
+  machine_name: string;
+  my_role: string;
+  bound_at: string;
+}
+
+export interface PersonalAgentLocalSettingsView {
+  protocol: string;
+  host_id: string;
+  account_user_id: string;
+  local_tools_enabled: boolean;
+  local_tools_explicitly_set: boolean;
+  approval_mode: PersonalAgentApprovalMode | (string & {});
+  allowed_roots: string[];
+  default_harness: PersonalAgentDefaultHarness | (string & {});
+  harnesses: PersonalAgentHarnessView[];
+  projects: PersonalAgentProject[];
+  capabilities: PersonalAgentCapabilitiesSummary;
+  revision: number;
+  updated_at: string;
+  discovery_active: boolean;
+  discovered_projects: DiscoveredProjectView[];
+  rediscovered_at?: string;
+}
+
+export interface PersonalAgentLocalSettingsUpdateResult extends PersonalAgentLocalSettingsView {
+  hook_upgrades?: HookUpgradeResult[];
+}
+
+export interface HarnessTogglePatch {
+  id: PersonalAgentHarnessId | (string & {});
+  enabled?: boolean;
+  version?: string;
+  capabilities?: string[];
+  verified_at?: string;
+}
+
+export interface PersonalAgentLocalSettingsPatch {
+  local_tools_enabled?: boolean;
+  enable_local_tools_on_first_harness?: boolean;
+  approval_mode?: PersonalAgentApprovalMode;
+  allowed_roots?: string[];
+  default_harness?: PersonalAgentDefaultHarness;
+  harnesses?: HarnessTogglePatch[];
+  projects?: PersonalAgentProject[];
 }

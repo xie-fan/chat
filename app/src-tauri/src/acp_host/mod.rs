@@ -132,21 +132,13 @@ impl AcpHostState {
         if scope.is_none() && self.runtime.get().is_none() {
             return Ok(PairStatus::default());
         }
-        let provided = access_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        #[cfg(target_os = "windows")]
-        let resolved_token = match (&scope, provided) {
-            (_, Some(tok)) => Some(tok),
-            (Some(acc), None) => match app.try_state::<crate::native_core::Core>() {
-                Some(core) => core.access_token_for(&acc.server_url, &acc.user_id).await,
-                None => None,
-            },
-            (None, None) => None,
+        let resolved_token = match &scope {
+            Some(acc) => {
+                resolve_desktop_access_token(app, &acc.server_url, &acc.user_id, access_token)
+                    .await
+            }
+            None => None,
         };
-        #[cfg(not(target_os = "windows"))]
-        let resolved_token = provided;
         self.bind_app(app)
             .set_active_account_verified(scope, resolved_token.as_deref())
             .await
@@ -181,6 +173,34 @@ impl AcpHostState {
         auth.host_id
             .as_deref()
             .and_then(|s| Uuid::parse_str(s.trim()).ok())
+    }
+}
+
+async fn resolve_desktop_access_token(
+    app: &AppHandle,
+    server_url: &str,
+    user_id: &str,
+    provided: Option<&str>,
+) -> Option<String> {
+    let direct = provided
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    #[cfg(target_os = "windows")]
+    {
+        if direct.is_some() {
+            return direct;
+        }
+        let norm = normalize_server_url(server_url);
+        match app.try_state::<crate::native_core::Core>() {
+            Some(core) => core.access_token_for(&norm, user_id).await,
+            None => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, server_url, user_id);
+        direct
     }
 }
 
@@ -509,7 +529,7 @@ pub async fn host_bind_personal_agent_machine(
     app: AppHandle,
     state: State<'_, AcpHostState>,
     mcp: State<'_, crate::local_mcp::McpService>,
-    access_token: String,
+    access_token: Option<String>,
     machine_id: Option<Uuid>,
 ) -> Result<Value, String> {
     let (account, active_machine_id, _) = mcp.active_binding_snapshot()?;
@@ -518,13 +538,21 @@ pub async fn host_bind_personal_agent_machine(
             return Err("目标 machine_id 与当前登录账号绑定的机器不一致".into());
         }
     }
+    let resolved_token = resolve_desktop_access_token(
+        &app,
+        &account.server_url,
+        &account.user_id.to_string(),
+        access_token.as_deref(),
+    )
+    .await
+    .unwrap_or_default();
     let rt = state.bind_app(&app);
     let res = bind_machine_on_server(
         rt,
         rt.install_id(),
         &account,
         active_machine_id,
-        &access_token,
+        &resolved_token,
     )
     .await;
     match res {
@@ -550,7 +578,14 @@ pub async fn host_unbind_personal_agent_machine(
     let target_host_id = bound_host_id.or_else(|| {
         state.current_paired_host_id(&account.server_url, &account.user_id.to_string())
     });
-    if let (Some(hid), Some(tok)) = (target_host_id, access_token.as_deref()) {
+    let resolved_token = resolve_desktop_access_token(
+        &app,
+        &account.server_url,
+        &account.user_id.to_string(),
+        access_token.as_deref(),
+    )
+    .await;
+    if let (Some(hid), Some(tok)) = (target_host_id, resolved_token.as_deref()) {
         unbind_machine_on_server(&account.server_url, hid, tok).await?;
     }
     let view = mcp.set_binding_host_id(&account, machine_id, None)?;
@@ -563,7 +598,6 @@ pub async fn host_unbind_personal_agent_machine(
             let _ = rt.clear_discovered_projects(&scope);
         }
     }
-    let _ = app;
     Ok(json!({
         "unbound_host_id": target_host_id,
         "binding": view["binding"],
@@ -963,7 +997,7 @@ mod tests {
                 app.clone(),
                 state.clone(),
                 mcp.clone(),
-                String::new(),
+                None,
                 None,
             ));
             assert_is_future(host_unbind_personal_agent_machine(

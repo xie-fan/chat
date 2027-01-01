@@ -371,7 +371,7 @@ export default function HarnessWorkspace() {
                 </button>
               ))}
               {!filtered.length && <p className={styles.emptyState}>{!loaded ? "正在读取机器…" : query ?
-                "没有匹配的机器" : "在桌面端「设置 → 本机 MCP」启用通知后，机器会出现在这里。"}</p>}
+                "没有匹配的机器" : "在桌面端「设置 → 本机与 Harness」配对或启用通知后，机器会出现在这里。"}</p>}
             </div>
           </aside>
         )}
