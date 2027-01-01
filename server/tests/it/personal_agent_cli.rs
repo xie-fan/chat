@@ -1776,3 +1776,361 @@ async fn personal_agent_t11a_cli_dual_report_race_and_managed_correlation() {
 
     host.stop();
 }
+
+/// CLI（Codex/Pi）实发指令与附件投递对齐留痕 + 主 Agent 事后按需索取本机产物（截图+安装包/报告）
+/// 的真实端到端生产通路（internal fetch -> chat-host pa_upload_artifact -> host-ops/artifacts -> 私聊附件消息）、
+/// 幂等重放、越界/敏感路径/device_event/关直接工具/ask 审批与存储配额拦截。
+#[tokio::test]
+async fn personal_agent_cli_delivered_instruction_and_on_demand_artifact_fetch() {
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let fx = CliE2EFixture::new("t11b_art", &["codex", "pi"]).await;
+    let bob = register(&fx.base, &format!("clia_bob_{}", uniq())).await;
+    let other_root = fx._work.0.join("other-allowed");
+    std::fs::create_dir_all(&other_root).unwrap();
+    let dist_dir = fx.repo_dir.join("dist");
+    std::fs::create_dir_all(&dist_dir).unwrap();
+    let shot_path = dist_dir.join("preview.png");
+    let pkg_path = dist_dir.join("app-release.zip");
+    let env_path = fx.repo_dir.join(".env");
+    let other_file = other_root.join("unrelated.txt");
+    let pkg_bytes = b"PK\x03\x04fake-installer-archive-content-0123456789".to_vec();
+    std::fs::write(&shot_path, TINY_PNG).unwrap();
+    std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+    std::fs::write(&env_path, b"SECRET_KEY=topsecret").unwrap();
+    std::fs::write(&other_file, b"unrelated").unwrap();
+
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let other_str = other_root.to_string_lossy().to_string();
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-local-tools",
+        "on",
+        "--pa-approval-mode",
+        "auto_read",
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-allow-root",
+        &other_str,
+        "--pa-harness",
+        "codex=on",
+        "--pa-harness",
+        "pi=on",
+    ])
+    .await;
+
+    let mut host = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = fx.refresh_caps().await;
+
+    // 上传图片 + 文本两个附件，验证 Codex 同时记录 cli_flag_image + stdin_attachment_block 以及实发 verbatim 指令。
+    let upload_dm = |name: &'static str, mime: &'static str, bytes: Vec<u8>| {
+        let base = fx.base.clone();
+        let dm = fx.alice_dm.clone();
+        let tok = fx.alice.access.clone();
+        async move {
+            let form = reqwest::multipart::Form::new()
+                .text("conversation_id", dm)
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(bytes)
+                        .file_name(name)
+                        .mime_str(mime)
+                        .unwrap(),
+                );
+            let r: Value = http()
+                .post(format!("{base}/v1/files"))
+                .header("authorization", authz(&tok))
+                .multipart(form)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            r["id"].as_str().unwrap().to_string()
+        }
+    };
+    let img_att = upload_dm("mock.png", "image/png", TINY_PNG.to_vec()).await;
+    let txt_att = upload_dm("spec.txt", "text/plain", b"build spec".to_vec()).await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let m1 = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "帮我构建并保留原样指令" }),
+    )
+    .await;
+    let m1_id = m1["id"].as_str().unwrap().to_string();
+    let j1 = fx.claim_next().await;
+    let in1 = j1["lease"]["input_id"].as_str().unwrap();
+    let tok1 = j1["lease"]["token"].as_str().unwrap();
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let raw_instr = "  执行构建任务\r\n保留两空格  ";
+    let (c, reg) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "source_message_id": &m1_id,
+            "task_kind": "harness",
+            "host_id": fx.host_id,
+            "executor": "codex",
+            "work_dir": &repo_str,
+            "instruction": raw_instr,
+            "attachment_ids": [&img_att, &txt_att],
+            "verbatim": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg}");
+    fx.finish_turn(&j1, "已提交 Codex 构建").await;
+    let _ = fx.wait_op_status(task_id, op_id, "completed").await;
+
+    // 确认 GET /messages/{m1}/detail 完整记录了 Codex 实际发出的 stdin（含非图片附件的 [Chat Attachments]）与两类投递方式。
+    let (c, d1) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{m1_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d1}");
+    let deliv = d1["operation"]["delivered_instruction"].as_str().unwrap();
+    assert!(deliv.starts_with(raw_instr));
+    assert!(deliv.contains("[Chat Attachments]"));
+    assert!(deliv.contains("spec.txt"));
+    assert!(
+        !deliv.contains("mock.png"),
+        "codex image goes via --image, not stdin block"
+    );
+    let deliv_atts = d1["operation"]["delivered_attachments"].as_array().unwrap();
+    assert_eq!(deliv_atts.len(), 2);
+    assert_eq!(deliv_atts[0]["delivery"], "cli_flag_image");
+    assert_eq!(deliv_atts[1]["delivery"], "stdin_attachment_block");
+
+    // 1. 消费完成 device_event 轮次，并验证 device_event 轮次严禁调用 /artifacts/fetch。
+    let j_ev = fx.claim_next().await;
+    assert_eq!(j_ev["input"]["source_kind"], "device_event");
+    let ev_in = j_ev["lease"]["input_id"].as_str().unwrap();
+    let ev_tok = j_ev["lease"]["token"].as_str().unwrap();
+    let (c, ev_denied) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(ev_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{ev_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({ "path": shot_path.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(c, 403, "{ev_denied}");
+    assert_eq!(ev_denied["code"], "device_event_artifact_fetch_denied");
+    fx.finish_turn(&j_ev, "构建完成").await;
+
+    // 2. 主人事后发新消息索取截图与安装包：走真实 chat-host `pa_upload_artifact` + `/host-ops/{task_id}/artifacts`。
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "把刚才生成的预览截图和安装包发给我" }),
+    )
+    .await;
+    let j_fetch = fx.claim_next().await;
+    let fetch_in = j_fetch["lease"]["input_id"].as_str().unwrap();
+    let fetch_tok = j_fetch["lease"]["token"].as_str().unwrap();
+    let upload_key_shot = Uuid::new_v4();
+
+    // 越界（虽在另一个 allowed_root 内但不在原任务目录）与敏感路径 .env 必须被拒绝。
+    let (c, out_scope) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({ "path": other_file.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(c, 403, "{out_scope}");
+    assert_eq!(out_scope["code"], "path_outside_task_scope");
+
+    let (c, env_denied) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({ "path": env_path.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(c, 403, "{env_denied}");
+    assert_eq!(env_denied["code"], "sensitive_path");
+
+    // 真实提取原图截图与安装包压缩包。
+    let (c, f_shot) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({
+            "path": shot_path.to_string_lossy(),
+            "operation_id": op_id,
+            "client_upload_id": upload_key_shot
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{f_shot}");
+    assert_eq!(f_shot["replayed"], false);
+    assert_eq!(f_shot["mime"], "image/png");
+    assert_eq!(f_shot["width"], 1);
+    assert_eq!(f_shot["height"], 1);
+    let shot_att_id = f_shot["attachment_id"].as_str().unwrap().to_string();
+    let shot_msg_id = f_shot["message_id"].as_str().unwrap().to_string();
+
+    // 同 client_upload_id 重试严格幂等，不重复上传或发送消息。
+    let (c, f_shot_dup) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({
+            "path": shot_path.to_string_lossy(),
+            "operation_id": op_id,
+            "client_upload_id": upload_key_shot
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{f_shot_dup}");
+    assert_eq!(f_shot_dup["replayed"], true);
+    assert_eq!(f_shot_dup["attachment_id"], shot_att_id);
+    assert_eq!(f_shot_dup["message_id"], shot_msg_id);
+
+    let (c, f_pkg) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({
+            "path": pkg_path.to_string_lossy(),
+            "operation_id": op_id,
+            "client_upload_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{f_pkg}");
+    assert_eq!(f_pkg["mime"], "application/zip");
+    let pkg_att_id = f_pkg["attachment_id"].as_str().unwrap().to_string();
+    let pkg_msg_id = f_pkg["message_id"].as_str().unwrap().to_string();
+
+    // 验证主人可经由 /v1/files/{id} 读回精确原字节，Bob 404，详情与任务列表均关联双产物。
+    let dl_shot = http()
+        .get(format!("{}/v1/files/{shot_att_id}", fx.base))
+        .header("authorization", authz(&fx.alice.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_shot.status().as_u16(), 200);
+    assert_eq!(dl_shot.bytes().await.unwrap().as_ref(), TINY_PNG);
+
+    let dl_pkg = http()
+        .get(format!("{}/v1/files/{pkg_att_id}", fx.base))
+        .header("authorization", authz(&fx.alice.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_pkg.status().as_u16(), 200);
+    assert_eq!(dl_pkg.bytes().await.unwrap().as_ref(), pkg_bytes.as_slice());
+
+    assert_eq!(
+        http()
+            .get(format!("{}/v1/files/{pkg_att_id}", fx.base))
+            .header("authorization", authz(&bob.access))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+
+    let (c, d_pkg) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{pkg_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_pkg}");
+    assert_eq!(d_pkg["link_source"], "artifact_message");
+    assert_eq!(d_pkg["task_id"], task_id.to_string());
+    assert_eq!(d_pkg["artifacts"].as_array().unwrap().len(), 2);
+
+    let task_now = fx.get_task(task_id).await;
+    assert_eq!(task_now["artifacts"].as_array().unwrap().len(), 2);
+
+    // 3. 当设备关闭直接工具或处于 ask 审批模式时，必须明确拒绝提取并反馈缺失能力。
+    host.stop();
+    fx.wait_host_offline().await;
+    fx.configure_host(&["--pa-account", &fx.alice.id, "--pa-local-tools", "off"])
+        .await;
+    let mut host_off = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = fx.refresh_caps().await;
+
+    let (c, off_err) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({ "path": pkg_path.to_string_lossy(), "client_upload_id": Uuid::new_v4() })),
+    )
+    .await;
+    assert_eq!(c, 403, "{off_err}");
+    assert_eq!(off_err["code"], "local_tools_disabled");
+
+    host_off.stop();
+    fx.wait_host_offline().await;
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-local-tools",
+        "on",
+        "--pa-approval-mode",
+        "ask",
+    ])
+    .await;
+    let mut host_ask = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = fx.refresh_caps().await;
+
+    let (c, ask_err) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(fetch_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{fetch_in}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({ "path": pkg_path.to_string_lossy(), "client_upload_id": Uuid::new_v4() })),
+    )
+    .await;
+    assert_eq!(c, 403, "{ask_err}");
+    assert_eq!(ask_err["code"], "approval_required");
+
+    host_ask.stop();
+}

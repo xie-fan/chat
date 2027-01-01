@@ -302,6 +302,7 @@ async fn message_views(
     hydrate_reply_visibility(pool, &mut rows, &[viewer]).await?;
     let mut out: Vec<_> = rows.into_iter().map(|r| r.into_view(viewer)).collect();
     crate::supervisor::hydrate_supervisor_cards(pool, viewer, &mut out).await;
+    crate::personal_agent::hydrate_message_statuses(pool, viewer, &mut out).await;
     Ok(out)
 }
 
@@ -403,6 +404,7 @@ impl MsgViewRow {
             supervisor_approval: None,
             ai_context,
             notify_silent,
+            personal_agent_task: None,
         }
     }
 }

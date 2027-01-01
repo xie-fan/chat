@@ -167,6 +167,12 @@ pub(crate) fn enforce_compact_json_budget(val: Value, max_bytes: usize) -> Value
             "reconcile_required",
             "reconcile_reason",
             "executor",
+            "dispatched_to_native",
+            "waiting_for_hook",
+            "attachment_count",
+            "delivered_instruction_bytes",
+            "delivered_instruction_sha256",
+            "delivered_instruction_truncated",
         ] {
             if let Some(v) = map.get(key).and_then(compact_scalar_value) {
                 compacted.insert(key.to_string(), v);

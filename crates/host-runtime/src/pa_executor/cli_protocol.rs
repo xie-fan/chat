@@ -22,14 +22,26 @@
 use super::cli_parse;
 use crate::pa_attachments::StagedOpAttachment;
 use crate::personal_agent::normalized_dir_key;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct DeliveredAttachmentRecord {
+    pub attachment_id: String,
+    pub file_name: String,
+    pub mime: String,
+    pub delivery: &'static str,
+    pub local_path: String,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CliInvocationSpec {
     pub args: Vec<String>,
     pub stdin_bytes: Vec<u8>,
+    pub delivered_instruction: String,
     pub delivered_attachment_paths: Vec<String>,
+    pub delivered_attachments: Vec<DeliveredAttachmentRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,9 +74,9 @@ pub(crate) fn is_valid_cli_session_id(executor: &str, raw: &str) -> bool {
     }
 }
 
-fn append_attachment_block(instruction: &str, attachments: &[&StagedOpAttachment]) -> Vec<u8> {
+fn append_attachment_block(instruction: &str, attachments: &[&StagedOpAttachment]) -> String {
     if attachments.is_empty() {
-        return instruction.as_bytes().to_vec();
+        return instruction.to_string();
     }
     let mut out = String::with_capacity(instruction.len() + attachments.len() * 96 + 32);
     out.push_str(instruction);
@@ -82,7 +94,7 @@ fn append_attachment_block(instruction: &str, attachments: &[&StagedOpAttachment
         };
         out.push_str(&format!("- {label} ({mime}): {}\n", att.local_path));
     }
-    out.into_bytes()
+    out
 }
 
 pub(crate) fn build_cli_invocation(
@@ -133,16 +145,27 @@ pub(crate) fn build_cli_invocation(
 
     let delivered_attachment_paths: Vec<String> =
         attachments.iter().map(|a| a.local_path.clone()).collect();
+    let make_delivered =
+        |att: &StagedOpAttachment, delivery: &'static str| DeliveredAttachmentRecord {
+            attachment_id: att.attachment_id.clone(),
+            file_name: att.file_name.clone(),
+            mime: att.mime.clone(),
+            delivery,
+            local_path: att.local_path.clone(),
+        };
 
-    let (args, stdin_bytes) = match executor {
+    let (args, delivered_instruction, delivered_attachments) = match executor {
         "codex" => {
             let mut image_atts = Vec::new();
             let mut other_atts = Vec::new();
+            let mut delivered = Vec::with_capacity(attachments.len());
             for att in attachments {
                 if att.mime.trim().to_ascii_lowercase().starts_with("image/") {
                     image_atts.push(att);
+                    delivered.push(make_delivered(att, "cli_flag_image"));
                 } else {
                     other_atts.push(att);
+                    delivered.push(make_delivered(att, "stdin_attachment_block"));
                 }
             }
             let mut args = vec![
@@ -162,8 +185,8 @@ pub(crate) fn build_cli_invocation(
                 args.push(img.local_path.clone());
             }
             args.push("-".to_string());
-            let stdin_bytes = append_attachment_block(instruction, &other_atts);
-            (args, stdin_bytes)
+            let delivered_instruction = append_attachment_block(instruction, &other_atts);
+            (args, delivered_instruction, delivered)
         }
         "pi" => {
             let mut args = vec!["-p".to_string(), "--mode".to_string(), "json".to_string()];
@@ -171,11 +194,13 @@ pub(crate) fn build_cli_invocation(
                 args.push("--session".to_string());
                 args.push(sid.to_string());
             }
+            let mut delivered = Vec::with_capacity(attachments.len());
             for att in attachments {
                 args.push(format!("@{}", att.local_path));
+                delivered.push(make_delivered(att, "cli_arg_at_path"));
             }
             // Always preserve exact raw instruction bytes on stdin for Pi.
-            (args, instruction.as_bytes().to_vec())
+            (args, instruction.to_string(), delivered)
         }
         "deepseek" => {
             let mut args = vec![
@@ -188,8 +213,12 @@ pub(crate) fn build_cli_invocation(
                 args.push(sid.to_string());
             }
             let all_refs: Vec<&StagedOpAttachment> = attachments.iter().collect();
-            let stdin_bytes = append_attachment_block(instruction, &all_refs);
-            (args, stdin_bytes)
+            let delivered: Vec<DeliveredAttachmentRecord> = attachments
+                .iter()
+                .map(|a| make_delivered(a, "stdin_attachment_block"))
+                .collect();
+            let delivered_instruction = append_attachment_block(instruction, &all_refs);
+            (args, delivered_instruction, delivered)
         }
         "claude" => {
             let mut args = vec![
@@ -202,8 +231,12 @@ pub(crate) fn build_cli_invocation(
                 args.push(sid.to_string());
             }
             let all_refs: Vec<&StagedOpAttachment> = attachments.iter().collect();
-            let stdin_bytes = append_attachment_block(instruction, &all_refs);
-            (args, stdin_bytes)
+            let delivered: Vec<DeliveredAttachmentRecord> = attachments
+                .iter()
+                .map(|a| make_delivered(a, "stdin_attachment_block"))
+                .collect();
+            let delivered_instruction = append_attachment_block(instruction, &all_refs);
+            (args, delivered_instruction, delivered)
         }
         _ => {
             return Err((
@@ -213,10 +246,13 @@ pub(crate) fn build_cli_invocation(
         }
     };
 
+    let stdin_bytes = delivered_instruction.as_bytes().to_vec();
     Ok(CliInvocationSpec {
         args,
         stdin_bytes,
+        delivered_instruction,
         delivered_attachment_paths,
+        delivered_attachments,
     })
 }
 

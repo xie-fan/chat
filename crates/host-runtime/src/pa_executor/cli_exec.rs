@@ -582,8 +582,11 @@ impl HostRuntime {
             let _ = j.assign_pid(pid);
         }
 
-        // 10. Emit dispatched receipt event (with instruction digest & attachment count, never stderr).
+        // 10. Emit dispatched receipt event: keep verbatim delivered instruction in `content`
+        //     (independent of 64 KiB JSON metadata budget) and compact attachment delivery records in `payload`.
         let instr_sha = hex::encode(Sha256::digest(&spec.stdin_bytes));
+        let (delivered_content, delivered_truncated) =
+            truncate_chars(&spec.delivered_instruction, MAX_PA_CONTENT_CHARS);
         let dispatch_summary = format!("指令已送达 {}，正在本机执行", op.executor);
         let dispatch_payload = enforce_compact_json_budget(
             json!({
@@ -594,8 +597,10 @@ impl HostRuntime {
                 "cli_mode": resolved_prog.mode,
                 "work_dir": crate::dirs::clean_path_str(&canon_work_dir),
                 "attachment_count": spec.delivered_attachment_paths.len(),
+                "delivered_attachments": spec.delivered_attachments,
                 "delivered_instruction_bytes": spec.stdin_bytes.len(),
                 "delivered_instruction_sha256": instr_sha,
+                "delivered_instruction_truncated": delivered_truncated,
             }),
             MAX_PA_PAYLOAD_BYTES,
         );
@@ -611,7 +616,7 @@ impl HostRuntime {
             native_session_id: op.native_session_id.clone(),
             native_turn_id: None,
             summary: dispatch_summary.clone(),
-            content: String::new(),
+            content: delivered_content,
             artifacts_json: "[]".to_string(),
             payload_json: dispatch_payload.to_string(),
             occurred_at: ts.clone(),

@@ -669,25 +669,83 @@ async fn personal_agent_backup_restore_compat_and_roundtrip() {
     let att0 = upload_img(&base, &dm_id, &admin.access, "bk0.png").await;
     ws_send(&mut ws, &dm_id, batch_frame("bk-b0", "", Some(&att0), None, "bk_batch", 0, 2)).await;
 
+    // 写入 0068 实发指令与受控产物行，验证旧备份(v60)恢复归空 + 新备份完整往返。
+    let (c, pair_bk) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": Uuid::new_v4(), "host_name": "BkHost" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{pair_bk}");
+    let bk_host_id = Uuid::parse_str(pair_bk["host_id"].as_str().unwrap()).unwrap();
+    let bk_task_id = Uuid::new_v4();
+    let bk_op_id = Uuid::new_v4();
+    let bk_att_id =
+        Uuid::parse_str(&upload_img(&base, &dm_id, &admin.access, "bk_art.png").await).unwrap();
+    let admin_uid = Uuid::parse_str(&admin.id).unwrap();
+    let dm_uid = Uuid::parse_str(&dm_id).unwrap();
+    let bk_delivered = "  keep\r\n[Chat Attachments]\n- bk_art.png  ";
+    sqlx::query(
+        "INSERT INTO agent_tasks (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir, title, status)
+         VALUES ($1, $2, $3, $4, 'BkHost', 'harness', 'codex', '/work', 'bk task', 'completed')",
+    )
+    .bind(bk_task_id)
+    .bind(admin_uid)
+    .bind(dm_uid)
+    .bind(bk_host_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_operations
+             (id, task_id, owner_id, seq, kind, tool_name, status, instruction,
+              delivered_instruction, delivered_attachments_json, request_hash)
+         VALUES ($1, $2, $3, 1, 'create', 'harness_create', 'completed', 'bk', $4, '[{\"delivery\":\"cli_flag_image\"}]'::jsonb, $5)",
+    )
+    .bind(bk_op_id)
+    .bind(bk_task_id)
+    .bind(admin_uid)
+    .bind(bk_delivered)
+    .bind("c".repeat(64))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_artifacts
+             (owner_id, dm_id, task_id, operation_id, attachment_id, source, source_path)
+         VALUES ($1, $2, $3, $4, $5, 'on_demand', '/work/out.png')",
+    )
+    .bind(admin_uid)
+    .bind(dm_uid)
+    .bind(bk_task_id)
+    .bind(bk_op_id)
+    .bind(bk_att_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
     let v61_name = create_and_wait_backup(&base, &admin.access).await;
     let v61_bytes = download_backup(&base, &admin.access, &v61_name).await;
     let v61_manifest: Value = serde_json::from_slice(&read_backup(&v61_bytes)["manifest.json"]).unwrap();
     assert_eq!(v61_manifest["format"], 1);
-    assert!(v61_manifest["migration_version"].as_i64().unwrap() >= 61);
+    assert!(v61_manifest["migration_version"].as_i64().unwrap() >= 68);
 
-    // 1) 恢复 v60 旧备份：四张新增表归空，重登录后可正常重新启用
+    // 1) 恢复 v60 旧备份：新增表（含 0068 agent_artifacts）全部归空，重登录后可正常重新启用
     let r60 = restore_upload(&base, &admin.access, v60_bytes, Some("RESTORE")).await;
     assert_eq!(r60.status().as_u16(), 200, "{}", r60.text().await.unwrap());
-    let empty_counts: (i64, i64, i64, i64) = sqlx::query_as(
+    let empty_counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM personal_agents),
                 (SELECT count(*) FROM agent_input_batches),
                 (SELECT count(*) FROM agent_input_batch_items),
-                (SELECT count(*) FROM agent_inputs)",
+                (SELECT count(*) FROM agent_inputs),
+                (SELECT count(*) FROM agent_artifacts)",
     )
     .fetch_one(&st.pool)
     .await
     .unwrap();
-    assert_eq!(empty_counts, (0, 0, 0, 0));
+    assert_eq!(empty_counts, (0, 0, 0, 0, 0));
 
     let admin2 = login_again(&base, &admin.username).await;
     let (code, fresh) = put_pa(&base, &admin2.access, json!({"enabled": true})).await;
@@ -717,6 +775,18 @@ async fn personal_agent_backup_restore_compat_and_roundtrip() {
     .await
     .unwrap();
     assert_eq!(restored_counts, (1, 1, 1, 1));
+    let (restored_delivered, restored_art_count): (Option<String>, i64) = sqlx::query_as(
+        "SELECT (SELECT delivered_instruction FROM agent_operations WHERE id = $1),
+                (SELECT count(*) FROM agent_artifacts WHERE task_id = $2 AND attachment_id = $3)",
+    )
+    .bind(bk_op_id)
+    .bind(bk_task_id)
+    .bind(bk_att_id)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(restored_delivered.as_deref(), Some(bk_delivered));
+    assert_eq!(restored_art_count, 1);
 
     let mut ws3 = open_ws(&base, &admin3).await;
     ws_send(&mut ws3, &dm_id, json!({"client_msg_id": "bk-after-restore", "content": "after restore"})).await;

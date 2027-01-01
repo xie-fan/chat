@@ -6,6 +6,8 @@
 //! - 所有个人 Agent 路径在事务内严格校验 `attachment_id` 归属当前 `(owner_id, token_id)` 且未被他处绑定，
 //!   转入 `attachments` 时保留原 UUID 以支持同一事件/同一回合幂等重试及多产物合并，无效附件一律报错回滚。
 
+use super::artifacts;
+use super::detail;
 use super::devices;
 use super::dispatcher;
 use super::input;
@@ -843,7 +845,28 @@ async fn attachment_already_in_event_in_tx(
     aid: Uuid,
     dm_id: Uuid,
     owner_id: Uuid,
+    agent_user_id: Uuid,
 ) -> AppResult<bool> {
+    let linked_artifact = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM agent_artifacts aa
+               JOIN attachments a ON a.id = aa.attachment_id
+              WHERE aa.owner_id = $1
+                AND aa.event_id = $2
+                AND aa.attachment_id = $3
+                AND a.recalled_at IS NULL
+         )",
+    )
+    .bind(owner_id)
+    .bind(existing.id)
+    .bind(aid)
+    .fetch_one(&mut **tx)
+    .await?;
+    if linked_artifact {
+        return Ok(true);
+    }
+
     let aid_str = aid.to_string();
     let referenced = existing.artifacts_json.as_array().is_some_and(|arr| {
         arr.iter()
@@ -855,12 +878,16 @@ async fn attachment_already_in_event_in_tx(
     let owned_in_chat = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(
              SELECT 1 FROM attachments
-              WHERE id = $1 AND conv_id = $2 AND uploader_id = $3 AND recalled_at IS NULL
+              WHERE id = $1
+                AND conv_id = $2
+                AND uploader_id IN ($3, $4)
+                AND recalled_at IS NULL
          )",
     )
     .bind(aid)
     .bind(dm_id)
     .bind(owner_id)
+    .bind(agent_user_id)
     .fetch_one(&mut **tx)
     .await?;
     Ok(owned_in_chat)
@@ -930,6 +957,7 @@ async fn classify_missing_attachment_err_in_tx(
 /// 严格校验并原子转移本机刚上传的未引用附件到 `attachments`，保留原 UUID 以支持网络重试幂等识别；
 /// 任何跨机器、越权、不存在或已被别处绑定的附件均返回 400/409 并回滚事务，绝不静默丢弃或误删他人/他机文件。
 async fn transfer_harness_attachment_strict_in_tx(
+    st: &SharedState,
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     token_id: Uuid,
@@ -965,9 +993,39 @@ async fn transfer_harness_attachment_strict_in_tx(
     .execute(&mut **tx)
     .await?;
 
+    // 图片尺寸与缩略图检测（复用 Chat 原图处理逻辑；解码失败仅降级为无缩略图，不阻塞原件留存）。
+    let meta = if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        let disk_path = api::stored_file_path(&st.cfg.files_dir, &storage_path);
+        let mime2 = mime.clone();
+        tokio::task::spawn_blocking(move || {
+            let buf = std::fs::read(disk_path).ok()?;
+            crate::media::inspect_image(&mime2, &buf)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let (width, height) = meta
+        .as_ref()
+        .map(|m| (Some(m.width), Some(m.height)))
+        .unwrap_or((None, None));
+    let mut thumb_path = None;
+    if let Some(jpg) = meta.as_ref().and_then(|m| m.thumb_jpeg.as_ref()) {
+        let tp = format!("{storage_path}.thumb.jpg");
+        if tokio::fs::write(api::stored_file_path(&st.cfg.files_dir, &tp), jpg)
+            .await
+            .is_ok()
+        {
+            thumb_path = Some(tp);
+        }
+    }
+
     sqlx::query(
-        "INSERT INTO attachments (id, conv_id, uploader_id, file_name, mime, size, storage_path)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO attachments
+             (id, conv_id, uploader_id, file_name, mime, size, storage_path, width, height, thumb_path)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(aid)
     .bind(dm_id)
@@ -976,6 +1034,9 @@ async fn transfer_harness_attachment_strict_in_tx(
     .bind(&mime)
     .bind(size)
     .bind(&storage_path)
+    .bind(width)
+    .bind(height)
+    .bind(&thumb_path)
     .execute(&mut **tx)
     .await?;
 
@@ -987,24 +1048,93 @@ async fn transfer_harness_attachment_strict_in_tx(
     })
 }
 
-async fn transfer_optional_task_artifacts_in_tx(
+async fn event_summary_already_settled_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    existing: &EventRow,
+) -> AppResult<bool> {
+    if existing.reply_message_id.is_some() {
+        return Ok(true);
+    }
+    let Some(iid) = existing.input_id else {
+        return Ok(true);
+    };
+    let status = sqlx::query_scalar::<_, String>("SELECT status FROM agent_inputs WHERE id = $1")
+        .bind(iid)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(!matches!(status.as_deref(), Some("pending" | "claimed")))
+}
+
+async fn resolve_artifact_reply_target_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    existing: &EventRow,
+) -> AppResult<Option<Uuid>> {
+    if let Some(rm) = existing.reply_message_id {
+        return Ok(Some(rm));
+    }
+    if let Some(oid) = existing.operation_id {
+        if let Some(rm) = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT reply_message_id FROM agent_operations WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(oid)
+        .bind(owner_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        {
+            return Ok(Some(rm));
+        }
+    }
+    let task_rm = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT reply_message_id FROM agent_tasks WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(existing.task_id)
+    .bind(owner_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    Ok(task_rm)
+}
+
+async fn transfer_optional_task_artifact_in_tx(
+    st: &SharedState,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &ActivePaCtx,
+    task_id: Uuid,
+    operation_id: Option<Uuid>,
+    event_id: Option<Uuid>,
     attachment_id: Option<Uuid>,
-) -> AppResult<Value> {
+) -> AppResult<(Value, Option<TransferredAttachment>)> {
     let Some(aid) = attachment_id else {
-        return Ok(json!([]));
+        return Ok((json!([]), None));
     };
     let att = transfer_harness_attachment_strict_in_tx(
+        st,
         tx,
         ctx.owner_id,
         ctx.token_id,
         aid,
         ctx.dm_id,
-        ctx.owner_id,
+        ctx.agent_user_id,
     )
     .await?;
-    Ok(json!([att.to_artifact_json()]))
+    artifacts::insert_agent_artifact_in_tx(
+        tx,
+        ctx.owner_id,
+        ctx.dm_id,
+        task_id,
+        operation_id,
+        event_id,
+        att.id,
+        None,
+        "hook",
+        None,
+        None,
+    )
+    .await?;
+    let val = json!([att.to_artifact_json()]);
+    Ok((val, Some(att)))
 }
 
 // ---------- DB Query & Dedup/Merge Helpers ----------
@@ -1082,32 +1212,58 @@ async fn select_active_work_op_in_tx(
 /// - `allow_new_artifact = false`（同 `external_event_id` 重放）：仅放行无附件或已在当前事件内的同一 `attachment_id`，
 ///   其他附件严格按归属/冲突报 400/409 并回滚，绝不删除任何合法附件。
 /// - `allow_new_artifact = true`（不同 `event_id` 命中同 `native_dedup_key` 或已终态受控 op）：
-///   已在当前事件内的 `attachment_id` 幂等成功，新的有效本机附件严格转入并合并，保留双文件且只触发一次主汇报。
+///   已在当前事件内的 `attachment_id` 幂等成功，新的有效本机附件严格转入并写入 `agent_artifacts`；
+///   若该事件摘要已送达（迟到产物），直接在当前事务内以 `agent_user_id` 静默分条送达（不二次唤醒主模型、不二次提醒）。
 async fn merge_or_replay_event_in_tx(
+    st: &SharedState,
     tx: &mut Transaction<'_, Postgres>,
     existing: EventRow,
     ctx: &ActivePaCtx,
     ev: &PreparedHookEvent,
     attachment_id: Option<Uuid>,
     allow_new_artifact: bool,
-) -> AppResult<EventRow> {
+) -> AppResult<(EventRow, Vec<domain::Posted>)> {
+    let mut newly_added_artifact = false;
     let incoming_artifacts = match attachment_id {
         None => json!([]),
         Some(aid) => {
-            if attachment_already_in_event_in_tx(tx, &existing, aid, ctx.dm_id, ctx.owner_id)
-                .await?
+            if attachment_already_in_event_in_tx(
+                tx,
+                &existing,
+                aid,
+                ctx.dm_id,
+                ctx.owner_id,
+                ctx.agent_user_id,
+            )
+            .await?
             {
                 json!([])
             } else if allow_new_artifact {
                 let att = transfer_harness_attachment_strict_in_tx(
+                    st,
                     tx,
                     ctx.owner_id,
                     ctx.token_id,
                     aid,
                     ctx.dm_id,
-                    ctx.owner_id,
+                    ctx.agent_user_id,
                 )
                 .await?;
+                artifacts::insert_agent_artifact_in_tx(
+                    tx,
+                    ctx.owner_id,
+                    ctx.dm_id,
+                    existing.task_id,
+                    existing.operation_id,
+                    Some(existing.id),
+                    att.id,
+                    None,
+                    "hook",
+                    None,
+                    None,
+                )
+                .await?;
+                newly_added_artifact = true;
                 json!([att.to_artifact_json()])
             } else {
                 ensure_unreferenced_machine_attachment_in_tx(tx, ctx, aid).await?;
@@ -1117,10 +1273,10 @@ async fn merge_or_replay_event_in_tx(
     };
 
     if !allow_new_artifact {
-        return Ok(existing);
+        return Ok((existing, Vec::new()));
     }
 
-    merge_duplicate_event_enrichment_in_tx(
+    let merged = merge_duplicate_event_enrichment_in_tx(
         tx,
         existing,
         ev.event_kind,
@@ -1128,7 +1284,25 @@ async fn merge_or_replay_event_in_tx(
         &incoming_artifacts,
         &ev.payload,
     )
-    .await
+    .await?;
+
+    let mut late_posteds = Vec::new();
+    if newly_added_artifact && event_summary_already_settled_in_tx(tx, &merged).await? {
+        let reply_to = resolve_artifact_reply_target_in_tx(tx, ctx.owner_id, &merged).await?;
+        late_posteds = artifacts::deliver_pending_event_artifacts_in_tx(
+            tx,
+            ctx.owner_id,
+            ctx.dm_id,
+            ctx.agent_user_id,
+            merged.id,
+            reply_to,
+        )
+        .await?;
+    } else if newly_added_artifact {
+        artifacts::sync_event_artifacts_json_in_tx(tx, ctx.owner_id, merged.id).await?;
+    }
+
+    Ok((merged, late_posteds))
 }
 
 fn controlled_task_duplicate(
@@ -1150,13 +1324,14 @@ fn controlled_task_duplicate(
 /// 在选中 `active_op_id` 之前，按 `(host_id, external_event_id)` 与 `(task_id, native_dedup_key)`
 /// 统一完成事件重放与同回合多产物合并，确保旧轮/重放永不误关下一轮。
 async fn try_replay_or_merge_existing_event_in_tx(
+    st: &SharedState,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &ActivePaCtx,
     task_id: Uuid,
     ev: &PreparedHookEvent,
     attachment_id: Option<Uuid>,
     allow_dedup_enrichment: bool,
-) -> AppResult<Option<EventRow>> {
+) -> AppResult<Option<(EventRow, Vec<domain::Posted>)>> {
     if let Some(existing) =
         find_event_by_external_id_in_tx(tx, ctx.host_id, &ev.external_event_id).await?
     {
@@ -1168,12 +1343,14 @@ async fn try_replay_or_merge_existing_event_in_tx(
                 "该宿主事件标识已存在但任务/操作或内容不一致",
             ));
         }
-        let kept = merge_or_replay_event_in_tx(tx, existing, ctx, ev, attachment_id, false).await?;
-        return Ok(Some(kept));
+        let res =
+            merge_or_replay_event_in_tx(st, tx, existing, ctx, ev, attachment_id, false).await?;
+        return Ok(Some(res));
     }
     if let Some(ref dkey) = ev.native_dedup_key {
         if let Some(existing) = find_event_by_dedup_key_in_tx(tx, task_id, dkey).await? {
-            let merged = merge_or_replay_event_in_tx(
+            let res = merge_or_replay_event_in_tx(
+                st,
                 tx,
                 existing,
                 ctx,
@@ -1182,7 +1359,7 @@ async fn try_replay_or_merge_existing_event_in_tx(
                 allow_dedup_enrichment,
             )
             .await?;
-            return Ok(Some(merged));
+            return Ok(Some(res));
         }
     }
     Ok(None)
@@ -1316,9 +1493,16 @@ async fn handle_revoked_existing_task_notify(
     native_turn_id: Option<String>,
 ) -> AppResult<HarnessNotifyRouteOutcome> {
     // 停用/撤权前已登记的同一事件重放：严格校验附件并保持幂等，不重复写入旧频道。
-    if let Some(kept) =
-        try_replay_or_merge_existing_event_in_tx(&mut tx, ctx, task.id, ev, attachment_id, false)
-            .await?
+    if let Some((kept, _)) = try_replay_or_merge_existing_event_in_tx(
+        st,
+        &mut tx,
+        ctx,
+        task.id,
+        ev,
+        attachment_id,
+        false,
+    )
+    .await?
     {
         tx.commit().await?;
         return Ok(controlled_task_duplicate(
@@ -1367,7 +1551,11 @@ async fn handle_revoked_existing_task_notify(
             .await?;
             tx.commit().await?;
             if !ingested.duplicate {
-                api::notify(st, &[ctx.owner_id], "personal_agent");
+                if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, Some(op_id))
+                    .await
+                {
+                    api::notify(st, &[ctx.owner_id], "personal_agent");
+                }
                 dispatcher::notify_host_operation_settled(
                     st,
                     ctx.host_id,
@@ -1425,7 +1613,8 @@ async fn handle_existing_task_notify(
     backfill_task_native_project_in_tx(&mut tx, &ctx.snapshot, exec, &task, native).await?;
 
     // 先做事件级与原生回合/审批阶段幂等，必须在选择 active_op_id 之前完成，杜绝误关下一轮。
-    if let Some(merged) = try_replay_or_merge_existing_event_in_tx(
+    if let Some((merged, late_posteds)) = try_replay_or_merge_existing_event_in_tx(
+        st,
         &mut tx,
         ctx,
         task.id,
@@ -1436,6 +1625,16 @@ async fn handle_existing_task_notify(
     .await?
     {
         tx.commit().await?;
+        for p in &late_posteds {
+            crate::ws::broadcast_posted(st, ctx.dm_id, p).await;
+        }
+        if !late_posteds.is_empty() {
+            if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, merged.operation_id)
+                .await
+            {
+                api::notify(st, &[ctx.owner_id], "personal_agent");
+            }
+        }
         return Ok(controlled_task_duplicate(
             task.id,
             &ev,
@@ -1468,18 +1667,36 @@ async fn handle_existing_task_notify(
                     && matches!(ev.event_kind, "completed" | "failed" | "canceled") =>
             {
                 let existing_ev = find_terminal_event_for_op_in_tx(&mut tx, task.id, mid).await?;
-                let ev_id = if let Some(ex) = existing_ev {
-                    merge_or_replay_event_in_tx(&mut tx, ex, ctx, &ev, req.attachment_id, true)
-                        .await?
-                        .id
+                let (ev_id, late_posteds) = if let Some(ex) = existing_ev {
+                    let (merged, posteds) = merge_or_replay_event_in_tx(
+                        st,
+                        &mut tx,
+                        ex,
+                        ctx,
+                        &ev,
+                        req.attachment_id,
+                        true,
+                    )
+                    .await?;
+                    (merged.id, posteds)
                 } else {
                     if let Some(aid) = req.attachment_id {
                         ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
                         return Err(AppError::conflict("目标操作已终结且无对应事件可附加产物"));
                     }
-                    Uuid::nil()
+                    (Uuid::nil(), Vec::new())
                 };
                 tx.commit().await?;
+                for p in &late_posteds {
+                    crate::ws::broadcast_posted(st, ctx.dm_id, p).await;
+                }
+                if !late_posteds.is_empty() {
+                    if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, Some(mid))
+                        .await
+                    {
+                        api::notify(st, &[ctx.owner_id], "personal_agent");
+                    }
+                }
                 return Ok(controlled_task_duplicate(task.id, &ev, ev_id, Some(mid)));
             }
             Some((status, receipt_at))
@@ -1493,7 +1710,16 @@ async fn handle_existing_task_notify(
         select_active_work_op_in_tx(&mut tx, task.id, ctx.owner_id).await?
     };
 
-    let artifacts = transfer_optional_task_artifacts_in_tx(&mut tx, ctx, req.attachment_id).await?;
+    let (artifacts, _) = transfer_optional_task_artifact_in_tx(
+        st,
+        &mut tx,
+        ctx,
+        task.id,
+        active_op_id,
+        None,
+        req.attachment_id,
+    )
+    .await?;
     let (ingested, should_wake) = ingest_host_task_event_in_tx(
         st,
         &mut tx,
@@ -1520,9 +1746,39 @@ async fn handle_existing_task_notify(
     )
     .await?;
 
+    // 不触发主模型汇报的事件（例如 progress）：立即把本次产物静默发成标准聊天附件消息，防止孤立。
+    let immediate_art_posteds = if !ingested.duplicate && ingested.enqueued_input_id.is_none() {
+        let reply_to = ingested.task.reply_message_id;
+        artifacts::deliver_pending_event_artifacts_in_tx(
+            &mut tx,
+            ctx.owner_id,
+            ctx.dm_id,
+            ctx.agent_user_id,
+            ingested.event.id,
+            reply_to,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
     tx.commit().await?;
+    for p in &immediate_art_posteds {
+        crate::ws::broadcast_posted(st, ctx.dm_id, p).await;
+    }
     if !ingested.duplicate {
-        api::notify(st, &[ctx.owner_id], "personal_agent");
+        let emitted = if matches!(
+            ingested.event.kind.as_str(),
+            "completed" | "failed" | "canceled" | "waiting"
+        ) || !immediate_art_posteds.is_empty()
+        {
+            detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, active_op_id).await
+        } else {
+            false
+        };
+        if !emitted {
+            api::notify(st, &[ctx.owner_id], "personal_agent");
+        }
     }
     if should_wake {
         st.pa_dispatch_wake.notify_one();
@@ -1601,8 +1857,8 @@ async fn handle_new_manual_task_notify(
                 "该宿主事件标识已存在但任务/操作或内容不一致",
             ));
         }
-        let kept =
-            merge_or_replay_event_in_tx(&mut tx, existing, ctx, &ev, req.attachment_id, false)
+        let (kept, _) =
+            merge_or_replay_event_in_tx(st, &mut tx, existing, ctx, &ev, req.attachment_id, false)
                 .await?;
         tx.commit().await?;
         return Ok(controlled_task_duplicate(
@@ -1613,7 +1869,25 @@ async fn handle_new_manual_task_notify(
         ));
     }
 
-    let artifacts = transfer_optional_task_artifacts_in_tx(&mut tx, ctx, req.attachment_id).await?;
+    let transferred_att = match req.attachment_id {
+        Some(aid) => Some(
+            transfer_harness_attachment_strict_in_tx(
+                st,
+                &mut tx,
+                ctx.owner_id,
+                ctx.token_id,
+                aid,
+                ctx.dm_id,
+                ctx.agent_user_id,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let artifacts = match &transferred_att {
+        Some(att) => json!([att.to_artifact_json()]),
+        None => json!([]),
+    };
 
     let task_id = Uuid::new_v4();
     let initial_status = if ev.event_kind == "progress" {
@@ -1721,7 +1995,7 @@ async fn handle_new_manual_task_notify(
     .execute(&mut *tx)
     .await?;
 
-    if matches!(ev.event_kind, "completed" | "failed" | "waiting") {
+    let enqueued_input = if matches!(ev.event_kind, "completed" | "failed" | "waiting") {
         let seq = input::next_input_seq(&mut tx, ctx.owner_id).await?;
         let new_input_id = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO agent_inputs
@@ -1740,9 +2014,46 @@ async fn handle_new_manual_task_notify(
             .bind(new_input_id)
             .execute(&mut *tx)
             .await?;
+        Some(new_input_id)
+    } else {
+        None
+    };
+
+    let mut immediate_art_posteds = Vec::new();
+    if let Some(ref att) = transferred_att {
+        artifacts::insert_agent_artifact_in_tx(
+            &mut tx,
+            ctx.owner_id,
+            ctx.dm_id,
+            task_id,
+            None,
+            Some(event_row_id),
+            att.id,
+            None,
+            "hook",
+            None,
+            None,
+        )
+        .await?;
+        if enqueued_input.is_none() {
+            immediate_art_posteds = artifacts::deliver_pending_event_artifacts_in_tx(
+                &mut tx,
+                ctx.owner_id,
+                ctx.dm_id,
+                ctx.agent_user_id,
+                event_row_id,
+                None,
+            )
+            .await?;
+        } else {
+            artifacts::sync_event_artifacts_json_in_tx(&mut tx, ctx.owner_id, event_row_id).await?;
+        }
     }
 
     tx.commit().await?;
+    for p in &immediate_art_posteds {
+        crate::ws::broadcast_posted(st, ctx.dm_id, p).await;
+    }
     api::notify(st, &[ctx.owner_id], "personal_agent");
 
     Ok(HarnessNotifyRouteOutcome::ControlledTask {
@@ -1859,6 +2170,7 @@ async fn handle_source_only_notice_notify(
     let transferred_att = match req.attachment_id {
         Some(aid) => Some(
             transfer_harness_attachment_strict_in_tx(
+                st,
                 &mut tx,
                 ctx.owner_id,
                 ctx.token_id,

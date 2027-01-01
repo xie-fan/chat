@@ -3356,3 +3356,404 @@ async fn personal_agent_t11a2_attachment_ownership_raw_text_and_no_24h_expiry() 
         "approval with explicit expired expires_at must not remind"
     );
 }
+
+/// Antigravity 真实 Sidecar 实发指令（含 [Chat Attachments]）留痕、短 Hook 原文逐字保留、
+/// 同回合先图后文档（含摘要已送达后的迟到第 2 产物）静默分条送达、零二次唤醒、重试幂等、
+/// 防止 sweep_unattached_attachments 误清与跨用户附件隔离。
+#[tokio::test]
+async fn personal_agent_antigravity_delivered_instruction_short_hook_and_late_artifacts() {
+    // 最小有效 1x1 PNG，验证真实原图尺寸解析与标准附件留存。
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let fx = AntigravityE2EFixture::new("t11b_ag").await;
+    let bob = register(&fx.base, &format!("ag_bob_{}", uniq())).await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    fx.fake_api.set_metadata(
+        "conv-ag-t11b",
+        json!({
+            "conversationId": "conv-ag-t11b",
+            "projectId": "ag-proj-t11b",
+            "workspacePaths": [&repo_str]
+        }),
+    );
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &json!({
+            "id": "proj-ag-t11b",
+            "name": "ChatAG",
+            "directories": [&repo_str],
+            "native_harness": "antigravity",
+            "native_project_id": "ag-proj-t11b",
+            "preferred_harness": "antigravity",
+            "source": "manual"
+        })
+        .to_string(),
+        "--install-antigravity-sidecar",
+    ])
+    .await;
+
+    let mut host = fx.start_host();
+    fx.wait_host_ready().await;
+    let mut sidecar = fx.start_sidecar();
+    fx.wait_sidecar_state(true, true).await;
+
+    // 1. 先通过受控 Hook 建立 Antigravity 桌面根会话绑定，同时验证短 Hook 原文逐字保留。
+    let short_verbatim = "  短 Hook 原文\r\n第二行  ";
+    let (c, h_init) = fx
+        .post_hook(json!({
+            "project": "ChatAG",
+            "title": "初始化桌面会话",
+            "content": short_verbatim,
+            "harness": "Antigravity",
+            "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-ag-t11b",
+                "conversation_id": "conv-ag-t11b",
+                "project_id": "ag-proj-t11b",
+                "workspace_paths": [&repo_str],
+                "turn_id": "ag-init-t1",
+                "event_id": "ag-init-e1",
+                "full_text": short_verbatim
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h_init}");
+    let task_id = Uuid::parse_str(h_init["task_id"].as_str().unwrap()).unwrap();
+    let j_init = fx.claim_next().await;
+    let f_init = fx.finish_turn(&j_init, "已收到初始化回报").await;
+    let init_reply_id = f_init["reply_message_id"].as_str().unwrap().to_string();
+
+    let (c, d_init) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{init_reply_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_init}");
+    assert_eq!(d_init["event"]["content"].as_str().unwrap(), short_verbatim);
+    assert_eq!(d_init["target"]["native_session_id"], "conv-ag-t11b");
+
+    // 2. 向 Antigravity 续发带原图的原样指令：验证 Sidecar 的 res.delivered_instruction（含 [Chat Attachments]）
+    //    完整留痕并仅在主人详情中可见，普通消息不泄漏宿主机本地路径。
+    let form_up = reqwest::multipart::Form::new()
+        .text("conversation_id", fx.alice_dm.clone())
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(TINY_PNG.to_vec())
+                .file_name("ui.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let up_img: Value = http()
+        .post(format!("{}/v1/files", fx.base))
+        .header("authorization", authz(&fx.alice.access))
+        .multipart(form_up)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ui_att_id = up_img["id"].as_str().unwrap().to_string();
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let src_m = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "请对照截图修改", "attachment_id": &ui_att_id }),
+    )
+    .await;
+    let src_m_id = src_m["id"].as_str().unwrap().to_string();
+    let j_app = fx.claim_next().await;
+    let in_app = j_app["lease"]["input_id"].as_str().unwrap();
+    let tok_app = j_app["lease"]["token"].as_str().unwrap();
+    let op_app = Uuid::new_v4();
+    let ag_instr = "  请按原图调整布局\r\n保留尾部空格  ";
+    let (c, reg_app) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_app),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_app}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": task_id,
+            "op_id": op_app,
+            "source_message_id": &src_m_id,
+            "instruction": ag_instr,
+            "attachment_ids": [&ui_att_id],
+            "verbatim": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg_app}");
+    let f_app = fx.finish_turn(&j_app, "已排入 Antigravity 执行").await;
+    let app_reply_id = f_app["reply_message_id"].as_str().unwrap().to_string();
+
+    // 等待 Sidecar 投递完成并回传 dispatched 事件（带 delivered_instruction）。
+    let mut got_delivered = None;
+    for _ in 0..200 {
+        let (c, d) = api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::GET,
+            &format!("/v1/personal-agent/messages/{app_reply_id}/detail"),
+            None,
+        )
+        .await;
+        if c == 200 {
+            if let Some(di) = d["operation"]["delivered_instruction"].as_str() {
+                got_delivered = Some((di.to_string(), d));
+                break;
+            }
+        }
+        tokio::time::sleep(Dur::from_millis(50)).await;
+    }
+    let (delivered_str, d_app) =
+        got_delivered.expect("Antigravity dispatched event must record delivered_instruction");
+    assert!(delivered_str.starts_with(ag_instr));
+    assert!(delivered_str.contains("\n\n[Chat Attachments]\n- ui.png (image/png): "));
+    assert_eq!(
+        d_app["operation"]["delivered_attachments"][0]["delivery"],
+        "prompt_attachment_block"
+    );
+    // 核对 fake agentapi 实收参数与 detail 中 delivered_instruction 逐字一致。
+    let calls = fx.fake_api.send_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].last().unwrap(), &delivered_str);
+
+    // 3. 同一原生回合先图后文档（含第 2 产物在摘要已送达后以不同 event_id 迟到补上）：
+    let upload_hook_file = |name: &'static str, mime: &'static str, bytes: Vec<u8>| {
+        let base = fx.base.clone();
+        let tok = fx.machine_token.clone();
+        async move {
+            let form = reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes)
+                    .file_name(name)
+                    .mime_str(mime)
+                    .unwrap(),
+            );
+            let r: Value = http()
+                .post(format!("{base}/v1/harness/client/files"))
+                .header("authorization", authz(&tok))
+                .multipart(form)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            r["id"].as_str().unwrap().to_string()
+        }
+    };
+
+    let shot1_id = upload_hook_file("result_shot.png", "image/png", TINY_PNG.to_vec()).await;
+    let pdf_bytes = b"%PDF-1.4\nfinal report payload\n".to_vec();
+    let doc2_id = upload_hook_file("report.pdf", "application/pdf", pdf_bytes.clone()).await;
+
+    // Hook #1（截图）到达，入队 device_event。
+    let (c, hk1) = fx
+        .post_hook(json!({
+            "project": "ChatAG",
+            "title": "本轮修改完成",
+            "content": "截图与报告已生成",
+            "harness": "Antigravity",
+            "kind": "done",
+            "attachment_id": &shot1_id,
+            "native": {
+                "root_conversation_id": "conv-ag-t11b",
+                "conversation_id": "conv-ag-t11b",
+                "project_id": "ag-proj-t11b",
+                "workspace_paths": [&repo_str],
+                "turn_id": "late-t1",
+                "event_id": "ev-late-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{hk1}");
+
+    // 在摘要未发前运行 sweep_unattached_attachments(0s)：不得误清挂起产物！
+    let swept = chat_server::domain::sweep_unattached_attachments(
+        &fx.st.pool,
+        &fx.st.cfg.files_dir,
+        Dur::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        swept, 0,
+        "pending agent_artifacts must be protected from unattached sweep"
+    );
+
+    // Go agentd 领出 device_event，且在 finish 前即可通过内部附件接口读取原图。
+    let j_done = fx.claim_next().await;
+    let done_in = j_done["lease"]["input_id"].as_str().unwrap();
+    let done_tok = j_done["lease"]["token"].as_str().unwrap();
+    let dl_internal = http()
+        .get(format!(
+            "{}/internal/agent/inputs/{done_in}/attachments/{shot1_id}",
+            fx.internal
+        ))
+        .header("authorization", authz(TEST_SERVICE_TOKEN))
+        .header(chat_server::personal_agent::LEASE_TOKEN_HEADER, done_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_internal.status().as_u16(), 200);
+    assert_eq!(dl_internal.bytes().await.unwrap().as_ref(), TINY_PNG);
+
+    // finish_turn 写出摘要后，第 1 份产物截图自动紧随其后静默发成标准图片消息。
+    let f_done = fx.finish_turn(&j_done, "本轮已完成，附结果截图").await;
+    let summary_msg_id = f_done["reply_message_id"].as_str().unwrap().to_string();
+
+    // Hook #2（PDF 报告）在摘要已送达后以不同 event_id 迟到补上（同 turn_id）：
+    // 自动静默发成标准文件消息，不二次唤醒主模型；重试不重复发送。
+    let hk2_body = json!({
+        "project": "ChatAG",
+        "title": "本轮修改完成",
+        "content": "截图与报告已生成",
+        "harness": "Antigravity",
+        "kind": "done",
+        "attachment_id": &doc2_id,
+        "native": {
+            "root_conversation_id": "conv-ag-t11b",
+            "conversation_id": "conv-ag-t11b",
+            "project_id": "ag-proj-t11b",
+            "workspace_paths": [&repo_str],
+            "turn_id": "late-t1",
+            "event_id": "ev-late-2"
+        }
+    });
+    let (c, hk2) = fx.post_hook(hk2_body.clone()).await;
+    assert_eq!(c, 200, "{hk2}");
+    assert_eq!(hk2["duplicate"], true);
+    // 重试 Hook #2：幂等，不重复发消息。
+    let (c, hk2_retry) = fx.post_hook(hk2_body).await;
+    assert_eq!(c, 200, "{hk2_retry}");
+    assert_eq!(hk2_retry["duplicate"], true);
+
+    // 确认没有二次唤醒主模型（队列为空）。
+    assert!(
+        fx.try_claim_once().await.is_none(),
+        "late artifact must not trigger a second model wakeup"
+    );
+
+    // 检查私聊消息：摘要 + 截图消息(image, silent) + 报告消息(file, silent)，各自仅 1 条。
+    let (c, dm_hist) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/conversations/{}/messages?limit=30", fx.alice_dm),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200);
+    let msgs = dm_hist["messages"].as_array().unwrap();
+    let shot_msgs: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| m["attachment"]["id"].as_str() == Some(shot1_id.as_str()))
+        .collect();
+    let doc_msgs: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| m["attachment"]["id"].as_str() == Some(doc2_id.as_str()))
+        .collect();
+    assert_eq!(shot_msgs.len(), 1, "shot1 must be delivered exactly once");
+    assert_eq!(
+        doc_msgs.len(),
+        1,
+        "late doc2 must be delivered exactly once"
+    );
+    assert_eq!(shot_msgs[0]["kind"], "image");
+    assert_eq!(shot_msgs[0]["notify_silent"], true);
+    assert_eq!(shot_msgs[0]["reply_to_id"], summary_msg_id);
+    assert_eq!(shot_msgs[0]["attachment"]["width"], 1);
+    assert_eq!(shot_msgs[0]["attachment"]["height"], 1);
+    assert_eq!(doc_msgs[0]["kind"], "file");
+    assert_eq!(doc_msgs[0]["notify_silent"], true);
+    assert_eq!(doc_msgs[0]["reply_to_id"], summary_msg_id);
+
+    // 摘要消息和任意产物消息展开详情都能看到双产物，并可按产物消息反查原任务。
+    let doc_msg_id = doc_msgs[0]["id"].as_str().unwrap();
+    let (c, d_doc) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{doc_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_doc}");
+    assert_eq!(d_doc["link_source"], "artifact_message");
+    assert_eq!(d_doc["task_id"], task_id.to_string());
+    assert_eq!(d_doc["artifacts"].as_array().unwrap().len(), 2);
+
+    let (c, by_art_msg) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks?message_id={doc_msg_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(by_art_msg[0]["id"], task_id.to_string());
+
+    // 主人可下载两份标准原件，跨用户 Bob 404，sweep_unattached_attachments 不会误删。
+    let dl_alice_shot = http()
+        .get(format!("{}/v1/files/{shot1_id}", fx.base))
+        .header("authorization", authz(&fx.alice.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_alice_shot.status().as_u16(), 200);
+    assert_eq!(dl_alice_shot.bytes().await.unwrap().as_ref(), TINY_PNG);
+
+    let dl_alice_doc = http()
+        .get(format!("{}/v1/files/{doc2_id}", fx.base))
+        .header("authorization", authz(&fx.alice.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_alice_doc.status().as_u16(), 200);
+    assert_eq!(
+        dl_alice_doc.bytes().await.unwrap().as_ref(),
+        pdf_bytes.as_slice()
+    );
+
+    let dl_bob = http()
+        .get(format!("{}/v1/files/{doc2_id}", fx.base))
+        .header("authorization", authz(&bob.access))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_bob.status().as_u16(), 404);
+
+    assert_eq!(
+        chat_server::domain::sweep_unattached_attachments(
+            &fx.st.pool,
+            &fx.st.cfg.files_dir,
+            Dur::ZERO,
+        )
+        .await
+        .unwrap(),
+        0
+    );
+
+    sidecar.stop();
+    host.stop();
+}

@@ -39,6 +39,7 @@ pub const PA_RPC_METHODS: &[&str] = &[
     "pa_op_status",
     "pa_op_cancel",
     "pa_op_verify_write",
+    "pa_upload_artifact",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,6 +408,7 @@ impl HostRuntime {
             "pa_op_status" => self.handle_pa_op_status(ctx, params).await,
             "pa_op_cancel" => self.handle_pa_op_cancel(ctx, params).await,
             "pa_op_verify_write" => self.handle_pa_op_verify_write(ctx, params).await,
+            "pa_upload_artifact" => self.handle_pa_upload_artifact(ctx, params).await,
             other => Err(format!("不支持的个人 Agent RPC 方法：{other}")),
         }
     }
@@ -421,6 +423,180 @@ impl HostRuntime {
             scrub_host_env: true,
             blocked_dirs: vec![blocked_dir],
         }
+    }
+
+    async fn handle_pa_upload_artifact(
+        &self,
+        ctx: VerifiedPaRpcContext,
+        params: Value,
+    ) -> Result<Value, String> {
+        let task_id = params
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| Uuid::parse_str(s).is_ok())
+            .ok_or_else(|| "invalid_params: 缺少有效的 task_id".to_string())?
+            .to_string();
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .ok_or_else(|| "invalid_params: 缺少有效的文件路径".to_string())?
+            .to_string();
+        let operation_id = params
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if Uuid::parse_str(s).is_ok() {
+                    Ok(s.to_string())
+                } else {
+                    Err("invalid_params: operation_id 格式无效".to_string())
+                }
+            })
+            .transpose()?;
+        let event_id = params
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if Uuid::parse_str(s).is_ok() {
+                    Ok(s.to_string())
+                } else {
+                    Err("invalid_params: event_id 格式无效".to_string())
+                }
+            })
+            .transpose()?;
+        let client_upload_id = params
+            .get("client_upload_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| Uuid::parse_str(s).is_ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let source = match params
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("on_demand")
+        {
+            "on_demand" => "on_demand",
+            "host_upload" => "host_upload",
+            _ => return Err("invalid_params: 不支持的产物来源标记".into()),
+        };
+        let deliver_message = params
+            .get("deliver_message")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let caption = params
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let settings = self.store.personal_agent_settings(&ctx.scope)?;
+        if !settings.local_tools_enabled {
+            return Err(
+                "local_tools_disabled: 本机未开启「允许个人 Agent 控制本机」，无法读取本机产物文件"
+                    .into(),
+            );
+        }
+        if let Err((code, msg)) = settings.check_tool_approval("read_file") {
+            return Err(format!("{code}: {msg}"));
+        }
+
+        let auth_roots = settings.authorized_roots();
+        if auth_roots.is_empty() {
+            return Err(
+                "no_authorized_directories: 本机尚未配置已授权目录，无法读取产物文件".into(),
+            );
+        }
+        let policy = self.build_local_tool_policy(&settings);
+
+        let expanded = crate::pa_attachments::resolve_harness_work_dir(&raw_path);
+        let canon = expanded
+            .canonicalize()
+            .map_err(|_| "artifact_not_found: 目标产物文件不存在或无法访问".to_string())?;
+        if !canon.is_file() {
+            return Err("artifact_not_file: 目标路径不是普通文件".into());
+        }
+        if tools::is_blocked_path(&canon, &policy) {
+            return Err("sensitive_path: 目标路径属于敏感目录或凭证文件，拒绝上传".into());
+        }
+        if !crate::personal_agent::is_within_roots(&canon, &auth_roots) {
+            return Err(
+                "path_outside_authorized_dirs: 目标文件不在本机已授权目录范围内，拒绝上传".into(),
+            );
+        }
+
+        // Enforce bound task directory scope whenever the server provides expected task roots.
+        let mut expected_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(wd) = params
+            .get("expected_work_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(c) = crate::pa_attachments::resolve_harness_work_dir(wd).canonicalize() {
+                if c.is_dir() {
+                    expected_dirs.push(c);
+                }
+            } else {
+                return Err(
+                    "path_outside_task_scope: 已绑定任务的工作目录不存在，无法核对产物归属".into(),
+                );
+            }
+        }
+        if let Some(arr) = params
+            .get("expected_project_dirs")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(d) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(c) = crate::pa_attachments::resolve_harness_work_dir(d).canonicalize()
+                    {
+                        if c.is_dir() && !expected_dirs.contains(&c) {
+                            expected_dirs.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        if !expected_dirs.is_empty()
+            && !crate::personal_agent::is_within_roots(&canon, &expected_dirs)
+        {
+            return Err(
+                "path_outside_task_scope: 目标文件不在该已绑定任务的工作目录范围内，拒绝上传"
+                    .into(),
+            );
+        }
+
+        let host_token = self
+            .current_auth()
+            .and_then(|a| a.host_token)
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "host_not_paired: 宿主机缺少有效配对凭据".to_string())?;
+
+        crate::pa_attachments::upload_task_artifact(
+            crate::pa_attachments::UploadTaskArtifactParams {
+                server_url: &ctx.scope.server_url,
+                host_token: &host_token,
+                task_id: &task_id,
+                operation_id: operation_id.as_deref(),
+                event_id: event_id.as_deref(),
+                client_upload_id: &client_upload_id,
+                source,
+                deliver_message,
+                caption: caption.as_deref(),
+                canonical_file_path: &canon,
+            },
+        )
+        .await
+        .map_err(|(code, msg)| format!("{code}: {msg}"))
     }
 
     async fn handle_pa_op_verify_write(

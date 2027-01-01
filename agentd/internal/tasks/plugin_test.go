@@ -296,8 +296,8 @@ func TestTaskPluginToolsReplayConflictAndDeviceEventIsolation(t *testing.T) {
 			}
 		}
 	}
-	if len(byName) != 7 {
-		t.Fatalf("expected 7 task tools, got %v", byName)
+	if len(byName) != 8 {
+		t.Fatalf("expected 8 task tools, got %v", byName)
 	}
 
 	userCtx := chattools.WithTurnScope(t.Context(), &chattools.TurnScope{
@@ -368,6 +368,7 @@ func TestTaskPluginToolsReplayConflictAndDeviceEventIsolation(t *testing.T) {
 		{ToolAppendDeviceTask, `{"task_id":"` + taskID + `","instruction":"hijack"}`},
 		{ToolDeviceLocalTool, `{"host_id":"` + hostID + `","tool":"list_dir","path":"C:\\work\\explicit"}`},
 		{ToolCancelDeviceTask, `{"task_id":"` + taskID + `"}`},
+		{ToolFetchTaskArtifact, `{"task_id":"` + taskID + `","path":"C:\\work\\explicit\\report.pdf"}`},
 	} {
 		out, err := plugin.Tools[byName[writeTool.name]].Execute(evCtx, json.RawMessage(writeTool.args))
 		if err != nil || !strings.Contains(out.Content, "拒绝操作") {
@@ -801,5 +802,138 @@ func TestDeviceLocalToolListDirLimits(t *testing.T) {
 	}
 	if res, err := plugin.Tools[byName[ToolDeviceLocalTool]].Execute(ctx, json.RawMessage(`{"host_id":"`+validHostID+`","tool":"list_dir","path":"/tmp","max_entries":301}`)); err == nil && !strings.Contains(res.Content, "1..300") {
 		t.Fatalf("max_entries=301 should reject with 1..300 message, got (%+v, %v)", res, err)
+	}
+}
+
+func TestFetchTaskArtifactToolAndArtifactFormatting(t *testing.T) {
+	const (
+		svcToken = "service-token-for-artifact-fetch-test-123456"
+		inputID  = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		leaseTok = "pat_artifact_lease"
+		taskID   = "11111111-1111-1111-1111-111111111111"
+		artID    = "22222222-2222-2222-2222-222222222222"
+		attID    = "33333333-3333-3333-3333-333333333333"
+		msgID    = "44444444-4444-4444-4444-444444444444"
+	)
+
+	var (
+		mu      sync.Mutex
+		calls   int
+		lastReq chatapi.FetchTaskArtifactReq
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/{tid}/artifacts/fetch", func(w http.ResponseWriter, r *http.Request) {
+		var req chatapi.FetchTaskArtifactReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		calls++
+		cur := calls
+		lastReq = req
+		mu.Unlock()
+		if strings.Contains(req.Path, "denied") {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":  "local_tools_disabled",
+				"error": "目标设备未开启直接工具",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(chatapi.HostArtifactUploadResp{
+			ArtifactID:   artID,
+			AttachmentID: attID,
+			MessageID:    new(msgID),
+			TaskID:       taskID,
+			FileName:     "release-report.pdf",
+			MIME:         "application/pdf",
+			Size:         4096,
+			Source:       "on_demand",
+			SourcePath:   new(req.Path),
+			Replayed:     cur > 1,
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := chatapi.NewClient(srv.URL, svcToken, 5*time.Second, nil)
+	plugin := NewTaskPlugin(client, nil)
+	var toolIdx int
+	for i, tl := range plugin.Tools {
+		if tl.Definition().Name == ToolFetchTaskArtifact {
+			toolIdx = i
+			break
+		}
+	}
+	fetchTool := plugin.Tools[toolIdx]
+
+	userCtx := chattools.WithTurnScope(t.Context(), &chattools.TurnScope{
+		InputID:    inputID,
+		LeaseToken: leaseTok,
+		SourceKind: "message",
+	})
+
+	// 1. Success + deterministic client_upload_id across retries.
+	args := json.RawMessage(`{"task_id":"` + taskID + `","path":"C:\\work\\repo\\dist\\release-report.pdf"}`)
+	out1, err := fetchTool.Execute(userCtx, args)
+	if err != nil || !strings.Contains(out1.Content, attID) || !strings.Contains(out1.Content, msgID) {
+		t.Fatalf("first fetch = (%+v, %v)", out1, err)
+	}
+	mu.Lock()
+	firstUploadID := lastReq.ClientUploadID
+	mu.Unlock()
+	if firstUploadID == "" || firstUploadID != DeriveArtifactUploadID(inputID, taskID, `C:\work\repo\dist\release-report.pdf`) {
+		t.Fatalf("unexpected client_upload_id %q", firstUploadID)
+	}
+
+	out2, err := fetchTool.Execute(userCtx, args)
+	if err != nil || !strings.Contains(out2.Content, "幂等重放") {
+		t.Fatalf("second fetch replay = (%+v, %v)", out2, err)
+	}
+	mu.Lock()
+	secondUploadID := lastReq.ClientUploadID
+	mu.Unlock()
+	if secondUploadID != firstUploadID {
+		t.Fatalf("client_upload_id must be deterministic across retries: %q vs %q", firstUploadID, secondUploadID)
+	}
+
+	// 2. 403 capability denial surfaces clear user-facing limitation feedback.
+	deniedOut, err := fetchTool.Execute(userCtx, json.RawMessage(`{"task_id":"`+taskID+`","path":"C:\\work\\repo\\denied.bin"}`))
+	if err != nil || !strings.Contains(deniedOut.Content, "local_tools_disabled") {
+		t.Fatalf("denied fetch = (%+v, %v)", deniedOut, err)
+	}
+
+	// 3. formatTaskDetail exposes verified task artifacts so the model can locate existing files.
+	detail := formatTaskDetail(chatapi.TaskView{
+		ID:             taskID,
+		Title:          "Build release",
+		Status:         "completed",
+		HostID:         "host-1",
+		HostName:       "DevPC",
+		HostOnline:     true,
+		TaskKind:       "harness",
+		Executor:       "codex",
+		WorkDir:        "C:/work/repo",
+		ApprovalPolicy: "owner",
+		Artifacts: []chatapi.TaskArtifactView{
+			{
+				ArtifactID:   artID,
+				AttachmentID: attID,
+				MessageID:    new(msgID),
+				TaskID:       taskID,
+				Source:       "on_demand",
+				SourcePath:   new("C:/work/repo/dist/release-report.pdf"),
+				Available:    true,
+				FileName:     new("release-report.pdf"),
+				MIME:         new("application/pdf"),
+				Size:         new(int64(4096)),
+			},
+		},
+	})
+	for _, want := range []string{"artifacts (1):", "attachment_id=" + attID, "message_id=" + msgID, "release-report.pdf"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("formatTaskDetail missing %q in:\n%s", want, detail)
+		}
 	}
 }

@@ -2708,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67]
+        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68]
     );
 
     // 1) 空库直接使用候选版本迁移。
@@ -2965,6 +2965,56 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
         vec![
             "idx_agent_events_deferred_reminder".to_string(),
             "uq_agent_events_task_native_dedup".to_string(),
+        ]
+    );
+
+    // 0068：agent_operations 具备实发指令与附件留痕列，agent_artifacts 具备唯一与检索索引。
+    let mig68_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns
+          WHERE table_schema = current_schema()
+            AND table_name = 'agent_operations'
+            AND column_name IN (
+                'delivered_instruction',
+                'delivered_instruction_truncated',
+                'delivered_attachments_json'
+            )
+          ORDER BY column_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig68_cols,
+        vec![
+            "delivered_attachments_json".to_string(),
+            "delivered_instruction".to_string(),
+            "delivered_instruction_truncated".to_string(),
+        ]
+    );
+    let mig68_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes
+          WHERE schemaname = current_schema()
+            AND tablename = 'agent_artifacts'
+            AND indexname IN (
+                'uq_agent_artifacts_attachment',
+                'uq_agent_artifacts_message',
+                'idx_agent_artifacts_task_created',
+                'idx_agent_artifacts_event_created',
+                'idx_agent_artifacts_owner_pending'
+            )
+          ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig68_indexes,
+        vec![
+            "idx_agent_artifacts_event_created".to_string(),
+            "idx_agent_artifacts_owner_pending".to_string(),
+            "idx_agent_artifacts_task_created".to_string(),
+            "uq_agent_artifacts_attachment".to_string(),
+            "uq_agent_artifacts_message".to_string(),
         ]
     );
 

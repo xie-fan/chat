@@ -375,6 +375,15 @@ func (c *Client) GetTask(ctx context.Context, inputID, leaseToken, taskID string
 	return resp, err
 }
 
+// FetchTaskArtifact calls POST /internal/agent/inputs/{input_id}/tasks/{task_id}/artifacts/fetch
+// to request an authorized host to upload a verified local artifact file for the bound task.
+func (c *Client) FetchTaskArtifact(ctx context.Context, inputID, leaseToken, taskID string, req FetchTaskArtifactReq) (HostArtifactUploadResp, error) {
+	var resp HostArtifactUploadResp
+	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/tasks/" + url.PathEscape(taskID) + "/artifacts/fetch"
+	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, req, &resp)
+	return resp, err
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {

@@ -251,8 +251,28 @@ pub(crate) fn map_host_rpc_error(raw: &str) -> AppError {
             "path_outside_authorized_dirs",
             message,
         ),
+        "path_outside_task_scope" => {
+            AppError::coded(StatusCode::FORBIDDEN, "path_outside_task_scope", message)
+        }
         "sensitive_path" => AppError::coded(StatusCode::FORBIDDEN, "sensitive_path", message),
         "approval_required" => AppError::coded(StatusCode::FORBIDDEN, "approval_required", message),
+        "host_not_paired" => AppError::coded(StatusCode::FORBIDDEN, "host_not_paired", message),
+        "artifact_forbidden" => {
+            AppError::coded(StatusCode::FORBIDDEN, "artifact_forbidden", message)
+        }
+        "artifact_not_found" => {
+            AppError::coded(StatusCode::NOT_FOUND, "artifact_not_found", message)
+        }
+        "artifact_not_file" => {
+            AppError::coded(StatusCode::BAD_REQUEST, "artifact_not_file", message)
+        }
+        "artifact_empty" => AppError::coded(StatusCode::BAD_REQUEST, "artifact_empty", message),
+        "artifact_too_large" | "quota_or_size_exceeded" => AppError::coded(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "quota_or_size_exceeded",
+            message,
+        ),
+        "artifact_conflict" => AppError::coded(StatusCode::CONFLICT, "artifact_conflict", message),
         "stale_grants_cache" => {
             AppError::coded(StatusCode::CONFLICT, "stale_grants_cache", message)
         }
@@ -264,7 +284,7 @@ pub(crate) fn map_host_rpc_error(raw: &str) -> AppError {
     }
 }
 
-async fn invoke_personal_agent_rpc<F>(
+pub(crate) async fn invoke_personal_agent_rpc<F>(
     st: &SharedState,
     owner_id: Uuid,
     host_id: Uuid,

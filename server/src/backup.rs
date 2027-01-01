@@ -75,6 +75,7 @@ const ADDITIVE_RESTORE_TABLES: &[(&str, i64)] = &[
     ("agent_tasks", 64),
     ("agent_operations", 64),
     ("agent_events", 64),
+    ("agent_artifacts", 68),
 ];
 
 /// 备份/恢复过程中 FILES_DIR 里需要排除的顶层前缀

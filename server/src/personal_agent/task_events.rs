@@ -2,12 +2,16 @@
 //! 事务内按 `(host_id, external_event_id)` 去重、防串操作、终态不回退、
 //! 绑定不可重指向的原生主会话 ID，并在需要主动汇报时同事务登记 `device_event` 待处理输入。
 
+use super::artifacts;
+use super::detail;
 use super::input;
 use super::notifications;
 use super::tasks::{
-    event_row_to_view, is_terminal_status, is_work_op_kind, load_task_view_in_tx, sha256_hex_json,
-    EventRow, OpRow, TaskEventView, TaskView, OP_ROW_COLUMNS,
+    event_row_to_view, is_terminal_status, is_work_op_kind, load_task_view_in_tx,
+    load_visible_attachments_map, sha256_hex_json, EventRow, OpRow, TaskEventView, TaskView,
+    OP_ROW_COLUMNS,
 };
+use super::visibility;
 use crate::api;
 use crate::error::{AppError, AppResult};
 use crate::state::SharedState;
@@ -145,6 +149,39 @@ fn validate_optional_str(
         Some(s) => Ok(Some(s.to_string())),
         None => Ok(None),
     }
+}
+
+fn sanitize_delivered_attachments(val: Option<&Value>) -> Value {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return json!([]);
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(20) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut clean = serde_json::Map::new();
+        for (key, max_chars) in [
+            ("attachment_id", 64usize),
+            ("file_name", 256),
+            ("mime", 128),
+            ("delivery", 64),
+            ("local_path", 1024),
+        ] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str).map(str::trim) {
+                if !s.is_empty() && !s.contains('\0') {
+                    clean.insert(
+                        key.into(),
+                        json!(s.chars().take(max_chars).collect::<String>()),
+                    );
+                }
+            }
+        }
+        if !clean.is_empty() {
+            out.push(Value::Object(clean));
+        }
+    }
+    Value::Array(out)
 }
 
 /// 按原生回合/审批/子会话阶段计算稳定去重键：
@@ -532,7 +569,24 @@ pub async fn ingest_host_task_event(
 
     tx.commit().await?;
     if !result.duplicate {
-        api::notify(st, &[owner_id], "personal_agent");
+        let emitted = if matches!(
+            result.event.kind.as_str(),
+            "completed" | "failed" | "canceled" | "waiting"
+        ) {
+            detail::emit_task_updated(
+                st,
+                owner_id,
+                dm_id,
+                result.task.id,
+                result.event.operation_id,
+            )
+            .await
+        } else {
+            false
+        };
+        if !emitted {
+            api::notify(st, &[owner_id], "personal_agent");
+        }
     }
     if should_wake {
         st.pa_dispatch_wake.notify_one();
@@ -585,7 +639,7 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     if req.content.chars().count() > MAX_CONTENT_CHARS {
         return Err(AppError::bad_request("event content exceeds 200000 chars"));
     }
-    let artifacts = if req.artifacts.is_null() {
+    let raw_artifacts = if req.artifacts.is_null() {
         json!([])
     } else if req.artifacts.is_array() {
         req.artifacts
@@ -594,14 +648,14 @@ pub(crate) async fn ingest_host_task_event_in_tx(
             "event artifacts must be a JSON array",
         ));
     };
-    let payload = if req.payload.is_null() {
+    let mut payload = if req.payload.is_null() {
         json!({})
     } else if req.payload.is_object() {
         req.payload
     } else {
         return Err(AppError::bad_request("event payload must be a JSON object"));
     };
-    if serde_json::to_vec(&artifacts)
+    if serde_json::to_vec(&raw_artifacts)
         .map(|v| v.len())
         .unwrap_or(usize::MAX)
         > MAX_EVENT_JSON_BYTES
@@ -612,18 +666,6 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     {
         return Err(AppError::bad_request("event JSON payload too large"));
     }
-
-    let content_hash = sha256_hex_json(&json!({
-        "task_id": req.task_id,
-        "operation_id": req.operation_id,
-        "kind": kind,
-        "native_session_id": native_session_id,
-        "native_turn_id": native_turn_id,
-        "summary": summary,
-        "content": req.content,
-        "artifacts": artifacts,
-        "payload": payload,
-    }));
 
     let native_dedup_key = compute_native_dedup_key(
         kind,
@@ -648,8 +690,8 @@ pub(crate) async fn ingest_host_task_event_in_tx(
         .fetch_one(&mut **tx)
         .await?;
 
-    // 1. 按 (host_id, external_event_id) 原子去重。
-    if let Some(existing) = sqlx::query_as::<_, EventRow>(
+    // 先锁定既有重复/同回合事件（如存在），以便严格核验预上传产物的事件/操作绑定归属并保留合法重放幂等。
+    let existing_by_ext = sqlx::query_as::<_, EventRow>(
         "SELECT id, owner_id, task_id, operation_id, host_id, external_event_id,
                 kind, native_session_id, native_turn_id, summary, content,
                 artifacts_json, payload_json, content_hash, input_id,
@@ -661,8 +703,68 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     .bind(authenticated_host_id)
     .bind(external_event_id)
     .fetch_optional(&mut **tx)
-    .await?
-    {
+    .await?;
+
+    let existing_by_dedup = if existing_by_ext.is_none() {
+        if let Some(ref dkey) = native_dedup_key {
+            sqlx::query_as::<_, EventRow>(
+                "SELECT id, owner_id, task_id, operation_id, host_id, external_event_id,
+                        kind, native_session_id, native_turn_id, summary, content,
+                        artifacts_json, payload_json, content_hash, input_id,
+                        reply_message_id, occurred_at, created_at
+                   FROM agent_events
+                  WHERE task_id = $1 AND native_dedup_key = $2
+                  FOR UPDATE",
+            )
+            .bind(req.task_id)
+            .bind(dkey)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let matched_existing = existing_by_ext.as_ref().or(existing_by_dedup.as_ref());
+    let matched_existing_event_id = matched_existing.map(|e| e.id);
+    let expected_artifact_op_id = req
+        .operation_id
+        .or_else(|| matched_existing.and_then(|e| e.operation_id));
+
+    // 严格校验宿主 WS 事件中声明的 attachment_id：仅放行当前 (owner_id, task_id) 在 agent_artifacts
+    // 真实存在、未撤回且归属兼容（未绑定到其他事件/其他操作）的受控产物，任何冒用/跨轮声明一律剔除。
+    let (artifacts, verified_artifact_ids, stripped_unverified_artifacts) =
+        artifacts::sanitize_and_link_host_event_artifacts_in_tx(
+            tx,
+            owner_id,
+            req.task_id,
+            expected_artifact_op_id,
+            matched_existing_event_id,
+            &raw_artifacts,
+        )
+        .await?;
+    if stripped_unverified_artifacts {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("unverified_artifacts_stripped".into(), json!(true));
+        }
+    }
+
+    let content_hash = sha256_hex_json(&json!({
+        "task_id": req.task_id,
+        "operation_id": req.operation_id,
+        "kind": kind,
+        "native_session_id": native_session_id,
+        "native_turn_id": native_turn_id,
+        "summary": summary,
+        "content": req.content,
+        "artifacts": artifacts,
+        "payload": payload,
+    }));
+
+    // 1. 按 (host_id, external_event_id) 原子去重。
+    if let Some(existing) = existing_by_ext {
         if existing.owner_id == owner_id
             && existing.task_id == req.task_id
             && existing.operation_id == req.operation_id
@@ -670,8 +772,14 @@ pub(crate) async fn ingest_host_task_event_in_tx(
             && existing.content_hash == content_hash
         {
             let enqueued = existing.input_id;
-            let event_view = event_row_to_view(existing);
+            let existing_id = existing.id;
             let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
+            let event_view = task_view
+                .events
+                .iter()
+                .find(|e| e.id == existing_id)
+                .cloned()
+                .unwrap_or_else(|| event_row_to_view(existing));
             return Ok((
                 IngestTaskEventResult {
                     task: task_view,
@@ -691,42 +799,42 @@ pub(crate) async fn ingest_host_task_event_in_tx(
 
     // 1b. 按 (task_id, native_dedup_key) 做原生回合/审批阶段幂等：
     //     跨通道重生的 event_id 或迟到的旧轮回执合并到既有事件，绝不误关下一轮或重复汇报。
-    if let Some(ref dkey) = native_dedup_key {
-        if let Some(existing) = sqlx::query_as::<_, EventRow>(
-            "SELECT id, owner_id, task_id, operation_id, host_id, external_event_id,
-                    kind, native_session_id, native_turn_id, summary, content,
-                    artifacts_json, payload_json, content_hash, input_id,
-                    reply_message_id, occurred_at, created_at
-               FROM agent_events
-              WHERE task_id = $1 AND native_dedup_key = $2
-              FOR UPDATE",
+    if let Some(existing) = existing_by_dedup {
+        let merged = merge_duplicate_event_enrichment_in_tx(
+            tx,
+            existing,
+            kind,
+            &req.content,
+            &artifacts,
+            &payload,
         )
-        .bind(req.task_id)
-        .bind(dkey)
-        .fetch_optional(&mut **tx)
-        .await?
-        {
-            let merged = merge_duplicate_event_enrichment_in_tx(
-                tx,
-                existing,
-                kind,
-                &req.content,
-                &artifacts,
-                &payload,
-            )
-            .await?;
-            let event_view = event_row_to_view(merged);
-            let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
-            return Ok((
-                IngestTaskEventResult {
-                    task: task_view,
-                    event: event_view,
-                    duplicate: true,
-                    enqueued_input_id: None,
-                },
-                false,
-            ));
-        }
+        .await?;
+        artifacts::link_verified_artifacts_to_event_in_tx(
+            tx,
+            owner_id,
+            req.task_id,
+            merged.id,
+            merged.operation_id,
+            &verified_artifact_ids,
+        )
+        .await?;
+        let merged_id = merged.id;
+        let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
+        let event_view = task_view
+            .events
+            .iter()
+            .find(|e| e.id == merged_id)
+            .cloned()
+            .unwrap_or_else(|| event_row_to_view(merged));
+        return Ok((
+            IngestTaskEventResult {
+                task: task_view,
+                event: event_view,
+                duplicate: true,
+                enqueued_input_id: None,
+            },
+            false,
+        ));
     }
 
     // 2. 校验 native_session_id 不可重指向。
@@ -809,6 +917,16 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     .bind(&native_dedup_key)
     .bind(native_presented)
     .fetch_one(&mut **tx)
+    .await?;
+
+    artifacts::link_verified_artifacts_to_event_in_tx(
+        tx,
+        owner_id,
+        req.task_id,
+        event_row_id,
+        req.operation_id,
+        &verified_artifact_ids,
+    )
     .await?;
 
     // 5. 状态跃迁（与 SDK task/store.go 一致：终态不回退、早先操作迟到事件不覆盖后续已启动操作）。
@@ -1077,11 +1195,26 @@ pub(crate) async fn ingest_host_task_event_in_tx(
         .await?;
     }
 
-    if let Some(op_id) = dispatched_op_id {
+    let dispatch_target_op_id = dispatched_op_id.or_else(|| {
+        if is_native_dispatch_event {
+            ref_op_idx
+                .filter(|&i| is_work_op_kind(&ops[i].kind))
+                .map(|i| ops[i].id)
+        } else {
+            None
+        }
+    });
+    if let Some(op_id) = dispatch_target_op_id {
         let waiting_for_hook = payload
             .get("waiting_for_hook")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let delivered_truncated = payload
+            .get("delivered_instruction_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let delivered_attachments =
+            sanitize_delivered_attachments(payload.get("delivered_attachments"));
         let dispatch_receipt = json!({
             "dispatched_to_native": true,
             "waiting_for_hook": waiting_for_hook,
@@ -1090,15 +1223,37 @@ pub(crate) async fn ingest_host_task_event_in_tx(
             "attachment_count": payload.get("attachment_count"),
             "delivered_instruction_bytes": payload.get("delivered_instruction_bytes"),
             "delivered_instruction_sha256": payload.get("delivered_instruction_sha256"),
+            "delivered_instruction_truncated": delivered_truncated,
         });
+        // 即使操作已到达终态（dispatched 乱序迟到），也补齐实际发出的 verbatim delivered_instruction，
+        // 同时严守终态不回退（绝不改写已终态的 status / receipt_status）。
         sqlx::query(
             "UPDATE agent_operations
-                SET receipt_status = 'dispatched',
-                    receipt_json = COALESCE(receipt_json, '{}'::jsonb) || $2,
+                SET delivered_instruction = CASE
+                        WHEN delivered_instruction IS NULL AND $2 <> '' THEN $2
+                        ELSE delivered_instruction
+                    END,
+                    delivered_instruction_truncated = CASE
+                        WHEN delivered_instruction IS NULL AND $2 <> '' THEN $3
+                        ELSE delivered_instruction_truncated
+                    END,
+                    delivered_attachments_json = CASE
+                        WHEN jsonb_array_length(delivered_attachments_json) = 0
+                             AND jsonb_array_length($4) > 0 THEN $4
+                        ELSE delivered_attachments_json
+                    END,
+                    receipt_status = CASE
+                        WHEN status NOT IN ('completed', 'failed', 'canceled') THEN 'dispatched'
+                        ELSE receipt_status
+                    END,
+                    receipt_json = COALESCE(receipt_json, '{}'::jsonb) || $5,
                     updated_at = now()
-              WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+              WHERE id = $1",
         )
         .bind(op_id)
+        .bind(&req.content)
+        .bind(delivered_truncated)
+        .bind(&delivered_attachments)
         .bind(&dispatch_receipt)
         .execute(&mut **tx)
         .await?;
@@ -1208,12 +1363,18 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     .fetch_one(&mut **tx)
     .await?;
     let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
+    let event_view = task_view
+        .events
+        .iter()
+        .find(|e| e.id == event_row_id)
+        .cloned()
+        .unwrap_or_else(|| event_row_to_view(event_row));
     let should_wake = task_status == "queued";
 
     Ok((
         IngestTaskEventResult {
             task: task_view,
-            event: event_row_to_view(event_row),
+            event: event_view,
             duplicate: false,
             enqueued_input_id,
         },
@@ -1418,70 +1579,149 @@ pub(crate) async fn load_device_event_for_input_in_tx(
     .fetch_optional(&mut **tx)
     .await?;
 
-    Ok(row.map(|r| {
-        let reconcile = match (r.reconcile_op_id, r.reconcile_reason, r.reconcile_status) {
-            (Some(op_id), Some(reason), Some(status)) => {
-                let verbatim = r
-                    .reconcile_op_params_json
-                    .as_ref()
-                    .is_some_and(super::tasks::is_verbatim_params);
-                let can_decide = reason == "offline_reconnect"
-                    && status == "pending"
-                    && r.reconcile_op_status.as_deref() == Some("waiting")
-                    && r.reconcile_op_dispatch_state.as_deref() == Some("awaiting_reconcile")
-                    && r.reconcile_op_receipt_at.is_none()
-                    && !r.cancel_requested;
-                let allowed_decisions = if can_decide {
-                    if r.task_kind == "harness" && !verbatim {
-                        vec![
-                            "continue".to_string(),
-                            "adjust".to_string(),
-                            "mark_completed".to_string(),
-                        ]
-                    } else {
-                        vec!["continue".to_string(), "mark_completed".to_string()]
-                    }
-                } else {
-                    Vec::new()
-                };
-                Some(ClaimReconcileView {
-                    task_id: r.task_id,
-                    operation_id: op_id,
-                    reason,
-                    status,
-                    allowed_decisions,
-                    verbatim,
-                    has_newer_owner_messages: r.has_newer_owner_messages,
-                })
-            }
-            _ => None,
-        };
-        ClaimDeviceEventView {
-            event_id: r.event_id,
-            external_event_id: r.external_event_id,
-            task_id: r.task_id,
-            operation_id: r.operation_id,
-            host_id: r.host_id,
-            host_name: r.host_name,
-            task_kind: r.task_kind,
-            executor: r.executor,
-            project_id: r.project_id,
-            project_name: r.project_name,
-            native_project_id: r.native_project_id,
-            work_dir: r.work_dir,
-            native_session_id: r.native_session_id,
-            native_turn_id: r.native_turn_id,
-            title: r.title,
-            task_status: r.task_status,
-            event_kind: r.event_kind,
-            summary: r.summary,
-            content: r.content,
-            artifacts: r.artifacts_json,
-            payload: r.payload_json,
-            operation_instruction: r.operation_instruction,
-            source_message_id: r.op_source_message_id.or(r.task_source_message_id),
-            occurred_at: r.occurred_at,
-            reconcile,
+    let Some(r) = row else {
+        return Ok(None);
+    };
+
+    let mut src_ids = Vec::new();
+    if let Some(m) = r.op_source_message_id {
+        src_ids.push(m);
+    }
+    if let Some(m) = r.task_source_message_id {
+        if !src_ids.contains(&m) {
+            src_ids.push(m);
         }
+    }
+    let recalled_msgs = visibility::load_recalled_message_ids(&mut **tx, &src_ids).await?;
+    let op_source_recalled = r
+        .op_source_message_id
+        .is_some_and(|m| recalled_msgs.contains(&m));
+    let task_source_recalled = r
+        .task_source_message_id
+        .is_some_and(|m| recalled_msgs.contains(&m));
+
+    let task_artifacts =
+        artifacts::load_task_artifacts(&mut **tx, owner_id, r.task_id, true).await?;
+    let visible_artifact_att_ids: std::collections::HashSet<Uuid> = task_artifacts
+        .iter()
+        .filter(|a| a.available)
+        .map(|a| a.attachment_id)
+        .collect();
+    let mut payload_att_ids = std::collections::HashSet::new();
+    if let Some(arr) = r
+        .payload_json
+        .get("delivered_attachments")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(raw) = item.get("attachment_id").and_then(Value::as_str) {
+                if let Ok(u) = Uuid::parse_str(raw.trim()) {
+                    payload_att_ids.insert(u);
+                }
+            }
+        }
+    }
+    let att_vec: Vec<Uuid> = payload_att_ids.into_iter().collect();
+    let visible_atts = load_visible_attachments_map(&mut **tx, owner_id, &att_vec).await?;
+
+    let dispatch = visibility::is_dispatch_event(&r.event_kind, &r.payload_json);
+    let clean_artifacts = visibility::filter_event_artifacts_for_visibility(
+        r.artifacts_json,
+        &visible_artifact_att_ids,
+    );
+    let (clean_payload, ev_hidden, ev_visible, payload_mod) =
+        visibility::sanitize_event_payload(r.payload_json, op_source_recalled, &[], &visible_atts);
+    let (clean_summary, clean_content) = if dispatch && op_source_recalled {
+        (
+            if r.summary.is_empty() {
+                String::new()
+            } else {
+                "已向执行端投递（原消息已撤回）".to_string()
+            },
+            String::new(),
+        )
+    } else if dispatch && (!ev_hidden.is_empty() || payload_mod) {
+        (
+            r.summary,
+            visibility::sanitize_delivered_instruction_text(&r.content, &ev_hidden, &ev_visible).0,
+        )
+    } else {
+        (r.summary, r.content)
+    };
+    let clean_title = if task_source_recalled {
+        visibility::RECALLED_SOURCE_TITLE.to_string()
+    } else {
+        r.title
+    };
+    let clean_op_instruction = if op_source_recalled {
+        None
+    } else {
+        r.operation_instruction
+    };
+
+    let reconcile = match (r.reconcile_op_id, r.reconcile_reason, r.reconcile_status) {
+        (Some(op_id), Some(reason), Some(status)) => {
+            let verbatim = r
+                .reconcile_op_params_json
+                .as_ref()
+                .is_some_and(super::tasks::is_verbatim_params);
+            let can_decide = reason == "offline_reconnect"
+                && status == "pending"
+                && r.reconcile_op_status.as_deref() == Some("waiting")
+                && r.reconcile_op_dispatch_state.as_deref() == Some("awaiting_reconcile")
+                && r.reconcile_op_receipt_at.is_none()
+                && !r.cancel_requested;
+            let allowed_decisions = if can_decide {
+                if r.task_kind == "harness" && !verbatim {
+                    vec![
+                        "continue".to_string(),
+                        "adjust".to_string(),
+                        "mark_completed".to_string(),
+                    ]
+                } else {
+                    vec!["continue".to_string(), "mark_completed".to_string()]
+                }
+            } else {
+                Vec::new()
+            };
+            Some(ClaimReconcileView {
+                task_id: r.task_id,
+                operation_id: op_id,
+                reason,
+                status,
+                allowed_decisions,
+                verbatim,
+                has_newer_owner_messages: r.has_newer_owner_messages,
+            })
+        }
+        _ => None,
+    };
+
+    Ok(Some(ClaimDeviceEventView {
+        event_id: r.event_id,
+        external_event_id: r.external_event_id,
+        task_id: r.task_id,
+        operation_id: r.operation_id,
+        host_id: r.host_id,
+        host_name: r.host_name,
+        task_kind: r.task_kind,
+        executor: r.executor,
+        project_id: r.project_id,
+        project_name: r.project_name,
+        native_project_id: r.native_project_id,
+        work_dir: r.work_dir,
+        native_session_id: r.native_session_id,
+        native_turn_id: r.native_turn_id,
+        title: clean_title,
+        task_status: r.task_status,
+        event_kind: r.event_kind,
+        summary: clean_summary,
+        content: clean_content,
+        artifacts: clean_artifacts,
+        payload: clean_payload,
+        operation_instruction: clean_op_instruction,
+        source_message_id: r.op_source_message_id.or(r.task_source_message_id),
+        occurred_at: r.occurred_at,
+        reconcile,
     }))
 }

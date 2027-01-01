@@ -193,6 +193,14 @@ pub(super) async fn recall_message(
     .await
     .map_err(post_err)?;
     ws::broadcast_message_deleted(&st, &d);
+    crate::personal_agent::emit_task_updates_for_recalled_message(
+        &st,
+        uid,
+        d.conversation_id,
+        message_id,
+        d.recalled_attachment_id,
+    )
+    .await;
     if d.pins_dropped {
         notify_pins(
             &st,

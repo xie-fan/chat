@@ -4,6 +4,7 @@
 //! - 严格保证 `backup::storage_operation` 只覆盖短时 DB 写与非阻塞入队，绝不跨网络等待持锁；拒收旧连接或跨 restore_epoch 的滞后回复
 //! - 重连时先核对 `accepted`/`running`/`uncertain` 操作回执（`pa_op_status`），再处理离线排队项（只读直续、写/Harness 转可验证待核对事件）
 
+use super::detail;
 use super::devices::{self, PERSONAL_AGENT_PROTOCOL};
 use super::input;
 use super::task_events::{
@@ -912,7 +913,9 @@ async fn transition_op_to_pending_approval(
     }
 
     if tx.commit().await.is_ok() {
-        api::notify(st, &[owner_id], "personal_agent");
+        if !detail::emit_task_updated(st, owner_id, dm_id, task_id, Some(op_id)).await {
+            api::notify(st, &[owner_id], "personal_agent");
+        }
     }
 }
 
@@ -1256,7 +1259,9 @@ async fn transition_op_to_offline_reconcile(
     }
 
     if tx.commit().await.is_ok() {
-        api::notify(st, &[owner_id], "personal_agent");
+        if !detail::emit_task_updated(st, owner_id, dm_id, task_id, Some(op_id)).await {
+            api::notify(st, &[owner_id], "personal_agent");
+        }
     }
 }
 

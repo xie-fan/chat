@@ -60,7 +60,7 @@ pub(crate) struct LocalToolPolicy {
     pub blocked_dirs: Vec<PathBuf>,
 }
 
-fn is_blocked_path(p: &Path, policy: &LocalToolPolicy) -> bool {
+pub(crate) fn is_blocked_path(p: &Path, policy: &LocalToolPolicy) -> bool {
     if crate::dirs::is_sensitive_path(p) {
         return true;
     }

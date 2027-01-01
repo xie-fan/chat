@@ -12,11 +12,14 @@ use crate::antigravity::bridge::SidecarDispatchError;
 use crate::antigravity::{SidecarAttachmentSpec, SidecarJob};
 use crate::daemon::HostRuntime;
 use crate::pa_attachments;
-use crate::pa_executor::format::{enforce_compact_json_budget, MAX_PA_PAYLOAD_BYTES};
+use crate::pa_executor::format::{
+    enforce_compact_json_budget, truncate_chars, MAX_PA_CONTENT_CHARS, MAX_PA_PAYLOAD_BYTES,
+};
 use crate::personal_agent::{
     is_within_roots, normalized_dir_key, PersonalAgentLocalSettings, PersonalAgentScope,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 const CREATE_UNSUPPORTED_MSG: &str = "Antigravity 桌面 App 当前不支持通过 Sidecar 在指定已有项目下新建会话（agentapi new-conversation 无目标项目参数），任务尚未启动。请先在 Antigravity 桌面端对应项目中新建会话，收到汇报后引用该消息即可接续。";
@@ -443,6 +446,18 @@ impl HostRuntime {
         }
 
         // 8. Dispatch exactly once via authenticated loopback Sidecar bridge.
+        let delivered_attachments: Vec<Value> = staged_attachments
+            .iter()
+            .map(|a| {
+                json!({
+                    "attachment_id": a.attachment_id,
+                    "file_name": a.file_name,
+                    "mime": a.mime,
+                    "delivery": "prompt_attachment_block",
+                    "local_path": a.local_path,
+                })
+            })
+            .collect();
         let job = SidecarJob {
             job_id: op.operation_id.clone(),
             task_id: op.task_id.clone(),
@@ -460,6 +475,17 @@ impl HostRuntime {
         match self.sidecar_bridge().dispatch_job(job).await {
             Ok(res) if res.status == "dispatched" => {
                 // Dispatch receipt MUST stay `running` (waiting for desktop Hook), NEVER `completed`.
+                // Preserve exact Sidecar-delivered instruction verbatim (including `[Chat Attachments]`
+                // block, CRLF and indentation) in `content`, separate from 64 KiB JSON metadata budget.
+                let raw_delivered = res
+                    .delivered_instruction
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(instruction);
+                let delivered_bytes = raw_delivered.len();
+                let delivered_sha = hex::encode(Sha256::digest(raw_delivered.as_bytes()));
+                let (delivered_content, delivered_truncated) =
+                    truncate_chars(raw_delivered, MAX_PA_CONTENT_CHARS);
                 let summary = "指令已投递至 Antigravity 桌面会话，等待桌面端执行与 Hook 回报";
                 let payload = enforce_compact_json_budget(
                     json!({
@@ -470,6 +496,10 @@ impl HostRuntime {
                         "verified_project_id": res.verified_project_id,
                         "verified_workspace_paths": res.verified_workspace_paths,
                         "attachment_count": res.attachment_paths.len(),
+                        "delivered_attachments": delivered_attachments,
+                        "delivered_instruction_bytes": delivered_bytes,
+                        "delivered_instruction_sha256": delivered_sha,
+                        "delivered_instruction_truncated": delivered_truncated,
                     }),
                     MAX_PA_PAYLOAD_BYTES,
                 );
@@ -486,7 +516,7 @@ impl HostRuntime {
                     native_session_id: Some(native_session_id.to_string()),
                     native_turn_id: None,
                     summary: summary.to_string(),
-                    content: String::new(),
+                    content: delivered_content,
                     artifacts_json: "[]".to_string(),
                     payload_json: payload.to_string(),
                     occurred_at: ts.clone(),

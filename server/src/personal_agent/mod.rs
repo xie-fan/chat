@@ -1,6 +1,8 @@
 //! 个人 Agent（M1）：受管 Agent 身份、私聊、输入队列、服务端模型配置与内网工作接口。
 
+mod artifacts;
 mod crypto;
+mod detail;
 mod devices;
 mod dispatcher;
 mod harness_select;
@@ -13,6 +15,7 @@ mod notifications;
 mod routes;
 mod task_events;
 mod tasks;
+mod visibility;
 mod worker;
 
 use crate::error::{AppError, AppResult};
@@ -20,7 +23,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+pub use artifacts::TaskArtifactView;
 pub use crypto::{MasterKey, PersonalAgentRuntime};
+pub use detail::{
+    emit_task_updates_for_recalled_message, hydrate_message_statuses, MessageDetailActionsView,
+    MessageDetailApprovalView, MessageDetailEventView, MessageDetailOperationView,
+    MessageDetailTargetView, MessageTaskDetailView, PersonalAgentMessageStatusUpdate,
+    PersonalAgentMessageStatusView,
+};
 pub(crate) use devices::apply_host_capabilities_sync;
 pub use devices::{
     bind_host_harness, execute_local_tool, get_allowed_host_for_owner,

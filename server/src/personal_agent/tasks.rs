@@ -2,7 +2,10 @@
 //! 严格校验租约/代次/历史版本、owner/operator 授权、宿主配对、能力/目录/敏感路径与附件可见性，
 //! 拒绝任何模型或消息注入的身份/角色/权限字段；不在此处向桌面宿主做同步直调。
 
+use super::artifacts::{self, TaskArtifactView};
+use super::detail;
 use super::devices;
+use super::visibility;
 use super::worker::{self, LeaseRow};
 use crate::api;
 use crate::error::{AppError, AppResult};
@@ -133,6 +136,10 @@ pub struct TaskAttachmentView {
     pub size: Option<i64>,
 }
 
+fn is_empty_json_array(v: &Value) -> bool {
+    v.as_array().is_some_and(Vec::is_empty)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskOperationView {
     pub id: Uuid,
@@ -155,7 +162,15 @@ pub struct TaskOperationView {
     pub source_message_id: Option<Uuid>,
     pub reply_message_id: Option<Uuid>,
     pub target_op_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_recalled: bool,
     pub instruction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered_instruction_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_empty_json_array")]
+    pub delivered_attachments: Value,
     pub params: Value,
     pub attachment_ids: Vec<Uuid>,
     pub attachments: Vec<TaskAttachmentView>,
@@ -214,6 +229,7 @@ pub struct TaskView {
     pub result_summary: Option<String>,
     pub result: Option<Value>,
     pub last_event: Option<TaskEventView>,
+    pub artifacts: Vec<TaskArtifactView>,
     pub operations: Vec<TaskOperationView>,
     pub events: Vec<TaskEventView>,
     pub created_at: DateTime<Utc>,
@@ -293,11 +309,12 @@ pub(crate) const OP_ROW_COLUMNS: &str = "\
     approval_id, approval_status, approval_decided_by, approval_decided_at, \
     reconcile_status, reconcile_reason, reconcile_event_id, \
     input_id, source_message_id, reply_message_id, target_op_id, \
-    instruction, params_json, attachment_ids, \
+    instruction, delivered_instruction, delivered_instruction_truncated, delivered_attachments_json, \
+    params_json, attachment_ids, \
     receipt_id, receipt_status, receipt_json, receipt_at, \
     result_summary, result_json, has_event, created_at, updated_at";
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(crate) struct OpRow {
     pub id: Uuid,
     pub task_id: Uuid,
@@ -328,6 +345,9 @@ pub(crate) struct OpRow {
     pub reply_message_id: Option<Uuid>,
     pub target_op_id: Option<Uuid>,
     pub instruction: String,
+    pub delivered_instruction: Option<String>,
+    pub delivered_instruction_truncated: bool,
+    pub delivered_attachments_json: Value,
     pub params_json: Value,
     pub attachment_ids: Vec<Uuid>,
     pub receipt_id: Option<String>,
@@ -341,7 +361,7 @@ pub(crate) struct OpRow {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(crate) struct EventRow {
     pub id: Uuid,
     pub owner_id: Uuid,
@@ -612,7 +632,7 @@ async fn validate_attachments_in_tx(
     })
 }
 
-async fn load_visible_attachments_map<'e, E>(
+pub(crate) async fn load_visible_attachments_map<'e, E>(
     executor: E,
     owner_id: Uuid,
     attachment_ids: &[Uuid],
@@ -629,6 +649,11 @@ where
            JOIN memberships m ON m.conversation_id = a.conv_id AND m.user_id = $2
           WHERE a.id = ANY($1)
             AND a.recalled_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM messages dm
+                 WHERE dm.attachment_id = a.id
+                   AND dm.deleted_at IS NOT NULL
+            )
             AND (
                 a.uploader_id = $2
                 OR a.record_message_id IS NOT NULL
@@ -637,6 +662,12 @@ where
                      WHERE msg.attachment_id = a.id
                        AND msg.conversation_id = a.conv_id
                        AND msg.deleted_at IS NULL
+                )
+                OR EXISTS (
+                    SELECT 1 FROM agent_artifacts aa
+                     WHERE aa.attachment_id = a.id
+                       AND aa.owner_id = $2
+                       AND aa.message_id IS NULL
                 )
             )",
     )
@@ -649,66 +680,6 @@ where
         .into_iter()
         .map(|(id, name, mime, size)| (id, (name, mime, size)))
         .collect())
-}
-
-fn hydrate_op_view(
-    row: OpRow,
-    visible_atts: &HashMap<Uuid, (String, String, i64)>,
-) -> TaskOperationView {
-    let attachments = row
-        .attachment_ids
-        .iter()
-        .map(|id| match visible_atts.get(id) {
-            Some((name, mime, size)) => TaskAttachmentView {
-                attachment_id: *id,
-                available: true,
-                file_name: Some(name.clone()),
-                mime: Some(mime.clone()),
-                size: Some(*size),
-            },
-            None => TaskAttachmentView {
-                attachment_id: *id,
-                available: false,
-                file_name: None,
-                mime: None,
-                size: None,
-            },
-        })
-        .collect();
-    TaskOperationView {
-        id: row.id,
-        task_id: row.task_id,
-        seq: row.seq,
-        kind: row.kind,
-        tool_name: row.tool_name,
-        status: row.status,
-        approval_required: row.approval_required,
-        dispatch_state: row.dispatch_state,
-        queued_while_offline: row.queued_while_offline,
-        approval_id: row.approval_id,
-        approval_status: row.approval_status,
-        approval_decided_by: row.approval_decided_by,
-        approval_decided_at: row.approval_decided_at,
-        reconcile_status: row.reconcile_status,
-        reconcile_reason: row.reconcile_reason,
-        reconcile_event_id: row.reconcile_event_id,
-        input_id: row.input_id,
-        source_message_id: row.source_message_id,
-        reply_message_id: row.reply_message_id,
-        target_op_id: row.target_op_id,
-        instruction: row.instruction,
-        params: row.params_json,
-        attachment_ids: row.attachment_ids,
-        attachments,
-        receipt_id: row.receipt_id,
-        receipt_status: row.receipt_status,
-        receipt: row.receipt_json,
-        receipt_at: row.receipt_at,
-        result_summary: row.result_summary,
-        result: row.result_json,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    }
 }
 
 pub(crate) fn event_row_to_view(row: EventRow) -> TaskEventView {
@@ -783,13 +754,20 @@ pub(crate) async fn load_task_view_in_tx(
     .fetch_all(&mut **tx)
     .await?;
 
-    let all_att_ids: Vec<Uuid> = op_rows
-        .iter()
-        .flat_map(|o| o.attachment_ids.iter().copied())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let all_att_ids = visibility::collect_attachment_ids_from_rows(&op_rows, &ev_rows);
     let visible_atts = load_visible_attachments_map(&mut **tx, owner_id, &all_att_ids).await?;
+
+    // 检查所有关联 source_message_id 的撤回态，确保任务与事件视图统一执行读时可见性过滤。
+    let mut source_msg_ids: Vec<Uuid> =
+        op_rows.iter().filter_map(|o| o.source_message_id).collect();
+    if let Some(tid_src) = task_row.source_message_id {
+        source_msg_ids.push(tid_src);
+    }
+    source_msg_ids.sort_unstable();
+    source_msg_ids.dedup();
+    let recalled_msgs = visibility::load_recalled_message_ids(&mut **tx, &source_msg_ids).await?;
+
+    let task_artifacts = artifacts::load_task_artifacts(&mut **tx, owner_id, task_id, true).await?;
 
     Ok(assemble_task_view(
         st,
@@ -797,6 +775,8 @@ pub(crate) async fn load_task_view_in_tx(
         op_rows,
         ev_rows,
         &visible_atts,
+        &recalled_msgs,
+        task_artifacts,
     ))
 }
 
@@ -806,6 +786,8 @@ fn assemble_task_view(
     op_rows: Vec<OpRow>,
     ev_rows: Vec<EventRow>,
     visible_atts: &HashMap<Uuid, (String, String, i64)>,
+    recalled_msgs: &HashSet<Uuid>,
+    task_artifacts: Vec<TaskArtifactView>,
 ) -> TaskView {
     let live_online = st.acp_hosts.contains_key(&t.host_id);
     let host_online = t.db_host_online.unwrap_or(false) && live_online;
@@ -813,15 +795,62 @@ fn assemble_task_view(
         .live_host_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(t.host_name);
-    let operations: Vec<TaskOperationView> = op_rows
-        .into_iter()
-        .map(|o| hydrate_op_view(o, visible_atts))
+
+    let mut operations = Vec::with_capacity(op_rows.len());
+    let mut op_ctxs =
+        HashMap::<Uuid, visibility::OpVisibilityContext>::with_capacity(op_rows.len());
+    for o in op_rows {
+        let src_recalled = o
+            .source_message_id
+            .is_some_and(|mid| recalled_msgs.contains(&mid));
+        let (view, ctx) = visibility::sanitize_operation_view(o, src_recalled, visible_atts);
+        op_ctxs.insert(view.id, ctx);
+        operations.push(view);
+    }
+
+    let visible_artifact_att_ids: HashSet<Uuid> = task_artifacts
+        .iter()
+        .filter(|a| a.available)
+        .map(|a| a.attachment_id)
         .collect();
-    let events: Vec<TaskEventView> = ev_rows.into_iter().map(event_row_to_view).collect();
+    let ev_op_by_id: HashMap<Uuid, Option<Uuid>> =
+        ev_rows.iter().map(|e| (e.id, e.operation_id)).collect();
+    let events: Vec<TaskEventView> = ev_rows
+        .into_iter()
+        .map(|e| {
+            let op_ctx = e.operation_id.and_then(|oid| op_ctxs.get(&oid));
+            visibility::sanitize_event_view(e, op_ctx, visible_atts, &visible_artifact_att_ids)
+        })
+        .collect();
     let last_event = t
         .last_event_id
         .and_then(|eid| events.iter().find(|e| e.id == eid).cloned())
         .or_else(|| events.last().cloned());
+    let task_source_recalled = t
+        .source_message_id
+        .is_some_and(|mid| recalled_msgs.contains(&mid));
+    let title = if task_source_recalled {
+        visibility::RECALLED_SOURCE_TITLE.to_string()
+    } else {
+        t.title
+    };
+    let result_op_ctx = t
+        .result_json
+        .as_ref()
+        .and_then(|v| v.get("event_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .and_then(|eid| ev_op_by_id.get(&eid).copied().flatten())
+        .and_then(|oid| op_ctxs.get(&oid));
+    let fallback_task_ctx = visibility::OpVisibilityContext {
+        source_recalled: task_source_recalled,
+        ..Default::default()
+    };
+    let result = visibility::sanitize_stored_result_json(
+        t.result_json,
+        result_op_ctx.or(Some(&fallback_task_ctx)),
+        visible_atts,
+    );
 
     TaskView {
         id: t.id,
@@ -837,7 +866,7 @@ fn assemble_task_view(
         native_project_id: t.native_project_id,
         work_dir: t.work_dir,
         native_session_id: t.native_session_id,
-        title: t.title,
+        title,
         status: t.status,
         cancel_requested: t.cancel_requested,
         approval_policy: t.approval_policy,
@@ -845,8 +874,9 @@ fn assemble_task_view(
         source_message_id: t.source_message_id,
         reply_message_id: t.reply_message_id,
         result_summary: t.result_summary,
-        result: t.result_json,
+        result,
         last_event,
+        artifacts: task_artifacts,
         operations,
         events,
         created_at: t.created_at,
@@ -1652,6 +1682,7 @@ pub(crate) async fn operate_task_for_lease(
                 req.target_op_id,
                 req.reason.as_deref(),
                 &request_hash,
+                true,
             )
             .await?
         }
@@ -2085,6 +2116,7 @@ async fn apply_cancel_in_tx(
     target_op_id: Option<Uuid>,
     reason: Option<&str>,
     request_hash: &str,
+    pa_active: bool,
 ) -> AppResult<OperateTaskResp> {
     let clean_reason = reason
         .map(str::trim)
@@ -2098,14 +2130,19 @@ async fn apply_cancel_in_tx(
         })
         .transpose()?;
 
-    let cur_task_status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE",
-    )
-    .bind(task_id)
-    .bind(owner_id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("task not found"))?;
+    let (cur_task_status, host_id, task_kind, executor) =
+        sqlx::query_as::<_, (String, Uuid, String, String)>(
+            "SELECT status, host_id, task_kind, executor
+               FROM agent_tasks
+              WHERE id = $1 AND owner_id = $2
+              FOR UPDATE",
+        )
+        .bind(task_id)
+        .bind(owner_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("task not found"))?;
+    let is_antigravity = task_kind == "harness" && executor == "antigravity";
 
     let op_sql = format!(
         "SELECT {OP_ROW_COLUMNS}
@@ -2119,6 +2156,14 @@ async fn apply_cancel_in_tx(
         .bind(owner_id)
         .fetch_all(&mut **tx)
         .await?;
+
+    if target_op_id.is_none() && !ops.iter().any(|o| is_work_op_kind(&o.kind)) {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "cancel_unsupported",
+            "该任务由桌面原生会话发起，没有可控的远程操作，请在桌面原界面直接处理",
+        ));
+    }
 
     let next_seq = ops.last().map(|o| o.seq + 1).unwrap_or(1);
     let mut params = Map::new();
@@ -2138,10 +2183,10 @@ async fn apply_cancel_in_tx(
             return Err(AppError::not_found("operation not found"));
         };
         if is_terminal_status(&ops[idx].status) {
-            // 终态不回退，保留原终态。
+            // 终态不回退，保留原终态，绝不影响同一任务的后续新操作。
             (ops[idx].status.as_str(), Some(tid))
         } else if is_unsent_work_op(&ops[idx]) {
-            // 互斥更新：仅当操作尚未派发给宿主时，直接原子取消该单条操作。
+            // 互斥更新：仅当操作尚未派发给宿主时，直接原子取消该单条操作（无需宿主在线或启用 PA）。
             let res = sqlx::query(
                     "UPDATE agent_operations
                         SET status = 'canceled',
@@ -2184,6 +2229,21 @@ async fn apply_cancel_in_tx(
                 }
                 ("canceled", Some(tid))
             } else {
+                if is_antigravity && ops[idx].receipt_status.as_deref() == Some("dispatched") {
+                    return Err(AppError::coded(
+                        StatusCode::CONFLICT,
+                        "cancel_unsupported",
+                        "Antigravity 桌面端不支持远程中止已派发会话，请在桌面端手动停止",
+                    ));
+                }
+                if !pa_active {
+                    return Err(AppError::coded(
+                        StatusCode::CONFLICT,
+                        "personal_agent_disabled",
+                        "个人 Agent 已停用或账号受限，无法向宿主机发送远程取消指令",
+                    ));
+                }
+                devices::require_paired_host_operator_in_tx(tx, owner_id, host_id).await?;
                 sqlx::query(
                     "UPDATE agent_tasks
                             SET cancel_requested = true, updated_at = now()
@@ -2196,6 +2256,21 @@ async fn apply_cancel_in_tx(
             }
         } else {
             // 在途/已接单/运行中/状态不明：不伪造已取消，按真实状态申请取消。
+            if is_antigravity && ops[idx].receipt_status.as_deref() == Some("dispatched") {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "cancel_unsupported",
+                    "Antigravity 桌面端不支持远程中止已派发会话，请在桌面端手动停止",
+                ));
+            }
+            if !pa_active {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "personal_agent_disabled",
+                    "个人 Agent 已停用或账号受限，无法向宿主机发送远程取消指令",
+                ));
+            }
+            devices::require_paired_host_operator_in_tx(tx, owner_id, host_id).await?;
             sqlx::query(
                 "UPDATE agent_tasks
                         SET cancel_requested = true, updated_at = now()
@@ -2210,6 +2285,7 @@ async fn apply_cancel_in_tx(
         // 任务级取消：直接取消尚未下发的排队项；若存在在途/已接单/运行中操作则保持真实状态并登记取消请求。
         let mut unsent_ids = Vec::new();
         let mut accepted_ids = Vec::new();
+        let mut all_accepted_dispatched_ag = true;
         for op in &mut ops {
             if !is_work_op_kind(&op.kind) || is_terminal_status(&op.status) {
                 continue;
@@ -2219,8 +2295,29 @@ async fn apply_cancel_in_tx(
                 op.status = "canceled".to_string();
                 op.dispatch_state = "idle".to_string();
             } else {
+                if !(is_antigravity && op.receipt_status.as_deref() == Some("dispatched")) {
+                    all_accepted_dispatched_ag = false;
+                }
                 accepted_ids.push(op.id);
             }
+        }
+
+        if !accepted_ids.is_empty() && unsent_ids.is_empty() {
+            if is_antigravity && all_accepted_dispatched_ag {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "cancel_unsupported",
+                    "Antigravity 桌面端不支持远程中止已派发会话，请在桌面端手动停止",
+                ));
+            }
+            if !pa_active {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "personal_agent_disabled",
+                    "个人 Agent 已停用或账号受限，无法向宿主机发送远程取消指令",
+                ));
+            }
+            devices::require_paired_host_operator_in_tx(tx, owner_id, host_id).await?;
         }
 
         if !unsent_ids.is_empty() {
@@ -2243,15 +2340,24 @@ async fn apply_cancel_in_tx(
         }
 
         if !accepted_ids.is_empty() {
-            sqlx::query(
-                "UPDATE agent_tasks
-                        SET cancel_requested = true, updated_at = now()
-                      WHERE id = $1",
-            )
-            .bind(task_id)
-            .execute(&mut **tx)
-            .await?;
-            ("queued", accepted_ids.last().copied())
+            if !(is_antigravity && all_accepted_dispatched_ag)
+                && pa_active
+                && devices::require_paired_host_operator_in_tx(tx, owner_id, host_id)
+                    .await
+                    .is_ok()
+            {
+                sqlx::query(
+                    "UPDATE agent_tasks
+                            SET cancel_requested = true, updated_at = now()
+                          WHERE id = $1",
+                )
+                .bind(task_id)
+                .execute(&mut **tx)
+                .await?;
+                ("queued", accepted_ids.last().copied())
+            } else {
+                ("canceled", unsent_ids.last().copied())
+            }
         } else if !unsent_ids.is_empty() {
             sqlx::query(
                 "UPDATE agent_tasks
@@ -2353,10 +2459,18 @@ async fn execute_client_cancel_action(
         .bind(dm_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT 1 FROM personal_agents WHERE owner_id = $1 FOR UPDATE")
-        .bind(owner_id)
-        .execute(&mut *tx)
-        .await?;
+    let (pa_enabled, owner_disabled, agent_disabled) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
+           FROM personal_agents pa
+           JOIN users ou ON ou.id = pa.owner_id
+           JOIN users au ON au.id = pa.agent_user_id
+          WHERE pa.owner_id = $1
+          FOR UPDATE OF pa",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let pa_active = pa_enabled && !owner_disabled && !agent_disabled;
 
     if let Some(replayed) = check_op_idempotency_in_tx(
         st,
@@ -2384,11 +2498,22 @@ async fn execute_client_cancel_action(
         req.operation_id,
         req.reason.as_deref(),
         &request_hash,
+        pa_active,
     )
     .await?;
 
     tx.commit().await?;
-    api::notify(st, &[owner_id], "personal_agent");
+    if !detail::emit_task_updated(
+        st,
+        owner_id,
+        dm_id,
+        task_id,
+        req.operation_id.or(resp.operation.target_op_id),
+    )
+    .await
+    {
+        api::notify(st, &[owner_id], "personal_agent");
+    }
     st.pa_dispatch_wake.notify_one();
     Ok(resp)
 }
@@ -2443,10 +2568,17 @@ async fn execute_client_approval_action(
         .bind(dm_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT 1 FROM personal_agents WHERE owner_id = $1 FOR UPDATE")
-        .bind(owner_id)
-        .execute(&mut *tx)
-        .await?;
+    let (pa_enabled, owner_disabled, agent_disabled) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
+           FROM personal_agents pa
+           JOIN users ou ON ou.id = pa.owner_id
+           JOIN users au ON au.id = pa.agent_user_id
+          WHERE pa.owner_id = $1
+          FOR UPDATE OF pa",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query("SELECT 1 FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE")
         .bind(task_id)
         .bind(owner_id)
@@ -2534,6 +2666,13 @@ async fn execute_client_approval_action(
     }
 
     if action == "approve" {
+        if !pa_enabled || owner_disabled || agent_disabled {
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "personal_agent_disabled",
+                "个人 Agent 已停用或账号受限，无法批准并继续执行该操作",
+            ));
+        }
         devices::require_paired_host_operator_in_tx(&mut tx, owner_id, host_id).await?;
         let offline = !is_host_online_for_pa(st, host_id, owner_id);
         let updated = sqlx::query(
@@ -2639,7 +2778,9 @@ async fn execute_client_approval_action(
         .cloned()
         .ok_or_else(|| AppError::internal("decided operation missing"))?;
     tx.commit().await?;
-    api::notify(st, &[owner_id], "personal_agent");
+    if !detail::emit_task_updated(st, owner_id, dm_id, task_id, Some(target_op_id)).await {
+        api::notify(st, &[owner_id], "personal_agent");
+    }
     if action == "approve" {
         st.pa_dispatch_wake.notify_one();
     }
@@ -3011,7 +3152,9 @@ pub(crate) async fn reconcile_operation_for_lease(
         .cloned()
         .ok_or_else(|| AppError::internal("reconciled operation missing"))?;
     tx.commit().await?;
-    api::notify(st, &[owner_id], "personal_agent");
+    if !detail::emit_task_updated(st, owner_id, dm_id, req.task_id, Some(req.operation_id)).await {
+        api::notify(st, &[owner_id], "personal_agent");
+    }
     if should_wake {
         st.pa_dispatch_wake.notify_one();
     }
@@ -3149,16 +3292,22 @@ pub(crate) async fn list_input_operations_in_tx(
         .fetch_all(&mut **tx)
         .await?;
 
-    let all_att_ids: Vec<Uuid> = op_rows
-        .iter()
-        .flat_map(|o| o.attachment_ids.iter().copied())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let all_att_ids = visibility::collect_attachment_ids_from_rows(&op_rows, &[]);
     let visible_atts = load_visible_attachments_map(&mut **tx, owner_id, &all_att_ids).await?;
+    let mut source_msg_ids: Vec<Uuid> =
+        op_rows.iter().filter_map(|o| o.source_message_id).collect();
+    source_msg_ids.sort_unstable();
+    source_msg_ids.dedup();
+    let recalled_msgs = visibility::load_recalled_message_ids(&mut **tx, &source_msg_ids).await?;
+
     Ok(op_rows
         .into_iter()
-        .map(|o| hydrate_op_view(o, &visible_atts))
+        .map(|o| {
+            let src_recalled = o
+                .source_message_id
+                .is_some_and(|mid| recalled_msgs.contains(&mid));
+            visibility::sanitize_operation_view(o, src_recalled, &visible_atts).0
+        })
         .collect())
 }
 
@@ -3182,8 +3331,8 @@ struct MessageLinkRow {
     instruction: Option<String>,
 }
 
-/// 按普通消息 / 回复消息 ID 精确联查其对应的当次任务、操作与事件记录（严格按 owner_id 隔离，
-/// 后续轮次不会覆盖旧操作关联）。
+/// 按普通消息 / 回复消息 / 产物消息 ID 精确联查其对应的当次任务、操作与事件记录
+/// （严格按 owner_id 隔离并过滤已撤回消息，后续轮次不会覆盖旧操作关联）。
 pub(crate) async fn lookup_message_task_links_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
@@ -3196,41 +3345,70 @@ pub(crate) async fn lookup_message_task_links_in_tx(
         "SELECT links.message_id, links.link_source, t.id AS task_id,
                 links.operation_id, links.operation_seq, links.event_id,
                 t.host_id, COALESCE(NULLIF(h.name, ''), t.host_name) AS host_name,
-                t.task_kind, t.executor, t.project_name, t.work_dir, t.title,
-                t.status, t.cancel_requested, links.instruction
+                t.task_kind, t.executor, t.project_name, t.work_dir,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM messages tsm
+                         WHERE tsm.id = t.source_message_id AND tsm.deleted_at IS NOT NULL
+                    ) THEN '原消息已撤回'
+                    ELSE t.title
+                END AS title,
+                t.status, t.cancel_requested,
+                CASE
+                    WHEN links.op_source_msg_id IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM messages osm
+                         WHERE osm.id = links.op_source_msg_id AND osm.deleted_at IS NOT NULL
+                    ) THEN NULL
+                    ELSE links.instruction
+                END AS instruction
            FROM (
+               SELECT aa.message_id AS message_id, 'artifact_message'::text AS link_source,
+                      aa.task_id, aa.operation_id, o.seq AS operation_seq,
+                      aa.event_id, COALESCE(o.instruction, e.summary, a.file_name) AS instruction,
+                      o.source_message_id AS op_source_msg_id, 0 AS prio, aa.created_at
+                 FROM agent_artifacts aa
+                 JOIN attachments a ON a.id = aa.attachment_id AND a.recalled_at IS NULL
+                 LEFT JOIN agent_operations o ON o.id = aa.operation_id
+                 LEFT JOIN agent_events e ON e.id = aa.event_id
+                WHERE aa.owner_id = $1 AND aa.message_id = ANY($2)
+               UNION ALL
                SELECT o.reply_message_id AS message_id, 'operation_reply'::text AS link_source,
                       o.task_id, o.id AS operation_id, o.seq AS operation_seq,
-                      NULL::uuid AS event_id, o.instruction, 1 AS prio, o.created_at
+                      NULL::uuid AS event_id, o.instruction,
+                      o.source_message_id AS op_source_msg_id, 1 AS prio, o.created_at
                  FROM agent_operations o
                 WHERE o.owner_id = $1 AND o.reply_message_id = ANY($2)
                UNION ALL
                SELECT e.reply_message_id AS message_id, 'event_reply'::text AS link_source,
                       e.task_id, e.operation_id, o.seq AS operation_seq,
                       e.id AS event_id, COALESCE(o.instruction, e.summary) AS instruction,
-                      2 AS prio, e.created_at
+                      o.source_message_id AS op_source_msg_id, 2 AS prio, e.created_at
                  FROM agent_events e
                  LEFT JOIN agent_operations o ON o.id = e.operation_id
                 WHERE e.owner_id = $1 AND e.reply_message_id = ANY($2)
                UNION ALL
                SELECT o.source_message_id AS message_id, 'operation_source'::text AS link_source,
                       o.task_id, o.id AS operation_id, o.seq AS operation_seq,
-                      NULL::uuid AS event_id, o.instruction, 3 AS prio, o.created_at
+                      NULL::uuid AS event_id, o.instruction,
+                      o.source_message_id AS op_source_msg_id, 3 AS prio, o.created_at
                  FROM agent_operations o
                 WHERE o.owner_id = $1 AND o.source_message_id = ANY($2)
                UNION ALL
                SELECT t2.reply_message_id AS message_id, 'task_reply'::text AS link_source,
                       t2.id AS task_id, NULL::uuid AS operation_id, NULL::bigint AS operation_seq,
-                      NULL::uuid AS event_id, NULL::text AS instruction, 4 AS prio, t2.created_at
+                      NULL::uuid AS event_id, NULL::text AS instruction,
+                      t2.source_message_id AS op_source_msg_id, 4 AS prio, t2.created_at
                  FROM agent_tasks t2
                 WHERE t2.owner_id = $1 AND t2.reply_message_id = ANY($2)
                UNION ALL
                SELECT t2.source_message_id AS message_id, 'task_source'::text AS link_source,
                       t2.id AS task_id, NULL::uuid AS operation_id, NULL::bigint AS operation_seq,
-                      NULL::uuid AS event_id, NULL::text AS instruction, 5 AS prio, t2.created_at
+                      NULL::uuid AS event_id, NULL::text AS instruction,
+                      t2.source_message_id AS op_source_msg_id, 5 AS prio, t2.created_at
                  FROM agent_tasks t2
                 WHERE t2.owner_id = $1 AND t2.source_message_id = ANY($2)
            ) links
+           JOIN messages vis_m ON vis_m.id = links.message_id AND vis_m.deleted_at IS NULL
            JOIN agent_tasks t ON t.id = links.task_id AND t.owner_id = $1
            LEFT JOIN acp_hosts h ON h.id = t.host_id
           ORDER BY links.prio ASC, links.created_at ASC",

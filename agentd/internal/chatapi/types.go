@@ -454,40 +454,64 @@ type TaskAttachmentView struct {
 	Size         *int64  `json:"size,omitempty"`
 }
 
+// TaskArtifactView matches Rust artifacts::TaskArtifactView.
+type TaskArtifactView struct {
+	ArtifactID   string    `json:"artifact_id"`
+	AttachmentID string    `json:"attachment_id"`
+	MessageID    *string   `json:"message_id,omitempty"`
+	TaskID       string    `json:"task_id"`
+	OperationID  *string   `json:"operation_id,omitempty"`
+	EventID      *string   `json:"event_id,omitempty"`
+	Source       string    `json:"source"`
+	SourcePath   *string   `json:"source_path,omitempty"`
+	Available    bool      `json:"available"`
+	FileName     *string   `json:"file_name,omitempty"`
+	MIME         *string   `json:"mime,omitempty"`
+	Size         *int64    `json:"size,omitempty"`
+	Width        *int32    `json:"width,omitempty"`
+	Height       *int32    `json:"height,omitempty"`
+	HasThumb     bool      `json:"has_thumb"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 // TaskOperationView matches Rust tasks::TaskOperationView.
 type TaskOperationView struct {
-	ID                 string               `json:"id"`
-	TaskID             string               `json:"task_id"`
-	Seq                int64                `json:"seq"`
-	Kind               string               `json:"kind"`
-	ToolName           string               `json:"tool_name"`
-	Status             string               `json:"status"`
-	ApprovalRequired   bool                 `json:"approval_required"`
-	DispatchState      string               `json:"dispatch_state,omitempty"`
-	QueuedWhileOffline bool                 `json:"queued_while_offline,omitzero"`
-	ApprovalID         *string              `json:"approval_id,omitempty"`
-	ApprovalStatus     *string              `json:"approval_status,omitempty"`
-	ApprovalDecidedBy  *string              `json:"approval_decided_by,omitempty"`
-	ApprovalDecidedAt  *time.Time           `json:"approval_decided_at,omitempty"`
-	ReconcileStatus    *string              `json:"reconcile_status,omitempty"`
-	ReconcileReason    *string              `json:"reconcile_reason,omitempty"`
-	ReconcileEventID   *string              `json:"reconcile_event_id,omitempty"`
-	InputID            *string              `json:"input_id"`
-	SourceMessageID    *string              `json:"source_message_id"`
-	ReplyMessageID     *string              `json:"reply_message_id"`
-	TargetOpID         *string              `json:"target_op_id"`
-	Instruction        string               `json:"instruction"`
-	Params             json.RawMessage      `json:"params"`
-	AttachmentIDs      []string             `json:"attachment_ids"`
-	Attachments        []TaskAttachmentView `json:"attachments"`
-	ReceiptID          *string              `json:"receipt_id"`
-	ReceiptStatus      *string              `json:"receipt_status"`
-	Receipt            json.RawMessage      `json:"receipt"`
-	ReceiptAt          *time.Time           `json:"receipt_at"`
-	ResultSummary      *string              `json:"result_summary"`
-	Result             json.RawMessage      `json:"result"`
-	CreatedAt          time.Time            `json:"created_at"`
-	UpdatedAt          time.Time            `json:"updated_at"`
+	ID                            string               `json:"id"`
+	TaskID                        string               `json:"task_id"`
+	Seq                           int64                `json:"seq"`
+	Kind                          string               `json:"kind"`
+	ToolName                      string               `json:"tool_name"`
+	Status                        string               `json:"status"`
+	ApprovalRequired              bool                 `json:"approval_required"`
+	DispatchState                 string               `json:"dispatch_state,omitempty"`
+	QueuedWhileOffline            bool                 `json:"queued_while_offline,omitzero"`
+	ApprovalID                    *string              `json:"approval_id,omitempty"`
+	ApprovalStatus                *string              `json:"approval_status,omitempty"`
+	ApprovalDecidedBy             *string              `json:"approval_decided_by,omitempty"`
+	ApprovalDecidedAt             *time.Time           `json:"approval_decided_at,omitempty"`
+	ReconcileStatus               *string              `json:"reconcile_status,omitempty"`
+	ReconcileReason               *string              `json:"reconcile_reason,omitempty"`
+	ReconcileEventID              *string              `json:"reconcile_event_id,omitempty"`
+	InputID                       *string              `json:"input_id"`
+	SourceMessageID               *string              `json:"source_message_id"`
+	ReplyMessageID                *string              `json:"reply_message_id"`
+	TargetOpID                    *string              `json:"target_op_id"`
+	SourceRecalled                bool                 `json:"source_recalled,omitzero"`
+	Instruction                   string               `json:"instruction"`
+	DeliveredInstruction          *string              `json:"delivered_instruction,omitempty"`
+	DeliveredInstructionTruncated bool                 `json:"delivered_instruction_truncated,omitzero"`
+	DeliveredAttachments          json.RawMessage      `json:"delivered_attachments,omitempty"`
+	Params                        json.RawMessage      `json:"params"`
+	AttachmentIDs                 []string             `json:"attachment_ids"`
+	Attachments                   []TaskAttachmentView `json:"attachments"`
+	ReceiptID                     *string              `json:"receipt_id"`
+	ReceiptStatus                 *string              `json:"receipt_status"`
+	Receipt                       json.RawMessage      `json:"receipt"`
+	ReceiptAt                     *time.Time           `json:"receipt_at"`
+	ResultSummary                 *string              `json:"result_summary"`
+	Result                        json.RawMessage      `json:"result"`
+	CreatedAt                     time.Time            `json:"created_at"`
+	UpdatedAt                     time.Time            `json:"updated_at"`
 }
 
 // TaskEventView matches Rust tasks::TaskEventView.
@@ -535,6 +559,7 @@ type TaskView struct {
 	ResultSummary   *string             `json:"result_summary"`
 	Result          json.RawMessage     `json:"result"`
 	LastEvent       *TaskEventView      `json:"last_event"`
+	Artifacts       []TaskArtifactView  `json:"artifacts,omitempty"`
 	Operations      []TaskOperationView `json:"operations"`
 	Events          []TaskEventView     `json:"events"`
 	CreatedAt       time.Time           `json:"created_at"`
@@ -652,4 +677,33 @@ type InternalTasksListResp struct {
 	Tasks                  []TaskView            `json:"tasks"`
 	CurrentInputOperations []TaskOperationView   `json:"current_input_operations"`
 	MessageMatches         []MessageTaskLinkView `json:"message_matches"`
+}
+
+// FetchTaskArtifactReq matches Rust host_attachments::FetchTaskArtifactReq (deny_unknown_fields).
+type FetchTaskArtifactReq struct {
+	Path           string `json:"path"`
+	OperationID    string `json:"operation_id,omitempty"`
+	EventID        string `json:"event_id,omitempty"`
+	ClientUploadID string `json:"client_upload_id,omitempty"`
+	Caption        string `json:"caption,omitempty"`
+	DeliverMessage *bool  `json:"deliver_message,omitempty"`
+}
+
+// HostArtifactUploadResp matches Rust host_attachments::HostArtifactUploadResp.
+type HostArtifactUploadResp struct {
+	ArtifactID   string  `json:"artifact_id"`
+	AttachmentID string  `json:"attachment_id"`
+	MessageID    *string `json:"message_id,omitempty"`
+	TaskID       string  `json:"task_id"`
+	OperationID  *string `json:"operation_id,omitempty"`
+	EventID      *string `json:"event_id,omitempty"`
+	FileName     string  `json:"file_name"`
+	MIME         string  `json:"mime"`
+	Size         int64   `json:"size"`
+	Width        *int32  `json:"width,omitempty"`
+	Height       *int32  `json:"height,omitempty"`
+	HasThumb     bool    `json:"has_thumb"`
+	Source       string  `json:"source"`
+	SourcePath   *string `json:"source_path,omitempty"`
+	Replayed     bool    `json:"replayed"`
 }

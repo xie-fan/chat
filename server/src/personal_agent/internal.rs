@@ -1,6 +1,7 @@
 //! 个人 Agent 独立内网 HTTP listener 与服务鉴权路由（绝不挂载到公开 /v1）。
 
 use super::devices::{self, PersonalAgentHostView};
+use super::host_attachments::{self, FetchTaskArtifactReq, HostArtifactUploadResp};
 use super::tasks::{
     self, InternalTasksListResp, ListTasksQuery, OperateTaskReq, OperateTaskResp,
     ReconcileOperationReq, TaskView,
@@ -47,9 +48,10 @@ pub fn build_internal_router(state: SharedState) -> Router {
             "/inputs/{input_id}/tasks/reconcile",
             post(reconcile_task_handler),
         )
+        .route("/inputs/{input_id}/tasks/{task_id}", get(get_task_handler))
         .route(
-            "/inputs/{input_id}/tasks/{task_id}",
-            get(get_task_handler),
+            "/inputs/{input_id}/tasks/{task_id}/artifacts/fetch",
+            post(fetch_task_artifact_handler),
         )
         .route(
             "/inputs/{input_id}/messages/search",
@@ -278,6 +280,19 @@ async fn get_task_handler(
     let ctx = worker::verify_active_lease(&st, input_id, &token).await?;
     Ok(Json(
         tasks::get_task_for_owner(&st, ctx.owner_id, task_id).await?,
+    ))
+}
+
+async fn fetch_task_artifact_handler(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((input_id, task_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<FetchTaskArtifactReq>,
+) -> AppResult<Json<HostArtifactUploadResp>> {
+    let token = extract_lease_token(&headers, req.lease_token.as_deref())?;
+    Ok(Json(
+        host_attachments::fetch_task_artifact_for_lease(&st, input_id, &token, task_id, req)
+            .await?,
     ))
 }
 

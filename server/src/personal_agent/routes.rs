@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
-pub fn router() -> Router<SharedState> {
+pub fn router(cfg: &crate::config::Config) -> Router<SharedState> {
     Router::new()
         .route("/", get(get_personal_agent).put(put_personal_agent))
         .route("/models", get(list_my_models))
@@ -34,9 +34,16 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/batches/{batch_id}/cancel", post(cancel_batch))
         .route("/inputs/{input_id}/retry", post(retry_failed_input))
+        .route("/messages/{message_id}/detail", get(get_my_message_detail))
         .route("/tasks", get(list_my_tasks))
         .route("/tasks/{task_id}", get(get_my_task))
         .route("/tasks/{task_id}/actions", post(post_my_task_action))
+        .route(
+            "/host-ops/{task_id}/artifacts",
+            post(host_attachments::upload_host_task_artifact).layer(DefaultBodyLimit::max(
+                cfg.upload_max_bytes + UPLOAD_BODY_MARGIN,
+            )),
+        )
         .route(
             "/host-ops/{task_id}/{operation_id}/attachments/{attachment_id}",
             get(host_attachments::download_host_op_attachment),
@@ -691,6 +698,20 @@ async fn retry_failed_input(
         seq,
         status: "pending".to_string(),
     }))
+}
+
+/// GET /v1/personal-agent/messages/{message_id}/detail：
+/// 按需获取单条私聊消息对应的当轮任务详情（实际发出指令、附件、原文 Markdown、精准目标、允许操作与产物）；
+/// 跨用户、非成员、非任务消息或已撤回消息均返回 404。
+async fn get_my_message_detail(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(message_id): Path<Uuid>,
+) -> AppResult<Json<detail::MessageTaskDetailView>> {
+    let uid = require_human_owner(&st, &headers).await?;
+    Ok(Json(
+        detail::get_message_detail_for_owner(&st, uid, message_id).await?,
+    ))
 }
 
 /// GET /v1/personal-agent/tasks：返回当前主人自己的个人 Agent 任务清单（支持按状态、宿主、消息引用筛选）。

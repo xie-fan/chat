@@ -395,9 +395,38 @@ async fn broadcast_posted_inner(
     client_msg_id: Option<&str>,
 ) {
     if posted.inserted {
+        // 个人 Agent 私聊新消息广播时顺带水合轻量状态标志（不含长正文/长指令/本机路径）。
+        let pa_owner_status = if posted.message.deleted_at.is_none() {
+            if let Ok(Some(owner_id)) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT owner_id FROM personal_agents WHERE dm_id = $1",
+            )
+            .bind(conv)
+            .fetch_optional(&st.pool)
+            .await
+            {
+                let mut probe = vec![posted.message.clone()];
+                crate::personal_agent::hydrate_message_statuses(&st.pool, owner_id, &mut probe)
+                    .await;
+                probe
+                    .into_iter()
+                    .next()
+                    .and_then(|m| m.personal_agent_task)
+                    .map(|status| (owner_id, status))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let message_frame = |uid, key: Option<&str>| {
+            let mut message = posted.message_for(uid);
+            if let Some((owner_id, ref status)) = pa_owner_status {
+                if uid == owner_id {
+                    message.personal_agent_task = Some(status.clone());
+                }
+            }
             frame(&WsOut::Message {
-                message: posted.message_for(uid),
+                message,
                 client_msg_id: key.map(str::to_owned),
             })
         };
@@ -405,8 +434,18 @@ async fn broadcast_posted_inner(
         let mut visible = None;
         let mut redacted = None;
         for &uid in &posted.member_ids {
-            if uid == posted.message.sender_id && client_msg_id.is_some() {
-                st.send_to_user(uid, &message_frame(uid, client_msg_id));
+            if (uid == posted.message.sender_id && client_msg_id.is_some())
+                || pa_owner_status.as_ref().is_some_and(|(oid, _)| *oid == uid)
+            {
+                st.send_to_user(
+                    uid,
+                    &message_frame(
+                        uid,
+                        (uid == posted.message.sender_id)
+                            .then_some(client_msg_id)
+                            .flatten(),
+                    ),
+                );
                 continue;
             }
             let payload = if posted.reply_for(uid).is_some() {
@@ -873,6 +912,7 @@ mod tests {
             supervisor_card: None,
             ai_context: None,
             notify_silent: false,
+            personal_agent_task: None,
             created_at: Utc::now(),
         }
     }

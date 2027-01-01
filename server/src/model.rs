@@ -450,6 +450,9 @@ pub struct MessageView {
     /// 个人 Agent 受控设备消息的统一静默标记（为 true 时服务端推送与客户端本地提醒均静默，仍保留消息与已读同步）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_silent: bool,
+    /// 个人 Agent 私聊消息的轻量任务/当轮状态标志（展开时再按需请求 GET /v1/personal-agent/messages/{id}/detail）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_agent_task: Option<crate::personal_agent::PersonalAgentMessageStatusView>,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。
@@ -745,6 +748,24 @@ pub enum WsOut {
         summary: String,
         reason: &'static str,
         reminded_at: DateTime<Utc>,
+    },
+    /// 个人 Agent 任务/操作/审批/产物状态变化时的轻量同步帧（仅发给主人本人，不含长指令/原文/附件内容）。
+    PersonalAgentTaskUpdated {
+        conversation_id: Uuid,
+        task_id: Uuid,
+        task_status: String,
+        cancel_requested: bool,
+        message_ids: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_updates: Vec<crate::personal_agent::PersonalAgentMessageStatusUpdate>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_id: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation_status: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        approval_status: Option<String>,
+        artifact_count: i64,
+        updated_at: DateTime<Utc>,
     },
 }
 

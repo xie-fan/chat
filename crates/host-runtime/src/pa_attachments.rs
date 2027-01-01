@@ -411,6 +411,225 @@ pub fn cleanup_terminal_staged_attachments(store: &HostStore) {
     }
 }
 
+pub fn sniff_artifact_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+        {
+            return "application/vnd.android.package-archive";
+        }
+        return "application/zip";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("pdf") => "application/pdf",
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log") => "text/plain",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("zip") => "application/zip",
+        Some("gz" | "tgz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("apk") => "application/vnd.android.package-archive",
+        Some("exe" | "msi") => "application/octet-stream",
+        Some("deb") => "application/vnd.debian.binary-package",
+        Some("dmg") => "application/x-apple-diskimage",
+        _ => "application/octet-stream",
+    }
+}
+
+pub struct UploadTaskArtifactParams<'a> {
+    pub server_url: &'a str,
+    pub host_token: &'a str,
+    pub task_id: &'a str,
+    pub operation_id: Option<&'a str>,
+    pub event_id: Option<&'a str>,
+    pub client_upload_id: &'a str,
+    pub source: &'a str,
+    pub deliver_message: bool,
+    pub caption: Option<&'a str>,
+    pub canonical_file_path: &'a Path,
+}
+
+/// Uploads a verified local artifact file directly to the restricted host-op endpoint
+/// without copying to temporary files on disk.
+pub async fn upload_task_artifact(
+    params: UploadTaskArtifactParams<'_>,
+) -> Result<serde_json::Value, (String, String)> {
+    let task_uuid = Uuid::parse_str(params.task_id.trim())
+        .map_err(|_| ("invalid_params".into(), "无效的 task_id".into()))?;
+    let meta = fs::metadata(params.canonical_file_path).map_err(|e| {
+        (
+            "artifact_not_found".into(),
+            format!("无法读取目标产物文件：{e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(("artifact_not_file".into(), "目标路径不是普通文件".into()));
+    }
+    if meta.len() == 0 {
+        return Err(("artifact_empty".into(), "目标产物文件为空，无法上传".into()));
+    }
+    if meta.len() > MAX_STAGED_ATTACHMENT_BYTES {
+        return Err((
+            "artifact_too_large".into(),
+            format!(
+                "目标产物文件大小超过单文件上限（{} MiB）",
+                MAX_STAGED_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+
+    let path_owned = params.canonical_file_path.to_path_buf();
+    let (bytes, sha256) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), std::io::Error> {
+            let data = fs::read(&path_owned)?;
+            let sha = hex::encode(Sha256::digest(&data));
+            Ok((data, sha))
+        })
+        .await
+        .map_err(|e| {
+            (
+                "artifact_upload_failed".into(),
+                format!("读取产物线程异常：{e}"),
+            )
+        })?
+        .map_err(|e| {
+            (
+                "artifact_not_found".into(),
+                format!("读取产物文件失败：{e}"),
+            )
+        })?;
+
+    if bytes.is_empty() || bytes.len() as u64 > MAX_STAGED_ATTACHMENT_BYTES {
+        return Err((
+            "artifact_too_large".into(),
+            "目标产物文件为空或超出大小上限".into(),
+        ));
+    }
+
+    let mime = sniff_artifact_mime(params.canonical_file_path, &bytes);
+    let file_name = params
+        .canonical_file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("artifact")
+        .to_string();
+    let source_path = crate::dirs::clean_path_str(params.canonical_file_path);
+
+    let file_part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(file_name)
+        .mime_str(mime)
+        .map_err(|e| {
+            (
+                "artifact_upload_failed".into(),
+                format!("构造附件 MIME 失败：{e}"),
+            )
+        })?;
+
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", file_part)
+        .text("client_upload_id", params.client_upload_id.to_string())
+        .text("source", params.source.to_string())
+        .text("source_path", source_path)
+        .text("sha256", sha256)
+        .text(
+            "deliver_message",
+            if params.deliver_message {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
+        );
+
+    if let Some(op_id) = params.operation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        form = form.text("operation_id", op_id.to_string());
+    }
+    if let Some(ev_id) = params.event_id.map(str::trim).filter(|s| !s.is_empty()) {
+        form = form.text("event_id", ev_id.to_string());
+    }
+    if let Some(cap) = params.caption.map(str::trim).filter(|s| !s.is_empty()) {
+        form = form.text("caption", cap.to_string());
+    }
+
+    let base = normalize_server_url(params.server_url);
+    let client = http_client_for_url(&base);
+    let url = format!("{base}/v1/personal-agent/host-ops/{task_uuid}/artifacts");
+    let resp = client
+        .post(&url)
+        .bearer_auth(params.host_token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                "artifact_upload_failed".into(),
+                format!("上传产物到服务端失败：{e}"),
+            )
+        })?;
+
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let parsed = serde_json::from_str::<serde_json::Value>(&body_text).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(match status.as_u16() {
+                413 => "quota_or_size_exceeded",
+                403 => "artifact_forbidden",
+                404 => "task_not_found",
+                409 => "artifact_conflict",
+                _ => "artifact_upload_failed",
+            });
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").or_else(|| v.get("message")))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("上传产物失败（HTTP {status}）"));
+        return Err((code.to_string(), msg));
+    }
+
+    serde_json::from_str::<serde_json::Value>(&body_text).map_err(|e| {
+        (
+            "artifact_upload_failed".into(),
+            format!("服务端返回无效 JSON：{e}"),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

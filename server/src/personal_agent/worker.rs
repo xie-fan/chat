@@ -1,5 +1,6 @@
 //! 个人 Agent 内部工作核心：顺序领取、租约/代次校验、上下文/原消息/语音转写与原子 finish/fail。
 
+use super::artifacts;
 use super::crypto::{MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 use super::models::{self, ResolvedModelConfig};
 use super::notifications;
@@ -1857,6 +1858,37 @@ pub(crate) async fn finish_input(
             .await?;
     }
 
+    // 若为 device_event 回报，将本事件待送达的全部受控产物在摘要之后按序分条静默发成标准聊天附件消息
+    // （`notify_silent = true`，不二次唤醒主模型、不连响提醒）。
+    let artifact_posteds = if row.source_kind == "device_event" {
+        let ev_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id
+               FROM agent_events
+              WHERE owner_id = $1 AND input_id = $2
+              LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(input_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(ev_id) = ev_id {
+            let reply_to = posted.as_ref().map(|p| p.message.id);
+            artifacts::deliver_pending_event_artifacts_in_tx(
+                &mut tx,
+                owner_id,
+                dm_id,
+                row.agent_user_id,
+                ev_id,
+                reply_to,
+            )
+            .await?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     // 4. 更新 personal_agents 版本、历史水位与检查点；写入用量。
     let new_history_version = row.history_version + 1;
     if let Some(cp_val) = &new_checkpoint_json {
@@ -1928,9 +1960,12 @@ pub(crate) async fn finish_input(
 
     tx.commit().await?;
 
-    // 提交成功且释放所有 DB 锁后再广播新消息。
+    // 提交成功且释放所有 DB 锁后再广播新消息（先广播摘要，再按序广播各条静默产物附件消息）。
     if let Some(p) = &posted {
         crate::ws::broadcast_posted(st, dm_id, p).await;
+    }
+    for art_p in &artifact_posteds {
+        crate::ws::broadcast_posted(st, dm_id, art_p).await;
     }
 
     Ok(resp)
@@ -2100,6 +2135,39 @@ pub(crate) async fn fail_input(
         notifications::record_event_reply_notification_in_tx(&mut tx, eval, false).await?;
     }
 
+    // 即使主模型摘要失败，也确保已入库的受控设备产物按序静默送达，避免产物孤立遗失。
+    let artifact_posteds = if row.source_kind == "device_event"
+        && row.enabled
+        && !row.owner_disabled
+        && !row.agent_disabled
+    {
+        let ev_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id
+                   FROM agent_events
+                  WHERE owner_id = $1 AND input_id = $2
+                  LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(input_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(ev_id) = ev_id {
+            artifacts::deliver_pending_event_artifacts_in_tx(
+                &mut tx,
+                owner_id,
+                dm_id,
+                row.agent_user_id,
+                ev_id,
+                posted.as_ref().map(|p| p.message.id),
+            )
+            .await?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     insert_usage_records(&mut tx, owner_id, input_id, &req.usage).await?;
 
     let stored_error = if error_message.is_empty() {
@@ -2138,6 +2206,9 @@ pub(crate) async fn fail_input(
 
     if let Some(p) = &posted {
         crate::ws::broadcast_posted(st, dm_id, p).await;
+    }
+    for art_p in &artifact_posteds {
+        crate::ws::broadcast_posted(st, dm_id, art_p).await;
     }
 
     Ok(resp)

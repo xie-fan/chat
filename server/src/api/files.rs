@@ -87,13 +87,15 @@ impl Drop for TempUpload {
     }
 }
 
-/// multipart 读取结果：file 字段边收边写临时文件（超限/超配额排空打标），
+/// multipart 读取结果：file 字段边收边写临时文件（超限/超配额排空打标，同步流式计算 SHA-256），
 /// text_fields 白名单里的普通文本字段收进 fields。
 pub(crate) struct UploadRead {
     pub fields: std::collections::HashMap<String, String>,
     pub file_name: String,
     pub mime: String,
     pub file: Option<TempUpload>,
+    pub file_size: usize,
+    pub file_sha256: Option<String>,
     pub over_quota: bool,
 }
 
@@ -113,6 +115,7 @@ pub(crate) async fn read_upload(
     used_bytes: i64,
     text_fields: &[&'static str],
 ) -> AppResult<UploadRead> {
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
     let size_error = || {
         AppError::payload_too_large(format!(
@@ -128,11 +131,14 @@ pub(crate) async fn read_upload(
         }
     };
     let mut too_large = false;
+    let mut saw_file = false;
     let mut rd = UploadRead {
         fields: std::collections::HashMap::new(),
         file_name: "file".to_string(),
         mime: "application/octet-stream".to_string(),
         file: None,
+        file_size: 0,
+        file_sha256: None,
         over_quota: false,
     };
     while let Some(mut field) = mp
@@ -141,7 +147,8 @@ pub(crate) async fn read_upload(
         .map_err(multipart_error)?
     {
         let name = field.name().unwrap_or_default().to_string();
-        if name == "file" && rd.file.is_none() {
+        if name == "file" && !saw_file {
+            saw_file = true;
             if let Some(n) = field.file_name() {
                 rd.file_name = n.to_string();
             }
@@ -157,6 +164,7 @@ pub(crate) async fn read_upload(
             let mut f = tokio::fs::File::create(&tmp.path)
                 .await
                 .map_err(|e| AppError::internal(format!("store file: {e}")))?;
+            let mut hasher = Sha256::new();
             while let Some(chunk) = field
                 .chunk()
                 .await
@@ -168,17 +176,26 @@ pub(crate) async fn read_upload(
                 tmp.size += chunk.len();
                 if tmp.size > max_bytes {
                     too_large = true;
-                } else if rd.over_quota || quota_bytes.is_some_and(|qb| used_bytes + tmp.size as i64 > qb) {
-                    rd.over_quota = true;
                 } else {
-                    f.write_all(&chunk)
-                        .await
-                        .map_err(|e| AppError::internal(format!("store file: {e}")))?;
+                    hasher.update(&chunk);
+                    if rd.over_quota
+                        || quota_bytes.is_some_and(|qb| used_bytes + tmp.size as i64 > qb)
+                    {
+                        rd.over_quota = true;
+                    } else {
+                        f.write_all(&chunk)
+                            .await
+                            .map_err(|e| AppError::internal(format!("store file: {e}")))?;
+                    }
                 }
             }
             f.flush()
                 .await
                 .map_err(|e| AppError::internal(format!("store file: {e}")))?;
+            rd.file_size = tmp.size;
+            if !too_large && tmp.size > 0 {
+                rd.file_sha256 = Some(hex::encode(hasher.finalize()));
+            }
             if !too_large && !rd.over_quota {
                 rd.file = Some(tmp);
             }
@@ -197,7 +214,7 @@ pub(crate) async fn read_upload(
 }
 
 /// 写盘 + 图片尺寸/缩略图 + attachments 行。
-async fn store_upload(
+pub(crate) async fn store_upload(
     st: &SharedState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     uploader: Uuid,
@@ -407,7 +424,8 @@ pub(super) async fn delete_unattached_file(
         "DELETE FROM attachments a
           WHERE a.id = $1 AND a.uploader_id = $2
             AND a.recalled_at IS NULL AND a.record_message_id IS NULL
-            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.attachment_id = a.id)",
+            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.attachment_id = a.id)
+            AND NOT EXISTS (SELECT 1 FROM agent_artifacts aa WHERE aa.attachment_id = a.id)",
     )
     .bind(id)
     .bind(uid)
@@ -479,9 +497,18 @@ async fn member_attachment(st: &SharedState, id: Uuid, uid: Uuid) -> AppResult<F
            FROM attachments a
            JOIN memberships m ON m.conversation_id = a.conv_id AND m.user_id = $2
           WHERE a.id = $1 AND a.recalled_at IS NULL
-            AND (a.uploader_id = $2 OR a.record_message_id IS NOT NULL OR EXISTS (
-                 SELECT 1 FROM messages msg WHERE msg.attachment_id = a.id
-                    AND msg.conversation_id = a.conv_id AND msg.deleted_at IS NULL))",
+            AND (a.uploader_id = $2
+                 OR a.record_message_id IS NOT NULL
+                 OR EXISTS (
+                     SELECT 1 FROM messages msg WHERE msg.attachment_id = a.id
+                        AND msg.conversation_id = a.conv_id AND msg.deleted_at IS NULL
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM agent_artifacts aa
+                      WHERE aa.attachment_id = a.id
+                        AND aa.owner_id = $2
+                        AND aa.message_id IS NULL
+                 ))",
     )
     .bind(id)
     .bind(uid)

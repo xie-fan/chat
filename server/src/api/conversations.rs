@@ -225,6 +225,7 @@ pub(super) async fn hydrate_conversation_last_message_cards(
     }
     if !card_msgs.is_empty() {
         crate::supervisor::hydrate_supervisor_cards(&st.pool, uid, &mut card_msgs).await;
+        crate::personal_agent::hydrate_message_statuses(&st.pool, uid, &mut card_msgs).await;
         for (idx, hydrated) in card_indices.into_iter().zip(card_msgs) {
             out[idx].last_message = Some(hydrated);
         }

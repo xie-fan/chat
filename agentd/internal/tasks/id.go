@@ -7,10 +7,11 @@ import (
 )
 
 const (
-	idNamespaceCreateTask = "chat:pa:v1:create_task"
-	idNamespaceCreateOp   = "chat:pa:v1:create_op"
-	idNamespaceAppendOp   = "chat:pa:v1:append_op"
-	idNamespaceCancelOp   = "chat:pa:v1:cancel_op"
+	idNamespaceCreateTask     = "chat:pa:v1:create_task"
+	idNamespaceCreateOp       = "chat:pa:v1:create_op"
+	idNamespaceAppendOp       = "chat:pa:v1:append_op"
+	idNamespaceCancelOp       = "chat:pa:v1:cancel_op"
+	idNamespaceArtifactUpload = "chat:pa:v1:artifact_upload"
 )
 
 // DeriveCreateIDs deterministically derives stable task_id and op_id from the current
@@ -59,6 +60,17 @@ func DeriveCancelOpID(inputID, taskID, targetOpID string) string {
 		strings.ToLower(strings.TrimSpace(targetOpID)),
 	}, "\x00")
 	return deriveDeterministicUUID(idNamespaceCancelOp, base)
+}
+
+// DeriveArtifactUploadID deterministically derives a stable client_upload_id for fetching a specific
+// task artifact path within inputID so retries never create duplicate Chat attachments or messages.
+func DeriveArtifactUploadID(inputID, taskID, artifactPath string) string {
+	base := strings.Join([]string{
+		strings.TrimSpace(inputID),
+		strings.ToLower(strings.TrimSpace(taskID)),
+		normalizeTargetKey(artifactPath),
+	}, "\x00")
+	return deriveDeterministicUUID(idNamespaceArtifactUpload, base)
 }
 
 // normalizeTargetKey mirrors Rust's normalize_host_path_key:

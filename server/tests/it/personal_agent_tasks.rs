@@ -67,16 +67,25 @@ impl TaskFixture {
     }
 
     async fn pair_host(&self, owner: &TestUser, name: &str) -> Uuid {
+        self.pair_host_with_creds(owner, name).await.0
+    }
+
+    async fn pair_host_with_creds(&self, owner: &TestUser, name: &str) -> (Uuid, String, Uuid) {
+        let install_id = Uuid::new_v4();
         let (c, pair) = api_req(
             &self.base,
             Some(&owner.access),
             Method::POST,
             "/v1/acp/hosts/pair-local",
-            Some(json!({ "install_id": Uuid::new_v4(), "host_name": name })),
+            Some(json!({ "install_id": install_id, "host_name": name })),
         )
         .await;
         assert_eq!(c, 200, "{pair}");
-        Uuid::parse_str(pair["host_id"].as_str().unwrap()).unwrap()
+        (
+            Uuid::parse_str(pair["host_id"].as_str().unwrap()).unwrap(),
+            pair["host_token"].as_str().unwrap().to_string(),
+            install_id,
+        )
     }
 
     async fn put_snapshot(&self, host_id: Uuid, user_id: &str, snap: Value) {
@@ -634,11 +643,21 @@ async fn personal_agent_task_register_retry_conflict_append_and_reference_lookup
     )
     .await;
     assert_eq!(c, 200, "{task_view}");
-    assert_eq!(
-        task_view["operations"][0]["attachments"][0]["available"],
-        false
+    assert_eq!(task_view["operations"][0]["source_recalled"], true);
+    assert!(
+        task_view["operations"][0]["attachment_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "recalled source op must not leak attachment_ids: {task_view}"
     );
-    assert!(task_view["operations"][0]["attachments"][0]["file_name"].is_null());
+    assert!(
+        task_view["operations"][0]["attachments"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "recalled source op must not leak attachments: {task_view}"
+    );
     assert_eq!(task_view["operations"][0]["reply_message_id"], reply1_id);
     assert_eq!(task_view["operations"][1]["reply_message_id"], reply2_id);
 }
@@ -1545,4 +1564,1861 @@ async fn personal_agent_verbatim_instruction_preserved_hashed_and_validated() {
         list_resp["message_matches"][0]["instruction_excerpt"],
         raw_verbatim
     );
+}
+
+/// 按消息取当轮详情（31,388+ 字原样指令与 44,677+ 字 Markdown 原文，追加第 2 轮后旧轮不变）、
+/// 64 KiB JSON 与长指令分离、伪造 host WS artifacts attachment_id 拦截、跨用户/转发/撤回可见性（含任务 API 不绕过）、
+/// 停用后审批拒绝与重开审批幂等 + WS `personal_agent_task_updated` + 断线重拉。
+#[tokio::test]
+async fn personal_agent_message_detail_per_turn_long_text_visibility_and_ws_sync() {
+    let fx = TaskFixture::new("t11b_detail").await;
+    let host_id = fx.pair_host(&fx.alice, "DetailPC").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true }],
+            "projects": [{
+                "id": "proj-1",
+                "name": "ChatApp",
+                "directories": ["/srv/work"],
+                "source": "manual"
+            }]
+        }),
+    )
+    .await;
+
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+    let ws_b = open_ws(&fx.base, &fx.bob).await;
+    let att_alice = upload_img(&fx.base, &fx.alice_dm, &fx.alice.access, "spec.png").await;
+    let att_bob = upload_img(&fx.base, &fx.bob_dm, &fx.bob.access, "bob_secret.png").await;
+
+    // 1. Round 1：31,388+ 字符（中英文、CRLF、首尾缩进及末尾两空格）+ >64 KiB UTF-8 实发指令 + 44,677+ 字 Markdown 原文。
+    let long_instr_unit =
+        "  第一行中文原样指令保留换行与缩进 CRLF\r\n    第二行中英文混合内容测试字节预算\r\n";
+    let mut r1_instr = String::with_capacity(96_000);
+    while r1_instr.chars().count() < 31_380 {
+        r1_instr.push_str(long_instr_unit);
+    }
+    r1_instr.push_str("END_R1  ");
+    assert!(r1_instr.chars().count() >= 31_388);
+    assert!(r1_instr.chars().count() <= 32_000);
+    let r1_delivered = format!(
+        "{r1_instr}\n\n[Chat Attachments]\n- spec.png (image/png): /srv/work/.chat-pa-tmp/op1/01_spec.png\n"
+    );
+    assert!(
+        r1_delivered.len() > 64 * 1024,
+        "delivered instruction UTF-8 bytes ({}) should exceed 64 KiB JSON budget",
+        r1_delivered.len()
+    );
+
+    let md_unit =
+        "## 章节标题\r\n```rust\r\n    let keep_indent = true;\r\n```\r\n正文细节与中文说明。\r\n";
+    let mut r1_markdown = String::with_capacity(140_000);
+    r1_markdown.push_str("  # 开头缩进保留\r\n");
+    while r1_markdown.chars().count() < 44_670 {
+        r1_markdown.push_str(md_unit);
+    }
+    r1_markdown.push_str("TAIL_MD  ");
+    assert!(r1_markdown.chars().count() >= 44_677);
+
+    let m1 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({
+            "client_msg_id": uniq(),
+            "content": "请按规范检查第一轮",
+            "attachment_id": &att_alice
+        }),
+    )
+    .await;
+    let m1_id = m1["id"].as_str().unwrap().to_string();
+
+    let j1 = fx.claim_for(&fx.alice).await;
+    let in1 = j1["lease"]["input_id"].as_str().unwrap();
+    let tok1 = j1["lease"]["token"].as_str().unwrap();
+    let task_id = Uuid::new_v4();
+    let op1_id = Uuid::new_v4();
+    let (c, reg1) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op1_id,
+            "source_message_id": &m1_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "project_id": "proj-1",
+            "work_dir": "/srv/work",
+            "title": "两轮详情验收任务",
+            "instruction": &r1_instr,
+            "attachment_ids": [&att_alice],
+            "verbatim": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg1}");
+    let (c, fin1) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/finish"),
+        Some(json!({
+            "base_history_version": j1["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "第一轮已排队", "reply_to_id": &m1_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin1}");
+    let op1_reply_msg_id = fin1["reply_message_id"].as_str().unwrap().to_string();
+
+    // 宿主发回 dispatched 事件（正文承载 >64 KiB 实发指令，payload 保持紧凑）与完成事件（含伪造的 Bob attachment_id）。
+    let disp1 = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op1_id),
+            external_event_id: format!("pa:{op1_id}:dispatched"),
+            kind: "running".into(),
+            native_session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            native_turn_id: None,
+            summary: "指令已送达 codex".into(),
+            content: r1_delivered.clone(),
+            artifacts: json!([]),
+            payload: json!({
+                "dispatched_to_native": true,
+                "waiting_for_hook": false,
+                "executor": "codex",
+                "attachment_count": 1,
+                "delivered_instruction_bytes": r1_delivered.len(),
+                "delivered_attachments": [{
+                    "attachment_id": &att_alice,
+                    "file_name": "spec.png",
+                    "mime": "image/png",
+                    "delivery": "cli_flag_image",
+                    "local_path": "/srv/work/.chat-pa-tmp/op1/01_spec.png"
+                }]
+            }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!disp1.duplicate);
+
+    let done1 = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op1_id),
+            external_event_id: format!("pa:{op1_id}:done"),
+            kind: "completed".into(),
+            native_session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            native_turn_id: Some("turn-1".into()),
+            summary: "第一轮完成摘要".into(),
+            content: r1_markdown.clone(),
+            // 混入伪造的 Bob 附件 ID，验证服务端严格剔除而非冒用。
+            artifacts: json!([
+                { "attachment_id": &att_bob, "file_name": "stolen.png" },
+                { "name": "summary-note.txt" }
+            ]),
+            payload: json!({ "source": "host_cli" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(done1.enqueued_input_id.is_some());
+    let ev1_job = fx.claim_for(&fx.alice).await;
+    let ev1_in = ev1_job["lease"]["input_id"].as_str().unwrap();
+    let ev1_tok = ev1_job["lease"]["token"].as_str().unwrap();
+    let (c, ev1_fin) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(ev1_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{ev1_in}/finish"),
+        Some(json!({
+            "base_history_version": ev1_job["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "第一轮汇报摘要（<=4000字）", "reply_to_id": &m1_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{ev1_fin}");
+    let ev1_reply_msg_id = ev1_fin["reply_message_id"].as_str().unwrap().to_string();
+
+    // 2. Round 2：向同一任务追加第 2 轮操作与结果。
+    let m2 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "继续第二轮补充", "reply_to_id": &ev1_reply_msg_id }),
+    )
+    .await;
+    let m2_id = m2["id"].as_str().unwrap().to_string();
+    let j2 = fx.claim_for(&fx.alice).await;
+    let in2 = j2["lease"]["input_id"].as_str().unwrap();
+    let tok2 = j2["lease"]["token"].as_str().unwrap();
+    let op2_id = Uuid::new_v4();
+    let r2_instr = "  第二轮短指令\r\n  ";
+    let r2_markdown = "  # 第二轮 Markdown\r\n结果 B  ";
+    let (c, reg2) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok2),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in2}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": task_id,
+            "op_id": op2_id,
+            "source_message_id": &m2_id,
+            "instruction": r2_instr,
+            "verbatim": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg2}");
+    let (c, fin2) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok2),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in2}/finish"),
+        Some(json!({
+            "base_history_version": j2["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "第二轮已追加", "reply_to_id": &m2_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin2}");
+    let _ = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op2_id),
+            external_event_id: format!("pa:{op2_id}:dispatched"),
+            kind: "running".into(),
+            native_session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            native_turn_id: None,
+            summary: "第二轮已送达".into(),
+            content: r2_instr.into(),
+            artifacts: json!([]),
+            payload: json!({ "dispatched_to_native": true, "executor": "codex" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op2_id),
+            external_event_id: format!("pa:{op2_id}:done"),
+            kind: "completed".into(),
+            native_session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            native_turn_id: Some("turn-2".into()),
+            summary: "第二轮完成摘要".into(),
+            content: r2_markdown.into(),
+            artifacts: json!([]),
+            payload: json!({ "source": "host_cli" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ev2_job = fx.claim_for(&fx.alice).await;
+    let ev2_in = ev2_job["lease"]["input_id"].as_str().unwrap();
+    let ev2_tok = ev2_job["lease"]["token"].as_str().unwrap();
+    let (c, ev2_fin) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(ev2_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{ev2_in}/finish"),
+        Some(json!({
+            "base_history_version": ev2_job["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "第二轮汇报摘要", "reply_to_id": &m2_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{ev2_fin}");
+    let ev2_reply_msg_id = ev2_fin["reply_message_id"].as_str().unwrap().to_string();
+
+    // 3. 断言：追加第 2 轮后，第 1 轮消息详情仍逐字保持第 1 轮（31,388+ 指令 & 44,677+ Markdown），第 2 轮返回第 2 轮！
+    for msg_id in [&m1_id, &op1_reply_msg_id, &ev1_reply_msg_id] {
+        let (c, d1) = api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::GET,
+            &format!("/v1/personal-agent/messages/{msg_id}/detail"),
+            None,
+        )
+        .await;
+        assert_eq!(c, 200, "msg {msg_id}: {d1}");
+        assert_eq!(d1["operation"]["id"], op1_id.to_string());
+        assert_eq!(d1["operation"]["instruction"].as_str().unwrap(), r1_instr);
+        assert_eq!(
+            d1["operation"]["delivered_instruction"].as_str().unwrap(),
+            r1_delivered
+        );
+        assert_eq!(d1["event"]["content"].as_str().unwrap(), r1_markdown);
+        assert_eq!(d1["event"]["text_status"], "full");
+        assert_eq!(d1["event"]["content_truncated"], false);
+        assert_eq!(d1["target"]["project_name"], "ChatApp");
+        assert_eq!(d1["target"]["work_dir"], "/srv/work");
+        assert_eq!(
+            d1["target"]["native_session_id"],
+            "11111111-1111-4111-8111-111111111111"
+        );
+        // 伪造的 Bob attachment_id 已被剔除，不得出现在 artifacts。
+        assert!(d1["artifacts"].as_array().unwrap().is_empty());
+    }
+
+    let (c, d2) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{ev2_reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d2}");
+    assert_eq!(d2["operation"]["id"], op2_id.to_string());
+    assert_eq!(d2["operation"]["instruction"].as_str().unwrap(), r2_instr);
+    assert_eq!(d2["event"]["content"].as_str().unwrap(), r2_markdown);
+
+    // GET /tasks/{id} 同样保留两轮完整原文，且事件 artifacts 中不包含伪造的 Bob attachment_id。
+    let (c, task_view) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{task_view}");
+    assert_eq!(
+        task_view["operations"][0]["delivered_instruction"]
+            .as_str()
+            .unwrap(),
+        r1_delivered
+    );
+    assert_eq!(
+        task_view["operations"][1]["instruction"].as_str().unwrap(),
+        r2_instr
+    );
+    let ev1_arts_str = task_view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["external_event_id"] == format!("pa:{op1_id}:done"))
+        .unwrap()["artifacts"]
+        .to_string();
+    assert!(
+        !ev1_arts_str.contains(&att_bob),
+        "spoofed attachment_id must be stripped"
+    );
+
+    // 4. 列表消息只带轻量 personal_agent_task 标志，不塞入长指令、长 Markdown 或本机路径。
+    let (c, hist) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/conversations/{}/messages?limit=20", fx.alice_dm),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{hist}");
+    let hist_str = hist.to_string();
+    assert!(
+        !hist_str.contains(".chat-pa-tmp"),
+        "list must never leak host local path"
+    );
+    assert!(
+        !hist_str.contains("TAIL_MD"),
+        "list must never inline full Markdown"
+    );
+    assert!(
+        !hist_str.contains("END_R1"),
+        "list must never inline full instruction"
+    );
+    let ev1_row = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == ev1_reply_msg_id)
+        .unwrap();
+    assert_eq!(
+        ev1_row["personal_agent_task"]["task_id"],
+        task_id.to_string()
+    );
+    assert_eq!(ev1_row["personal_agent_task"]["has_detail"], true);
+    assert_eq!(ev1_row["personal_agent_task"]["has_instruction"], true);
+    assert_eq!(ev1_row["personal_agent_task"]["has_result"], true);
+
+    // 5. 跨用户拒绝（Bob 查 Alice 消息详情 / 附件 / 操作一律 404）；转发只带选中短正文，不泄漏详情与路径。
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.bob.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{ev1_reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 404);
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/files/{att_bob}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 404);
+
+    // Alice 与 Bob 加好友后转发第 1 轮汇报到两人私聊：仅带选中内容，无 personal_agent_task，详情 404。
+    let (_, req_f) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/friends/requests",
+        Some(json!({ "username": &fx.bob.username })),
+    )
+    .await;
+    let _ = api_req(
+        &fx.base,
+        Some(&fx.bob.access),
+        Method::POST,
+        &format!(
+            "/v1/friends/requests/{}/accept",
+            req_f["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    let (c, convs) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        "/v1/conversations",
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{convs}");
+    let ab_dm_id = convs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "dm" && c["peer"]["id"] == fx.bob.id)
+        .expect("alice-bob dm must exist after accepting friend request")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c, fwd) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/messages/{ev1_reply_msg_id}/forward"),
+        Some(json!({ "conversation_ids": [&ab_dm_id], "client_op_id": Uuid::new_v4() })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fwd}");
+    let fwd_msg = &fwd["results"][0]["message"];
+    assert_eq!(fwd_msg["content"], "第一轮汇报摘要（<=4000字）");
+    assert!(fwd_msg.get("personal_agent_task").is_none());
+    let fwd_msg_id = fwd_msg["id"].as_str().unwrap();
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::GET,
+            &format!("/v1/personal-agent/messages/{fwd_msg_id}/detail"),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.bob.access),
+            Method::GET,
+            &format!("/v1/personal-agent/messages/{fwd_msg_id}/detail"),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+
+    // 6. 撤回可见性：保留旧规则（仅发送者可撤回）；主人撤回第 1 轮源消息后，详情与任务 API 均不可绕过。
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/messages/{ev1_reply_msg_id}/recall"),
+            None,
+        )
+        .await
+        .0,
+        403,
+        "DM non-sender recall rule must remain enforced"
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/messages/{m1_id}/recall"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::GET,
+            &format!("/v1/personal-agent/messages/{m1_id}/detail"),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+    let (c, by_recalled) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks?message_id={m1_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert!(
+        by_recalled.as_array().unwrap().is_empty(),
+        "GET /tasks?message_id=<recalled> must not leak recalled message links"
+    );
+    let (c, d1_after_recall) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{ev1_reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d1_after_recall}");
+    assert_eq!(d1_after_recall["title"], "原消息已撤回");
+    assert_eq!(d1_after_recall["operation"]["source_recalled"], true);
+    assert_eq!(d1_after_recall["operation"]["instruction"], "");
+    assert!(d1_after_recall["operation"]
+        .get("delivered_instruction")
+        .is_none());
+    assert!(
+        d1_after_recall["operation"]["attachments"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "recalled source detail must not leak original attachment_id: {d1_after_recall}"
+    );
+    assert!(d1_after_recall["operation"]["delivered_attachments"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // 正常执行结果正文仍保留。
+    assert_eq!(
+        d1_after_recall["event"]["content"].as_str().unwrap(),
+        r1_markdown
+    );
+
+    let (c, t_after_recall) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{t_after_recall}");
+    assert_eq!(t_after_recall["title"], "原消息已撤回");
+    assert_eq!(t_after_recall["operations"][0]["source_recalled"], true);
+    assert_eq!(t_after_recall["operations"][0]["instruction"], "");
+    assert!(t_after_recall["operations"][0]
+        .get("delivered_instruction")
+        .is_none());
+    assert!(t_after_recall["operations"][0]["attachment_ids"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(t_after_recall["operations"][0]["attachments"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(t_after_recall["operations"][0]
+        .get("delivered_attachments")
+        .is_none());
+    // 受管 CLI dispatched_to_native 事件的正文、payload.delivered_attachments 与 receipt 不得泄露撤回指令或原图路径。
+    let disp_ext_id = format!("pa:{op1_id}:dispatched");
+    let disp_ev1 = t_after_recall["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["external_event_id"] == disp_ext_id)
+        .expect("dispatched event present");
+    assert_eq!(disp_ev1["content"], "");
+    assert!(disp_ev1["payload"].get("delivered_attachments").is_none());
+    assert!(t_after_recall["operations"][0]["receipt"]
+        .get("delivered_instruction_sha256")
+        .is_none());
+    let task_dump = serde_json::to_string(&t_after_recall).unwrap();
+    assert!(
+        !task_dump.contains(&att_alice),
+        "leaked recalled att_alice in /tasks/{{id}}"
+    );
+    assert!(
+        !task_dump.contains("/srv/work/.chat-pa-tmp/op1/01_spec.png"),
+        "leaked recalled local_path"
+    );
+    assert!(
+        !task_dump.contains("第一行中文原样指令保留换行与缩进"),
+        "leaked recalled instruction in /tasks/{{id}}"
+    );
+
+    // GET /tasks 与 GET /tasks?message_id=<回报> 同样无泄露，第 2 轮保持完好。
+    let (c, list_by_reply) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks?message_id={ev1_reply_msg_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{list_by_reply}");
+    let list_dump = serde_json::to_string(&list_by_reply).unwrap();
+    assert!(!list_dump.contains(&att_alice));
+    assert!(!list_dump.contains("/srv/work/.chat-pa-tmp/op1/01_spec.png"));
+    assert!(!list_dump.contains("第一行中文原样指令保留换行与缩进"));
+    // 第 2 轮未撤回，保持完好。
+    assert_eq!(t_after_recall["operations"][1]["instruction"], r2_instr);
+
+    // 7. 停用限制 + POST /tasks/{id}/actions 幂等 + WS `personal_agent_task_updated` + 断线重拉。
+    drop(ws_a);
+    let mut ws_s7 = open_ws(&fx.base, &fx.alice).await;
+    let m3 = ws_send(
+        &mut ws_s7,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "写个需要审批的文件" }),
+    )
+    .await;
+    drop(ws_s7);
+    let m3_id = m3["id"].as_str().unwrap().to_string();
+    let j3 = fx.claim_for(&fx.alice).await;
+    let in3 = j3["lease"]["input_id"].as_str().unwrap();
+    let tok3 = j3["lease"]["token"].as_str().unwrap();
+    let wf_task = Uuid::new_v4();
+    let wf_op = Uuid::new_v4();
+    let (c, wf_reg) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok3),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in3}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": wf_task,
+            "op_id": wf_op,
+            "source_message_id": &m3_id,
+            "task_kind": "local_tool",
+            "host_id": host_id,
+            "executor": "write_file",
+            "tool_args": { "path": "/srv/work/out.txt", "content": "ok" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{wf_reg}");
+    let approval_id = wf_reg["operation"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c, fin3) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok3),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in3}/finish"),
+        Some(json!({
+            "base_history_version": j3["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "等待审批写入", "reply_to_id": &m3_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin3}");
+    let wf_reply_id = fin3["reply_message_id"].as_str().unwrap().to_string();
+
+    // 停用个人 Agent 后：详情保留历史可读，但 can_approve=false 且 POST /actions approve 返回 409。
+    assert_eq!(
+        put_pa(&fx.base, &fx.alice.access, json!({ "enabled": false }))
+            .await
+            .0,
+        200
+    );
+    let (c, d_dis) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{wf_reply_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_dis}");
+    assert_eq!(d_dis["actions"]["can_approve"], false);
+    assert_eq!(
+        d_dis["actions"]["disabled_reason"],
+        "personal_agent_disabled"
+    );
+    let (c, apr_dis) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{wf_task}/actions"),
+        Some(json!({ "action": "approve", "operation_id": wf_op, "approval_id": &approval_id })),
+    )
+    .await;
+    assert_eq!(c, 409, "{apr_dis}");
+    assert_eq!(apr_dis["code"], "personal_agent_disabled");
+
+    // 重新启用并批准：WS 收到 personal_agent_task_updated，重复审批幂等，断线重连拉列表同步最新状态。
+    assert_eq!(
+        put_pa(&fx.base, &fx.alice.access, json!({ "enabled": true }))
+            .await
+            .0,
+        200
+    );
+    let mut ws_fresh = open_ws(&fx.base, &fx.alice).await;
+    let (c, apr_ok) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{wf_task}/actions"),
+        Some(json!({ "action": "approve", "operation_id": wf_op, "approval_id": &approval_id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{apr_ok}");
+    assert_eq!(apr_ok["replayed"], false);
+    assert_eq!(apr_ok["operation"]["approval_status"], "approved");
+
+    let ws_upd = next_of(&mut ws_fresh, "personal_agent_task_updated").await;
+    assert_eq!(ws_upd["task_id"], wf_task.to_string());
+    assert_eq!(ws_upd["approval_status"], "approved");
+    assert!(ws_upd["message_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == &wf_reply_id));
+
+    let (c, apr_dup) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{wf_task}/actions"),
+        Some(json!({ "action": "approve", "operation_id": wf_op, "approval_id": &approval_id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{apr_dup}");
+    assert_eq!(apr_dup["replayed"], true);
+
+    // 模拟断线后重拉消息与详情：状态与按钮均已收敛。
+    drop(ws_fresh);
+    drop(ws_b);
+    let (c, d_reconn) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{wf_reply_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_reconn}");
+    assert_eq!(d_reconn["status"], "queued");
+    assert_eq!(d_reconn["operation"]["approval"]["status"], "approved");
+    assert_eq!(d_reconn["actions"]["can_approve"], false);
+}
+
+/// 撤回单个附件时，任务查询、指令与回执只隐藏被撤回的原件。
+#[tokio::test]
+async fn personal_agent_standalone_attachment_recall_and_tool_query_visibility() {
+    let fx = TaskFixture::new("t11b2_att_vis").await;
+    let host_id = fx.pair_host(&fx.alice, "VisBox").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true, "installed": true, "available": true }],
+            "projects": []
+        }),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let att_secret = upload_img(&fx.base, &fx.alice_dm, &fx.alice.access, "secret.png").await;
+    let att_keep = upload_img(&fx.base, &fx.alice_dm, &fx.alice.access, "keep.png").await;
+    let m_secret = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "敏感图", "attachment_id": &att_secret }),
+    )
+    .await;
+    let m_secret_id = m_secret["id"].as_str().unwrap().to_string();
+    let j_pre1 = fx.claim_for(&fx.alice).await;
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_pre1["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/finish",
+            j_pre1["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({
+            "base_history_version": j_pre1["lease"]["history_version"],
+            "history_append": []
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    let _m_keep = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "保留图", "attachment_id": &att_keep }),
+    )
+    .await;
+    let j_pre2 = fx.claim_for(&fx.alice).await;
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_pre2["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/finish",
+            j_pre2["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({
+            "base_history_version": j_pre2["lease"]["history_version"],
+            "history_append": []
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    let m_cmd = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "请分析两张图" }),
+    )
+    .await;
+    let m_cmd_id = m_cmd["id"].as_str().unwrap().to_string();
+
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap();
+    let tok = job["lease"]["token"].as_str().unwrap();
+
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let raw_instr = "  保持缩进\r\n只分析图中异常  ";
+    let (c, reg) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "source_message_id": &m_cmd_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": raw_instr,
+            "attachment_ids": [&att_secret, &att_keep],
+            "verbatim": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg}");
+
+    let delivered = format!(
+        "{raw_instr}\n\n[Chat Attachments]\n- secret.png (image/png): /tmp/stage/{att_secret}/secret.png\n- keep.png (image/png): /tmp/stage/{att_keep}/keep.png\n"
+    );
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op_id),
+            external_event_id: "vis-disp-1".into(),
+            kind: "running".into(),
+            native_session_id: Some(Uuid::new_v4().to_string()),
+            native_turn_id: Some("vt1".into()),
+            summary: "已派发".into(),
+            content: delivered.clone(),
+            artifacts: json!([]),
+            payload: json!({
+                "dispatched_to_native": true,
+                "executor": "codex",
+                "attachment_count": 2,
+                "delivered_attachments": [
+                    {
+                        "attachment_id": &att_secret,
+                        "file_name": "secret.png",
+                        "mime": "image/png",
+                        "delivery": "stdin_attachment_block",
+                        "local_path": format!("/tmp/stage/{att_secret}/secret.png")
+                    },
+                    {
+                        "attachment_id": &att_keep,
+                        "file_name": "keep.png",
+                        "mime": "image/png",
+                        "delivery": "stdin_attachment_block",
+                        "local_path": format!("/tmp/stage/{att_keep}/keep.png")
+                    }
+                ]
+            }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op_id),
+            external_event_id: "vis-done-1".into(),
+            kind: "completed".into(),
+            native_session_id: None,
+            native_turn_id: Some("vt1".into()),
+            summary: "分析完成".into(),
+            content: "正常执行结果正文".into(),
+            artifacts: json!([]),
+            payload: json!({ "executor": "codex" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (c, fin) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({
+            "base_history_version": job["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "已派发分析", "reply_to_id": &m_cmd_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin}");
+    let reply_id = fin["reply_message_id"].as_str().unwrap().to_string();
+
+    // 仅撤回敏感图消息（m_cmd 本身和保留图均未撤回）。
+    drop(ws);
+    let mut ws_recall = open_ws(&fx.base, &fx.alice).await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/messages/{m_secret_id}/recall"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    let ws_upd = next_of(&mut ws_recall, "personal_agent_task_updated").await;
+    assert_eq!(ws_upd["task_id"], task_id.to_string());
+    drop(ws_recall);
+
+    // 核对 /messages/{reply}/detail、/tasks/{id}、/tasks、内部工具查询全部剥离 att_secret 且保留 att_keep 与原指令。
+    let (c, detail) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{reply_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{detail}");
+    assert_eq!(detail["operation"]["instruction"], raw_instr);
+    assert_eq!(
+        detail["operation"]["attachments"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        detail["operation"]["attachments"][0]["attachment_id"],
+        att_keep
+    );
+    assert_eq!(
+        detail["operation"]["delivered_attachments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        detail["operation"]["delivered_attachments"][0]["attachment_id"],
+        att_keep
+    );
+    let d_instr = detail["operation"]["delivered_instruction"]
+        .as_str()
+        .unwrap();
+    assert!(d_instr.starts_with(raw_instr));
+    assert!(d_instr.contains("keep.png"));
+    assert!(!d_instr.contains(&att_secret));
+    assert!(!d_instr.contains("secret.png"));
+    assert_eq!(detail["event"]["content"], "正常执行结果正文");
+
+    let (c, task_view) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{task_view}");
+    let dump_task = serde_json::to_string(&task_view).unwrap();
+    assert!(
+        !dump_task.contains(&att_secret),
+        "att_secret leaked: {dump_task}"
+    );
+    assert!(
+        !dump_task.contains("secret.png"),
+        "secret.png leaked: {dump_task}"
+    );
+    assert!(dump_task.contains(&att_keep));
+    assert_eq!(
+        task_view["operations"][0]["attachment_ids"],
+        json!([att_keep])
+    );
+    assert_eq!(task_view["operations"][0]["receipt"]["attachment_count"], 1);
+    let disp_ev = task_view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["external_event_id"] == "vis-disp-1")
+        .unwrap();
+    assert!(disp_ev["content"].as_str().unwrap().starts_with(raw_instr));
+    assert!(disp_ev["content"].as_str().unwrap().contains("keep.png"));
+    assert!(!disp_ev["content"].as_str().unwrap().contains("secret.png"));
+
+    // 内部工具查询（含 current_input_operations）同样一致脱敏。
+    let mut ws2 = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws2,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "查一下状态" }),
+    )
+    .await;
+    drop(ws2);
+    let j_ev = fx.claim_for(&fx.alice).await;
+    let in_ev = j_ev["lease"]["input_id"].as_str().unwrap();
+    let tok_ev = j_ev["lease"]["token"].as_str().unwrap();
+    let (c, internal_list) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_ev),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in_ev}/tasks"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{internal_list}");
+    let dump_int = serde_json::to_string(&internal_list).unwrap();
+    assert!(!dump_int.contains(&att_secret));
+    assert!(!dump_int.contains("secret.png"));
+    assert!(dump_int.contains(&att_keep));
+}
+
+/// 产物归属当轮。仅同一份文件和绑定可重放或从暂存升级为发送。
+#[tokio::test]
+async fn personal_agent_artifact_upload_binding_replay_and_concurrency() {
+    use sha2::{Digest, Sha256};
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let fx = TaskFixture::new("t11b2_art_bind").await;
+    let (host_id, host_token, _) = fx.pair_host_with_creds(&fx.alice, "ArtBox").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true, "installed": true, "available": true }],
+            "projects": []
+        }),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let m1 = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "第1轮任务" }),
+    )
+    .await;
+    let m1_id = m1["id"].as_str().unwrap().to_string();
+    let j1 = fx.claim_for(&fx.alice).await;
+    let in1 = j1["lease"]["input_id"].as_str().unwrap();
+    let tok1 = j1["lease"]["token"].as_str().unwrap();
+
+    let task_id = Uuid::new_v4();
+    let op1 = Uuid::new_v4();
+    let op2 = Uuid::new_v4();
+    let sid = Uuid::new_v4().to_string();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op1,
+            "source_message_id": &m1_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "round 1"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/finish"),
+        Some(json!({
+            "base_history_version": j1["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "第1轮已接受", "reply_to_id": &m1_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    let ev1_res = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op1),
+            external_event_id: "art-r1-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some(sid.clone()),
+            native_turn_id: Some("t1".into()),
+            summary: "第1轮完成".into(),
+            content: "r1 ok".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ev1_id = ev1_res.event.id;
+    let jev1 = fx.claim_for(&fx.alice).await;
+    let _ = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(jev1["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/finish",
+            jev1["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({
+            "base_history_version": jev1["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "第1轮汇报" }
+        })),
+    )
+    .await;
+
+    // 第 2 轮 op2 + ev2
+    let m2 = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "第2轮补充" }),
+    )
+    .await;
+    let m2_id = m2["id"].as_str().unwrap().to_string();
+    drop(ws);
+    let j2 = fx.claim_for(&fx.alice).await;
+    let in2 = j2["lease"]["input_id"].as_str().unwrap();
+    let tok2 = j2["lease"]["token"].as_str().unwrap();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok2),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in2}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": task_id,
+            "op_id": op2,
+            "source_message_id": &m2_id,
+            "instruction": "round 2"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    let ev2_res = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op2),
+            external_event_id: "art-r2-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some(sid.clone()),
+            native_turn_id: Some("t2".into()),
+            summary: "第2轮完成".into(),
+            content: "r2 ok".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ev2_id = ev2_res.event.id;
+
+    let upload_art = |upload_id: Uuid,
+                      op: Option<Uuid>,
+                      ev: Option<Uuid>,
+                      file_name: &'static str,
+                      mime: &'static str,
+                      bytes: Vec<u8>,
+                      sha_override: Option<String>,
+                      deliver: bool| {
+        let url = format!("{}/v1/personal-agent/host-ops/{task_id}/artifacts", fx.base);
+        let tok = host_token.clone();
+        async move {
+            let mut form = reqwest::multipart::Form::new()
+                .text("client_upload_id", upload_id.to_string())
+                .text("deliver_message", if deliver { "true" } else { "false" })
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(bytes)
+                        .file_name(file_name)
+                        .mime_str(mime)
+                        .unwrap(),
+                );
+            if let Some(o) = op {
+                form = form.text("operation_id", o.to_string());
+            }
+            if let Some(e) = ev {
+                form = form.text("event_id", e.to_string());
+            }
+            if let Some(s) = sha_override {
+                form = form.text("sha256", s);
+            }
+            let resp = http()
+                .post(url)
+                .header("authorization", authz(&tok))
+                .multipart(form)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+
+    let sha_png = hex::encode(Sha256::digest(TINY_PNG));
+    let other_bytes = b"different artifact bytes".to_vec();
+    let sha_other = hex::encode(Sha256::digest(&other_bytes));
+
+    // 1. 首次上传 U1（deliver_message=false）绑定 (op1, ev1)。
+    let u1 = Uuid::new_v4();
+    let (c, r1) = upload_art(
+        u1,
+        Some(op1),
+        Some(ev1_id),
+        "r1.png",
+        "image/png",
+        TINY_PNG.to_vec(),
+        Some(sha_png.clone()),
+        false,
+    )
+    .await;
+    assert_eq!(c, 200, "{r1}");
+    assert_eq!(r1["replayed"], false);
+    assert!(r1.get("message_id").is_none());
+    let u1_att_id = Uuid::parse_str(r1["attachment_id"].as_str().unwrap()).unwrap();
+
+    // 2. 复用 U1 改回合 (op2, ev2)、改真实字节+sha、伪造 sha、改文件名一律拒绝。
+    let (c, err_turn) = upload_art(
+        u1,
+        Some(op2),
+        Some(ev2_id),
+        "r1.png",
+        "image/png",
+        TINY_PNG.to_vec(),
+        Some(sha_png.clone()),
+        false,
+    )
+    .await;
+    assert_eq!(c, 409, "{err_turn}");
+    assert_eq!(err_turn["code"], "artifact_conflict");
+
+    let (c, err_bytes) = upload_art(
+        u1,
+        Some(op1),
+        Some(ev1_id),
+        "r1.png",
+        "image/png",
+        other_bytes.clone(),
+        Some(sha_other.clone()),
+        false,
+    )
+    .await;
+    assert_eq!(c, 409, "{err_bytes}");
+    assert_eq!(err_bytes["code"], "artifact_conflict");
+
+    let (c, err_forged_sha) = upload_art(
+        u1,
+        Some(op1),
+        Some(ev1_id),
+        "r1.png",
+        "image/png",
+        other_bytes.clone(),
+        Some(sha_png.clone()),
+        false,
+    )
+    .await;
+    assert_eq!(c, 400, "{err_forged_sha}");
+
+    let (c, err_name) = upload_art(
+        u1,
+        Some(op1),
+        Some(ev1_id),
+        "renamed.png",
+        "image/png",
+        TINY_PNG.to_vec(),
+        Some(sha_png.clone()),
+        false,
+    )
+    .await;
+    assert_eq!(c, 409, "{err_name}");
+    assert_eq!(err_name["code"], "artifact_conflict");
+
+    // 3. 有效相同重试（缺省 operation_id 自动从 ev1 推导）升级为 deliver_message=true，仅发 1 条消息且绑定不变。
+    let (c, r1_up) = upload_art(
+        u1,
+        None,
+        Some(ev1_id),
+        "r1.png",
+        "image/png",
+        TINY_PNG.to_vec(),
+        Some(sha_png.clone()),
+        true,
+    )
+    .await;
+    assert_eq!(c, 200, "{r1_up}");
+    assert_eq!(r1_up["replayed"], true);
+    assert_eq!(r1_up["operation_id"], op1.to_string());
+    assert_eq!(r1_up["event_id"], ev1_id.to_string());
+    let u1_msg_id = r1_up["message_id"].as_str().unwrap().to_string();
+
+    // 4. 新 upload_id 提交跨轮错配 (op1, ev2) 拒绝 409，且不落错消息；仅传 ev2 自动推导 op2。
+    let (c, err_cross) = upload_art(
+        Uuid::new_v4(),
+        Some(op1),
+        Some(ev2_id),
+        "bad.png",
+        "image/png",
+        TINY_PNG.to_vec(),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(c, 409, "{err_cross}");
+    assert_eq!(err_cross["code"], "operation_event_mismatch");
+
+    let (c, r_derive) = upload_art(
+        Uuid::new_v4(),
+        None,
+        Some(ev2_id),
+        "r2.txt",
+        "text/plain",
+        b"round 2 doc".to_vec(),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(c, 200, "{r_derive}");
+    assert_eq!(r_derive["operation_id"], op2.to_string());
+    assert_eq!(r_derive["event_id"], ev2_id.to_string());
+
+    // 5. 按需取回工具跨轮错配 (op1, ev2) 同样直接 409 operation_event_mismatch。
+    let (c, fetch_err) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok2),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in2}/tasks/{task_id}/artifacts/fetch"),
+        Some(json!({
+            "path": "/srv/work/out.txt",
+            "operation_id": op1,
+            "event_id": ev2_id
+        })),
+    )
+    .await;
+    assert_eq!(c, 409, "{fetch_err}");
+    assert_eq!(fetch_err["code"], "operation_event_mismatch");
+
+    // 6. 预上传给 op1 的产物不得被 op2 的 WS 事件盗用绑定。
+    let (c, r_pre) = upload_art(
+        Uuid::new_v4(),
+        Some(op1),
+        None,
+        "pre_op1.txt",
+        "text/plain",
+        b"bound to op1".to_vec(),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(c, 200, "{r_pre}");
+    let pre_att_id = r_pre["attachment_id"].as_str().unwrap().to_string();
+    let stolen = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op2),
+            external_event_id: "art-r2-steal-check".into(),
+            kind: "progress".into(),
+            native_session_id: Some(sid.clone()),
+            native_turn_id: Some("t2-extra".into()),
+            summary: "尝试跨轮绑定".into(),
+            content: String::new(),
+            artifacts: json!([{ "attachment_id": &pre_att_id }]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stolen.event.payload["unverified_artifacts_stripped"], true);
+    assert!(stolen.event.artifacts.as_array().unwrap().is_empty());
+
+    // 7. 产物被撤回后，重放原 U1 必须拒绝 409 artifact_recalled，绝不复活。
+    sqlx::query("UPDATE attachments SET recalled_at = now() WHERE id = $1")
+        .bind(u1_att_id)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+    let (c, err_resurrect) = upload_art(
+        u1,
+        Some(op1),
+        Some(ev1_id),
+        "r1.png",
+        "image/png",
+        TINY_PNG.to_vec(),
+        Some(sha_png.clone()),
+        true,
+    )
+    .await;
+    assert_eq!(c, 409, "{err_resurrect}");
+    assert_eq!(err_resurrect["code"], "artifact_recalled");
+
+    // 8. 4 路并发上传同一 client_upload_id U5：全部 200、仅 1 次新建、仅 1 条 DM 附件消息。
+    let u5 = Uuid::new_v4();
+    let futs = (0..4).map(|_| {
+        upload_art(
+            u5,
+            Some(op2),
+            Some(ev2_id),
+            "conc.png",
+            "image/png",
+            TINY_PNG.to_vec(),
+            Some(sha_png.clone()),
+            true,
+        )
+    });
+    let res4 = futures_util::future::join_all(futs).await;
+    assert!(res4.iter().all(|(c, _)| *c == 200), "{res4:?}");
+    let created_cnt = res4.iter().filter(|(_, b)| b["replayed"] == false).count();
+    assert_eq!(created_cnt, 1, "{res4:?}");
+    let conc_att_id = res4[0].1["attachment_id"].as_str().unwrap();
+    let conc_msg_id = res4[0].1["message_id"].as_str().unwrap();
+    assert!(res4
+        .iter()
+        .all(|(_, b)| b["attachment_id"] == conc_att_id && b["message_id"] == conc_msg_id));
+    let dm_msg_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE attachment_id = $1::uuid")
+            .bind(conc_att_id)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(dm_msg_count, 1);
+    let _ = u1_msg_id;
+}
+
+/// 原生审批由桌面处理。完成或替代后，通过 WS 同步原审批失效。
+#[tokio::test]
+async fn personal_agent_native_antigravity_approval_lifecycle_and_ws_invalidation() {
+    let fx = TaskFixture::new("t11b2_ag_life").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "AGLifeBox").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "antigravity",
+            "allowed_roots": ["/srv/ag-repo"],
+            "harnesses": [{ "id": "antigravity", "enabled": true, "installed": true, "available": true }],
+            "projects": [{
+                "id": "p-ag",
+                "name": "AGRepo",
+                "native_harness": "antigravity",
+                "native_project_id": "ag-proj-life",
+                "directories": ["/srv/ag-repo"]
+            }]
+        }),
+    )
+    .await;
+
+    // 绑定受控机器通知令牌，走真实 HTTP POST /v1/harness/client/notify。
+    let (c, m_resp) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "AGLifeMachine" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{m_resp}");
+    let machine_id = m_resp["machine"]["id"].as_str().unwrap();
+    let machine_token = m_resp["token"].as_str().unwrap().to_string();
+    let (c, bind_r) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        &format!("/v1/personal-agent/hosts/{host_id}/binding"),
+        Some(json!({
+            "machine_id": machine_id,
+            "host_token": host_token,
+            "install_id": install_id
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{bind_r}");
+
+    let post_hook = |body: Value| {
+        let url = format!("{}/v1/harness/client/notify", fx.base);
+        let tok = machine_token.clone();
+        async move {
+            let r = http()
+                .post(url)
+                .header("authorization", authz(&tok))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let code = r.status().as_u16();
+            let val: Value = r.json().await.unwrap_or(Value::Null);
+            (code, val)
+        }
+    };
+    let fx_ref = &fx;
+    let finish_device_turn = |reply_text: &'static str| async move {
+        let j = fx_ref.claim_for(&fx_ref.alice).await;
+        let in_id = j["lease"]["input_id"].as_str().unwrap();
+        let tok = j["lease"]["token"].as_str().unwrap();
+        let (c, fin) = internal_req(
+            &fx_ref.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(tok),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in_id}/finish"),
+            Some(json!({
+                "base_history_version": j["lease"]["history_version"],
+                "history_append": [],
+                "reply": { "content": reply_text }
+            })),
+        )
+        .await;
+        assert_eq!(c, 200, "{fin}");
+        fin["reply_message_id"].as_str().unwrap().to_string()
+    };
+
+    // 1. 第 1 轮原生手动审批（无 operation）。
+    let (c, hk1) = post_hook(json!({
+        "project": "AGRepo",
+        "title": "需要审批 · Turn 1",
+        "content": "第1轮待批准执行命令",
+        "harness": "Antigravity",
+        "kind": "approval",
+        "native": {
+            "root_conversation_id": "conv-ag-manual-life",
+            "conversation_id": "conv-ag-manual-life",
+            "project_id": "ag-proj-life",
+            "workspace_paths": ["/srv/ag-repo"],
+            "turn_id": "turn-1",
+            "approval_id": "apr-1",
+            "event_id": "ev-life-1"
+        }
+    }))
+    .await;
+    assert_eq!(c, 200, "{hk1}");
+    let m1_id = finish_device_turn("第1轮审批提醒").await;
+
+    let (c, d1) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{m1_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d1}");
+    let task_id = d1["task_id"].as_str().unwrap().to_string();
+    assert_eq!(d1["status"], "waiting");
+    assert_eq!(d1["approval_pending"], true);
+    assert_eq!(d1["actions"]["can_cancel"], false);
+    assert_eq!(d1["actions"]["can_approve"], false);
+    assert_eq!(d1["actions"]["can_reject"], false);
+    assert_eq!(d1["actions"]["native_ui_required"], true);
+    assert_eq!(d1["actions"]["approval_callback_supported"], false);
+
+    // 服务端 actions 同样拒绝无可控 operation 的原生任务取消与审批。
+    let (c, can_err) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{task_id}/actions"),
+        Some(json!({ "action": "cancel" })),
+    )
+    .await;
+    assert_eq!(c, 409, "{can_err}");
+    assert_eq!(can_err["code"], "cancel_unsupported");
+
+    // 2. 同 root / 同 turn 上报 done：WS 立即让 m1 失效；列表与详情同步收敛为 completed，保留原审批内容。
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+    let (c, hk2) = post_hook(json!({
+        "project": "AGRepo",
+        "title": "第1轮完成",
+        "content": "第1轮执行完毕",
+        "harness": "Antigravity",
+        "kind": "done",
+        "native": {
+            "root_conversation_id": "conv-ag-manual-life",
+            "conversation_id": "conv-ag-manual-life",
+            "project_id": "ag-proj-life",
+            "workspace_paths": ["/srv/ag-repo"],
+            "turn_id": "turn-1",
+            "event_id": "ev-life-2"
+        }
+    }))
+    .await;
+    assert_eq!(c, 200, "{hk2}");
+
+    let ws_done = next_of(&mut ws_a, "personal_agent_task_updated").await;
+    assert_eq!(ws_done["task_id"], task_id);
+    assert_eq!(ws_done["task_status"], "completed");
+    let m1_patch = ws_done["message_updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["message_id"] == m1_id)
+        .expect("WS update must invalidate m1");
+    assert_eq!(m1_patch["status"], "completed");
+    assert_eq!(m1_patch["approval_pending"], false);
+    assert_eq!(m1_patch["can_cancel"], false);
+
+    let _m2_id = finish_device_turn("第1轮已完成").await;
+
+    let (c, msgs1) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/conversations/{}/messages", fx.alice_dm),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{msgs1}");
+    let m1_row = msgs1["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == m1_id)
+        .unwrap();
+    assert_eq!(m1_row["personal_agent_task"]["status"], "completed");
+    assert_eq!(m1_row["personal_agent_task"]["approval_pending"], false);
+    assert_eq!(m1_row["personal_agent_task"]["can_cancel"], false);
+
+    let (c, d1_done) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{m1_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d1_done}");
+    assert_eq!(d1_done["status"], "completed");
+    assert_eq!(d1_done["approval_pending"], false);
+    assert_eq!(d1_done["actions"]["can_cancel"], false);
+    assert_eq!(d1_done["event"]["content"], "第1轮待批准执行命令");
+
+    // 3. 第 2 轮进入新审批：任务回到 waiting，但 m1 绝不重新激活；仅 m3 待审批且仍不可 Chat 取消/审批。
+    let (c, hk3) = post_hook(json!({
+        "project": "AGRepo",
+        "title": "需要审批 · Turn 2",
+        "content": "第2轮待批准",
+        "harness": "Antigravity",
+        "kind": "approval",
+        "native": {
+            "root_conversation_id": "conv-ag-manual-life",
+            "conversation_id": "conv-ag-manual-life",
+            "project_id": "ag-proj-life",
+            "workspace_paths": ["/srv/ag-repo"],
+            "turn_id": "turn-2",
+            "approval_id": "apr-2",
+            "event_id": "ev-life-3"
+        }
+    }))
+    .await;
+    assert_eq!(c, 200, "{hk3}");
+    let m3_id = finish_device_turn("第2轮审批提醒").await;
+
+    let (c, d1_t2) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{m1_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d1_t2}");
+    assert_eq!(d1_t2["task_status"], "waiting");
+    assert_eq!(d1_t2["status"], "completed");
+    assert_eq!(d1_t2["approval_pending"], false);
+    assert_eq!(d1_t2["actions"]["can_cancel"], false);
+
+    let (c, d3) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{m3_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d3}");
+    assert_eq!(d3["status"], "waiting");
+    assert_eq!(d3["approval_pending"], true);
+    assert_eq!(d3["actions"]["can_cancel"], false);
+    assert_eq!(d3["actions"]["can_approve"], false);
+
+    // 4. 第 3 轮直接替代第 2 轮等待（无中间 done）：WS 立即使 m3 失效为 superseded，仅保留原文。
+    drop(ws_a);
+    let mut ws_t3 = open_ws(&fx.base, &fx.alice).await;
+    let (c, hk4) = post_hook(json!({
+        "project": "AGRepo",
+        "title": "需要审批 · Turn 3",
+        "content": "第3轮新审批",
+        "harness": "Antigravity",
+        "kind": "approval",
+        "native": {
+            "root_conversation_id": "conv-ag-manual-life",
+            "conversation_id": "conv-ag-manual-life",
+            "project_id": "ag-proj-life",
+            "workspace_paths": ["/srv/ag-repo"],
+            "turn_id": "turn-3",
+            "approval_id": "apr-3",
+            "event_id": "ev-life-4"
+        }
+    }))
+    .await;
+    assert_eq!(c, 200, "{hk4}");
+    let ws_sup = next_of(&mut ws_t3, "personal_agent_task_updated").await;
+    let m3_patch = ws_sup["message_updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["message_id"] == m3_id)
+        .expect("WS update must invalidate superseded m3");
+    assert_eq!(m3_patch["status"], "superseded");
+    assert_eq!(m3_patch["approval_pending"], false);
+    assert_eq!(m3_patch["can_cancel"], false);
+    drop(ws_t3);
+
+    let (c, d3_sup) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{m3_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d3_sup}");
+    assert_eq!(d3_sup["status"], "superseded");
+    assert_eq!(d3_sup["approval_pending"], false);
+    assert_eq!(d3_sup["actions"]["can_cancel"], false);
+    assert_eq!(d3_sup["event"]["content"], "第2轮待批准");
 }

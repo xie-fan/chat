@@ -1595,3 +1595,294 @@ async fn cli_exec_all_four_create_resume_attachments_special_chars_cancel_timeou
     srv_handle.abort();
     rt.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn delivered_instruction_and_pa_upload_artifact_policy_enforced() {
+    // 1. CLI protocol records verbatim delivered_instruction & exact attachment delivery modes.
+    let raw_instr = "  keep CRLF & indent\r\n第二行  ";
+    let att_img = StagedOpAttachment {
+        attachment_id: "att-img-1".into(),
+        file_name: "shot.png".into(),
+        mime: "image/png".into(),
+        size: 16,
+        sha256: "a".repeat(64),
+        local_path: "/work/.chat-pa-tmp/op1/01_shot.png".into(),
+    };
+    let att_txt = StagedOpAttachment {
+        attachment_id: "att-txt-2".into(),
+        file_name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        size: 12,
+        sha256: "b".repeat(64),
+        local_path: "/work/.chat-pa-tmp/op1/02_notes.txt".into(),
+    };
+    let codex_spec = build_cli_invocation(
+        "codex",
+        "create",
+        None,
+        raw_instr,
+        &[att_img.clone(), att_txt.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        codex_spec.delivered_instruction.as_bytes(),
+        codex_spec.stdin_bytes.as_slice()
+    );
+    assert!(codex_spec.delivered_instruction.starts_with(raw_instr));
+    assert!(codex_spec
+        .delivered_instruction
+        .contains("[Chat Attachments]"));
+    assert!(codex_spec.delivered_instruction.contains("02_notes.txt"));
+    assert!(!codex_spec.delivered_instruction.contains("01_shot.png"));
+    assert_eq!(codex_spec.delivered_attachments.len(), 2);
+    assert_eq!(
+        codex_spec.delivered_attachments[0].delivery,
+        "cli_flag_image"
+    );
+    assert_eq!(
+        codex_spec.delivered_attachments[1].delivery,
+        "stdin_attachment_block"
+    );
+
+    let pi_spec = build_cli_invocation(
+        "pi",
+        "create",
+        None,
+        raw_instr,
+        &[att_img.clone(), att_txt.clone()],
+    )
+    .unwrap();
+    assert_eq!(pi_spec.delivered_instruction, raw_instr);
+    assert_eq!(pi_spec.delivered_attachments[0].delivery, "cli_arg_at_path");
+    assert_eq!(pi_spec.delivered_attachments[1].delivery, "cli_arg_at_path");
+
+    for exec in ["deepseek", "claude"] {
+        let spec =
+            build_cli_invocation(exec, "create", None, raw_instr, &[att_img.clone()]).unwrap();
+        assert_eq!(
+            spec.delivered_instruction.as_bytes(),
+            spec.stdin_bytes.as_slice()
+        );
+        assert!(spec.delivered_instruction.starts_with(raw_instr));
+        assert!(spec.delivered_instruction.contains("01_shot.png"));
+        assert_eq!(
+            spec.delivered_attachments[0].delivery,
+            "stdin_attachment_block"
+        );
+    }
+
+    // 2. pa_upload_artifact enforces local_tools_enabled, approval_mode, authorized_roots,
+    //    sensitive paths, expected_work_dir containment, and uploads real bytes directly.
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("host-data");
+    let root_a = dir.path().join("root-a");
+    let root_b = dir.path().join("root-b");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(root_a.join("dist")).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-artifact-png".to_vec();
+    let report_path = root_a.join("dist").join("shot.png");
+    let env_path = root_a.join(".env");
+    let other_root_file = root_b.join("other.txt");
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&report_path, &png_bytes).unwrap();
+    std::fs::write(&env_path, b"SECRET=1").unwrap();
+    std::fs::write(&other_root_file, b"other").unwrap();
+    std::fs::write(&outside_file, b"outside").unwrap();
+
+    let captured_body: Arc<std::sync::Mutex<Vec<u8>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_srv = captured_body.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task_id = Uuid::new_v4().to_string();
+    let upload_id = Uuid::new_v4().to_string();
+    let task_id_srv = task_id.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = captured_srv.clone();
+            let tid = task_id_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = s.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        let cl: usize = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                *cap.lock().unwrap() = buf;
+                let resp_body = json!({
+                    "artifact_id": Uuid::new_v4(),
+                    "attachment_id": Uuid::new_v4(),
+                    "message_id": Uuid::new_v4(),
+                    "task_id": tid,
+                    "file_name": "shot.png",
+                    "mime": "image/png",
+                    "size": 25,
+                    "has_thumb": false,
+                    "source": "on_demand",
+                    "replayed": false
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let rt = HostRuntime::with_data_dir(
+        data_dir,
+        HostRuntimeOptions {
+            desktop_account_scoped: false,
+            ..HostRuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    let auth = HostAuthStore {
+        server_url: base.clone(),
+        host_token: Some("chost_art_tok".into()),
+        host_id: Some("host-art-1".into()),
+        host_name: Some("ArtHost".into()),
+        account_user_id: Some("owner-1".into()),
+        access_token: String::new(),
+        refresh_token: None,
+    };
+    rt.set_auth(auth.clone());
+    let (tx, mut rx) = mpsc::channel(32);
+    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    rt.handle_frame_for_test(
+        &json!({ "type": "host_ready", "host_id": "host-art-1" }).to_string(),
+        &auth,
+        &tx,
+    )
+    .await;
+    rt.handle_frame_for_test(
+        &json!({
+            "type": "host_grants_sync",
+            "host_id": "host-art-1",
+            "grants_version": 1,
+            "ttl_secs": 3600,
+            "grants": [{ "user_id": "owner-1", "role": "owner" }]
+        })
+        .to_string(),
+        &auth,
+        &tx,
+    )
+    .await;
+    let scope = PersonalAgentScope::new(&base, "host-art-1", "owner-1").unwrap();
+
+    let call_upload = |path: &Path| {
+        json!({
+            "protocol": "personal_agent_v1",
+            "host_id": "host-art-1",
+            "requester_user_id": "owner-1",
+            "grants_version": 1,
+            "task_id": task_id,
+            "path": path.to_string_lossy(),
+            "client_upload_id": upload_id,
+            "expected_work_dir": root_a.to_string_lossy(),
+        })
+    };
+
+    // Disabled local tools -> rejected
+    let err = rt
+        .handle_rpc("pa_upload_artifact", call_upload(&report_path))
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("local_tools_disabled:"), "{err}");
+
+    // Enable local tools in `ask` approval_mode -> rejected
+    rt.update_personal_agent_settings(
+        &scope,
+        PersonalAgentLocalSettingsPatch {
+            local_tools_enabled: Some(true),
+            approval_mode: Some("ask".into()),
+            allowed_roots: Some(vec![
+                root_a.to_string_lossy().into_owned(),
+                root_b.to_string_lossy().into_owned(),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = rt
+        .handle_rpc("pa_upload_artifact", call_upload(&report_path))
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("approval_required:"), "{err}");
+
+    // Switch to auto_read -> sensitive, outside authorized roots, and outside task work_dir all rejected
+    rt.update_personal_agent_settings(
+        &scope,
+        PersonalAgentLocalSettingsPatch {
+            approval_mode: Some("auto_read".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err_env = rt
+        .handle_rpc("pa_upload_artifact", call_upload(&env_path))
+        .await
+        .unwrap_err();
+    assert!(err_env.starts_with("sensitive_path:"), "{err_env}");
+    let err_out = rt
+        .handle_rpc("pa_upload_artifact", call_upload(&outside_file))
+        .await
+        .unwrap_err();
+    assert!(
+        err_out.starts_with("path_outside_authorized_dirs:"),
+        "{err_out}"
+    );
+    let err_scope = rt
+        .handle_rpc("pa_upload_artifact", call_upload(&other_root_file))
+        .await
+        .unwrap_err();
+    assert!(
+        err_scope.starts_with("path_outside_task_scope:"),
+        "{err_scope}"
+    );
+
+    // Authorized file inside task work_dir -> uploads directly with Bearer host_token, sha256 & image/png
+    let ok = rt
+        .handle_rpc("pa_upload_artifact", call_upload(&report_path))
+        .await
+        .unwrap();
+    assert_eq!(ok["task_id"], task_id);
+    let raw_req = String::from_utf8_lossy(&captured_body.lock().unwrap()).into_owned();
+    assert!(
+        raw_req.contains("authorization: Bearer chost_art_tok")
+            || raw_req.contains("Authorization: Bearer chost_art_tok")
+    );
+    assert!(raw_req.contains("image/png"));
+    assert!(raw_req.contains(&hex::encode(Sha256::digest(&png_bytes))));
+    assert!(raw_req.contains(&upload_id));
+
+    drain_handle.abort();
+    srv.abort();
+    rt.shutdown_all().await;
+}
