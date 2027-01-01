@@ -409,6 +409,7 @@ export default function LocalHarnessSettings({
   const reqGenRef = useRef(0);
   const mountedRef = useRef(true);
   const prevAccountRef = useRef<string | null>(accountKey);
+  const localHostIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -427,6 +428,7 @@ export default function LocalHarnessSettings({
     setHostsUnsupported(false);
     setHostsErr("");
     setSelectedHostId(null);
+    localHostIdRef.current = null;
     setLocalHostId(null);
     setPolicyErr("");
   }, [accountKey]);
@@ -468,17 +470,29 @@ export default function LocalHarnessSettings({
     });
   }, [accountKey, paRevision, loadHosts]);
 
-  // 自动选择当前本机宿主或首台在线宿主机
+  // 自动选择当前本机宿主或首台在线宿主机：配对刚完成而列表尚未返回时保留 localHostId，
+  // 待 hosts 包含 localHostId 后立刻从 "__local__" 升级为真实宿主选中态以渲染顶部协议与角色徽章。
   useEffect(() => {
-    if (selectedHostId && (selectedHostId === "__local__" || hosts.some((h) => h.host_id === selectedHostId))) {
+    if (desktop && localHostId && hosts.some((h) => h.host_id === localHostId)) {
+      if (
+        !selectedHostId ||
+        selectedHostId === "__local__" ||
+        !hosts.some((h) => h.host_id === selectedHostId)
+      ) {
+        setSelectedHostId(localHostId);
+      }
+      return;
+    }
+    if (
+      selectedHostId &&
+      (selectedHostId === "__local__" ||
+        (desktop && selectedHostId === localHostId) ||
+        hosts.some((h) => h.host_id === selectedHostId))
+    ) {
       return;
     }
     if (desktop) {
-      if (localHostId && hosts.some((h) => h.host_id === localHostId)) {
-        setSelectedHostId(localHostId);
-      } else {
-        setSelectedHostId("__local__");
-      }
+      setSelectedHostId("__local__");
       return;
     }
     const preferred = hosts.find((h) => h.online) ?? hosts[0] ?? null;
@@ -486,13 +500,13 @@ export default function LocalHarnessSettings({
   }, [desktop, hosts, localHostId, selectedHostId]);
 
   const handleLocalHostIdChange = useCallback((hid: string | null) => {
-    setLocalHostId((prev) => {
-      if (prev === hid) return prev;
-      return hid;
-    });
+    const prev = localHostIdRef.current;
+    if (prev === hid) return;
+    localHostIdRef.current = hid;
+    setLocalHostId(hid);
     setSelectedHostId((cur) => {
-      if (hid && (cur === "__local__" || cur === null)) return hid;
-      if (!hid && cur && cur !== "__local__") return "__local__";
+      if (hid && (cur === "__local__" || cur === null || cur === prev)) return hid;
+      if (!hid && cur && cur === prev) return "__local__";
       return cur;
     });
   }, []);

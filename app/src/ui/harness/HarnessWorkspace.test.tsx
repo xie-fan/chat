@@ -237,4 +237,16 @@ describe("HarnessWorkspace", () => {
     await act(async () => toggle.click());
     expect(toggle.textContent).toBe("收起");
   });
+
+  it("keeps current tab intact when embedded inside Settings legacy history", async () => {
+    setState({ tab: "me" });
+    const host = await mount(<HarnessWorkspace embedded />);
+    expect(getState().tab).toBe("me");
+    expect(getState().activeHarnessMachineId).toBe("office");
+    const buttons = host.querySelectorAll<HTMLButtonElement>("aside button");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[1].click());
+    expect(getState().tab).toBe("me");
+    expect(getState().activeHarnessMachineId).toBe("home");
+  });
 });

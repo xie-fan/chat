@@ -292,9 +292,11 @@ export default function DesktopHarnessList({
                         agentapi 状态：{sidecar.agentapi_error}
                       </div>
                     )}
-                    <div className={cx("lh-muted")}>
-                      实际限制：仅支持接续 Antigravity 桌面已有会话，新建到已有项目暂未获支持。
-                    </div>
+                    {!sidecar?.note?.includes("新建") && (
+                      <div className={cx("lh-muted")}>
+                        实际限制：仅支持接续 Antigravity 桌面已有会话，新建到已有项目暂未获支持。
+                      </div>
+                    )}
                   </div>
                 )}
 

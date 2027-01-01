@@ -177,7 +177,7 @@ export default function MePanel() {
             >
               <LazyErrorBoundary label="旧机器历史">
                 <Suspense fallback={<LazyFallback label="正在加载旧机器通知历史…" />}>
-                  <HarnessWorkspace />
+                  <HarnessWorkspace embedded />
                 </Suspense>
               </LazyErrorBoundary>
             </div>

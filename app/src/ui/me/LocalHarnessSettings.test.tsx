@@ -405,9 +405,11 @@ describe("LocalHarnessSettings (Web & Mobile + Desktop)", () => {
 
   it("pairs fresh desktop install, reuses host/machine on retry without duplicate machines, and updates live online status via host:event", async () => {
     setDesktop(true);
-    vi.spyOn(personalAgentApi, "hosts").mockResolvedValue([]);
     let paired = false;
     let online = false;
+    vi.spyOn(personalAgentApi, "hosts").mockImplementation(async () =>
+      paired ? [{ ...remoteHost, host_id: "host-1", name: "DevBox", online }] : [],
+    );
     let mcpState: LocalMcpState = {
       account: { server_url: SERVER, user_id: owner.id },
       hostname: "DevBox",
@@ -523,6 +525,10 @@ describe("LocalHarnessSettings (Web & Mobile + Desktop)", () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(el.querySelector('[data-testid="desktop-connection-status"]')?.textContent).toContain("已连接");
+    // 配对后顶栏应自动选中本机宿主标签并展示 personal_agent_v1 协议与角色徽章
+    const activeTab = el.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
+    expect(activeTab?.textContent).toContain("（本机）");
+    expect(el.textContent).toContain("personal_agent_v1");
   });
 
   it("handles first-harness local opt-in, outdated hook auto-upgrade retry, candidate confirmation merge, and live discovery refresh", async () => {
