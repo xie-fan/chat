@@ -318,7 +318,7 @@ pub(crate) fn window_parked(app: &AppHandle) {
 
 #[cfg(target_os = "windows")]
 fn activation_url(target: Option<&Target>) -> String {
-    let mut url = url::Url::parse("chat-native://open").unwrap();
+    let mut url = url::Url::parse("chat://open").unwrap();
     if let Some(target) = target {
         let mut pairs = url.query_pairs_mut();
         pairs
@@ -341,7 +341,7 @@ fn activation_url(target: Option<&Target>) -> String {
 #[cfg(target_os = "windows")]
 fn parse_activation_url(raw: &str) -> Option<Option<Target>> {
     let url = url::Url::parse(raw).ok()?;
-    if url.scheme() != "chat-native" || url.host_str() != Some("open")
+    if url.scheme() != "chat" || url.host_str() != Some("open")
         || !matches!(url.path(), "" | "/") || url.port().is_some()
         || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
     {
@@ -462,7 +462,9 @@ mod tests {
             message_id: None,
             message_seq: None,
         };
-        let parsed = parse_activation_url(&activation_url(Some(&target))).unwrap().unwrap();
+        let url = activation_url(Some(&target));
+        assert!(url.starts_with("chat://open?"));
+        let parsed = parse_activation_url(&url).unwrap().unwrap();
         assert_eq!(parsed.conv_id, target.conv_id);
         assert_eq!(parsed.session, target.session);
         assert_eq!(parsed.message_id, None);
@@ -479,12 +481,13 @@ mod tests {
         assert_eq!(parsed_rem.session, reminder.session);
         assert_eq!(parsed_rem.message_id, reminder.message_id);
         assert_eq!(parsed_rem.message_seq, reminder.message_seq);
+        assert_eq!(activation_url(None), "chat://open");
         assert!(matches!(parse_activation_url(&activation_url(None)), Some(None)));
     }
 
     #[test]
     fn rejects_invalid_activation_urls() {
-        for raw in ["", "https://open", "chat-native://other", "chat-native://open/path", "chat-native://open?conv=bad&session=1", "chat-native://open?session=1", "chat-native://open?session=x", "chat-native://open?session=1&session=2", "chat-native://open?extra=1", "chat-native://open#fragment", "chat-native://user@open", "chat-native://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=bad", "chat-native://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&seq=5", "chat-native://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=9f1c2e34-1234-4a56-8b78-90abcdef1234&seq=0"] {
+        for raw in ["", "https://open", "chat-native://open", "chat://other", "chat://open/path", "chat://open?conv=bad&session=1", "chat://open?session=1", "chat://open?session=x", "chat://open?session=1&session=2", "chat://open?extra=1", "chat://open#fragment", "chat://user@open", "chat://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=bad", "chat://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&seq=5", "chat://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=9f1c2e34-1234-4a56-8b78-90abcdef1234&seq=0"] {
             assert!(parse_activation_url(raw).is_none(), "{raw}");
         }
     }

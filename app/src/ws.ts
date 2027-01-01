@@ -73,7 +73,7 @@ import {
 } from "./store";
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
 import { contiguousSeq, SyncCoordinator } from "./syncCoordinator";
-import { attachNative, nativeCall, nativeDesktop, nativeHidden, stopNative, updateNativeAccess, type CoreEvent } from "./nativeCore";
+import { attachNative, nativeCall, nativeDesktop, nativeHidden, nativeQueue, stopNative, updateNativeAccess, type CoreEvent } from "./nativeCore";
 import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, PersonalAgentView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
@@ -603,8 +603,56 @@ function handleNative(event: CoreEvent, gen: number) {
       updateNativeAccess(event.access);
       break;
     case "outbox": {
-      const waiting = outboxCoordinator.getItems().filter((item) => !event.items.some((row) => row.clientMsgId === item.clientMsgId));
-      restoreOutbox([...event.items, ...waiting]);
+      if (!__IS_DESKTOP_TARGET__) break;
+      const me = getState().me;
+      const outboxKey = me ? `chat_outbox:${serverScope()}:${me.id}` : "";
+      let legacyRaw: string | null = null;
+      let legacy: Outgoing[] = [];
+      if (outboxKey) {
+        try {
+          legacyRaw = localStorage.getItem(outboxKey);
+          if (legacyRaw) {
+            const parsed: unknown = JSON.parse(legacyRaw);
+            if (Array.isArray(parsed)) legacy = parsed as Outgoing[];
+          }
+        } catch {}
+      }
+      const seen = new Set(event.items.map((row) => row.clientMsgId));
+      const merged: Outgoing[] = [...event.items];
+      for (const item of outboxCoordinator.getItems()) {
+        if (!seen.has(item.clientMsgId)) {
+          seen.add(item.clientMsgId);
+          merged.push(item);
+        }
+      }
+      const toMigrate: string[] = [];
+      for (const item of legacy) {
+        if (
+          item?.clientMsgId &&
+          typeof item.convId === "string" &&
+          item.optimistic?.sender_id === me?.id &&
+          !seen.has(item.clientMsgId)
+        ) {
+          seen.add(item.clientMsgId);
+          merged.push(item);
+          toMigrate.push(item.clientMsgId);
+        }
+      }
+      restoreOutbox(merged);
+      if (outboxKey && legacyRaw != null) {
+        const items = toMigrate
+          .map((id) => outboxCoordinator.find(id))
+          .filter((x): x is Outgoing => Boolean(x));
+        void Promise.all(items.map((item) => nativeQueue(item.clientMsgId, item)))
+          .then(() => {
+            if (gen === wsGen && gen === session()) {
+              try {
+                localStorage.removeItem(outboxKey);
+              } catch {}
+            }
+          })
+          .catch(console.error);
+      }
       break;
     }
     case "open":

@@ -228,6 +228,28 @@ describe("非 Android 平台不变", () => {
     expect(callsOf("download_update_apk")).toHaveLength(0);
   });
 
+  it("Windows 启用 Native Core 时仍使用正式版在线更新而非实验版占位", async () => {
+    stubCommands();
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    vi.stubGlobal("navigator", { userAgent: UA.windows });
+    try {
+      vi.resetModules();
+      const { default: NativeUpdateSetting } = await import("./UpdateSetting");
+      root = createRoot(host);
+      act(() => root.render(<NativeUpdateSetting />));
+      await flush();
+      expect(host.textContent).toContain("应用更新");
+      expect(host.textContent).not.toContain("Chat Native");
+      expect(host.textContent).not.toContain("实验版");
+      click(btn("更新并重启"));
+      await flush();
+      expect(callsOf("install_update")).toHaveLength(1);
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.resetModules();
+    }
+  });
+
   it("macOS 提供 DMG 手动下载而不是自动安装", async () => {
     const name = "Chat_0.7.1_universal.dmg";
     vi.mocked(fetch).mockResolvedValueOnce({

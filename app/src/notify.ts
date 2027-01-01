@@ -1,6 +1,6 @@
 import { getServer, isDesktopShell, session } from "./api";
 import { accountIdOf } from "./servers";
-import { nativeDesktop, nativeHidden } from "./nativeCore";
+import { nativeHidden } from "./nativeCore";
 import { convTitle, isMuted, isOwnMessage, type AppState } from "./store";
 import { RECORD_TITLE_MAX, recordLabel } from "./ui/chat/chatRecord";
 import { systemBarText } from "./ui/chat/systemMessage";
@@ -150,8 +150,7 @@ export function unreadLabel(conversations: ConversationView[]): string | null {
 
 export function unreadTitle(conversations: ConversationView[]): string {
   const label = unreadLabel(conversations);
-  const name = nativeDesktop ? "Chat Native" : "Chat";
-  return label ? "(" + label + ") " + name : name;
+  return label ? `(${label}) Chat` : "Chat";
 }
 
 /** 非文本 kind 的占位摘要（与 ChatView 的 kindLabel 一致） */

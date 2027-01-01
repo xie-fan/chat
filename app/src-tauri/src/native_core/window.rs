@@ -171,7 +171,7 @@ pub fn reveal(app: &AppHandle) {
                     let _ = window.set_focus();
                 }
             }
-            Err(e) => eprintln!("恢复 Chat Native 失败 {e}"),
+            Err(e) => eprintln!("恢复 Chat 失败 {e}"),
         }
     });
 }

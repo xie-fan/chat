@@ -222,6 +222,19 @@ describe("unreadTitle", () => {
     expect(unreadLabel([conv({ unread_count: 150 })])).toBe("99+");
     expect(unreadLabel([conv({ unread_count: 0 })])).toBeNull();
   });
+
+  it("keeps official Chat title even when Windows Native Core is active", async () => {
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    try {
+      vi.resetModules();
+      const mod = await import("./notify");
+      expect(mod.unreadTitle([])).toBe("Chat");
+      expect(mod.unreadTitle([conv({ unread_count: 3 })])).toBe("(3) Chat");
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.resetModules();
+    }
+  });
 });
 
 describe("notificationBody", () => {

@@ -8,9 +8,6 @@ const DOWNLOAD_PATH: &str = "/v1/client/download/";
 /// 检查并安装；没有更新返回 false。Windows 下安装器启动后本进程会退出。
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle, server: String) -> Result<bool, String> {
-    if app.config().identifier == "com.chat.native" {
-        return Err("Chat Native 实验版请通过独立安装包更新".into());
-    }
     let server = Url::parse(server.trim()).map_err(|e| format!("服务器地址无效：{e}"))?;
     if !matches!(server.scheme(), "https" | "http")
         || server.host_str().is_none()
@@ -26,10 +23,20 @@ pub async fn install_update(app: tauri::AppHandle, server: String) -> Result<boo
         server.as_str().trim_end_matches('/')
     );
     let endpoint = url.parse().map_err(|e| format!("服务器地址无效：{e}"))?;
-    let update = app
+    let builder = app
         .updater_builder()
         .endpoints(vec![endpoint])
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let app = app.clone();
+        builder.on_before_exit(move || {
+            if let Some(core) = tauri::Manager::try_state::<crate::native_core::Core>(&app) {
+                core.shutdown();
+            }
+        })
+    };
+    let update = builder
         .build()
         .map_err(|e| e.to_string())?
         .check()
@@ -77,5 +84,27 @@ mod tests {
             server_download_url(server, &advertised).unwrap().as_str(),
             "https://lan.example:8443/chat/v1/client/download/Chat%20Setup.exe"
         );
+    }
+
+    #[test]
+    fn windows_release_config_matches_official_chat_identity() {
+        let base: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let win: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        let hooks = include_str!("../nsis-hooks.nsh");
+
+        assert_eq!(base["productName"], "Chat");
+        assert_eq!(base["identifier"], "com.chat.app");
+        assert!(win.get("productName").is_none() || win["productName"] == "Chat");
+        assert!(win.get("identifier").is_none() || win["identifier"] == "com.chat.app");
+        assert!(win.get("mainBinaryName").is_none());
+        assert_eq!(win["app"]["windows"][0]["title"], "Chat");
+        assert_eq!(
+            win["bundle"]["windows"]["nsis"]["installerHooks"],
+            "nsis-hooks.nsh"
+        );
+        assert!(hooks.contains(r#"Software\Classes\chat""#));
+        assert!(!hooks.contains("chat-native"));
     }
 }

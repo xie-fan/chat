@@ -238,12 +238,18 @@ export function removeServer(url: string): string {
     const rts = new Set<string>();
     const curRt = readAuth(localStorage, scope)?.refresh;
     const activeUser = readAuth(localStorage, scope)?.user.id;
-    if (curRt && activeUser && nativeDesktop) forgetNative({ server: norm, userId: activeUser }, curRt, true);
-    if (curRt && !nativeDesktop) rts.add(curRt);
+    if (__IS_DESKTOP_TARGET__ && nativeDesktop && curRt && activeUser && curRt.startsWith("native:")) {
+      forgetNative({ server: norm, userId: activeUser }, curRt, true);
+    } else if (curRt) {
+      rts.add(curRt);
+    }
     for (const acc of listSavedAccountsIn(localStorage)) {
       if ((normalizeServerUrl(acc.serverUrl) ?? acc.serverUrl) === norm) {
-        if (nativeDesktop && acc.refresh !== curRt) forgetNative({ server: norm, userId: acc.user.id }, acc.refresh, true);
-        if (acc.refresh && !nativeDesktop) rts.add(acc.refresh);
+        if (__IS_DESKTOP_TARGET__ && nativeDesktop && acc.refresh.startsWith("native:")) {
+          if (acc.refresh !== curRt) forgetNative({ server: norm, userId: acc.user.id }, acc.refresh, true);
+        } else if (acc.refresh) {
+          rts.add(acc.refresh);
+        }
         removeSavedAccountIn(localStorage, acc.id);
       }
     }
@@ -402,7 +408,9 @@ function clearActiveUserOnScope(srv: string, scope: string, logout = false) {
     localStorage.removeItem(authKey(scope));
   } catch {}
   if (uid) {
-    forgetNative({ server: srv, userId: uid }, account.refresh, logout);
+    if (__IS_DESKTOP_TARGET__ && nativeDesktop && account.refresh.startsWith("native:")) {
+      forgetNative({ server: srv, userId: uid }, account.refresh, logout);
+    }
     removeSavedAccountIn(localStorage, accountIdOf(srv, uid));
     removeUserServerData(localStorage, scope, uid);
   } else {
@@ -450,7 +458,7 @@ export function currentAccountId(): string | null {
 export function removeAccount(id: string): SavedAccount[] {
   const curId = currentAccountId();
   const target = listSavedAccountsIn(localStorage).find((a) => a.id === id);
-  if (target?.refresh && !nativeDesktop) {
+  if (target?.refresh && (!__IS_DESKTOP_TARGET__ || !nativeDesktop || !target.refresh.startsWith("native:"))) {
     const base = normalizeServerUrl(target.serverUrl) ?? target.serverUrl;
     void timedFetch(`${base}/v1/auth/logout`, {
       method: "POST",
@@ -464,7 +472,9 @@ export function removeAccount(id: string): SavedAccount[] {
     window.dispatchEvent(new Event("chat:logout"));
   } else if (target) {
     const base = normalizeServerUrl(target.serverUrl) ?? target.serverUrl;
-    forgetNative({ server: base, userId: target.user.id }, target.refresh, true);
+    if (__IS_DESKTOP_TARGET__ && nativeDesktop && target.refresh.startsWith("native:")) {
+      forgetNative({ server: base, userId: target.user.id }, target.refresh, true);
+    }
     removeUserServerData(localStorage, encServer(base), target.user.id);
   }
   return next;
@@ -1002,7 +1012,6 @@ export function deviceLabel(): string {
   const w = globalThis as { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown; navigator?: { userAgent?: string } };
   const ua = w.navigator?.userAgent ?? "";
   if (w.__TAURI_INTERNALS__ || w.__TAURI__) {
-    if (nativeDesktop) return "Chat Native (Windows)";
     return /Android/i.test(ua) ? "Chat Android" : `Chat 桌面端 (${osOfUa(ua)})`;
   }
   return browserDeviceLabel(ua);
@@ -1148,7 +1157,9 @@ export const auth = {
   logout: () => {
     if (!identityMatches()) return; // 存储里已是别的标签页的账号
     const rt = readAuth(localStorage, serverScope())?.refresh;
-    if (rt && !nativeDesktop) post("/auth/logout", { refresh_token: rt }).catch(() => {});
+    if (rt && (!__IS_DESKTOP_TARGET__ || !nativeDesktop || !rt.startsWith("native:"))) {
+      post("/auth/logout", { refresh_token: rt }).catch(() => {});
+    }
     clearSession(true);
   },
   me: async () => {

@@ -164,6 +164,20 @@ describe("device labels", () => {
     expect(deviceLabel()).toBe("Chat Android");
   });
 
+  it("keeps official Windows device label when Native Core is active", async () => {
+    vi.stubGlobal("navigator", { userAgent: UA.chrome });
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    try {
+      vi.resetModules();
+      const mod = await import("./api");
+      expect(mod.deviceLabel()).toBe("Chat 桌面端 (Windows)");
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.resetModules();
+    }
+  });
+
   it("falls back to UA parsing outside Tauri", () => {
     vi.stubGlobal("navigator", { userAgent: UA.safari });
     expect(deviceLabel()).toBe("Safari · macOS");

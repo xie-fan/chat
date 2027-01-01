@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getServer, osOfUa } from "../../api";
-import { nativeDesktop } from "../../nativeCore";
+import { holdWebview } from "../../nativeCore";
 import {
   apkProgressPercent,
   apkProgressText,
@@ -98,8 +98,11 @@ function ShellUpdate() {
   const pollRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
+    if (busy) return holdWebview();
+  }, [busy]);
+
+  useEffect(() => {
     void import("@tauri-apps/api/app").then((m) => m.getVersion()).then(setCurrent);
-    if (nativeDesktop) return;
     void fetchLatest().then((release) => {
       setLatest(release);
       setChecking(false);
@@ -108,7 +111,6 @@ function ShellUpdate() {
   }, []);
 
   if (!current) return null;
-  if (nativeDesktop) return <SetRow label="Chat Native" desc={"实验版 " + current + " · 独立安装包更新"} />;
   const newer = !!latest && isNewer(latest.version, current);
   const names = latest?.assets.map((a) => a.name) ?? [];
   const macPackage = os === "macOS" ? assetFor(os, names) : undefined;

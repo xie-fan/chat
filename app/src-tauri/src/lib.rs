@@ -30,7 +30,7 @@ pub fn maybe_run_cli() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
-    if std::env::args().any(|arg| arg.to_ascii_lowercase().starts_with("chat-native://")) {
+    if std::env::args().any(|arg| arg.to_ascii_lowercase().starts_with("chat://")) {
         use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -195,7 +195,7 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     builder
         .build(tauri::generate_context!())
-        .expect("error building Chat Native")
+        .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
                 if native_core::window::keep_alive(app) {

@@ -21,8 +21,9 @@ function hydrateSavedSession(): boolean {
   if (!cached) return false;
   const scope = serverScope();
   purgeReedits(localStorage, scope, cached.id);
-  const snap = nativeDesktop
-    ? parseSnapshot(takeNativeSnapshot(getServer(), cached.id))
+  const snap = __IS_DESKTOP_TARGET__ && nativeDesktop
+    ? (parseSnapshot(takeNativeSnapshot(getServer(), cached.id)) ??
+      readLocalCache(localStorage, cacheKey(scope, cached.id)))
     : readLocalCache(localStorage, cacheKey(scope, cached.id));
   const resume = takeNativeResume(cached.id);
   if (snap) seedRecent(snap.recent);
